@@ -57,7 +57,7 @@ use codepuppy_ui::components::{AttachmentChip, Markdown, QuestionBubble, StepDet
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
 use feature_conversation::{ATTACHED_FILES, COMPOSER};
-use feature_workspace::{ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, UnifiedDiffHunkView};
+use feature_workspace::{ChangeKind, ChangedFileView, ChangesState, DiffLineKind, DiffLineView, UnifiedDiffHunkView};
 use fixtures::*;
 use support::*;
 use wave2::*;
@@ -593,7 +593,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);
     let diff = WorkspaceFacts {
-        changes: Some(vec![ChangedFileView {
+        changes: ChangesState::Listed(vec![ChangedFileView {
             path: String::from("src/report.rs"),
             kind: ChangeKind::Modified,
             additions: Some(1),

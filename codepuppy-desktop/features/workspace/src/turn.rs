@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_ui::components::{Button, ChangesHead, InlineNotice, RailEmpty, RailPage, Skeleton};
 use codepuppy_ui::{DiffPress, DiffRow, Message, Node, Tone, UiIntent, nodes};
@@ -40,6 +42,8 @@ impl TurnState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnChangesView {
+    /// The message that opened the turn.
+    pub turn: Option<MessageId>,
     pub files: usize,
     /// How many lines came, and how many went.
     pub additions: u32,
@@ -61,6 +65,8 @@ pub struct TurnChangesView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnPlace {
     pub path: Arc<str>,
+    /// What became of the file, by its patch.
+    pub patch: Sha256Digest,
     pub segment: Option<usize>,
 }
 
@@ -86,9 +92,11 @@ pub enum TurnAction {
         path: Arc<str>,
         onwards: bool,
     },
-    /// Write about the line with this number.
+    /// Write about the line with this number of the file as this turn left it with this patch.
     Comment {
+        turn: MessageId,
         path: Arc<str>,
+        patch: Sha256Digest,
         side: ChangeSide,
         line: u32,
     },
@@ -105,7 +113,12 @@ pub(crate) const fn is_empty(turn: &TurnState) -> bool {
     matches!(turn, TurnState::Clean | TurnState::NoRepository)
 }
 
-pub(crate) fn view(turn: &TurnState) -> Vec<Node> {
+/// The page; `loose` is the comment that is being written about a line it does not have, which stands before all else.
+pub(crate) fn view(turn: &TurnState, loose: Option<&TurnNote>) -> Vec<Node> {
+    loose.map(comments::editor_of).into_iter().chain(changes_of(turn)).collect()
+}
+
+fn changes_of(turn: &TurnState) -> Vec<Node> {
     let says = |page, title: Message, next: Message| {
         nodes![RailEmpty::new("workspace/turn-state", page, title).description(next)]
     };
@@ -134,7 +147,10 @@ pub(crate) fn view(turn: &TurnState) -> Vec<Node> {
 }
 
 /// What a press on [`view`] asks for.
-pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<FeatureAction> {
+pub(crate) fn intent_action(turn: &TurnState, loose: Option<&TurnNote>, intent: UiIntent) -> Option<FeatureAction> {
+    if let Some(action) = loose.and_then(|note| comments::intent_action(std::slice::from_ref(note), intent)) {
+        return Some(FeatureAction::Review(action));
+    }
     let shown = match (turn, intent) {
         (TurnState::Failed, UiIntent::Command(TURN_READ_COMMAND)) => {
             return Some(FeatureAction::Review(TurnAction::Read));
@@ -148,19 +164,19 @@ pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<Featur
             TurnAction::Split(index == 1)
         }
         UiIntent::Diff { diff: TURN_KEY, row, press } => {
-            let (shown, TurnPlace { path, segment }) = (shown.rows.get(row)?, shown.places.get(row)?);
-            let path = Arc::clone(path);
+            let (turn, shown, place) = (&shown.turn, shown.rows.get(row)?, shown.places.get(row)?);
+            let path = Arc::clone(&place.path);
             match (shown, press) {
                 (DiffRow::File(_), DiffPress::Open) => TurnAction::ToggleFile { path },
                 (DiffRow::File(file), DiffPress::Whole) if file.whole => {
                     return Some(FeatureAction::OpenFile { path: path.to_string() });
                 }
                 (DiffRow::Fold { opens: true, .. }, DiffPress::Open) => {
-                    TurnAction::Unfold { path, segment: (*segment)? }
+                    TurnAction::Unfold { path, segment: place.segment? }
                 }
                 (DiffRow::Blocks { .. }, DiffPress::PreviousBlock) => TurnAction::GoOn { path, onwards: false },
                 (DiffRow::Blocks { .. }, DiffPress::NextBlock) => TurnAction::GoOn { path, onwards: true },
-                (row, DiffPress::Comment(side)) => comments::comment_on(row, path, side)?,
+                (row, DiffPress::Comment(side)) => comments::comment_on(row, turn.as_ref()?, place, side)?,
                 _ => return None,
             }
         }

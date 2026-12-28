@@ -14,8 +14,8 @@ use codepuppy_workspace::{
     TypedLine, WindowWork, missing_unsaved_entries,
 };
 use feature_workspace::{
-    AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
-    FileNodeKind, FileTreeItemView, FilesState, UnifiedDiffHunkView,
+    AutoSaveStatus, ChangeKind, ChangedFileView, ChangesState, DiffLineKind, DiffLineView, DraftProblemView, DraftStep,
+    DraftView, FileNodeKind, FileTreeItemView, FilesState, UnifiedDiffHunkView,
 };
 
 use crate::application::{FolderLook, WorkspaceFacts, WorkspaceWindow};
@@ -284,7 +284,7 @@ fn files_in(facts: &WorkspaceFacts, folder: &str) -> FilesState {
     }
 }
 
-pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
+pub fn change_items(changes: Vec<GitChange>) -> ChangesState {
     let item = |change: GitChange| ChangedFileView {
         path: change.path,
         kind: match change.kind {
@@ -296,7 +296,7 @@ pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
         deletions: change.deletions,
         seen: change.seen,
     };
-    changes.into_iter().map(item).collect()
+    ChangesState::Listed(changes.into_iter().map(item).collect())
 }
 
 pub fn hunks_with_omitted(hunks: Vec<GitHunk>) -> (Vec<UnifiedDiffHunkView>, usize) {

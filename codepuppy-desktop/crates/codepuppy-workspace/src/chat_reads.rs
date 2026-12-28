@@ -1,5 +1,6 @@
 //! What the engine says about a chat when it is asked, for as long as a window shows it. It is asked when
-//! the page is opened and once more after every step of a turn; what it said last stays meanwhile.
+//! the page is opened and once more after every step of a turn; what it said last stays meanwhile. It is no answer
+//! for what happened since: when nobody can be asked about that, the chat could not be read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +11,8 @@ pub struct ChatReads<T>(BTreeMap<SessionId, ChatRead<T>>);
 
 struct ChatRead<T> {
     found: ChatFound<T>,
+    /// How far the chat was for `found`; `None` when that may be older than a change of what it is about.
+    is_of: Option<ChatMark>,
     /// How far the chat was when it was asked for last.
     asked: Option<ChatMark>,
     is_on_its_way: bool,
@@ -30,6 +33,13 @@ pub struct ChatMark {
     pub messages: usize,
     pub last: Option<MessageId>,
     pub is_running: bool,
+}
+
+impl ChatMark {
+    /// Whether nothing happened in the chat between the two, whichever engine tells of it.
+    fn is_as_far_as(&self, other: &ChatMark) -> bool {
+        (self.messages, &self.last, self.is_running) == (other.messages, &other.last, other.is_running)
+    }
 }
 
 /// The engine that answers for a chat.
@@ -62,7 +72,25 @@ impl<T> Default for ChatReads<T> {
 
 impl<T> Default for ChatRead<T> {
     fn default() -> Self {
-        Self { found: ChatFound::Reading, asked: None, is_on_its_way: false }
+        Self { found: ChatFound::Reading, is_of: None, asked: None, is_on_its_way: false }
+    }
+}
+
+impl<T> ChatRead<T> {
+    /// Whether what was found is what a chat at `mark` is asked for.
+    fn is_known_at(&self, mark: Option<&ChatMark>) -> bool {
+        let is_so_far = self.is_of.as_ref().zip(mark).is_some_and(|(of, mark)| of.is_as_far_as(mark));
+        matches!(self.found, ChatFound::Is(_)) && is_so_far
+    }
+}
+
+impl<T> ChatReads<Option<T>> {
+    /// What is known of `session`; none as well where there is nothing to know, or it could not be read.
+    pub fn known(&self, session: &SessionId) -> Option<&T> {
+        match &self.0.get(session)?.found {
+            ChatFound::Is(found) => found.as_ref(),
+            _ => None,
+        }
     }
 }
 
@@ -91,13 +119,13 @@ impl<T: PartialEq> ChatReads<T> {
         if let Some(read) = self.0.get_mut(session)
             && (read.is_on_its_way || matches!(&read.found, ChatFound::Is(known) if concerns(known)))
         {
-            read.asked = None;
+            (read.asked, read.is_of) = (None, None);
         }
     }
 
     /// What `session`, which is at `mark` now, needs to be read: nothing while it is asked for, nor after that before
-    /// something happens there. An engine is started only for what the user waits for (`is_awaited`) and nothing was
-    /// read of yet.
+    /// something happens there. An engine is started only for what the user waits for (`is_awaited`) and is not known
+    /// of the chat as it is now, and not again once that failed.
     pub fn next(&mut self, session: &SessionId, mark: &ChatMark, engine: ChatEngine, is_awaited: bool) -> ReadStep {
         let read = self.0.entry(session.clone()).or_default();
         if read.is_on_its_way || read.asked.as_ref() == Some(mark) {
@@ -105,7 +133,9 @@ impl<T: PartialEq> ChatReads<T> {
         }
         match engine {
             ChatEngine::Runs => ReadStep::Ask,
-            ChatEngine::Rests if is_awaited && read.found == ChatFound::Reading => ReadStep::Start,
+            ChatEngine::Rests if is_awaited && read.found != ChatFound::Failed && !read.is_known_at(Some(mark)) => {
+                ReadStep::Start
+            }
             ChatEngine::Rests => ReadStep::Nothing,
             ChatEngine::Missing => {
                 (read.asked, read.found) = (Some(mark.clone()), ChatFound::Failed);
@@ -137,10 +167,11 @@ impl<T: PartialEq> ChatReads<T> {
         read.is_on_its_way = false;
         let found = match found {
             Some(found) => found,
-            // What the engine said before still holds.
-            None if read.found == ChatFound::Reading => ChatFound::Failed,
-            None => return false,
+            // Nothing happened since the engine said that.
+            None if read.is_known_at(read.asked.as_ref()) => return false,
+            None => ChatFound::Failed,
         };
+        read.is_of.clone_from(&read.asked);
         // The same one stays as it is drawn.
         let is_new = found != read.found;
         if is_new {
@@ -218,7 +249,15 @@ mod tests {
         assert_eq!(rests(&mut reads, after(1), true), ReadStep::Nothing, "it is starting");
         reads.engine_started(&chat, true);
         assert!(read(&mut reads, &chat, after(1), Some(ChatFound::Is(1))), "it is asked at once");
-        assert_eq!(rests(&mut reads, after(2), true), ReadStep::Nothing, "what it said last is there");
+        let later = |messages| ChatMark { generation: EngineGeneration::new(2), ..after(messages) };
+        assert_eq!(rests(&mut reads, later(1), true), ReadStep::Nothing, "what it said last is there");
+        // The chat went on, and what the engine said last is not what the user waits for.
+        assert_eq!(rests(&mut reads, later(2), false), ReadStep::Nothing);
+        assert_eq!(rests(&mut reads, later(2), true), ReadStep::Start);
+        reads.begun(&chat, ReadStep::Start, later(2));
+        reads.engine_started(&chat, false);
+        assert_eq!(reads.of(&chat), Some(&ChatFound::Failed));
+        assert_eq!(rests(&mut reads, later(2), true), ReadStep::Nothing);
 
         // One that does not start is not started again and again.
         let other = session("ses_2");
@@ -230,13 +269,30 @@ mod tests {
     }
 
     #[test]
-    fn what_was_read_holds_when_nobody_answers_and_a_chat_nobody_could_be_asked_about_says_so_once() {
+    fn what_was_read_holds_only_for_as_long_as_nothing_happened_when_nobody_answers() {
         let (mut reads, chat) = (ChatReads::default(), session("ses_1"));
         assert!(read(&mut reads, &chat, after(1), None));
         assert_eq!(reads.of(&chat), Some(&ChatFound::Failed));
         assert!(read(&mut reads, &chat, after(2), Some(ChatFound::Is(1))));
-        assert!(!read(&mut reads, &chat, after(3), None));
+        // Another engine is asked about the same.
+        let again = ChatMark { generation: EngineGeneration::new(2), ..after(2) };
+        assert!(!read(&mut reads, &chat, again, None));
         assert_eq!(reads.of(&chat), Some(&ChatFound::Is(1)));
+        // A turn went by since, or one of the files changed: what was read says nothing of that.
+        assert!(read(&mut reads, &chat, after(3), None));
+        assert_eq!(reads.of(&chat), Some(&ChatFound::Failed));
+        assert!(read(&mut reads, &chat, after(4), Some(ChatFound::Is(1))));
+        reads.look_again(&chat, |_| true);
+        assert!(read(&mut reads, &chat, after(4), None));
+        assert_eq!(reads.of(&chat), Some(&ChatFound::Failed));
+        assert_eq!(reads.next(&chat, &after(4), ChatEngine::Runs, true), ReadStep::Nothing, "the user asks again");
+        reads.start_over(&chat);
+        assert_eq!(reads.next(&chat, &after(4), ChatEngine::Runs, true), ReadStep::Ask);
+    }
+
+    #[test]
+    fn a_chat_nobody_could_be_asked_about_says_so_once() {
+        let mut reads = ChatReads::default();
 
         let other = session("ses_2");
         let missing = |reads: &mut ChatReads<u8>, mark| reads.next(&other, &mark, ChatEngine::Missing, true);

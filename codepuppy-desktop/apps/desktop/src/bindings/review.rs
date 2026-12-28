@@ -4,22 +4,27 @@
 use std::sync::Arc;
 
 use codepuppy_ui::{DiffFile, DiffLine, DiffLineTint, DiffRow, Message};
-use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewFile, ReviewLine, ReviewNote, ReviewShown, ReviewView};
+use codepuppy_workspace::{
+    GitChangeKind, GitLineKind, ReviewFile, ReviewLine, ReviewNote, ReviewShown, ReviewView, TurnReview,
+};
 use feature_workspace::{TurnChangesView, TurnPlace};
 
-/// `files` as `view` has them, with a row for what stands under a line. `has_room` says whether two sides fit.
-pub fn changes(files: &[ReviewFile], view: &ReviewView, notes: &[ReviewNote], has_room: bool) -> TurnChangesView {
+/// `review` as `view` has it, with a row for what stands under a line. `has_room` says whether two sides fit.
+pub fn changes(review: &TurnReview, view: &ReviewView, notes: &[ReviewNote], has_room: bool) -> TurnChangesView {
+    let files = &review.files;
     let count = |of: fn(&ReviewFile) -> u32| files.iter().map(of).fold(0, u32::saturating_add);
     let paths: Vec<Arc<str>> = files.iter().map(|file| Arc::from(file.path.as_str())).collect();
     let (rows, places): (Vec<DiffRow>, Vec<TurnPlace>) = view
         .rows(files, notes, has_room)
         .into_iter()
         .filter_map(|row| {
-            let place = TurnPlace { path: Arc::clone(paths.get(row.file)?), segment: row.segment };
+            let (path, patch) = (Arc::clone(paths.get(row.file)?), files.get(row.file)?.patch);
+            let place = TurnPlace { path, patch, segment: row.segment };
             Some((shown(&row.shown, view), place))
         })
         .unzip();
     TurnChangesView {
+        turn: review.opened.clone(),
         files: files.len(),
         additions: count(|file| file.additions),
         deletions: count(|file| file.deletions),
@@ -44,7 +49,7 @@ pub const fn kind_message(kind: GitChangeKind) -> Message {
 fn shown(row: &ReviewShown<'_>, view: &ReviewView) -> DiffRow {
     match row {
         ReviewShown::File(file) => {
-            let (folder, name) = file.path.split_at(file.path.rfind('/').map_or(0, |at| at + 1));
+            let (folder, name) = file.name.split_at(file.name.rfind('/').map_or(0, |at| at + 1));
             DiffRow::File(DiffFile {
                 folder: Arc::from(folder),
                 name: Arc::from(name),

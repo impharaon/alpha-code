@@ -157,7 +157,11 @@ mod tests {
         assert_eq!(stale(), [false; 3]);
         let hears = |found: Option<ChatFound<_>>| {
             let read = chat_read(|own| &mut own.reviews, session("ses_1"), move |_| found);
-            host.core.borrow_mut().submit(read).unwrap();
+            let mut core = host.core.borrow_mut();
+            let mark = core.chat_mark(&session("ses_1"));
+            core.submit(read).unwrap();
+            core.workspace.reviews.begun(&session("ses_1"), ReadStep::Ask, mark);
+            drop(core);
             host.flush_background();
             host.poll_background();
             let seen = stale();

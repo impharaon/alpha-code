@@ -25,8 +25,10 @@ pub struct TurnPatch {
 /// The same file as the user reviews it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewFile {
-    /// Below the open folder, or that of the repository when it does not lie in there.
+    /// The way to it from the open folder, which `../` leads out of. No other file has the same.
     pub path: String,
+    /// What it is called: its place below the open folder, or in the repository when it does not lie in there.
+    pub name: String,
     pub outside: bool,
     pub kind: GitChangeKind,
     pub additions: u32,
@@ -71,9 +73,13 @@ impl ReviewFile {
     /// `changed` as somebody sees it whose folder is at `prefix` of the repository.
     pub fn new(changed: TurnPatch, prefix: &str) -> ReviewFile {
         let TurnPatch { path, kind, additions, deletions, patch } = changed;
-        let inside = path.strip_prefix(prefix).map(str::to_owned);
-        let (outside, path) = (inside.is_none(), inside.unwrap_or(path));
-        ReviewFile { path, outside, kind, additions, deletions, patch: sha256(patch.as_bytes()), body: body_of(&patch) }
+        let (outside, name) = match path.strip_prefix(prefix) {
+            Some(below) => (false, below.to_owned()),
+            None => (true, path.clone()),
+        };
+        let path = if outside { way_out(prefix, &path) } else { name.clone() };
+        let (digest, body) = (sha256(patch.as_bytes()), body_of(&patch));
+        ReviewFile { path, name, outside, kind, additions, deletions, patch: digest, body }
     }
 
     /// How many blocks of changed lines there are.
@@ -81,6 +87,13 @@ impl ReviewFile {
         let ReviewBody::Segments(segments) = &self.body else { return 0 };
         segments.iter().filter(|segment| matches!(segment, ReviewSegment::Changed(_))).count()
     }
+}
+
+/// The way from the folder at `prefix` of a repository to its file at `path`, which is not in there.
+fn way_out(prefix: &str, path: &str) -> String {
+    let both = prefix.split_inclusive('/').zip(path.split_inclusive('/'));
+    let shared: usize = both.take_while(|(folder, part)| folder == part).map(|(folder, _)| folder.len()).sum();
+    "../".repeat(prefix[shared..].matches('/').count()) + &path[shared..]
 }
 
 /// Lines of an unchanged run that one press shows.
@@ -426,18 +439,16 @@ mod tests {
         assert_eq!(body(&format!("@@ -0,0 +1 @@\n+{}\n", "x".repeat(PATCH_BYTES))), ReviewBody::TooLarge);
         let most = format!("@@ -0,0 +1,{} @@\n{}", PATCH_LINES - 2, "+\n".repeat(PATCH_LINES - 2));
         assert!(matches!(body(&most), ReviewBody::Segments(_)));
-        // A file of the repository that is not in the folder keeps its name.
-        let file = ReviewFile::new(
-            TurnPatch {
-                path: String::from("other/a"),
-                kind: GitChangeKind::Added,
-                additions: 0,
-                deletions: 0,
-                patch: String::new(),
-            },
-            "site/",
-        );
-        assert_eq!((file.path.as_str(), file.outside), ("other/a", true));
+        // A file of the repository that is not in the folder keeps its name, and is another one than that in there.
+        for (path, way) in
+            [("a", "../../a"), ("site/a", "../a"), ("other/src/a", "../../other/src/a"), ("site/src/a", "a")]
+        {
+            let (kind, patch) = (GitChangeKind::Added, String::new());
+            let changed = TurnPatch { path: path.to_owned(), kind, additions: 0, deletions: 0, patch };
+            let file = ReviewFile::new(changed, "site/src/");
+            let name = if way == "a" { "a" } else { path };
+            assert_eq!((file.path.as_str(), file.name.as_str(), file.outside), (way, name, way != "a"));
+        }
     }
 
     /// Every row in short: its kind, and what it says.

@@ -759,6 +759,32 @@ pub enum FileEdit {
     Yes,
 }
 
+/// What git says of the folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChangesState {
+    /// It was not asked yet.
+    #[default]
+    Unasked,
+    /// It gave no answer, for this reason. That is not a folder without changes.
+    Failed(Message),
+    Listed(Vec<ChangedFileView>),
+}
+
+impl ChangesState {
+    /// The changed files; none while they are not known.
+    pub fn listed(&self) -> &[ChangedFileView] {
+        if let Self::Listed(changes) = self { changes } else { &[] }
+    }
+
+    /// Git gave no answer now, for the reason `why`. The files it listed before stay; that there are none is not said
+    /// any more.
+    pub fn not_read(&mut self, why: Message) {
+        if self.listed().is_empty() {
+            *self = Self::Failed(why);
+        }
+    }
+}
+
 /// Everything the page draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
@@ -775,14 +801,15 @@ pub struct ViewProps {
     pub files: FilesState,
     pub produced: ProducedState,
     pub review_shown: ReviewShown,
-    /// What git says of the folder; `None` while that is not known.
-    pub changes: Option<Vec<ChangedFileView>>,
+    pub changes: ChangesState,
     pub selected_change: Option<String>,
     /// Hunks of `selected_change`.
     pub hunks: Vec<UnifiedDiffHunkView>,
     /// Lines omitted at the end of a cut diff of `selected_change`.
     pub omitted_diff_lines: usize,
     pub turn: TurnState,
+    /// The comment that is being written about a line that `turn` does not have.
+    pub loose_comment: Option<TurnNote>,
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
     pub selected_terminal: Option<LeaseId>,
@@ -817,11 +844,12 @@ impl ViewProps {
             files: FilesState::default(),
             produced: ProducedState::default(),
             review_shown: ReviewShown::default(),
-            changes: None,
+            changes: ChangesState::default(),
             selected_change: None,
             hunks: Vec::new(),
             omitted_diff_lines: 0,
             turn: TurnState::default(),
+            loose_comment: None,
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),
             selected_terminal: None,
@@ -1223,7 +1251,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         | UiIntent::Diff { .. }
             if props.reviews(ReviewShown::Turn) =>
         {
-            turn::intent_action(&props.turn, intent)
+            turn::intent_action(&props.turn, props.loose_comment.as_ref(), intent)
         }
         UiIntent::Command(id) => {
             (Command::from_id_str(id) == Some(Command::WorkspaceChoose)).then_some(FeatureAction::ChooseDirectory)

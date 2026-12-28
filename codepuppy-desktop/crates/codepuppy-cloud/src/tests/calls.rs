@@ -152,7 +152,7 @@ fn save(
     ctx: &CloudContext<'_>,
 ) -> Option<SavedImage> {
     let write = |(), _: &ArtifactRef, _: &[u8]| Ok((PathBuf::from("/tmp/cat.png"), String::from("cat.png")));
-    service.deliver_generated_image(request, epoch(1), IMAGE, false, claim, ctx, || Ok(()), write).ok()
+    service.deliver_generated_image(request, epoch(1), IMAGE, false, claim, ctx, |_| Ok(()), write).ok()
 }
 
 /// What a paid call of `tool` leaves on record once `hearer` was told, was `stopped` meanwhile, and has the file or not.

@@ -86,6 +86,7 @@ pub fn ways_to(folder: &str) -> Vec<String> {
 pub enum GitError {
     #[error("git is not installed")]
     Missing,
+    /// There is none; one that cannot be read is any of the others.
     #[error("the workspace is not in a git repository")]
     NoRepository,
     #[error("the path is not inside the workspace")]
@@ -563,10 +564,10 @@ impl FolderDisk {
     }
 
     /// The changed files of `root`, with the diffs of those in `selected`. A folder without version
-    /// control has none.
+    /// control has none; one whose repository cannot be read is not known to have none.
     pub fn changes(&self, root: &CanonicalDirectory, selected: &BTreeSet<String>) -> Result<ChangesFound, DomainError> {
         let changes = match self.git.changes(root) {
-            Err(GitError::Missing | GitError::NoRepository) => return Ok(ChangesFound::default()),
+            Err(GitError::NoRepository) => return Ok(ChangesFound::default()),
             changes => changes?,
         };
         let chosen = changes.iter().map(|change| &change.path).filter(|path| selected.contains(*path));
@@ -587,7 +588,7 @@ impl FolderDisk {
                 let files = files.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect();
                 Ok(Some(TurnReview { opened, files }))
             }
-            Err(GitError::Missing | GitError::NoRepository) => Ok(None),
+            Err(GitError::NoRepository) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }

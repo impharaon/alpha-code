@@ -486,6 +486,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         awaiting_handover: false,
         request_body: None,
         save_to: None,
+        save_over: None,
         saved_file: None,
         local_failure: None,
         delivery_failed: false,
@@ -927,7 +928,7 @@ fn i46_image_delivery_claim_blocks_due_and_hurry_and_releases_on_panic() {
             false,
             claim,
             &h.ctx(),
-            || panic!("simulated panic in open_place"),
+            |_| panic!("simulated panic in open_place"),
             |(), _, _| unreachable!(),
         );
     }));

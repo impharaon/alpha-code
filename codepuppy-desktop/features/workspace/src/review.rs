@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use codepuppy_ui::components::{IconButton, InlineNotice, Menu, MenuItem, RailEmpty, RailPage};
+use codepuppy_ui::components::{Button, IconButton, InlineNotice, Menu, MenuItem, RailEmpty, RailPage};
 use codepuppy_ui::{ActionListButton, DiffLine, DiffLineTint, DiffRow, IconName, Message, Node, Tone, nodes};
 
 use crate::{
-    CHANGES_KEY, ChangeAction, ChangedFileView, DiffLineKind, FeatureAction, HUNKS_KEY, REVIEW_MENU_KEY,
+    CHANGES_KEY, ChangeAction, ChangedFileView, ChangesState, DiffLineKind, FeatureAction, HUNKS_KEY, REVIEW_MENU_KEY,
     REVIEW_SHOWN_KEY, ReviewShown, UnifiedDiffHunkView, ViewProps, turn,
 };
 
@@ -30,14 +30,14 @@ pub(crate) fn menu(props: &ViewProps) -> Node {
 /// Whether the page only says that there is nothing, which takes the height of the page.
 pub(crate) fn is_empty(props: &ViewProps) -> bool {
     match props.review_shown {
-        ReviewShown::Turn => turn::is_empty(&props.turn),
-        ReviewShown::All => props.changes.as_ref().is_some_and(Vec::is_empty),
+        ReviewShown::Turn => props.loose_comment.is_none() && turn::is_empty(&props.turn),
+        ReviewShown::All => props.changes == ChangesState::Listed(Vec::new()),
     }
 }
 
 pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     match props.review_shown {
-        ReviewShown::Turn => turn::view(&props.turn),
+        ReviewShown::Turn => turn::view(&props.turn, props.loose_comment.as_ref()),
         ReviewShown::All => changes(props),
     }
 }
@@ -45,7 +45,7 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
 /// What the button at `index` of the changed files asks for.
 pub(crate) fn change_at(props: &ViewProps, index: usize) -> Option<FeatureAction> {
     let width = CHANGE_BUTTONS.len();
-    let change = props.changes.as_ref()?.get(index / width)?;
+    let change = props.changes.listed().get(index / width)?;
     let action = ChangeAction::ALL.get(index % width).copied()?;
     Some(FeatureAction::Change { path: change.path.clone(), seen: change.seen.clone(), action })
 }
@@ -88,8 +88,16 @@ pub(crate) fn rows(hunks: &[UnifiedDiffHunkView]) -> Arc<[DiffRow]> {
 }
 
 fn changes(props: &ViewProps) -> Vec<Node> {
-    // What git says is not known yet, or git gave no answer: the window said why.
-    let Some(changes) = &props.changes else { return Vec::new() };
+    let changes = match &props.changes {
+        ChangesState::Unasked => return Vec::new(),
+        ChangesState::Failed(why) => {
+            let all = ReviewShown::ALL.iter().position(|shown| *shown == ReviewShown::All).unwrap_or_default();
+            let again = Button::new("workspace/changes-read", Message::CommonRetry).sm().press((REVIEW_SHOWN_KEY, all));
+            let said = InlineNotice::new("workspace/changes-failed", Tone::Danger, *why);
+            return nodes![said.actions(nodes![again])];
+        }
+        ChangesState::Listed(changes) => changes,
+    };
     if changes.is_empty() {
         return nodes![RailEmpty::new("workspace/changes-none", RailPage::Changes, Message::WorkspaceReviewNone)];
     }

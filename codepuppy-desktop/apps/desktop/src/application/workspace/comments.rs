@@ -17,8 +17,8 @@ use crate::windows::{PageTextField, TextOwner};
 /// The line, of the changes of this chat, that a window goes to once they are read.
 pub(super) type Jump = (SessionId, CommentedLine);
 
-/// What stands under the lines of `review`, and about which line: of `comments` those that are still about it, and the
-/// one that is being written.
+/// What stands under the lines of `review`, and about which line: of `comments` and the one that is being
+/// written those that are still about it.
 fn notes_on(
     review: &TurnReview,
     comments: &[ReviewComment],
@@ -30,11 +30,8 @@ fn notes_on(
         side: *side,
         line: *line,
     };
-    let editor = |writing: &CommentWriting| {
-        let label = catalog.text(Message::WorkspaceTurnCommentLabel);
-        let label = label.replace("{line}", &writing.line.line.to_string());
-        TurnNote::Edited { label, text: writing.text.clone(), is_new: writing.of().is_none() }
-    };
+    let editor = |writing: &CommentWriting| editor(writing, catalog);
+    let writing = writing.filter(|writing| review.still_has(&writing.line));
     let mut notes = Vec::new();
     for comment in comments.iter().filter(|comment| review.still_has(&comment.line)) {
         let written = || TurnNote::Written { id: comment.id, text: comment.note.clone() };
@@ -47,10 +44,21 @@ fn notes_on(
     notes.into_iter().unzip()
 }
 
+/// `writing` as it is shown.
+fn editor(writing: &CommentWriting, catalog: &I18nCatalog) -> TurnNote {
+    let label = catalog.text(Message::WorkspaceTurnCommentLabel).replace("{line}", &writing.line.line.to_string());
+    TurnNote::Edited { label, text: writing.text.clone(), is_new: writing.of().is_none() }
+}
+
 impl HostCore {
     /// The comments the next message of `window` takes along.
     fn comments_in(&self, window: WindowId) -> &[ReviewComment] {
         self.draft_key(window).map(|key| self.conversation.snapshot().comments_of(&key)).unwrap_or_default()
+    }
+
+    /// The comment `window` writes about the changes of `session`.
+    fn writing_on(&self, window: WindowId, session: &SessionId) -> Option<&CommentWriting> {
+        self.conversation.snapshot().writing_in(window).filter(|writing| writing.is_in(session))
     }
 
     /// What stands under the lines of `review` in `window`, and about which line.
@@ -62,31 +70,40 @@ impl HostCore {
     ) -> (Vec<ReviewNote>, Vec<TurnNote>) {
         let Some(state) = self.windows.get(&window) else { return (Vec::new(), Vec::new()) };
         let catalog = I18nCatalog::new(state.summary.locale);
-        let writing = self.conversation.snapshot().writing_in(window).filter(|writing| writing.is_in(session));
-        notes_on(review, self.comments_in(window), writing, &catalog)
+        notes_on(review, self.comments_in(window), self.writing_on(window, session), &catalog)
+    }
+
+    /// The comment `window` writes about a line that the changes of its chat do not have, now or as long as they are
+    /// not known.
+    pub(super) fn loose_comment(&self, window: WindowId) -> Option<TurnNote> {
+        let state = self.windows.get(&window)?;
+        let session = state.chat.as_ref()?.session.as_ref()?;
+        let writing = self.writing_on(window, session)?;
+        let is_there = self.workspace.reviews.known(session).is_some_and(|review| review.still_has(&writing.line));
+        (!is_there).then(|| editor(writing, &I18nCatalog::new(state.summary.locale)))
     }
 
     /// Whether `line` is of an older turn, or of a file that changed again, as far as the changes of `session`
     /// were read.
     pub(in crate::application) fn is_outdated(&self, session: Option<&SessionId>, line: &CommentedLine) -> bool {
-        let found = session.and_then(|session| self.workspace.reviews.of(session));
-        matches!(found, Some(ChatFound::Is(Some(review))) if !review.still_has(line))
+        let review = session.and_then(|session| self.workspace.reviews.known(session));
+        review.is_some_and(|review| !review.still_has(line))
     }
 
-    /// Does what `action` asks of the comments on `review`, the changes of `session` that `window` shows.
+    /// Does what `action` asks of the comments on `review`, the changes of `session` that `window` shows; `None` as
+    /// long as they are not known.
     pub(super) fn act_on_comments(
         &mut self,
         window: WindowId,
         session: &SessionId,
-        review: &TurnReview,
+        review: Option<&TurnReview>,
         action: TurnAction,
-    ) {
+    ) -> Result<(), HostError> {
         match action {
-            // A line that is not there any more has none.
-            TurnAction::Comment { path, side, line } => {
-                if let Some(line) = review.commented(&path, side, line) {
-                    self.begin_comment(window, line, None);
-                }
+            TurnAction::Comment { turn, path, patch, side, line } => {
+                let line = review.and_then(|review| review.commented(&turn, (&path, &patch), side, line));
+                let line = line.ok_or(HostError::OperationRefused(Message::AppItemChanged))?;
+                self.begin_comment(window, line, None);
             }
             TurnAction::EditComment(id) => {
                 let there = self.comments_in(window).iter().find(|comment| comment.id == id);
@@ -97,20 +114,14 @@ impl HostCore {
             TurnAction::RemoveComment(id) => self.remove_comment(window, id),
             TurnAction::SaveComment | TurnAction::CancelComment => {
                 self.hold_comment(window);
-                let Some(writing) = self.conversation.snapshot().writing_in(window) else { return };
-                let (is_new, says_nothing) = (writing.of().is_none(), writing.text.trim().is_empty());
-                let line = match action {
-                    // It is no comment yet, and stays open.
-                    TurnAction::SaveComment if says_nothing => return,
-                    TurnAction::SaveComment => self.conversation.put_comment_down(window),
-                    _ => self.conversation.give_up_comment(window),
-                };
-                if let Some(line) = line {
-                    self.back_to_line(window, session, review, &line, is_new);
+                let ended = self.conversation.end_comment(window, action == TurnAction::SaveComment);
+                if let (Some(writing), Some(review)) = (ended, review) {
+                    self.back_to_line(window, session, review, &writing);
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The comment `window` writes has what the input method still holds of it, before it is put down.
@@ -158,23 +169,13 @@ impl HostCore {
 
     /// The keyboard goes back to where a comment on `line` was begun: to the button of a new one, or to the line of
     /// the one that was changed.
-    fn back_to_line(
-        &mut self,
-        window: WindowId,
-        session: &SessionId,
-        review: &TurnReview,
-        CommentedLine { path, side, line, .. }: &CommentedLine,
-        is_new: bool,
-    ) {
+    fn back_to_line(&mut self, window: WindowId, session: &SessionId, review: &TurnReview, writing: &CommentWriting) {
+        let CommentedLine { path, side, line, .. } = &writing.line;
         let Some(file) = review.files.iter().position(|file| file.path == *path) else { return };
-        let (notes, _) = self.line_notes(window, session, review);
-        let Some(state) = self.windows.get(&window) else { return };
-        let Some(row) = line_row(&state.parts.workspace().review.rows(session, review, &notes), file, *side, *line)
-        else {
-            return;
-        };
+        let rows = self.rows_in(window, session, review);
+        let Some(row) = line_row(&rows, file, *side, *line) else { return };
         let button = diff_part_key(TURN_KEY, row, DiffPress::Comment(*side));
-        let key = if is_new { button } else { list_item_key(TURN_KEY, row) };
+        let key = if writing.of().is_none() { button } else { list_item_key(TURN_KEY, row) };
         self.windows.ask_system(window, SystemAsk::FocusPart(key));
     }
 
@@ -222,9 +223,7 @@ impl HostCore {
         let view = part.view_for(&session);
         let is_there = review.still_has(line) && view.show(&review.files[at], line.side, line.line);
         view.open(&review.files[at]);
-        let (notes, _) = self.line_notes(window, &session, review);
-        let Some(state) = self.windows.get(&window) else { return };
-        let rows = state.parts.workspace().review.rows(&session, review, &notes);
+        let rows = self.rows_in(window, &session, review);
         let ask = if is_there {
             let row = line_row(&rows, at, line.side, line.line);
             row.map(|row| SystemAsk::Centre { path: line_path(&rows, row), row: list_item_key(TURN_KEY, row) })

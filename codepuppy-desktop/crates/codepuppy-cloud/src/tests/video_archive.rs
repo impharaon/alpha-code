@@ -212,6 +212,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             awaiting_handover: false,
             request_body: None,
             save_to: None,
+            save_over: None,
             saved_file: None,
             local_failure: None,
             delivery_failed: false,

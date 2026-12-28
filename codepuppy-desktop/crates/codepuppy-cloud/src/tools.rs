@@ -367,6 +367,8 @@ pub struct CloudToolCall {
     /// Where in the session's project the caller wants the generated image. It is not sent: the host
     /// checks it before the call leaves, and writes the file.
     pub save_to: Option<String>,
+    /// Content of the file that stands there as the call begins. It is not sent.
+    pub save_over: Option<Sha256Digest>,
     /// Where what a dispatched task makes belongs. It is not sent: the ledger keeps it with the run.
     pub order: Option<TaskOrder>,
     /// Stable digest identifying the caller's operation scope (e.g. automatic vision turn + picture),
@@ -388,6 +390,7 @@ impl CloudToolCall {
             project: None,
             task: None,
             save_to: None,
+            save_over: None,
             order: None,
             caller: None,
         }

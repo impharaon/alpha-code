@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ChangeSide, CommentedLine};
 
 use crate::files::GitLineKind;
@@ -55,9 +56,17 @@ impl ReviewLine {
 }
 
 impl TurnReview {
-    /// The line that has the number `line` on `side` of the file at `path`, for a comment on it.
-    pub fn commented(&self, path: &str, side: ChangeSide, line: u32) -> Option<CommentedLine> {
-        let file = self.files.iter().find(|file| file.path == path)?;
+    /// The line that has the number `line` on `side` of the file at `path`, for a comment on it. `None` when these are
+    /// not the changes it was shown among: the file as `patch` says, of `turn`.
+    pub fn commented(
+        &self,
+        turn: &MessageId,
+        (path, patch): (&str, &Sha256Digest),
+        side: ChangeSide,
+        line: u32,
+    ) -> Option<CommentedLine> {
+        let is_shown = |file: &&ReviewFile| file.path == path && file.patch == *patch;
+        let file = self.files.iter().find(is_shown).filter(|_| self.opened.as_ref() == Some(turn))?;
         let (found, excerpt) = file.excerpt(side, line)?;
         Some(CommentedLine {
             path: file.path.clone(),
@@ -66,7 +75,7 @@ impl TurnReview {
             is_changed: found.kind != GitLineKind::Context,
             text: found.text.to_string(),
             excerpt: Some(excerpt),
-            turn: self.opened.clone()?,
+            turn: turn.clone(),
             patch: file.patch,
         })
     }
@@ -208,13 +217,18 @@ mod tests {
         }
     }
 
+    /// The line of `review` as it is pressed there.
+    fn pressed(review: &TurnReview, side: ChangeSide, line: u32) -> Option<CommentedLine> {
+        review.commented(review.opened.as_ref()?, ("a.rs", &review.files[0].patch), side, line)
+    }
+
     const PATCH: &str =
         "@@ -2,9 +2,9 @@\n two\n three\n four\n five\n-six\n+sechs\n+sieben\n seven\n eight\n nine\n-ten\n";
 
     #[test]
     fn a_line_goes_along_with_its_block_and_a_few_lines_around_it() {
         let review = review("msg_1", PATCH);
-        let excerpt = |side, line| review.commented("a.rs", side, line).map(|line| line.excerpt.unwrap());
+        let excerpt = |side, line| pressed(&review, side, line).map(|line| line.excerpt.unwrap());
         let block = "@@ -3,7 +3,8 @@\n three\n four\n five\n-six\n+sechs\n+sieben\n seven\n eight\n nine";
         for (side, line) in [(ChangeSide::Old, 6), (ChangeSide::New, 6), (ChangeSide::New, 7)] {
             assert_eq!(excerpt(side, line).as_deref(), Some(block));
@@ -225,29 +239,35 @@ mod tests {
         assert_eq!(excerpt(ChangeSide::Old, 10).as_deref(), Some("@@ -7,4 +8,3 @@\n seven\n eight\n nine\n-ten"));
         // What the patch leaves out is not there, and neither is a line of the other side.
         assert_eq!((excerpt(ChangeSide::New, 1), excerpt(ChangeSide::Old, 11)), (None, None));
-        assert_eq!(review.commented("b.rs", ChangeSide::New, 3), None);
+        let (turn, patch) = (review.opened.clone().unwrap(), review.files[0].patch);
+        assert_eq!(review.commented(&turn, ("b.rs", &patch), ChangeSide::New, 3), None);
     }
 
     #[test]
     fn a_side_without_lines_is_named_by_the_line_before() {
         let new = review("msg_1", "@@ -0,0 +1,2 @@\n+one\n+two\n");
-        let line = new.commented("a.rs", ChangeSide::New, 2).unwrap();
+        let line = pressed(&new, ChangeSide::New, 2).unwrap();
         assert_eq!(line.excerpt.as_deref(), Some("@@ -0,0 +1,2 @@\n+one\n+two"));
         assert_eq!((line.text.as_str(), line.is_changed, line.turn.as_str()), ("two", true, "msg_1"));
         let cut = review("msg_1", "@@ -9,1 +8,0 @@\n-gone\n");
-        let line = cut.commented("a.rs", ChangeSide::Old, 9).unwrap();
+        let line = pressed(&cut, ChangeSide::Old, 9).unwrap();
         assert_eq!(line.excerpt.as_deref(), Some("@@ -9,1 +8,0 @@\n-gone"));
     }
 
     #[test]
     fn a_line_is_of_its_turn_and_of_its_file_as_it_was() {
         let before = review("msg_1", PATCH);
-        let line = before.commented("a.rs", ChangeSide::New, 7).unwrap();
+        let line = pressed(&before, ChangeSide::New, 7).unwrap();
         assert!(before.still_has(&line));
         assert!(!review("msg_2", PATCH).still_has(&line), "another turn");
         assert!(!review("msg_1", "@@ -1 +1 @@\n-a\n+b\n").still_has(&line), "another patch");
         let none = TurnReview { files: [].into(), ..before };
         assert!(!none.still_has(&line), "the file is as it was before the turn again");
+        // What was pressed there is found among those changes alone.
+        let press = |now: &TurnReview| now.commented(&line.turn, ("a.rs", &line.patch), ChangeSide::New, 7);
+        assert_eq!(press(&review("msg_1", PATCH)), Some(line.clone()));
+        let other = "@@ -2,9 +2,9 @@\n two\n three\n four\n five\n-six\n+sechs\n+acht\n seven\n eight\n nine\n-ten\n";
+        assert_eq!([review("msg_2", PATCH), review("msg_1", other), none].map(|now| press(&now)), [None, None, None]);
     }
 
     /// Every row in short.

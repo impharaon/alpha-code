@@ -79,6 +79,8 @@ fn rows(rt: &Runtime<WindowShell>) -> Vec<(usize, String)> {
         })
         .collect();
     rows.sort();
+    // The notes under a line are keyed as their row, and so is what the list puts them in.
+    rows.dedup();
     rows
 }
 
@@ -245,17 +247,21 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
 }
 
 fn scroll_to_top(rt: &mut Runtime<WindowShell>) {
-    let head = "workspace/turn-head";
+    wheel_to(rt, "workspace/turn-head", 400.0);
+}
+
+/// Turns the wheel over the changes, by `points` at a time, until what is keyed `key` is there and in view.
+fn wheel_to(rt: &mut Runtime<WindowShell>, key: &str, points: f32) {
     for _ in 0..400 {
-        if element(rt, head).is_some() && out_of_view(rt, &[head]).is_empty() {
+        if element(rt, key).is_some() && out_of_view(rt, &[key]).is_empty() {
             return;
         }
-        rt.wheel(WIDE.0 - 100.0, 500.0, 400.0);
+        rt.wheel(WIDE.0 - 100.0, 500.0, points);
         rt.frame(1.0 / 60.0);
         rt.settle_all();
         rt.frame(0.0);
     }
-    panic!("the page did not scroll back");
+    panic!("the page did not scroll to {key}");
 }
 
 /// A folder without version control, an engine that cannot say, and one that is gone.
@@ -270,11 +276,22 @@ fn what_keeps_the_changes_from_the_page_is_said_and_read_again_works() {
         says(rt, "workspace/turn-state") == Some(Message::WorkspaceTurnNoRepository.key())
     });
 
-    repository(&world.folder.path, &[("a.rs", "b\n")]);
-    world.engine.state().compares_nothing = true;
-    world.engine.end_turn(&session);
+    // One that Git cannot read is not a folder without one.
     let failed =
         |rt: &Runtime<WindowShell>| says(rt, "workspace/turn-state") == Some(Message::WorkspaceTurnFailed.key());
+    repository(&world.folder.path, &[("a.rs", "b\n")]);
+    let head = world.folder.path.join(".git/HEAD");
+    let kept = std::fs::read(&head).unwrap();
+    std::fs::write(&head, "broken").unwrap();
+    world.engine.say(&session, "one moment");
+    until(&mut rt, "that the repository cannot be read", failed);
+    std::fs::write(&head, kept).unwrap();
+    press(&mut rt, "workspace/turn-read");
+    let clean = Some(Message::WorkspaceTurnClean.key());
+    until(&mut rt, "that nothing changed", |rt| says(rt, "workspace/turn-state") == clean);
+
+    world.engine.state().compares_nothing = true;
+    world.engine.end_turn(&session);
     until(&mut rt, "the failure", failed);
     press(&mut rt, "workspace/turn-read");
     until(&mut rt, "the failure again", failed);
@@ -595,6 +612,191 @@ fn what_is_typed_on_a_line_outlives_a_look_at_another_chat() {
     type_text(&mut rt, "！");
     press(&mut rt, &format!("{COMMENTS}-0:remove"));
     assert!(chips(&rt).is_empty() && element(&rt, TURN_COMMENT_KEY).is_none());
+}
+
+/// The engine ends before it was asked what the turn changed: what the turn before changed is not said of this one.
+#[test]
+fn the_changes_of_a_turn_are_read_from_the_next_engine_when_the_first_one_ended_before() {
+    let world = World::new("review-engine-ended");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    let session = reviewed(&world, &mut rt, "acct_review_ended");
+    send(&world, &mut rt, "another change");
+    let clean = Some(Message::WorkspaceTurnClean.key());
+    until(&mut rt, "that nothing changed yet", |rt| says(rt, "workspace/turn-state") == clean);
+    let patch = "--- /dev/null\n+++ b/site/b.txt\n@@ -0,0 +1 @@\n+b\n";
+    world.engine.state().chats.get_mut(&session).unwrap().changed = vec![file("site/b.txt", "added", (1, 0), patch)];
+    world.engine.crash();
+    until(&mut rt, "what this turn changed", |rt| texts(rt) == ["▸ b.txt Added +1"]);
+}
+
+/// The turn goes on between the picture and the press: the comment is not begun on the line that stands there now.
+#[test]
+fn a_comment_is_begun_on_the_line_that_was_pressed_or_on_none() {
+    let world = World::new("review-comment-pressed");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_pressed");
+    let session = send(&world, &mut rt, "change the site");
+    let changes = |line: &str| {
+        let patch = format!("@@ -1,1 +1,2 @@\n one\n+{line}\n");
+        world.engine.state().chats.get_mut(&session).unwrap().changed =
+            vec![file("site/src/main.rs", "modified", (1, 0), &patch)];
+        let read = world.engine.asked(&format!("GET /api/session/{session}/diff"));
+        world.engine.say(&session, line);
+        read
+    };
+    changes("eins");
+    look(&mut rt);
+    until(&mut rt, "the file", |rt| texts(rt) == ["▸ src/main.rs +1"]);
+    press(&mut rt, &part(0, DiffPress::Open));
+    assert_eq!(texts(&rt)[2], "2 + eins");
+
+    let before = changes("zwei");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while world.engine.asked(&format!("GET /api/session/{session}/diff")) == before {
+        assert!(std::time::Instant::now() < deadline, "nobody asked what changed");
+        host.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    host.flush_background();
+    assert_eq!(texts(&rt)[2], "2 + eins", "it is not drawn yet");
+    let (x, y) = rt.find(&way(2, ChangeSide::New)).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    refresh(&mut rt);
+    assert_eq!((texts(&rt)[2].as_str(), value_of(&rt, TURN_COMMENT_KEY)), ("2 + zwei", None));
+    assert_eq!(
+        host.job_error(rt.state.window()),
+        Some(codepuppy_desktop::HostError::OperationRefused(Message::AppItemChanged)),
+    );
+    press(&mut rt, &way(2, ChangeSide::New));
+    fill(&mut rt, TURN_COMMENT_KEY, "warum?");
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"warum?\""), false)]);
+}
+
+/// A file of the open folder and one beside it have the same name below it and in the repository: each is opened and
+/// written about for itself, and the model hears which one is meant.
+#[test]
+fn two_files_with_the_same_name_in_the_folder_and_above_it_stay_apart() {
+    let world = World::new("review-same-name");
+    repository(&world.folder.path, &[("README.md", "top\n"), ("site/README.md", "site\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_same_name");
+    let session = send(&world, &mut rt, "write both");
+    let new = |path: &str, line: &str| {
+        file(path, "added", (1, 0), &format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{line}\n"))
+    };
+    world.engine.state().chats.get_mut(&session).unwrap().changed =
+        vec![new("README.md", "top"), new("site/README.md", "site")];
+    world.engine.end_turn(&session);
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt) == ["▸ README.md Added +1"; 2]);
+    press(&mut rt, &part(1, DiffPress::Open));
+    assert_eq!(texts(&rt), ["▸ README.md Added +1", "▾ README.md Added +1", "1 + site"]);
+    press(&mut rt, &part(0, DiffPress::Open));
+    assert_eq!(texts(&rt), ["▾ README.md Added +1", "1 + top", "▾ README.md Added +1", "1 + site"]);
+    for (row, note) in [(1, "of the top"), (4, "of the site")] {
+        press(&mut rt, &way(row, ChangeSide::New));
+        fill(&mut rt, TURN_COMMENT_KEY, note);
+        press(&mut rt, SAVE);
+    }
+    let shown = ["▾ README.md Added +1", "1 + top", "of the top", "▾ README.md Added +1", "1 + site", "of the site"];
+    assert_eq!(texts(&rt), shown);
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message", |rt| chips(rt).is_empty() && node(rt, "conversation/stop").is_some());
+    let said = posted(&world);
+    let of = |path: &str, line: &str, note: &str| {
+        said.contains(&format!("- {path}:1 (new, add)\n  > {line}\n")) && said.contains(&format!("note: {note}\n"))
+    };
+    assert!(of("../README.md", "top", "of the top") && of("README.md", "site", "of the site"), "{said}");
+}
+
+/// The next turn does not have the line the user writes about: what they write stays on the page with the keyboard,
+/// and is saved like any other.
+#[test]
+fn what_is_typed_stays_on_the_page_when_the_changes_do_not_have_its_line_any_more() {
+    let world = World::new("review-comment-line-gone");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_line_gone");
+    let session = send(&world, &mut rt, "change the site");
+    let changes = |files: Vec<Value>| {
+        world.engine.state().chats.get_mut(&session).unwrap().changed = files;
+        world.engine.say(&session, "done");
+    };
+    changes(changed());
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt) == FILES);
+    press(&mut rt, &part(0, DiffPress::Open));
+    press(&mut rt, &way(4, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "还没");
+
+    // The turn takes the change of that file back.
+    changes(changed()[1..].to_vec());
+    until(&mut rt, "the others", |rt| texts(rt) == FILES[1..]);
+    let field = |rt: &Runtime<WindowShell>| (value_of(rt, TURN_COMMENT_KEY), focused(rt));
+    assert_eq!(field(&rt), (Some(String::from("还没")), Some(TURN_COMMENT_KEY.to_owned())));
+    assert!(out_of_view(&rt, &[TURN_COMMENT_KEY, SAVE]).is_empty());
+    type_text(&mut rt, "写完");
+
+    // The next one changed nothing so far.
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+    send(&world, &mut rt, "go on");
+    let clean = Some(Message::WorkspaceTurnClean.key());
+    until(&mut rt, "that nothing changed yet", |rt| says(rt, "workspace/turn-state") == clean);
+    assert_eq!(value_of(&rt, TURN_COMMENT_KEY).as_deref(), Some("还没写完"));
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"还没写完\""), true)]);
+    assert_eq!(value_of(&rt, TURN_COMMENT_KEY), None);
+}
+
+/// The same on a long page that is scrolled to the comment: the field is still before the eyes of who types.
+#[test]
+fn what_is_typed_stays_in_view_on_a_long_page_when_its_line_goes() {
+    let world = World::new("review-comment-long-page");
+    let text: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n"), ("site/new.md", &text)]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_long_page");
+    let session = send(&world, &mut rt, "change the site");
+    let added: String = text.lines().map(|line| format!("+{line}\n")).collect();
+    let long = format!("--- /dev/null\n+++ b/site/new.md\n@@ -0,0 +1,200 @@\n{added}");
+    let files = [file("site/new.md", "added", (200, 0), &long), changed().remove(0)];
+    let changes = |files: &[Value]| {
+        world.engine.state().chats.get_mut(&session).unwrap().changed = files.to_vec();
+        world.engine.say(&session, "done");
+    };
+    changes(&files);
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt).len() == 2);
+    press(&mut rt, &part(1, DiffPress::Open));
+    press(&mut rt, &way(5, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "还没");
+    press(&mut rt, &part(0, DiffPress::Open));
+    wheel_to(&mut rt, TURN_COMMENT_KEY, -400.0);
+    press(&mut rt, TURN_COMMENT_KEY);
+    until(&mut rt, "the field again", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+
+    changes(&files[..1]);
+    until(&mut rt, "the field before all else", |rt| {
+        let before = element(rt, "workspace/turn-head")
+            .is_some_and(|head| element(rt, TURN_COMMENT_KEY).is_some_and(|field| field.rect[1] < head.rect[1]));
+        before && out_of_view(rt, &[TURN_COMMENT_KEY]).is_empty()
+    });
+    assert_eq!(
+        (value_of(&rt, TURN_COMMENT_KEY).as_deref(), focused(&rt).as_deref()),
+        (Some("还没"), Some(TURN_COMMENT_KEY))
+    );
+}
+
+/// What is typed in the field keyed `key`; `None` when there is none.
+fn value_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    element(rt, key).map(|_| value(rt, key))
 }
 
 /// A comment goes with a message while the user changes it: what they type stays to be saved, as a new one.

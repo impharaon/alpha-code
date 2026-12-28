@@ -5,7 +5,7 @@ use rune::{El, Icon, ScrollSpec, TxHandler, col, el, row};
 
 use super::super::changes::counts;
 use super::super::code::copy_button;
-use super::super::draw::{Draw, around, dot, outlined, ringed};
+use super::super::draw::{Draw, around, dot, outlined, ringed, wrapping_row};
 use super::super::layout::{TextSize, Weight};
 use super::super::markdown::Markdown;
 use super::super::{
@@ -72,6 +72,8 @@ impl QuestionCall {
     /// The line that says what was called, which opens to what was made of it if it `opens`.
     fn drawn(&self, draw: &Draw<'_>, key: &str, opens: bool, is_open: bool) -> El {
         let palette = draw.palette();
+        // What has no room on one line at a large size of text goes on in the next.
+        let is_large = draw.theme.typography.body > 20.0;
         let (ink, ground) = match self.look {
             CallLook::Command => (palette.accent, palette.accent_subtle),
             CallLook::Skill => (palette.orange, palette.orange_subtle),
@@ -99,14 +101,14 @@ impl QuestionCall {
         let more = opens.then(|| {
             let words = draw.say(&Message::ConversationSeePrompt.into());
             heard = format!("{heard}, {words}");
-            let words = draw.line(words, TextSize::Micro, Weight::Regular, palette.text_muted).shrink_by(0.0);
-            row().items_center().shrink_by(0.0).gap(3.0).ml(2.0).child(words).child(arrow(
-                is_open,
-                11.0,
-                palette.text_muted,
-            ))
+            let words = draw.line(words, TextSize::Micro, Weight::Regular, palette.text_muted);
+            let words = if is_large { words } else { words.shrink_by(0.0) };
+            let more = row().items_center().gap(3.0);
+            let more = if is_large { more.max_w_full() } else { more.shrink_by(0.0) };
+            more.ml(2.0).child(words).child(arrow(is_open, 11.0, palette.text_muted))
         });
-        let chip = row().key(key).label(heard).max_w_frac(WIDEST).items_center().gap(8.0).pl(8.0).pr(12.0).py(7.0);
+        let chip = if is_large { wrapping_row() } else { row().items_center() };
+        let chip = chip.key(key).label(heard).max_w_frac(WIDEST).gap(8.0).pl(8.0).pr(12.0).py(7.0);
         let chip =
             chip.radius(radius::FULL).fill(palette.raised_background.color()).border(1.0, palette.border.color());
         let chip = chip.child(sign.a11y_hidden()).child(label).child(name.a11y_hidden()).children(said).children(more);

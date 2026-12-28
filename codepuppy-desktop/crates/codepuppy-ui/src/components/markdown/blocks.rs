@@ -12,14 +12,17 @@ use rune_markdown::Alignment;
 
 use super::chart::Chart;
 use super::data::Data;
+use super::formula::{Set, image};
 use super::frame::Frame;
 use super::measures::{Heading, Measures, Room};
 use super::parse::{Block, Callout, Link, Look, Words};
 use super::pictures::{Drawn, Pictures};
 use super::reason::Reason;
-use super::{WIDEST, link_key};
+use super::times::TIME_SIDE;
+use super::{LETTERS, WIDEST, link_key};
 use crate::components::code::{code_block, code_in_file};
 use crate::components::draw::{Draw, empty_cell, outlined, ringed};
+use crate::components::drawings::Drawing;
 use crate::components::notice::tone_icon;
 use crate::components::{InlineNotice, Part};
 use crate::i18n::Message;
@@ -30,10 +33,6 @@ use crate::tokens::{focus, radius};
 
 /// How far before the words of an item its bullet begins, and how wide that is, in sizes of the text.
 const BULLET: [f32; 2] = [16.0 / 14.0, 5.0 / 14.0];
-
-/// The letters of the released client (`codepuppy-ui/base.css`): digits of one width, straight sixes and
-/// nines, and the slanted comma of PingFang.
-const LETTERS: &str = "'tnum' 1, 'ss01' 1, 'cv01' 1";
 
 /// The line of an answer, in sizes of its text.
 pub(super) const LINE: f32 = 1.7;
@@ -66,8 +65,10 @@ pub(super) struct Page<'a> {
     /// The name the text sends under, and what is added to the numbers it sends.
     pub list: &'static str,
     pub first: usize,
-    /// The pictures, if the page loads any.
+    /// The pictures, if they are shown.
     pub pictures: Option<Pictures<'a>>,
+    /// Whether its times can be pressed.
+    pub has_times: bool,
     measures: &'static Measures,
     /// How the words look; in a quote and a note they look different.
     prose: Cell<Prose>,
@@ -75,6 +76,8 @@ pub(super) struct Page<'a> {
     press: LinkHandler,
     /// What copying puts before the next words: the mark of the item they begin.
     mark: RefCell<String>,
+    /// The formulas, diagrams and pictures that were asked for since somebody took them.
+    pub asked: RefCell<Vec<Drawing>>,
 }
 
 /// The number before the words of an item.
@@ -88,17 +91,23 @@ impl<'a> Page<'a> {
         (key, list, first): (&'a str, &'static str, usize),
         measures: &'static Measures,
         press: LinkHandler,
-        pictures: Option<Pictures<'a>>,
+        (pictures, has_times): (Option<Pictures<'a>>, bool),
     ) -> Page<'a> {
         let palette = draw.palette();
         let em = (measures.size)(&draw.theme.typography);
         let ink = if measures.is_quiet { palette.text_secondary } else { palette.text_primary };
         let prose = Cell::new(Prose { em, line: em * measures.line, ink });
-        Page { draw, key, list, first, pictures, measures, prose, press, mark: RefCell::default() }
+        let (mark, asked) = Default::default();
+        Page { draw, key, list, first, pictures, has_times, measures, prose, press, mark, asked }
     }
 
-    fn em(&self) -> f32 {
+    pub fn em(&self) -> f32 {
         self.prose.get().em
+    }
+
+    /// The colour of the words.
+    pub fn ink(&self) -> Swatch {
+        self.prose.get().ink
     }
 
     /// The height of a line of the text.
@@ -124,8 +133,8 @@ impl<'a> Page<'a> {
     pub fn room(&self, block: &Block, depth: usize) -> (f32, f32) {
         let measures = self.measures;
         match block {
-            Block::Line(_) => (0.0, 0.0),
-            Block::Paragraph(_) => self.points(measures.paragraph),
+            Block::Line(_) | Block::Formula { .. } => (0.0, 0.0),
+            Block::Paragraph(_) | Block::Parted(_) => self.points(measures.paragraph),
             Block::Heading(level, _) => self.points(self.heading(*level).room),
             Block::Quote(blocks) if !measures.has_bars => {
                 self.room_with(self.points(measures.quote), blocks, blocks, depth)
@@ -167,6 +176,13 @@ impl<'a> Page<'a> {
         match block {
             Block::Line(words) => self.words(Some(key), words, prose).copy_breaks(1, 1),
             Block::Paragraph(words) => self.words(Some(key), words, prose).copy_breaks(2, 2),
+            Block::Parted(blocks) => self.column(key, blocks, depth),
+            Block::Formula { source, tex } => self.formula_apart(key, source, tex, |reason| {
+                let words = Words { text: source.replace('\n', " "), ..Words::default() };
+                let place = 0..words.text.len();
+                let broken = reason.map(|_| place).into_iter().collect();
+                self.words_with(Some(key), &words, prose, &Set { broken, ..Set::default() }).copy_breaks(1, 1)
+            }),
             Block::Heading(level, words) => self.headline(key, *level, words),
             Block::Quote(blocks) if self.measures.has_bars => {
                 let prose = Prose { ink: palette.text_secondary, ..self.prose.get() };
@@ -227,7 +243,7 @@ impl<'a> Page<'a> {
     }
 
     /// What cannot be drawn is there as it was written, and under it `what` that means, and why.
-    fn broken(&self, key: &str, source: &str, what: Message, reason: &Reason) -> El {
+    pub(super) fn broken(&self, key: &str, source: &str, what: Message, reason: &Reason) -> El {
         let reason = InlineNotice::new(format!("{key}:why"), Tone::Warning, reason.said(self.draw.catalog));
         let reason = reason.title(what).draw(self.draw);
         col().w_full().gap(8.0).child(code_block(self.draw, key, source, "", None)).child(reason)
@@ -305,6 +321,7 @@ impl<'a> Page<'a> {
                 Look::Struck => {}
             }
         }
+        spans.extend(self.times(words).iter().map(|time| self.time_span(time)));
         (spans, families)
     }
 
@@ -312,6 +329,24 @@ impl<'a> Page<'a> {
     /// picture is no wider than what `key` was laid out as; without a key they are in a cell, which is as wide
     /// as they are.
     fn words(&self, key: Option<&str>, words: &Words, style: TextStyle) -> El {
+        let set = self.formulas(words, self.room_of(key));
+        self.words_with(key, words, style, &set)
+    }
+
+    /// How wide what `key` was laid out as is, as far as somebody knows.
+    fn room_of(&self, key: Option<&str>) -> Option<f32> {
+        let known = key.map(|key| self.draw.memory.width_of(key));
+        known.map(|width| if width > 0.0 { width } else { WIDEST })
+    }
+
+    /// [`Self::words`] with their formulas as `set` has them.
+    fn words_with(&self, key: Option<&str>, words: &Words, style: TextStyle, set: &Set) -> El {
+        // One with a mistake is there as it was written, as code is.
+        let marked = (!set.broken.is_empty()).then(|| {
+            let broken = set.broken.iter().map(|place| (place.clone(), Look::Code));
+            Words { looks: words.looks.iter().cloned().chain(broken).collect(), ..words.clone() }
+        });
+        let words = marked.as_ref().unwrap_or(words);
         let palette = self.draw.palette();
         let accent = palette.accent.color();
         let (mut spans, families) = self.looks(words, style.size);
@@ -322,11 +357,16 @@ impl<'a> Page<'a> {
 
         let drawn = rich(&*words.text, spans).font(style).color(self.prose.get().ink.color());
         let drawn = drawn.wrap_anywhere().selectable(true).copy_prefix(self.mark.take()).span_styles(families);
-        let drawn = drawn.span_boxes(of(Look::Code).map(|place| (place, ground)));
+        let times = self.times(words);
+        let boxes = times.iter().map(|time| (time.place.clone(), self.time_box()));
+        let drawn = drawn.span_boxes(of(Look::Code).map(|place| (place, ground)).chain(boxes));
         let mut drawn = drawn.strikes(of(Look::Struck).map(|place| (place.start, place.end, None)));
-        if !words.links.is_empty() {
+        if !(words.links.is_empty() && times.is_empty()) {
             let ring = LinkPaint::new().ring(palette.focus_ring.color(), focus::WIDTH);
             drawn = drawn.on_link_handler(self.press.clone());
+            for time in times {
+                drawn = drawn.link(self.time_link(time, ring));
+            }
             for link in words.links.iter().filter(|link| !link.place.is_empty()) {
                 let line = TextDecoration::underline(link.place.clone()).color(accent);
                 let key = link_key(self.key, link.number);
@@ -334,16 +374,27 @@ impl<'a> Page<'a> {
                 drawn = drawn.text_decoration(line).link(link);
             }
         }
+        let warning = palette.tone(Tone::Warning).foreground.color();
+        for place in &set.broken {
+            drawn = drawn.text_decoration(TextDecoration::underline(place.clone()).wavy().color(warning).offset(3.0));
+        }
+        for (place, formula) in &set.drawn {
+            drawn = drawn.inline_image(place.clone(), image(formula, &words.text[place.clone()]));
+        }
         if !words.images.is_empty() {
             drawn = self.with_images(key, words, style, drawn);
         }
-        drawn
+        match key {
+            Some(key) if !(words.images.is_empty() && words.formulas.is_empty()) => {
+                self.draw.measured(key, drawn.w_full())
+            }
+            _ => drawn,
+        }
     }
 
     /// `drawn`, the letters of `words`, with the pictures between them.
     fn with_images(&self, key: Option<&str>, words: &Words, style: TextStyle, mut drawn: El) -> El {
-        let known = key.map(|key| self.draw.memory.width_of(key));
-        let room = known.map(|width| if width > 0.0 { width } else { WIDEST });
+        let room = self.room_of(key);
         let mut last = None;
         for image in &words.images {
             let Some(Drawn { size: [width, height], align, el }) = self.picture(image, style, room) else { continue };
@@ -367,10 +418,7 @@ impl<'a> Page<'a> {
             };
             drawn = drawn.inline(image.at, InlineBox::new(width, height).align(align), el);
         }
-        match key {
-            Some(key) => self.draw.measured(key, drawn.w_full()),
-            None => drawn,
-        }
+        drawn
     }
 
     // ── lists ───────────────────────────────────────────────────────────────────────────
@@ -444,20 +492,27 @@ impl<'a> Page<'a> {
             let (spans, families) = self.looks(words, style.size);
             content_widths_styled(&words.text, &spans, &families, style, RichLayoutOptions::default())
         };
-        let (mut least, mut most) = widths(words);
+        // A formula is as wide as its picture, and not as its source.
+        let set = self.formulas(words, None);
+        let ends = set.drawn.iter().map(|(place, _)| place.start).chain([words.text.len()]);
+        let starts = [0].into_iter().chain(set.drawn.iter().map(|(place, _)| place.end));
+        let pieces = starts.zip(ends).map(|(start, end)| widths(&words.piece(start..end)));
+        let formulas = set.drawn.iter().map(|(_, formula)| (formula.width, formula.width));
+        let sum = |sum: (f32, f32), piece: (f32, f32)| (sum.0.max(piece.0), sum.1 + piece.1);
+        let (mut least, mut most) = pieces.chain(formulas).fold((0.0, 0.0), sum);
         let pictures = words.images.iter().filter_map(|image| self.picture(image, self.cell_style(is_head), None));
         for [width, _] in pictures.map(|picture| picture.size) {
             least = least.max(width);
             most += width;
         }
-        for (place, _) in words.looks.iter().filter(|(_, look)| *look == Look::Code) {
-            let looks = vec![(0..place.len(), Look::Code)];
-            let code = Words { text: words.text[place.clone()].to_owned(), looks, ..Words::default() };
-            let (narrow, wide) = widths(&code);
+        let code = words.looks.iter().filter(|(_, look)| *look == Look::Code).map(|(place, _)| (place, CODE_SIDE));
+        let times = self.times(words).iter().map(|time| (&time.place, TIME_SIDE));
+        for (place, side) in code.chain(times) {
+            let (narrow, wide) = widths(&words.piece(place.clone()));
             // Where code goes on in the next line it has room at one side only.
             let sides = if narrow < wide { 1.0 } else { 2.0 };
-            least = least.max(narrow + sides * CODE_SIDE);
-            most += 2.0 * CODE_SIDE;
+            least = least.max(narrow + sides * side);
+            most += 2.0 * side;
         }
         let least = if is_head && self.measures.is_table_wide { most } else { least };
         [least, most].map(|width| ((width + 2.0 * self.measures.cell[0]) * 2.0).ceil() / 2.0)

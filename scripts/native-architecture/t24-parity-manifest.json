@@ -277,6 +277,11 @@
         "codepuppy-desktop/features/conversation/src/tests.rs::what_a_turn_did_stands_behind_one_line_over_its_answer",
         "codepuppy-desktop/tests/integration/native_files.rs::a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_else",
         "codepuppy-desktop/crates/codepuppy-ui/src/components/tests/markdown.rs::the_button_of_code_copies_it_and_says_so_for_a_moment",
+        "codepuppy-desktop/tests/scenarios/answers.rs::formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch",
+        "codepuppy-desktop/tests/scenarios/answers.rs::the_numbers_of_a_chart_and_a_table_are_in_the_file_the_user_names",
+        "codepuppy-desktop/tests/scenarios/answers.rs::a_chart_is_made_larger_copied_as_it_was_written_and_opened_by_itself",
+        "codepuppy-desktop/tests/scenarios/answers.rs::a_picture_is_shown_copied_and_saved_as_it_came_and_one_that_does_not_come_says_so",
+        "codepuppy-desktop/tests/scenarios/answers.rs::a_time_in_an_answer_plays_the_recording_in_the_preview_from_there",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::an_old_message_is_edited_and_sent_again",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_chat_says_what_was_called_and_opens_to_what_was_made_of_it",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_that_was_stopped_goes_on_with_a_press",
@@ -294,8 +299,8 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。用斜杠命令、技能和连接器提示词发出的消息写明叫了什么、说了什么，点开才看展开后的提示词；每个对话记最近 16 条，更早的、在别的电脑上发的和分叉出来的按原文显示，交给子任务做的命令没有自己的消息。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项；编辑一条命令时，放回输入框的是当初写的命令，不是展开后的提示词。",
-      "absentInNative": ["DiagramFrame"]
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、流程图、图表和提示框都画出来：流程图和图表能放大、复制、在预览里单独打开，图表和数据表能存成文件；写错的留着原文并说明错在哪。网页图片直接显示，能复制和另存。预览里开着录音时，按一下回答里的时间点就从那里放。还没有的：助手交回的图片在回答里只有名字，没有缩略图，也点不开，云端产物没有自己的一行；AVIF、SVG 图片只显示说明文字，GIF 只显示第一张、不会动；Windows 上公式和流程图显示原文。用斜杠命令、技能和连接器提示词发出的消息写明叫了什么、说了什么，点开才看展开后的提示词；每个对话记最近 16 条，更早的、在别的电脑上发的和分叉出来的按原文显示，交给子任务做的命令没有自己的消息。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项；编辑一条命令时，放回输入框的是当初写的命令，不是展开后的提示词。",
+      "absentInNative": ["TimelineMediaRow"]
     },
     {
       "id": "overlay.settings",

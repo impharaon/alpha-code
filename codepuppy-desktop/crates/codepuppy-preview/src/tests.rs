@@ -799,6 +799,83 @@ fn a_recording_is_over_once_its_page_is_left_and_there_again_on_the_way_back() {
     assert!(service.apply(page(true), &adapter).unwrap().effects.is_empty(), "nothing is read again");
 }
 
+/// A time is told to the view once, and not before there is something to play. Whoever goes on to something else is not
+/// played to later.
+#[test]
+fn a_time_waits_until_the_recording_is_there_and_goes_with_it() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(PageFormat::all().collect());
+    let bytes = b"\0\0\0\x18ftypmp42";
+    let film = artifact("job_1", "art_job_1_0_eeeeeeee");
+    let chunks = serve_artifact(&adapter, &film, "demo.mp4", bytes, 1);
+    let page = |shown| Command::ShowPage { window: WINDOW, shown };
+    let press = |seconds| Command::PlayFrom { window: WINDOW, seconds };
+    let laid_out =
+        |is_drawn| Command::LayoutEnded { window: WINDOW, source_digest: Sha256Digest::hash_bytes(bytes), is_drawn };
+    let played = |outcome: Outcome| {
+        let told = outcome.effects.into_iter().filter_map(|effect| match effect {
+            Effect::PlayFrom { window: WINDOW, seconds } => Some(seconds),
+            _ => None,
+        });
+        told.collect::<Vec<_>>()
+    };
+    let none = Vec::<u32>::new();
+    assert!(!service.has_recording(WINDOW));
+    assert_eq!(played(service.apply(press(5), &adapter).unwrap()), none, "nothing is open");
+
+    // It is pressed while all of it is still on its way, once more, and then again where it was.
+    let opened = open(&mut service, &adapter, film.clone());
+    assert!(service.has_recording(WINDOW));
+    assert_eq!(played(service.apply(press(5), &adapter).unwrap()), none);
+    assert_eq!(played(deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks)), none);
+    assert_eq!(played(service.apply(press(750), &adapter).unwrap()), none);
+    assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), [750], "the last one counts");
+    assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), none, "it is told once");
+    assert_eq!(played(service.apply(press(750), &adapter).unwrap()), [750]);
+
+    // On the way back it is read again first.
+    service.apply(page(false), &adapter).unwrap();
+    assert!(service.has_recording(WINDOW), "a press goes back to it");
+    assert_eq!(played(service.apply(press(9), &adapter).unwrap()), none);
+    let back = service.apply(page(true), &adapter).unwrap();
+    deliver(&mut service, &adapter, fetch_of(&back).0, &chunks);
+    assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), [9]);
+
+    // Left before it was there, or another file by then: nothing begins to play by itself.
+    for left in [true, false] {
+        service.apply(page(false), &adapter).unwrap();
+        let back = service.apply(page(true), &adapter).unwrap();
+        service.apply(press(20), &adapter).unwrap();
+        let mut read = fetch_of(&back).0;
+        if left {
+            // What is on its way goes on: there is no other read.
+            service.apply(page(false), &adapter).unwrap();
+            service.apply(page(true), &adapter).unwrap();
+        } else {
+            deliver(&mut service, &adapter, read, &chunks);
+            read = fetch_of(&open(&mut service, &adapter, film.clone())).0;
+        }
+        deliver(&mut service, &adapter, read, &chunks);
+        assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), none, "left: {left}");
+    }
+
+    // One the system cannot play has no place to go to.
+    service.apply(page(false), &adapter).unwrap();
+    let back = service.apply(page(true), &adapter).unwrap();
+    service.apply(press(20), &adapter).unwrap();
+    deliver(&mut service, &adapter, fetch_of(&back).0, &chunks);
+    assert_eq!(played(service.apply(laid_out(false), &adapter).unwrap()), none);
+    assert!(!service.has_recording(WINDOW));
+    // Neither has a picture that moves, which has the same view.
+    let bytes = b"GIF89a\x01\0\x01\0\x80\0\0";
+    let picture = artifact("job_1", "art_job_1_0_ffffffff");
+    let chunks = serve_artifact(&adapter, &picture, "spin.gif", bytes, 1);
+    let opened = open(&mut service, &adapter, picture);
+    deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks);
+    assert!(!service.has_recording(WINDOW));
+}
+
 #[test]
 fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
     let adapter = Adapter::default();

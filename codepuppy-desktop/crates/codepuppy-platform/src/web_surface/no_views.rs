@@ -18,6 +18,14 @@ pub(super) fn lays_out() -> bool {
     false
 }
 
+pub(super) fn draws_formulas() -> bool {
+    false
+}
+
+pub(super) fn runs() -> bool {
+    false
+}
+
 pub(super) fn give(_order: Order) {}
 
 pub(super) fn host(_handle: WebSurfaceHandle, _container: &dyn HasWindowHandle) {}

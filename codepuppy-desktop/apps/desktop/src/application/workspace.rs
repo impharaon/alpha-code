@@ -15,8 +15,8 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::pty::{PtySessionSpec, interactive_shell};
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
 use codepuppy_platform::{
-    NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize, WebSurfaceError,
-    directory_identity,
+    DrawingDesk, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize,
+    WebSurfaceError, directory_identity,
 };
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
@@ -122,6 +122,9 @@ struct PreviewScope {
     slides: Option<Arc<dyn codepuppy_preview::SlidesPort>>,
     /// Asks the connectors for what they show in them.
     apps: Option<Arc<dyn ConnectorAppsPort>>,
+    /// Has the formulas and diagrams of answers drawn and their pictures loaded, here and in the chats; `None` leaves
+    /// their source.
+    drawings: Option<Arc<DrawingDesk>>,
     /// Whether any pane had a native view when `views` was last brought up to date.
     had_views: bool,
 }
@@ -142,6 +145,7 @@ pub(super) struct WorkspaceStart {
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
     pub(super) slides: Option<Arc<dyn codepuppy_preview::SlidesPort>>,
     pub(super) apps: Option<Arc<dyn ConnectorAppsPort>>,
+    pub(super) drawings: Option<Arc<DrawingDesk>>,
 }
 
 /// The window-local choices of the workspace page.
@@ -262,6 +266,8 @@ pub trait PreviewViewsPort: Send + Sync {
     fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
     /// Has the view of `window`, if it has one, drawn in `container`. Called on the thread that draws.
     fn draw_in(&self, window: WindowId, container: &dyn ViewContainer);
+    /// Plays the recording the view of `window` has laid out from `seconds` on.
+    fn play_from(&self, _window: WindowId, _seconds: u32) {}
 }
 
 /// The window shows no file that it could edit, or not any more.
@@ -363,6 +369,7 @@ impl WorkspaceScope {
             views,
             slides,
             apps,
+            drawings,
         } = parts;
         let mut previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
         if let Some(views) = &views {
@@ -392,6 +399,7 @@ impl WorkspaceScope {
                 views,
                 slides,
                 apps,
+                drawings,
                 had_views: false,
             },
             answers: answers::AnswerBlocks::default(),
@@ -434,6 +442,16 @@ impl WorkspaceScope {
     /// What shows web pages and applications in the previews.
     pub(super) const fn preview_views(&self) -> Option<&Arc<dyn PreviewViewsPort>> {
         self.previews.views.as_ref()
+    }
+
+    /// Who has the formulas and diagrams of answers drawn, and their pictures loaded.
+    pub(super) const fn drawings(&self) -> Option<&Arc<DrawingDesk>> {
+        self.previews.drawings.as_ref()
+    }
+
+    /// Whether `window` has a recording open that can be played from a time.
+    pub(super) fn has_recording(&self, window: WindowId) -> bool {
+        self.previews.service.has_recording(window)
     }
 
     /// What the preview pane of `window` shows.
@@ -1045,6 +1063,9 @@ impl HostCore {
                     if self.decode_picture(job.clone()).is_err() {
                         failed.push(picture_of(job, None));
                     }
+                }
+                (codepuppy_preview::Effect::PlayFrom { window, seconds }, _) => {
+                    self.workspace.previews.views.iter().for_each(|views| views.play_from(*window, *seconds));
                 }
                 (codepuppy_preview::Effect::DrawSlides(job), _) => {
                     if self.draw_slides(job.clone()).is_err() {
@@ -1849,6 +1870,11 @@ impl HostCore {
     pub(super) fn show_preview(&mut self, window: WindowId, resource: PreviewResourceRef) -> Result<(), HostError> {
         let resource = self.own_view(window, resource);
         self.preview(codepuppy_preview::Command::Open { window, resource })?;
+        self.show_preview_page(window)
+    }
+
+    /// Goes to the page of the rail that shows what the preview of `window` is on.
+    fn show_preview_page(&mut self, window: WindowId) -> Result<(), HostError> {
         self.own::<WorkspaceScope>().view(window)?.tab = WorkspaceTab::Preview;
         self.follow_region(window);
         Ok(())
@@ -2323,6 +2349,7 @@ impl DesktopHost {
                 core.own::<WorkspaceScope>().view(window)?.source_of = shown;
             }
             WorkspaceAction::OpenLink(link) => core.follow_link_of_file(window, &link)?,
+            WorkspaceAction::SaveTable { text, number } => core.save_answer_table(window, &text, number)?,
         }
         core.kernel.redraw();
         Ok(())

@@ -35,6 +35,8 @@ pub(crate) struct Course {
     pub(crate) is_cut_off: bool,
     /// Whether it broke off, which its notice says.
     pub(crate) has_failed: bool,
+    /// Whether the times in what it says lead somewhere.
+    pub(crate) has_recording: bool,
     pub(crate) time: TimeView,
 }
 
@@ -522,8 +524,8 @@ fn said(words: &ChoiceLabel, catalog: &I18nCatalog) -> String {
 }
 
 /// What is said in passing: it stands back behind the answer.
-fn aside(row: &TimelineRowView, text: &str) -> Markdown {
-    written(row, text).quiet()
+fn aside(row: &TimelineRowView, text: &str, has_recording: bool) -> Markdown {
+    written(row, text, has_recording).quiet()
 }
 
 /// What the turn does now.
@@ -573,7 +575,7 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
 /// The line over the steps `rows` with the steps behind it, keyed `key`, and what still goes on in the background after
 /// them, which nobody has to open anything for. Nothing when a turn that is over took none.
 pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Vec<Node> {
-    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time, .. } = course;
+    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, has_recording, time, .. } = course;
     let steps = together(rows);
     if steps.is_empty() && !goes_on {
         return Vec::new();
@@ -614,7 +616,7 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
                 [one] => call(*one, catalog).since(since(&one.1.time)).into(),
                 several => calls(several, several[0], catalog).into(),
             },
-            Step::Said(row, text) => aside(row, text).into(),
+            Step::Said(row, text) => aside(row, text, has_recording).into(),
         }
     });
     let line = TurnSteps::new(key, words).failed(missed).answering(is_answering).steps(lines.collect());

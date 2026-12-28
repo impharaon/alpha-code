@@ -87,6 +87,8 @@ struct Pane {
     zoom: PageZoom,
     /// The document its view has laid out.
     laid_out: Option<Sha256Digest>,
+    /// From which second its recording is to be played once that is done.
+    starts_at: Option<u32>,
     /// Its window is on another page.
     is_left: bool,
 }
@@ -132,6 +134,24 @@ impl Pane {
         };
         let format = self.web().and_then(|(_, target)| of_document(target));
         self.is_left && matches!(format, Some(PageFormat::Media(_)))
+    }
+
+    /// Whether it is on a recording or a film that is played there, or is on its way.
+    fn has_recording(&self) -> bool {
+        matches!(
+            &self.status,
+            PreviewStatus::Loading { kind: ContentKind::Recording { .. }, .. }
+                | PreviewStatus::Ready(ReadyPreview { kind: ContentKind::Recording { .. }, .. })
+        )
+    }
+
+    /// From which second its view is to play what it has laid out. Told once.
+    fn due_start(&mut self) -> Option<u32> {
+        if !self.has_recording() {
+            self.starts_at = None;
+        }
+        let is_there = self.layout().is_some_and(|shown| self.laid_out == Some(shown.digest));
+        self.starts_at.take_if(|_| is_there)
     }
 
     /// The document its view lays out or plays, as it stands there or is about to.
@@ -279,6 +299,11 @@ impl PreviewService {
         self.panes.get(&window).map(|pane| !pane.is_left)
     }
 
+    /// Whether `window` is on a recording or a film, so that it can be played from a time.
+    pub fn has_recording(&self, window: WindowId) -> bool {
+        self.panes.get(&window).is_some_and(Pane::has_recording)
+    }
+
     /// Whether the entry of `window` is shown in a native view that is not at `bounds` yet.
     pub fn wants_place(&self, window: WindowId, bounds: NativeBounds) -> bool {
         self.panes.get(&window).is_some_and(|pane| pane.ready_web().is_some())
@@ -331,6 +356,9 @@ impl PreviewService {
                 && let Some(job) = pane.decoding.take()
             {
                 job.cancel.cancel();
+            }
+            if let Some(seconds) = self.panes.get_mut(&window).and_then(Pane::due_start) {
+                out.effects.push(Effect::PlayFrom { window, seconds });
             }
         }
         result.map(|()| out)
@@ -388,6 +416,11 @@ impl PreviewService {
                 }
                 self.placement.zoom(window, zoom);
             }
+            Command::PlayFrom { window, seconds } => {
+                if let Some(pane) = self.panes.get_mut(&window) {
+                    pane.starts_at = Some(seconds);
+                }
+            }
             Command::PictureDecoded { window, request, source_digest, picture } => {
                 if let Some(pane) = self.panes.get_mut(&window)
                     && pane.waits_for_picture(request)
@@ -435,6 +468,7 @@ impl PreviewService {
                 let Some(pane) = self.panes.get_mut(&window) else { return Ok(()) };
                 let is_over = pane.is_stopped();
                 pane.is_left = !shown;
+                pane.starts_at = pane.starts_at.filter(|_| shown);
                 if shown && is_over {
                     pane.laid_out = None;
                     self.reauthorise(window, true, ports, out);
@@ -492,7 +526,7 @@ impl PreviewService {
         self.abort_load(window, out);
         let Some(pane) = self.panes.get_mut(&window) else { return };
         pane.status = PreviewStatus::Empty;
-        pane.laid_out = None;
+        (pane.laid_out, pane.starts_at) = (None, None);
         let Some(resource) = pane.current().cloned() else { return };
         let workspace = pane.workspace.clone();
         let fence = self.fence_for(workspace);

@@ -19,6 +19,7 @@ mod controls;
 mod data;
 mod dock;
 mod fields;
+mod formulas;
 mod markdown;
 mod markdown_file;
 mod overlays;
@@ -28,6 +29,7 @@ mod preview;
 mod ranges;
 mod tabbed;
 mod tables;
+mod times;
 mod trees;
 
 const WINDOW: (f32, f32) = (800.0, 900.0);

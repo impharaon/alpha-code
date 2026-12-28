@@ -76,6 +76,7 @@ macro_rules! places {
 
 pub(crate) mod clock;
 pub(crate) mod draw;
+pub mod drawings;
 pub(crate) mod keys;
 pub(crate) mod memory;
 

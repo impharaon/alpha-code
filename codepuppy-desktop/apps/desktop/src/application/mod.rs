@@ -386,6 +386,7 @@ impl DesktopHost {
             preview_views,
             slides,
             connector_apps,
+            drawings,
             packages,
             packages_source,
             runtime_snapshot,
@@ -507,6 +508,7 @@ impl DesktopHost {
             views: preview_views,
             slides,
             apps: connector_apps,
+            drawings,
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),

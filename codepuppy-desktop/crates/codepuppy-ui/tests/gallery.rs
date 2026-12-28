@@ -11,7 +11,7 @@ use codepuppy_ui::{
     DesktopTheme, I18nCatalog, Locale, NativeSlots, Node, RenderContext, ThemeChoice, WindowParts, render_node_in,
 };
 use rune::col;
-use scenes::{Gallery, SCENES};
+use scenes::{Gallery, SCENES, slots};
 
 const WINDOW: (f32, f32) = (760.0, 900.0);
 
@@ -34,7 +34,7 @@ fn view(window: &Window, cx: &mut Cx<Window>) -> El {
 }
 
 fn drawn(scene: &'static str, locale: Locale, font_size: u32) -> Runtime<Window> {
-    let window = Window { gallery: Gallery::new(scene), locale, font_size, slots: NativeSlots::default() };
+    let window = Window { gallery: Gallery::new(scene), locale, font_size, slots: slots() };
     let mut rt = Runtime::new(window, view, WINDOW, Env::new(false, 2.0));
     rt.frame(0.0);
     rt.settle_all();

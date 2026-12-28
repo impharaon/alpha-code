@@ -75,8 +75,10 @@ pub(crate) enum SystemAsk {
     TaskFolder(TaskKey),
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
-    /// The user says where a file called `name` goes, and it holds `text`.
-    SaveText { name: String, text: String },
+    /// The user says where a file called `name` goes, and it holds `text`. `failed` is said when it is not there.
+    SaveText { name: String, text: String, failed: Message },
+    /// The user says where the picture at `address` goes, which is called `name` to begin with.
+    SavePicture { name: String, address: String },
     /// The user says where `wanted` goes, beginning in `directory` and called `name` unless they say otherwise.
     Place { wanted: Placed, title: String, directory: PathBuf, name: String },
     /// The application quits.
@@ -435,6 +437,9 @@ impl WindowShell {
     pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
         let slots = NativeSlots::default();
         slots.hear_paste(PasteContentHandler::new(window_paste));
+        if let Some(drawings) = host.drawings(window) {
+            slots.draw_with(drawings);
+        }
         WindowShell {
             host,
             window,
@@ -784,6 +789,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     shell.slots.redrawn(cx.unix_ms());
+    shell.slots.set_density(cx.env().scale * shell.host.zoom());
     let width = cx.window_size().0;
     match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {
@@ -991,6 +997,7 @@ impl WindowShell {
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
+            | SystemAsk::SavePicture { .. }
             | SystemAsk::Place { .. }
                 if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
@@ -1010,16 +1017,29 @@ impl WindowShell {
                     shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
                 });
             }
-            SystemAsk::SaveText { name, text } => {
+            SystemAsk::SaveText { name, text, failed } => {
                 self.has_dialog = true;
                 let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
                 tx.save_file(options, move |shell: &mut Self, place, _| {
                     shell.has_dialog = false;
                     match place {
-                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text),
+                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text, failed),
                         // Closed without a place.
                         Ok(None) => {}
-                        Err(_) => shell.host.text_not_saved(shell.window),
+                        Err(_) => shell.host.text_not_saved(shell.window, failed),
+                    }
+                });
+            }
+            SystemAsk::SavePicture { name, address } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    match place {
+                        Ok(Some(place)) => shell.host.save_picture(shell.window, place, address),
+                        // Closed without a place.
+                        Ok(None) => {}
+                        Err(_) => shell.host.text_not_saved(shell.window, Message::AnswerPictureNotSaved),
                     }
                 });
             }
@@ -1098,7 +1118,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         screen.hide_when_due(shell.window);
     }
     shell.slots.go_on(tx);
-    shell.host.is_stale(shell.window)
+    shell.slots.is_stale() | shell.host.is_stale(shell.window)
 }
 
 /// Input method events for the text fields the window draws itself.

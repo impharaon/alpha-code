@@ -26,6 +26,7 @@ mod connector_icon;
 mod connector_view;
 mod content;
 mod convert;
+mod drawing;
 mod image;
 mod integrity;
 mod office;
@@ -37,7 +38,7 @@ mod sheet;
 mod shown;
 mod slides;
 
-pub use answer::{answer_block, answer_language};
+pub use answer::{answer_block, answer_language, picture_ending};
 pub use connector_icon::{ConnectorIcon, GivenIcons};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
@@ -48,6 +49,9 @@ pub use content::{
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
+pub use drawing::{
+    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureWork, Sight,
+};
 pub use image::{
     ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
@@ -265,6 +269,12 @@ pub enum Command {
         window: WindowId,
         zoom: PageZoom,
     },
+    /// The recording or film `window` is on is to be played from there: as soon as its view has laid it out, unless
+    /// the window is on something else by then.
+    PlayFrom {
+        window: WindowId,
+        seconds: u32,
+    },
     /// The pixels of the image `request` was made for, decoded from `source_digest`; `None` when its
     /// bytes are no whole image.
     PictureDecoded {
@@ -346,6 +356,7 @@ impl Command {
             | Self::LayoutEnded { window, .. }
             | Self::SlidesDrawn { window, .. }
             | Self::Zoom { window, .. }
+            | Self::PlayFrom { window, .. }
             | Self::PictureDecoded { window, .. }
             | Self::WorkspaceChanged { window, .. }
             | Self::PlaceNative { window, .. }
@@ -401,6 +412,11 @@ pub enum Effect {
     },
     HideNative {
         window: WindowId,
+    },
+    /// Play what the view of `window` has laid out from there.
+    PlayFrom {
+        window: WindowId,
+        seconds: u32,
     },
 }
 

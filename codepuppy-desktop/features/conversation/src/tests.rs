@@ -10,7 +10,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_ui::components::{
     AnswerFoot, CallLook, CommentCard, Mark, Picture, PictureRoute, QuestionBubble, Status, TurnStep, fold_key,
-    menu_item_key, overlay_layer, popup_key, queued_menu_key,
+    markdown_table, menu_item_key, overlay_layer, popup_key, queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
@@ -1725,6 +1725,61 @@ fn a_block_that_is_a_drawing_opens_by_itself() {
         let open = does(&mut rt, &props, &format!("conversation/item-{part}:body:block1:open"));
         assert_eq!(open, Some(FeatureAction::OpenBlock { info: text("mermaid"), source: text(source) }), "{part}");
     }
+}
+
+/// The rows of a table in the order they are in there.
+#[test]
+fn the_numbers_of_a_chart_and_a_table_are_saved_from_the_answer_they_are_in() {
+    let words = "```chart\n{\"type\":\"bar\",\"title\":\"收支\",\"labels\":[\"一月\",\"二月\"],\
+                 \"series\":[{\"name\":\"收入\",\"values\":[3,-1.5]}]}\n```\n\n\
+                 ```datatable\n{\"columns\":[{\"key\":\"a\",\"label\":\"名\"}],\"rows\":[{\"a\":\"乙\"},{\"a\":\"甲\"}]}\n```";
+    let props = chat(vec![asked("msg_1", "画出来"), said("aside", "好的。"), said("answer", words)]);
+    let mut rt = runtime(&props);
+    let mut saved = |button: &str| {
+        let Some(FeatureAction::SaveTable { text, number }) =
+            does(&mut rt, &props, &format!("conversation/item-answer:body:{button}"))
+        else {
+            return None;
+        };
+        markdown_table(&text, number, &I18nCatalog::new(Locale::ZhCn))
+    };
+    assert_eq!(saved("block0:save"), Some((text("收支.csv"), text("\u{feff}项目,收入\r\n一月,3\r\n二月,-1.5"))));
+    let table = |rows: &str| Some((text("数据表.csv"), format!("\u{feff}名\r\n{rows}")));
+    assert_eq!(saved("block1:export"), table("乙\r\n甲"));
+    assert_eq!(saved("block1:head0"), None);
+    assert_eq!(saved("block1:export"), table("甲\r\n乙"));
+}
+
+/// The menu on a picture sends its place among those of the answer that are loaded. Another answer may stand there by
+/// then.
+#[test]
+fn a_picture_is_saved_from_the_answer_it_is_in() {
+    let words = "![猫](https://a.cn/cat.png) ![明文](http://a.cn/plain.png)\n\n![狗](https://a.cn/dog.png)";
+    let props = chat(vec![asked("msg_1", "找两张图"), said("aside", "好的。"), said("answer", words)]);
+    let pressed = |number: usize| choose(PICTURES, turns::mark(&PartId::new("answer").unwrap()) + number);
+    let wants = |props: &ViewProps| [0, 1, 2].map(|number| intent_action(props, pressed(number)));
+    let saved = |address: &str| Some(FeatureAction::SavePicture(text(address)));
+    assert_eq!(wants(&props), [saved("https://a.cn/cat.png"), saved("https://a.cn/dog.png"), None]);
+    assert_eq!(wants(&chat(vec![asked("msg_9", "别的"), said("other", words)])), [None, None, None]);
+    // The page says of all its pictures where a press on them goes.
+    let row = &props.timeline[2];
+    assert_eq!(turns::written(row, words, false).pictures, Some(PICTURES));
+}
+
+/// A time in what was said is one to press while there is a recording that plays from there, and only then.
+#[test]
+fn a_time_leads_to_the_recording_in_the_preview() {
+    let words = "报价在 [12:30]。";
+    let mut props = chat(vec![asked("msg_1", "哪里说了价格"), said("answer", words)]);
+    let pressed = choose(TIMES, turns::mark(&PartId::new("answer").unwrap()) + 750);
+    let row = props.timeline[1].clone();
+    assert_eq!(intent_action(&props, pressed), None);
+    assert_eq!(turns::written(&row, words, props.has_recording).times, None);
+    props.has_recording = true;
+    assert_eq!(intent_action(&props, pressed), Some(FeatureAction::PlayFrom(750)));
+    assert_eq!(turns::written(&row, words, props.has_recording).times, Some(TIMES));
+    let of_another = choose(TIMES, turns::mark(&PartId::new("gone").unwrap()) + 750);
+    assert_eq!(intent_action(&props, of_another), None);
 }
 
 #[test]

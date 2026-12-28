@@ -1,9 +1,20 @@
-//! The blocks of an answer that are open by themselves in the preview. The history of a pane names them; their
-//! text is kept here, so that one is there again whatever became of the chat it is from.
+//! What an answer shows beside its words. Its blocks can be open by themselves in the preview: the history of a pane
+//! names them, and their text is kept here, so that one is there again whatever became of the chat it is from. Its
+//! numbers and pictures are saved as files.
+
+use std::rc::Rc;
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::picture_name;
+use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
+use codepuppy_ui::components::drawings::Drawings;
+use codepuppy_ui::components::markdown_table;
+use codepuppy_ui::{I18nCatalog, Message};
 
 use super::*;
+use crate::bindings::drawings::WindowDrawings;
+use crate::shell::SystemAsk;
 
 /// The texts, by what the resources say of them.
 #[derive(Default)]
@@ -19,6 +30,35 @@ impl AnswerBlocks {
 }
 
 impl HostCore {
+    /// Has the system ask where the numbers of a table or a chart go: the one in the answer `text` whose button sent
+    /// `number`.
+    pub(in crate::application) fn save_answer_table(
+        &mut self,
+        window: WindowId,
+        text: &str,
+        number: usize,
+    ) -> Result<(), HostError> {
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        if let Some((name, text)) = markdown_table(text, number, &I18nCatalog::new(locale)) {
+            self.windows.ask_system(window, SystemAsk::SaveText { name, text, failed: Message::AnswerTableNotSaved });
+        }
+        Ok(())
+    }
+
+    /// Has the system ask where the file of the picture at `address` goes.
+    pub(in crate::application) fn save_answer_picture(
+        &mut self,
+        window: WindowId,
+        address: String,
+    ) -> Result<(), HostError> {
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        let file = self.workspace.drawings().and_then(|desk| desk.kept(&address));
+        let otherwise = I18nCatalog::new(locale).text(Message::AnswerPicture).to_owned();
+        let name = picture_name(&address, file.as_deref(), &otherwise);
+        self.windows.ask_system(window, SystemAsk::SavePicture { name, address });
+        Ok(())
+    }
+
     /// Opens a block of an answer by itself in the preview of `window`: `source`, with the words `info` after its
     /// fence. One that is open stays where it is.
     pub(in crate::application) fn open_answer_block(
@@ -44,5 +84,45 @@ impl HostCore {
         opened?;
         self.switch_surface(window, Surface::Workspace);
         Ok(())
+    }
+
+    /// Plays the recording in the preview of `window` from `seconds` on, where the user sees it.
+    pub(in crate::application) fn play_from(&mut self, window: WindowId, seconds: u32) -> Result<(), HostError> {
+        self.switch_surface(window, Surface::Workspace);
+        self.show_preview_page(window)?;
+        self.preview(codepuppy_preview::Command::PlayFrom { window, seconds }).map(drop)
+    }
+}
+
+impl DesktopHost {
+    /// Who has the formulas and diagrams of `window` drawn and its pictures loaded; `None` where nobody does, and what
+    /// is written is shown.
+    pub(crate) fn drawings(&self, window: WindowId) -> Option<Rc<dyn Drawings>> {
+        let desk = self.core.borrow().workspace.drawings().cloned()?;
+        Some(Rc::new(WindowDrawings { desk, window }))
+    }
+
+    /// The user said where the picture at `address` goes, in a dialog of `window`. The file is the one that came, whether
+    /// it could be shown or not.
+    pub(crate) fn save_picture(&self, window: WindowId, place: PathBuf, address: String) {
+        let place = CopyPlace::chosen_now(place);
+        let (store, desk) = {
+            let core = self.core.borrow();
+            (core.cloud.file_store(), core.workspace.drawings().cloned())
+        };
+        let save = move || -> Settle<WorkspaceScope> {
+            let file = desk.and_then(|desk| desk.file(&address)).ok_or(Message::AnswerPictureNotLoaded);
+            let saved = file.and_then(|file| {
+                save_bytes_with(&file, &place, Some(store.as_ref())).map_err(|failure| match failure {
+                    SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
+                    _ => Message::AnswerPictureNotSaved,
+                })
+            });
+            Box::new(move |_, _, _| saved.err().map(HostError::OperationRefused))
+        };
+        // The user has the file whoever is signed in by then.
+        let save = Job::on(LaneName::Folder, save).asked_in(window).within(&[]);
+        let queued = self.core.borrow_mut().submit(save);
+        self.record_intent_result(window, queued.map_err(HostError::from));
     }
 }

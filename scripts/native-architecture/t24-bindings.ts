@@ -181,7 +181,7 @@ export const SURFACES: Record<string, Binding> = {
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
     seen: ["conversation/item-", "Markdown", ":steps", "left_files", "called(rt)"],
-    absent: ["DiagramFrame"],
+    absent: ["TimelineMediaRow"],
     says: { gap: "Markdown" },
   },
   "overlay.settings": {

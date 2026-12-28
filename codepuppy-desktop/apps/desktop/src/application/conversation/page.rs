@@ -83,6 +83,7 @@ impl HostCore {
         props.locale = state.summary.locale;
         props.unconfigured = self.settings.configuration_fault(&catalog);
         props.late = self.server.late().map(conversation_binding::late_engine);
+        props.has_recording = self.workspace.has_recording(window);
         let chat = self.draft_key(window).and_then(|key| self.conversation.chat_of(key));
         props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {

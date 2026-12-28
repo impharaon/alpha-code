@@ -31,13 +31,14 @@ use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
 };
 use codepuppy_platform::{
-    BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, Ed25519Verifier, EgressProxyHost,
-    EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
-    MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
-    PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
-    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, ServiceProbe, SignInClient,
-    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier,
-    WebSurfaceError, WebSurfaceHandle, own_executable, packaged_resources,
+    BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, DrawingDesk, DrawingPagePort,
+    Ed25519Verifier, EgressProxyHost, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl,
+    KeyStoreLabel, ManagedWebSurfaceCarrier, MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource,
+    PlatformAccountGateway, PlatformCloudTransport, PlatformCredentialSealer, PlatformModelCatalog,
+    PlatformWebSurfaceBackend, PlatformWorkspaceFs, PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance,
+    SecretSource, ServiceProbe, SignInClient, SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
+    WalletOwner, WebOrigin, WebPictures, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, own_executable,
+    packaged_resources,
 };
 use codepuppy_preview::{PageFormat, PreviewReadPort, SlidesPort, Snapshot};
 use codepuppy_session::EngineControlPort;
@@ -295,6 +296,7 @@ pub struct ProductionPorts {
     pub account_link: Arc<AccountLink>,
     /// The isolated web surfaces, on the storage partitions of this data root.
     pub web_surfaces: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+    pub web_pictures: WebPictures,
     /// Where the wallet sends the user for a page of another website.
     pub browser: Arc<dyn BrowserOpener>,
     pub catalog_feed: Arc<dyn CatalogFeedPort>,
@@ -431,6 +433,9 @@ impl HostEnvironment {
         let heard_by = apps.as_ref().map_or_else(Weak::new, Arc::downgrade);
         let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone(), apps: heard_by };
         ports.web_surfaces.backend().report_to(Arc::new(news));
+        let draws = ports.web_surfaces.backend().draws_formulas();
+        let page = draws.then(|| Arc::clone(&ports.web_surfaces) as Arc<dyn DrawingPagePort>);
+        let drawings = DrawingDesk::new(page, Some(Arc::new(ports.web_pictures)));
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
             clock: ports.clock,
@@ -474,6 +479,7 @@ impl HostEnvironment {
             preview_reader: ports.preview_reader.map(Wired::into_port),
             preview_views: Some(Arc::new(previews)),
             connector_apps: apps.map(|apps| Arc::new(SharedApps(apps)) as Arc<dyn ConnectorAppsPort>),
+            drawings: Some(drawings),
             account_link: Some(ports.account_link),
             runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,
@@ -574,14 +580,28 @@ impl PreviewViewsPort for PaneViews {
             self.carrier.host(view, container).ok();
         }
     }
+
+    fn play_from(&self, window: WindowId, seconds: u32) {
+        self.surfaces.play_from(window, seconds).ok();
+    }
 }
 
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A
 /// package without it shows their text.
 fn office_page(executable: &Path) -> Option<PathBuf> {
-    let runtimes = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes));
-    let page = runtimes.join("engine").join("office-page");
+    let page = packaged_runtimes(executable)?.join("engine").join("office-page");
     page.join("host.html").is_file().then_some(page)
+}
+
+/// The libraries that draw the formulas and diagrams of answers, packaged like that. A package without them shows
+/// their source.
+fn drawing_libraries(executable: &Path) -> Option<PathBuf> {
+    let libraries = packaged_runtimes(executable)?.join("engine").join("drawing-page");
+    libraries.join("mermaid.js").is_file().then_some(libraries)
+}
+
+fn packaged_runtimes(executable: &Path) -> Option<PathBuf> {
+    Some(packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)))
 }
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
@@ -859,6 +879,7 @@ pub fn production_ports(
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
     let services = ServiceProbe::new(Arc::clone(&http));
+    let web_pictures = WebPictures::new(Arc::clone(&http));
     let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
     // The one engine there is, for conversations and automation runs alike, leaves through one proxy.
     let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
@@ -925,6 +946,9 @@ pub fn production_ports(
     if let Some(page) = own_executable().and_then(|own| office_page(&own)) {
         web_views.lay_out_with(page);
     }
+    if let Some(libraries) = own_executable().and_then(|own| drawing_libraries(&own)) {
+        web_views.draw_with(libraries);
+    }
     let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
     ProductionPorts {
         clock,
@@ -933,6 +957,7 @@ pub fn production_ports(
         process_endpoints,
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
+        web_pictures,
         browser,
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link), services }),
         uploads,

@@ -175,6 +175,8 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     ])
     const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
     await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
+    const { buildDrawingPage } = await import("../../packages/ext/scripts/build-drawing-page")
+    await buildDrawingPage(at(dirname(ENGINE_FILES.drawingDiagrams)))
     writeFileSync(at(ENGINE_FILES.migrations), `${JSON.stringify({ ids: await engineMigrations() }, null, 2)}\n`)
     const repaired = signPrograms(input.out, JSON.parse(readFileSync(join(builtEngine, REPAIRED_FILES), "utf8")) as RepairedFile[])
     await checkServices(input.out)

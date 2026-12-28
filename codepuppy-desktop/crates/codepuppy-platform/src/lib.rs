@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod data_root;
 pub mod disk_image;
 pub mod docker;
+pub mod drawings;
 mod ed25519;
 pub mod fence;
 pub mod filesystem;
@@ -54,6 +55,7 @@ pub use data_root::{
     ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, UserFolders, default_data_root, native_data_dir,
     prepare_channel_root, updates_dir, user_folders, user_home,
 };
+pub use drawings::{DrawingDesk, DrawingPagePort};
 pub use ed25519::Ed25519Verifier;
 pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
@@ -76,9 +78,10 @@ pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
     CurlFileFetcher, CurlHttpsClient, EndpointSource, FileFetch, FileFetchFailure, FileFetchPort, HttpExchangePort,
-    HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, ModelApi, PlatformAccountGateway,
-    PlatformCloudTransport, PlatformModelCatalog, ProbeFailure, ProbeTarget, ReconcileEndpoint, RequestError,
-    ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+    HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, ModelApi, PictureFilePort,
+    PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ProbeFailure, ProbeTarget, ReconcileEndpoint,
+    RequestError, ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure,
+    UploadSourcePort, WebPictures, picture_name, user_proxy,
 };
 pub use package_managers::{
     EnginePackageManagers, HomebrewInstallation, PackageLease, PackageManagerSetup, PackageManagers, PackageStop,

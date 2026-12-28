@@ -35,7 +35,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Picture, PictureRoute, QuestionCall, TaskList, Text, markdown_block, markdown_link,
+    OfferLook, Picture, PictureRoute, QuestionCall, TaskList, Text, markdown_block, markdown_link, markdown_pictures,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
@@ -77,8 +77,12 @@ const STEPS: &str = "conversation/steps";
 const VIEWS: &str = "conversation/views";
 const CONNECTOR_TASKS: &str = "conversation/connector-tasks";
 const LINKS: &str = "conversation/links";
-/// The blocks of an answer that open by themselves.
+/// The blocks of an answer that open by themselves, those whose numbers are kept as a file, and its pictures.
 const FIGURES: &str = "conversation/figures";
+const TABLES: &str = "conversation/tables";
+const PICTURES: &str = "conversation/pictures";
+/// The times in the texts, which a recording plays from.
+const TIMES: &str = "conversation/times";
 const FILES: &str = "conversation/files";
 /// What a step made or began.
 const OPENS: &str = "conversation/opens";
@@ -809,6 +813,8 @@ pub struct ViewProps {
     pub unconfigured: Option<String>,
     /// The engine, while it is late. That is said where something on the page waits for it.
     pub late: Option<LateEngine>,
+    /// Whether there is a recording in the preview of this window, which plays from a time an answer names.
+    pub has_recording: bool,
 }
 
 impl ViewProps {
@@ -864,6 +870,7 @@ impl ViewProps {
             parent: None,
             unconfigured: None,
             late: None,
+            has_recording: false,
         }
     }
 
@@ -966,6 +973,15 @@ pub enum FeatureAction {
         info: String,
         source: String,
     },
+    /// Keep the numbers of a table or a chart as a file: the answer it is in, and what its button sent.
+    SaveTable {
+        text: String,
+        number: usize,
+    },
+    /// Keep the picture of an answer as a file: where the answer says it is.
+    SavePicture(String),
+    /// Play the recording in the preview from this second on.
+    PlayFrom(u32),
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -1054,6 +1070,9 @@ impl FeatureAction {
             Self::ReconcileNow
             | Self::OpenPreview(_)
             | Self::OpenBlock { .. }
+            | Self::SaveTable { .. }
+            | Self::SavePicture(_)
+            | Self::PlayFrom(_)
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
             | Self::ClosePicture
@@ -1397,7 +1416,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             (!task.state.is_over() && task.state != TaskStateView::Cancelling)
                 .then(|| FeatureAction::CancelTask(task.id.clone()))
         }
-        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES | TIMES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
                 TimelineItemView::ToolCard(ToolCardView { result: Some(StepResult::Pages(pages)), .. }) => {
@@ -1407,10 +1426,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 TimelineItemView::CompactionSummary { summary } => summary,
                 _ => return None,
             };
-            if listbox == LINKS {
-                return markdown_link(text, number).map(FeatureAction::OpenLink);
+            match listbox {
+                TIMES if props.has_recording => u32::try_from(number).ok().map(FeatureAction::PlayFrom),
+                TIMES => None,
+                LINKS => markdown_link(text, number).map(FeatureAction::OpenLink),
+                TABLES => Some(FeatureAction::SaveTable { text: text.clone(), number }),
+                PICTURES => markdown_pictures(text).into_iter().nth(number).map(FeatureAction::SavePicture),
+                _ => markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source }),
             }
-            markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
         UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),

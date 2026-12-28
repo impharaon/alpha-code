@@ -16,8 +16,8 @@ use crate::{
     ImageView, IntegrityBadge, MARKDOWN_KEY, OPEN_WITH_COMMAND, OfficeKindView, PICTURE_KEY, PREVIEW_BACK_COMMAND,
     PREVIEW_FORWARD_COMMAND, PREVIEW_RELOAD_COMMAND, PREVIEW_SURFACE_KEY, PictureView, PreviewBodyView, PreviewFormat,
     PreviewPaneState, PreviewPaneView, QUICK_LOOK_COMMAND, READ_AS_KEY, REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND,
-    TextLaid, VIEW_GOT_IT_COMMAND, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND,
-    typed_line,
+    TABLES_KEY, TextLaid, VIEW_GOT_IT_COMMAND, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND,
+    ZOOM_OUT_COMMAND, typed_line,
 };
 
 /// Its tab: the mark of its kind, its name and the button that closes it.
@@ -448,7 +448,7 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
             } else if let TextLaid::Tree { rows, .. } = laid {
                 paper(JsonView::new("workspace/preview-json", title(preview), rows.as_slice()).into())
             } else if format == PreviewFormat::Markdown && preview.is_drawn_block() {
-                around(BLOCK_PAGE, Markdown::new(MARKDOWN_KEY, &**text).into())
+                around(BLOCK_PAGE, Markdown::new(MARKDOWN_KEY, &**text).export(TABLES_KEY).into())
             } else if let (TextLaid::Page(file), false) = (laid, props.shows_source) {
                 around(READ_PAGE, Markdown::of_file(MARKDOWN_KEY, file.clone()).into())
             } else {

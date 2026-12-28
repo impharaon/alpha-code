@@ -1,6 +1,8 @@
 //! The code of the installed packages in the engines: which of it one may load, how each load went, and what a
 //! package whose code broke an engine is kept from.
 
+use codepuppy_engine::sidecar_wire::PluginRefusal;
+
 use super::*;
 
 impl ExtensionsHost {
@@ -115,7 +117,7 @@ impl ExtensionsHost {
     /// Takes in that the engine of `generation` does not run the code `entry` of the package it calls by this id and
     /// scope, and why. What the user did not agree to, and what broke, is known here already; anything else keeps that
     /// engine from code that may run. Returns whether it is news.
-    pub fn code_refused(
+    fn code_refused(
         &mut self,
         generation: EngineGeneration,
         (package, scope_key, entry): (&PackageId, &str, &str),
@@ -132,6 +134,39 @@ impl ExtensionsHost {
         };
         let Some((key, revision)) = code().filter(|_| !is_held) else { return false };
         self.hear(&key, entry, Seen { by: Some(generation), revision, works: Works::NotLoaded })
+    }
+
+    /// Takes in which plugins the engine of `generation` does not run in some folder, `now` that it says so. It takes one
+    /// off that list as soon as it may run its code, and from then on that is as its loads went. Returns whether any of
+    /// it is news.
+    pub fn code_refused_now(&mut self, generation: EngineGeneration, now: &[PluginRefusal]) -> bool {
+        let mut is_news = false;
+        let mut listed = HashSet::new();
+        for one in now {
+            let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
+            is_news |= self.code_refused(generation, code, one.code);
+            let key = self.package_called(&one.package_id, &one.scope_key).and_then(key_of);
+            listed.extend(key.map(|key| (key, one.entry_id.clone())));
+        }
+        let is_off = |part: &(PackageKey, String), seen: &Seen| {
+            seen.by == Some(generation) && seen.works == Works::NotLoaded && !listed.contains(part)
+        };
+        let off = self.seen.iter().filter(|(part, seen)| is_off(part, seen)).map(|(part, _)| part.clone());
+        for part in off.collect::<Vec<_>>() {
+            self.seen.remove(&part);
+            let of_it = self
+                .attempts
+                .values()
+                .filter(|load| load.generation == generation && load.package == part.0 && load.entry_id == part.1);
+            let runs = |load: &&HostCodeAttemptRecord| {
+                self.supervisor.attempt(&load.attempt).is_some_and(|known| known.phase.runs())
+            };
+            for attempt in of_it.filter(runs).map(|load| load.attempt.clone()).collect::<Vec<_>>() {
+                self.see_loaded(&attempt);
+            }
+            is_news = true;
+        }
+        is_news
     }
 
     /// The installed package the engine calls by this id and scope.

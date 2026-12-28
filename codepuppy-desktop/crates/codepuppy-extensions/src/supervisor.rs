@@ -66,6 +66,11 @@ impl AttemptPhase {
     pub const fn live(&self) -> bool {
         matches!(self, Self::Importing | Self::Active | Self::Healthy)
     }
+
+    /// The code is in its engine.
+    pub const fn runs(&self) -> bool {
+        matches!(self, Self::Active | Self::Healthy)
+    }
 }
 
 /// Whether a package may run in new engine generations.

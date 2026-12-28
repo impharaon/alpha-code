@@ -42,11 +42,6 @@ impl WholeDocument {
         Self { path, hardening }
     }
 
-    /// The records of the file commits that did not end, beside the other documents of the state.
-    pub(crate) fn file_commits(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self::new(layout.path(LayoutKey::State).join("file-commits.json"), hardening)
-    }
-
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

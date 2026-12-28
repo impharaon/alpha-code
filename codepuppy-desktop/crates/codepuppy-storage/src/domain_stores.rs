@@ -16,6 +16,7 @@ use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailu
 
 use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvidersInvalid};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
+use crate::kept::WholeDocument;
 use crate::layout::cloud_state_path;
 use crate::packages_db::LedgerCommit;
 use crate::quarantine::Quarantine;
@@ -39,6 +40,11 @@ impl DocumentFile {
 
     pub(crate) fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+
+    /// The document as one that goes on beside its file while that cannot be read.
+    pub(crate) fn with_places(self) -> WholeDocument {
+        WholeDocument::new(self.path, self.hardening)
     }
 }
 

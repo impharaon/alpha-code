@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::layout::ResolvedDataLayout;
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken, Sha256Hasher};
 use codepuppy_contracts::storage::{StorageFailure, Unread};
 use codepuppy_workspace::{
@@ -25,9 +25,12 @@ use codepuppy_workspace::{
     commit_target, is_protected_path, recover_commit,
 };
 
+use crate::domain_stores::DocumentFile;
 use crate::io::{WriteHardening, classify};
 use crate::kept::{Found, WholeDocument};
 
+/// Durable journal of in-flight workspace file commits, stored beside `unsaved-files.json` in `state/`.
+const FILE_COMMITS_FILE: &str = "file-commits.json";
 const MAX_SYMLINK_HOPS: usize = 40;
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// Above 64 MiB Git uses a metadata stamp until [`commit_target`] explicitly requests a streaming digest.
@@ -120,7 +123,7 @@ impl WorkspaceFileStore {
         hardening: Arc<dyn WriteHardening>,
         keep_permissions: KeepPermissions,
     ) -> Self {
-        Self::over(WholeDocument::file_commits(layout, Arc::clone(&hardening)), hardening, keep_permissions)
+        Self::in_record_file(layout.path(LayoutKey::State).join(FILE_COMMITS_FILE), hardening, keep_permissions)
     }
 
     /// Explicit record-file constructor for isolated tests and integration harnesses.
@@ -129,12 +132,8 @@ impl WorkspaceFileStore {
         hardening: Arc<dyn WriteHardening>,
         keep_permissions: KeepPermissions,
     ) -> Self {
-        Self::over(WholeDocument::new(record_file, Arc::clone(&hardening)), hardening, keep_permissions)
-    }
-
-    /// The store whose commits `journal` records.
-    fn over(journal: WholeDocument, hardening: Arc<dyn WriteHardening>, keep_permissions: KeepPermissions) -> Self {
-        let (book, book_ready) = shared_record_book(journal.path());
+        let (book, book_ready) = shared_record_book(&record_file);
+        let journal = DocumentFile::new(&record_file, Arc::clone(&hardening)).with_places();
         Self { journal, book, book_ready, hardening, keep_permissions }
     }
 
@@ -1972,7 +1971,7 @@ mod tests {
         let (scratch, layout, _) = root("workspace-files-two-records");
         // Another process counts its saves from the start again.
         let next_run = |hardening: Arc<dyn WriteHardening>| {
-            let records = scratch.0.join("state").join("file-commits.json");
+            let records = layout.path(LayoutKey::State).join(FILE_COMMITS_FILE);
             RECORD_BOOKS.lock().unwrap().remove(&records);
             store_in(&layout, hardening, |_, _| Ok(()))
         };

@@ -2946,20 +2946,73 @@ mod tests {
         assert_eq!(center.shown().len(), 2);
     }
 
-    #[test]
-    fn a_run_that_is_found_ended_while_the_process_ends_is_told_as_well() {
-        let world = World::new("told-last").with_hourly();
-        let center = Center::with(NotificationPermission::Allowed);
+    /// An hourly run that has ended, which nobody has looked up, and the desktop that is asked to.
+    fn ended_unseen(world: &World, center: &Arc<Center>) -> DesktopHost {
         let host = world.start_for_schedule();
         host.notify_by(center.notices());
         world.clock.advance_millis(HOUR);
         drive(&host, "the run", runs_now);
+        rest(&host);
         world.inbox().finish(&only_run(&host), completed());
         world.pass(FOLLOW_EVERY);
+        host
+    }
+
+    /// How the only run stands on the disk.
+    fn on_disk(world: &World) -> RunPhase {
+        AutomationService::load(&world.disk).unwrap().snapshot().runs[0].phase.clone()
+    }
+
+    #[test]
+    fn a_run_that_is_found_ended_while_the_process_ends_is_told_as_well() {
+        let world = World::new("told-last").with_hourly();
+        let center = Center::with(NotificationPermission::Allowed);
+        let host = ended_unseen(&world, &center);
         assert!(host.poll_automation_schedule());
-        // Nobody looked at what the lane found.
+        // The lane found it before the engine went, and nobody looked at what the lane found.
+        let deadline = Instant::now() + PATIENCE;
+        while !on_disk(&world).is_terminal() {
+            assert!(Instant::now() < deadline, "it is not looked up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(center.shown().len(), 0);
         host.shutdown(PATIENCE);
         assert_eq!(center.shown().len(), 1);
+    }
+
+    /// The engines go first as the process ends, and a look that comes after that finds none to ask. It says nothing
+    /// of the run then, which the next start finds ended and tells of.
+    #[test]
+    fn a_run_nobody_could_look_up_as_the_process_ended_is_told_once_at_the_next_start() {
+        let world = World::new("told-next").with_hourly();
+        let center = Center::with(NotificationPermission::Allowed);
+        let host = ended_unseen(&world, &center);
+        let held = host.core.borrow_mut().hold_lane(LaneName::Automation);
+        assert!(host.poll_automation_schedule());
+        let lets_go = {
+            let engines = Arc::clone(&world.engines);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + PATIENCE;
+                while engines.stops() == 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(held);
+            })
+        };
+        host.shutdown(PATIENCE);
+        lets_go.join().unwrap();
+        drop(host);
+        assert!(matches!(on_disk(&world), RunPhase::Running { .. }), "nobody knows better: {:?}", on_disk(&world));
+        assert_eq!(center.shown().len(), 0);
+
+        let host = world.start_for_schedule();
+        host.notify_by(center.notices());
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        assert!(matches!(only_run(&host).phase, RunPhase::Succeeded { .. }));
+        assert_eq!(center.shown().len(), 1);
+        host.shutdown(PATIENCE);
+        assert_eq!(center.shown().len(), 1, "it is told once");
     }
 
     #[test]

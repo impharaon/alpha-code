@@ -22,6 +22,7 @@ pub mod recovery;
 pub mod service;
 pub mod timeline;
 pub mod tool_display;
+mod turns;
 pub mod unsent;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -509,6 +510,8 @@ pub struct Snapshot {
     confirmed_tier_seq: BTreeMap<SessionId, HandOver>,
     /// The tiers engines were asked for otherwise than with a message, in the order of that.
     tiers_asked: Vec<TierAsked>,
+    /// What begins a turn without a message of its own and the engine has not answered yet, in the order of the presses.
+    turns: Vec<turns::TurnAsked>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its

@@ -551,11 +551,15 @@ impl OutgoingRecord {
     /// Whether it is still to be handed over: it is not taken back, not in the draft, and none an earlier run left,
     /// which is only asked for. What is behind one that is being handed over goes after it by itself, for that is done
     /// one after the other.
-    fn goes_out(&self) -> bool {
+    pub(crate) fn goes_out(&self) -> bool {
         !matches!(self.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
             && !matches!(self.active_step, Some(ActiveStep::Send { .. }))
             && matches!(self.wish, OutgoingWish::None | OutgoingWish::Now)
             && !self.from_restart
+    }
+
+    pub(crate) const fn is_being_sent(&self) -> bool {
+        matches!(self.active_step, Some(ActiveStep::Send { .. }))
     }
 
     /// Whether it is none of the user's messages any more: they deleted it, or a later one says what it did. An engine
@@ -1944,6 +1948,7 @@ impl SessionService {
         }
         if is_current && receipt.held_back == Some(HeldBack::OldFence) {
             self.send_did_not_begin(id);
+            self.is_here_again(id);
             self.snapshot.sync_outgoing_to_unsent();
             return EndedOutgoingSend { pump: true, ..EndedOutgoingSend::default() };
         }

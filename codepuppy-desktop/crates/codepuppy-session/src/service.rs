@@ -594,6 +594,7 @@ impl SessionService {
                 self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
                 self.snapshot.tiers_asked.clear();
+                self.snapshot.turns.clear();
                 self.snapshot.sync_outgoing_to_unsent();
             }
             Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
@@ -1700,6 +1701,7 @@ impl SessionService {
         }
         self.snapshot.engines.go_on_after(since.engines);
         self.snapshot.commands.extend(since.commands);
+        self.snapshot.turns.extend(since.turns);
         self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| {

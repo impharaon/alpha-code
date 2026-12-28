@@ -819,10 +819,6 @@ impl EngineHold {
         Self { engine, held: Some(held) }
     }
 
-    pub fn generation(&self) -> Option<EngineGeneration> {
-        self.held.as_ref().map(|held| held.ports().generation)
-    }
-
     /// Sends `submission` once. See [`LazyEngine::send`].
     pub fn send(mut self, submission: &PromptSubmissionSnapshot, looked: Option<Looked<'_>>) -> PromptReceipt {
         // The hold is full until it is sent on or dropped.
@@ -1733,27 +1729,59 @@ impl LazyEngine {
         self.live_of(generation)?.connection().map(call)
     }
 
+    /// The one place where a turn of the user begins on the engine `held` holds: with a message ([`Self::send`]), and with
+    /// one that is sent now or a summary ([`Self::begin_by`]). `folder` is made ready first, which may take long. Whatever
+    /// the user changed until then counts: an engine that takes nothing new by now is given back and nothing went out
+    /// (`Ok(None)`), for the next one to be asked for. It is held for no longer than that, and never by what still
+    /// waits for its turn: that would wait for itself.
+    fn begin_turn<T>(
+        &self,
+        held: HeldEngine,
+        folder: &CanonicalDirectory,
+        begins: impl FnOnce(&EngineRuntimePorts) -> T,
+    ) -> Result<Option<T>, AcquireError> {
+        self.try_using(held, |engine| {
+            self.prepare(engine, Some(folder));
+            let follows = self.follows_for(engine.generation, engine.instance, Need::Turn);
+            let takes_nothing_new = matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }));
+            (!takes_nothing_new && !self.keeps_out_of_the_fence_of(engine.generation)).then(|| begins(engine))
+        })
+    }
+
+    /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now. The next
+    /// one is asked for no later than one start may take. What waits for its turn meanwhile holds none, so this ends;
+    /// it is never called on the UI thread. A message that is kept here moves to the next engine by itself, and waits
+    /// for nothing.
+    fn begin_by(&self, subject: &'static str, request: &EngineControl) -> Option<Result<(), ControlFailure>> {
+        let folder = request.goes_on_in()?;
+        let is_kept = matches!(request, EngineControl::SendNow(now) if now.is_kept);
+        let moves = || is_kept && self.running_generation().is_some_and(|runs| self.keeps_out_of_the_fence_of(runs));
+        let until = Instant::now() + Duration::from_millis(u64::from(ENGINE_START_WAIT_MS));
+        while Instant::now() < until && !moves() {
+            let held = self.request_blocking(LeaseOwner::Application, EngineDemand::user(subject)).ok()?;
+            let begun = self.begin_turn(held, folder, |engine| engine.control.control(request)).ok()?;
+            if begun.is_some() {
+                return begun;
+            }
+            thread::sleep(WORK_POLL);
+        }
+        None
+    }
+
     /// Sends `submission` once on the engine `held` holds, by what is known of the command it goes out as
-    /// ([`send_prepared`]). The prompt keeps the engine for its turn,
-    /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
-    /// the current one, and the receipt then says that no answer came; nor to one that takes nothing new by now, and
-    /// then it says that.
+    /// ([`send_prepared`]). The prompt keeps the engine for its turn, unless the engine certainly did not take it.
+    /// Nothing is sent to an engine that is no longer the current one, and the receipt then says that no answer came;
+    /// nor to one that [takes nothing new](Self::begin_turn), and then it says that.
     pub fn send(
         &self,
         held: HeldEngine,
         submission: &PromptSubmissionSnapshot,
         looked: Option<Looked<'_>>,
     ) -> PromptReceipt {
-        self.try_using(held, |engine| {
-            self.prepare(engine, Some(&submission.directory));
+        let sent = self.begin_turn(held, &submission.directory, |engine| {
             // Held before the prompt is sent: an engine may report the end of a short turn before it
             // answers the prompt that started it.
             let message = &submission.message_id;
-            let follows = self.follows_for(engine.generation, engine.instance, Need::Turn);
-            let takes_nothing_new = matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }));
-            if takes_nothing_new || self.keeps_out_of_the_fence_of(engine.generation) {
-                return PromptReceipt::held_back(HeldBack::OldFence);
-            }
             if let Some(session) = &submission.session_id {
                 self.hold_turn(session, engine.generation, Some(message));
             }
@@ -1767,8 +1795,17 @@ impl LazyEngine {
                 self.prompt_found(session, message, known);
             }
             receipt
-        })
-        .unwrap_or_else(|_| PromptReceipt::unanswered())
+        });
+        match sent {
+            Ok(sent) => sent.unwrap_or_else(|| PromptReceipt::held_back(HeldBack::OldFence)),
+            Err(_) => PromptReceipt::unanswered(),
+        }
+    }
+
+    /// Holds the engine of `generation`, if it is the one that runs, for a message whose turn it is.
+    pub(crate) fn hold(self: &Arc<Self>, generation: EngineGeneration) -> Option<EngineHold> {
+        let held = self.join(generation, LeaseOwner::Application, EngineDemand::user(CONVERSATION_SEND))?;
+        Some(EngineHold::new(Arc::clone(self), held))
     }
 
     /// Returns an engine nothing needs any more. One that stopped meanwhile took its leases along.
@@ -2339,12 +2376,7 @@ impl EngineControlPort for LazyEngine {
     /// what was said in it, or its end, and a message that waits there. Everything else addresses work of an engine
     /// that already runs: with none running there is nothing to stop, and none is started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        let ask = |engine: &EngineRuntimePorts| {
-            if let Some(folder) = request.goes_on_in() {
-                self.prepare(engine, Some(folder));
-            }
-            engine.control.control(request)
-        };
+        let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
         let answer = match request {
             EngineControl::StartTranscript { .. } => {
                 let demand = EngineDemand {
@@ -2361,15 +2393,8 @@ impl EngineControlPort for LazyEngine {
             EngineControl::Revert { .. } | EngineControl::Unrevert { .. } => {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
-            EngineControl::Compact { .. } => self.with_engine(EngineDemand::user(CONVERSATION_COMPACT), ask).ok(),
-            // One that is kept here moves to the next engine by itself and waits for nothing.
-            EngineControl::SendNow(now)
-                if now.is_kept
-                    && self.running_generation().is_some_and(|runs| self.keeps_out_of_the_fence_of(runs)) =>
-            {
-                None
-            }
-            EngineControl::SendNow(_) => self.with_engine(EngineDemand::user(CONVERSATION_SEND), ask).ok(),
+            EngineControl::Compact { .. } => self.begin_by(CONVERSATION_COMPACT, request),
+            EngineControl::SendNow(_) => self.begin_by(CONVERSATION_SEND, request),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
             | EngineControl::CancelQueued { .. }

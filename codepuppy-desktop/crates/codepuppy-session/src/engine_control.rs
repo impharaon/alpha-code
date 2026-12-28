@@ -45,6 +45,17 @@ impl EngineControl {
             _ => None,
         }
     }
+
+    /// The chat it changes the course of: there it comes after what was pressed before, and what is pressed later after it.
+    pub(crate) const fn place_in(&self) -> Option<&SessionId> {
+        match self {
+            Self::SendNow(SendNow { session, .. })
+            | Self::Compact { session, .. }
+            | Self::Revert { session, .. }
+            | Self::Unrevert { session } => Some(session),
+            _ => None,
+        }
+    }
 }
 
 /// Why an engine control did not take effect.

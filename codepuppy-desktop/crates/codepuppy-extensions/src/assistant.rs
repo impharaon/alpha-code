@@ -1,0 +1,419 @@
+//! What the assistant is told of the packages of the verified catalog: which of them fit what it looks for, and what an
+//! install of one brings along. The card that asks the user before such an install says the same of it.
+//!
+//! They are found, ranked and described as the released application does it (`relevance`, `candidateRuntime` and
+//! `packageConnects` of `packages/ui-mac/src/main/plugin-sources.ts`).
+
+use std::cmp::Reverse;
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::PackageId;
+use serde_json::Value;
+
+use crate::admission::LedgerEntryKind;
+use crate::catalog::CatalogPackage;
+use crate::definition::{PackageDefinition, PackageText};
+use crate::facts::{self, PackageFacts};
+
+/// What a package is to the user, by its parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageKind {
+    Connector,
+    Skill,
+    Agent,
+    /// Several parts, or one of another kind.
+    Package,
+}
+
+impl PackageKind {
+    /// What a package is of an only part of `kind`.
+    const fn of_part(kind: LedgerEntryKind) -> Self {
+        match kind {
+            LedgerEntryKind::Mcp => Self::Connector,
+            LedgerEntryKind::Skill => Self::Skill,
+            LedgerEntryKind::Agent => Self::Agent,
+            _ => Self::Package,
+        }
+    }
+
+    /// What an installed package is: what every part of it is. Before the user agrees to one, one of several parts is a
+    /// package.
+    pub fn of(installed: &PackageFacts) -> Self {
+        let mut kinds = installed.components.iter().map(|part| part.kind);
+        let first = kinds.next().filter(|first| kinds.all(|kind| kind == *first));
+        first.map_or(Self::Package, Self::of_part)
+    }
+}
+
+/// Who wrote a package, as its publisher says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publisher {
+    CodePuppy,
+    /// Whoever makes the product it is for.
+    Official,
+    Community,
+}
+
+/// What of this computer a connector goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reaches {
+    /// Whatever listens on these ports, by the name the user knows it by.
+    Ports { name: String, ports: Vec<u16> },
+    /// The application of this identifier, while it runs.
+    App { identifier: String },
+    /// Docker, which runs it as this image.
+    Container { image: String },
+}
+
+/// What an install of a package brings along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPlan {
+    pub name: String,
+    pub kind: PackageKind,
+    pub publisher: Option<Publisher>,
+    pub connectors: usize,
+    pub skills: usize,
+    pub agents: usize,
+    pub commands: usize,
+    /// The tools its publisher lists.
+    pub tools: usize,
+    /// The user has to sign in with a service before all of it works.
+    pub needs_sign_in: bool,
+    pub needs_key: bool,
+    pub reaches: Vec<Reaches>,
+}
+
+/// A package of the catalog that fits what was looked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub id: PackageId,
+    pub name: String,
+    pub shown: PackageText,
+    pub version: String,
+    pub kind: PackageKind,
+    /// Whether a part of it is a service somewhere else; `None` for a package without parts.
+    pub is_hosted: Option<bool>,
+    /// Whether it wants a sign-in or a key.
+    pub needs_login: bool,
+    /// What the application it works in needs first, as its publisher says it.
+    pub setup: Option<Value>,
+    pub ports: Vec<u16>,
+    pub app: Option<String>,
+    pub image: Option<String>,
+}
+
+fn text<'a>(entry: &'a Value, pointer: &str) -> Option<&'a str> {
+    entry.pointer(pointer).and_then(Value::as_str)
+}
+
+fn is_connector(entry: &Value) -> bool {
+    text(entry, "/kind") == Some("mcp")
+}
+
+/// Whether the connector `entry` is a program of this computer.
+fn is_program(entry: &Value) -> bool {
+    is_connector(entry) && text(entry, "/transport") == Some("stdio")
+}
+
+/// The ports of this computer the program `entry` goes to, as its publisher says.
+fn ports(entry: &Value) -> Vec<u16> {
+    let listed = entry.get("loopbackPorts").and_then(Value::as_array).into_iter().flatten();
+    listed.filter_map(|port| u16::try_from(port.as_u64()?).ok()).collect()
+}
+
+/// The port of the server on this computer the remote connector `entry` goes to; `None` for any other address.
+fn own_port(entry: &Value) -> Option<u16> {
+    if !is_connector(entry) || is_program(entry) {
+        return None;
+    }
+    let url: String = entry.get("url")?.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
+    facts::own_port(&url)
+}
+
+/// A definition as its publisher wrote it, which says more of a part than an install needs.
+fn written(definition: &PackageDefinition) -> Value {
+    serde_json::from_str(&definition.json).unwrap_or_default()
+}
+
+fn entries(written: &Value) -> &[Value] {
+    written.get("entries").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+fn kind(definition: &PackageDefinition) -> PackageKind {
+    match definition.entries.as_slice() {
+        [only] => PackageKind::of_part(only.kind),
+        _ => PackageKind::Package,
+    }
+}
+
+/// A sign-in is needed where the package says so. A service that only offers one asks for it by itself.
+fn needs_sign_in(definition: &PackageDefinition) -> bool {
+    definition.connectors.iter().any(|connector| connector.needs.login.is_some())
+}
+
+/// What of this computer the connectors among `entries` of the package `name` go to. The ports of a program go by the
+/// application it is for, or else by the package where it is the only one.
+fn reaches(entries: &[Value], name: &str) -> Vec<Reaches> {
+    let programs: Vec<_> = entries.iter().filter(|entry| is_program(entry)).collect();
+    let servers: Vec<_> = entries.iter().filter_map(|entry| Some((entry, own_port(entry)?))).collect();
+    let called =
+        |entry: &Value, is_only: bool| text(entry, "/sourceName").filter(|_| !is_only).unwrap_or(name).to_owned();
+    let is_only = (programs.len() == 1, programs.len() + servers.len() == 1);
+    let of_programs = programs.iter().flat_map(|entry| {
+        let app = text(entry, "/setup/app/name");
+        let by_port = Some(ports(entry))
+            .filter(|ports| !ports.is_empty())
+            .map(|ports| Reaches::Ports { name: app.map_or_else(|| called(entry, is_only.0), str::to_owned), ports });
+        let of_app = text(entry, "/appEndpoints/bundleId").map(|app| Reaches::App { identifier: app.to_owned() });
+        let as_image = text(entry, "/container/image").map(|image| Reaches::Container { image: image.to_owned() });
+        [by_port, of_app, as_image].into_iter().flatten()
+    });
+    let of_servers =
+        servers.iter().map(|(entry, port)| Reaches::Ports { name: called(entry, is_only.1), ports: vec![*port] });
+    of_programs.chain(of_servers).collect()
+}
+
+impl InstallPlan {
+    /// That of `package`, in `language`.
+    pub fn of(package: &CatalogPackage, language: &str) -> Self {
+        let definition = &package.definition;
+        let count = |kind| definition.entries.iter().filter(|entry| entry.kind == kind).count();
+        let name = definition.text(language).name.clone();
+        Self {
+            kind: kind(definition),
+            publisher: match package.facts.author.as_str() {
+                "codepuppy" => Some(Publisher::CodePuppy),
+                "official" => Some(Publisher::Official),
+                "community" => Some(Publisher::Community),
+                _ => None,
+            },
+            connectors: count(LedgerEntryKind::Mcp),
+            skills: count(LedgerEntryKind::Skill),
+            agents: count(LedgerEntryKind::Agent),
+            commands: count(LedgerEntryKind::Command),
+            tools: package.facts.tools.len(),
+            needs_sign_in: needs_sign_in(definition),
+            needs_key: !package.facts.keys.is_empty(),
+            reaches: reaches(entries(&written(definition)), &name),
+            name,
+        }
+    }
+}
+
+/// How well something called `names` fits the words `wanted`, which are in small letters: 4 when it is called exactly
+/// that, 3 when that is a word of its name, 2 when it is a part of it, 1 when only its description has it. `None` when
+/// it does not fit at all.
+fn fit(wanted: &str, names: [&str; 2], description: &str) -> Option<u8> {
+    if wanted.is_empty() {
+        return Some(1);
+    }
+    let names = names.map(str::to_lowercase);
+    let any = |fits: &dyn Fn(&str) -> bool| names.iter().any(|name| fits(name));
+    // `io.github.owner/sketchpad` is called `sketchpad`.
+    if any(&|name| name == wanted || name.rsplit('/').next() == Some(wanted)) {
+        Some(4)
+    } else if any(&|name| name.split(|sign: char| !sign.is_alphanumeric()).any(|word| word == wanted)) {
+        Some(3)
+    } else if any(&|name| name.contains(wanted)) {
+        Some(2)
+    } else {
+        description.to_lowercase().contains(wanted).then_some(1)
+    }
+}
+
+impl Found {
+    fn of(package: &CatalogPackage, name: String, shown: &PackageText, written: &Value) -> Self {
+        let definition = &package.definition;
+        let entries = entries(written);
+        let own = |pointer: &str| {
+            entries.iter().filter(|entry| is_program(entry)).find_map(|entry| entry.pointer(pointer)).cloned()
+        };
+        let named = |pointer: &str| own(pointer).and_then(|value| value.as_str().map(str::to_owned));
+        let listed = entries.iter().filter(|entry| is_program(entry)).map(ports).find(|ports| !ports.is_empty());
+        let served = || entries.iter().find_map(own_port).map(|port| vec![port]);
+        Self {
+            id: definition.id.clone(),
+            name,
+            shown: shown.clone(),
+            version: definition.version.clone(),
+            kind: kind(definition),
+            is_hosted: package.facts.is_hosted(),
+            needs_login: needs_sign_in(definition) || !package.facts.keys.is_empty(),
+            setup: own("/setup"),
+            ports: listed.or_else(served).unwrap_or_default(),
+            app: named("/appEndpoints/bundleId"),
+            image: named("/container/image"),
+        }
+    }
+}
+
+/// Those of `packages` that fit `query`, the best first and equal ones as the catalog lists them.
+pub fn search<'a>(
+    packages: impl IntoIterator<Item = &'a Arc<CatalogPackage>>,
+    query: &str,
+    language: &str,
+) -> Vec<Found> {
+    let wanted = query.trim().to_lowercase();
+    let fits = packages.into_iter().filter_map(|package| {
+        let shown = package.definition.text(language);
+        let written = written(&package.definition);
+        let name = text(&written, "/name").unwrap_or(&shown.name);
+        let fit = fit(&wanted, [name, &shown.name], &shown.description)?;
+        Some((fit, Found::of(package, name.to_owned(), shown, &written)))
+    });
+    let mut found: Vec<_> = fits.collect();
+    found.sort_by_key(|(fit, _)| Reverse(*fit));
+    found.into_iter().map(|(_, found)| found).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::catalog::PluginCatalog;
+    use crate::tests::corpus::definitions;
+
+    /// The packages alpha-web published.
+    fn published() -> Vec<Arc<CatalogPackage>> {
+        let bundle: Value =
+            serde_json::from_str(include_str!("../../../tests/samples/catalog-v2/snapshot.json")).unwrap();
+        let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
+        let version = serde_json::from_str::<Value>(payload).unwrap()["version"].as_str().unwrap().to_owned();
+        PluginCatalog::read(payload.as_bytes(), &version).unwrap().packages.into_iter().map(Arc::new).collect()
+    }
+
+    fn plan(id: &str, language: &str) -> InstallPlan {
+        let packages = published();
+        InstallPlan::of(packages.iter().find(|package| package.definition.id.as_str() == id).unwrap(), language)
+    }
+
+    /// A package of the recorded corpus with `entries` in the place of its own.
+    fn of(entries: &Value) -> CatalogPackage {
+        let mut value = definitions()["bases"]["bundle"].take();
+        value["entries"] = entries.clone();
+        value["requires"]["kernelRevision"] = json!(7);
+        value["secrets"] = json!([]);
+        value["options"] = json!({});
+        value["defaults"] = json!({});
+        let definition = PackageDefinition::read(&value).unwrap();
+        CatalogPackage { definition, payload: None, facts: PackageFacts::of(&value) }
+    }
+
+    #[test]
+    fn what_is_called_as_the_words_say_comes_before_what_only_speaks_of_them() {
+        let packages = published();
+        let ids = |query: &str| -> Vec<String> {
+            search(&packages, query, "zh").iter().map(|found| found.id.as_str().to_owned()).collect()
+        };
+        // Both are called so, then what has the word in its name, then what only tells of it.
+        let github = ids(" GitHub ");
+        assert_eq!(github[..2], ["package:github", "package:github-official"]);
+        assert!(ids("git").iter().position(|id| id == "mcp:git") == Some(0), "{:?}", ids("git"));
+        assert!(ids("git").len() > github.len(), "a part of a name fits as well");
+        assert_eq!(ids("").len(), packages.len(), "nothing in particular: all of it");
+        assert_eq!(ids("no such thing at all"), [""; 0]);
+
+        assert_eq!(fit("sketchpad", ["io.github.owner/sketchpad", "Drawing"], ""), Some(4));
+        assert_eq!(fit("sketchpad", ["sketchpad-mcp", "Drawing"], ""), Some(3));
+        assert_eq!(fit("sketchpad", ["mysketchpad", "Drawing"], ""), Some(2));
+        assert_eq!(fit("sketchpad", ["drawing", "Drawing"], "A Sketchpad"), Some(1));
+        assert_eq!(fit("sketchpad", ["drawing", "Drawing"], "Lines"), None);
+    }
+
+    #[test]
+    fn a_found_package_says_where_it_runs_and_whether_it_wants_a_sign_in_or_a_key() {
+        let packages = published();
+        let found = |id: &str| {
+            let all = search(&packages, "", "zh");
+            all.into_iter().find(|found| found.id.as_str() == id).unwrap()
+        };
+        let facts = |id: &str| {
+            let found = found(id);
+            (found.kind, found.is_hosted, found.needs_login)
+        };
+        assert_eq!(facts("mcp:git"), (PackageKind::Connector, Some(false), false));
+        assert_eq!(facts("package:github"), (PackageKind::Connector, Some(true), true), "a key");
+        assert_eq!(facts("package:supabase"), (PackageKind::Package, Some(true), true), "a sign-in");
+        assert_eq!(facts("agent:bug-triage"), (PackageKind::Agent, Some(false), false));
+        let git = found("mcp:git");
+        assert_eq!((git.name.as_str(), git.version.as_str()), ("git", "1.0.1"));
+        assert_eq!((git.setup, git.ports, git.app, git.image), (None, Vec::new(), None, None));
+    }
+
+    #[test]
+    fn an_install_says_what_it_brings_and_what_it_wants() {
+        let git = plan("mcp:git", "zh");
+        assert_eq!((git.kind, git.publisher), (PackageKind::Connector, Some(Publisher::Official)));
+        assert_eq!((git.connectors, git.skills, git.tools), (1, 0, 5));
+        assert_eq!((git.needs_sign_in, git.needs_key, git.reaches.len()), (false, false, 0));
+
+        let supabase = plan("package:supabase", "en");
+        assert_eq!((supabase.name.as_str(), supabase.needs_sign_in, supabase.needs_key), ("supabase", true, false));
+        assert!(plan("package:github", "zh").needs_key);
+        let kit = plan("package:dev-kit", "zh");
+        assert_eq!((kit.kind, kit.publisher), (PackageKind::Package, Some(Publisher::CodePuppy)));
+        assert_eq!((kit.skills, kit.agents), (2, 1));
+        let is_installed = |id: &str| {
+            let packages = published();
+            PackageKind::of(&packages.iter().find(|package| package.definition.id.as_str() == id).unwrap().facts)
+        };
+        assert_eq!(["package:dev-kit", "mcp:git"].map(is_installed), [PackageKind::Package, PackageKind::Connector]);
+    }
+
+    /// The catalog has none that says so today; the shapes are those of `plugin-package.ts` (revision 7).
+    #[test]
+    fn an_install_names_what_of_this_computer_its_connectors_go_to() {
+        let program = |name: &str, more: Value| {
+            let mut entry = json!({
+                "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": ".mcp.json", "sourceName": name,
+                "transport": "stdio", "command": [["uvx"], ["bridge@1.0.0"]], "environment": {},
+            });
+            more.as_object().unwrap().iter().for_each(|(field, value)| entry[field] = value.clone());
+            entry
+        };
+        let server = |name: &str, url: &str| {
+            json!({ "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": ".mcp.json", "sourceName": name,
+                "transport": "http", "url": [url], "headers": {} })
+        };
+        let image = format!("acme/box@sha256:{}", "a".repeat(64));
+        let setup = json!({ "app": { "name": "Sketchpad", "bundle": "Sketchpad.app", "brewCask": "sketchpad" } });
+        let ports = |name: &str, ports: &[u16]| Reaches::Ports { name: name.to_owned(), ports: ports.to_vec() };
+
+        let only = of(&json!([program("bridge", json!({ "loopbackPorts": [9876] }))]));
+        let shown = only.definition.text("zh").name.clone();
+        assert_eq!(InstallPlan::of(&only, "zh").reaches, [ports(&shown, &[9876])]);
+
+        let all = of(&json!([
+            program("bridge", json!({ "loopbackPorts": [9876, 9877] })),
+            program("sketchpad", json!({ "loopbackPorts": [7000], "setup": setup })),
+            program("notes", json!({ "appEndpoints": { "bundleId": "org.example.notes" } })),
+            program("box", json!({ "command": [["docker"], [image]], "container": { "image": image } })),
+            server("here", "http://LOCALHOST:7100/mcp?a=1"),
+            server("v6", "https://[::1]/mcp"),
+            server("away", "https://localhost.example.com:7200/mcp"),
+        ]));
+        let plan = InstallPlan::of(&all, "zh");
+        assert_eq!((plan.kind, plan.connectors), (PackageKind::Package, 7));
+        assert_eq!(PackageKind::of(&all.facts), PackageKind::Connector, "once it is there");
+        assert_eq!(
+            plan.reaches,
+            [
+                ports("bridge", &[9876, 9877]),
+                ports("Sketchpad", &[7000]),
+                Reaches::App { identifier: String::from("org.example.notes") },
+                Reaches::Container { image: image.clone() },
+                ports("here", &[7100]),
+                ports("v6", &[443]),
+            ]
+        );
+        let [found] = search([&Arc::new(all)], "", "zh").try_into().unwrap();
+        assert_eq!((found.ports, found.is_hosted), (vec![9876, 9877], Some(true)), "one is somewhere else");
+        assert_eq!((found.setup, found.app.as_deref()), (Some(setup), Some("org.example.notes")));
+        assert_eq!(found.image, Some(image));
+        let here = of(&json!([server("here", "http://127.0.0.1:7100/mcp")]));
+        let [found] = search([&Arc::new(here)], "", "zh").try_into().unwrap();
+        assert_eq!((found.ports, found.is_hosted), (vec![7100], Some(false)), "a server of this computer");
+    }
+}

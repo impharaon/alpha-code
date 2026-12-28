@@ -9,7 +9,7 @@ use codepuppy_contracts::session::{
     AnsweredQuestion, ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
 };
 use codepuppy_ui::components::{
-    AnswerFoot, CommentCard, QuestionBubble, TurnStep, fold_key, menu_item_key, overlay_layer, popup_key,
+    AnswerFoot, CommentCard, Mark, QuestionBubble, Status, TurnStep, fold_key, menu_item_key, overlay_layer, popup_key,
     queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
@@ -71,6 +71,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         result: None,
         work_model: None,
         chat: None,
+        install: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -1612,6 +1613,69 @@ fn a_press_in_a_message_means_what_it_was_drawn_for() {
     let moving = ViewProps { moving: true, ..props };
     assert_eq!(intent_action(&moving, edit), None, "one way back at a time");
     assert!(find(&runtime(&moving), "conversation/item-msg_1:text:0:edit").is_none());
+}
+
+/// `cards/hub-install-card.tsx` of the released client. The call stays a step like any other.
+#[test]
+fn an_extension_the_assistant_installed_stands_under_the_answer_with_what_can_be_done() {
+    let github = || (PackageId::new("mcp:github").unwrap(), InstallScope::Global);
+    let installed = InstallView {
+        is_search: false,
+        name: text("GitHub"),
+        mark: Mark::Letters(text("GitHub")),
+        from: Some((IconName::Monitor, text("本地 · 定制中心"))),
+        title: None,
+        about: Some(text("连接器")),
+        lines: Vec::new(),
+        outcome: Some((Message::InstallCardDone, Status::Success)),
+        state: Some((Message::CustomizationWordSignIn, Status::Warning)),
+        dot: Status::Warning,
+        help: Some((Message::ProblemSignIn, InstallHelp::Solve)),
+        package: Some(github()),
+    };
+    let gone = InstallView {
+        lines: vec![Message::InstallCardGone],
+        outcome: None,
+        state: Some((Message::InstallCardFailed, Status::Error)),
+        help: Some((Message::InstallCardFind, InstallHelp::OpenPage)),
+        package: None,
+        ..installed.clone()
+    };
+    let title = Some(text("已拒绝，未安装『GitHub』"));
+    let declined = InstallView { title, about: None, state: None, help: None, lines: Vec::new(), ..gone.clone() };
+    let call = |part: &str, install: &InstallView| {
+        let call = card("codepuppy_hub_install", ToolSourceView::Bundled, None, ToolStatusView::Done);
+        row(part, TimelineItemView::ToolCard(ToolCardView { install: Some(Box::new(install.clone())), ..call }))
+    };
+    let calls = [call("one", &installed), call("two", &gone), call("three", &declined)];
+    let asks = [asked("msg_1", "装一下 GitHub")];
+    let props = chat(asks.into_iter().chain(calls).chain([said("answer", "装好了。")]).collect());
+    let mut rt = runtime(&props);
+    let key = |call: &str, part: &str| format!("conversation/item-{call}:extension{part}");
+    assert_eq!(read(&rt, &key("one", "")).role(), A11yRole::Status);
+    assert_eq!(label(&rt, &key("one", "")), "安装扩展\nGitHub\n连接器");
+    assert_eq!(label(&rt, &key("two", "")), "安装扩展\nGitHub\n连接器\n目录里已没有这一项");
+    assert_eq!(label(&rt, &key("three", "")), "安装扩展\n已拒绝，未安装『GitHub』");
+    for words in ["当次安装", "已提交安装", "当前连接", "需要登录", "本地 · 定制中心", "未能安装"]
+    {
+        assert!(shows(&rt, words), "{words}");
+    }
+    let top = |rt: &Runtime<Window>, key: &str| element(rt, key).rect[1];
+    let answer = top(&rt, "conversation/item-answer:body");
+    assert!(answer < top(&rt, &key("one", "")) && top(&rt, "conversation/turn-msg_1:steps") < answer);
+
+    let (package, scope) = github();
+    let page = |action| Some(FeatureAction::Page(action));
+    let solve = PageAction::SolvePackage { package: package.clone(), scope: scope.clone() };
+    assert_eq!(does(&mut rt, &props, &key("one", "/help")), page(solve));
+    assert_eq!(does(&mut rt, &props, &key("one", "/show")), page(PageAction::ShowPackage { package, scope }));
+    assert_eq!(does(&mut rt, &props, &key("two", "/help")), page(PageAction::OpenPlugins));
+    for part in [key("two", "/show"), key("three", "/help"), key("three", "/show")] {
+        assert!(find(&rt, &part).is_none(), "{part} leads nowhere");
+    }
+    // The next look at the chat may be before the press arrives.
+    let pressed = press(&mut rt, &key("one", "/show")).unwrap();
+    assert_eq!(intent_action(&chat(vec![asked("msg_9", "别的")]), pressed), None);
 }
 
 /// Also from what was only said between two steps.

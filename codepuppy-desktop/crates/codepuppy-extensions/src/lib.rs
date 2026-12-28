@@ -38,6 +38,8 @@
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
 //! * [`governance`]: what becomes of an install that is asked for.
+//! * [`assistant`]: what the assistant finds in the catalog, and what an install of it brings along.
+//! * [`chat_install`]: the installs the assistant asks for, what the user agreed to and what became of them.
 //! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //!
@@ -47,11 +49,13 @@
 
 pub mod admission;
 pub mod archive;
+pub mod assistant;
 pub mod builtin;
 pub mod catalog;
 pub mod catalog_shelf;
 pub mod catalog_trust;
 pub mod change;
+pub mod chat_install;
 pub mod connection;
 pub mod connector_failure;
 pub mod connector_verdict;

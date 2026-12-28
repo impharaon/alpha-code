@@ -14,6 +14,7 @@ use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
 use codepuppy_engine::{
     ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, SessionLine,
 };
+use codepuppy_extensions::chat_install::InstallCard;
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport, risk_from_metadata};
@@ -167,6 +168,8 @@ pub(super) struct LookedUp {
     origin: Option<ApprovalOrigin>,
     /// Where what it installs goes.
     installs: Vec<Destination>,
+    /// The package of the catalog it installs.
+    package: Option<Box<InstallCard>>,
 }
 
 impl EngineNews {
@@ -1081,8 +1084,9 @@ impl HostCore {
         self.chat_has_begun(&asked.session);
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
         let of = LookUpOf::origin_or(origin.as_ref(), &asked.session);
-        let unseen =
-            (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone(), installs: Vec::new() });
+        let unseen = LookedUp { target_identity: None, origin: origin.clone(), installs: Vec::new(), package: None };
+        let unseen = (Box::new(asked.clone()), unseen);
+        let packages = self.extensions.cards_of_installs(self.kernel.locale);
         let (engine, projects) = (self.server.engine.clone(), EngineProjects::new(self.server.engine.clone()));
         let (mut asked, protected) = (Box::new(asked), Arc::clone(self.approvals.protected()));
         let look_at = Arc::clone(self.approvals.look_at());
@@ -1093,6 +1097,7 @@ impl HostCore {
             // It seldom says where its shell starts: in the project the request came from.
             let cwd = asked.directory.as_ref().ok().or(origin.as_ref().map(|origin| &origin.directory));
             let installs = engine.zip(cwd).map(|(engine, cwd)| engine.destinations(&asked, cwd)).unwrap_or_default();
+            let package = packages(&asked, origin.as_ref()).map(Box::new);
             let protected = protected_for_user(protected());
             let opens = folders_to_write(&asked, |path| {
                 look_at(path).is_ok_and(|found| protected.opens_alone(found.canonical_dir.as_str(), found.is_there))
@@ -1110,7 +1115,8 @@ impl HostCore {
             }
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
-                effects.raise(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin, installs }));
+                let looked_up = LookedUp { target_identity, origin, installs, package };
+                effects.raise(EngineEffect::RequestLookedUp(asked, looked_up));
                 None
             })
         };
@@ -1128,7 +1134,7 @@ impl HostCore {
     /// The desk's part of taking `asked`; `None` for a request that is over, or that no window here can decide
     /// any more.
     fn ask_desk(&self, asked: &EngineApproval, looked_up: &LookedUp) -> Option<DeskWork> {
-        let LookedUp { target_identity, origin, installs } = looked_up.clone();
+        let LookedUp { target_identity, origin, installs, package } = looked_up.clone();
         if self.server.news.settled.contains(&asked.request) {
             return None;
         }
@@ -1150,6 +1156,7 @@ impl HostCore {
                 (pending.origin, pending.remember) = (origin, Some(remember));
                 (pending.call, pending.view, pending.whose) = (call, view, whose);
                 (pending.installs, pending.declared_risk) = (installs, declared_risk);
+                pending.package = package;
             });
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())

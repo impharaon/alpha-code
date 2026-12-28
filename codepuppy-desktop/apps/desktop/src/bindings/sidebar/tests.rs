@@ -195,7 +195,12 @@ fn every_state_of_the_list_can_be_drawn_and_leads_somewhere() {
 }
 
 /// The package `id` of `scope`, which its definition calls `name`.
-fn package(id: &str, name: Option<&str>, scope: InstallScope, standing: Standing) -> PackageView {
+pub(in crate::bindings) fn package(
+    id: &str,
+    name: Option<&str>,
+    scope: InstallScope,
+    standing: Standing,
+) -> PackageView {
     let named = |name| {
         let locales = json!({ "zh": { "displayName": name } });
         PackageTexts::of(&json!({ "name": id, "presentation": { "displayName": "own", "locales": locales } }))

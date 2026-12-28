@@ -2,6 +2,7 @@
 //! off the extensions and the models whenever it is shown, and is gone as soon as they work again.
 
 use codepuppy_extensions::standing::PackageTrouble;
+use feature_customization::ItemRef;
 
 use super::*;
 use crate::bindings::problems::{self as problems_binding, Problem};
@@ -37,6 +38,12 @@ impl DesktopHost {
         key.map_or(Ok(()), |key| self.solve_problem(window, &key))
     }
 
+    /// Shows the page of the installed extension `item` in `window`.
+    pub(super) fn show_package(&self, window: WindowId, item: ItemRef) {
+        self.set_surface(window, Surface::Customization);
+        self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, item);
+    }
+
     /// Does what the button beside the problem `key` in `window` says. One that is gone by now needs nothing.
     pub(super) fn solve_problem(&self, window: WindowId, key: &str) -> Result<(), HostError> {
         let problem = {
@@ -56,8 +63,7 @@ impl DesktopHost {
             return self.customization_action(window, CustomizationAction::ResetQuarantine(item));
         }
         // Its page has the fields of its keys, and says how a sign-in or a connection goes.
-        self.set_surface(window, Surface::Customization);
-        self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, item.clone());
+        self.show_package(window, item.clone());
         match trouble {
             PackageTrouble::NeedsSignIn => {
                 self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: None })

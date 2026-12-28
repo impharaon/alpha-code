@@ -12,6 +12,7 @@ use crate::primitives::{AmbiguousCause, MutationFailure};
 mod comments;
 mod elicitation;
 mod failure;
+mod installs;
 mod results;
 
 pub use comments::{ChangeSide, CommentId, CommentedLine, SentComment};
@@ -21,6 +22,7 @@ pub use elicitation::{
     ElicitationTextFormat, ElicitationTextRules, ElicitationValue, NonFiniteNumber,
 };
 pub use failure::{FailureCause, KeptIn, NetLayer};
+pub use installs::{InstallCall, InstallStage};
 pub use results::{
     AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, PlannedTask, StepFile,
     StepResult, TaskState,

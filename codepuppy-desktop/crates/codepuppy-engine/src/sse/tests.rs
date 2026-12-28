@@ -1,17 +1,19 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
+use codepuppy_contracts::entities::{
+    AccountEpoch, EngineGeneration, PackageId, ServerEndpoint, ServerOwner, WslPathMapping,
+};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, KeptIn, NetLayer, PlannedTask, StepResult,
-    TaskState,
+    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, InstallCall, InstallStage, KeptIn, NetLayer,
+    PlannedTask, StepResult, TaskState,
 };
 use codepuppy_session::timeline::{
     HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
 };
 use codepuppy_session::tool_display::{CallFacts, ToolProvenance, TrustedToolBindings};
-use codepuppy_session::{ExecutionStatus, InboxEvent};
+use codepuppy_session::{ExecutionStatus, InboxEvent, OwnTools};
 use serde_json::{Value, json};
 
 use super::*;
@@ -460,11 +462,16 @@ fn a_call_that_failed_says_at_what_of_the_connection_and_that_nobody_allowed_it(
 
 /// Applies what the projector says to a real timeline.
 fn timeline_of(projector: &mut EventProjector, events: &[Value]) -> SessionTimeline {
+    timeline_with(&TrustedToolBindings::default(), projector, events)
+}
+
+/// The same where the tools of `own` are the application's.
+fn timeline_with(own: &TrustedToolBindings, projector: &mut EventProjector, events: &[Value]) -> SessionTimeline {
     let mut timeline = SessionTimeline::new(SessionId::new(SESSION).unwrap());
     for event in events {
         for item in projector.project(event) {
             if let EngineLiveNotification::SessionEvent { event, .. } = item {
-                timeline.apply_live(event, &TrustedToolBindings::default());
+                timeline.apply_live(event, own);
             }
         }
     }
@@ -1139,6 +1146,138 @@ fn a_tool_call_is_shown_once_its_provenance_is_known() {
     assert!(shown.is_metadata_only() && shown.summary.is_empty(), "{shown:?}");
 }
 
+/// What the tools of the customization centre note on their calls (`submit` of `packages/ext/src/hub-tools.ts`), read
+/// as the released client reads it (`timeline-model.test.ts`: "A4", "I-10", "AC-10", "D4" and "R14 B10").
+#[test]
+fn a_call_that_installs_an_extension_says_which_it_is_and_how_far_it_came() {
+    const TOOLS: [&str; 3] = ["codepuppy_hub_search", "codepuppy_hub_install", "codepuppy_hub_create"];
+    let own =
+        TrustedToolBindings::of(OwnTools { of_the_extension: TOOLS.map(String::from).into(), ..OwnTools::default() });
+    let noted = |tool: &str, binding: &str, mut notes: Value| {
+        let evidence = format!("sha256:{}", "a".repeat(64));
+        notes["codepuppyDisplay"] = json!({
+            "identity": { "source": "plugin", "origin": "/Applications/Code Puppy.app/server.js", "name": tool },
+            "technicalId": tool, "location": { "kind": "local" },
+            "authority": { "kind": "codepuppy-bundled", "bindingId": binding, "evidenceDigest": evidence },
+        });
+        notes
+    };
+    // `end` is what the tool told the model, or why it failed; without one it still runs.
+    let read = |tool: &str, binding: &str, input: &Value, notes: &Value, end: Option<Result<&str, &str>>| {
+        let metadata = noted(tool, binding, notes.clone());
+        let content = json!([{ "type": "text", "text": end.and_then(Result::ok) }]);
+        let error = json!({ "type": "tool.execution", "message": end.and_then(Result::err) });
+        let of_call = |mut data: Value| {
+            data["assistantMessageID"] = json!("msg_b");
+            data["id"] = json!("call_1");
+            data
+        };
+        let mut events = vec![
+            event("evt_1", "session.tool.input.started", of_call(json!({ "name": tool }))),
+            event("evt_2", "session.tool.called", of_call(json!({ "input": input }))),
+            // First whose tool it is, and then what it notes.
+            event("evt_3", "session.tool.progress", of_call(json!({ "metadata": noted(tool, binding, json!({})) }))),
+            event("evt_4", "session.tool.progress", of_call(json!({ "metadata": metadata }))),
+        ];
+        let mut state = json!({ "status": "running", "input": input, "metadata": metadata });
+        match end {
+            None => {}
+            Some(Ok(_)) => {
+                let data = of_call(json!({ "content": content, "metadata": metadata }));
+                events.push(event("evt_5", "session.tool.success", data));
+                (state["status"], state["content"]) = (json!("completed"), content);
+            }
+            Some(Err(_)) => {
+                let data = of_call(json!({ "error": error, "metadata": metadata }));
+                events.push(event("evt_5", "session.tool.failed", data));
+                (state["status"], state["error"]) = (json!("error"), error);
+            }
+        }
+        let tool = json!({ "type": "tool", "id": "call_1", "name": tool, "state": state,
+            "time": { "created": 1, "ran": 1 } });
+        let answer = json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1 }, "content": [tool] });
+        let (messages, _) = project_history(&[answer], &ToolDisplays::default());
+        let mut stored = SessionTimeline::new(SessionId::new(SESSION).unwrap());
+        let snapshot = HistorySnapshot {
+            generation: EngineGeneration::new(3),
+            seq: codepuppy_session::timeline::EventSeq::new(1),
+            messages,
+            execution: codepuppy_session::timeline::HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: None,
+            last_model: None,
+        };
+        stored.apply_history(snapshot, &own);
+        let [live, stored] = [timeline_with(&own, &mut projector(), &events), stored].map(|timeline| {
+            let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+            call.display.facts.install.clone().map(|install| *install)
+        });
+        assert_eq!(live, stored, "{input} {notes}");
+        live
+    };
+    const OWN: &str = "plugin:codepuppy-ext";
+    let search = |end| read(TOOLS[0], OWN, &json!({ "query": "playwright" }), &json!({}), end);
+    let searches = InstallCall {
+        name: String::from("playwright"),
+        source: None,
+        request: None,
+        package: None,
+        is_for_project: false,
+        stage: InstallStage::Searches,
+    };
+    assert_eq!(search(None), Some(searches.clone()));
+    assert_eq!([search(Some(Ok("found 3"))), search(Some(Err("Search aborted")))], [None, None], "a step like any");
+
+    let id = json!({ "id": "cand_abc123" });
+    let named = json!({ "name": "GitHub", "source": "catalog" });
+    let (asks, sent) = (json!({ "install": named, "stage": "awaiting-approval" }), "submitted; result pending");
+    let taken =
+        |stage: &str| json!({ "install": named, "requestId": "req_1", "packageId": "mcp:github", "stage": stage });
+    let of_github = |request: bool, stage: InstallStage| InstallCall {
+        name: String::from("GitHub"),
+        source: Some(String::from("catalog")),
+        request: request.then(|| String::from("req_1")),
+        package: request.then(|| PackageId::new("mcp:github").unwrap()),
+        stage,
+        ..searches.clone()
+    };
+    let failed = |why: &str| InstallStage::Failed(Some(why.to_owned()));
+    let two = "not installed: invalid-draft; loopbackPorts, appEndpoints and setup go on a package with exactly one \
+               local MCP server, and this one has none or more than one.";
+    for (notes, end, wanted) in [
+        (&asks, None, of_github(false, InstallStage::Asks)),
+        (&asks, Some(Err("The user declined this tool call")), of_github(false, InstallStage::Declined)),
+        (&asks, Some(Err("Tool execution aborted")), of_github(false, InstallStage::Failed(None))),
+        (&taken("submitted"), None, of_github(true, InstallStage::Submitted)),
+        // It waited for as long as it does, and does not know.
+        (&taken("submitted"), Some(Ok(sent)), of_github(true, InstallStage::Unsaid)),
+        (&taken("submitted"), Some(Err("Tool execution aborted")), of_github(true, InstallStage::Failed(None))),
+        (&taken("committed"), Some(Ok("GitHub is installed")), of_github(true, InstallStage::Committed)),
+        (&taken("failed"), Some(Ok("not installed: source-changed")), of_github(true, failed("source-changed"))),
+        (&taken("failed"), Some(Ok(two)), of_github(true, failed("invalid-draft"))),
+        // Nothing was noted yet. What it was called with is no name.
+        (&json!({}), None, InstallCall { name: String::new(), stage: InstallStage::Submitted, ..searches.clone() }),
+        (
+            &json!({}),
+            Some(Err("not installed: invalid-connector; setup holds only app, addon and finalStep.")),
+            InstallCall { name: String::new(), stage: failed("invalid-connector"), ..searches.clone() },
+        ),
+    ] {
+        assert_eq!(read(TOOLS[1], OWN, &id, notes, end), Some(wanted), "{notes} {end:?}");
+    }
+    let here = json!({ "id": "cand_abc123", "scope": "this-project" });
+    let here = read(TOOLS[1], OWN, &here, &taken("committed"), Some(Ok("installed")));
+    assert_eq!(here, Some(InstallCall { is_for_project: true, ..of_github(true, InstallStage::Committed) }));
+    let made = json!({ "name": "my-report", "files": [{ "path": "SKILL.md", "text": "private" }] });
+    let made = read(TOOLS[2], OWN, &made, &json!({}), Some(Ok("not installed: transaction-failed"))).unwrap();
+    assert_eq!((made.name.as_str(), made.stage), ("my-report", failed("transaction-failed")));
+
+    // One that is called the same and is not ours says nothing.
+    assert_eq!(read(TOOLS[1], "plugin:other", &id, &taken("committed"), Some(Ok("installed"))), None);
+    assert_eq!(read("codepuppy_hub_status", OWN, &id, &taken("committed"), Some(Ok("installed"))), None);
+}
+
 #[test]
 fn a_delivery_whose_content_was_missed_asks_for_the_history() {
     let mut projector = projector();
@@ -1386,4 +1525,29 @@ fn permission_asked_preserves_save_and_policy_metadata() {
     assert!(!fetch.has_policy());
     assert_eq!((fetch.asked_by(), fetch.authority()), (None, ToolAuthority::NotAsserted));
     assert_eq!(fetch.save, ["https://example.com/*"]);
+}
+
+/// What `confirm` of `packages/ext/src/policy/gate.ts` tells of an install: what its tool was called with.
+#[test]
+fn the_package_an_install_is_asked_about_is_the_one_its_tool_was_called_with() {
+    let asked = |args: Value, by: &str| {
+        let event = json!({ "type": "permission.asked", "location": { "directory": "/work/repo" }, "data": {
+            "id": "per_1", "sessionID": SESSION, "action": "plugin::codepuppy_hub_install",
+            "resources": ["call:call_1"], "save": [],
+            "metadata": { "args": args, "policy": {
+                "directory": "/work/repo", "canonical": "plugin::codepuppy_hub_install", "askedBy": by,
+            } },
+        } });
+        let said = projector().project(&event);
+        let [EngineLiveNotification::ApprovalAsked(asked)] = said.as_slice() else { panic!("{said:?}") };
+        asked.asked_package().map(|(id, is_for_project)| (id.to_owned(), is_for_project))
+    };
+    let video = |is_for_project| Some((String::from("package:video"), is_for_project));
+    assert_eq!(asked(json!({ "id": "package:video" }), "install"), video(false));
+    assert_eq!(asked(json!({ "id": "package:video", "scope": "all-projects" }), "install"), video(false));
+    assert_eq!(asked(json!({ "id": "package:video", "scope": "this-project" }), "install"), video(true));
+    // One that is made in the chat has no id, and any other tool may be called with one.
+    assert_eq!(asked(json!({ "name": "mine", "files": {} }), "install"), None);
+    assert_eq!(asked(json!({ "id": "package:video" }), "policy"), None);
+    assert_eq!(asked(json!(null), "install"), None);
 }

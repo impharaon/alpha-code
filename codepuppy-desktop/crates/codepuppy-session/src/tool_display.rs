@@ -20,7 +20,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_contracts::session::{Excerpt, FailureCause, StepResult};
+use codepuppy_contracts::session::{Excerpt, FailureCause, InstallCall, StepResult};
 use serde::Deserialize;
 
 use crate::timeline::Span;
@@ -263,11 +263,13 @@ pub struct CallFacts {
     pub result: Option<Box<StepResult>>,
     /// The files it made or wrote as a whole, where its record says so.
     pub made: Option<Box<Vec<String>>>,
+    /// What a call says that looks for an extension or installs one.
+    pub install: Option<Box<InstallCall>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
     /// The calls of connectors in it. They say who was called and nothing of what was said, so a card that hides that
     /// has them too.
-    pub connector_calls: Vec<ConnectorCallRef>,
+    pub connector_calls: Box<[ConnectorCallRef]>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -361,7 +363,7 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Box<str>| Some(said(&text).into_boxed_str()).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, cause, result, made, subagent, connector_calls } = report.facts;
+        let CallFacts { time, purpose, error, cause, result, made, install, subagent, connector_calls } = report.facts;
         let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
@@ -371,6 +373,10 @@ impl ToolDisplaySnapshotV1 {
             cause: cause.filter(|cause| is_shown || **cause == FailureCause::NotAnswered),
             result: result.filter(|_| is_shown),
             made: made.filter(|_| is_shown),
+            install: install.filter(|_| is_shown).map(|install| {
+                let name = card_text(&install.name, MAX_TOOL_TITLE_CHARS);
+                Box::new(InstallCall { name, ..*install })
+            }),
             subagent: subagent.filter(|_| is_shown),
             connector_calls,
         };

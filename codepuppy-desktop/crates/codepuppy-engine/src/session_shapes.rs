@@ -29,6 +29,7 @@ use serde_json::Value;
 use crate::attached;
 
 pub(crate) mod failure;
+mod installs;
 mod results;
 mod writes;
 pub(crate) use writes::writes_of;
@@ -378,6 +379,10 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let made = made.filter(|made| !made.is_empty()).map(Box::new);
     let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
+    let said = || content?.iter().find_map(|item| text(item, "text"));
+    let install = display
+        .filter(|_| origin == ToolOrigin::Plugin)
+        .and_then(|_| installs::install_call(tool, input, metadata, words.or_else(said), status).map(Box::new));
     let subagent = is_subagent
         .then(|| {
             let facts = SubagentFacts { work_model: work_model(metadata), child_session: child_session(metadata) };
@@ -401,6 +406,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             cause: cause.map(Box::new),
             result,
             made,
+            install,
             subagent,
             connector_calls: connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect(),
         },

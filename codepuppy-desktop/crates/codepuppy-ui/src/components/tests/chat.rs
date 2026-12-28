@@ -8,7 +8,7 @@ use codepuppy_contracts::session::{
 use rune::clipboard;
 
 use super::*;
-use crate::approval_part_key;
+use crate::{BrandName, approval_part_key};
 
 const CHAT: &str = "test/chat";
 const LOG: &str = "test/chat:log";
@@ -551,6 +551,36 @@ fn a_question_says_what_was_written_on_lines_of_the_changes() {
         press_at(&mut rt, "test/question:copy");
         assert_eq!(clipboard.text().as_deref(), Some(&copied));
     }
+}
+
+/// `cards/hub-install-card.tsx` of the released client: a reader hears what was done with which extension and how it
+/// is now, and the buttons on it are pressed from the keyboard too.
+#[test]
+fn an_extension_the_assistant_installed_says_how_it_is_and_what_can_be_done() {
+    let key = |part: &str| format!("test/installed{part}");
+    let state = StatusMark::new(key("/state"), Status::Warning).label(text("需要登录")).pill();
+    let card = ExtensionCard::new(key(""), IconName::Package, text("安装扩展"), "GitHub")
+        .about(text("连接器 · 12 个工具"))
+        .meta(nodes![StatusMark::new(key("/dot"), Status::Warning).label(text("需要登录")).only()])
+        .lead(nodes![Glyph::new(key("/mark"), BrandName::Github).framed(LogoSize::Small)])
+        .state(nodes![state])
+        .actions(nodes![
+            Button::new(key("/help"), text("登录")).xs().press(GO),
+            Button::ghost(key("/show"), text("在定制中心查看")).xs().press("sample.open"),
+        ]);
+    let asks = ExtensionCard::new("test/asks", IconName::Package, text("安装扩展"), "GitHub");
+    let asks = asks.title(text("等待你允许安装『GitHub』")).lines(vec![text("来源：定制中心").into()]);
+    let mut rt = window(nodes![card, asks]);
+    let heard = |rt: &Runtime<Window>, key: &str| read(rt, key).label().unwrap_or_default().to_owned();
+    assert_eq!(read(&rt, "test/installed").role(), A11yRole::Status);
+    assert_eq!(heard(&rt, "test/installed"), "安装扩展\nGitHub\n连接器 · 12 个工具");
+    assert_eq!(heard(&rt, "test/asks"), "安装扩展\n等待你允许安装『GitHub』\n来源：定制中心");
+    assert_eq!(stops(&mut rt), ["test/installed/help", "test/installed/show"]);
+    for key in ["test/installed/help", "test/installed/show"] {
+        focus(&mut rt, key);
+        press_key(&mut rt, Key::Enter);
+    }
+    assert_eq!(sent(&mut rt), [GO, UiIntent::Command("sample.open")]);
 }
 
 #[test]

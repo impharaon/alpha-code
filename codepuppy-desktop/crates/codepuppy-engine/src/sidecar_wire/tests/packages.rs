@@ -5,12 +5,12 @@ use codepuppy_platform::{PackageLease, PlannedKind};
 
 use super::*;
 
-fn taken(kind: &str, message: Value) -> Result<SidecarInbound, WireError> {
+pub(super) fn taken(kind: &str, message: Value) -> Result<SidecarInbound, WireError> {
     decode_inbound(&inbound(1, 7, kind, message)).map(|decoded| decoded.message)
 }
 
 /// Admits `message` as request 7, answers it and gives what the sidecar is handed.
-fn answered(kind: &str, message: Value, reply: &HostReply) -> Value {
+pub(super) fn answered(kind: &str, message: Value, reply: &HostReply) -> Value {
     let (mut mux, mut ledger) = (mux(), ledger());
     let ticket = ledger.admit(&decode_inbound(&inbound(1, 7, kind, message)).unwrap()).unwrap();
     ts_body(&send_reply(&mut mux, &mut ledger, ticket, reply).unwrap())

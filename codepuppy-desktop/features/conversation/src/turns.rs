@@ -13,6 +13,7 @@ use crate::composer::{look, name};
 use crate::ending::{Ending, rests};
 use crate::failure::again as tried_again;
 use crate::files;
+use crate::installs;
 use crate::steps::{self, Course};
 use crate::{
     AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, LINKS, SendingView, TimelineItemView,
@@ -284,6 +285,7 @@ fn turn(
         TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
         _ => None,
     }));
+    nodes.extend(installs::nodes(&done));
     let is_work = |row: &&TimelineRowView| {
         !matches!(row.item, TimelineItemView::CompactionSummary { .. } | TimelineItemView::Stopped { .. })
     };

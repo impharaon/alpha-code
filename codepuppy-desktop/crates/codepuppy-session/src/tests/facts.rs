@@ -6,7 +6,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{FailureCause, PromptDelivery, TaskState};
+use codepuppy_contracts::session::{FailureCause, InstallCall, InstallStage, PromptDelivery, TaskState};
 
 use super::session;
 use super::timeline::{generation, live, mid, pid};
@@ -223,6 +223,12 @@ fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPay
     })
 }
 
+fn install(name: &str) -> InstallCall {
+    let source = Some(String::from("catalog"));
+    let (request, package, stage) = (None, None, InstallStage::Submitted);
+    InstallCall { name: String::from(name), source, request, package, is_for_project: false, stage }
+}
+
 #[test]
 fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when() {
     let said = CallFacts {
@@ -232,6 +238,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         cause: Some(Box::new(FailureCause::BrokeOff)),
         result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
         made: Some(Box::new(vec![String::from("a.txt")])),
+        install: Some(Box::new(install("GitHub token=abc123"))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
                 model: codepuppy_contracts::models::EngineModelRef {
@@ -242,12 +249,12 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             }),
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
-        connector_calls: vec![codepuppy_contracts::entities::ConnectorCallRef {
+        connector_calls: Box::new([codepuppy_contracts::entities::ConnectorCallRef {
             call_id: String::from("call_1"),
             connector: String::from("飞书"),
             tool: String::from("draw"),
             view: None,
-        }],
+        }]),
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -278,6 +285,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.error, Some(Box::new(format!("no such file\nsk-{REDACTED}").as_str().into())));
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!(facts.subagent, said.subagent);
+    assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
     let (about, facts) = shown(ToolOrigin::Mcp);
     // Which calls they were is said of a stranger too: what goes on after one is told by that.
     let connector_calls = said.connector_calls;

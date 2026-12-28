@@ -41,7 +41,7 @@ struct OpenTool {
 }
 
 /// Merges metadata entries from `next` into `into`. Returns true when a subagent fact (`sessionID` or
-/// `codepuppyWorkModel`) was added or changed.
+/// `codepuppyWorkModel`) was added or changed, or how far an install came (`stage`).
 fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
     let Some(incoming) = next.and_then(Value::as_object) else { return false };
     if !into.is_object() {
@@ -50,7 +50,7 @@ fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
     let Some(target) = into.as_object_mut() else { return false };
     let mut has_new_fact = false;
     for (key, value) in incoming {
-        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel") && target.get(key) != Some(value) {
+        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel" | "stage") && target.get(key) != Some(value) {
             has_new_fact = true;
         }
         target.insert(key.clone(), value.clone());

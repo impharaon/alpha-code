@@ -13,6 +13,7 @@ mod ending;
 mod failure;
 mod files;
 mod helpers;
+mod installs;
 mod models;
 mod record;
 mod steps;
@@ -22,7 +23,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
+    CanonicalDirectory, InboxItemId, InstallScope, MessageId, PackageId, PartId, PreviewResourceRef,
+    RiskClassification, SessionId,
 };
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -44,6 +46,7 @@ pub use elicitation::{
     elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
 pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
+pub use installs::{InstallHelp, InstallView};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView,
@@ -77,6 +80,8 @@ const FIGURES: &str = "conversation/figures";
 const FILES: &str = "conversation/files";
 /// What a step made or began.
 const OPENS: &str = "conversation/opens";
+/// The buttons on the card of an extension.
+const INSTALLS: &str = "conversation/installs";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
 /// The card of the approval that waits.
@@ -352,6 +357,8 @@ pub struct ToolCardView {
     pub work_model: Option<Box<SubagentModelView>>,
     /// The chat of the subagent it sent out.
     pub chat: Option<Box<SessionId>>,
+    /// What became of the extension it looked for or installed.
+    pub install: Option<Box<InstallView>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -1077,6 +1084,16 @@ pub enum PageAction {
     /// Go on writing in the composer.
     Write,
     OpenPlugins,
+    /// Show the page of this installed extension.
+    ShowPackage {
+        package: PackageId,
+        scope: InstallScope,
+    },
+    /// Do something about what keeps it from working.
+    SolvePackage {
+        package: PackageId,
+        scope: InstallScope,
+    },
     /// Read what was said in the chat again.
     ReadAgain,
     /// Take back every message that waits.
@@ -1106,6 +1123,8 @@ impl PageAction {
             | Self::ChooseFolder
             | Self::OpenPlugins
             | Self::Write
+            | Self::ShowPackage { .. }
+            | Self::SolvePackage { .. }
             | Self::ReadAgain
             | Self::NameMissing
             | Self::OpenConfiguration => &[],
@@ -1387,6 +1406,12 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
         UiIntent::Command(CONFIGURATION_COMMAND) => props.is_unconfigured.then_some(PageAction::OpenConfiguration),
+        UiIntent::Choose { listbox: INSTALLS, index } => match props.pressed(index)? {
+            (TimelineRowView { item: TimelineItemView::ToolCard(call), .. }, number) => {
+                call.install.as_ref()?.pressed(number)
+            }
+            _ => None,
+        },
         // A chat stays in its folder.
         UiIntent::Choose { listbox: FOLDERS, index } if props.is_first() => {
             props.folders.get(index).map(|entry| PageAction::OpenFolder(entry.folder.clone()))

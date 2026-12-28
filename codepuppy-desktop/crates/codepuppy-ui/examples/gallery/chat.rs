@@ -5,13 +5,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::session::{AnsweredQuestion, PlannedTask, SentComment, TaskState};
 use codepuppy_ui::components::{
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
-    ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
-    ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown,
-    MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
-    ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField,
-    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice,
-    TurnStep, TurnStepState, TurnSteps, offer_row_key,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, AttachmentState,
+    Button, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote,
+    ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine,
+    ExtensionCard, Glyph, Item, LogoSize, Mark, Markdown, MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon,
+    OfferList, OfferLook, OfferRow, OptionPills, PanelSide, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
+    QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack, Status, StatusMark, StepDetail,
+    StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
+    offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
@@ -270,6 +271,13 @@ fn turn(key: &'static str, nodes: Vec<Node>) -> Node {
     Stack::column(key).gap(16).children(nodes).into()
 }
 
+/// An extension the assistant installed.
+fn extension(key: &'static str, name: &str, state: &str, status: Status) -> ExtensionCard {
+    let picture = Glyph::new(format!("{key}-mark"), Mark::Letters(say(name))).framed(LogoSize::Small);
+    let state = StatusMark::new(format!("{key}-state"), status).label(say(state)).pill();
+    ExtensionCard::new(key, IconName::Package, say("安装扩展"), name).lead(nodes![picture]).state(nodes![state])
+}
+
 fn page(turns: Vec<Node>, composer: ComposerSurface) -> ChatPage {
     ChatPage::chat("gallery/chat", "sample", say("对话记录"))
         .turns(turns)
@@ -297,6 +305,22 @@ pub fn over(chosen: usize) -> Node {
         Markdown::new("gallery/answered", answer),
         ProducedFile::new("gallery/produced", "计划表对比.pdf").size("48 KB").press(GO),
         ProducedFile::new("gallery/produced-gone", "旧计划.md").lines((0, 12)),
+        extension("gallery/installed", "GitHub", "需要登录", Status::Warning)
+            .about(say("连接器"))
+            .meta(nodes![
+                ApprovalProvenance::new("gallery/installed-from", say("本地 · 定制中心")).mark(IconName::Monitor),
+                StatusMark::new("gallery/installed-dot", Status::Warning).label(say("需要登录")).only(),
+            ])
+            .actions(nodes![
+                Button::new("gallery/installed-help", say("登录")).xs().press(GO),
+                Button::ghost("gallery/installed-show", say("在定制中心查看"))
+                    .xs()
+                    .trailing(IconName::ArrowUpRight)
+                    .press(GO),
+            ]),
+        extension("gallery/gone", "Sentry", "未能安装", Status::Error)
+            .lines(vec![say("目录里已没有这一项").into()])
+            .actions(nodes![Button::new("gallery/gone-help", say("在定制中心查找")).xs().press(GO)]),
         AnswerFoot::new("gallery/foot", answer)
             .provider(Some(say("deepseek")))
             .agent(say("自动"))

@@ -62,7 +62,7 @@ use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
 use codepuppy_session::{EngineControl, LastAgent};
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
-use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime, Tx};
+use codepuppy_ui::host::{ClipboardImage, ElementInfo, Env, Key, Mods, Runtime, Tx};
 use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
 use entrypoints::*;
 use feature_conversation::{
@@ -1628,6 +1628,58 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
     choose_in(&mut run.rt, DETAIL_MENU, Message::CustomizationRemove);
     run.shows_packages();
     assert!(node(&run.rt, &card_of("notes")).is_none());
+    run.quits();
+}
+
+/// AC-17 of `SPEC-plugin-helper-and-hub` (BR-10): the model looks for an extension and installs it. The user is asked
+/// once, on a card in the chat which names it. Then it works, and the model hears in the same turn that it is there
+/// instead of waiting for an answer nobody gives; how the extension stands it can ask for later. The page of the
+/// extensions was never open.
+#[test]
+fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowed_it() {
+    let machine = machine("chat-finds-an-extension").with_the_own_tools_listed();
+    let publisher = Publisher::new();
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    publisher.publishes(&machine.world.platform, &[&filing()]);
+    let words = I18nCatalog::new(Locale::EnUs);
+    // What the chat has under the answer of the extension that was installed.
+    let shown = |rt: &Runtime<WindowShell>| {
+        let drawn = rt.elements();
+        let label = |part: &str| {
+            let is_it = |info: &&ElementInfo| info.key.as_deref().is_some_and(|key| key.ends_with(part));
+            drawn.iter().find(is_it)?.label.clone()
+        };
+        [":extension", ":extension/outcome"].map(label)
+    };
+
+    let mut run = Run::start(&machine);
+    run.begins();
+    let found = run.calls(&[("codepuppy_hub_search", json!({ "query": "filing" }))]);
+    assert!(found[0].contains("package:filing"), "{found:?}");
+    machine.gateway.calls_next("call_install", "codepuppy_hub_install", &json!({ "id": "package:filing" }));
+    machine.gateway.says_next("it is there");
+    run.send("install it", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+    let asked = node(&run.rt, &card("target")).unwrap();
+    let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
+    assert_eq!(asked.target, Some(words.filled(Message::InstallOfSkill, "Filing")));
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("it is there");
+    let heard = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+    assert!(heard.starts_with("installed"), "{heard}");
+    let [card, outcome] = shown(&run.rt);
+    assert!(card.as_deref().is_some_and(|card| card.contains("Filing")), "{card:?}");
+    assert_eq!(outcome, Some(words.text(Message::InstallCardDone).to_owned()));
+
+    let heard = run.calls(&[("skill", json!({ "id": "skill--filing" })), ("codepuppy_hub_status", json!({}))]);
+    assert!(heard[0].contains("Say filing."), "{heard:?}");
+    assert!(heard[1].contains("package:filing") && heard[1].contains("\"status\":\"enabled\""), "{heard:?}");
+    run.shows_package("filing");
+    choose_in(&mut run.rt, DETAIL_MENU, Message::CustomizationTurnOn);
+    let told = run.calls(&[("codepuppy_diagnostics", json!({}))]).pop().unwrap();
+    let report: Value = serde_json::from_str(&told).unwrap();
+    let extension = report["extensions"].as_array().unwrap().iter().find(|it| it["packageId"] == "package:filing");
+    assert_eq!(extension.map(|it| &it["enabled"]), Some(&json!(false)), "{told}");
     run.quits();
 }
 

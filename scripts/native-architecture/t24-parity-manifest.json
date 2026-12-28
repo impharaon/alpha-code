@@ -1645,6 +1645,7 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/catalog_trust.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/admission.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/chat_installs.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/hub.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
@@ -1660,13 +1661,14 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_goes_from_the_catalog_to_its_tombstone_by_presses_and_a_cold_start_agrees",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_asked_for_in_a_chat_is_on_record_only_after_the_user_confirmed_it_here",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_assistant_finds_a_package_and_installs_it_once_the_user_allowed_it_on_its_card",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_no_card_was_allowed_for_is_on_record_only_after_the_user_confirmed_it_on_the_page",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_catalog_that_cannot_be_fetched_or_verified_is_named_and_the_last_good_one_stays"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。页面只能装到全部项目，装到单个项目要从对话里发起。不显示包的来源证明和组成清单。候选包上走过对话里发起的安装，没有走过从目录页安装。装好以后，引擎用 `codepuppy.hub.request.request` 问结果，桌面不应答，模型要等 20 秒，只得到「已提交」。",
+      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。页面只能装到全部项目，装到单个项目要从对话里发起。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {
@@ -4355,17 +4357,19 @@
       "proofSide": "native",
       "evidenceLevel": "⑥",
       "closedBy": ["#2063"],
-      "closure": "对话里的安装请求先出现在页面上，用户确认后才入账。",
-      "gap": "候选包上由模型发起，用户在扩展页确认后才写入账本。桌面不应答 `codepuppy.hub.request.request`，所以模型只得到「已提交」。",
+      "closure": "对话里的安装请求先由用户在批准卡片上同意，同意后才入账，装得怎样回给模型。",
+      "gap": "候选包上走过的是改动之前的做法（在扩展页再确认一次），这一版还没有在候选包上走过。",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/chat_installs.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
       "requiredSymbols": ["request_from_chat", "confirm_request"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_asked_for_in_a_chat_is_on_record_only_after_the_user_confirmed_it_here",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_nobody_answered_in_time_still_can_be_and_one_a_clear_overtakes_is_gone"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_assistant_finds_a_package_and_installs_it_once_the_user_allowed_it_on_its_card",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_no_card_was_allowed_for_is_on_record_only_after_the_user_confirmed_it_on_the_page",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_nobody_decided_yet_is_asked_about_once_and_goes_with_a_clear_of_the_data"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
     },

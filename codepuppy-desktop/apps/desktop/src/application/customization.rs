@@ -1321,6 +1321,7 @@ impl HostCore {
     /// The connectors the engine runs may not be as they were. It is asked how they are with the next turn.
     pub(super) fn connectors_changed(&mut self) {
         self.extensions.asks_engine = Some(self.kernel.clock.monotonic());
+        self.conversation.connectors_changed();
     }
 
     /// Hears from the engine that runs how the connectors are, once something said that they changed, and again while

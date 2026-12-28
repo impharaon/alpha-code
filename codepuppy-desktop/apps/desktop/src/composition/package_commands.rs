@@ -44,12 +44,13 @@ pub(super) struct PackageCommands {
 
 /// Both names under which what was allowed for good in the project of `folder` counts, as its rules do
 /// (`codepuppy_permissions::partitions`): this desktop's and the engine's, `project` where that said it. The folder
-/// is that of the chat, never the one a command runs in.
+/// is that of the chat, never the one a command runs in. While nobody says the engine's, what was allowed under that is
+/// asked about once more.
 pub(super) fn workspace_of_chat(project: Option<&ProjectId>, folder: &CanonicalDirectory) -> Vec<WorkspacePartition> {
     let request = DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: folder.as_str().to_owned() };
     let own = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default());
     let own = own.ok().and_then(|location| location.project_id().ok());
-    let engines = project.cloned().or_else(|| codepuppy_engine::project_of(folder));
+    let engines = project.cloned().or_else(|| codepuppy_engine::project_of(folder).ok().flatten());
     own.into_iter().chain(engines).map(|project_id| WorkspacePartition::Project { project_id }).collect()
 }
 

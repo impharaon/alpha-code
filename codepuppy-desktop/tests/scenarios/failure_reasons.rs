@@ -465,7 +465,7 @@ fn a_reset_of_the_tools_that_ended_half_way_says_so_and_the_next_press_ends_it()
     let (damaged, closed, engine) = (is_damaged.clone(), is_closed.clone(), world.engine.state.clone());
     let said = |status, answer| entrypoints::Reply::Json(status, answer);
     // The engine has a project for every folder, also where there is no repository.
-    let project = codepuppy_engine::project_of(&world.directory()).unwrap().as_str().to_owned();
+    let project = codepuppy_engine::project_of(&world.directory()).unwrap().unwrap().as_str().to_owned();
     // The extension of the engine moves the document away, unless its folder is closed.
     let answer = move |asked: &Asked| match asked.line.strip_prefix("POST /api/rpc/codepuppy.tool-policy/") {
         None => Engine::answer(&mut engine.lock().unwrap(), asked),

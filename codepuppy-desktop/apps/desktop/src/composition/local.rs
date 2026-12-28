@@ -37,7 +37,7 @@ use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
-    own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
+    Unanswered, own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
 };
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
@@ -235,8 +235,9 @@ impl EngineProjects {
     }
 
     /// What the engine that has `directory` open calls its project, or the next one to open it will. None is
-    /// started to say it, and none is held while the folder itself is looked at, which may never answer.
-    pub fn name(self, directory: &CanonicalDirectory) -> Option<ProjectId> {
+    /// started to say it, and none is held while the folder itself is looked at, which may never answer: then nobody
+    /// knows the name.
+    pub fn name(self, directory: &CanonicalDirectory) -> Result<Option<ProjectId>, Unanswered> {
         let demand = EngineDemand {
             policy: ActivationPolicy::OnEvent,
             reason: ActivationReason::RequiredHook,
@@ -246,7 +247,7 @@ impl EngineProjects {
             let running = engine.running_generation()?;
             engine.on_connection_of(running, demand, |engine| codepuppy_engine::project_opened_by(engine, directory))?
         });
-        told.unwrap_or_else(|| codepuppy_engine::project_of(directory))
+        told.map_or_else(|| codepuppy_engine::project_of(directory), Ok)
     }
 }
 

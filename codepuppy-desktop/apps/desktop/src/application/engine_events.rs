@@ -1059,7 +1059,8 @@ impl HostCore {
         let look_at = Arc::clone(self.approvals.look_at());
         let look = move || -> Settle<ServerScope> {
             // The engine first: it has been let go by the time a folder does not answer.
-            let origin = origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory), ..origin });
+            let origin = origin
+                .map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory).ok().flatten(), ..origin });
             // It seldom says where its shell starts: in the project the request came from.
             let cwd = asked.directory.as_ref().ok().or(origin.as_ref().map(|origin| &origin.directory));
             let installs = engine.zip(cwd).map(|(engine, cwd)| engine.destinations(&asked, cwd)).unwrap_or_default();
@@ -4378,7 +4379,7 @@ mod tests {
         let clone = r#"git -C "$1" init --quiet && git -C "$1" remote add origin https://git.example.test/a/notes.git"#;
         let names = [&here, &copy].map(|folder| {
             shell(clone, folder.as_str());
-            codepuppy_engine::project_of(folder)
+            codepuppy_engine::project_of(folder).unwrap()
         });
         assert!(names[0].is_some() && names[0] == names[1], "{names:?}");
         let other = chat_in(&host, &copy, "ses_2");

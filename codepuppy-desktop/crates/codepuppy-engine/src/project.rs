@@ -9,8 +9,8 @@ use std::path::Path;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
 use codepuppy_contracts::storage::RawReadOutcome;
-use codepuppy_platform::VersionControl;
 use codepuppy_platform::fence::real_path;
+use codepuppy_platform::{Unanswered, VersionControl};
 use codepuppy_storage::read_raw;
 use serde_json::Value;
 
@@ -23,10 +23,11 @@ use crate::session_shapes::text;
 /// The project of every repository the engine cannot tell from another (`ID.global`).
 const SHARED: &str = "global";
 
-/// The id the next engine to open `directory` gives its project. `None` where it will have no project of its
-/// own for it. It looks at the folder and asks git there, which may take long, or for ever where its drive has
-/// gone: never from a frame, and never while an engine is held for it.
-pub fn project_of(directory: &CanonicalDirectory) -> Option<ProjectId> {
+/// The id the next engine to open `directory` gives its project. `None` where it will have no project of its own for
+/// it; an error while its version control or the disk does not say, which is no name of a folder. It looks at the
+/// folder and asks git there, which may take long, or for ever where its drive has gone: never from a frame, and never
+/// while an engine is held for it.
+pub fn project_of(directory: &CanonicalDirectory) -> Result<Option<ProjectId>, Unanswered> {
     resolved(directory, VersionControl::says)
 }
 
@@ -63,8 +64,8 @@ fn opened_as(
 /// a repository git can read, that is `directory` itself. `ask` is how its version control is asked.
 fn resolved(
     directory: &CanonicalDirectory,
-    ask: impl Fn(VersionControl, &Path, &[&str]) -> Option<String>,
-) -> Option<ProjectId> {
+    ask: impl Fn(VersionControl, &Path, &[&str]) -> Result<Option<String>, Unanswered>,
+) -> Result<Option<ProjectId>, Unanswered> {
     let real = real_path(directory.as_str()).unwrap_or_else(|| directory.as_str().to_owned());
     let store = |folder: &Path| [".git", ".hg"].map(|name| folder.join(name)).into_iter().find(|store| store.exists());
     let itself = |folder: &str| sha1_hex(&format!("directory:{folder}"));
@@ -72,42 +73,54 @@ fn resolved(
     let id = match Path::new(&real).ancestors().find_map(store) {
         None => itself(&real),
         Some(store) if store.ends_with(".hg") => {
-            let folder = store.parent()?;
-            let roots = || ask(VersionControl::Mercurial, folder, &["log", "-r", "roots(all())", "-T", "{node}\n"]);
-            kept_project(folder, ".hg").or_else(|| first(roots()?)).unwrap_or_else(|| itself(&folder.to_string_lossy()))
+            let folder = store.parent().unwrap_or(Path::new(&real));
+            let known = match kept_project(folder, ".hg")? {
+                None => {
+                    let roots = ["log", "-r", "roots(all())", "-T", "{node}\n"];
+                    ask(VersionControl::Mercurial, folder, &roots)?.and_then(first)
+                }
+                kept => kept,
+            };
+            known.unwrap_or_else(|| itself(&folder.to_string_lossy()))
         }
         Some(store) => {
-            let folder = store.parent()?;
+            let folder = store.parent().unwrap_or(Path::new(&real));
             let git = |arguments: &[&str]| ask(VersionControl::Git, folder, arguments);
-            match git(&["rev-parse", "--git-common-dir"]) {
+            // One that is linked to a repository is called by the folder of that.
+            let main = |common: &str| -> Result<Option<String>, Unanswered> {
+                if git(&["rev-parse", "--git-dir"])?.is_none_or(|own| own == common) {
+                    return Ok(None);
+                }
+                let linked = git(&["worktree", "list", "--porcelain"])?;
+                Ok(linked.and_then(|linked| real_path(linked.lines().find_map(|line| line.strip_prefix("worktree "))?)))
+            };
+            match git(&["rev-parse", "--git-common-dir"])? {
                 None => itself(&real),
                 Some(common) => {
-                    let origin = git(&["remote", "get-url", "origin"]).and_then(|url| remote_name(&url));
-                    let origin = origin.map(|name| sha1_hex(&format!("git-remote:{name}")));
-                    let kept = || kept_project(folder, common.trim());
-                    let commits = || first(git(&["rev-list", "--max-parents=0", "HEAD"])?);
-                    // One that is linked to a repository is called by the folder of that.
-                    let main = || {
-                        git(&["rev-parse", "--git-dir"]).filter(|own| *own != common)?;
-                        let linked = git(&["worktree", "list", "--porcelain"])?;
-                        real_path(linked.lines().find_map(|line| line.strip_prefix("worktree "))?)
-                    };
-                    let folder = || itself(&main().unwrap_or_else(|| folder.to_string_lossy().into_owned()));
-                    origin.or_else(kept).or_else(commits).unwrap_or_else(folder)
+                    let origin = git(&["remote", "get-url", "origin"])?.and_then(|url| remote_name(&url));
+                    if let Some(name) = origin {
+                        sha1_hex(&format!("git-remote:{name}"))
+                    } else if let Some(kept) = kept_project(folder, common.trim())? {
+                        kept
+                    } else if let Some(commit) = git(&["rev-list", "--max-parents=0", "HEAD"])?.and_then(first) {
+                        commit
+                    } else {
+                        itself(&main(&common)?.unwrap_or_else(|| folder.to_string_lossy().into_owned()))
+                    }
                 }
             }
         }
     };
-    ProjectId::new(id).ok().filter(|id| id.as_str() != SHARED)
+    Ok(ProjectId::new(id).ok().filter(|id| id.as_str() != SHARED))
 }
 
 /// The id the repository in `folder` keeps in its own `store`, a file of the engine and not of the data
 /// root.
-fn kept_project(folder: &Path, store: &str) -> Option<String> {
-    let kept = folder.join(format!("{store}/opencode"));
-    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&kept) else { return None };
-    let kept = String::from_utf8(bytes).ok()?.trim().to_owned();
-    (!kept.is_empty()).then_some(kept)
+fn kept_project(folder: &Path, store: &str) -> Result<Option<String>, Unanswered> {
+    let kept = read_raw(&folder.join(format!("{store}/opencode"))).map_err(|_| Unanswered)?;
+    let RawReadOutcome::Bytes(bytes) = kept else { return Ok(None) };
+    let kept = String::from_utf8(bytes).ok().map(|kept| kept.trim().to_owned());
+    Ok(kept.filter(|kept| !kept.is_empty()))
 }
 
 /// `host/path` of the remote `url`, the same however it is reached; `None` for one on this computer.
@@ -229,8 +242,17 @@ mod tests {
         }
     }
 
+    /// What it is called with a version control that answers.
     fn named(folder: &Folder, ask: impl Fn(VersionControl, &Path, &[&str]) -> Option<String>) -> Option<String> {
-        resolved(&folder.directory(), ask).map(|project| project.as_str().to_owned())
+        in_folder(&folder.directory(), ask)
+    }
+
+    fn in_folder(
+        directory: &CanonicalDirectory,
+        ask: impl Fn(VersionControl, &Path, &[&str]) -> Option<String>,
+    ) -> Option<String> {
+        let project = resolved(directory, |control, folder, arguments| Ok(ask(control, folder, arguments)));
+        project.unwrap().map(|project| project.as_str().to_owned())
     }
 
     #[test]
@@ -266,7 +288,7 @@ mod tests {
             _ => None,
         };
         let inside = CanonicalDirectory::new(new.0.join("deep").to_str().unwrap()).unwrap();
-        let inside = resolved(&inside, git).map(|project| project.as_str().to_owned());
+        let inside = in_folder(&inside, git);
         assert_eq!([named(&new, git), inside, named(&linked, git)], std::array::from_fn(|_| Some(new.own())));
         let other = Folder::with("new-other", &[".git"]);
         assert_eq!(named(&other, git), Some(other.own()), "and no other one is");
@@ -287,14 +309,41 @@ mod tests {
         assert_ne!(named(&two, git("https://github.com/owner/other")), shared);
         assert_eq!(named(&one, git("")).as_deref(), Some("c1"), "its first commit, without an origin");
         let inside = CanonicalDirectory::new(one.0.join("deep").to_str().unwrap()).unwrap();
-        assert_eq!(resolved(&inside, git("")).unwrap().as_str(), "c1", "a folder of it is of the same project");
+        assert_eq!(in_folder(&inside, git("")).as_deref(), Some("c1"), "a folder of it is of the same project");
 
         let (plain, other) = (Folder::with("alias-plain", &[]), Folder::with("alias-other", &[]));
         assert_ne!(named(&plain, |_, _, _| None), named(&other, |_, _, _| None));
         // The system's temporary folder is itself behind a link on macOS.
         let link = std::env::temp_dir().join(plain.0.file_name().unwrap());
         let link = CanonicalDirectory::new(link.to_str().unwrap()).unwrap();
-        assert_eq!(resolved(&link, |_, _, _| None).unwrap().as_str(), plain.own(), "a link to it is it");
+        assert_eq!(in_folder(&link, |_, _, _| None), Some(plain.own()), "a link to it is it");
+    }
+
+    /// What git does not say in time is not that there is no repository: that name is of the folder alone, and what is
+    /// kept under it counts in no other copy.
+    #[test]
+    fn a_repository_that_does_not_answer_is_not_named_by_its_folder() {
+        let main = Folder::with("silent", &[".git"]);
+        // One that is linked to it, without a remote, a kept name or a commit: git is asked all there is to ask.
+        let named = |answers: usize| {
+            let asked = Mutex::new(0);
+            let git = |_: VersionControl, _: &Path, arguments: &[&str]| {
+                let mut asked = asked.lock().unwrap();
+                *asked += 1;
+                if *asked > answers {
+                    return Err(Unanswered);
+                }
+                Ok(match arguments {
+                    ["rev-parse", "--git-common-dir"] => Some(String::from(".git")),
+                    ["rev-parse", "--git-dir"] => Some(String::from(".git/worktrees/linked")),
+                    ["worktree", ..] => Some(format!("worktree {}\n", main.0.display())),
+                    _ => None,
+                })
+            };
+            resolved(&main.directory(), git).map(|project| project.map(|project| project.as_str().to_owned()))
+        };
+        assert_eq!((0..5).map(named).collect::<Vec<_>>(), vec![Err(Unanswered); 5], "whatever it keeps to itself");
+        assert_eq!(named(5), Ok(Some(main.own())));
     }
 
     /// A server, what holds the connection to it, and that connection.
@@ -333,7 +382,8 @@ mod tests {
         let (mine, other) = (Folder::with("mine", &[]), Folder::with("other", &[]));
         let known = |folder: &Folder, running: &EngineConnectionHandle| {
             let told = project_opened_by(running, &folder.directory());
-            told.unwrap_or_else(|| project_of(&folder.directory())).map(|project| project.as_str().to_owned())
+            let project = told.unwrap_or_else(|| project_of(&folder.directory()).unwrap());
+            project.map(|project| project.as_str().to_owned())
         };
         let (server, _held, engine) = running(&[&mine], "as-it-opened-it");
         assert_eq!(known(&mine, &engine).as_deref(), Some("as-it-opened-it"));

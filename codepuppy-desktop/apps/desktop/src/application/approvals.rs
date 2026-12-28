@@ -16,7 +16,7 @@ use codepuppy_permissions::is_persistent;
 use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
 use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
-use codepuppy_platform::plan_directory;
+use codepuppy_platform::{Unanswered, plan_directory};
 use codepuppy_session::projects::folder_name;
 use codepuppy_session::timeline::PartContent;
 use codepuppy_session::tool_display::ToolCallStatus;
@@ -753,20 +753,24 @@ impl HostCore {
     }
 
     /// Where the rules `window` lists and takes back are saved: under both names of the project its chat is
-    /// in, and those for every project. The lookup may ask the engine or git, so it runs off the frame.
-    pub(super) fn rule_partitions(&self, window: WindowId) -> impl FnOnce() -> RulePartitions + Send + 'static {
+    /// in, and those for every project. The lookup may ask the engine or git, so it runs off the frame; while neither
+    /// says what the project is called, nobody knows what is saved for it.
+    pub(super) fn rule_partitions(
+        &self,
+        window: WindowId,
+    ) -> impl FnOnce() -> Result<RulePartitions, Unanswered> + Send + 'static {
         let account = self.account.signed_in();
         let (project, projects) = (self.chat_project(window), EngineProjects::new(self.server.engine().cloned()));
         move || {
             let of_project = project.map(|(project_id, workspace, directory)| {
                 let workspace_key = workspace.as_str().to_owned();
                 let scope = ApprovalScope::Project { project_id, workspace_key };
-                partitions_of(&scope, account.as_ref(), projects.name(&directory))
+                Ok(partitions_of(&scope, account.as_ref(), projects.name(&directory)?))
             });
-            RulePartitions {
-                of_project: of_project.unwrap_or_default(),
+            Ok(RulePartitions {
+                of_project: of_project.transpose()?.unwrap_or_default(),
                 everywhere: partition_of(&ApprovalScope::User, account.as_ref()).into_iter().collect(),
-            }
+            })
         }
     }
 
@@ -820,9 +824,10 @@ impl HostCore {
         let of = (account_epoch, workspace.clone());
         let (look_up, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
         let read = move || -> Settle<ApprovalHost> {
-            let partitions = look_up();
-            let rules = policy.rules().ok().map(|document| listed_rules(&partitions, &document));
-            let (account_epoch, workspace) = of;
+            let partitions = look_up().ok();
+            let rules = partitions.as_ref().zip(policy.rules().ok());
+            let rules = rules.map(|(partitions, document)| listed_rules(partitions, &document));
+            let ((account_epoch, workspace), partitions) = (of, partitions.unwrap_or_default());
             let read = SavedRules { account_epoch, workspace, partitions, rules };
             Box::new(move |own, standing, _| {
                 own.rules_read(window, standing, read);
@@ -1265,7 +1270,8 @@ impl DesktopHost {
         let clock = Arc::clone(&core.kernel.clock);
         let projects = EngineProjects::new(core.server.engine().cloned());
         let origin = core.approval_origin(&session, facts.workspace_directory.as_ref());
-        let origin = origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory), ..origin });
+        let origin =
+            origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory).ok().flatten(), ..origin });
         {
             let mut desk = core.approvals.lock();
             desk.ask(request.clone(), session, facts, title.to_owned(), fence, clock.as_ref())?;
@@ -1508,9 +1514,10 @@ pub(super) mod tests {
         let window = host.open_window(Surface::Settings).window();
         let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
         let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
-        let mine = partitions_of(&scope, None, EngineProjects::default().name(&directory));
+        let mine = partitions_of(&scope, None, EngineProjects::default().name(&directory).unwrap());
         let user = partition_of(&ApprovalScope::User, None).unwrap();
-        let elsewhere = partitions_of(&scope, None, EngineProjects::default().name(&repository("other")))[1].clone();
+        let elsewhere =
+            partitions_of(&scope, None, EngineProjects::default().name(&repository("other")).unwrap())[1].clone();
         assert_eq!(mine.len(), 2, "the desktop's name of the project and the engine's");
         let policy = host.core.borrow().approvals.policy.clone();
         let both = vec![grant("shell", "cargo test"), grant("external_directory", "/work/other/*")];
@@ -1582,7 +1589,7 @@ pub(super) mod tests {
         let saved_in = || {
             let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
             let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
-            partitions_of(&scope, None, EngineProjects::default().name(&directory))
+            partitions_of(&scope, None, EngineProjects::default().name(&directory).unwrap())
         };
         let mine = saved_in();
         policy.save_rules(&mine, &["cargo test", "ls", "make"].map(|command| grant("shell", command))).unwrap();
@@ -1647,8 +1654,8 @@ pub(super) mod tests {
         pub(in crate::application) fn quick(name: &str) -> (CanonicalDirectory, Self) {
             let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
             let folder = std::env::temp_dir().join(format!("cp-slow-repository-{started}-{name}"));
-            let make = r#"git init -q "$1" && cd "$1" && pwd -P"#;
-            let made = run_tool("/bin/sh", &["-c", make, "sh", folder.to_str().unwrap()], &std::env::temp_dir());
+            let make = r#"git init -q "$1" && cd "$1" && git remote add origin "https://git.example.com/$2" && pwd -P"#;
+            let made = run_tool("/bin/sh", &["-c", make, "sh", folder.to_str().unwrap(), name], &std::env::temp_dir());
             let folder = CanonicalDirectory::new(made.trim_end()).unwrap();
             let store = Path::new(folder.as_str()).join(".git");
             (folder, Self { settings: store.join("config"), kept: store.join("kept") })
@@ -1675,6 +1682,40 @@ pub(super) mod tests {
             let [settings, kept] = [&self.settings, &self.kept].map(|file| file.to_str().unwrap());
             run_tool("/bin/sh", &["-c", script, "sh", settings, kept], &std::env::temp_dir());
         }
+    }
+
+    /// Git does not say what the repository is called, by which the engine has what was allowed in it. That is not that
+    /// nothing was: the page says that it cannot tell, and once git answers it lists the rule.
+    #[test]
+    fn the_rules_of_a_repository_that_does_not_answer_are_not_told_to_be_none() {
+        let (folder, slow) = SlowRepository::quick("rules");
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, Some(Path::new(folder.as_str()))).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        let project_id = codepuppy_engine::project_of(&folder).unwrap();
+        let policy = host.core.borrow().approvals.policy.clone();
+        let of_the_engine = {
+            let (own, workspace, _) = host.core.borrow().chat_project(window).unwrap();
+            let scope = ApprovalScope::Project { project_id: own, workspace_key: workspace.as_str().to_owned() };
+            partitions_of(&scope, None, project_id)[1].clone()
+        };
+        policy.save_rules(&[of_the_engine], &[grant("shell", "ls")]).unwrap();
+        let seen = || {
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
+            host.flush_background();
+            let core = host.core.borrow();
+            let shown = core.allowed_view(core.windows.get(&window).unwrap(), false);
+            (shown.is_unread, shown.rules.len())
+        };
+        slow.waits();
+        let unread = seen();
+        slow.answers();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::General)).unwrap();
+        assert_eq!((unread, seen()), ((true, 0), (false, 1)));
     }
 
     /// Nobody can say what the user chose about a tool while the engine that keeps it cannot be asked. "None" is a choice
@@ -1770,7 +1811,7 @@ pub(super) mod tests {
         host.core.borrow_mut().windows.get_mut(&window).unwrap().chat.as_mut().unwrap().session = Some(session.clone());
         let (saved_in, policy) = {
             let core = host.core.borrow();
-            (core.rule_partitions(window)().of_project, core.approvals.policy.clone())
+            (core.rule_partitions(window)().unwrap().of_project, core.approvals.policy.clone())
         };
         let allowed = || -> Vec<String> {
             policy.rules().unwrap().grants_in(&saved_in).into_iter().map(|grant| grant.resource.clone()).collect()
@@ -1850,7 +1891,7 @@ pub(super) mod tests {
         let (host, window) = start();
         let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
         let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
-        let names = partitions_of(&scope, None, EngineProjects::default().name(&directory));
+        let names = partitions_of(&scope, None, EngineProjects::default().name(&directory).unwrap());
         assert_eq!(names.len(), 2);
         let policy = host.core.borrow().approvals.policy.clone();
         let allowed = [grant("shell", "cargo test"), grant("shell", "ls")];

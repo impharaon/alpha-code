@@ -379,8 +379,9 @@ impl HostCore {
             let directory = directory.as_ref();
             let rules = ask(engine.as_ref(), |engine| engine.tool_inventory(directory, whose));
             let done = rules.and_then(|rules| {
-                let cleared = policy.clear_rules(partitions().of(!rules.is_of_a_project()));
-                let done = cleared
+                let partitions = partitions().map_err(|_| ToolRulesError::NotWritten)?;
+                let done = policy
+                    .clear_rules(partitions.of(!rules.is_of_a_project()))
                     .map_err(|_| ToolRulesError::NotWritten)
                     .and_then(|_| ask(engine.as_ref(), |engine| engine.reset_tool_rules(directory, whose)));
                 if let Some(engine) = &engine {

@@ -675,6 +675,26 @@ mod tests {
         }
     }
 
+    /// Nobody waits for more than the next answer of macOS: that it did not say it once is not remembered. Without a
+    /// proxy the way is then the direct one, in the same request or else in the next.
+    #[test]
+    fn settings_that_could_not_be_read_once_are_read_again_at_once() {
+        const NO_PROXY: &str = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n";
+        let failing_first = || {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let says =
+                move || (asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0).then(|| NO_PROXY.to_owned());
+            UserRoutes::played(says)
+        };
+        let to = |routes: &UserRoutes, within| routes.to(&target("api.example.com", 443), within);
+        let in_the_same = to(&failing_first(), Duration::from_secs(10));
+        let routes = failing_first();
+        let gave_up = to(&routes, Duration::ZERO);
+        let in_the_next = to(&routes, Duration::ZERO);
+        let direct = || Ok(vec![Route::Direct]);
+        assert_eq!((in_the_same, gave_up, in_the_next), (direct(), Err(ProxyUnread), direct()));
+    }
+
     #[test]
     fn a_proxy_of_the_variables_comes_before_that_of_the_settings() {
         let of = |set: &[(&str, &str)]| {

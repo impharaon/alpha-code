@@ -211,6 +211,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             }),
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
+        readings: Vec::new(),
     };
     let shown = |origin| {
         let mut chat = timeline();

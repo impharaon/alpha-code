@@ -19,6 +19,20 @@ pub fn attachment_bytes(url: &str, limit: u64) -> Option<Vec<u8>> {
     (!bytes.is_empty() && u64::try_from(bytes.len()).is_ok_and(|size| size <= limit)).then_some(bytes)
 }
 
+/// How many bytes [`attachment_bytes`] stands for without a limit. Nothing of a file is read; `None` for a folder.
+pub fn attachment_size(url: &str) -> Option<u64> {
+    match url.strip_prefix("data:") {
+        Some(data) => decoded_size(data.split_once(',').filter(|(head, _)| head.ends_with(";base64"))?.1),
+        None => std::fs::metadata(attachment_path(url)?).ok().filter(std::fs::Metadata::is_file).map(|file| file.len()),
+    }
+}
+
+/// How many bytes `data` is, which is base64. `None` for none.
+pub fn decoded_size(data: &str) -> Option<u64> {
+    let letters = data.trim_end_matches('=').len();
+    (letters > 0).then(|| u64::try_from(letters * 3 / 4).ok()).flatten()
+}
+
 /// The path a `file:` URL names: `file:///C:/a` is `C:/a`, and `file://server/a` is `//server/a`.
 pub fn attachment_path(url: &str) -> Option<PathBuf> {
     let named = percent_decode(url.strip_prefix("file://")?)?;
@@ -80,6 +94,18 @@ mod tests {
             (String::from("data:image/png,four"), 4, None),
         ] {
             assert_eq!(attachment_bytes(&url, limit), read, "{url} within {limit}");
+        }
+        for (url, size) in [
+            (url(&file), Some(4)),
+            (url(&empty), Some(0)),
+            (url(&folder), None),
+            (url(&folder.join("gone")), None),
+            (String::from("data:image/png;base64,Zm91cg=="), Some(4)),
+            (String::from("data:image/png;base64,Zm91cjQ="), Some(5)),
+            (String::from("data:image/png;base64,"), None),
+            (String::from("data:image/png,four"), None),
+        ] {
+            assert_eq!(attachment_size(&url), size, "{url}");
         }
         std::fs::remove_dir_all(&folder).unwrap();
     }

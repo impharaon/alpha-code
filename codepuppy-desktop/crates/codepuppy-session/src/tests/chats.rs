@@ -52,7 +52,9 @@ fn a_chat_is_named_by_what_was_said_first_and_found_by_the_words_of_its_name() {
     let mut sessions = SessionService::new();
     let elsewhere = CanonicalDirectory::new("/Users/a/other").unwrap();
     let file =
-        AttachmentPart { mime: String::new(), url: "file:///a".into(), filename: Some("预算 表.xlsx".into()) };
+        AttachmentPart {
+            url: "file:///a".into(), filename: Some("预算 表.xlsx".into()), ..AttachmentPart::default()
+        };
     open(&mut sessions, "ses_a", dir(), vec![text("\n  把定价表 Pricing 改成配置读取\n第二行"), text("更多")]);
     open(&mut sessions, "ses_b", dir(), vec![PartPayload::Attachment(file)]);
     open(&mut sessions, "ses_c", dir(), vec![text(&"长".repeat(100))]);
@@ -184,7 +186,7 @@ fn a_chat_is_copied_as_what_each_side_said_with_what_still_waits() {
         let facts = MessageFacts::default();
         HistoryMessage { id: MessageId::new(id).unwrap(), role, turn_id: None, facts, parts: parts.collect() }
     };
-    let file = AttachmentPart { mime: String::new(), url: "file:///a".into(), filename: None };
+    let file = AttachmentPart { url: "file:///a".into(), ..AttachmentPart::default() };
     let mut history = HistorySnapshot {
         generation: EngineGeneration::new(1),
         seq: EventSeq::new(1),

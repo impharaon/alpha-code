@@ -2883,6 +2883,63 @@ messages! {
     ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationComments = "conversation.comments" { zh: "{} 条审查评论", en: "{} review comments" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
+    ConversationAttachments = "conversation.attachments" { zh: "{} 个附件", en: "{} attachments" }
+    ConversationAttachmentInline = "conversation.attachment.inline" { zh: "直接进对话", en: "Sent as text" }
+    ConversationAttachmentLocal = "conversation.attachment.local" { zh: "本机读取", en: "Read on this Mac" }
+    ConversationPicturesSeen = "conversation.pictures.seen" {
+        zh: "{} 张图片：当前模型可以直接看图",
+        en: "{} images: this model can see images"
+    }
+    ConversationPicturesTold = "conversation.pictures.told" {
+        zh: "{} 张图片：当前模型看不了图，发送时由 Code Puppy 云识图后转成文字 · 按次计费，图片会上传",
+        en: "{} images: this model can’t see images — Code Puppy Cloud will describe them in text when you send · billed per use, images are uploaded"
+    }
+    ConversationPicturesUnseen = "conversation.pictures.unseen" {
+        zh: "{} 张图片：当前模型看不了图 · 换一个能看图的模型，或登录后用云端识图",
+        en: "{} images: this model can’t see images · pick one that can, or sign in to use cloud recognition"
+    }
+    ConversationPicturesUnsure = "conversation.pictures.unsure" {
+        zh: "{} 张图片：还不确定当前模型能不能看图",
+        en: "{} images: not sure whether this model can see images"
+    }
+    ConversationPictureOpen = "conversation.picture.open" { zh: "看大图：{}", en: "View larger: {}" }
+    ConversationAttachmentSent = "conversation.attachment.sent" { zh: "已随消息发出", en: "Sent with the message" }
+    ConversationAttachmentKept = "conversation.attachment.kept" {
+        zh: "已存到本机，等助手读取",
+        en: "Saved, waiting to be read"
+    }
+    ConversationAttachmentWaits = "conversation.attachment.waits" {
+        zh: "等待本机读取工具 · 准备中",
+        en: "Waiting for the local reader · starting"
+    }
+    ConversationAttachmentRead = "conversation.attachment.read" { zh: "已读取", en: "Read" }
+    ConversationAttachmentNoReader = "conversation.attachment.no-reader" {
+        zh: "读取失败：本机读取工具没有启动",
+        en: "Couldn’t read: the local reader isn’t running"
+    }
+    ConversationAttachmentUnreadable = "conversation.attachment.unreadable" {
+        zh: "读取失败：文件打不开",
+        en: "Couldn’t read: the file can’t be opened"
+    }
+    ConversationAttachmentTimedOut = "conversation.attachment.timed-out" {
+        zh: "读取失败：读取超时",
+        en: "Couldn’t read: reading timed out"
+    }
+    ConversationAttachmentReadFailed = "conversation.attachment.read-failed" { zh: "读取失败", en: "Read failed" }
+    ConversationAttachmentNotRead = "conversation.attachment.not-read" {
+        zh: "这一轮助手没有读取",
+        en: "Not read this turn"
+    }
+    ConversationAttachmentBlank = "conversation.attachment.blank" {
+        zh: "读到 0 字，可能是扫描件",
+        en: "0 characters found — may be a scan"
+    }
+    ConversationReadAttachmentAgain = "conversation.attachment.read-again" { zh: "重新读取", en: "Read again" }
+    ConversationAskToRead = "conversation.attachment.ask-to-read" { zh: "请助手读取", en: "Ask to read" }
+    ConversationReadRequest = "conversation.attachment.read-request" {
+        zh: "请读取附件「{}」",
+        en: "Please read the attachment “{}”"
+    }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
     ConversationTranscriptReady = "conversation.transcript.ready" { zh: "文字稿已就绪", en: "Transcript ready" }

@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_ui::components::{
-    AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
+    AnswerFoot, CommentCard, Picture, PictureRoute, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key,
+    queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
@@ -36,11 +37,28 @@ fn asked(id: &str, words: &str) -> TimelineRowView {
     TimelineRowView { part, message: message(id), is_users: true, begins_turn: true, item }
 }
 
-/// A file that went with the message `id`.
-fn with_file(id: &str, name: &str, status: ChipStatus) -> TimelineRowView {
-    let item = TimelineItemView::Attachment(AttachmentChipView { url: text(name), name: text(name), status });
-    let part = PartId::new(format!("{id}:file-0")).unwrap();
+/// The file `name` at `address`, with nothing to say about it.
+fn file(address: &str, name: &str) -> AttachmentChipView {
+    AttachmentChipView { url: text(address), name: text(name), ..AttachmentChipView::default() }
+}
+
+/// `file` as the part `part` of a message.
+fn sent_as(part: &str, file: AttachmentChipView) -> AttachmentChipView {
+    AttachmentChipView { part: Some(PartId::new(part).unwrap()), ..file }
+}
+
+/// `file`, which is the part `part` of the message `id`.
+fn with_file(id: &str, part: &str, file: AttachmentChipView) -> TimelineRowView {
+    let part = PartId::new(part).unwrap();
+    let item = TimelineItemView::Attachment(sent_as(part.as_str(), file));
     TimelineRowView { part, message: message(id), is_users: true, begins_turn: false, item }
+}
+
+/// A picture of `size`, in one colour.
+fn pictured(size: (u32, u32), file: AttachmentChipView) -> AttachmentChipView {
+    let rgba = [40, 80, 200, 255].repeat((size.0 * size.1) as usize).into();
+    let picture = Picture { width: size.0, height: size.1, rgba };
+    AttachmentChipView { picture: Some(PictureView::Shown { picture, size }), ..file }
 }
 
 /// A part of the answer.
@@ -132,7 +150,7 @@ fn answered() -> Vec<TimelineRowView> {
     let search = card("web_search", ToolSourceView::Cloud, Some("会议纪要 模板"), ToolStatusView::Done);
     vec![
         asked("msg_1", "帮我总结这段会议录像"),
-        with_file("msg_1", "会议.mp4", ChipStatus::TranscriptReady),
+        with_file("msg_1", "msg_1:file-0", file("", "会议.mp4")),
         thought("think", "**先读文字稿**\n\n再按议题归纳", false),
         used("read_1", "read", "/Users/a/report/notes.md"),
         used("read_2", "read", "/Users/a/report/todo.md"),
@@ -185,12 +203,8 @@ fn waiting_for_approval() -> ViewProps {
         draft: text("再加一张图表"),
         preedit: Some(text("tu")),
         attachments: vec![
-            AttachmentChipView {
-                url: text("file:///访谈.mp3"),
-                name: text("访谈.mp3"),
-                status: ChipStatus::Transcribing,
-            },
-            AttachmentChipView { url: text("file:///数据.csv"), name: text("数据.csv"), status: ChipStatus::Plain },
+            AttachmentChipView { status: ChipStatus::Transcribing, ..file("file:///访谈.mp3", "访谈.mp3") },
+            file("file:///数据.csv", "数据.csv"),
         ],
         ..chat(rows)
     }
@@ -432,14 +446,11 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
 
 #[test]
 fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
-    let attachments =
-        vec![AttachmentChipView {
-            url: text("file:///报价.csv"), name: text("报价.csv"), status: ChipStatus::Plain
-        }];
+    let attachments = vec![file("file:///报价.csv", "报价.csv")];
     let sending = SendingView {
         message: message("msg_new"),
         text: text("改成从配置读取"),
-        attachments: attachments.clone(),
+        attachments: vec![sent_as("msg_new:file:0", file("file:///报价.csv", "报价.csv"))],
         waits: false,
     };
     let draft = ViewProps {
@@ -468,10 +479,14 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     let line = label(&runtime(&asks), "conversation/turn-msg_new:steps");
     assert!(line.starts_with("等待你的决定"), "{line}");
 
-    // Its bubble has the same key when the engine has it.
-    let sent = ViewProps { execution: ExecutionView::Running, ..chat(vec![asked("msg_new", "改成从配置读取")]) };
-    let rt = runtime(&sent);
+    // Its bubble and its file have the same keys when the engine has it.
+    let sent = item_key(&PartId::new("msg_new:file:0").unwrap());
+    assert!(find(&rt, &sent).is_some());
+    let arrived = with_file("msg_new", "msg_new:file:0", file("", "报价.csv"));
+    let arrived = chat(vec![asked("msg_new", "改成从配置读取"), arrived]);
+    let rt = runtime(&ViewProps { execution: ExecutionView::Running, ..arrived });
     assert_eq!(element(&rt, &format!("{bubble}:body")).text.as_deref(), Some("改成从配置读取"));
+    assert!(find(&rt, &sent).is_some());
     assert_eq!(label(&rt, "conversation/turn-msg_new:steps"), "正在思考");
 }
 
@@ -487,7 +502,6 @@ fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
     assert_eq!(read(&rt, "conversation/item-msg_1:text:0").role(), A11yRole::Article);
     let file = element(&rt, "conversation/item-msg_1:file-0");
     assert_eq!((file.role, file.label.as_deref()), ("listitem", Some("会议.mp4")));
-    assert!(shows(&rt, "文字稿已就绪"), "a recording says that what is said in it is known (#233)");
     let upper = |rt: &Runtime<Window>, key: &str| element(rt, key).rect[1];
     assert!(upper(&rt, steps) < upper(&rt, "conversation/item-answer:body"));
 
@@ -509,17 +523,7 @@ fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
 fn timed() -> ViewProps {
     let step = |part: &str, name: &str, about: &str, time| {
         let step = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
-        (
-            row(
-                part,
-                TimelineItemView::Attachment(AttachmentChipView {
-                    url: text(""),
-                    name: text(""),
-                    status: ChipStatus::Plain,
-                }),
-            ),
-            { ToolCardView { time, ..step } },
-        )
+        (row(part, TimelineItemView::Attachment(file("", ""))), { ToolCardView { time, ..step } })
     };
     let put = |(row, card)| TimelineRowView { item: TimelineItemView::ToolCard(card), ..row };
     let thought = |part: &str, words: &str, millis| {
@@ -740,7 +744,7 @@ fn the_comments_that_went_with_a_message_stand_in_it() {
     let alone = [comment("b.rs", 3, "改名")];
     let props = chat(vec![
         commented("msg_1", "看一下", &both),
-        with_file("msg_1", "日志.txt", ChipStatus::Plain),
+        with_file("msg_1", "msg_1:file-0", file("", "日志.txt")),
         said("answer", "好"),
         commented("msg_2", "", &alone),
     ]);
@@ -1307,28 +1311,24 @@ fn the_composer_shows_what_is_composed_and_says_what_it_waits_for() {
 fn every_attached_file_stands_in_the_composer_and_can_be_taken_away() {
     let props = waiting_for_approval();
     let mut rt = runtime(&props);
-    let file = |index: usize| format!("{ATTACHED_FILES}#{index}");
-    assert_eq!([0, 1].map(|index| label(&rt, &file(index))), ["访谈.mp3", "数据.csv"].map(text));
+    let at = |index: usize| format!("{ATTACHED_FILES}#{index}");
+    assert_eq!([0, 1].map(|index| label(&rt, &at(index))), ["访谈.mp3", "数据.csv"].map(text));
     assert!(shows(&rt, "正在生成文字稿…"));
-    let remove = format!("{}:remove", file(1));
+    let remove = format!("{}:remove", at(1));
     assert_eq!(label(&rt, &remove), "移除附件 数据.csv");
     assert_eq!(does(&mut rt, &props, &remove), Some(FeatureAction::RemoveAttachment(text("file:///数据.csv"))));
     assert_eq!(intent_action(&props, choose(ATTACHED_FILES, 2)), None);
 
     // However many there are, each has its button. One whose words could not be written is sent as it is.
     let many = (0..11).map(|index| AttachmentChipView {
-        url: format!("file:///录音{index}.mp3"),
-        name: format!("录音{index}.mp3"),
         status: ChipStatus::Reading,
+        ..file(&format!("file:///录音{index}.mp3"), &format!("录音{index}.mp3"))
     });
-    let failed = AttachmentChipView {
-        url: text("file:///录音.m4a"),
-        name: text("录音.m4a"),
-        status: ChipStatus::TranscriptFailed,
-    };
+    let failed = file("file:///录音.m4a", "录音.m4a");
+    let failed = AttachmentChipView { status: ChipStatus::TranscriptFailed, ..failed };
     let many = ViewProps { attachments: many.chain([failed]).collect(), ..chat(answered()) };
     let rt = runtime(&many);
-    assert!(find(&rt, &format!("{}:remove", file(11))).is_some());
+    assert!(find(&rt, &format!("{}:remove", at(11))).is_some());
     assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::ConversationTranscriptFailed)));
     assert_eq!(
         intent_action(&many, choose(ATTACHED_FILES, 11)),
@@ -1342,7 +1342,7 @@ fn every_attached_file_stands_in_the_composer_and_can_be_taken_away() {
     let mut rt = runtime(&noted);
     let list = element(&rt, "conversation/composer:comments");
     assert_eq!((list.role, list.label.as_deref()), ("list", Some("2 条审查评论")));
-    let [above, under] = [element(&rt, &file(0)), element(&rt, COMPOSER)].map(|info| info.rect);
+    let [above, under] = [element(&rt, &at(0)), element(&rt, COMPOSER)].map(|info| info.rect);
     assert!(above[1] + above[3] < list.rect[1] && list.rect[1] + list.rect[3] <= under[1], "{:?}", list.rect);
     assert!(shows(&rt, "旧版本"), "of the second one");
     assert_eq!(label(&rt, &format!("{COMMENTS}-1:remove")), "删除评论 b.rs:2 · \"改掉\"");
@@ -1361,6 +1361,139 @@ fn every_attached_file_stands_in_the_composer_and_can_be_taken_away() {
     let more = [press(&mut rt, NAME_FILES), press(&mut rt, PLUGINS)];
     let more = more.map(|press| page_action(&chat(answered()), press.unwrap()));
     assert_eq!(more, [Some(PageAction::NameFiles), Some(PageAction::OpenPlugins)]);
+}
+
+/// Before a file goes out it says how it gets to the model: a picture is there to see, opens large, and under all of
+/// them stands what the chosen model does with them.
+#[test]
+fn a_file_says_how_it_gets_to_the_model() {
+    let attached = |picture_route| ViewProps {
+        attachments: vec![
+            AttachmentChipView {
+                size: Some(1_572_864),
+                way: Some(Message::ConversationAttachmentLocal),
+                ..file("file:///a/报价.pdf", "报价.pdf")
+            },
+            pictured((160, 100), file("file:///a/首页.png", "首页.png")),
+            AttachmentChipView { picture: Some(PictureView::Loading), ..file("file:///a/b.png", "b.png") },
+            AttachmentChipView {
+                size: Some(2100),
+                picture: Some(PictureView::Unseen),
+                ..file("file:///a/动图.gif", "动图.gif")
+            },
+        ],
+        picture_route,
+        ..chat(answered())
+    };
+    let props = attached(PictureRoute::Told);
+    let mut rt = runtime(&props);
+    let list = element(&rt, "conversation/composer:files");
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("4 个附件")));
+    let at = |index: usize| format!("{ATTACHED_FILES}#{index}");
+    let read_as = |rt: &Runtime<Window>, index: usize| read(rt, &at(index)).description().map(str::to_owned);
+    assert_eq!([0, 3].map(|index| read_as(&rt, index)), [Some(text("本机读取 · 1.5 MB")), Some(text("2 KB"))]);
+    for (route, words) in [
+        (PictureRoute::Told, "3 张图片：当前模型看不了图，发送时由 Code Puppy 云识图后转成文字 · 按次计费，图片会上传"),
+        (PictureRoute::Seen, "3 张图片：当前模型可以直接看图"),
+        (PictureRoute::Unseen, "3 张图片：当前模型看不了图 · 换一个能看图的模型，或登录后用云端识图"),
+        (PictureRoute::Unsure, "3 张图片：还不确定当前模型能不能看图"),
+    ] {
+        assert!(shows(&runtime(&attached(route)), words), "{route:?}");
+    }
+    let none = ViewProps { attachments: vec![file("file:///a.csv", "a.csv")], ..chat(answered()) };
+    assert!(find(&runtime(&none), "conversation/composer:route").is_none(), "there is no picture");
+
+    // Only what is there to see opens.
+    let open = format!("{}:open", at(1));
+    assert_eq!(label(&rt, &open), "看大图：首页.png");
+    let id = text("file:///a/首页.png");
+    assert_eq!(does(&mut rt, &props, &open), Some(FeatureAction::OpenPicture(id)));
+    assert!(find(&rt, &format!("{}:open", at(2))).is_none(), "it is on its way");
+    let remove = FeatureAction::RemoveAttachment(text("file:///a/首页.png"));
+    assert_eq!(does(&mut rt, &props, &format!("{}:remove", at(1))), Some(remove));
+
+    let Some(PictureView::Shown { picture, size }) = props.attachments[1].picture.clone() else { panic!() };
+    let large = LargePictureView { name: text("首页.png"), picture, size, bytes: Some(800) };
+    let large = ViewProps { looks_at: Some(large), ..props };
+    let mut rt = runtime(&large);
+    let panel = read(&rt, LARGE_PICTURE);
+    assert_eq!((panel.role(), panel.label()), (A11yRole::Dialog, Some("首页.png")));
+    assert_eq!(panel.description(), Some("160 × 100 · 1 KB"));
+    assert_eq!(does(&mut rt, &large, &format!("{LARGE_PICTURE}:close")), Some(FeatureAction::ClosePicture));
+}
+
+/// Once it went out a file says what became of it, and asks the assistant for it where that helps.
+#[test]
+fn a_file_of_a_message_says_what_became_of_it() {
+    let note = |words, tone, ask| Some(FileNote { words, tone, ask });
+    let [again, ask] = [Message::ConversationReadAttachmentAgain, Message::ConversationAskToRead];
+    let new = |name: &str, note| AttachmentChipView { size: Some(49_152), note, ..file("", name) };
+    let is_read = note(Message::ConversationAttachmentRead, Some(Tone::Success), None);
+    let failed = note(Message::ConversationAttachmentNoReader, Some(Tone::Danger), Some(again));
+    let unread = note(Message::ConversationAttachmentNotRead, Some(Tone::Warning), Some(ask));
+    let kept = note(Message::ConversationAttachmentKept, None, None);
+    let clip = AttachmentChipView { way: Some(Message::ConversationAttachmentLocal), ..new("会议.mp4", None) };
+    let files = [new("1.pdf", is_read), new("2.docx", failed), new("3.xlsx", unread), new("4.pdf", kept), clip];
+    let rows = files.into_iter().enumerate().map(|(at, file)| with_file("msg_1", &format!("msg_1:file:{at}"), file));
+    let rows: Vec<TimelineRowView> = [asked("msg_1", "看一下")].into_iter().chain(rows).collect();
+    let props = chat(rows);
+    let mut rt = runtime(&props);
+    let item = |at: usize| format!("conversation/item-msg_1:file:{at}");
+    let told = [0, 1, 2, 3, 4].map(|at| read(&rt, &item(at)).description().map(str::to_owned));
+    let expected = [
+        "已读取 · 48 KB",
+        "读取失败：本机读取工具没有启动",
+        "这一轮助手没有读取",
+        "已存到本机，等助手读取",
+        "本机读取 · 48 KB",
+    ];
+    assert_eq!(told, expected.map(|words| Some(text(words))));
+
+    let asks = [0, 1, 2, 3, 4].map(|at| find(&rt, &format!("{}:ask", item(at))).and_then(|info| info.label));
+    let asks = asks.map(|label| label.map(|label| label.to_string()));
+    assert_eq!(asks, [None, Some(text("重新读取 2.docx")), Some(text("请助手读取 3.xlsx")), None, None]);
+    for at in [1, 2] {
+        let part = PartId::new(format!("msg_1:file:{at}")).unwrap();
+        let asks = FeatureAction::AskToRead { message: message("msg_1"), part };
+        assert_eq!(does(&mut rt, &props, &format!("{}:ask", item(at))), Some(asks));
+    }
+    // While the chat goes back to one of its messages the next one is not the user's to change.
+    let moves = ViewProps { moving: true, ..props };
+    let mut rt = runtime(&moves);
+    assert!(find(&rt, &format!("{}:ask", item(1))).is_none());
+    assert_eq!(press(&mut rt, &item(1)), None);
+}
+
+/// The pictures of a message stand before its other files, and open large, also while it is on its way.
+#[test]
+fn a_picture_of_a_message_is_seen_and_opens_large() {
+    let picture = |at: usize, size| {
+        let part = format!("msg_1:file:{at}");
+        with_file("msg_1", &part, pictured(size, file("", &format!("{at}.png"))))
+    };
+    let document = with_file("msg_1", "msg_1:file:2", file("", "说明.pdf"));
+    let props = chat(vec![asked("msg_1", "看一下"), picture(0, (480, 240)), picture(1, (60, 60)), document]);
+    let mut rt = runtime(&props);
+    let open = |at: usize| format!("conversation/item-msg_1:file:{at}:open");
+    let extent = |rt: &Runtime<Window>, at: usize| {
+        let [.., width, height] = element(rt, &open(at)).rect;
+        (width - 2.0, height - 2.0)
+    };
+    assert_eq!([extent(&rt, 0), extent(&rt, 1)], [(104.0, 52.0), (60.0, 60.0)], "two beside each other");
+    let below = element(&rt, "conversation/item-msg_1:file:2").rect[1];
+    assert!(below > element(&rt, &open(0)).rect[1] + 52.0, "the other file is under them");
+    for at in [0, 1] {
+        let id = format!("msg_1:file:{at}");
+        assert_eq!(does(&mut rt, &props, &open(at)), Some(FeatureAction::OpenPicture(id)));
+    }
+
+    let attachments = vec![pictured((480, 240), sent_as("msg_2:file:0", file("file:///新的.png", "新的.png")))];
+    let sending = SendingView { message: message("msg_2"), text: text("还有这张"), attachments, waits: false };
+    let props = ViewProps { sending: vec![sending], ..props };
+    let mut rt = runtime(&props);
+    let open = "conversation/item-msg_2:file:0:open";
+    assert_eq!(element(&rt, open).rect[2], 242.0, "alone it is larger");
+    assert_eq!(does(&mut rt, &props, open), Some(FeatureAction::OpenPicture(text("msg_2:file:0"))));
 }
 
 #[test]

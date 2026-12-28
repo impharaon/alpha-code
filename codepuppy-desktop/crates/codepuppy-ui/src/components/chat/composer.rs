@@ -6,6 +6,7 @@ use super::super::draw::{Draw, Mark, around, outlined, raised, rest, soft};
 use super::super::layout::{TextSize, Weight};
 use super::super::status::drawn_share;
 use super::super::{ChoiceLabel, Fact, Gate, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width};
+use super::attachments::PictureRoute;
 use crate::icons::{IconName, stroked};
 use crate::theme::{Palette, Swatch};
 use crate::tokens::{focus, leading, radius};
@@ -724,6 +725,10 @@ pub struct ComposerSurface {
     pub is_first: bool,
     pub active: Option<String>,
     pub comments: Option<ChoiceLabel>,
+    /// What the files are called together.
+    pub files: Option<ChoiceLabel>,
+    /// How the pictures among them get to the model, as a sign and in words.
+    pub route: Option<(PictureRoute, ChoiceLabel)>,
     pub places: Places<8>,
 }
 
@@ -741,8 +746,26 @@ impl ComposerSurface {
             is_first: false,
             active: None,
             comments: None,
+            files: None,
+            route: None,
             places,
         }
+    }
+
+    /// The files that go with the message, over the text: [`super::AttachmentChip`]s and
+    /// [`super::AttachedPicture`]s, which `label` names together.
+    #[must_use]
+    pub fn attachments(mut self, label: impl Into<ChoiceLabel>, files: Vec<Node>) -> ComposerSurface {
+        self.files = Some(label.into());
+        self.places.put(1, files);
+        self
+    }
+
+    /// How the pictures among the files get to the model that is chosen, in a line under them.
+    #[must_use]
+    pub fn route(mut self, route: PictureRoute, words: impl Into<ChoiceLabel>) -> ComposerSurface {
+        self.route = Some((route, words.into()));
+        self
     }
 
     /// What was written on lines of the changes, over the text: small [`super::AttachmentChip`]s, which `label`
@@ -766,8 +789,6 @@ impl ComposerSurface {
     places! {
         /// What waits over it: a [`super::QueuedInputsBar`].
         fn queue => 0;
-        /// The files that go with the message, over the text.
-        fn attachments => 1;
         /// One [`ComposerNotice`] under the text.
         fn notice => 2;
         /// The controls at the left.
@@ -806,6 +827,8 @@ impl Part for ComposerSurface {
         tell(Fact::Words(Some(&self.label)));
         tell(Fact::Words(self.placeholder.as_ref()));
         tell(Fact::Words(self.comments.as_ref()));
+        tell(Fact::Words(self.files.as_ref()));
+        tell(Fact::Words(self.route.as_ref().map(|(_, words)| words)));
     }
 
     fn width(&self) -> Width {
@@ -855,11 +878,16 @@ impl Part for ComposerSurface {
             .children(draw.nodes(self.places.at(4)));
 
         // The files stand in one line, which scrolls sideways and fades where it goes on.
-        let files = self.places.at(1);
-        let files = (!files.is_empty()).then(|| {
-            let line = row().gap(2.0).pt(6.0).pr(8.0).pb(2.0).pl(14.0).children(draw.nodes(files));
-            let files = row().key(format!("{key}:files")).role(Role::List.aria()).w_full().scroll_x();
-            files.clip_fade_x_edges(0.0, 40.0).child(line)
+        let files = self.files.as_ref().filter(|_| !self.places.at(1).is_empty()).map(|label| {
+            let line = row().gap(2.0).pt(6.0).pr(8.0).pb(2.0).pl(14.0).children(draw.nodes(self.places.at(1)));
+            let files = row().key(format!("{key}:files")).role(Role::List.aria()).label(draw.say(label));
+            files.w_full().scroll_x().clip_fade_x_edges(0.0, 40.0).child(line)
+        });
+        let route = self.route.as_ref().filter(|_| files.is_some()).map(|(route, words)| {
+            let ink = palette.text_secondary;
+            let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, ink);
+            let line = row().key(format!("{key}:route")).role(Role::Status.aria()).w_full().items_center().gap(6.0);
+            line.pt(4.0).px(14.0).child(route.sign(13.0, ink)).child(words)
         });
         let comments = self.comments.as_ref().filter(|_| !self.places.at(7).is_empty()).map(|label| {
             let above = if files.is_some() { 8.0 } else { 12.0 };
@@ -880,6 +908,7 @@ impl Part for ComposerSurface {
             .radius(radius::X2L)
             .fill(palette.panel_background.color())
             .children(files)
+            .children(route)
             .children(comments)
             .child(text.scroll(ScrollSpec::stick_bottom()))
             .children(draw.nodes(self.places.at(2)))

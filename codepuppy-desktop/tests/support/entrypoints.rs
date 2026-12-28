@@ -45,16 +45,18 @@ use codepuppy_engine::{
     EngineLiveNotification, EngineReadError, HostReply, LiveEngineRegistrationSource, SidecarInbound,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::crypto::encode_base64;
+use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::{
     EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, PtyError, PtyOutputChunk, PtySessionHandle,
     PtySessionSpec, PtySize, PtySupervisor, RunningInstance, SystemHttpClient, TransportFailure,
 };
-use codepuppy_session::HistorySnapshot;
+use codepuppy_session::{HistorySnapshot, MAX_ATTACHMENT_BYTES};
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{
-    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark, TierLook, Toasts,
-    menu_item_key, open_key,
+    AttachedPicture, AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark,
+    TierLook, Toasts, menu_item_key, open_key,
 };
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
@@ -1076,7 +1078,9 @@ fn taken_in(file: &Value) -> Value {
             // What kind it is says its content, which this engine goes by the name for.
             let is_picture = file["name"].as_str().is_some_and(|name| name.ends_with(".png"));
             let mime = if is_picture { "image/png" } else { "text/plain" };
-            json!({ "data": "", "mime": mime, "source": source, "name": file["name"] })
+            let content = file["uri"].as_str().and_then(|uri| attachment_bytes(uri, MAX_ATTACHMENT_BYTES));
+            let data = encode_base64(&content.unwrap_or_default());
+            json!({ "data": data, "mime": mime, "source": source, "name": file["name"] })
         },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )
@@ -2354,8 +2358,12 @@ pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
 /// The names of the files that go with the message in the composer.
 pub fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
     let page = host_of(rt).page(id_of(rt)).unwrap();
-    let chip = |index: usize| page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#{index}"));
-    (0..).map_while(chip).map(|chip| chip.name.clone()).collect()
+    let name = |index: usize| {
+        let key = format!("{ATTACHED_FILES}#{index}");
+        let picture = || page.component::<AttachedPicture>(&key).map(|picture| picture.name.clone());
+        page.component::<AttachmentChip>(&key).map(|chip| chip.name.clone()).or_else(picture)
+    };
+    (0..).map_while(name).collect()
 }
 
 /// Drops the file at `path` on the window and waits until it is one of those that go with the message.

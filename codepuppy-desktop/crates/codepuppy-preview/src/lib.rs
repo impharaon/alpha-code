@@ -31,6 +31,7 @@ mod placement;
 mod read;
 mod service;
 mod sheet;
+mod shown;
 
 pub use answer::{answer_block, answer_language};
 pub use content::{
@@ -38,7 +39,10 @@ pub use content::{
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
+pub use image::{
+    ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    decode_small,
+};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };
@@ -54,6 +58,7 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+pub use shown::{FileLook, ShownFile, ShownFiles};
 
 use std::sync::Arc;
 

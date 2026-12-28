@@ -19,11 +19,11 @@ mod patterns;
 mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 44] = [
+pub const SCENES: [&str; 45] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
     "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "data",
     "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty", "palette",
-    "composer", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting", "asked", "begins",
+    "composer", "large", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting", "asked", "begins",
 ];
 
 /// A picture of stripes in a frame.
@@ -89,6 +89,7 @@ impl Gallery {
             "alert" => nodes![behind(), alert()],
             "consent" => nodes![behind(), consent()],
             "sheet" => nodes![behind(), sheet()],
+            "large" => nodes![behind(), chat::large(self.chosen)],
             "notices" => patterns::notices(self.is_on),
             "settings" => patterns::settings(self.chosen, self.is_on),
             "form" => patterns::form(self.chosen, self.is_on),

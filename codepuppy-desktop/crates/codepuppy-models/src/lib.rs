@@ -120,6 +120,19 @@ pub struct ModelChoice {
     pub traits: Option<ModelTraits>,
 }
 
+/// How a picture gets to the model of a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRoute {
+    /// The model looks at it.
+    Native,
+    /// The cloud of Code Puppy looks at it first and hands the model what it saw as text.
+    Cloud,
+    /// Neither can.
+    None,
+    /// No source says whether the model can.
+    Unknown,
+}
+
 /// Where the model of a chat comes from. The first of them that applies decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChoiceSource {
@@ -264,6 +277,19 @@ impl Snapshot {
     /// The model the chat is on, whatever decided it: the one its page shows and its next send runs on.
     pub fn chat_model(&self) -> Option<&ModelKey> {
         self.selected.as_ref().or(self.executable_target.as_ref())
+    }
+
+    /// How the model of the chat gets a picture. `cloud` says whether the cloud can look at one for the user now, and
+    /// is asked only where that decides.
+    pub fn image_route(&self, cloud: impl FnOnce() -> bool) -> ImageRoute {
+        let model = self.chat_model();
+        let offered = self.choices.iter().find(|choice| Some(&choice.key) == model);
+        match offered.and_then(|choice| choice.traits.as_ref()) {
+            None => ImageRoute::Unknown,
+            Some(traits) if traits.image_input => ImageRoute::Native,
+            Some(_) if cloud() => ImageRoute::Cloud,
+            Some(_) => ImageRoute::None,
+        }
     }
 
     /// Where the user gets a blocked send going again, if anywhere.

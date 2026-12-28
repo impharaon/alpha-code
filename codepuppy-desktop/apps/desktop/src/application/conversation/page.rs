@@ -103,6 +103,7 @@ impl HostCore {
             let is_due = self.server.is_history_due(session);
             props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
         }
+        self.show_files(&mut props, state, models);
         props
     }
 

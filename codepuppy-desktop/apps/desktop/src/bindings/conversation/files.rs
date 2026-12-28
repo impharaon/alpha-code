@@ -1,0 +1,133 @@
+//! The files that go with messages, as the page of a chat shows them: over the text of the composer, in a message on its
+//! way and in the ones that arrived. What each looks like and where its reader stands is known beside the chat.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{MessageId, PartId};
+use codepuppy_engine::{file_part, reader_of};
+use codepuppy_models::ImageRoute;
+use codepuppy_preview::{ShownFiles, SmallPicture};
+use codepuppy_session::timeline::{AttachmentPart, FileState, ReaderState, ReadingFault, SessionTimeline};
+use codepuppy_session::{AttachmentClass, AttachmentRef, Draft, classify_attachment};
+use codepuppy_ui::components::{Picture, PictureRoute};
+use codepuppy_ui::{Message, Tone};
+use feature_conversation::{
+    AttachmentChipView, ChipStatus, FileNote, LargePictureView, PictureView, TimelineItemView, ViewProps,
+};
+
+/// What is known of the files the pages show.
+#[derive(Clone, Copy)]
+pub struct KnownFiles<'a> {
+    pub looks: &'a ShownFiles,
+    /// Where the connectors stand that read them, in the folder of the chat. `None` while the engine has not said it.
+    pub readers: Option<&'a BTreeMap<&'static str, ReaderState>>,
+}
+
+/// The file at `url` with what its `name` and its `mime` say of it. `is_read_here` says that a tool of this computer
+/// reads it.
+fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&str) -> bool) -> AttachmentChipView {
+    let name = name.unwrap_or(url);
+    let is_picture = classify_attachment(name, mime) == AttachmentClass::Image;
+    let way = || {
+        if is_read_here(name) { Message::ConversationAttachmentLocal } else { Message::ConversationAttachmentInline }
+    };
+    AttachmentChipView {
+        url: url.to_owned(),
+        name: name.to_owned(),
+        // The line under the text tells how the pictures get to the model.
+        way: (!is_picture).then(way),
+        picture: is_picture.then_some(PictureView::Loading),
+        ..AttachmentChipView::default()
+    }
+}
+
+fn attached(file: &AttachmentRef) -> AttachmentChipView {
+    self::file(&file.url, file.filename.as_deref(), &file.mime, |name| reader_of(name).is_some())
+}
+
+/// The files of `draft`, each with what `status` says about the one at an address.
+pub(super) fn of_draft(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<AttachmentChipView> {
+    let file = |file: &AttachmentRef| AttachmentChipView { status: status(&file.url), ..attached(file) };
+    draft.attachments.iter().map(file).collect()
+}
+
+/// The files `said` takes along as `message`, by what they are once it arrived.
+pub(super) fn on_their_way(said: &Draft, message: &MessageId) -> Vec<AttachmentChipView> {
+    let files = said.attachments.iter().enumerate();
+    files.map(|(index, file)| AttachmentChipView { part: file_part(message, index), ..attached(file) }).collect()
+}
+
+/// `sent`, which is the part `part` of a message.
+pub(super) fn arrived(sent: &AttachmentPart, part: &PartId) -> AttachmentChipView {
+    let file = file(&sent.url, sent.filename.as_deref(), &sent.mime, |_| sent.reader.is_some());
+    AttachmentChipView { url: String::new(), part: Some(part.clone()), size: sent.size, ..file }
+}
+
+/// What the page says of `state`. `is_there` says that somebody knows where the file is, so it can go out again.
+fn note(state: FileState, is_there: bool) -> FileNote {
+    let failed = |fault| match fault {
+        ReadingFault::NotRunning => Message::ConversationAttachmentNoReader,
+        ReadingFault::TimedOut => Message::ConversationAttachmentTimedOut,
+        ReadingFault::Unreadable => Message::ConversationAttachmentUnreadable,
+        ReadingFault::Unsaid => Message::ConversationAttachmentReadFailed,
+    };
+    let again = Some(Message::ConversationReadAttachmentAgain);
+    let (words, tone, ask) = match state {
+        FileState::Sent => (Message::ConversationAttachmentSent, Some(Tone::Success), None),
+        FileState::Read => (Message::ConversationAttachmentRead, Some(Tone::Success), None),
+        FileState::Kept => (Message::ConversationAttachmentKept, None, None),
+        FileState::Waits => (Message::ConversationAttachmentWaits, None, None),
+        FileState::Blank => (Message::ConversationAttachmentBlank, Some(Tone::Warning), None),
+        FileState::NotRead => {
+            (Message::ConversationAttachmentNotRead, Some(Tone::Warning), Some(Message::ConversationAskToRead))
+        }
+        FileState::Failed(fault) => (failed(fault), Some(Tone::Danger), again),
+    };
+    FileNote { words, tone, ask: ask.filter(|_| is_there) }
+}
+
+/// Puts on the files of `page`, which shows the chat of `timeline`, what is `known` of them.
+pub fn show_files(page: &mut ViewProps, timeline: Option<&SessionTimeline>, known: KnownFiles<'_>) {
+    for row in &mut page.timeline {
+        let TimelineItemView::Attachment(file) = &mut row.item else { continue };
+        let sent = timeline.and_then(|timeline| Some((timeline, timeline.attached(&row.message, &row.part)?)));
+        file.note = sent.and_then(|(timeline, sent)| {
+            let reader = sent.reader.zip(known.readers).and_then(|(reader, readers)| readers.get(reader).copied());
+            Some(note(timeline.file_state(&row.message, sent, reader)?, !sent.url.is_empty()))
+        });
+    }
+    for file in page.files_mut() {
+        let Some(look) = known.looks.look(file.id()) else { continue };
+        file.size = file.size.or(look.bytes);
+        if file.picture.is_some() {
+            let shown = look
+                .picture
+                .as_ref()
+                .map(|small| PictureView::Shown { picture: picture(&small.picture), size: small.size });
+            file.picture = Some(shown.unwrap_or(PictureView::Unseen));
+        }
+    }
+}
+
+fn picture(picture: &codepuppy_preview::Picture) -> Picture {
+    Picture { width: picture.width, height: picture.height, rgba: picture.rgba.clone() }
+}
+
+/// The picture `page` calls `id` as it is looked at large, with the pixels it has small until the `large` ones are there.
+/// `None` when it is not there to see.
+pub fn large_picture(page: &ViewProps, id: &str, large: Option<&SmallPicture>) -> Option<LargePictureView> {
+    let file = page.files().find(|file| file.id() == id)?;
+    let Some(PictureView::Shown { picture: small, size }) = &file.picture else { return None };
+    let picture = large.map_or_else(|| small.clone(), |large| picture(&large.picture));
+    Some(LargePictureView { name: file.name.clone(), picture, size: *size, bytes: file.size })
+}
+
+/// How a picture gets to the model, as the page has it.
+pub const fn picture_route(route: ImageRoute) -> PictureRoute {
+    match route {
+        ImageRoute::Native => PictureRoute::Seen,
+        ImageRoute::Cloud => PictureRoute::Told,
+        ImageRoute::None => PictureRoute::Unseen,
+        ImageRoute::Unknown => PictureRoute::Unsure,
+    }
+}

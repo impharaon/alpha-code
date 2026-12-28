@@ -16,6 +16,7 @@
 //! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
 
 mod facts;
+mod reading;
 mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindin
 use crate::{AttachmentRef, LastAgent, LastModel};
 
 pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
+pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 
 /// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed
@@ -75,11 +77,16 @@ pub struct ToolCallPart {
 }
 
 /// A file a message carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentPart {
     pub mime: String,
     pub url: String,
     pub filename: Option<String>,
+    /// How many bytes went out, or are there for the reader.
+    pub size: Option<u64>,
+    /// The connector of this computer that reads it when the model asks for it. `None` for one that went along in the
+    /// message itself.
+    pub reader: Option<&'static str>,
 }
 
 impl AttachmentPart {
@@ -544,6 +551,14 @@ impl SessionTimeline {
     /// What the user wrote in the message `id`; `None` when that is nothing, or no message of the user.
     pub fn written_in(&self, id: &MessageId) -> Option<String> {
         self.written_and_comments_in(id).map(|(said, _)| said)
+    }
+
+    /// The file `part` that went along with the message `id`.
+    pub fn attached(&self, id: &MessageId, part: &PartId) -> Option<&AttachmentPart> {
+        match &self.message(id)?.parts.iter().find(|known| known.id == *part)?.content {
+            PartContent::Attachment(file) => Some(file),
+            _ => None,
+        }
     }
 
     /// The files that went along with the message `id`.

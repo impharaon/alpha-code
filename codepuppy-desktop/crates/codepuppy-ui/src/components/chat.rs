@@ -16,7 +16,7 @@ mod page;
 mod queue;
 mod steps;
 
-pub use attachments::{AttachmentChip, AttachmentState};
+pub use attachments::{AttachedPicture, AttachmentChip, AttachmentState, PicturePlace, PictureRoute};
 pub use choices::{ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, ComposerPanel, PanelSide};
 pub use composer::{
     ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerSurface, ComposerTray, NoticeLook, SendButton,

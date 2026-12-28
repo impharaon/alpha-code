@@ -268,6 +268,9 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
+        if core.may_begin().is_ok() {
+            core.follow_looks();
+        }
         if is_gone && !was_gone {
             // What had the keyboard on the page before is gone with the chat.
             core.windows.ask_system(window, SystemAsk::Focus(gone::NEW_KEY));

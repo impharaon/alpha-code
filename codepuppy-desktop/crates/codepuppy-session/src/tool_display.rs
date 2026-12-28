@@ -21,7 +21,7 @@ use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::Deserialize;
 
-use crate::timeline::Span;
+use crate::timeline::{FileReading, Span};
 
 /// Longest tool title a card shows, in characters.
 pub const MAX_TOOL_TITLE_CHARS: usize = 120;
@@ -257,6 +257,9 @@ pub struct CallFacts {
     pub error: Option<String>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
+    /// The files of messages it was to read. They hold also for a tool nobody vouches for: nothing of them is shown,
+    /// and a file is only looked up among them.
+    pub readings: Vec<FileReading>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -350,12 +353,13 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, subagent } = report.facts;
+        let CallFacts { time, purpose, error, subagent, readings } = report.facts;
         let facts = CallFacts {
             time,
             purpose: told(purpose),
             error: told(error),
             subagent: subagent.filter(|_| redacted_reason.is_none()),
+            readings,
         };
         let summary = said(&report.summary);
         Self {
@@ -413,7 +417,7 @@ impl ToolDisplaySnapshotV1 {
     /// under the same redaction. One that vouches for nothing has no text of its own and takes back
     /// none. A finished call never returns to running, and one that never ran is not unknown to the host because it is
     /// to the next engine.
-    pub fn merge_update(&mut self, later: Self) {
+    pub fn merge_update(&mut self, mut later: Self) {
         if self.status.is_terminal() && !later.status.is_terminal() {
             return;
         }
@@ -422,8 +426,9 @@ impl ToolDisplaySnapshotV1 {
         }
         self.risk = later.risk;
         let time = self.facts.time.then(later.facts.time);
+        let readings = std::mem::take(&mut later.facts.readings);
         if later.is_metadata_only() && !self.is_metadata_only() {
-            self.facts.time = time;
+            (self.facts.time, self.facts.readings) = (time, readings);
             return;
         }
         if !later.title.is_empty() {
@@ -443,7 +448,7 @@ impl ToolDisplaySnapshotV1 {
                 (later.summary, CallFacts { subagent, ..later.facts })
             }
         };
-        (self.summary, self.facts) = (summary, CallFacts { time, ..facts });
+        (self.summary, self.facts) = (summary, CallFacts { time, readings, ..facts });
     }
 }
 

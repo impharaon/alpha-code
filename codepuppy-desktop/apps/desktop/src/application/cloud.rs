@@ -3274,7 +3274,8 @@ pub(super) mod tests {
         let text = |text: &str| PartPayload::Text(TextPart { text: text.to_owned() });
         let mut parts = vec![(user.clone(), text(&prompt.text))];
         parts.extend(files.iter().map(|(mime, url)| {
-            let file = AttachmentPart { mime: (*mime).to_owned(), url: (*url).to_owned(), filename: Some("a".into()) };
+            let (mime, url, filename) = ((*mime).to_owned(), (*url).to_owned(), Some("a".into()));
+            let file = AttachmentPart { mime, url, filename, ..AttachmentPart::default() };
             (user.clone(), PartPayload::Attachment(file))
         }));
         parts.push((assistant.clone(), text("the answer")));

@@ -7,6 +7,7 @@ use rune::clipboard;
 
 use super::*;
 use crate::approval_part_key;
+use crate::theme::Tone;
 
 const CHAT: &str = "test/chat";
 const LOG: &str = "test/chat:log";
@@ -427,6 +428,57 @@ fn a_question_is_copied_and_edited_from_the_line_that_shows_under_the_pointer() 
     assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("把计划表\n加上状态"));
     press_at(&mut rt, "test/edit");
     assert_eq!(sent(&mut rt), [GO]);
+}
+
+/// A picture stands before the other files, whole and never larger than it is; of one alone more is seen.
+#[test]
+fn the_pictures_of_a_question_are_seen_whole() {
+    let attached = |at: usize, place, size: (u32, u32)| {
+        let attached = AttachedPicture::new(format!("test/picture-{at}"), "首页.png").place(place);
+        let attached = attached.picture(picture(size.0, size.1), size);
+        Node::from(attached.open(format!("test/open-{at}"), text("看大图：首页.png"), ("test/large", at)))
+    };
+    let question = |pictures| {
+        let file = AttachmentChip::new("test/file", "说明.pdf").sent();
+        nodes![QuestionBubble::new("test/question", "看一下").pictures(pictures).files(nodes![file])]
+    };
+    let size = |rt: &Runtime<Window>, at: usize| {
+        let [.., width, height] = element(rt, &format!("test/open-{at}")).rect;
+        (width - 2.0, height - 2.0)
+    };
+    let mut rt = window(question(vec![attached(0, PicturePlace::Alone, (1600, 800))]));
+    assert_eq!(size(&rt, 0), (240.0, 120.0));
+    let [_, top, _, height] = element(&rt, "test/open-0").rect;
+    assert!(element(&rt, "test/file").rect[1] >= top + height + 6.0, "the other files are under it");
+
+    let several = [(1600, 800), (300, 1200), (40, 24)];
+    let several = several.into_iter().enumerate().map(|(at, size)| attached(at, PicturePlace::Among, size));
+    show(&mut rt, question(several.collect()));
+    assert_eq!([0, 1, 2].map(|at| size(&rt, at)), [(104.0, 52.0), (26.0, 104.0), (40.0, 24.0)]);
+    press_at(&mut rt, "test/open-1");
+    assert_eq!(sent(&mut rt), [choose("test/large", 1)]);
+}
+
+/// What became of a file stands on it, with what helps.
+#[test]
+fn a_file_of_a_question_says_what_became_of_it() {
+    let file = |file: AttachmentChip| nodes![QuestionBubble::new("test/question", "看一下").files(nodes![file.sent()])];
+    let new = || AttachmentChip::new("test/file", "说明.pdf").size(Some(text("48 KB")));
+    let mut rt = window(file(new().mark(Some(Tone::Success)).detail(text("已读取"))));
+    assert_eq!(read(&rt, "test/file").description(), Some("已读取 · 48 KB"));
+    let words = |rt: &Runtime<Window>| {
+        let words = rt.elements().into_iter().filter_map(|info| info.text.map(|text| text.to_string()));
+        words.filter(|words| ["已读取", "·", "48 KB", "重新读取"].contains(&words.as_str())).collect::<Vec<_>>()
+    };
+    assert_eq!(words(&rt), ["已读取", "·", "48 KB"], "what became of it comes first");
+
+    let failed = new().state(AttachmentState::Failed).mark(Some(Tone::Danger)).detail(text("读取失败"));
+    show(&mut rt, file(failed.size(None).way("test/again", text("重新读取"), GO)));
+    assert_eq!(read(&rt, "test/again").label(), Some("重新读取 说明.pdf"), "which file is read again");
+    focus(&mut rt, "test/again");
+    press_key(&mut rt, Key::Enter);
+    press_at(&mut rt, "test/again");
+    assert_eq!(sent(&mut rt), [GO, GO]);
 }
 
 /// The comments that went with a question are there as they were written, and are copied with it.

@@ -347,12 +347,15 @@ fn what_waits_in_line_has_a_menu_of_its_own() {
 #[test]
 fn a_file_is_taken_away_by_its_own_button() {
     let file = |state| {
-        let chip = AttachmentChip::new("test/file", "说明.pdf").state(state).detail(text("48 KB"));
-        nodes![composer(false).attachments(nodes![chip.remove("test/file-x", text("移除"), GO)])]
+        let chip = AttachmentChip::new("test/file", "说明.pdf").state(state).size(Some(text("48 KB")));
+        let chip = chip.detail(text("本机读取")).remove("test/file-x", text("移除"), GO);
+        nodes![composer(false).attachments(text("1 个附件"), nodes![chip])]
     };
     let mut rt = window(file(AttachmentState::Ready));
+    let list = read(&rt, "test/text:files");
+    assert_eq!((list.role(), list.label()), (A11yRole::List, Some("1 个附件")));
     let chip = read(&rt, "test/file");
-    assert_eq!((chip.label(), chip.description()), (Some("说明.pdf"), Some("48 KB")));
+    assert_eq!((chip.label(), chip.description()), (Some("说明.pdf"), Some("本机读取 · 48 KB")));
     assert_eq!(read(&rt, "test/file-x").label(), Some("移除 说明.pdf"), "which file it takes away");
     assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some("PDF")));
     show(&mut rt, file(AttachmentState::Busy));
@@ -360,6 +363,37 @@ fn a_file_is_taken_away_by_its_own_button() {
     focus(&mut rt, "test/file-x");
     press_key(&mut rt, Key::Enter);
     assert_eq!(sent(&mut rt), vec![GO]);
+}
+
+/// The picture itself is there to see, and what the model will have of it: as a sign on it and in words under it.
+#[test]
+fn a_picture_over_the_text_opens_large_and_says_how_it_gets_to_the_model() {
+    let attached = |picture: AttachedPicture| {
+        let picture = picture.open("test/picture-o", text("看大图：首页.png"), ("test/large", 0));
+        let picture = picture.remove("test/picture-x", text("移除"), GO).route(Some(PictureRoute::Told));
+        let composer = composer(false).attachments(text("1 个附件"), nodes![picture]);
+        nodes![composer.route(PictureRoute::Told, text("1 张图片：发送时转成文字"))]
+    };
+    let new = || AttachedPicture::new("test/picture", "首页.png");
+    let mut rt = window(attached(new()));
+    assert!(read(&rt, "test/picture").is_busy(), "it is being read");
+    let place = element(&rt, "test/picture-o").rect;
+    show(&mut rt, attached(new().picture(picture(112, 70), (1600, 1000))));
+    assert!(!read(&rt, "test/picture").is_busy());
+    let [.., width, height] = element(&rt, "test/picture-o").rect;
+    assert_eq!((width, height), (56.0, 56.0), "as large as every other");
+    assert_eq!(element(&rt, "test/picture-o").rect, place, "nothing moves when it is there");
+    let button = read(&rt, "test/picture-o");
+    assert_eq!((button.role(), button.label()), (A11yRole::Button, Some("看大图：首页.png")));
+    assert_eq!(read(&rt, "test/text:route").role(), A11yRole::Status);
+    assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some("1 张图片：发送时转成文字")));
+    assert_eq!(read(&rt, "test/picture-x").label(), Some("移除 首页.png"));
+    press_at(&mut rt, "test/picture-o");
+    press_at(&mut rt, "test/picture-x");
+    assert_eq!(sent(&mut rt), [choose("test/large", 0), GO]);
+
+    show(&mut rt, nodes![composer(false).route(PictureRoute::Told, text("没有图片"))]);
+    assert!(shown(&rt, "test/text:route").is_none(), "the line is about files that are there");
 }
 
 #[test]
@@ -383,7 +417,7 @@ fn what_comes_and_goes_in_the_composer_takes_no_press_and_closes_no_panel() {
     let queue = || nodes![QueuedInputsBar::new("test/queue", text("排队的消息"), rows())];
     let around = [
         ("a line under the text", composer(false).notice(nodes![ComposerNotice::new("test/notice", text("正在同步"))])),
-        ("a file", composer(false).attachments(files())),
+        ("a file", composer(false).attachments(text("1 个附件"), files())),
         ("a message that waits", composer(false).queue(queue())),
         ("the list of a typed sign", composer(false).list(nodes![offer_list(0, false)])),
     ];

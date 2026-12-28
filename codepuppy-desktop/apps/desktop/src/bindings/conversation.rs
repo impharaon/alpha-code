@@ -31,25 +31,28 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
-    ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace, ScrollAnchor,
+    SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use feature_conversation::{
-    AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
-    ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
-    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
-    ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
-    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
-    ViewProps, WaitsFor,
+    AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ContextDetailView,
+    ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView, ElicitationOptionView,
+    ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView, ModelListView, ModelRowView,
+    ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView, ProviderView, QueuedPromptView,
+    SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView,
+    TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
 use crate::bindings::models as models_binding;
+
+mod files;
+
+pub use files::{KnownFiles, large_picture, picture_route, show_files};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -385,11 +388,7 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
         PartContent::ToolCall(call) => {
             TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, row.message.facts.model.as_ref(), calls))
         }
-        PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
-            url: attachment.url.clone(),
-            name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
-            status: ChipStatus::Plain,
-        }),
+        PartContent::Attachment(attachment) => TimelineItemView::Attachment(files::arrived(attachment, &row.part.id)),
         PartContent::ArtifactReceipt(receipt) => {
             TimelineItemView::Artifact { label: receipt.label.clone(), preview: receipt.preview.clone() }
         }
@@ -736,7 +735,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
         && let Some(draft) = session.drafts.get(key)
     {
         props.draft = draft.text.clone();
-        props.attachments = files_of(draft, |url| match session.media.held_by(key, url) {
+        props.attachments = files::of_draft(draft, |url| match session.media.held_by(key, url) {
             _ if session.media.is_reading(key, url) => ChipStatus::Reading,
             held => chip_status(held.map(|(_, entry)| &entry.state)),
         });
@@ -878,20 +877,11 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
     session.helpers_at_work(chat).map(view).collect()
 }
 
-/// The files of `draft`, each with what `status` says about the one at an address.
-fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<AttachmentChipView> {
-    let file = |file: &AttachmentRef| AttachmentChipView {
-        url: file.url.clone(),
-        name: file.filename.clone().unwrap_or_else(|| file.url.clone()),
-        status: status(&file.url),
-    };
-    draft.attachments.iter().map(file).collect()
-}
-
 /// The row of a message that was not sent, which says what it takes along when it says nothing else.
 fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<QueuedPromptView> {
     let (text, _) = codepuppy_session::said(&aside.said.text);
-    let names = || files_of(aside.said, |_| ChipStatus::Plain).into_iter().map(|file| file.name).collect::<Vec<_>>();
+    let name = |file: &AttachmentRef| file.filename.clone().unwrap_or_else(|| file.url.clone());
+    let names = || aside.said.attachments.iter().map(name).collect::<Vec<_>>();
     let says_nothing = text.trim().is_empty() && aside.comments == 0;
     Some(QueuedPromptView {
         id: InboxItemId::new(aside.message.as_str()).ok()?,
@@ -910,7 +900,7 @@ fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
     SendingView {
         message: message.clone(),
         text: text.to_owned(),
-        attachments: files_of(said, |_| ChipStatus::Plain),
+        attachments: files::on_their_way(said, message),
         waits,
     }
 }

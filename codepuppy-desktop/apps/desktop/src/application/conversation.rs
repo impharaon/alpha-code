@@ -25,6 +25,7 @@ use self::composer::ComposerList;
 use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
+use self::looks::{LookedAt, Looks};
 use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
@@ -37,6 +38,7 @@ mod comments;
 mod composer;
 mod files;
 mod inspect;
+mod looks;
 mod page;
 mod sending;
 mod unsent;
@@ -57,6 +59,7 @@ pub(super) struct ConversationScope {
     /// What each folder has for a message to name, as the engine said last.
     offers: BTreeMap<CanonicalDirectory, FolderOffers>,
     usages: ChatUsages,
+    looks: Looks,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
     /// Why the last send of a chat with no open window went nowhere; shown once any window opens that chat.
@@ -107,6 +110,8 @@ pub(crate) struct ConversationWindow {
     exports: Option<Export>,
     /// The address of a page the user wants to see.
     opens: Option<String>,
+    /// The picture the window looks at large.
+    looks_at: Option<LookedAt>,
     /// The form the user wanted to send before everything was in it.
     unfilled: Option<ElicitationRequestId>,
 }
@@ -137,6 +142,7 @@ impl WindowPart for ConversationWindow {
         self.info = self.info.take().or(left.info.and_then(ChatInfo::again));
         self.exports = self.exports.take().or(left.exports);
         self.opens = self.opens.take().or(left.opens);
+        self.looks_at = self.looks_at.take().or(left.looks_at);
     }
 }
 
@@ -514,6 +520,7 @@ impl Own<'_, ConversationScope> {
         match read {
             Ok(content) => {
                 let (key, url) = (file.key.clone(), file.url.clone());
+                self.looks.is_attached(&url);
                 // Ending the read of a file no draft holds any more changes nothing.
                 self.session.apply(codepuppy_session::Command::AttachmentRead { key, url, content }).ok();
                 // The chip says when nobody makes its transcript.
@@ -1590,6 +1597,11 @@ impl DesktopHost {
             ConversationAction::ExportJson => return self.core.borrow_mut().export_chat(window, RecordFormat::Json),
             ConversationAction::RemoveAttachment(url) => {
                 return self.core.borrow_mut().remove_attachment(window, url);
+            }
+            ConversationAction::OpenPicture(id) => return self.core.borrow_mut().open_picture(window, id),
+            ConversationAction::ClosePicture => return self.core.borrow_mut().look_at(window, None),
+            ConversationAction::AskToRead { message, part } => {
+                return self.core.borrow_mut().ask_to_read(window, &message, &part);
             }
             ConversationAction::ShowComment(id) => return self.show_comment(window, id),
             ConversationAction::RemoveComment(id) => {

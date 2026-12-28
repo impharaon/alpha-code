@@ -4,17 +4,17 @@
 use codepuppy_contracts::entities::{MessageId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_ui::components::{
-    AnswerFoot, AttachmentChip, AttachmentState, CompactionNote, Divider, Markdown, ModeDot, ProducedFile,
-    QuestionBubble, Stack, TurnEnd, TurnNotice,
+    AnswerFoot, CompactionNote, Divider, Markdown, ModeDot, ProducedFile, QuestionBubble, Stack, TurnEnd, TurnNotice,
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
+use crate::attachments::{self, AttachmentChipView};
 use crate::comments::cards;
 use crate::composer::{look, name};
 use crate::steps::{self, Course};
 use crate::{
-    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
-    TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
+    AgentView, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView, TimelineItemView, TimelineRowView,
+    ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -30,10 +30,15 @@ fn digest(id: &str) -> u32 {
 /// What the index of a press on something of `part` begins with. A press only carries a number, and other rows
 /// may stand where it was drawn by the time it arrives.
 pub(crate) fn mark(part: &PartId) -> usize {
-    (digest(part.as_str()) as usize) << 32
+    marked(part.as_str())
 }
 
-fn keyed(what: &str, id: &str) -> String {
+/// [`mark`] of the part called `id`.
+pub(crate) fn marked(id: &str) -> usize {
+    (digest(id) as usize) << 32
+}
+
+pub(crate) fn keyed(what: &str, id: &str) -> String {
     match id.len() {
         0..=LONGEST => format!("conversation/{what}-{id}"),
         _ => format!("conversation/{what}-#{:08x}", digest(id)),
@@ -53,18 +58,6 @@ pub fn turn_key(message: &MessageId) -> String {
 /// Which of `rows` begin a turn. The first always does.
 pub(crate) fn starts(rows: &[TimelineRowView]) -> impl Iterator<Item = usize> + '_ {
     rows.iter().enumerate().filter(|(index, row)| *index == 0 || row.begins_turn).map(|(index, _)| index)
-}
-
-/// An attached file, as it stands in the message it went with.
-pub(crate) fn chip(key: String, file: &AttachmentChipView) -> AttachmentChip {
-    let (state, detail) = match file.status {
-        ChipStatus::Plain => (AttachmentState::Ready, None),
-        ChipStatus::Reading => (AttachmentState::Busy, Some(Message::ConversationAttachmentLoading)),
-        ChipStatus::Transcribing => (AttachmentState::Busy, Some(Message::ConversationTranscriptLoading)),
-        ChipStatus::TranscriptReady => (AttachmentState::Ready, Some(Message::ConversationTranscriptReady)),
-        ChipStatus::TranscriptFailed => (AttachmentState::Ready, Some(Message::ConversationTranscriptFailed)),
-    };
-    AttachmentChip::new(key, file.name.clone()).state(state).detail(detail)
 }
 
 /// The turns of the page, the first at the top.
@@ -154,10 +147,10 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
     let key = turn_key(&sending.message);
     // The engine calls the text of a message like this, so the bubble stays when it arrives.
     let text = keyed("item", &format!("{}:text:0", sending.message));
-    let files = sending.attachments.iter().enumerate();
-    let files = files.map(|(index, file)| chip(format!("{text}:file-{index}"), file).sent().into());
+    let files: Vec<&AttachmentChipView> = sending.attachments.iter().collect();
+    let (pictures, files) = attachments::of_message(&files, false, catalog);
     let waits = sending.waits.then_some(Message::ConversationWaitsToGo);
-    let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect()).meta(waits);
+    let question = QuestionBubble::new(text, sending.text.clone()).pictures(pictures).files(files).meta(waits);
     let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
     let nodes = again(&key, is_first, None, catalog).into_iter().chain([question.into()]).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
@@ -178,16 +171,20 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
                 texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
                 comments.extend(sent);
             }
-            TimelineItemView::Attachment(file) => files.push(chip(item_key(&row.part), file).sent().into()),
+            TimelineItemView::Attachment(file) => files.push(file),
             _ => {}
         }
     }
+    let (pictures, files) = attachments::of_message(&files, !is_moving, catalog);
     let Some(first) = first else {
         let key = format!("{}:files", item_key(&rows.first()?.part));
-        return (!files.is_empty()).then(|| QuestionBubble::new(key, "").files(files).meta(sent).dot(dot).into());
+        let has_files = !pictures.is_empty() || !files.is_empty();
+        let question = QuestionBubble::new(key, "").pictures(pictures).files(files);
+        return has_files.then(|| question.meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let mut question = QuestionBubble::new(key.clone(), texts.join("\n")).files(files).meta(sent).dot(dot);
+    let question = QuestionBubble::new(key.clone(), texts.join("\n")).pictures(pictures).files(files);
+    let mut question = question.meta(sent).dot(dot);
     if !comments.is_empty() {
         let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
         question = question.comments(label, cards(&key, comments.into_iter()));
@@ -278,7 +275,7 @@ fn turn(
         TimelineItemView::Artifact { label, .. } => {
             Some(ProducedFile::new(item_key(&row.part), label.clone()).press((FILES, mark(&row.part))).into())
         }
-        TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
+        TimelineItemView::Attachment(file) => Some(attachments::given(file, catalog)),
         _ => None,
     }));
     let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });

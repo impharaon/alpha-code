@@ -27,7 +27,9 @@ pub mod storage;
 #[cfg(test)]
 mod test_support;
 
-pub use attached::{SentFile, copy_as_pressed, is_copied, is_still_at, read_as_pressed, version_now};
+pub use attached::{
+    SentFile, copy_as_pressed, is_copied, is_still_at, read_as_pressed, reader_of, reader_states, version_now,
+};
 pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter};
 pub use client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,
@@ -66,6 +68,7 @@ pub use projection::{
     project_user_engine_config,
 };
 pub use registration::ReplayRegistrationSource;
+pub use session_shapes::file_part;
 pub use sidecar_wire::{
     DecodedInbound, HostReply, InboundRequestLedger, SidecarInbound, StartCommand, WireError, decode_inbound,
     send_reply,

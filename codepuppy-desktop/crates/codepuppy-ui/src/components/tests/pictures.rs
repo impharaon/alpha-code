@@ -1,8 +1,6 @@
 //! Pictures in an answer: which the page loads, where they stand, and what a press on one does. The places are
 //! those of the released client in its Chromium.
 
-use std::sync::Arc;
-
 use rune::PopupEntry;
 use rune::clipboard;
 
@@ -14,11 +12,6 @@ const SAVED: &str = "test/saved";
 const SMALL: &str = "https://a.cn/small.png";
 const WIDE: &str = "https://a.cn/wide.png";
 const LOST: &str = "https://a.cn/lost.png";
-
-fn picture(width: u32, height: u32) -> Picture {
-    let rgba: Arc<[u8]> = [40, 80, 200, 255].repeat((width * height) as usize).into();
-    Picture { width, height, rgba }
-}
 
 /// `words` on a page that has loaded the small and the wide picture, and did not find the lost one.
 fn answer(words: &str) -> Vec<Node> {

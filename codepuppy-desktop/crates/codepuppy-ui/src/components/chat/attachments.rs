@@ -8,7 +8,7 @@ use super::super::{ChoiceLabel, Fact, NodeKey, OptionalLabel, Part, Role, UiInte
 use crate::icons::{IconName, icon, stroked};
 use crate::render::raster_pixels;
 use crate::theme::{Swatch, Tone};
-use crate::tokens::{focus, radius};
+use crate::tokens::{focus, leading, radius};
 
 /// How far a file that goes with a message is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -141,9 +141,12 @@ impl AttachmentChip {
         let size = self.size.clone().map(|size| small(size, palette.text_muted).shrink_by(0.0));
         let dot =
             (detail.is_some() && size.is_some()).then(|| small(String::from("·"), palette.text_muted).shrink_by(0.0));
+        // It stands before the first of the lines its words need.
         let mark = self.mark.map(|tone| {
             let drawing = if tone == Tone::Success { &DONE } else { &LACKING };
-            rune::icon(drawing, 12.0).color(palette.tone(tone).foreground.color()).shrink_by(0.0).a11y_hidden()
+            let drawing = rune::icon(drawing, 12.0).color(palette.tone(tone).foreground.color()).a11y_hidden();
+            let line = draw.style(TextSize::Caption, Weight::Regular).size * leading::SNUG;
+            row().min_h(line).items_center().shrink_by(0.0).child(drawing)
         });
         let way = self.way.as_ref().map(|(key, words, press)| {
             let words = draw.say(words);
@@ -155,8 +158,11 @@ impl AttachmentChip {
             link.child(said).press_on_return().on_press(draw.press(*press))
         });
         // What became of it comes first, else how large it is.
-        let (first, second) = if mark.is_some() { (detail, size) } else { (size, detail) };
-        let parts: Vec<El> = [mark, first, dot, second, way].into_iter().flatten().collect();
+        let (first, second) = match mark {
+            Some(mark) => (Some(row().items_start().gap(4.0).shrink().min_w(0.0).child(mark).children(detail)), size),
+            None => (size, detail),
+        };
+        let parts: Vec<El> = [first, dot, second, way].into_iter().flatten().collect();
         let line = row().items_center().gap(4.0);
         let line = if self.is_sent { line.flex_wrap() } else { line };
         (!parts.is_empty()).then(|| line.children(parts))

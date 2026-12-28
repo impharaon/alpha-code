@@ -471,9 +471,20 @@ fn a_file_of_a_question_says_what_became_of_it() {
         words.filter(|words| ["已读取", "·", "48 KB", "重新读取"].contains(&words.as_str())).collect::<Vec<_>>()
     };
     assert_eq!(words(&rt), ["已读取", "·", "48 KB"], "what became of it comes first");
+    let under_its_name = |rt: &Runtime<Window>, words: &str| {
+        let shown = rt.elements();
+        let top = |words: &str| shown.iter().find(|info| info.text.as_deref() == Some(words)).unwrap().rect[1];
+        top(words) - top("说明.pdf")
+    };
+    let one_line = under_its_name(&rt, "已读取");
 
-    let failed = new().state(AttachmentState::Failed).mark(Some(Tone::Danger)).detail(text("读取失败"));
-    show(&mut rt, file(failed.size(None).way("test/again", text("重新读取"), GO)));
+    let failed = |why| new().state(AttachmentState::Failed).mark(Some(Tone::Danger)).detail(text(why));
+    let long = "读取失败：本机读取工具没有启动，重新打开后再试一次，或者换一种格式";
+    show(&mut rt, file(failed(long)));
+    let several = under_its_name(&rt, long);
+    assert!((several - one_line).abs() < 1.0, "{several} {one_line}: the mark stands before them, not over them");
+
+    show(&mut rt, file(failed("读取失败").size(None).way("test/again", text("重新读取"), GO)));
     assert_eq!(read(&rt, "test/again").label(), Some("重新读取 说明.pdf"), "which file is read again");
     focus(&mut rt, "test/again");
     press_key(&mut rt, Key::Enter);

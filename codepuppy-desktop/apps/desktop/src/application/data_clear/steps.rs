@@ -103,7 +103,7 @@ fn engine_ended(engine: &LazyEngine, until: Instant) -> bool {
         {
             registry.retire(&key, running.generation);
         }
-        if registry.is_dormant(ResourceKind::Engine) {
+        if registry.is_dormant(ResourceKind::Engine) && engine.left_over() == EndState::Ended {
             return true;
         }
         if Instant::now() >= until {

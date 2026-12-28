@@ -45,7 +45,7 @@ mod unix_sys;
 #[cfg(windows)]
 mod windows_job;
 
-pub use end_state::EndState;
+pub use end_state::{EndState, Ends, LetGo};
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
@@ -259,6 +259,16 @@ pub enum StopOutcome {
     /// The child was not reaped in time, or processes it started may still run: ending its tree
     /// failed. Whatever it held must not be handed to a successor.
     Unreaped,
+}
+
+impl StopOutcome {
+    /// Whether the child and everything it started have ended.
+    pub const fn end_state(self) -> EndState {
+        match self {
+            Self::AlreadyExited(_) | Self::Drained(_) | Self::Killed => EndState::Ended,
+            Self::Unreaped => EndState::Unknown,
+        }
+    }
 }
 
 /// What signalling a process tree did.
@@ -825,7 +835,7 @@ impl ManagedChild {
     }
 
     /// Like [`Self::try_status`] for a child that others may outlive for good reasons: what it left behind is asked
-    /// to end first, and killed after `grace` only.
+    /// to end first, and killed after `grace` only. [`Self::end_state`] says whether that is so.
     pub(crate) fn finished(&mut self, grace: Duration) -> io::Result<Option<ExitStatus>> {
         let Some(status) = self.tree.try_wait()? else { return Ok(None) };
         self.exited = Some(status);
@@ -834,9 +844,19 @@ impl ManagedChild {
     }
 
     /// Like [`Self::stop`], but `grace` is that of the whole tree: it does not end with the leader.
+    /// [`Self::end_state`] says whether it did.
     pub(crate) fn stop_tree(&mut self, grace: Duration) {
         drop(self.stdin.take());
         self.clear(grace);
+    }
+
+    /// Whether the child and everything it started were seen to end. Looks at nothing itself.
+    pub(crate) const fn end_state(&self) -> EndState {
+        match (&self.exited, self.tree_ended) {
+            (None, _) => EndState::StillThere,
+            (Some(_), false) => EndState::Unknown,
+            (Some(_), true) => EndState::Ended,
+        }
     }
 
     /// Asks everything of the tree to end and kills what is left of it after `grace` (counted

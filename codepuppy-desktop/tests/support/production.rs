@@ -35,8 +35,9 @@ use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
 use codepuppy_platform::{
-    BrowserError, BrowserOpener, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, InMemoryMasterKeyStore,
-    KeyStoreLabel, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsSecretSource, SecretSource, TransportFailure,
+    BrowserError, BrowserOpener, EndState, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl,
+    InMemoryMasterKeyStore, KeyStoreLabel, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsSecretSource, SecretSource,
+    TransportFailure,
 };
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
@@ -168,8 +169,8 @@ pub struct CountingEngine {
     gate: Mutex<Option<Arc<StepGate>>>,
     /// Failures of the next starts, in order.
     failures: Mutex<VecDeque<StartFailure>>,
-    /// Stops are not confirmed while this is set.
-    pub unconfirmed_stops: AtomicBool,
+    /// Something the engines it stopped had set going is still there while this is set.
+    pub outlived: AtomicBool,
     pub models: Arc<Mutex<Vec<(String, String)>>>,
     pub prompts: Arc<ScriptedTransport>,
     pub controls: Arc<RecordingControls>,
@@ -293,7 +294,7 @@ impl CountingEngine {
             disconnects: AtomicUsize::new(0),
             gate: Mutex::default(),
             failures: Mutex::default(),
-            unconfirmed_stops: AtomicBool::new(false),
+            outlived: AtomicBool::new(false),
             models: Arc::default(),
             prompts: ScriptedTransport::new(Vec::new(), Vec::new()),
             controls: Arc::default(),
@@ -428,7 +429,11 @@ impl EngineActivatorPort for CountingEngine {
 
     fn deactivate_engine(&self, _instance: EngineInstanceId, _within_ms: u32) -> StopReport {
         self.stops.fetch_add(1, Ordering::SeqCst);
-        if self.unconfirmed_stops.load(Ordering::SeqCst) { StopReport::Unconfirmed } else { StopReport::Released }
+        if self.left_over() == EndState::Ended { StopReport::Released } else { StopReport::Outlived }
+    }
+
+    fn left_over(&self) -> EndState {
+        if self.outlived.load(Ordering::SeqCst) { EndState::StillThere } else { EndState::Ended }
     }
 
     fn disconnect_engine(&self, _instance: EngineInstanceId) {

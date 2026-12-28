@@ -400,6 +400,45 @@ impl Drop for LeftBehind {
     }
 }
 
+/// Presses for a clear of `level` that gives up on what is left of an engine, and says so.
+fn waits_for_the_engine(host: &DesktopHost, window: WindowId, level: ClearLevel) {
+    host.clear_as_asked(window, level).unwrap();
+    // It is given the time every engine has to end.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !is_over(host) {
+        assert!(Instant::now() < deadline, "{:?}", host.clear_phase());
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
+    let phase = host.clear_phase();
+    assert!(matches!(&phase, ClearPhase::Aborted { reason, .. } if *reason == stopped_at), "{phase:?}");
+    assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Engine]))));
+}
+
+/// The engine was stopped, and a container or a thread it had set going is still there. That may write whenever it
+/// likes, so nothing goes before it has.
+#[test]
+fn what_an_engine_set_going_keeps_everything_until_it_has_gone() {
+    let root = TempRoot::new("clear-outlived", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_settings();
+    let before = files(&root.path);
+
+    outside.engine.outlived.store(true, Ordering::SeqCst);
+    // It is asked again, also once no engine is known any more.
+    for _ in 0..2 {
+        waits_for_the_engine(&host, window, ClearLevel::Data);
+        assert_eq!(files(&root.path), before);
+        assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
+    }
+    outside.engine.outlived.store(false, Ordering::SeqCst);
+    assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+    assert_eq!(host.job_error(window), None);
+}
+
 /// An engine of a process that died cannot be ended. It may write whenever it likes, so nothing goes and the
 /// window says so. Once it has gone the clear can be asked for again and finishes.
 #[cfg(unix)]
@@ -414,17 +453,7 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
     let before = files(&root.path);
 
     for level in [ClearLevel::Data, ClearLevel::Credentials] {
-        host.clear_as_asked(window, level).unwrap();
-        // It is given the time every engine has to end.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !is_over(&host) {
-            assert!(Instant::now() < deadline, "{:?}", host.clear_phase());
-            host.poll_background();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
-        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stopped_at));
-        assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Engine]))));
+        waits_for_the_engine(&host, window, level);
         assert_eq!(files(&root.path), before);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
     }

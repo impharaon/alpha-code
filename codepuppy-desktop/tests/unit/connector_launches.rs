@@ -304,8 +304,20 @@ fn a_download_nobody_waits_for_is_given_up_and_the_next_one_begins_anew() {
         next.join().unwrap()
     });
     assert!(matches!(ended, PinnedFileDelivery::Delivered { via: PinnedFileSource::Relay, .. }), "{ended:?}");
+    // One that is on its way as the engine goes is known to be until it was given up.
+    launches.awaits(10);
+    fs::remove_dir_all(bench.layout.path(LayoutKey::PinnedFiles)).unwrap();
+    let (heard, hears) = mpsc::channel();
+    let asking = {
+        let launches = Arc::clone(&launches);
+        thread::spawn(move || launches.file(10, &whole(MODEL), &move |progress| drop(heard.send(progress))))
+    };
+    assert!(hears.iter().any(|progress| progress == first));
+    let gone = launches.close();
+    assert_eq!(asking.join().unwrap(), cancelled);
+    assert_eq!((gone, launches.close()), (EndState::StillThere, EndState::Ended));
     launches.awaits(9);
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     assert_eq!(launches.file(9, &whole(MODEL), &|_| {}), cancelled, "the engine is gone");
 }
 
@@ -526,6 +538,6 @@ fn a_start_may_call_the_computer_driver_until_it_ends_or_its_engine_does() {
     launches.ended(LaunchHolding::ComputerHost, &identity("2"));
     assert!(!first.exists());
     let last = granted("3");
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     assert!(!last.exists());
 }

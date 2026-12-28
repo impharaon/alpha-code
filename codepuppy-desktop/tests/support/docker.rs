@@ -45,6 +45,8 @@ pub struct State {
     pub fetch_fails: Option<String>,
     /// Docker says nothing to requests whose path holds this until it is taken away.
     pub holds: Option<&'static str>,
+    /// Nothing is taken away: it says that it could not.
+    pub keeps_all: bool,
     /// It starts and does not serve yet.
     pub is_starting: bool,
     ended: bool,
@@ -250,6 +252,7 @@ fn serve(mut stream: UnixStream, shared: &(Mutex<State>, Condvar), program: &Pro
                 (200, String::new())
             })
         }
+        ("DELETE", _) if state.keeps_all => (500, json!({ "message": "device is busy" }).to_string()),
         ("DELETE", ["networks", id]) => (if state.networks.remove(*id).is_some() { 204 } else { 404 }, String::new()),
         ("POST", ["containers", "create"]) => {
             let id = next_id(&mut state, "container");

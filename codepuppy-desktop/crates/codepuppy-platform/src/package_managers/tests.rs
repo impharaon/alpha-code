@@ -257,7 +257,7 @@ fn what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code
         bench.folder.display()
     );
     assert_eq!((told, complaint.as_str(), code), (expected.as_str(), "complaint\n", Some(7)));
-    assert!(engine.has_ended(Duration::ZERO));
+    assert_eq!(engine.has_ended(Duration::ZERO), EndState::Ended);
 
     let (said, complaint, code) = ended(shell(&lease, &proof(&lease, 0), &["brew", "install"]));
     assert_eq!(
@@ -471,9 +471,9 @@ fn a_command_that_is_given_up_ends_with_everything_it_started() {
     for reason in [PackageStop::Cancelled, PackageStop::Timeout] {
         let (lease, shell, pids) = bench.staying(&engine);
         assert!(pids.iter().all(|pid| runs(pid)));
-        assert!(!engine.has_ended(Duration::ZERO));
+        assert_eq!(engine.has_ended(Duration::ZERO), EndState::StillThere);
         engine.cancel(&lease.execution_id, reason);
-        assert!(engine.has_ended(LONG));
+        assert_eq!(engine.has_ended(LONG), EndState::Ended);
         assert_eq!(pids.iter().filter(|pid| runs(pid)).count(), 0);
         let (_, complaint, code) = ended(shell);
         assert_eq!((complaint.as_str(), code), ("codepuppy package-manager: inactive-execution\n", Some(126)));
@@ -489,7 +489,7 @@ fn a_command_ends_with_the_helper_that_waits_for_it() {
     let group = format!("-{}", shell.id());
     assert!(Command::new("/bin/kill").args(["-KILL", "--", &group]).status().unwrap().success());
     shell.wait().unwrap();
-    assert!(engine.has_ended(LONG));
+    assert_eq!(engine.has_ended(LONG), EndState::Ended);
     assert_eq!(pids.iter().filter(|pid| runs(pid)).count(), 0);
 }
 
@@ -500,7 +500,7 @@ fn an_engine_that_is_closed_ends_its_own_commands_and_no_others() {
     let (lease, shell, pids) = bench.staying(&closed);
     let (_other, mut other_shell, others) = bench.staying(&kept);
     closed.close(PackageStop::AppQuitting);
-    assert!(closed.has_ended(LONG));
+    assert_eq!(closed.has_ended(LONG), EndState::Ended);
     assert_eq!(pids.iter().filter(|pid| runs(pid)).count(), 0);
     assert!(others.iter().all(|pid| runs(pid)));
     assert_ne!(ended(shell).2, Some(0));
@@ -540,7 +540,7 @@ fn an_installation_in_the_fence_ends_with_its_engine() {
             engine.finish(&lease.execution_id);
         }
         engine.close(PackageStop::EngineDisconnected);
-        assert!(engine.has_ended(LONG));
+        assert_eq!(engine.has_ended(LONG), EndState::Ended);
         assert_eq!(runs(child.trim()), goes_on);
         shell.kill().ok();
         shell.wait().unwrap();
@@ -548,6 +548,24 @@ fn an_installation_in_the_fence_ends_with_its_engine() {
     };
     left(false);
     left(true);
+}
+
+/// A shell that leads no group of its own cannot be ended by it: it is there, whatever it was told. It is kept, and told
+/// again, until it has gone.
+#[test]
+fn an_installation_that_does_not_end_is_not_said_to_have() {
+    let bench = Bench::new("stays", STAYS);
+    let engine = bench.engine();
+    let lease = ask(&engine, bench.command("brew", &["list"])).unwrap();
+    let mut shell = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+    assert!(engine.bind(&lease.execution_id, shell.id()));
+    engine.close(PackageStop::EngineDisconnected);
+    let told = engine.has_ended(LONG);
+    assert!(runs(&shell.id().to_string()));
+    let again = engine.has_ended(Duration::ZERO);
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    assert_eq!((told, again, engine.has_ended(LONG)), (EndState::StillThere, EndState::StillThere, EndState::Ended));
 }
 
 /// Where the installation or change `command` goes for a user who tells their tools `told`, with stand-ins for the

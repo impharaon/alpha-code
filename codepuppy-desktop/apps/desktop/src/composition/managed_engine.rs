@@ -76,6 +76,7 @@ use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
+use codepuppy_platform::process::LetGo;
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
 use codepuppy_platform::{
@@ -531,8 +532,16 @@ impl KnownEngine {
         }
     }
 
-    fn have_packages_ended(&self, within: Duration) -> bool {
-        self.packages.as_ref().is_none_or(|packages| packages.have_ended(within))
+    /// Ends what it set going beside its own process: its installations, which have until `until`, its connectors and
+    /// what was brought here for its documents, which have the time each of them says.
+    fn put_away(&self, until: Instant) -> EndState {
+        let _alone = lock(&self.put_away);
+        self.close_packages();
+        let left = until.saturating_duration_since(Instant::now());
+        let installs = self.packages.as_ref().map_or(EndState::Ended, |packages| packages.have_ended(left));
+        let connectors = self.launches.close();
+        let documents = self.documents.as_ref().map_or(EndState::Ended, |documents| documents.close());
+        installs.and(connectors).and(documents)
     }
 
     /// Whether it calls the platform, whose credential ended by now.
@@ -800,6 +809,8 @@ struct EngineDesk {
     diagnostics: OnceLock<Arc<RuntimeDiagnostics>>,
     /// The engines that may ask.
     engines: Mutex<HashMap<EngineGeneration, Arc<KnownEngine>>>,
+    /// Those that were let go, each until everything it set going is known to have ended.
+    ending: Arc<LetGo>,
     /// How often the packages changed in a way an engine that runs has to load its configuration again for.
     changes: AtomicU64,
     /// Those of the changes that were of the code of a package. An engine takes it as it starts, and only then.
@@ -1035,21 +1046,19 @@ impl EngineDesk {
         }
     }
 
-    /// Nothing asks for `engine` any more, and nothing is given to it or runs for it. That is so once this returns,
-    /// whoever began with it: of one that crashed both who saw that and who has it end say so.
-    fn forget(&self, engine: &KnownEngine) {
+    /// Nothing asks for `engine` any more, and nothing is given to it. That is so once this returns, whoever began with
+    /// it: of one that crashed both who saw that and who has it end say so. What it set going is ended, its
+    /// installations until `until`; what is not known to have is kept, and told so again by whoever asks for it.
+    fn forget(&self, engine: &Arc<KnownEngine>, until: Instant) -> EndState {
         if let Some(answers) = self.answers.get() {
             answers.cancel_engine_cloud_calls(engine.generation);
         }
+        let known = Arc::clone(engine);
+        let ending = self.ending.add(move || known.put_away(until));
         lock(&self.engines).remove(&engine.generation);
-        let _alone = lock(&engine.put_away);
         engine.gone.store(true, Ordering::SeqCst);
         engine.vouch();
-        engine.close_packages();
-        engine.launches.close();
-        if let Some(documents) = &engine.documents {
-            documents.close();
-        }
+        self.ending.tell(&ending)
     }
 
     /// Notes that the packages changed: the number of that, and the engines it is a change for.
@@ -1233,7 +1242,8 @@ impl SidecarHost for EngineDesk {
     fn engine_lost(&self, lost: EngineLost) {
         let generation = lost.report.generation;
         let engine = lock(&self.engines).get(&generation).cloned();
-        engine.iter().for_each(|engine| self.forget(engine));
+        // Who has it end, or clears the data root, asks what became of the rest.
+        let _ = engine.map(|engine| self.forget(&engine, Instant::now()));
         self.tell_loaded();
         let watcher = lock(&self.watcher).clone();
         if let Some(watcher) = watcher {
@@ -1694,6 +1704,7 @@ impl ManagedEngineActivator {
             credentials: Arc::new(credentials),
             diagnostics: OnceLock::new(),
             engines: Mutex::default(),
+            ending: Arc::default(),
             changes: AtomicU64::default(),
             code_changes: Mutex::default(),
         });
@@ -2372,6 +2383,8 @@ impl ManagedEngineActivator {
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
         self.desk.tell_nothing_installed();
+        // It starts beside what is still there of those before it, which is told so once more.
+        self.desk.ending.tell_aside();
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
@@ -2397,7 +2410,7 @@ impl ManagedEngineActivator {
         let started = self.start_unless_cancelled(&spec, start);
         let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
             .inspect_err(|_| {
-                self.desk.forget(&known);
+                let _ = self.desk.forget(&known, Instant::now());
                 self.desk.tell_loaded();
             })?;
         // From here on the host answers for its sessions, and its extension may ask about them.
@@ -2461,7 +2474,7 @@ impl ManagedEngineActivator {
             old
         };
         for (old_id, old) in superseded {
-            self.desk.forget(&old);
+            let _ = self.desk.forget(&old, Instant::now());
             lock(&self.running).remove(&old_id);
         }
         let watched = Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known });
@@ -2492,7 +2505,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
         let known = lock(&self.running).get(&instance).map(|engine| (engine.purpose, Arc::clone(&engine.known)));
-        let Some((purpose, known)) = known else { return StopReport::Released };
+        // It was let go before: what may be still there of it is kept.
+        let let_go = || if self.desk.ending.is_empty() { StopReport::Released } else { StopReport::Outlived };
+        let Some((purpose, known)) = known else { return let_go() };
         if let Some(answers) = self.desk.answers.get() {
             answers.cancel_engine_cloud_calls(known.generation);
         }
@@ -2502,24 +2517,26 @@ impl EngineActivatorPort for ManagedEngineActivator {
         known.close_packages();
         // An engine that is not the supervisor's any more was replaced, and stopped for that.
         let stopped = self.supervisor.stop_generation(purpose, known.generation, within);
-        let have_ended = known.have_packages_ended(deadline.saturating_duration_since(Instant::now()));
-        if have_ended && stopped.is_none_or(|report| report.is_released()) {
-            self.desk.forget(&known);
-            lock(&self.running).remove(&instance);
-            // The one that takes its place says so once it runs.
-            if !known.waits_for_another.load(Ordering::SeqCst) {
-                self.desk.tell_loaded();
-            }
-            StopReport::Released
-        } else {
-            StopReport::Unconfirmed
+        if stopped.is_some_and(|report| !report.is_released()) {
+            return StopReport::Unconfirmed;
         }
+        let left = self.desk.forget(&known, deadline);
+        lock(&self.running).remove(&instance);
+        // The one that takes its place says so once it runs.
+        if !known.waits_for_another.load(Ordering::SeqCst) {
+            self.desk.tell_loaded();
+        }
+        if left == EndState::Ended { StopReport::Released } else { StopReport::Outlived }
+    }
+
+    fn left_over(&self) -> EndState {
+        self.desk.ending.tell_all()
     }
 
     /// Never asked of a managed engine; there is no connection to someone else's here.
     fn disconnect_engine(&self, instance: EngineInstanceId) {
         if let Some(removed) = lock(&self.running).remove(&instance) {
-            self.desk.forget(&removed.known);
+            let _ = self.desk.forget(&removed.known, Instant::now());
         }
     }
 
@@ -2700,6 +2717,7 @@ pub(crate) mod tests {
             }),
             diagnostics: OnceLock::new(),
             engines: Mutex::default(),
+            ending: Arc::default(),
             changes: AtomicU64::default(),
             code_changes: Mutex::default(),
         }
@@ -2788,14 +2806,14 @@ pub(crate) mod tests {
         /// It ended, and none has taken its place.
         pub(crate) fn ends(&self) {
             let engine = lock(&self.0.engines).get(&Self::GENERATION).cloned();
-            self.0.forget(&engine.unwrap());
+            assert_eq!(self.0.forget(&engine.unwrap(), Instant::now()), EndState::Ended);
             self.0.tell_loaded();
         }
     }
 
-    /// An engine that runs on the data root at `root` and makes its documents with `documents`. A container of it takes
-    /// longer to go than this app waits for one.
-    pub(in super::super) struct EndingEngine(ManagedEngineActivator);
+    /// An engine that runs on the data root at `root` and makes its documents with `documents`. A container of it stays
+    /// until it is [let go](Self::container_goes).
+    pub(in super::super) struct EndingEngine(ManagedEngineActivator, Arc<Launches>);
 
     impl EndingEngine {
         const GENERATION: EngineGeneration = EngineGeneration::new(7);
@@ -2809,11 +2827,25 @@ pub(crate) mod tests {
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             let activator = ManagedEngineActivator::new(&layout, &roots, config, &ownership).unwrap();
             let known = Arc::new(KnownEngine { documents: Some(documents), ..engine(Self::GENERATION) });
-            let [directory, server, attempt] = ["/project", "notes", "1"].map(String::from);
-            known.launches.awaits_container(&LaunchIdentity { directory, server, attempt });
+            let launches = Arc::clone(&known.launches);
+            launches.awaits_container(&Self::container());
             lock(&activator.desk.engines).insert(Self::GENERATION, Arc::clone(&known));
             lock(&activator.running).insert(Self::INSTANCE, Running { purpose: EnginePurpose::Interactive, known });
-            Self(activator)
+            Self(activator, launches)
+        }
+
+        fn container() -> LaunchIdentity {
+            let [directory, server, attempt] = ["/project", "notes", "1"].map(String::from);
+            LaunchIdentity { directory, server, attempt }
+        }
+
+        /// The thread that was about to make its container finds that nobody wants it any more.
+        pub(in super::super) fn container_goes(&self) {
+            let start = serde_json::json!({ "image": "", "args": [], "environment": {} });
+            let start = serde_json::from_value(start).unwrap();
+            let asked = ConnectorLaunchRequest::ContainerStart { identity: Self::container(), start, asked: true };
+            let (report, may_write): (_, &dyn Fn(&Path) -> bool) = (Arc::new(|_| {}), &|_| false);
+            self.1.answer(&asked, &AskingLaunch { programs: &|_| None, report, may_write, opens: &|| None });
         }
 
         /// It crashes. The thread that saw that lets go of it when this returns.
@@ -2836,8 +2868,13 @@ pub(crate) mod tests {
         }
 
         /// It is ended, as before a data clear.
-        pub(in super::super) fn is_released(&self) -> bool {
-            self.0.deactivate_engine(Self::INSTANCE, 10_000) == StopReport::Released
+        pub(in super::super) fn stops(&self) -> StopReport {
+            self.0.deactivate_engine(Self::INSTANCE, 10_000)
+        }
+
+        /// What a data clear is told of what it set going.
+        pub(in super::super) fn left_over(&self) -> EndState {
+            self.0.left_over()
         }
     }
 
@@ -3482,7 +3519,7 @@ pub(crate) mod tests {
         desk.step_measured(other, step.clone());
         assert_eq!(kept.engine_permissions(), []);
         desk.step_measured(known, step.clone());
-        desk.forget(&runs);
+        assert_eq!(desk.forget(&runs, Instant::now()), EndState::Ended);
         desk.step_measured(known, PermissionStep { request_id: 2, step_id: "msg_two".to_owned(), ..step.clone() });
         assert_eq!(kept.engine_permissions(), [(known, step)]);
     }

@@ -12,16 +12,16 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_engine::sidecar_wire::{ConnectorLaunchReply, ConnectorLaunchRequest, LaunchHolding, LaunchIdentity};
-use codepuppy_platform::OsSecretSource;
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_platform::proxy::{
     EgressDecision, EgressDecisionPort, EgressProxyHost, EgressRequestContext, EgressTarget, GateVerdict, ProxyFence,
 };
+use codepuppy_platform::{EndState, OsSecretSource};
 use codepuppy_storage::resolve_data_layout;
 use serde_json::{Value, json};
 
 use super::super::computer::{ComputerDriver, DriverPlan};
-use super::super::containers::LinePipe;
+use super::super::containers::{GONE_WITHIN, LinePipe};
 use super::super::launches::{AskingLaunch, ConnectorPrograms, Launches, Proxied};
 use super::super::pinned_files::PinnedFiles;
 use super::*;
@@ -225,7 +225,7 @@ fn a_connector_in_a_container_is_fetched_started_used_and_leaves_nothing_behind(
     // The image is here now. An engine that ends takes its containers with it before it counts as gone.
     let engine = Engine::new();
     assert!(is_started(&contain(&launches, "two", &engine)));
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     assert!(docker.is_empty());
     let fetched = docker.state().log.iter().filter(|asked| asked.contains("/images/create")).count();
     assert_eq!((fetched, bench.opened.load(Ordering::SeqCst)), (1, 0));
@@ -297,7 +297,7 @@ fn a_connector_in_a_container_leaves_as_every_other_does() {
     launches.ended(LaunchHolding::Egress, &identity("one"));
     assert!(matches!(leaves(), GateVerdict::Refuse(_)), "{:?}", leaves());
     assert!(!proxy.tunnel_live(held), "nor by what it held open");
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     assert!(docker.is_empty());
     let gone: Vec<_> = docker.state().log.iter().filter(|asked| asked.starts_with("DELETE")).cloned().collect();
     let [connector, relay, network] = &*gone else { panic!("{gone:?}") };
@@ -402,7 +402,7 @@ fn docker_is_missed_opened_once_for_all_and_found_without_a_new_start_of_this_ap
     });
     assert_eq!(bench.opened.load(Ordering::SeqCst), 2, "once in vain, and once for both");
     assert_eq!(is_there(), [bench.socket().to_str().unwrap()]);
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     let state = lock(&playing);
     assert!(state.as_ref().unwrap().is_empty());
 }
@@ -435,7 +435,7 @@ fn a_start_nobody_wants_any_more_ends_and_what_docker_made_meanwhile_goes_too() 
         assert!(docker.is_empty(), "{holds}: {:?}", docker.state().log);
         // Asked for again, it is there.
         assert!(is_started(&contain(&launches, "two", &Engine::new())), "{holds}");
-        launches.close();
+        assert_eq!(launches.close(), EndState::Ended);
     }
 }
 
@@ -460,10 +460,39 @@ fn a_start_is_asked_for_again_once_its_container_was_given_back() {
     docker.until("only the second is left", |state| state.containers.len() == 1);
     assert!(launches.contains("/work", "calendar") && !launches.contains("/work", "other"));
     // Taking the first one away left the second one its place: it is given back by the same name.
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     assert_eq!(second.hears_out(), "");
     assert!(docker.is_empty());
     assert!(!launches.contains("/work", "calendar"));
+}
+
+/// Docker does not take a container away: it says that it could not, or nothing at all. The engine is not waited for
+/// longer than this app stays for that, and is not over before Docker did it the next time it is asked.
+#[test]
+fn a_container_that_docker_does_not_take_away_is_there_until_it_has() {
+    let bench = Bench::new("kept");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let launches = bench.launches(bench.reach(|| false));
+    let begins: [fn(&mut State); 2] = [|state| state.keeps_all = true, |state| state.holds = Some("/containers/json")];
+    for (attempt, begins) in ["one", "two"].into_iter().zip(begins) {
+        assert!(is_started(&contain(&launches, attempt, &Engine::new())));
+        docker.change(begins);
+        let asked = Instant::now();
+        let first = launches.close();
+        let waited = asked.elapsed();
+        let again = launches.close();
+        assert_eq!((first, again), (EndState::StillThere, EndState::StillThere), "{attempt}");
+        assert!((GONE_WITHIN..GONE_WITHIN + Duration::from_secs(4)).contains(&waited), "{waited:?}");
+        assert!(launches.contains("/work", "calendar") && !docker.is_empty());
+        docker.change(|state| (state.keeps_all, state.holds) = (false, None));
+        let until = Instant::now() + Duration::from_secs(20);
+        while launches.close() != EndState::Ended {
+            assert!(Instant::now() < until, "{attempt}: {:?}", docker.state().log);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(docker.is_empty(), "{attempt}");
+    }
 }
 
 /// What the user did to Docker lasts. The first start that needs it opens it; once they closed it, a start the engine
@@ -492,7 +521,7 @@ fn docker_that_the_user_closed_is_opened_by_a_use_and_by_nothing_else() {
     assert_eq!(opened(), 1, "it stays closed");
     assert!(is_started(&contain(&launches, "used", &Engine::new())));
     assert_eq!(opened(), 2);
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
 }
 
 /// Docker keeps the containers it had when it was quit.
@@ -516,7 +545,7 @@ fn what_was_running_when_docker_was_quit_goes_once_it_answers_again() {
     docker.change(|state| *state = kept);
     assert!(is_started(&contain(&launches, "two", &Engine::new())));
     docker.until("only the new one is there", |state| state.containers.len() == 1 && state.networks.len() == 1);
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     assert!(docker.is_empty());
 }
 
@@ -535,7 +564,7 @@ fn an_image_that_does_not_come_and_a_docker_anybody_could_play_are_named() {
     assert!(refused["detail"].as_str().unwrap().contains("may write"), "{refused}");
     assert_eq!((docker.state().log.len(), bench.opened.load(Ordering::SeqCst)), (before, 0));
     assert!(is_started(&contain(&launches, "three", &Engine::new())));
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
 }
 
 #[test]
@@ -575,7 +604,7 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
             && !state.networks.contains_key("of-one-that-is-gone-network")
             && !state.networks.contains_key("of-an-earlier-one-of-its-number-network")
     });
-    launches.close();
+    assert_eq!(launches.close(), EndState::Ended);
     let state = docker.state();
     let left: Vec<_> = state.containers.keys().map(String::as_str).collect();
     assert_eq!(

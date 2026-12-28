@@ -146,6 +146,8 @@ test("a package keeps the names the native code looks for", () => {
   expect(found(rust("apps/desktop/src/composition/managed_engine.rs", `engine.join("sidecar.js")`, `engine.join("main.js")`))).toEqual([`package-layout: ${ENGINE_FILES.entry}`])
   // Without its page the desktop shows a document as text, and says nothing of it.
   expect(found(rust("apps/desktop/src/composition/production.rs", `.join("office-page")`, `.join("office-preview")`))).toEqual(["package-layout: office-page"])
+  // Nor of a formula or a diagram, which would be there as they were written.
+  expect(found(rust("apps/desktop/src/composition/production.rs", `.join("drawing-page")`, `.join("drawings")`))).toEqual(["package-layout: drawing-page"])
 })
 
 test("a package has the identity of the released client and shares nothing else with it", () => {

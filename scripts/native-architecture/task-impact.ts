@@ -662,7 +662,7 @@ function collectTaskTests(workspace: TaskWorkspace, crates: string[], capability
     // Always include relevant integration tests whose name matches crate/capability slug or core C5/G6/G7/G8 tests.
     const extraBySlug: Record<string, string[]> = {
       session: ["sending", "conversation_page", "conversation_engine", "kept_chats"],
-      conversation: ["sending", "conversation_page", "conversation_engine", "kept_chats"],
+      conversation: ["answers", "sending", "conversation_page", "conversation_engine", "kept_chats"],
       models: ["model_choice", "own_providers"],
       settings: ["settings_rows", "multi_window_settings"],
       account: ["wave1_account_routing", "account_usage"],

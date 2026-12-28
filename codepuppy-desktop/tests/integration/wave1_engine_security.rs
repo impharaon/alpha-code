@@ -3443,16 +3443,14 @@ mod launch_inputs {
             let host = bench.host(&outside);
             let (window, _rt) = open_drawn(&host, Surface::Customization);
             poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-            sign_in(&host, &outside, window, "user-7");
-            poll_until(&host, "prewarmed engine gone", |_| {
-                bench.activator.process(EnginePurpose::Interactive).is_none()
-            });
             save_package_secret(&host, window, "FAKE-one", Some(&bench));
-            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            sign_in(&host, &outside, window, "user-7");
+            poll_until(&host, "the user's engine", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
             assert_eq!(extension.pull().map(|given| given.len()), Some(2), "of the platform and of the connector");
-            sign_out(&host, window);
+            // The host only hears of it with its next turn, so the engine of the user still runs. One for nobody would
+            // be given the credential of the connector.
+            host.account_service().unwrap().sign_out();
             assert_eq!(extension.pull(), Some(Vec::new()));
-            bench.stop(&engine);
         }
 
         /// The same as the user does it: it is told at once, whatever runs in it, before it is asked to end.
@@ -3509,7 +3507,6 @@ mod launch_inputs {
             let (window, _rt) = open_drawn(&host, Surface::Customization);
             poll_until(&host, "locked restore", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
 
-            let engine = bench.run(host.account_snapshot().unwrap().epoch);
             assert_eq!(extension.heard("start").last().unwrap()["credentials"], json!({}));
             assert_eq!(extension.pull(), None, "still unreadable before key store unlocks");
 
@@ -3520,13 +3517,9 @@ mod launch_inputs {
             assert_eq!(values(&late["credentials"]), ["FAKE-late"]);
 
             // Beside recovery: saving a new package secret value while running also pushes and reloads.
-            bench.stop(&engine);
             sign_in(&host, &outside, window, "user-7");
-            poll_until(&host, "prewarmed engine gone", |_| {
-                bench.activator.process(EnginePurpose::Interactive).is_none()
-            });
+            poll_until(&host, "the user's engine", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
             let platform_token = crate::fixtures::token(&host);
-            let engine = bench.run(host.account_snapshot().unwrap().epoch);
             let reloads_before_save = extension.heard("codepuppy.reload.request").len();
             save_package_secret(&host, window, "FAKE-added", None);
             let added = extension.hears("credentials", |told| {
@@ -3548,6 +3541,7 @@ mod launch_inputs {
                 "{added_vals:?}"
             );
 
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
             let open = PackageLanguageOpen::new("/work/repo", "file:///work/repo/a.rs").unwrap();
             assert!(engine.live.package_file_opened(open));
             extension.hears("codepuppy.package.lsp.open", |told| told["fileUri"] == "file:///work/repo/a.rs");

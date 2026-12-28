@@ -2,7 +2,7 @@
 //! its way out, and back to the line it is about.
 
 use codepuppy_contracts::session::{CommentId, CommentedLine};
-use codepuppy_session::slash_call;
+use codepuppy_session::{CommentWriting, slash_call};
 use feature_conversation::CommentChipView;
 use feature_workspace::ReviewShown;
 
@@ -23,12 +23,12 @@ impl ConversationScope {
         self.session.type_comment(window, text);
     }
 
-    pub(in crate::application) fn put_comment_down(&mut self, window: WindowId) -> Option<CommentedLine> {
-        self.session.put_comment_down(window).map(|writing| writing.line)
+    pub(in crate::application) fn put_comment_down(&mut self, window: WindowId) {
+        self.session.put_comment_down(window);
     }
 
-    pub(in crate::application) fn give_up_comment(&mut self, window: WindowId) -> Option<CommentedLine> {
-        self.session.give_up_comment(window).map(|writing| writing.line)
+    pub(in crate::application) fn end_comment(&mut self, window: WindowId, is_kept: bool) -> Option<CommentWriting> {
+        self.session.end_comment(window, is_kept)
     }
 
     pub(in crate::application) fn put_comments_down(&mut self) {

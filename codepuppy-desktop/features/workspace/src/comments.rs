@@ -35,6 +35,11 @@ pub(crate) fn nodes_of(notes: &[TurnNote]) -> Vec<Node> {
     notes.iter().enumerate().map(|(at, note)| node(at, note)).collect()
 }
 
+/// The comment that is being written, by itself.
+pub(crate) fn editor_of(note: &TurnNote) -> Node {
+    node(0, note)
+}
+
 fn node(at: usize, note: &TurnNote) -> Node {
     let (label, text, is_new) = match note {
         TurnNote::Written { id: CommentId(id), text } => {

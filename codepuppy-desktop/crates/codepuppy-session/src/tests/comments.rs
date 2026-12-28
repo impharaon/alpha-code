@@ -488,6 +488,21 @@ fn what_is_being_written_is_with_its_line_when_the_window_is_gone() {
     }
 }
 
+/// The user ends a comment. One without a word is none to keep yet; to give it up is always possible.
+#[test]
+fn a_comment_without_a_word_stays_open_until_it_is_given_up() {
+    for (text, is_kept, ends, there) in
+        [(" \n", true, false, 0), (" \n", false, true, 0), ("one", false, true, 0), ("one", true, true, 1)]
+    {
+        let (mut sessions, chat) = (started(), key(1, Some("ses_1")));
+        sessions.begin_comment(chat.clone(), line("a.ts", ChangeSide::New, 7, true, "x"), None);
+        sessions.type_comment(chat.window, text.to_owned());
+        let ended = sessions.end_comment(chat.window, is_kept);
+        assert_eq!((ended.is_some(), typed_in(&sessions, &chat).is_none()), (ends, ends), "{text:?} {is_kept}");
+        assert_eq!(notes(&sessions, &chat).len(), there, "{text:?} {is_kept}");
+    }
+}
+
 /// A comment goes with a message while it is open. What was not changed in it is no new comment, and what was is one.
 #[test]
 fn words_that_went_out_as_they_were_do_not_come_back() {

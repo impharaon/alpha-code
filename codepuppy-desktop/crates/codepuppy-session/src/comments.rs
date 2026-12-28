@@ -372,6 +372,17 @@ impl SessionService {
         self.snapshot.writing.remove(&window)
     }
 
+    /// The user ends the comment that `window` writes: it `is_kept`, or nothing becomes of it. One without a word is none
+    /// to keep yet, and stays open.
+    pub fn end_comment(&mut self, window: WindowId, is_kept: bool) -> Option<CommentWriting> {
+        let writing = self.snapshot.writing.get(&window)?;
+        match is_kept {
+            true if writing.text.trim().is_empty() => None,
+            true => self.put_comment_down(window),
+            false => self.give_up_comment(window),
+        }
+    }
+
     /// The application ends: [`Self::put_comment_down`] in every window.
     pub fn put_comments_down(&mut self) {
         let windows: Vec<WindowId> = self.snapshot.writing.keys().copied().collect();

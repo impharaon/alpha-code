@@ -78,16 +78,6 @@ impl ReviewPart {
         &mut self.view
     }
 
-    /// The rows of `review`, the changes of `session`, with `notes` under their lines.
-    pub(super) fn rows<'a>(
-        &self,
-        session: &SessionId,
-        review: &'a TurnReview,
-        notes: &[ReviewNote],
-    ) -> Vec<ReviewRow<'a>> {
-        self.view_of(session).rows(&review.files, notes, self.has_room())
-    }
-
     fn has_room(&self) -> bool {
         self.width.is_none_or(|width| width >= REVIEW_SPLIT_WIDTH)
     }
@@ -137,6 +127,18 @@ impl HostCore {
         }
     }
 
+    /// The rows of `review`, the changes of `session`, as `window` shows them.
+    pub(super) fn rows_in<'a>(
+        &self,
+        window: WindowId,
+        session: &SessionId,
+        review: &'a TurnReview,
+    ) -> Vec<ReviewRow<'a>> {
+        let (notes, _) = self.line_notes(window, session, review);
+        let part = self.windows.get(&window).map(|state| &state.parts.workspace().review);
+        part.map(|part| part.view_of(session).rows(&review.files, &notes, part.has_room())).unwrap_or_default()
+    }
+
     pub(super) fn review_turn(
         &mut self,
         window: WindowId,
@@ -170,14 +172,15 @@ impl HostCore {
 
     /// Shows the changes of `session` as `action` wants to read them.
     fn read_on(&mut self, window: WindowId, session: SessionId, action: TurnAction) -> Result<(), HostError> {
-        let Some(ChatFound::Is(Some(review))) = self.workspace.reviews.of(&session).cloned() else { return Ok(()) };
-        let files = &review.files;
-        let place = |path: &str| files.iter().position(|file| file.path == path);
+        let Some(review) = self.workspace.reviews.known(&session).cloned() else {
+            return self.act_on_comments(window, &session, None, action);
+        };
         self.leave_other_comment(window, &session);
         let mut own = self.own::<WorkspaceScope>();
         let view = own.window(window).ok_or(HostError::UnknownWindow)?.review.view_for(&session);
+        let files = &review.files;
+        let place = |path: &str| files.iter().position(|file| file.path == path);
         match action {
-            TurnAction::Read => {}
             TurnAction::Split(split) => view.split = split,
             TurnAction::ToggleAll => view.toggle_all(files),
             TurnAction::ToggleFile { path } => {
@@ -194,15 +197,13 @@ impl HostCore {
                 let Some(at) = place(&path) else { return Ok(()) };
                 view.go(&files[at], onwards);
                 let block = view.block(&files[at]);
-                let (notes, _) = self.line_notes(window, &session, &review);
-                let Some(state) = self.windows.get(&window) else { return Ok(()) };
-                let rows = state.parts.workspace().review.rows(&session, &review, &notes);
+                let rows = self.rows_in(window, &session, &review);
                 let way = block_row(files, &rows, at, block).map(|row| line_path(&rows, row));
                 if let Some(way) = way {
                     self.windows.ask_system(window, SystemAsk::Reveal(way));
                 }
             }
-            action => return self.act_on_comments(window, &session, &review, action),
+            action => return self.act_on_comments(window, &session, Some(&review), action),
         }
         Ok(())
     }

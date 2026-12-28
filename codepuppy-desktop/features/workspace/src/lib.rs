@@ -797,6 +797,8 @@ pub struct ViewProps {
     /// Lines omitted at the end of a cut diff of `selected_change`.
     pub omitted_diff_lines: usize,
     pub turn: TurnState,
+    /// The comment that is being written about a line that `turn` does not have.
+    pub loose_comment: Option<TurnNote>,
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
     pub selected_terminal: Option<LeaseId>,
@@ -836,6 +838,7 @@ impl ViewProps {
             hunks: Vec::new(),
             omitted_diff_lines: 0,
             turn: TurnState::default(),
+            loose_comment: None,
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),
             selected_terminal: None,
@@ -1191,7 +1194,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         | UiIntent::Diff { .. }
             if props.reviews(ReviewShown::Turn) =>
         {
-            turn::intent_action(&props.turn, intent)
+            turn::intent_action(&props.turn, props.loose_comment.as_ref(), intent)
         }
         UiIntent::Command(id) => {
             (Command::from_id_str(id) == Some(Command::WorkspaceChoose)).then_some(FeatureAction::ChooseDirectory)

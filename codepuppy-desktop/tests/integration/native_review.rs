@@ -247,17 +247,21 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
 }
 
 fn scroll_to_top(rt: &mut Runtime<WindowShell>) {
-    let head = "workspace/turn-head";
+    wheel_to(rt, "workspace/turn-head", 400.0);
+}
+
+/// Turns the wheel over the changes, by `points` at a time, until what is keyed `key` is there and in view.
+fn wheel_to(rt: &mut Runtime<WindowShell>, key: &str, points: f32) {
     for _ in 0..400 {
-        if element(rt, head).is_some() && out_of_view(rt, &[head]).is_empty() {
+        if element(rt, key).is_some() && out_of_view(rt, &[key]).is_empty() {
             return;
         }
-        rt.wheel(WIDE.0 - 100.0, 500.0, 400.0);
+        rt.wheel(WIDE.0 - 100.0, 500.0, points);
         rt.frame(1.0 / 60.0);
         rt.settle_all();
         rt.frame(0.0);
     }
-    panic!("the page did not scroll back");
+    panic!("the page did not scroll to {key}");
 }
 
 /// A folder without version control, an engine that cannot say, and one that is gone.
@@ -707,6 +711,87 @@ fn two_files_with_the_same_name_in_the_folder_and_above_it_stay_apart() {
         said.contains(&format!("- {path}:1 (new, add)\n  > {line}\n")) && said.contains(&format!("note: {note}\n"))
     };
     assert!(of("../README.md", "top", "of the top") && of("README.md", "site", "of the site"), "{said}");
+}
+
+/// The next turn does not have the line the user writes about: what they write stays on the page with the keyboard,
+/// and is saved like any other.
+#[test]
+fn what_is_typed_stays_on_the_page_when_the_changes_do_not_have_its_line_any_more() {
+    let world = World::new("review-comment-line-gone");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_line_gone");
+    let session = send(&world, &mut rt, "change the site");
+    let changes = |files: Vec<Value>| {
+        world.engine.state().chats.get_mut(&session).unwrap().changed = files;
+        world.engine.say(&session, "done");
+    };
+    changes(changed());
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt) == FILES);
+    press(&mut rt, &part(0, DiffPress::Open));
+    press(&mut rt, &way(4, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "还没");
+
+    // The turn takes the change of that file back.
+    changes(changed()[1..].to_vec());
+    until(&mut rt, "the others", |rt| texts(rt) == FILES[1..]);
+    let field = |rt: &Runtime<WindowShell>| (value_of(rt, TURN_COMMENT_KEY), focused(rt));
+    assert_eq!(field(&rt), (Some(String::from("还没")), Some(TURN_COMMENT_KEY.to_owned())));
+    assert!(out_of_view(&rt, &[TURN_COMMENT_KEY, SAVE]).is_empty());
+    type_text(&mut rt, "写完");
+
+    // The next one changed nothing so far.
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+    send(&world, &mut rt, "go on");
+    let clean = Some(Message::WorkspaceTurnClean.key());
+    until(&mut rt, "that nothing changed yet", |rt| says(rt, "workspace/turn-state") == clean);
+    assert_eq!(value_of(&rt, TURN_COMMENT_KEY).as_deref(), Some("还没写完"));
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"还没写完\""), true)]);
+    assert_eq!(value_of(&rt, TURN_COMMENT_KEY), None);
+}
+
+/// The same on a long page that is scrolled to the comment: the field is still before the eyes of who types.
+#[test]
+fn what_is_typed_stays_in_view_on_a_long_page_when_its_line_goes() {
+    let world = World::new("review-comment-long-page");
+    let text: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n"), ("site/new.md", &text)]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_long_page");
+    let session = send(&world, &mut rt, "change the site");
+    let added: String = text.lines().map(|line| format!("+{line}\n")).collect();
+    let long = format!("--- /dev/null\n+++ b/site/new.md\n@@ -0,0 +1,200 @@\n{added}");
+    let files = [file("site/new.md", "added", (200, 0), &long), changed().remove(0)];
+    let changes = |files: &[Value]| {
+        world.engine.state().chats.get_mut(&session).unwrap().changed = files.to_vec();
+        world.engine.say(&session, "done");
+    };
+    changes(&files);
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt).len() == 2);
+    press(&mut rt, &part(1, DiffPress::Open));
+    press(&mut rt, &way(5, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "还没");
+    press(&mut rt, &part(0, DiffPress::Open));
+    wheel_to(&mut rt, TURN_COMMENT_KEY, -400.0);
+    press(&mut rt, TURN_COMMENT_KEY);
+    until(&mut rt, "the field again", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+
+    changes(&files[..1]);
+    until(&mut rt, "the field before all else", |rt| {
+        let before = element(rt, "workspace/turn-head")
+            .is_some_and(|head| element(rt, TURN_COMMENT_KEY).is_some_and(|field| field.rect[1] < head.rect[1]));
+        before && out_of_view(rt, &[TURN_COMMENT_KEY]).is_empty()
+    });
+    assert_eq!(
+        (value_of(&rt, TURN_COMMENT_KEY).as_deref(), focused(&rt).as_deref()),
+        (Some("还没"), Some(TURN_COMMENT_KEY))
+    );
 }
 
 /// What is typed in the field keyed `key`; `None` when there is none.

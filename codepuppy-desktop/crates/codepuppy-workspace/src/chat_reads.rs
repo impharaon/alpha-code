@@ -84,6 +84,16 @@ impl<T> ChatRead<T> {
     }
 }
 
+impl<T> ChatReads<Option<T>> {
+    /// What is known of `session`; none as well where there is nothing to know, or it could not be read.
+    pub fn known(&self, session: &SessionId) -> Option<&T> {
+        match &self.0.get(session)?.found {
+            ChatFound::Is(found) => found.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 impl<T: PartialEq> ChatReads<T> {
     pub fn of(&self, session: &SessionId) -> Option<&ChatFound<T>> {
         self.0.get(session).map(|read| &read.found)

@@ -68,7 +68,9 @@ impl Part for LineComment {
             None => {
                 let (field, buttons) = self.children.split_at(1);
                 let buttons = row().w_full().justify_end().items_center().gap(8.0).children(draw.nodes(buttons));
-                col().gap(8.0).padding(9.0).children(draw.nodes(field)).child(buttons)
+                let made = col().gap(8.0).padding(9.0).children(draw.nodes(field)).child(buttons);
+                // The page may draw it in another place while the user writes: the keyboard goes along with the field.
+                field.iter().fold(made, |made, field| made.focus_return(field.key()))
             }
         };
         let box_ = made.key(&*self.key).role(Role::Group.aria()).w_full().radius(radius::SM);

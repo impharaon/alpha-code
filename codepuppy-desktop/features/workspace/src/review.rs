@@ -30,14 +30,14 @@ pub(crate) fn menu(props: &ViewProps) -> Node {
 /// Whether the page only says that there is nothing, which takes the height of the page.
 pub(crate) fn is_empty(props: &ViewProps) -> bool {
     match props.review_shown {
-        ReviewShown::Turn => turn::is_empty(&props.turn),
+        ReviewShown::Turn => props.loose_comment.is_none() && turn::is_empty(&props.turn),
         ReviewShown::All => props.changes == ChangesState::Listed(Vec::new()),
     }
 }
 
 pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     match props.review_shown {
-        ReviewShown::Turn => turn::view(&props.turn),
+        ReviewShown::Turn => turn::view(&props.turn, props.loose_comment.as_ref()),
         ReviewShown::All => changes(props),
     }
 }

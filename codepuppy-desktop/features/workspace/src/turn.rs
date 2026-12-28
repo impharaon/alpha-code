@@ -113,7 +113,12 @@ pub(crate) const fn is_empty(turn: &TurnState) -> bool {
     matches!(turn, TurnState::Clean | TurnState::NoRepository)
 }
 
-pub(crate) fn view(turn: &TurnState) -> Vec<Node> {
+/// The page; `loose` is the comment that is being written about a line it does not have, which stands before all else.
+pub(crate) fn view(turn: &TurnState, loose: Option<&TurnNote>) -> Vec<Node> {
+    loose.map(comments::editor_of).into_iter().chain(changes_of(turn)).collect()
+}
+
+fn changes_of(turn: &TurnState) -> Vec<Node> {
     let says = |page, title: Message, next: Message| {
         nodes![RailEmpty::new("workspace/turn-state", page, title).description(next)]
     };
@@ -142,7 +147,10 @@ pub(crate) fn view(turn: &TurnState) -> Vec<Node> {
 }
 
 /// What a press on [`view`] asks for.
-pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<FeatureAction> {
+pub(crate) fn intent_action(turn: &TurnState, loose: Option<&TurnNote>, intent: UiIntent) -> Option<FeatureAction> {
+    if let Some(action) = loose.and_then(|note| comments::intent_action(std::slice::from_ref(note), intent)) {
+        return Some(FeatureAction::Review(action));
+    }
     let shown = match (turn, intent) {
         (TurnState::Failed, UiIntent::Command(TURN_READ_COMMAND)) => {
             return Some(FeatureAction::Review(TurnAction::Read));

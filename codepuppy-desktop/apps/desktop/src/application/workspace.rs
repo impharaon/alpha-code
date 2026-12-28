@@ -1210,7 +1210,7 @@ impl HostCore {
         props.typed.clone_from(&part.typed);
         props.width = state.columns.width(Column::Rail, state.is_in_chat()).max(0.0) as u16;
         props.has_chat = chat.is_some_and(|chat| chat.session.is_some());
-        props.turn = self.turn_state(window, state);
+        (props.turn, props.loose_comment) = (self.turn_state(window, state), self.loose_comment(window));
         if props.files_shown == FilesShown::Produced {
             props.produced = self.produced_state(state);
         }

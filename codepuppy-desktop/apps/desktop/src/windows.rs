@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, AccountId, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::session::{CommentId, CommentedLine, PromptDelivery};
@@ -132,6 +133,8 @@ pub struct Presented {
     /// The account epoch the window showed; its account presses carry it, so a press in a window
     /// still showing an earlier account is dropped.
     pub account_epoch: AccountEpoch,
+    /// Who was signed in then: what is pressed on it is what they want.
+    pub account: Option<AccountId>,
     pub followup: PromptDelivery,
     pub font_size: u32,
     /// What was known of the project of its chat, asked or not: whoever trusts it trusts exactly this.

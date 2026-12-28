@@ -44,7 +44,7 @@ impl Own<'_, AutomationScope> {
 impl HostCore {
     /// Has `wish` written down, for its turn. `press` of `window` waits until it is done.
     pub(super) fn in_turn(&mut self, window: WindowId, press: Press, wish: CloudWish) -> Result<(), HostError> {
-        let account = self.account.signed_in();
+        let account = self.pressed_by(window);
         let waiting = (window, press.clone(), wish.target().cloned());
         let accepted: Arc<Mutex<Option<RequestId>>> = Arc::default();
         let id = Arc::clone(&accepted);

@@ -1729,6 +1729,17 @@ impl AutomationService {
     /// Starts a run on the user's request: now, or once the runs before it have ended. One of the task that waits
     /// already is that run. Refused while the task has one at work.
     pub fn run_now(&mut self, id: &AutomationId, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
+        self.run_now_for(id, None, ctx)
+    }
+
+    /// [`Self::run_now`], which `by` pressed while they were signed in: theirs, and it waits for them when somebody else
+    /// is by now.
+    pub fn run_now_for(
+        &mut self,
+        id: &AutomationId,
+        by: Option<&AccountId>,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<BeginOutcome, DomainError> {
         if self.task(id).is_none() {
             return Err(DomainError::UnknownAutomation);
         }
@@ -1739,7 +1750,7 @@ impl AutomationService {
             return Err(DomainError::AlreadyRunning);
         }
         let slot = DueSlot { automation: id.clone(), slot: ctx.clock.now_utc(), catch_up: false, coalesced: 1 };
-        self.begin_as(&slot, true, ctx)
+        self.begin_as(&slot, by, true, ctx)
     }
 
     /// Puts on record that what was due at `at` got no engine because of `reason`. It stays due: the next tick
@@ -1808,19 +1819,21 @@ impl AutomationService {
     /// takes no run, it is only recorded and waits. One of a task that asks for no sandbox is recorded as
     /// refused, and nothing else happens.
     pub fn begin(&mut self, slot: &DueSlot, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
-        self.begin_as(slot, false, ctx)
+        self.begin_as(slot, None, false, ctx)
     }
 
     fn begin_as(
         &mut self,
         slot: &DueSlot,
+        by: Option<&AccountId>,
         by_hand: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<BeginOutcome, DomainError> {
         let (now, monotonic) = (ctx.clock.now_utc(), ctx.clock.monotonic());
         self.release_other_clock_runs(now);
         let facts = ctx.unattended.start_facts();
-        let current = facts.account.clone();
+        let current = by.cloned().or_else(|| facts.account.clone());
+        let is_away = facts.account_known && current != facts.account;
         let existing = if by_hand {
             self.in_line(&slot.automation, current.as_ref())
                 .filter(|run| !self.is_held_by_open_wish(run))
@@ -1845,7 +1858,7 @@ impl AutomationService {
         let verdict = self.may_start(&slot.automation, None, by_hand, now, monotonic, &facts);
         let phase = if refused {
             RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused }
-        } else if has_waiting {
+        } else if has_waiting || is_away {
             RunPhase::Queued
         } else {
             match verdict {

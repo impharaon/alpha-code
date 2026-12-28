@@ -1256,13 +1256,11 @@ mod on_a_managed_engine {
             Connector(child, told, says)
         };
         let mut probe = Command::new("/usr/bin/sandbox-exec");
-        if !probe
+        let entered = probe
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .status()
-            .is_ok_and(|status| status.success())
-        {
-            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
-        }
+            .is_ok_and(|status| status.success());
+        assert!(entered, "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)");
         // Every engine writes in the temporary folder: a project of the user's lies elsewhere.
         let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("w2-fence-{}", std::process::id()));
         fs::create_dir_all(&project).unwrap();

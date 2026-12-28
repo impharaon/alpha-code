@@ -18,7 +18,6 @@ use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
 use codepuppy_ui::system::{LoginItemPort, LoginItemState, SystemLoginItem};
 
 const ROLE: &str = "CODEPUPPY_SYSTEM_CHECK_ROLE";
-const ON_THIS_SCREEN: &str = "CODEPUPPY_LOGIN_ITEM_CHECK";
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A folder with a bundle the system hears of; it forgets it afterwards.
@@ -116,10 +115,8 @@ fn an_application_is_not_started_at_login_before_it_is_turned_on() {
 
 /// The system tells the user of it, so it runs only where somebody asked for that.
 #[test]
+#[ignore = "macOS tells the user of a new login item: run it by its name, with --ignored, where that may be seen"]
 fn an_application_is_turned_on_and_off_again() {
-    if std::env::var_os(ON_THIS_SCREEN).is_none() {
-        return;
-    }
     let bundle = Bundle::new("turned");
     let program = bundle.holds_this_program("com.tide.codepuppy.adapter-check.turned");
     let said = said_as_an_application(&program, "turn");

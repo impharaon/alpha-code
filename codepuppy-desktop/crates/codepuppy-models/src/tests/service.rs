@@ -548,6 +548,27 @@ fn ep06_a_key_is_only_missing_once_the_key_table_was_read_and_the_engine_has_no_
     }
 }
 
+/// An endpoint of the user's own is told from one that is gone: all it lacks is its key. One that is switched off does
+/// not wait for a key, and nothing is said of a key while nobody could read the keys.
+#[test]
+fn ep06_an_own_endpoint_without_its_key_says_so() {
+    let own = key(ModelSource::Custom, "no-key", "gpt-5.4");
+    let judged = |custom: CustomProvidersV1, configured_byok| {
+        let mut models = Chat::new(Box::new(Asleep), AccountEpoch::new(1));
+        models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+        let stored = StoredModels { custom: Some(custom), configured_byok, ..stored() };
+        models.apply(Command::StoredModelsArrived(stored)).unwrap();
+        let snapshot = models.pick(own.clone());
+        assert_eq!((snapshot.selected.as_ref(), &snapshot.executable_target), (Some(&own), &None));
+        assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+        snapshot.missing_key.clone()
+    };
+    let read = || Some([pid("deepseek")].into());
+    assert_eq!(judged(endpoints(), read()), Some(pid("no-key")));
+    assert_eq!(judged(endpoints(), None), None, "nobody read the keys");
+    assert_eq!(judged(endpoints().switched(&[pid("no-key")].into()), read()), None, "it is off");
+}
+
 #[test]
 fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
     let registered = vec![mref("deepseek-byok", "deepseek-chat"), mref("zhipuai-byok", "glm-4.5-air")];
@@ -654,7 +675,8 @@ fn rt01_ac07_the_stored_models_are_offered_and_judged_while_no_engine_runs() {
             (&direct, waiting, None),
             (&key(ModelSource::Byok, "zhipuai-byok", "glm-5.3"), gone, Some("zhipuai")),
             (&custom, waiting, None),
-            (&key(ModelSource::Custom, "no-key", "gpt-5.4"), gone, None),
+            (&key(ModelSource::Custom, "no-key", "gpt-5.4"), gone, Some("no-key")),
+            (&key(ModelSource::Custom, "no-key", "taken-down"), gone, None),
         ];
         for (pick, block, missing) in cases {
             let snapshot = models.pick(pick.clone());

@@ -195,8 +195,8 @@ pub struct Snapshot {
     /// the platform or its session's model is unknown.
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
-    /// The built-in direct provider, by display id, whose key the selection needs and the user has not
-    /// given. The selection is then invalid as well; this says what puts it right.
+    /// The built-in direct provider, by display id, or the user's own endpoint whose key the selection needs and the
+    /// user has not given. The selection is then invalid as well; this says what puts it right.
     pub missing_key: Option<ProviderId>,
     /// What a new chat runs on when nothing is [`Self::selected`] for it.
     pub default: DefaultResolution,

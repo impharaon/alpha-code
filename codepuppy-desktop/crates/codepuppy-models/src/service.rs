@@ -926,7 +926,9 @@ impl ModelsService {
             },
         };
         let reference = selected.as_ref().map(ModelKey::engine_ref);
-        let missing_key = reference.as_ref().and_then(|reference| self.missing_key(&reference.provider_id));
+        let missing_key = reference.as_ref().and_then(|reference| {
+            self.missing_key(&reference.provider_id).or_else(|| self.keyless_endpoint(reference))
+        });
         let selected_invalid = match &missing_key {
             Some(_) => Some(SelectedInvalidReason::ProviderGone),
             None => reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err()),
@@ -1223,6 +1225,15 @@ impl ModelsService {
 
     fn missing_key(&self, engine_provider: &ProviderId) -> Option<ProviderId> {
         missing_byok_key(engine_provider, self.configured_byok.as_ref()?)
+    }
+
+    /// The endpoint of the user's own that serves `reference` and lacks nothing but its key. A key table nobody read
+    /// yet says nothing about that.
+    fn keyless_endpoint(&self, reference: &EngineModelRef) -> Option<ProviderId> {
+        self.configured_byok.as_ref()?;
+        let endpoint = self.custom.as_ref()?.get(&reference.provider_id)?;
+        let lacks_it = endpoint.enabled && !endpoint.has_credential && endpoint.serves(&reference.model_id);
+        lacks_it.then(|| endpoint.provider_id.clone())
     }
 
     /// What the engine registered, without the models of a provider whose key is gone: an engine that was

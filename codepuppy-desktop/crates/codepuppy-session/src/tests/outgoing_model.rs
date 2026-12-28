@@ -1839,7 +1839,8 @@ fn a_message_found_in_another_run_does_not_go_on_by_itself_when_its_engine_ends(
 
 /// An engine is lost before it has the message, however far that had come. What the user sent once the page said that this
 /// engine does not speak any more is for the next one, and goes there without another press. Every other one is in the
-/// composer again, as that one is if the next engine is lost as well, and its window is told once.
+/// composer again, as that one is if the first engine that is started for it is lost as well, also where the user knew of
+/// the loss before, and its window is told once.
 #[test]
 fn a_message_no_engine_has_goes_to_the_next_or_is_back_in_the_composer_after_a_loss() {
     use Event::{EngineLost, EngineStarts, Press, Pump, Saved, TakenIn, TurnedBack};
@@ -1864,6 +1865,10 @@ fn a_message_no_engine_has_goes_to_the_next_or_is_back_in_the_composer_after_a_l
         let snapshot = nothing_said(cut_off.generation(), EventSeq::new(cut_off.seq));
         cut_off.sessions.apply(Command::ApplyHistory { session: fx.session_id.clone(), snapshot }).unwrap();
         cut_off.sessions.apply(Command::StreamDisconnected).unwrap();
+        if way.len() == 2 {
+            let known = [lost, Press, EngineStarts, lost];
+            is_back(along(cut_off.clone(), known.iter(), &fx, &mut cache), &fx, &known);
+        }
         let mut goes_on = along(cut_off, way.iter(), &fx, &mut cache);
         let seen = goes_on.record().map(|rec| (rec.place, rec.waits_for_user()));
         assert_eq!(seen, Some((OutgoingPlace::Here { prior_engine: None }, false)), "{way:?}");

@@ -50,8 +50,8 @@ impl Snapshot {
         {
             return ChatWas::AtWork;
         }
-        let is_cut_off = |chat: &SessionTimeline| matches!(chat.status(), ExecutionStatus::Disconnected { .. });
-        if timeline.is_some_and(is_cut_off) { ChatWas::CutOff } else { ChatWas::AtRest }
+        let silent = timeline.filter(|chat| matches!(chat.status(), ExecutionStatus::Disconnected { .. }));
+        silent.and_then(SessionTimeline::generation).map_or(ChatWas::AtRest, ChatWas::CutOff)
     }
 }
 

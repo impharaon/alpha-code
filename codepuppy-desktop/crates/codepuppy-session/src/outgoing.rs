@@ -387,8 +387,8 @@ impl RetryWait {
 /// to another engine by itself but one that was sent for that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum ChatWas {
-    /// The engine did not speak any more, and the page said so: what is sent then is for the one that comes next.
-    CutOff,
+    /// This engine did not speak any more, and the page said so: what is sent then is for the one that comes next.
+    CutOff(EngineGeneration),
     /// Nothing was at work there. The message comes back to the user.
     AtRest,
     /// The engine was at something there, of which nobody knows then how far it came. The message rests.
@@ -1093,15 +1093,15 @@ impl SessionService {
         let lost: Vec<_> = records.iter().map(|(id, rec)| (id.clone(), rec.chat_was(records))).collect();
         for (id, chat_was) in lost {
             let Some(rec) = self.snapshot.outgoing.get_mut(&id) else { continue };
-            // The next engine is to have it, and the one after that is another one again.
-            let is_for_the_next = chat_was == ChatWas::CutOff;
-            rec.chat_was = chat_was.max(ChatWas::AtRest);
+            rec.chat_was = chat_was;
+            // It is for the next one. One that was started for it is lost like any other.
+            if chat_was == ChatWas::CutOff(generation) {
+                continue;
+            }
             let is_here = rec.place.is_here();
-            if !is_for_the_next {
-                self.outlived.insert(id.clone());
-                if is_here {
-                    self.is_here_again(&id);
-                }
+            self.outlived.insert(id.clone());
+            if is_here {
+                self.is_here_again(&id);
             }
         }
     }
@@ -1122,7 +1122,7 @@ impl SessionService {
         if self.outlived.contains(id)
             && let Some(record) = self.snapshot.outgoing.get_mut(id)
         {
-            if record.chat_was == ChatWas::AtRest && record.goes_out() {
+            if record.chat_was != ChatWas::AtWork && record.goes_out() {
                 self.returned_queued.push(record.key.clone());
                 self.finish_outgoing_return_to_draft(id);
                 return false;

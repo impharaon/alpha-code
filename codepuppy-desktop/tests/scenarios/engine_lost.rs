@@ -971,17 +971,23 @@ fn a_message_sent_between_the_broken_stream_and_the_end_of_the_engine_goes_out_w
     talk.quits();
 }
 
-/// The engine ends before it has a message that was sent for it: in a chat at rest, or as the next one that was started
-/// for it. It does not go to another one by itself, and waits for nothing: it is in the input again with the words for
-/// that, and goes out with the next press.
+/// The engine ends before it has a message that was sent for it: in a chat at rest, or as the first one that was started
+/// for it, whether the end of the one before was known at the press or not. It does not go to another one by itself, and
+/// waits for nothing: it is in the input again with the words for that, and goes out with the next press.
 #[test]
 fn a_message_whose_engine_ends_before_it_has_it_is_back_in_the_input_and_says_so() {
-    for (name, is_cut_off) in [("lost-at-rest", false), ("lost-twice", true)] {
-        let ends_turn = |talk: &Talk| talk.world.engine.end_turn(&talk.session);
-        let mut talk = if is_cut_off { has_just_sent(name, falls_silent) } else { has_just_sent(name, ends_turn) };
+    let ends_turn: fn(&Talk) = |talk| talk.world.engine.end_turn(&talk.session);
+    for (name, rests, is_known, starts_one) in [
+        ("lost-at-rest", ends_turn, false, false),
+        ("lost-twice", falls_silent, false, true),
+        ("lost-before", |talk| talk.world.engine.crash(), true, true),
+    ] {
+        let mut talk = has_just_sent(name, rests);
         let starts = talk.world.engine.start_count();
-        talk.world.engine.crash();
-        if is_cut_off {
+        if !is_known {
+            talk.world.engine.crash();
+        }
+        if starts_one {
             poll_until(&talk.host, "the next engine", |_| talk.world.engine.start_count() > starts);
             talk.world.engine.crash();
         }
@@ -996,7 +1002,7 @@ fn a_message_whose_engine_ends_before_it_has_it_is_back_in_the_input_and_says_so
         assert!(notices.contains(Message::ConversationEngineOffline.key()), "{name}: {notices}");
         assert_eq!(
             talk.world.engine.start_count(),
-            starts + usize::from(is_cut_off),
+            starts + usize::from(starts_one),
             "{name}: none is tried on and on"
         );
         press(&mut talk.rt, SEND);

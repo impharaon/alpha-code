@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken, Sha256Hasher};
-use codepuppy_contracts::storage::{StorageFailure, Unread};
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure, Unread};
 use codepuppy_workspace::{
     COMMIT_ASIDE_PREFIX, COMMIT_PART_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_WINBAK_PREFIX, Closes, CommitJournal,
     CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, CommitSource, ExchangeResult, ExpectedTarget,
@@ -27,7 +27,7 @@ use codepuppy_workspace::{
 
 use crate::domain_stores::DocumentFile;
 use crate::io::{WriteHardening, classify};
-use crate::kept::WholeDocument;
+use crate::kept::{Numbered, WholeDocument};
 
 /// Durable journal of in-flight workspace file commits, stored beside `unsaved-files.json` in `state/`.
 const FILE_COMMITS_FILE: &str = "file-commits.json";
@@ -45,13 +45,15 @@ struct RecordBook {
     next_id: u64,
     in_flight: HashSet<String>,
     active_targets: HashSet<(CanonicalDirectory, String)>,
+    /// Where this run records what it does while nobody can say which files the journal has.
+    apart: Option<Numbered>,
 }
 
 impl Default for RecordBook {
     fn default() -> Self {
         let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let next_id = u64::try_from(started).unwrap_or_default();
-        Self { next_id, in_flight: HashSet::new(), active_targets: HashSet::new() }
+        Self { next_id, in_flight: HashSet::new(), active_targets: HashSet::new(), apart: None }
     }
 }
 
@@ -103,9 +105,10 @@ impl Drop for ActiveTargetGuard {
 
 /// What the journal says now.
 struct Recorded {
-    /// The records that can be read, each once.
+    /// The records that can be read, each once and as it was written last.
     records: Vec<CommitRecord>,
-    /// What cannot be; `None` when nobody can say which files the journal has, and then nothing is written.
+    /// What cannot be; `None` when nobody can say which files the journal has. Then the records are those of the file
+    /// [apart](RecordBook::apart), and that is written.
     unread: Option<Unread>,
     /// Why something could not be read that another look may read.
     closed: Option<StorageFailure>,
@@ -187,13 +190,49 @@ impl WorkspaceFileStore {
         self.journal.is_there()
     }
 
-    fn read_journal(&self) -> Recorded {
+    fn recorded(&self) -> Recorded {
+        self.read_journal(&mut self.book.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn read_journal(&self, book: &mut RecordBook) -> Recorded {
         let open = |bytes: &[u8]| CommitJournal::decode(bytes).ok_or(StorageFailure::Unreadable);
-        let found = self.journal.look(None, open);
+        let mut found = self.journal.look(None, open);
+        if found.unread.is_none() {
+            found = self.journal.look(None, open);
+        }
+        let mut journals: Vec<_> = found.documents.into_iter().map(|(_, journal)| journal).collect();
+        if let Some(apart) = book.apart.take_if(|_| found.unread.is_none()) {
+            let read = self.journal.read_apart(&apart).and_then(|read| match read {
+                RawReadOutcome::Missing => Ok(None),
+                RawReadOutcome::Bytes(bytes) => open(&bytes).map(Some),
+            });
+            // One that cannot be read is never written over: the next one gets another name.
+            if let Ok(journal) = read {
+                journals.extend(journal);
+                book.apart = Some(apart);
+            }
+        }
         let mut known = HashSet::new();
-        let records = found.documents.into_iter().flat_map(|(_, journal)| journal.records);
+        let records = journals.into_iter().flat_map(|journal| journal.records);
         let records = records.filter(|record| known.insert(record.id.clone())).collect();
         Recorded { records, unread: found.unread, closed: found.closed }
+    }
+
+    /// Records `record`, in the place of the one that has its id. `recorded` is what the journal said right before.
+    ///
+    /// No commit is refused because of what cannot be read or listed: then it is recorded in a file of its own, and
+    /// the one that was written last is right.
+    fn put_record(&self, book: &mut RecordBook, recorded: Recorded, record: CommitRecord) -> Result<(), FileFailure> {
+        let Recorded { mut records, unread, .. } = recorded;
+        records.retain(|there| there.id != record.id);
+        records.push(record);
+        if unread.is_some_and(|unread| self.persist_journal(records.clone(), &unread).is_ok()) {
+            return Ok(());
+        }
+        let bytes = CommitJournal::new(records).encode();
+        let written = self.journal.commit_apart(book.apart.take(), &bytes);
+        book.apart = Some(written.map_err(failure_of)?);
+        Ok(())
     }
 
     /// Makes `records` all there are beside what is `unread`.
@@ -203,10 +242,7 @@ impl WorkspaceFileStore {
         } else {
             self.journal.commit(unread, &CommitJournal::new(records).encode())
         };
-        written.map_err(|failure| match failure {
-            MutationFailure::Definite { error } => FileFailure::from(error),
-            MutationFailure::Ambiguous { .. } => FileFailure::Device,
-        })
+        written.map_err(failure_of)
     }
 
     /// Allocates unique bare `.codepuppy-stage-*` / `.codepuppy-aside-*` names not present in `parent`,
@@ -224,9 +260,8 @@ impl WorkspaceFileStore {
         files: &dyn FolderFilesPort,
     ) -> Result<CommitRecord, FileFailure> {
         let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-        let Recorded { mut records, unread, closed } = self.read_journal();
-        let Some(unread) = unread else { return Err(closed.map_or(FileFailure::Device, FileFailure::from)) };
-        let existing_ids: HashSet<String> = records.iter().map(|r| r.id.clone()).collect();
+        let recorded = self.read_journal(&mut book);
+        let existing_ids: HashSet<String> = recorded.records.iter().map(|r| r.id.clone()).collect();
         let mut chosen = None;
         for _ in 0..64 {
             book.next_id = book.next_id.wrapping_add(1);
@@ -259,8 +294,7 @@ impl WorkspaceFileStore {
             was_mountpoint: is_mountpoint(Path::new(root.as_str()), files) == Some(true),
             is_over: false,
         };
-        records.push(record.clone());
-        self.persist_journal(records, &unread)?;
+        self.put_record(&mut book, recorded, record.clone())?;
         book.in_flight.insert(id.clone());
         guard.record_id = Some(id);
         Ok(record)
@@ -268,13 +302,9 @@ impl WorkspaceFileStore {
 
     /// Makes the record that has the id of `record` this one.
     fn change_record(&self, record: CommitRecord) -> Result<(), FileFailure> {
-        let _book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-        let Recorded { mut records, unread, closed } = self.read_journal();
-        if let Some((there, unread)) = records.iter_mut().find(|there| there.id == record.id).zip(unread) {
-            *there = record;
-            return self.persist_journal(records, &unread);
-        }
-        closed.map_or(Ok(()), |failure| Err(FileFailure::from(failure)))
+        let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = self.read_journal(&mut book);
+        self.put_record(&mut book, recorded, record)
     }
 
     /// What was recorded ended as `verdict` says. As long as a copy of it stays, so does what says where it belongs.
@@ -288,12 +318,18 @@ impl WorkspaceFileStore {
     }
 
     fn remove_record(&self, id: &str) {
-        let _book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-        let Recorded { mut records, unread, .. } = self.read_journal();
+        let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+        let Recorded { mut records, unread, .. } = self.read_journal(&mut book);
         let before = records.len();
         records.retain(|r| r.id != id);
-        if let Some(unread) = unread.filter(|_| records.len() != before) {
-            let _ = self.persist_journal(records, &unread);
+        if records.len() == before {
+            return;
+        }
+        // One that stays is followed once more, and finds nothing left to do.
+        match (unread, &book.apart) {
+            (Some(unread), _) => drop(self.persist_journal(records, &unread)),
+            (None, Some(apart)) if records.is_empty() => drop(self.journal.remove_apart(apart)),
+            (None, apart) => drop(self.journal.commit_apart(apart.clone(), &CommitJournal::new(records).encode())),
         }
     }
 
@@ -322,7 +358,7 @@ impl WorkspaceFileStore {
         };
 
         let pending_for_file: Vec<CommitRecord> = self
-            .read_journal()
+            .recorded()
             .records
             .into_iter()
             .filter(|rec| rec.root == *request.root && (rec.path == request.place || rec.path == resolved_rel))
@@ -486,7 +522,7 @@ impl WorkspaceFileStore {
         closes: Closes<'_>,
         wait: bool,
     ) -> Vec<RecoveryVerdict> {
-        let Recorded { records: mut candidates, closed, .. } = self.read_journal();
+        let Recorded { records: mut candidates, closed, .. } = self.recorded();
         candidates.retain(|rec| only_root.is_none_or(|root| rec.root == *root));
         // What they say of a file is not known, so nothing is certain of any.
         let mut verdicts: Vec<_> = closed.map(|_| RecoveryVerdict::LeftUncertain).into_iter().collect();
@@ -495,7 +531,7 @@ impl WorkspaceFileStore {
                 continue;
             };
             // Another thread we waited on may have already completed and removed this record.
-            if !self.read_journal().records.iter().any(|r| r.id == record.id) {
+            if !self.recorded().records.iter().any(|r| r.id == record.id) {
                 continue;
             }
             match self.recover_one(&record, files, closes) {
@@ -510,6 +546,13 @@ impl WorkspaceFileStore {
             }
         }
         verdicts
+    }
+}
+
+fn failure_of(failure: MutationFailure<StorageFailure>) -> FileFailure {
+    match failure {
+        MutationFailure::Definite { error } => FileFailure::from(error),
+        MutationFailure::Ambiguous { .. } => FileFailure::Device,
     }
 }
 
@@ -908,7 +951,7 @@ mod tests {
     use codepuppy_workspace::UnprovenWindow;
 
     use super::*;
-    use crate::test_support::{Counting, Root, out_of_reach, root};
+    use crate::test_support::{Counting, Root, out_of_reach, root, unlisted};
 
     fn open_all(_: &CanonicalDirectory) -> bool {
         false
@@ -2133,6 +2176,45 @@ mod tests {
         store.recover_pending(&NoPlatformFacts, &open_all);
         assert_eq!(holds(&work), (String::from("theirs"), Vec::new()));
         assert!(!store.has_records());
+    }
+
+    /// Nobody can say which files the records have. A save goes on as ever: it is recorded in a file nobody has, and
+    /// what was recorded before is followed with it later.
+    #[test]
+    fn a_save_is_never_refused_because_the_records_cannot_be_listed() {
+        let (_scratch, layout, work, folder) = cut_off("workspace-files-unlisted", true);
+        let store = store_in(&layout, Arc::new(SwapHardening), |_, _| Ok(()));
+        let state = store.record_file().parent().unwrap().to_path_buf();
+        let records = || {
+            let mut all: Vec<_> = fs::read_dir(&state).unwrap().map(|entry| entry.unwrap().path()).collect();
+            all.sort();
+            all.into_iter().map(|path| (fs::read(&path).unwrap(), path)).collect::<Vec<_>>()
+        };
+        let before = records();
+
+        let listed = unlisted();
+        assert_eq!(store.replace(&folder, "b.txt", None, b"new"), Ok(()));
+        assert_eq!(store.replace(&folder, "b.txt", Some(b"new"), b"newer"), Ok(()));
+        listed();
+        assert_eq!(records(), before, "what is over is recorded no more, and nothing was written over");
+
+        // One that is cut off too, and another one in the same run.
+        let killed = KilledAfterExchange { kill_once: std::sync::atomic::AtomicBool::new(true), write_theirs: true };
+        let killed = store_in(&layout, Arc::new(killed), |_, _| Ok(()));
+        let listed = unlisted();
+        let save = || killed.replace(&folder, "b.txt", Some(b"newer"), b"mine").unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(save)).is_err());
+        assert_eq!(store.replace(&folder, "c.txt", None, b"c"), Ok(()));
+        listed();
+        assert_eq!((records().len(), records().contains(&before[0])), (2, true));
+
+        let verdicts = store.recover_pending(&NoPlatformFacts, &open_all);
+        assert_eq!(verdicts, vec![RecoveryVerdict::ConflictRecovered; 2]);
+        assert_eq!(fs::read_to_string(work.join("b.txt")).unwrap(), "theirs");
+        fs::remove_file(work.join("b.txt")).unwrap();
+        fs::remove_file(work.join("c.txt")).unwrap();
+        assert_eq!(holds(&work), (String::from("theirs"), Vec::new()));
+        assert_eq!(records(), []);
     }
 
     /// What is no list of records, now or later, stays as it is, and every save goes on.

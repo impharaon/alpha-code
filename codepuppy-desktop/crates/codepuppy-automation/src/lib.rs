@@ -193,6 +193,9 @@ pub enum EngineRefusal {
     InvalidRequest,
     #[error("the signed-in account changed before staging")]
     AccountChanged,
+    /// What the user changed since it started only the next one has. The run has not begun, and waits for that.
+    #[error("the engine takes nothing new")]
+    TakesNothingNew,
 }
 
 /// Who pays for a model provider, as handed into the automation start rule.

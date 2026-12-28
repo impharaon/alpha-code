@@ -2016,7 +2016,9 @@ impl AutomationService {
                 self.has_arrived(&run_id);
                 self.set_phase(&run_id, RunPhase::Staged, ctx);
             }
-            Err(MutationFailure::Definite { error: EngineRefusal::AccountChanged }) => {
+            Err(MutationFailure::Definite {
+                error: EngineRefusal::AccountChanged | EngineRefusal::TakesNothingNew,
+            }) => {
                 self.seen_since.remove(&run_id);
                 self.set_phase(&run_id, RunPhase::Queued, ctx);
             }

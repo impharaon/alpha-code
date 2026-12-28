@@ -9,6 +9,7 @@
 mod comments;
 mod composer;
 mod elicitation;
+mod ending;
 mod failure;
 mod helpers;
 mod models;
@@ -96,6 +97,9 @@ pub const REJECTED: &str = "conversation/rejected";
 pub const STOP: &str = "conversation/stop";
 /// Says that the last turn was cut off.
 pub const CUT_OFF: &str = "conversation/cut-off";
+/// The last turn is to go on, and the composer is to be written in.
+const GO_ON_COMMAND: &str = "conversation.turn.go-on";
+const WRITE_COMMAND: &str = "conversation.turn.write";
 /// Says that the engine did not come back, with [`READ_AGAIN`] beside it.
 pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 /// Says that the chat goes on from before one of its messages.
@@ -362,6 +366,12 @@ pub enum TimelineItemView {
         summary: String,
     },
     TurnError(TurnErrorView),
+    /// It was stopped before the answer was whole.
+    Stopped {
+        by_user: bool,
+    },
+    /// Nothing the user said: the turn before goes on because it was pressed that it is to.
+    GoesOn,
 }
 
 /// What is known of a turn that failed.
@@ -461,6 +471,8 @@ pub struct SendingView {
     pub attachments: Vec<AttachmentChipView>,
     /// Something comes before it.
     pub waits: bool,
+    /// The user did not write it but pressed that the last turn is to go on.
+    pub goes_on: bool,
 }
 
 /// The chat was taken back to one of its messages.
@@ -834,6 +846,8 @@ pub enum FeatureAction {
     Send,
     /// Send while a turn runs, explicitly queued or steering it.
     SendWith(PromptDelivery),
+    /// Have the last turn go on where it ended too early, whatever is in the composer.
+    GoOn,
     /// End the running answer, or take back the message that still waits.
     Stop,
     /// Check read-only whether the last send was accepted.
@@ -908,7 +922,7 @@ impl FeatureAction {
     /// one that was drawn.
     pub const fn depends_on(&self) -> &'static [DrawnFor] {
         match self {
-            Self::Send | Self::SendWith(_) | Self::SteerQueued(_) | Self::Compact => {
+            Self::Send | Self::SendWith(_) | Self::GoOn | Self::SteerQueued(_) | Self::Compact => {
                 &[DrawnFor::Account, DrawnFor::Chat]
             }
             Self::Page(action) => action.depends_on(),
@@ -974,6 +988,8 @@ pub enum PageAction {
     ChooseFolder,
     /// Name files of the folder in the message.
     NameFiles,
+    /// Go on writing in the composer.
+    Write,
     OpenPlugins,
     /// Read what was said in the chat again.
     ReadAgain,
@@ -1003,6 +1019,7 @@ impl PageAction {
             | Self::OpenFolder(_)
             | Self::ChooseFolder
             | Self::OpenPlugins
+            | Self::Write
             | Self::ReadAgain
             | Self::NameMissing
             | Self::OpenConfiguration => &[],
@@ -1151,6 +1168,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         return Some(FeatureAction::Page(action));
     }
     match intent {
+        UiIntent::Command(GO_ON_COMMAND) => ending::can_go_on(props).then_some(FeatureAction::GoOn),
         UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
         UiIntent::Command(CONTEXT_COMMAND) => props.context.as_ref().map(|_| FeatureAction::ToggleContext),
         UiIntent::Command(COMPACT_COMMAND) => {
@@ -1262,6 +1280,7 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         }
         UiIntent::Command(CHOOSE_FOLDER_COMMAND) => Some(PageAction::ChooseFolder),
         UiIntent::Command(NAME_FILES_COMMAND) => Some(PageAction::NameFiles),
+        UiIntent::Command(WRITE_COMMAND) => Some(PageAction::Write),
         UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),

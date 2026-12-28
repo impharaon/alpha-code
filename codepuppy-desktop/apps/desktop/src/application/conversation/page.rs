@@ -165,6 +165,11 @@ impl DesktopHost {
                 self.core.borrow_mut().windows.ask_system(window, ask);
                 Ok(())
             }
+            PageAction::Write => {
+                let ask = SystemAsk::Focus(feature_conversation::COMPOSER);
+                self.core.borrow_mut().windows.ask_system(window, ask);
+                Ok(())
+            }
             PageAction::OpenPlugins => {
                 self.set_surface(window, Surface::Customization);
                 Ok(())

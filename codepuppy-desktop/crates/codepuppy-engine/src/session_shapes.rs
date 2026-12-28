@@ -19,7 +19,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
-    ReasoningPart, Span, TextPart, TokenCount,
+    ReasoningPart, Span, StoppedPart, TextPart, TokenCount,
 };
 use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
 use codepuppy_session::tool_result;
@@ -144,12 +144,12 @@ pub(crate) fn reasoning_payload(text: &str, time: Span) -> PartPayload {
 /// released client marks it (`CONTINUE_METADATA_KEY`).
 pub(crate) const GOES_ON: &str = "codepuppyContinue";
 
-/// The error of a turn or step, unless it only says that the user stopped it.
+/// The error of a turn or step, which may only say that it was stopped.
 pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
     let error = error?;
     let kind = text(error, "type").unwrap_or_default().to_ascii_lowercase();
     if kind.contains("abort") || kind.contains("interrupt") {
-        return None;
+        return Some(PartPayload::Stopped(StoppedPart { by_user: false }));
     }
     Some(PartPayload::TurnError(failure::of_turn(error)))
 }
@@ -457,8 +457,14 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
     let first_text = |body: &str| part(format!("{id}:text:0"), text_payload(body));
     let projected = match kind {
         "user" => {
-            let mut parts: Vec<_> =
-                text(message, "text").filter(|body| !body.is_empty()).and_then(first_text).into_iter().collect();
+            let goes_on =
+                message.get("metadata").and_then(|metadata| metadata.get(GOES_ON)) == Some(&Value::Bool(true));
+            let mut parts: Vec<_> = match text(message, "text").filter(|body| !body.is_empty()) {
+                _ if goes_on => part(format!("{id}:text:0"), PartPayload::GoesOn),
+                body => body.and_then(first_text),
+            }
+            .into_iter()
+            .collect();
             parts.extend(file_parts(id, message));
             vec![entry(id.to_owned(), MessageRole::User, sent, parts)]
         }
@@ -498,7 +504,9 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
             vec![entry(id.to_owned(), MessageRole::Assistant, MessageFacts::default(), parts)]
         }
         "idle" => {
-            let Some(error) = error_payload(message.get("error")) else { return Vec::new() };
+            let is_stopped = text(message, "outcome") == Some("interrupted");
+            let stopped = is_stopped.then_some(PartPayload::Stopped(StoppedPart { by_user: false }));
+            let Some(error) = error_payload(message.get("error")).or(stopped) else { return Vec::new() };
             let parts = part(error_part_id(id), error).into_iter().collect();
             // The turn was over when this was written.
             let facts = MessageFacts { time: Span { ended: time.began, ..time }, ..MessageFacts::default() };

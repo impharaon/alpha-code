@@ -20,6 +20,8 @@ pub enum FailureCause {
     ChatFull,
     /// The answer became longer than the model may write.
     AnswerFull,
+    /// The model said nothing, however often it was asked.
+    AnswerEmpty,
     /// It was to be allowed and nobody answered.
     NotAnswered,
     /// This computer did not let it out to `site`.

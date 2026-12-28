@@ -400,6 +400,8 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
         PartContent::CompactionSummary(summary) => {
             TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
         }
+        PartContent::Stopped(stopped) => TimelineItemView::Stopped { by_user: stopped.by_user },
+        PartContent::GoesOn => TimelineItemView::GoesOn,
         PartContent::TurnError(error) => TimelineItemView::TurnError(TurnErrorView {
             message: error.message.clone(),
             code: error.code.clone(),
@@ -852,7 +854,9 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             // Nothing runs that it could wait for: a chat begins with it. A message keeps the id it waits with.
             let QueuedPromptView { text, .. } = props.queued.remove(0);
             if props.sending.iter().all(|sent| sent.message != message) {
-                props.sending.insert(0, SendingView { message, text, attachments: Vec::new(), waits: false });
+                props
+                    .sending
+                    .insert(0, SendingView { message, text, attachments: Vec::new(), waits: false, goes_on: false });
             }
         }
     }
@@ -942,6 +946,7 @@ fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
         text: text.to_owned(),
         attachments: files_of(said, |_| ChipStatus::Plain),
         waits,
+        goes_on: said.only_goes_on(),
     }
 }
 

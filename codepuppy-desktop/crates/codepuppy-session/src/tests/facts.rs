@@ -13,7 +13,8 @@ use super::timeline::{generation, live, mid, pid};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
-    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, TimelineEvent, TokenCount, TurnFacts, TurnPhase,
+    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TimelineEvent, TokenCount, TurnFacts,
+    TurnPhase,
 };
 use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
 
@@ -313,4 +314,34 @@ fn a_chat_that_was_cut_off_says_what_its_next_message_is_at() {
     assert_eq!(now(&chat), Some((TurnPhase::Admitted, 10)));
     hear(&mut chat, 6, TimelineEvent::Inbox(InboxEvent::Cancelled { id: id() }));
     assert_eq!(now(&chat), None, "it was taken back");
+}
+
+/// By whom an answer was stopped is only told as it happens. Reading the history again does not forget it.
+#[test]
+fn that_the_user_stopped_it_outlives_what_is_read_later() {
+    let stopped = |by_user| PartPayload::Stopped(StoppedPart { by_user });
+    let part = |by_user| HistoryPart { id: pid("msg_b:error"), payload: stopped(by_user) };
+    let stored = || {
+        let (time, turn_id) = (begun(), None);
+        vec![HistoryMessage {
+            id: mid("msg_b"),
+            role: MessageRole::Assistant,
+            turn_id,
+            facts: time,
+            parts: vec![part(false)],
+        }]
+    };
+    let by_user = |chat: &SessionTimeline| chat.message(&mid("msg_b")).unwrap().parts[0].content.clone();
+    let upsert = |by_user| TimelineEvent::PartUpserted {
+        message_id: mid("msg_b"),
+        part_id: pid("msg_b:error"),
+        part: stopped(by_user),
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, upsert(false));
+    assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: false }));
+    hear(&mut chat, 2, upsert(true));
+    hear(&mut chat, 3, upsert(false));
+    read(&mut chat, 4, stored(), HistoryExecution::Idle);
+    assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: true }));
 }

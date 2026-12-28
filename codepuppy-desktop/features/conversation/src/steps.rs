@@ -28,6 +28,8 @@ pub(crate) struct Course {
     pub(crate) held_up_by: Option<ChoiceLabel>,
     /// Whether its answer has begun.
     pub(crate) is_answering: bool,
+    /// Whether its engine was gone before it was done.
+    pub(crate) is_cut_off: bool,
     /// Whether it broke off, which its notice says.
     pub(crate) has_failed: bool,
     pub(crate) time: TimeView,
@@ -455,7 +457,7 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
 /// The line over the steps `rows` with the steps behind it, keyed `key`; `None` when a turn that is over took
 /// none.
 pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Option<Node> {
-    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time } = course;
+    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time, .. } = course;
     let steps = together(rows);
     if steps.is_empty() && !goes_on {
         return None;

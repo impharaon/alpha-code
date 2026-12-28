@@ -33,6 +33,20 @@ fn ways(failed: &TurnErrorView) -> &'static [Way] {
     }
 }
 
+/// What a turn that failed for `cause` goes on with, where that can help: the model goes on with what it has.
+pub(crate) const fn goes_on(cause: Option<&FailureCause>) -> Option<Message> {
+    match cause {
+        Some(FailureCause::AnswerFull) => Some(Message::ConversationGoesOn),
+        None
+        | Some(FailureCause::RouteStopped | FailureCause::TooOften | FailureCause::BrokeOff)
+        | Some(FailureCause::Net { .. } | FailureCause::NotAnswered)
+        | Some(FailureCause::KeptIn { why: Some(KeptIn::NotAnswered | KeptIn::NotAsked), .. }) => {
+            Some(Message::ShellRetry)
+        }
+        _ => None,
+    }
+}
+
 /// What a press on one of them asks for, as long as a turn on the page offers it.
 pub(crate) fn intent_action(rows: &[TimelineRowView], intent: UiIntent) -> Option<FeatureAction> {
     let UiIntent::Command(command) = intent else { return None };

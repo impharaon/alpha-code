@@ -161,6 +161,7 @@ fn of_service(kind: &str, status: Option<u64>, message: &str, body: &str) -> Opt
     };
     match (kind, status) {
         ("output-limit", _) => Some(FailureCause::AnswerFull),
+        ("empty-response", _) => Some(FailureCause::AnswerEmpty),
         ("provider.invalid-request", _) if is_full() => Some(FailureCause::ChatFull),
         ("provider.quota", _) | (_, Some(402)) => Some(FailureCause::Money),
         ("provider.auth", _) | (_, Some(401 | 403)) => Some(FailureCause::SignIn),

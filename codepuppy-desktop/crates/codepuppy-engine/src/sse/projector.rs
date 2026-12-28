@@ -12,7 +12,7 @@ use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::InboxEvent;
 use codepuppy_session::timeline::{
     CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageFacts, MessageRole, PartPayload, Span,
-    TimelineEvent,
+    StoppedPart, TimelineEvent,
 };
 use codepuppy_session::tool_display::ToolCallStatus;
 use serde::Deserialize;
@@ -72,6 +72,8 @@ struct SessionState {
     shells: BTreeMap<String, (String, Value)>,
     /// Assistant messages showing an error, which a retried step takes back.
     failed: BTreeSet<String>,
+    /// The one of them that says that it was stopped.
+    stopped: Option<String>,
     /// Its own: every session numbers its calls as its model does.
     displays: ToolDisplays,
     /// The assistant message that is written.
@@ -492,8 +494,22 @@ impl SessionState {
                 if text(data, "reason") == Some("shutdown") {
                     return Some(vec![TimelineEvent::ExecutionCutOff]);
                 }
-                self.turns.idle();
-                Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionInterrupted]).collect())
+                let turn = self.turns.current().cloned();
+                let mut events: Vec<_> = self.settled(at).into_iter().collect();
+                let is_told = self.turns.idle();
+                let id = if is_told { self.stopped.take() } else { own_message() };
+                if let Some(id) = id {
+                    if !is_told {
+                        let time = json!({ "created": event.get("created") });
+                        let marker = json!({ "id": id, "type": "idle", "outcome": "interrupted", "time": time });
+                        events.extend(message_events(project_message(&marker, turn.as_ref(), &self.displays)));
+                    }
+                    // Only here it is said by whom.
+                    let by_user = text(data, "reason") == Some("user");
+                    events.extend(upsert(&id, error_part_id(&id), PartPayload::Stopped(StoppedPart { by_user })));
+                }
+                events.push(TimelineEvent::ExecutionInterrupted);
+                Some(events)
             }
 
             "revert.staged" => {
@@ -512,6 +528,7 @@ impl SessionState {
                     events.extend(self.settled(at));
                 }
                 self.written = Some(message_id.clone());
+                self.stopped = None;
                 let time = Span { began: moment(data, "started").or(at), ended: None };
                 let known =
                     TimelineEvent::MessageFacts { message_id: message_id.clone(), facts: answer_facts(data, time) };
@@ -533,6 +550,7 @@ impl SessionState {
                 if let Some(error) = error_payload(data.get("error")) {
                     self.turns.error_reported();
                     self.failed.insert(id.to_owned());
+                    self.stopped = matches!(error, PartPayload::Stopped(_)).then(|| id.to_owned());
                     events.extend(upsert(id, error_part_id(id), error));
                 }
                 Some(events)

@@ -11,7 +11,8 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::comments::cards;
 use crate::composer::{look, name};
-use crate::failure::{again as tried_again, notice};
+use crate::ending::{Ending, rests};
+use crate::failure::again as tried_again;
 use crate::steps::{self, Course};
 use crate::{
     AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
@@ -83,8 +84,10 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
         let rows = &rows[*start..end];
         let goes_on = has_end && end == props.timeline.len() && goes_on(props, rows);
         let facts = rows.first().and_then(|row| props.turns.get(&row.message)).unwrap_or(&unknown);
-        let course = Course { goes_on, time: facts.time, ..at(props, catalog) };
-        turn(rows, facts, course, props.moving, is_first(*start), catalog)
+        let is_last = end == props.timeline.len() && rests(props);
+        let is_cut_off = is_last && props.execution == ExecutionView::CutOff;
+        let course = Course { goes_on, is_cut_off, time: facts.time, ..at(props, catalog) };
+        turn(rows, facts, course, (props.moving, is_last), is_first(*start), catalog)
     });
     let turns: Vec<Node> = turns.collect();
     let sending = props.sending.iter().enumerate().map(|(index, sending)| {
@@ -161,7 +164,9 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
     let waits = sending.waits.then_some(Message::ConversationWaitsToGo);
     let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect()).meta(waits);
     let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
-    let nodes = again(&key, is_first, None, catalog).into_iter().chain([question.into()]).chain(steps).collect();
+    let asked = again(&key, is_first, None, catalog).into_iter().chain([question.into()]);
+    // Nobody said anything when a turn only goes on.
+    let nodes = asked.filter(|_| !sending.goes_on).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
 }
 
@@ -221,12 +226,13 @@ fn foot(key: &str, texts: &[&str], turn: &TurnView, catalog: &I18nCatalog) -> No
         .into()
 }
 
-/// The turn of `rows`, which is at what `course` says; `is_first` whether the chat begins with it.
+/// The turn of `rows`, which is at what `course` says; `can_go_on` whether it is the last one of a chat that rests, and
+/// `is_first` whether the chat begins with it.
 fn turn(
     rows: &[TimelineRowView],
     facts: &TurnView,
     course: Course,
-    is_moving: bool,
+    (is_moving, can_go_on): (bool, bool),
     is_first: bool,
     catalog: &I18nCatalog,
 ) -> Node {
@@ -255,13 +261,8 @@ fn turn(
         _ => false,
     };
     let steps: Vec<&TimelineRowView> = done.iter().enumerate().filter(is_step).map(|(_, row)| *row).collect();
-    // What failed before the last answer was made up for by that.
-    let last = done.last().map(|row| &row.message);
-    let failure = done.iter().filter(|row| Some(&row.message) == last).find_map(|row| match &row.item {
-        TimelineItemView::TurnError(failed) => Some((row, failed)),
-        _ => None,
-    });
-    let has_failed = failure.is_some();
+    let ending = Ending::of(rows, facts, &course);
+    let has_failed = matches!(ending, Some(Ending::Failed(..)));
     let is_over = !course.goes_on;
     let course = Course { is_answering: !answered.is_empty(), has_failed, ..course };
 
@@ -286,15 +287,18 @@ fn turn(
         TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
         _ => None,
     }));
-    let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });
-    if facts.is_whole && done.iter().any(is_work) && is_over && !has_failed {
+    let is_work = |row: &&TimelineRowView| {
+        !matches!(row.item, TimelineItemView::CompactionSummary { .. } | TimelineItemView::Stopped { .. })
+    };
+    let has_answer = ending.as_ref().is_none_or(Ending::leaves_an_answer);
+    if facts.is_whole && done.iter().any(is_work) && is_over && has_answer {
         let texts = done.iter().filter_map(|row| match &row.item {
             TimelineItemView::AssistantText { text, .. } => Some(text.trim()).filter(|text| !text.is_empty()),
             _ => None,
         });
         nodes.push(foot(&key, &texts.collect::<Vec<_>>(), facts, catalog));
     }
-    nodes.extend(failure.map(|(row, failed)| notice(item_key(&row.part), failed, catalog).into()));
+    nodes.extend(ending.map(|ending| ending.notice(&key, can_go_on, catalog).into()));
     Stack::column(key).gap(16).children(nodes).into()
 }
 

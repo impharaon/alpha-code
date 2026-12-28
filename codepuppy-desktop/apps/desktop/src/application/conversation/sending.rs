@@ -178,10 +178,37 @@ impl HostCore {
         dir: CanonicalDirectory,
         how: PromptDelivery,
     ) -> Result<(), HostError> {
+        self.send_beside(key, dir, how, |session, key, shown| match aside {
+            Some(of) => session.lift(key, of, shown).ok_or(HostError::NoChatSession),
+            None => Ok(()),
+        })
+    }
+
+    /// Has the last turn of the chat `key` go on, whatever is in the composer there.
+    pub(in crate::application) fn continue_turn(
+        &mut self,
+        key: DraftKey,
+        dir: CanonicalDirectory,
+    ) -> Result<(), HostError> {
+        let words = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationGoesOn).to_owned();
+        self.send_beside(key, dir, PromptDelivery::Queue, |session, key, shown| {
+            session.lift_to_go_on(key, &words, shown);
+            Ok(())
+        })
+    }
+
+    /// Sends what is in the composer of `key` after `lift`, which gets the model that is shown there.
+    fn send_beside(
+        &mut self,
+        key: DraftKey,
+        dir: CanonicalDirectory,
+        how: PromptDelivery,
+        lift: impl FnOnce(&mut SessionService, &DraftKey, Option<ModelPick>) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
         self.follow_waiting_sends();
         let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
         let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
-        aside.map(|of| self.conversation.session.lift(&key, of, shown).ok_or(HostError::NoChatSession)).transpose()?;
+        lift(&mut self.conversation.session, &key, shown)?;
         let sent = self.send_composed(key, dir, how);
         self.conversation.session.lower();
         self.follow_waiting_sends();

@@ -109,6 +109,13 @@ pub struct TurnErrorPart {
     pub cause: Option<FailureCause>,
 }
 
+/// The answer was stopped before it was whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoppedPart {
+    /// Whether by the user, as far as this process knows: the engine stores only that it was.
+    pub by_user: bool,
+}
+
 /// A part as the timeline keeps it. Tool calls are host-checked cards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartContent {
@@ -119,6 +126,9 @@ pub enum PartContent {
     ArtifactReceipt(ArtifactReceiptPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
+    Stopped(StoppedPart),
+    /// The user pressed that the turn before is to go on, and said nothing.
+    GoesOn,
 }
 
 /// A part as the engine reports it. A tool call is only a claim until the host checks it.
@@ -131,6 +141,8 @@ pub enum PartPayload {
     ArtifactReceipt(ArtifactReceiptPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
+    Stopped(StoppedPart),
+    GoesOn,
 }
 
 impl PartPayload {
@@ -145,6 +157,8 @@ impl PartPayload {
             Self::ArtifactReceipt(part) => PartContent::ArtifactReceipt(part),
             Self::CompactionSummary(part) => PartContent::CompactionSummary(part),
             Self::TurnError(part) => PartContent::TurnError(part),
+            Self::Stopped(part) => PartContent::Stopped(part),
+            Self::GoesOn => PartContent::GoesOn,
         }
     }
 }
@@ -1079,6 +1093,12 @@ fn upsert_part(parts: &mut Vec<TimelinePart>, part: TimelinePart) {
                     }
                     part
                 }
+                (PartContent::Stopped(before), mut part) => {
+                    if let PartContent::Stopped(later) = &mut part.content {
+                        later.by_user |= before.by_user;
+                    }
+                    part
+                }
                 (_, part) => part,
             };
             *existing = part;
@@ -1123,6 +1143,7 @@ fn keep_local_part(
                 *slot = content;
                 snapshot.seq = local.seq;
             }
+            (PartContent::Stopped(now), PartContent::Stopped(before)) => now.by_user |= before.by_user,
             (slot, content) if is_begun && !has_words(slot) => *slot = content,
             _ => {}
         },

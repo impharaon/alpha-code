@@ -414,6 +414,7 @@ fn a_failed_answer_says_what_is_wrong_by_the_rules_of_the_released_client() {
             ),
             None,
         ),
+        (plain("empty-response", "Response remained empty after two continuations"), Some(FailureCause::AnswerEmpty)),
         (plain("provider.internal", "overloaded"), None),
     ];
     for (error, expected) in cases {
@@ -545,8 +546,8 @@ fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
     let refused = json!({ "type": "provider.auth", "message": "no key" });
     for (events, wanted) in [
         (vec![at(4_000, step("session.step.ended", "msg_b", json!({ "finish": "stop" })))], (Some(4_000), 0)),
-        // It is no error that the user stopped it.
-        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 0)),
+        // It says that it was stopped.
+        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 1)),
         (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": refused })))], (Some(4_000), 1)),
         (vec![at(4_000, begins("msg_c"))], (Some(4_000), 0)),
         (vec![over("session.execution.succeeded", json!({}))], (Some(4_000), 0)),
@@ -564,6 +565,76 @@ fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
     ] {
         assert_eq!(ended_at(events.clone()), wanted, "{events:?}");
     }
+}
+
+/// The engine says on the answer that it was stopped, and with the end of the turn by whom; what it stores is only the
+/// former. One that was stopped before anything was answered has a message of its own for that.
+#[test]
+fn a_turn_that_was_stopped_says_so_live_and_from_the_history() {
+    let stopped = |timeline: &SessionTimeline| -> Vec<(String, bool)> {
+        let parts =
+            timeline.messages().iter().flat_map(|message| message.parts.iter().map(move |part| (message, part)));
+        let stopped = parts.filter_map(|(message, part)| match part.content {
+            PartContent::Stopped(stopped) => Some((message.id.to_string(), stopped.by_user)),
+            _ => None,
+        });
+        stopped.collect()
+    };
+    let error = json!({ "type": "aborted", "message": "Step interrupted" });
+    let begins = json!({ "assistantMessageID": "msg_b", "agent": "build", "started": 1_000 });
+    let fails = json!({ "assistantMessageID": "msg_b", "error": error });
+    let user =
+        json!({ "inboxID": "msg_a", "item": { "type": "user", "delivery": "queue", "payload": { "text": "?" } } });
+    let asks = [
+        event("evt_1", "session.inbox.enqueued", user),
+        event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+        event("evt_3", "session.execution.started", json!({})),
+    ];
+    let answers = [event("evt_4", "session.step.started", begins), event("evt_5", "session.step.failed", fails)];
+    let over = |reason: &str| event("evt_6", "session.execution.interrupted", json!({ "reason": reason }));
+    let live = |events: Vec<Value>| stopped(&timeline_of(&mut projector(), &events));
+    let answered = |reason| asks.iter().chain(&answers).cloned().chain([over(reason)]).collect::<Vec<_>>();
+    assert_eq!(live(answered("user")), [(String::from("msg_b"), true)]);
+    assert_eq!(live(answered("superseded")), [(String::from("msg_b"), false)]);
+    assert_eq!(live(answered("shutdown")), [(String::from("msg_b"), false)], "and its engine is gone");
+    let unanswered = asks.iter().cloned().chain([over("user")]).collect::<Vec<_>>();
+    assert_eq!(live(unanswered), [(String::from("msg_6"), true)]);
+
+    let asked = json!({ "id": "msg_a", "type": "user", "text": "?" });
+    let half = json!({ "id": "msg_b", "type": "assistant", "content": [], "error": error });
+    let idle = json!({ "id": "msg_6", "type": "idle", "outcome": "interrupted" });
+    let stored = |messages: &[Value]| {
+        let (messages, _) = project_history(messages, &ToolDisplays::default());
+        let parts = messages.into_iter().flat_map(|message| {
+            let id = message.id.to_string();
+            message.parts.into_iter().map(move |part| (id.clone(), part.payload))
+        });
+        let is_stopped = |(_, payload): &(String, PartPayload)| matches!(payload, PartPayload::Stopped(_));
+        parts.filter(is_stopped).map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(stored(&[asked.clone(), half, idle.clone()]), ["msg_b"]);
+    assert_eq!(stored(&[asked, idle]), ["msg_6"]);
+}
+
+/// The released client marks it with the same word, so its chats show nothing the user did not say either.
+#[test]
+fn that_a_turn_goes_on_is_nothing_the_user_said() {
+    let payload = json!({ "text": "继续", "metadata": { "codepuppyContinue": true } });
+    let user = json!({ "inboxID": "msg_a", "item": { "type": "user", "delivery": "queue", "payload": payload } });
+    let events = [
+        event("evt_1", "session.inbox.enqueued", user),
+        event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+    ];
+    let live = timeline_of(&mut projector(), &events);
+    let part = &live.messages()[0].parts[0];
+    assert_eq!(
+        (live.messages()[0].role, part.id.as_str(), &part.content),
+        (MessageRole::User, "msg_a:text:0", &PartContent::GoesOn)
+    );
+    let mut stored = payload;
+    (stored["id"], stored["type"]) = (json!("msg_a"), json!("user"));
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    assert_eq!(history[0].parts[0].payload, PartPayload::GoesOn);
 }
 
 #[test]

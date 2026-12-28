@@ -2786,6 +2786,10 @@ messages! {
     FailureTopUp = "failure.top-up" { zh: "充值", en: "Recharge" }
     FailureSettings = "failure.settings" { zh: "去设置", en: "Open settings" }
     FailureNewChat = "failure.new-chat" { zh: "新对话", en: "New chat" }
+    ConversationTurnStopped = "conversation.turn.stopped" { zh: "已由你停止", en: "Stopped by you" }
+    ConversationTurnCutOff = "conversation.turn.cut-off" { zh: "这一轮已中断", en: "This turn was interrupted" }
+    ConversationTurnGoOn = "conversation.turn.go-on" { zh: "继续生成", en: "Continue" }
+    ConversationGoesOn = "conversation.goes-on" { zh: "继续", en: "Continue" }
     ConversationTurnEmpty = "conversation.turn.empty" { zh: "模型没有返回内容", en: "The model returned no reply" }
     ConversationTurnEmptyWhy = "conversation.turn.empty.why" {
         zh: "可能未通过内容安全审核，也可能是模型或网络异常",

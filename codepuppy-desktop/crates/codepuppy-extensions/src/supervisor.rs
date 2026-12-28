@@ -142,7 +142,7 @@ struct GenerationRecord {
     /// Nothing is asked of one that does not run, or not yet.
     runs: bool,
     planned: bool,
-    failed: bool,
+    failed: Option<TripReason>,
 }
 
 /// A package that is held back, for the ledger to keep.
@@ -179,7 +179,8 @@ pub enum SupervisorEvent {
         package: PackageKey,
         state: QuarantineState,
     },
-    /// Stop this engine generation and start a new one without quarantined packages.
+    /// Stop this engine generation and start a new one without quarantined packages. Said again with every look for as
+    /// long as that engine runs.
     GenerationFailed {
         generation: EngineGeneration,
         reason: TripReason,
@@ -310,7 +311,11 @@ impl HostCodeSupervisor {
             Err(SupervisorError::Quarantined)
         } else {
             let generation = self.generations.entry(command.generation).or_default();
-            if generation.planned || generation.failed { Err(SupervisorError::GenerationUnavailable) } else { Ok(()) }
+            if generation.planned || generation.failed.is_some() {
+                Err(SupervisorError::GenerationUnavailable)
+            } else {
+                Ok(())
+            }
         };
         self.import(command, if begun.is_ok() { AttemptPhase::Importing } else { AttemptPhase::PlannedStop });
         begun
@@ -388,7 +393,7 @@ impl HostCodeSupervisor {
         let Some(generation) = self.generations.get(&report.generation).copied() else {
             return Vec::new();
         };
-        if generation.planned || generation.failed {
+        if generation.planned || generation.failed.is_some() {
             return Vec::new();
         }
         let mut events = Vec::new();
@@ -417,7 +422,13 @@ impl HostCodeSupervisor {
         for (generation, record) in &mut self.generations {
             record.runs = running == Some(*generation);
         }
-        self.tick(clock)
+        let stays = self.generations.iter().filter(|(_, record)| record.runs && !record.planned);
+        let mut events: Vec<_> = stays
+            .filter_map(|(at, record)| Some((*at, record.failed?)))
+            .map(|(generation, reason)| SupervisorEvent::GenerationFailed { generation, reason })
+            .collect();
+        events.extend(self.tick(clock));
+        events
     }
 
     /// Evaluates the deadlines of the engine that runs. Nothing is judged while suspended; after wake every
@@ -431,7 +442,7 @@ impl HostCodeSupervisor {
         let generations: Vec<(EngineGeneration, GenerationRecord)> =
             self.generations.iter().map(|(generation, record)| (*generation, *record)).collect();
         for (generation, record) in generations {
-            if record.planned || record.failed || !record.runs {
+            if record.planned || record.failed.is_some() || !record.runs {
                 continue;
             }
             let stalled_imports: Vec<HostCodeAttemptId> = self
@@ -535,7 +546,7 @@ impl HostCodeSupervisor {
             self.fail_attempt(attempt, reason, now, events);
         }
         if let Some(record) = self.generations.get_mut(&generation) {
-            record.failed = true;
+            record.failed = Some(reason);
         }
         events.push(SupervisorEvent::GenerationFailed { generation, reason });
     }
@@ -549,7 +560,7 @@ impl HostCodeSupervisor {
             }
         }
         if let Some(record) = self.generations.get_mut(&generation) {
-            record.failed = true;
+            record.failed = Some(reason);
         }
         events.push(SupervisorEvent::GenerationFailed { generation, reason });
     }

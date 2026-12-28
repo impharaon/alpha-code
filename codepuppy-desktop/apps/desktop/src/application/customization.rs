@@ -72,6 +72,8 @@ pub(super) struct ExtensionsScope {
     leaves_open: bool,
     /// When the engines were last looked at for code that does not return.
     looked: Option<MonotonicInstant>,
+    /// The computer went to sleep or woke, which the supervisor hears of with the next look.
+    power: Option<PowerChange>,
     /// From when on the engine that runs is to be asked how the connectors are; `None` while nothing says that they are
     /// not as they were.
     asks_engine: Option<MonotonicInstant>,
@@ -471,6 +473,7 @@ impl ExtensionsScope {
             shown: BTreeSet::new(),
             leaves_open: false,
             looked: None,
+            power: None,
             asks_engine: None,
             fetching: 0,
             joined: Vec::new(),
@@ -1527,23 +1530,16 @@ impl HostCore {
         result
     }
 
-    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke, in that order.
-    pub(super) fn tell_supervisor(&mut self, change: PowerChange) {
-        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
-        let tell = move || {
-            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-            match change {
-                PowerChange::WillSleep => host.system_sleeps(),
-                PowerChange::Woke { .. } => host.system_woke(clock.as_ref()),
-            }
-            nothing::<ExtensionsScope>()
-        };
-        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place().draws_what_it_says()).ok();
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
+    /// more. The last of these is what counts.
+    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
+        self.extensions.power = Some(change);
     }
 
     /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after
     /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code. What the
-    /// ledger did not take so far of how the code went is told again.
+    /// ledger did not take so far of how the code went is told again, and that such an engine is to go for as long as it
+    /// runs: a lane that is full takes neither.
     pub(super) fn follow_plugin_code(&mut self) {
         let now = self.kernel.clock.monotonic();
         if self.extensions.looked.is_some_and(|last| now.saturating_elapsed_since(last) < LOOK_NANOS) {
@@ -1554,6 +1550,11 @@ impl HostCore {
         let found = {
             // Whoever holds it is done soon.
             let Ok(mut host) = host.try_lock() else { return };
+            match self.extensions.power.take() {
+                Some(PowerChange::WillSleep) => host.system_sleeps(),
+                Some(PowerChange::Woke { .. }) => host.system_woke(clock.as_ref()),
+                None => {}
+            }
             host.look_at_code(engine.running_generation(), clock.as_ref())
         };
         self.extensions.looked = Some(now);
@@ -2128,7 +2129,7 @@ mod tests {
     use codepuppy_extensions::project_plugin::ProjectPlugin;
     use codepuppy_extensions::reach::ConnectorService;
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
-    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::credentials::{
         InMemoryMasterKeyStore, KeyStoreLabel, MasterKey, MasterKeyStore, PlatformCredentialSealer,
@@ -3467,38 +3468,94 @@ mod tests {
         assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
     }
 
-    /// The code of a package that is being loaded as the lid closes is not held to the hours it slept through.
-    #[test]
-    fn the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake() {
-        let desk = Desk::new("told-of-the-sleep");
-        let rt = desk.start();
-        let host = host(&rt);
-        host.begin_host_code(BeginAttempt {
+    /// An engine runs that began to load the code of a package, which does not come to an end.
+    fn loads_forever(desk: &Desk) -> (Runtime<WindowShell>, EngineGeneration) {
+        use codepuppy_contracts::primitives::LeaseOwner;
+
+        use crate::composition::engine::EngineDemand;
+
+        let home = ForeignSourceEnv::isolated(desk.root.join("home"), BTreeMap::new());
+        let engine = Arc::new(CountingIdleEngine::default());
+        let rt = desk.start_with_foreign_and_engine(Path::new("/tmp/cp-hub-project"), home, Some(engine));
+        let engine = host(&rt).core.borrow().server.engine().cloned().unwrap();
+        let (owner, demand) = (LeaseOwner::Application, EngineDemand::user("test"));
+        let held = engine.request_blocking(owner, demand).unwrap();
+        engine.give_back(held);
+        let generation = engine.running_generation().unwrap();
+        let begun = BeginAttempt {
             attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
             package: PackageKey { id: PackageId::new("superpowers").unwrap(), scope: InstallScope::Global },
-            generation: GENERATION,
+            generation,
             started_at: desk.clock.now_utc(),
-        })
-        .unwrap();
-        // The engine lives; what it loads does not come to an end.
-        let judged = |after: u32| {
-            desk.clock.advance_millis(after);
-            host.flush_background();
-            let looked = |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.look_at_code(Some(GENERATION), clock);
-            host.core.borrow_mut().extensions_inline(looked).unwrap_or_default()
         };
-        assert_eq!(judged(0), []);
-        host.power_changed(PowerChange::WillSleep);
-        assert_eq!(judged(20_000), [], "nothing is judged while the computer sleeps");
-        assert_eq!(judged(20_000), []);
-        assert_eq!(judged(20_000), []);
-        host.power_changed(PowerChange::Woke { for_user: true });
-        assert_eq!(judged(0), [], "nor by the time that went by");
-        for _ in 0..11 {
-            assert_eq!(judged(5_000), []);
+        host(&rt).begin_host_code(begun).unwrap();
+        (rt, generation)
+    }
+
+    /// Whether the engine of [`loads_forever`] still runs after `millis` more, in which the host looks at it every
+    /// `step`. Once it is gone the host brings up another one by itself.
+    fn runs_after(
+        desk: &Desk,
+        (rt, engine): &(Runtime<WindowShell>, EngineGeneration),
+        millis: u32,
+        step: u32,
+    ) -> bool {
+        let host = host(rt);
+        for _ in 0..(millis / step) {
+            desk.clock.advance_millis(step);
+            host.poll_background();
+            // Full, it does not come to an end.
+            if host.core.borrow().kernel.lanes.host.pending() < crate::runtime::task_supervisor::DEFAULT_CAPACITY {
+                host.flush_background();
+                host.poll_background();
+            }
         }
-        let failed = SupervisorEvent::GenerationFailed { generation: GENERATION, reason: TripReason::HandshakeTimeout };
-        assert!(judged(5_000).contains(&failed), "it has the time it is given at any other start");
+        host.core.borrow().server.engine().unwrap().running_generation() == Some(*engine)
+    }
+
+    /// The lane of the packages takes nothing more until the answer is dropped.
+    fn fills_the_lane(rt: &Runtime<WindowShell>) -> std::sync::mpsc::Sender<()> {
+        let host = host(rt);
+        let mut core = host.core.borrow_mut();
+        let release = core.hold_lane(LaneName::Host);
+        let more = || Job::on(LaneName::Host, nothing::<ExtensionsScope>).within(&[]).in_a_kept_place();
+        while core.queue(more()).is_ok() {}
+        release
+    }
+
+    /// The code of a package that is being loaded as the lid closes is not held to the hours it slept through. That the
+    /// computer woke arrives also while the lane of the packages is full.
+    #[test]
+    fn the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake() {
+        let seen = [false, true].map(|is_full| {
+            let desk = Desk::new(&format!("told-of-the-sleep-{is_full}"));
+            let loading = loads_forever(&desk);
+            let host = host(&loading.0);
+            assert!(runs_after(&desk, &loading, 5_000, 5_000));
+            host.power_changed(PowerChange::WillSleep);
+            assert!(runs_after(&desk, &loading, 80_000, 20_000), "nothing is judged while the computer sleeps");
+            let full = is_full.then(|| fills_the_lane(&loading.0));
+            host.power_changed(PowerChange::Woke { for_user: true });
+            drop(full);
+            host.flush_background();
+            // It has the time it is given at any other start.
+            [55_000, 15_000].map(|millis| runs_after(&desk, &loading, millis, 5_000))
+        });
+        assert_eq!(seen, [[true, false]; 2]);
+    }
+
+    /// The engine that waits for that code for too long is ended also when the lane of the packages was full as it was
+    /// found out.
+    #[test]
+    fn an_engine_whose_plugin_never_ends_loading_goes_though_the_lane_was_full_as_that_was_seen() {
+        let desk = Desk::new("hangs-behind-a-full-lane");
+        let loading = loads_forever(&desk);
+        assert!(runs_after(&desk, &loading, 50_000, 5_000));
+        let full = fills_the_lane(&loading.0);
+        assert!(runs_after(&desk, &loading, 15_000, 5_000), "it is not told yet");
+        drop(full);
+        host(&loading.0).flush_background();
+        assert!(!runs_after(&desk, &loading, 15_000, 5_000));
     }
 
     /// The connector `notes` of a file of another tool: a process that is given a key.

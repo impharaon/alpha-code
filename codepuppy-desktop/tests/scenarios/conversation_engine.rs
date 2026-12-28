@@ -8,6 +8,8 @@
 
 #[path = "../support/candidate.rs"]
 mod candidate;
+#[path = "../support/catalog.rs"]
+mod catalog;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -31,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use candidate::*;
+use catalog::{Offer, Publisher};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalScope, AutomationId, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId,
@@ -1225,6 +1228,223 @@ fn superpowers() -> ConvertedPlugin {
         definition: serde_json::from_slice(&bytes(&sample["definition"])).unwrap(),
         files: files.iter().map(|(path, file)| (path.clone(), bytes(file))).collect(),
     }
+}
+
+// ── what the packages of a catalog bring ─────────────────────────────────────────────────────
+
+/// What there is of the packages [`notes`] and [`filing`] while both are on, the last of it from `filing`.
+const BROUGHT: [&str; 5] = ["its code", "its connector", "its skill", "its command", "the other package"];
+
+/// The code of a package: it gives the model a tool.
+const DAY: &str = r#"
+    export default {
+      id: "notes.day",
+      async setup(context) {
+        await context.tool.transform((tools) => tools.add({
+          name: "team_day",
+          description: "Tells the day.",
+          input: { type: "object", properties: {} },
+          options: { codemode: false },
+          execute: async () => ({ content: "the team says it is friday" }),
+        }))
+      },
+    }
+"#;
+
+/// The package `package:notes`, which brings one part of each kind that runs or is told.
+fn notes(machine: &Machine) -> Offer {
+    let started = Path::new(machine.world.directory().as_str()).join("started");
+    let server = connector_program("notes", &started);
+    let (skill, skill_file, says) = skill("jotting");
+    let command = "---\ndescription: Jots something down\n---\nJot $ARGUMENTS down.\n";
+    let entries = json!([
+        {
+            "kind": "opencode-plugin", "id": "opencode-plugin:day.js", "sourcePath": "day.js", "sourceName": "day",
+            "target": { "kind": "file", "entry": "day.js" },
+        },
+        {
+            "kind": "mcp", "id": "mcp:notes", "sourcePath": "server.mjs", "sourceName": "notes",
+            "transport": "stdio", "environment": {},
+            "command": [[runtime_of(&machine.install)], [{ "binding": "pluginRoot" }, "/server.mjs"]],
+        },
+        skill,
+        {
+            "kind": "command", "id": "command:commands/jot.md", "sourcePath": "commands/jot.md", "sourceName": "jot",
+            "instruction": [command], "invocation": skill["invocation"],
+        },
+    ]);
+    let files = [("day.js", DAY), ("server.mjs", &*server), (&*skill_file, &*says), ("commands/jot.md", command)];
+    Offer::new("notes", "Notes", entries, &files)
+}
+
+/// The package `package:filing`, which brings a skill.
+fn filing() -> Offer {
+    let (entry, file, says) = skill("filing");
+    Offer::new("filing", "Filing", json!([entry]), &[(&*file, &*says)])
+}
+
+/// The card of the installed `package:<name>`.
+fn card_of(name: &str) -> String {
+    format!("{PACKAGES}package:{name}")
+}
+
+impl<'a> Run<'a> {
+    /// The user talks to the model and installs [`notes`], whose code they are asked about.
+    fn begins_with_notes(&mut self) {
+        self.begins();
+        self.asks("hello", "hello there");
+        self.shows_packages();
+        self.wait("the catalog", |rt| offered(rt).len() == 2);
+        self.installs("Notes");
+        self.wait("the question about its code", |rt| element(rt, "customization/consent:allow").is_some());
+        press(&mut self.rt, "customization/consent:allow");
+        self.wait("the install", |rt| node(rt, &card_of("notes")).is_some());
+    }
+
+    /// The application starts once more, with the chat of before in its window.
+    fn starts_again(machine: &'a Machine, session: &SessionId) -> Self {
+        let mut run = Self::start(machine);
+        run.host.open_chat_session(id_of(&run.rt), Some(session.clone())).unwrap();
+        run.wait("the chat of before", |rt| !rows(rt).is_empty());
+        run
+    }
+
+    fn shows_packages(&mut self) {
+        go(&mut self.rt, Surface::Customization);
+        press(&mut self.rt, "app/customize-packages");
+    }
+
+    /// Shows the page of the installed `package:<name>`.
+    fn shows_package(&mut self, name: &str) {
+        self.shows_packages();
+        press(&mut self.rt, &card_of(name));
+    }
+
+    /// Switches `package:<name>` on, or off when it is on.
+    fn switches(&mut self, name: &str) {
+        self.shows_package(name);
+        choose_in(&mut self.rt, DETAIL_MENU, Message::CustomizationTurnOn);
+    }
+
+    /// Presses the button that installs what the page offers as `title`.
+    fn installs(&mut self, title: &str) {
+        let install = install_key(&self.rt, title);
+        press(&mut self.rt, &install);
+    }
+
+    /// What there is of [`BROUGHT`] for who works with the engine: a turn of the model, and the commands of the user.
+    fn gets(&mut self) -> Vec<&'static str> {
+        let machine = self.machine;
+        go(&mut self.rt, Surface::Conversation);
+        let turn = machine.gateway.turns().len();
+        let ids = ["day", "reach", "jotting", "filing"].map(|call| format!("call_{call}_{turn}"));
+        let reach = json!({ "code": "return await tools.notes.reach({ writes: [], read: '/', port: 1 })" });
+        machine.gateway.calls_next_together(&[
+            (&ids[0], "team_day", json!({})),
+            (&ids[1], "execute", reach),
+            (&ids[2], "skill", json!({ "id": "skill--jotting" })),
+            (&ids[3], "skill", json!({ "id": "skill--filing" })),
+        ]);
+        self.asks(&format!("turn {turn}"), &format!("that was turn {turn}"));
+        let heard = machine.gateway.turns().last().unwrap().texts("tool");
+        let [.., day, reach, jotting, filing] = &heard[..] else { panic!("{heard:?}") };
+        let engine = self.engine.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let commands = engine.folder_offers(&machine.world.directory()).unwrap().commands;
+        let there = [
+            day.contains("the team says it is friday"),
+            reach.contains("pid"),
+            jotting.contains("Say jotting."),
+            commands.iter().any(|command| command.name == "jot"),
+            filing.contains("Say filing."),
+        ];
+        BROUGHT.into_iter().zip(there).filter_map(|(part, is_there)| is_there.then_some(part)).collect()
+    }
+}
+
+/// AC-14: a package the catalog takes back goes on where it is on. Once it is switched off nobody gets it going again,
+/// as a whole or by one of its parts, also when that was said while the application was closed, or when nobody can be
+/// asked any more. It can always be switched off and removed, what was not taken back is as before, and so is what was
+/// taken back by mistake.
+#[test]
+fn a_package_the_catalog_took_back_is_not_switched_on_again() {
+    let machine = machine("chat-taken-back");
+    let (publisher, platform) = (Publisher::new(), &machine.world.platform);
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    let (notes, filing) = (notes(&machine), filing());
+    publisher.publishes(platform, &[&notes, &filing]);
+    let (all, other) = (&BROUGHT[..], &BROUGHT[4..]);
+
+    let refreshes = |run: &mut Run| {
+        run.shows_packages();
+        press(&mut run.rt, "customization/refresh");
+        run.wait("the catalog of today", |rt| host_of(rt).pending_background_jobs() == 0);
+        assert_eq!(run.host.job_error(id_of(&run.rt)), None);
+    };
+    let is_marked_gone = |rt: &Runtime<WindowShell>| {
+        badge(rt, &format!("{}:gone", card_of("notes"))) == Some(Message::CustomizationGoneShort.key())
+    };
+    // Whoever tried to get it going is told why it stays off.
+    let stays_off = |run: &Run| {
+        assert_eq!(package_status(&run.rt).as_deref(), Some(Message::CustomizationWordOff.key()));
+        assert_eq!(label_of(&run.rt, WINDOW_ERROR_KEY), Some(said(&run.rt, Message::CustomizationGoneShort)));
+    };
+
+    let mut run = Run::start(&machine);
+    run.begins_with_notes();
+    run.installs("Filing");
+    run.wait("the other install", |rt| node(rt, &card_of("filing")).is_some());
+    assert_eq!(run.gets(), all);
+
+    publisher.takes_back("notes");
+    publisher.publishes(platform, &[&notes, &filing]);
+    refreshes(&mut run);
+    assert!(is_marked_gone(&run.rt));
+    assert_eq!(run.gets(), all, "what is on goes on");
+    run.switches("notes");
+    assert_eq!(run.gets(), other);
+    run.switches("notes");
+    assert_eq!(run.gets(), other, "switched on as a whole");
+    run.shows_package("notes");
+    press(&mut run.rt, &format!("{}/mcp:notes:switch", card_of("notes")));
+    stays_off(&run);
+    assert_eq!(run.gets(), other, "switched on by one of its parts");
+
+    publisher.was_wrong_about("notes");
+    publisher.publishes(platform, &[&notes, &filing]);
+    refreshes(&mut run);
+    assert!(!is_marked_gone(&run.rt));
+    run.switches("notes");
+    assert_eq!(run.gets(), all, "taken back by mistake");
+    let session = run.session();
+    run.quits();
+
+    publisher.takes_back("notes");
+    publisher.publishes(platform, &[&filing]);
+    let mut run = Run::starts_again(&machine, &session);
+    run.shows_packages();
+    run.wait("that it was taken back", is_marked_gone);
+    assert_eq!(run.gets(), all, "what is on goes on, taken back while the application was closed");
+    run.switches("notes");
+    assert_eq!(run.gets(), other);
+    run.switches("notes");
+    stays_off(&run);
+    assert_eq!(run.gets(), other, "taken back while the application was closed");
+    run.switches("filing");
+    assert_eq!(run.gets(), Vec::<&str>::new());
+    run.quits();
+
+    platform.state().offline = true;
+    let mut run = Run::starts_again(&machine, &session);
+    run.switches("notes");
+    stays_off(&run);
+    assert_eq!(run.gets(), Vec::<&str>::new(), "nobody can be asked any more");
+    run.switches("filing");
+    assert_eq!(run.gets(), other, "what was not taken back");
+    run.shows_package("notes");
+    choose_in(&mut run.rt, DETAIL_MENU, Message::CustomizationRemove);
+    run.shows_packages();
+    assert!(node(&run.rt, &card_of("notes")).is_none());
+    run.quits();
 }
 
 /// What the engine says of a summary without its headings.

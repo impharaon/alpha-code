@@ -21,6 +21,7 @@ use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLay
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::extensions_host::CatalogSource;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
@@ -797,6 +798,8 @@ pub struct Machine {
     pub around: OnceLock<Around>,
     /// Optional egress dialer override for scenarios that test DNS/proxy/addressing rules locally.
     pub egress_dialer: OnceLock<Arc<dyn EgressDialer>>,
+    /// The catalog it takes in place of the published one, with who vouches for that.
+    pub catalog: OnceLock<CatalogSource>,
 }
 
 /// What the connectors of the application find on a computer beside it.
@@ -840,6 +843,7 @@ impl Machine {
             driver: OnceLock::new(),
             around: OnceLock::new(),
             egress_dialer: OnceLock::new(),
+            catalog: OnceLock::new(),
         }
     }
 
@@ -927,7 +931,11 @@ impl Machine {
             environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
-        let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
+        let mut composed =
+            compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
+        if let (Some(own), Some(services)) = (self.catalog.get(), &mut composed.environment.customization) {
+            services.catalog = Some(own.clone());
+        }
         let host = composed.desktop_host(HostConfig { locale, ..world.config(None) });
         host.set_foreign_source_env(codepuppy_desktop::application::ForeignSourceEnv::isolated(
             self.home.clone(),
@@ -956,12 +964,10 @@ impl Machine {
     }
 }
 
-/// A package `acme:<name>` of one skill of that name, with its content where an install puts it. It runs
-/// nothing when it is loaded.
-pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall {
+/// The skill `name` of a package, with the file it is in and what that says.
+pub fn skill(name: &str) -> (Value, String, String) {
     let (folder, file) = (format!("skills/{name}"), format!("skills/{name}/SKILL.md"));
     let text = format!("---\nname: {name}\ndescription: What {name} is for.\n---\n\nSay {name}.\n");
-    let mut definition = bare(name);
     let mut skill = dev_kit()["entries"][0].take();
     skill["id"] = json!(format!("skill:{file}"));
     skill["sourcePath"] = json!(file);
@@ -969,6 +975,15 @@ pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall 
     skill["directory"] = json!(folder);
     skill["instruction"] = json!([text]);
     skill["display"] = json!({ "shortDescription": format!("What {name} is for.") });
+    (skill, file, text)
+}
+
+/// A package `acme:<name>` of one skill of that name, with its content where an install puts it. It runs
+/// nothing when it is loaded.
+pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall {
+    let (skill, file, text) = skill(name);
+    let folder = format!("skills/{name}");
+    let mut definition = bare(name);
     definition["entries"] = json!([skill]);
     let directory = |path: &str| json!({ "kind": "directory", "path": path, "mode": 493 });
     definition["tree"] = json!([directory("skills"), directory(&folder), file_node(&file, text.as_bytes())]);

@@ -1568,6 +1568,35 @@ fn doubt_131_completed_paid_answer_survives_transient_read_failure_and_deep_pagi
     );
 }
 
+/// The user may delete the chat of a run before its answer was read. The engine says that it has none by that name, and
+/// then there is nothing to look for any more; whatever else it says leaves that open.
+#[test]
+fn a_chat_the_engine_does_not_have_has_no_answer_to_look_for() {
+    type Says = fn() -> Reply;
+    let report = PreviewResourceRef::RichBlock {
+        message_id: MessageId::new("msg_paid").unwrap(),
+        part_id: PartId::new("msg_paid:text:0").unwrap(),
+    };
+    let looked = |reply: Says| external(&LoopbackServer::start(move |_| reply())).report_text(&staged(), &report);
+    // `missingSession` of `packages/server/src/handlers/session-error.ts`.
+    let gone = || {
+        let message = "Session not found: ses_1";
+        Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "sessionID": "ses_1", "message": message }))
+    };
+    assert_eq!(looked(gone), Ok(None));
+    let unclear: [(&str, Says); 6] = [
+        ("nobody answers", || Reply::Drop),
+        ("no such route", || Reply::Json(404, Value::Null)),
+        ("another thing is missing", || error(404, "MessageNotFoundError")),
+        ("the engine fails", || error(500, "UnknownError")),
+        ("no key", || error(401, "UnauthorizedError")),
+        ("no list", || Reply::Json(200, json!({ "data": null }))),
+    ];
+    for (what, reply) in unclear {
+        assert!(looked(reply).is_err(), "{what}: the answer may still be there");
+    }
+}
+
 /// A body that lacks a part of the answer once, whichever of its reads that is, says nothing about the answer: it was
 /// paid for, and whoever asked for it reads it again. Only a turn that has none is told as one without.
 #[test]

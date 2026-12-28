@@ -7669,4 +7669,39 @@ mod tests {
         }
         assert_eq!(wrong, []);
     }
+
+    /// Whoever pressed pays for the question. With somebody else in by then nobody is asked, and the sentence is still
+    /// in the field for whoever is there.
+    #[test]
+    fn a_question_to_a_model_is_of_the_account_it_was_pressed_under() {
+        let mut wrong = Vec::new();
+        for (at, (by, then)) in
+            [(Some("acct_a"), Some("acct_b")), (Some("acct_a"), None), (None, Some("acct_b"))].into_iter().enumerate()
+        {
+            let world = World::new(&format!("model-between-{at}"));
+            let host = world.start();
+            let (window, mut rt) = unclear(&host);
+            switch_account_now(&host, by);
+            rest(&host);
+            redraw(&mut rt);
+
+            assert!(host.accepts(window, AutomationAction::AskModel.depends_on()));
+            switch_account_unseen(&host, then);
+            host.automation_action(window, AutomationAction::AskModel).unwrap();
+            rest(&host);
+            let new = host.core.borrow().windows.get(&window).unwrap().parts.automation().new.clone().unwrap();
+            let paid = (asked(&world).len(), world.engines.inbox.removed.lock().unwrap().len());
+            let can_ask = has(&mut rt, ASK) && reads(&mut rt, &said(Message::AutomationModelUnavailable));
+            if (paid, new.sentence.as_str(), can_ask) != ((0, 0), UNCLEAR, true) {
+                wrong.push((by, then, paid, new.sentence.clone(), can_ask));
+            }
+            press(&mut rt, ASK);
+            rest(&host);
+            if asked(&world).len() != 1 {
+                wrong.push((by, then, (asked(&world).len(), 0), String::from("pressed by who is there"), can_ask));
+            }
+            host.shutdown(PATIENCE);
+        }
+        assert_eq!(wrong, []);
+    }
 }

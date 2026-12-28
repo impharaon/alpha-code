@@ -31,7 +31,7 @@ mod unsent;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{AccountId, CanonicalDirectory, MessageId, SessionId, WindowId, WorkspaceId};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 
@@ -43,6 +43,10 @@ pub(crate) fn dir() -> CanonicalDirectory {
 
 pub(crate) fn session(value: &str) -> SessionId {
     SessionId::new(value).unwrap()
+}
+
+pub(crate) fn account(value: &str) -> Option<AccountId> {
+    Some(AccountId::new(value).unwrap())
 }
 
 pub(crate) fn key(window: u64, session_id: Option<&str>) -> DraftKey {

@@ -417,8 +417,12 @@ impl HostCore {
         if let Some(lost) = self.server.take_loss() {
             self.conversation.session.engine_lost(lost);
         }
+        // Whose the messages are is known before any engine is asked for one or gets one.
+        let account = self.start.account_known().then(|| self.account.signed_in());
+        let is_known = account.is_some();
+        account.map(|account| self.conversation.session.apply(codepuppy_session::Command::AccountIs(account)));
         self.tell_of_returned();
-        if self.may_begin().is_err() {
+        if self.may_begin().is_err() || !is_known {
             return;
         }
         // A window that made one of them is told; there is none that asks now.

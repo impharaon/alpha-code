@@ -14,7 +14,7 @@ use codepuppy_contracts::session::{
 };
 
 use super::timeline::live;
-use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, definite, dir, key, session};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned, PLAN_AGENT, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::OutgoingStep;
@@ -967,7 +967,7 @@ fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() 
 /// first. That the engine has all the later one says is nothing then: it goes out once the first is out of it.
 #[test]
 fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
-    use crate::outgoing::{LiveEngine, OutgoingWorld, plan_outgoing_steps};
+    use crate::outgoing::{LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
 
     let chat = key(1, Some("ses_1"));
     let engine = EngineGeneration::new(1);
@@ -1004,7 +1004,9 @@ fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
         )
     };
     let goes_first = next(&sessions);
-    sessions.finish_outgoing_drop(&first);
+    let asks = OutgoingStep::Ask { id: first.clone(), engine, session: session("ses_1") };
+    sessions.begin_outgoing_step(&asks);
+    sessions.settle_outgoing_ask(&first, engine, QueuedProbe::Absent, false, 0);
     let sent = sessions.snapshot().outgoing.get(&id).map(|rec| rec.submission.text.clone());
     assert_eq!((goes_first, next(&sessions), sent), (false, true, Some(String::from("one"))));
 }
@@ -1369,12 +1371,12 @@ fn that_a_turn_goes_on_never_comes_back_as_something_that_was_written() {
     let kept_here: Ends = |sessions, _, sent| sessions.give_back(sent);
     let stopped: Ends = |sessions, chat, _| assert_eq!(sessions.stop_waiting_in(chat).len(), 1);
     let another_account: Ends = |sessions, _, _| {
-        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     };
     let another_account_meanwhile: Ends = |sessions, _, sent| {
         let id = sent.submission().message_id.clone();
         sessions.begin_prompt_submission(sent);
-        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
         sessions.prompt_not_sent(&id);
     };
     let ways = [
@@ -1389,6 +1391,7 @@ fn that_a_turn_goes_on_never_comes_back_as_something_that_was_written() {
     for (way, ends) in ways {
         for has in ["", "half a thought"] {
             let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+            sessions.apply(Command::AccountIs(account("a"))).unwrap();
             if !has.is_empty() {
                 says(&mut sessions, &chat, has);
             }
@@ -1777,7 +1780,7 @@ fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
     };
     let is_another_account = |sessions: &mut SessionService| {
         runs(sessions, ONE, true);
-        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     };
     let goes_on_after_a_loss = |sessions: &mut SessionService| {
         let mut since = SessionService::new();

@@ -706,6 +706,7 @@ impl SessionService {
                 self.reconcile_moving_checkpoint(&session, moved_to.as_ref());
             }
             if is_turn_ended {
+                self.snapshot.forgets_what_was_carried_out(&session);
                 self.retry_waiting_revert(&session);
             }
         }
@@ -742,6 +743,7 @@ impl SessionService {
             self.settle_outgoing_delivered(message_id);
         }
         self.look_for_commands(&session);
+        self.snapshot.forgets_what_was_carried_out(&session);
         self.settle_undone(&session);
         report.needs_another_snapshot |= self.reconcile_moving_from_history(&session);
         if let Some(timeline) = self.snapshot.timeline(&session) {
@@ -1091,8 +1093,13 @@ impl SessionService {
         let sent = self.snapshot.submissions.get(message_id).and_then(|record| record.submission.session_id.as_ref());
         if let (Some(chat), Some(sent)) = (sent.or(self.snapshot.admitted_in(message_id)), receipt.command.clone()) {
             // What it was known by as it went out says no more than what is known of it since.
-            let of =
-                CommandSent { chat: chat.clone(), pressed: self.snapshot.press_of(message_id), sent, may_run: true };
+            let of = CommandSent {
+                chat: chat.clone(),
+                pressed: self.snapshot.press_of(message_id),
+                sent,
+                may_run: true,
+                said: None,
+            };
             self.snapshot.commands.entry(message_id.clone()).or_insert(of).may_run = true;
         }
         self.message_called(message_id, receipt.called);

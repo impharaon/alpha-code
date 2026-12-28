@@ -157,8 +157,9 @@ struct DiskDigest {
     outgoing: [Option<(OutgoingPlace, OutgoingWish, bool)>; MAX_IDS as usize],
     /// Those a later one says, which are none of the user's any more.
     is_replaced: [bool; MAX_IDS as usize],
-    /// Those another account left in the queue.
+    /// Those another account left in the queue, and whether it left anything there.
     left: [bool; MAX_IDS as usize],
+    is_left: bool,
 }
 
 impl DiskDigest {
@@ -218,7 +219,8 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
     for id in probe_svc.snapshot().left_in(&fx.session_id) {
         left[usize::from(fx.number(id.as_str())) - 1] = true;
     }
-    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, left };
+    let is_left = probe_svc.snapshot().engines.left.contains_key(&fx.session_id);
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, left, is_left };
     let arc = Arc::new(decoded);
     alike.push((unsent.clone(), Arc::clone(&arc), digest));
     (arc, digest)
@@ -960,7 +962,8 @@ impl World {
             if ok && left.iter().any(|id| fx.number(id.as_str()) == self.late) {
                 next.late = 0;
             }
-            let taken = (ok && !job.is_stale).then_some(TakenOut { arrived, gone });
+            let taken = TakenOut { arrived, gone, made: Vec::new(), is_all: true };
+            let taken = if ok && !job.is_stale { taken } else { TakenOut::default() };
             next.sessions.settle_taken_out(&fx.session_id, engine, taken, next.now_ms);
             next.flush(fx, cache);
             out.push((Event::TakenOut { worked, ok }, is_free, next));
@@ -1153,7 +1156,8 @@ impl Walked for World {
         let is_due = |left: &Left| left.retry_at_ms.is_none_or(|due| due <= self.now_ms);
         let left = |left: &Left| {
             let (is_asked, is_due) = (left.asked.is_some(), is_due(left));
-            left.messages.iter().map(|id| (number(id), is_asked, is_due)).collect::<Vec<_>>()
+            // It can be left something by no name of its own.
+            left.messages.iter().map(number).chain([0]).map(|id| (id, is_asked, is_due)).collect::<Vec<_>>()
         };
         StateKey {
             facts: [

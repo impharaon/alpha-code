@@ -558,6 +558,11 @@ impl SessionTimeline {
         &mut self.status
     }
 
+    /// Whether something can wait in the queue of its engine, as far as was heard.
+    pub(crate) fn may_wait(&self) -> bool {
+        !self.reported_status.rests() || !self.dock.queue().is_empty()
+    }
+
     pub const fn dock(&self) -> &SessionDock {
         &self.dock
     }

@@ -1,34 +1,58 @@
 //! What an account sent that is not here any more and an engine may have in its queue still. That queue is on the disk
 //! and outlives every engine, and the next turn of a chat carries out what waits there, whoever is signed in and pays by
-//! then. So each of these messages is taken out of it before anything else goes to its chat. What they say is in their
-//! chat to be sent since the account changed, and only the user sends it.
+//! then. So all of it is taken out before anything else goes to its chat. What the user wrote is in that chat to be sent
+//! since the account changed, and only the user sends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
+use serde::{Deserialize, Serialize};
 
 use crate::outgoing::{
     OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, backoff_ms,
 };
-use crate::{EngineControl, EngineControlPort, PromptReconcilePort, SessionService, Snapshot, SubmissionRecord};
+use crate::{
+    CommandSent, EngineControl, EngineControlPort, PromptReconcilePort, SessionService, Snapshot, SubmissionRecord,
+};
 
-/// The messages of one chat.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What is left in one chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Left {
+    /// What waits by its name, which is the engine's own for what a command made.
     pub(crate) messages: BTreeSet<MessageId>,
-    /// The engine that is taking them out now.
+    /// Those of them that a command made.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    made: BTreeSet<MessageId>,
+    /// The commands that went there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    commands: BTreeMap<MessageId, CommandSent>,
+    /// The engine that is taking it out now.
+    #[serde(skip)]
     pub(crate) asked: Option<EngineGeneration>,
+    #[serde(skip)]
     failures: u32,
+    #[serde(skip)]
     pub(crate) retry_at_ms: Option<u64>,
 }
 
 impl Left {
-    /// `messages`, which no engine was asked for since the account changed.
-    pub(crate) fn of(messages: BTreeSet<MessageId>) -> Self {
-        Self { messages, ..Self::default() }
+    /// The same as if no engine had been asked for it.
+    pub(crate) fn unasked(&self) -> Self {
+        let Self { messages, made, commands, .. } = self.clone();
+        Self { messages, made, commands, ..Self::default() }
     }
 
-    /// None starts for them: whatever is to go to `chat` has one start, and nothing carries them out before that. What is
+    pub(crate) fn commands_mut(&mut self) -> impl Iterator<Item = &mut CommandSent> {
+        self.commands.values_mut()
+    }
+
+    pub(crate) fn goes_on_with(&mut self, earlier: Self) {
+        self.messages.extend(earlier.messages);
+        self.made.extend(earlier.made);
+        self.commands.extend(earlier.commands);
+    }
+
+    /// None starts for it: whatever is to go to `chat` has one start, and nothing carries it out before that. What is
     /// still being handed over ends first.
     pub(crate) fn step(
         &self,
@@ -37,7 +61,8 @@ impl Left {
         world: &OutgoingWorld<'_>,
     ) -> Option<OutgoingStep> {
         let is_due = self.asked.is_none() && self.retry_at_ms.is_none_or(|due| due <= world.now_ms);
-        let is_out = !self.messages.iter().any(|id| records.get(id).is_some_and(OutgoingRecord::is_being_sent));
+        let is_out =
+            !records.values().any(|rec| rec.submission.session_id.as_ref() == Some(chat) && rec.is_being_sent());
         let engine = world.current_engine.filter(|_| is_due && is_out)?.generation;
         Some(OutgoingStep::TakeOut { chat: chat.clone(), engine })
     }
@@ -51,39 +76,52 @@ impl Left {
     }
 }
 
-/// What became of the messages that were to be [taken out](take_out).
+/// What became of what was to be [taken out](take_out). The default is that of an engine that did not say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakenOut {
-    /// The engine was at them before: they are in the chat.
+    /// The engine was at these messages before: they are in the chat.
     pub arrived: Vec<MessageId>,
-    /// No engine has them.
+    /// No engine has these.
     pub gone: Vec<MessageId>,
+    /// What commands made and waited there, by the names the engine gave it.
+    pub made: Vec<MessageId>,
+    /// Nothing of it can be there any more.
+    pub is_all: bool,
 }
 
-/// Has the engine let go of those of `messages` that wait in its queue for `chat`. `None` while one may be there still, or
-/// it does not say.
+/// Has the engine let go of whatever waits in its queue for `chat`: `messages`, and what it named itself. Nobody has sent
+/// anything there since.
 pub fn take_out(
     prompts: &dyn PromptReconcilePort,
     control: &dyn EngineControlPort,
     chat: &SessionId,
     messages: &BTreeSet<MessageId>,
-) -> Option<TakenOut> {
-    let mut taken = TakenOut::default();
+) -> TakenOut {
+    let lets_go = |id: &MessageId| {
+        let place = prompts.probe_queued(chat, id);
+        let Some(item) = InboxItemId::new(id.as_str()).ok().filter(|_| place == QueuedProbe::StillQueued) else {
+            return place;
+        };
+        // Where it is then says more than the answer.
+        control.control(&EngineControl::CancelQueued { session: chat.clone(), item }).ok();
+        prompts.probe_queued(chat, id)
+    };
+    let waits = prompts.made_in_queue(chat);
+    let mut taken = TakenOut { is_all: waits.is_some(), ..TakenOut::default() };
+    let (made, summaries): (Vec<_>, Vec<_>) = waits.unwrap_or_default().into_iter().partition(|(_, is_made)| *is_made);
+    taken.made = made.into_iter().map(|(id, _)| id).collect();
+    let messages: BTreeSet<_> = messages.iter().chain(&taken.made).cloned().collect();
     for id in messages {
-        let mut place = prompts.probe_queued(chat, id);
-        if place == QueuedProbe::StillQueued {
-            let item = InboxItemId::new(id.as_str()).ok()?;
-            // Where it is then says more than the answer.
-            control.control(&EngineControl::CancelQueued { session: chat.clone(), item }).ok();
-            place = prompts.probe_queued(chat, id);
-        }
-        match place {
-            QueuedProbe::Delivered => taken.arrived.push(id.clone()),
-            QueuedProbe::Absent => taken.gone.push(id.clone()),
-            QueuedProbe::StillQueued | QueuedProbe::StillUnknown => return None,
+        match lets_go(&id) {
+            QueuedProbe::Delivered => taken.arrived.push(id),
+            QueuedProbe::Absent => taken.gone.push(id),
+            QueuedProbe::StillQueued | QueuedProbe::StillUnknown => taken.is_all = false,
         }
     }
-    Some(taken)
+    for (id, _) in summaries {
+        taken.is_all &= matches!(lets_go(&id), QueuedProbe::Absent | QueuedProbe::Delivered);
+    }
+    taken
 }
 
 impl Snapshot {
@@ -92,13 +130,20 @@ impl Snapshot {
         !self.outgoing.is_empty() || !self.engines.left.is_empty()
     }
 
-    /// What is to be [taken out](take_out) of the queue of `chat`.
+    /// What is to be [taken out](take_out) of the queue of `chat` by its name.
     pub fn left_in(&self, chat: &SessionId) -> BTreeSet<MessageId> {
         self.engines.left.get(chat).map(|left| left.messages.clone()).unwrap_or_default()
     }
 
-    /// Everything an engine may have is left there: what it took, what nobody knows the outcome of, and what a later
-    /// message or a draft says of such a one. A command goes by no id.
+    /// Nothing waits in `chat` once it is at rest, so what the commands there said is asked for no more.
+    pub(crate) fn forgets_what_was_carried_out(&mut self, chat: &SessionId) {
+        if self.timelines.get(chat).is_some_and(|timeline| !timeline.may_wait()) {
+            self.commands.values_mut().filter(|of| &of.chat == chat).for_each(|of| of.said = None);
+        }
+    }
+
+    /// Everything an engine may have is left there: what it took, what nobody knows the outcome of, what a later message
+    /// or a draft says of such a one, and what else can wait in a chat, by a name nobody here knows.
     fn leaves_what_an_engine_may_have(&mut self) {
         let may_be_there = |rec: &&OutgoingRecord| {
             let had_one = matches!(rec.place, OutgoingPlace::Here { prior_engine: Some(_) });
@@ -111,15 +156,28 @@ impl Snapshot {
         let said = said.chain(self.submissions.values().flat_map(|sent| &sent.unclear));
         let sent = sent.chain(said.map(|earlier| &earlier.submission)).chain(self.unsent.unknown_in_drafts());
         let is_over = |id: &MessageId| self.is_admitted(id) && !self.outgoing.contains_key(id);
+        // Whatever was asked for it is an engine of the account before.
         let mut left: BTreeMap<_, _> =
-            self.engines.left.iter().map(|(chat, had)| (chat, had.messages.clone())).collect();
-        for sent in sent.filter(|sent| !self.commands.contains_key(&sent.message_id) && !is_over(&sent.message_id)) {
-            if let Some(chat) = &sent.session_id {
-                left.entry(chat).or_default().insert(sent.message_id.clone());
+            self.engines.left.iter().map(|(chat, had)| (chat.clone(), had.unasked())).collect();
+        let at_work = self.timelines.iter().filter(|(_, timeline)| timeline.may_wait()).map(|(chat, _)| chat);
+        let asked = self.commands.values().filter(|command| command.said.is_some()).map(|command| &command.chat);
+        for chat in at_work.chain(asked) {
+            left.entry(chat.clone()).or_default();
+        }
+        for sent in sent.filter(|sent| !is_over(&sent.message_id)) {
+            let Some(chat) = &sent.session_id else { continue };
+            let of_chat = left.entry(chat.clone()).or_default();
+            if !self.commands.contains_key(&sent.message_id) {
+                of_chat.messages.insert(sent.message_id.clone());
             }
         }
-        // Whatever was asked for them is an engine of the account before.
-        self.engines.left = left.into_iter().map(|(chat, messages)| (chat.clone(), Left::of(messages))).collect();
+        for (id, command) in self.commands.iter_mut().filter(|(_, command)| command.may_run) {
+            if let Some(left) = left.get_mut(&command.chat) {
+                left.commands.insert(id.clone(), command.clone());
+            }
+            command.said = None;
+        }
+        self.engines.left = left;
     }
 }
 
@@ -149,18 +207,30 @@ impl SessionService {
         &mut self,
         chat: &SessionId,
         engine: EngineGeneration,
-        taken: Option<TakenOut>,
+        taken: TakenOut,
         now_ms: u64,
     ) {
         let left = &mut self.snapshot.engines.left;
         let Some(of_chat) = left.get_mut(chat).filter(|left| left.asked == Some(engine)) else { return };
+        let TakenOut { arrived, gone, made, is_all } = taken;
         of_chat.asked = None;
-        let Some(TakenOut { arrived, gone }) = taken else {
+        of_chat.messages.extend(made.iter().cloned());
+        of_chat.made.extend(made);
+        of_chat.messages.retain(|id| !arrived.contains(id) && !gone.contains(id));
+        // What was not in the chat before a command, and was before the next one, is of that command.
+        let of_command = |id: &MessageId| {
+            let before = of_chat.commands.iter().filter(|(_, command)| !command.sent.had(id.as_str()));
+            before.max_by_key(|(_, command)| command.pressed).map(|(command, _)| command.clone())
+        };
+        let back: Vec<_> = gone.iter().filter(|id| of_chat.made.contains(*id)).filter_map(of_command).collect();
+        let mut back: Vec<_> = back.iter().filter_map(|id| of_chat.commands.get_mut(id)?.said.take()).collect();
+        back.sort_by_key(|said| said.pressed);
+        if is_all {
+            left.remove(chat);
+        } else {
             of_chat.failures = of_chat.failures.saturating_add(1);
             of_chat.retry_at_ms = Some(now_ms.saturating_add(backoff_ms(of_chat.failures)));
-            return;
-        };
-        left.remove(chat);
+        }
         for id in &arrived {
             self.settle_seen(id);
             self.settle_outgoing_delivered(id);
@@ -176,6 +246,15 @@ impl SessionService {
             self.release_unused_latest(id);
         }
         self.snapshot.unsent.are_known_to_be_nowhere(&gone);
+        for said in back {
+            let place = OutgoingPlace::Here { prior_engine: None };
+            let rec = OutgoingRecord { place, from_restart: false, is_unclear: false, ..said.into_record() };
+            let id = rec.submission.message_id.clone();
+            self.snapshot.commands.remove(&id);
+            self.returned_queued.push(rec.key.clone());
+            self.snapshot.outgoing.insert(id.clone(), rec);
+            self.finish_outgoing_return_to_draft(&id);
+        }
         self.keep_drafts();
     }
 }

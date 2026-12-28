@@ -1,12 +1,16 @@
 //! What an account sent that is not here any more is in its chat to be sent, and out of the engine's queue before
 //! anything else goes there.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::PromptDelivery;
 
 use super::*;
+use crate::composer::SentCommand;
 use crate::outgoing::{LiveEngine, OutgoingWorld, StepOutcome, plan_outgoing_steps};
+use crate::service::PromptReceipt;
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use crate::{Command, EngineControl, OutgoingStep, QueuedPrompt, SessionService, TakenOut, UnsentTexts};
 
@@ -58,14 +62,21 @@ fn take_out(chat: &DraftKey, engine: EngineGeneration) -> OutgoingStep {
 }
 
 /// `engine` was asked for what is left in `chat`, and `taken` became of it.
-fn is_asked(sessions: &mut SessionService, chat: &DraftKey, engine: EngineGeneration, taken: Option<TakenOut>) {
+fn is_asked(sessions: &mut SessionService, chat: &DraftKey, engine: EngineGeneration, taken: TakenOut) {
     let chat = chat.session.clone().unwrap();
     sessions.begin_outgoing_step(&OutgoingStep::TakeOut { chat: chat.clone(), engine });
     sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
 }
 
-fn gone(id: &MessageId) -> Option<TakenOut> {
-    Some(TakenOut { gone: vec![id.clone()], ..TakenOut::default() })
+fn gone(id: &MessageId) -> TakenOut {
+    TakenOut { gone: vec![id.clone()], is_all: true, ..TakenOut::default() }
+}
+
+/// The chat `ses_1` as the engine has it.
+fn history(generation: EngineGeneration, execution: HistoryExecution, inbox: Vec<QueuedPrompt>) -> HistorySnapshot {
+    let (seq, messages) = (EventSeq::new(1), Vec::new());
+    let (checkpoint, last_agent, last_model) = (None, None, None);
+    HistorySnapshot { generation, seq, messages, execution, inbox, checkpoint, last_agent, last_model }
 }
 
 /// Everything is in its own chat again at once. What is pressed there then, a message or a summary, waits until the
@@ -81,23 +92,13 @@ fn nothing_goes_to_a_chat_before_what_another_account_left_there_is_out() {
 
     let item = InboxItemId::new(sent[0].as_str()).unwrap();
     let inbox = vec![QueuedPrompt { id: item, text: String::from("one"), delivery: PromptDelivery::Queue }];
-    let history = HistorySnapshot {
-        generation: B,
-        seq: EventSeq::new(1),
-        messages: Vec::new(),
-        execution: HistoryExecution::Idle,
-        inbox,
-        checkpoint: None,
-        last_agent: None,
-        last_model: None,
-    };
-    sessions.apply_history(session("ses_1"), history).unwrap();
+    sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, inbox)).unwrap();
     assert!(sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue().is_empty());
 
     let mine = sends(&mut sessions, &ids, &chats[0], "mine");
     let summary = EngineControl::Compact { session: session("ses_2"), directory: dir(), tier: None };
     assert!(sessions.turn_asked(None, &summary));
-    is_asked(&mut sessions, &chats[1], B, None);
+    is_asked(&mut sessions, &chats[1], B, TakenOut::default());
     assert_eq!(next(&sessions, B, 0), [take_out(&chats[0], B)], "the other one is asked for later once more");
     assert_eq!(sessions.next_turn(), None);
     is_asked(&mut sessions, &chats[0], B, gone(&sent[0]));
@@ -123,13 +124,14 @@ fn what_another_account_left_is_there_until_the_engine_that_runs_says_so() {
     assert_eq!(next(&sessions, C, 0), chats.each_ref().map(|chat| take_out(chat, C)));
 
     // Nobody can say it: the user has it looked up, or the time for that comes.
-    is_asked(&mut sessions, &chats[0], C, None);
+    is_asked(&mut sessions, &chats[0], C, TakenOut::default());
     let unknown = sessions.settle_reconcile_probe(&sent[0], ReconcileOutcome::Absent);
     assert_eq!(unknown, Ok(ReconcileOutcome::StillUnknown));
     assert_eq!(next(&sessions, C, 0), [take_out(&chats[1], C)]);
     assert!(next(&sessions, C, u64::MAX).contains(&take_out(&chats[0], C)));
 
-    is_asked(&mut sessions, &chats[0], C, Some(TakenOut { arrived: vec![sent[0].clone()], gone: Vec::new() }));
+    let arrived = TakenOut { arrived: vec![sent[0].clone()], is_all: true, ..TakenOut::default() };
+    is_asked(&mut sessions, &chats[0], C, arrived);
     is_asked(&mut sessions, &chats[1], C, gone(&sent[1]));
     assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), ["", "two"]);
     assert!(!sessions.snapshot().has_a_next_step());
@@ -152,4 +154,66 @@ fn what_another_account_left_is_taken_out_by_the_next_run() {
     assert_eq!(next(&sessions, A, 0), chats.each_ref().map(|chat| take_out(chat, A)));
     is_asked(&mut sessions, &chats[0], A, gone(&sent[0]));
     assert_eq!(next(&sessions, A, 0), [take_out(&chats[1], A), OutgoingStep::Save { id: again, for_engine: Some(A) }]);
+}
+
+/// The engine names what a command makes, and that says nothing of what the user wrote. The first of three commands runs
+/// as the account changes and the others wait: those are in the input again, as they were written, once the engine has
+/// let go of what they made. The application is over before the change, after it or between two answers of the
+/// engine, or not at all. A chat at rest has nothing.
+#[test]
+fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
+    let made = ["msg_a", "msg_b", "msg_c"].map(|id| MessageId::new(id).unwrap());
+    for quits_at in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+        let may_quit = |sessions: &mut SessionService, at: usize| {
+            if quits_at == Some(at) {
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+                *sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+            }
+        };
+        for (at, text) in ["/init now", "/init mind the tests", "/review"].into_iter().enumerate() {
+            let id = sends(&mut sessions, &ids, &chat, text);
+            sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: A });
+            let messages = made[..at].iter().map(|id| id.as_str().to_owned()).collect();
+            let command = Some(SentCommand { name: String::from("init"), messages, ..SentCommand::default() });
+            let receipt = PromptReceipt { command, ..PromptAdmission::Admitted.into() };
+            sessions.settle_prompt_submission(&id, receipt).unwrap();
+        }
+        let works = HistoryExecution::Running { turn_id: None };
+        sessions.apply_history(session("ses_1"), history(A, works, Vec::new())).unwrap();
+        assert!(!sessions.snapshot().has_a_next_step());
+        may_quit(&mut sessions, 0);
+        sessions.apply(Command::AccountChanged).unwrap();
+        may_quit(&mut sessions, 1);
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(shown(&sessions, &chat), "", "one of them runs, and nobody knows yet which");
+        let taken = TakenOut { made: made[1..].to_vec(), gone: vec![made[2].clone()], ..TakenOut::default() };
+        is_asked(&mut sessions, &chat, B, taken);
+        assert_eq!(shown(&sessions, &chat), "/review", "{quits_at:?}");
+        may_quit(&mut sessions, 2);
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), BTreeSet::from([made[1].clone()]));
+        is_asked(&mut sessions, &chat, B, gone(&made[1]));
+        may_quit(&mut sessions, 3);
+        assert!(!sessions.snapshot().has_a_next_step());
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        let mut back = vec![shown(&sessions, &chat)];
+        back.extend(sessions.snapshot().set_aside(&chat).iter().map(|aside| aside.said.text.clone()));
+        back.sort();
+        assert_eq!(back, ["/init mind the tests", "/review"], "{quits_at:?}");
+    }
+}
+
+/// Nothing waits in a chat that is at rest, whatever commands it had, so another account finds nothing to ask for there.
+#[test]
+fn a_command_that_was_carried_out_is_not_left_by_anybody() {
+    let (mut sessions, ids, chat) = (SessionService::new(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    let id = sends(&mut sessions, &ids, &chat, "/init now");
+    sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: A });
+    let command = Some(SentCommand { name: String::from("init"), ..SentCommand::default() });
+    let receipt = PromptReceipt { command, ..PromptAdmission::Admitted.into() };
+    sessions.settle_prompt_submission(&id, receipt).unwrap();
+    sessions.apply_history(session("ses_1"), history(A, HistoryExecution::Idle, Vec::new())).unwrap();
+    sessions.apply(Command::AccountChanged).unwrap();
+    assert!(!sessions.snapshot().has_a_next_step());
 }

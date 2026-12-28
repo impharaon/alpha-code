@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
+use crate::left_by_another::Left;
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::service::PreparedPrompt;
@@ -503,7 +504,7 @@ pub struct UnsentTexts {
     last: BTreeMap<SessionId, LastPress>,
     models: BTreeMap<SessionId, (Press, LastModel)>,
     /// What another account left in the queues of the engines, by its chat.
-    left: BTreeMap<SessionId, BTreeSet<MessageId>>,
+    left: BTreeMap<SessionId, Left>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -528,7 +529,7 @@ struct Document {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     models: BTreeMap<SessionId, (Press, LastModel)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    left: BTreeMap<SessionId, BTreeSet<MessageId>>,
+    left: BTreeMap<SessionId, Left>,
 }
 
 impl UnsentTexts {
@@ -877,7 +878,7 @@ impl Snapshot {
             !kept.written.is_choice()
         });
         (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
-        let left = self.engines.left.iter().map(|(chat, left)| (chat.clone(), left.messages.clone()));
+        let left = self.engines.left.iter().map(|(chat, left)| (chat.clone(), left.unasked()));
         self.unsent.left = left.collect();
         // A command is known for as long as something of it is: it may still make something, or it did.
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
@@ -892,8 +893,10 @@ impl Snapshot {
         let mut goes_on = std::mem::take(&mut self.goes_on);
         goes_on.retain(|id, _| is_there(id) || is_last(id));
         let mut commands = std::mem::take(&mut self.commands);
-        commands.retain(|id, _| is_there(id) || self.is_admitted(id));
-        let is_open = |(id, of): &(&MessageId, &CommandSent)| !self.is_admitted(id) && !self.is_gone(&of.chat);
+        commands.retain(|id, of| is_there(id) || self.is_admitted(id) || of.said.is_some());
+        let is_open = |(id, of): &(&MessageId, &CommandSent)| {
+            (!self.is_admitted(id) || of.said.is_some()) && !self.is_gone(&of.chat)
+        };
         self.unsent.commands = commands.iter().filter(is_open).map(|(id, of)| (id.clone(), of.clone())).collect();
         self.commands = commands;
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear);
@@ -1332,13 +1335,10 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, .. } = texts;
-        for (chat, messages) in left {
-            self.snapshot.engines.left.entry(chat).or_default().messages.extend(messages);
-        }
+        let UnsentTexts { pressed, drafts, writing, outgoing, mut commands, goes_on, last, models, mut left, .. } =
+            texts;
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
-        self.snapshot.commands.extend(commands);
         self.snapshot.goes_on.extend(goes_on);
         for (chat, model) in models {
             self.snapshot.last_models.entry(chat).or_insert(model);
@@ -1363,6 +1363,12 @@ impl SessionService {
             key.window = *windows.entry(key.window).or_insert(next);
             self.closed.insert(key.window);
         };
+        let went = commands.values_mut().chain(left.values_mut().flat_map(Left::commands_mut));
+        went.filter_map(|of| of.said.as_mut()).for_each(|said| closed(&mut said.key));
+        self.snapshot.commands.extend(commands);
+        for (chat, left) in left {
+            self.snapshot.engines.left.entry(chat).or_default().goes_on_with(left);
+        }
         let (mut unknown, mut refused, mut not_begun) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);

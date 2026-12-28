@@ -360,6 +360,9 @@ pub(crate) struct CommandSent {
     pub(crate) sent: SentCommand,
     /// It was written down to go out, so an engine may be at it. Before that its chat was only looked at.
     pub(crate) may_run: bool,
+    /// What the user sent, from when an engine has it until nothing waits in its chat: what waits there does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) said: Option<Box<unsent::PersistedOutgoing>>,
 }
 
 /// The last message of a chat the engine got, or that is no message any more, and the tier the user sent it in, or one
@@ -1155,6 +1158,11 @@ pub trait PromptReconcilePort: Send + Sync {
             ReconcileOutcome::Accepted => QueuedProbe::Delivered,
             ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
         }
+    }
+    /// What waits in the queue of `session` by a name the engine gave it, and whether a command made it: else it is a
+    /// request to sum the chat up. `None` when the engine does not say.
+    fn made_in_queue(&self, _session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
+        Some(Vec::new())
     }
     /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
     fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

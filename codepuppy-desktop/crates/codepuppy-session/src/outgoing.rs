@@ -26,6 +26,7 @@ use crate::left_by_another::{Left, TakenOut};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::prompt::{FileVersion, PromptOrigin, agent_of_tier, same_revision};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
+use crate::unsent::PersistedOutgoing;
 use crate::{
     Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, LastPress, Press, SessionEffect,
     Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -254,7 +255,7 @@ impl Engines {
         self.ended_by_itself |= since.ended_by_itself && self.newest == since.newest;
         self.revoked.extend(since.revoked);
         for (chat, left) in since.left {
-            self.left.entry(chat).or_default().messages.extend(left.messages);
+            self.left.entry(chat).or_default().goes_on_with(left);
         }
     }
 }
@@ -304,7 +305,7 @@ pub enum PrepareDecision {
 pub enum StepOutcome {
     Withdrawn { id: MessageId, engine: EngineGeneration, result: Result<(), ControlFailure> },
     Asked { id: MessageId, engine: EngineGeneration, probe: QueuedProbe, fence_revoked: bool },
-    TakenOut { chat: SessionId, engine: EngineGeneration, taken: Option<TakenOut> },
+    TakenOut { chat: SessionId, engine: EngineGeneration, taken: TakenOut },
 }
 
 impl StepOutcome {
@@ -1876,7 +1877,11 @@ impl SessionService {
                         .is_some_and(|t| t.message(id).is_some());
                 let mut release_key = None;
                 if already_delivered {
-                    release_key = self.snapshot.outgoing.remove(id).map(|rec| rec.key);
+                    let rec = self.snapshot.outgoing.remove(id);
+                    if let Some((command, rec)) = self.snapshot.commands.get_mut(id).zip(rec.as_ref()) {
+                        command.said = Some(Box::new(PersistedOutgoing::from_record(rec)));
+                    }
+                    release_key = rec.map(|rec| rec.key);
                 } else if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     if matches!(rec.active_step, Some(ActiveStep::Send { .. })) {
                         rec.active_step = None;
@@ -2036,7 +2041,7 @@ impl SessionService {
                 let others = others.map(|(id, other)| (id, other.as_named())).collect();
                 if let (Some(chat), pressed) = of {
                     let sent = SentCommand { others, ..command };
-                    let of = CommandSent { chat, pressed, sent, may_run: false };
+                    let of = CommandSent { chat, pressed, sent, may_run: false, said: None };
                     self.snapshot.commands.insert(id.clone(), of);
                 }
             }

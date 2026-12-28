@@ -655,6 +655,23 @@ impl PromptReconcilePort for EngineConnectionHandle {
         }
     }
 
+    fn made_in_queue(&self, session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
+        let waits = match read_inbox(self, session) {
+            Err(EngineReadError::SessionNotFound) => Vec::new(),
+            waits => waits.ok()?,
+        };
+        let made = waits.iter().filter_map(|item| {
+            let is_of_command = match text(item, "type")? {
+                "user" => true,
+                "compaction" => false,
+                _ => return None,
+            };
+            let id = text(item, "id").filter(|id| !TimestampedIdMint::is_formed_here(id))?;
+            Some((MessageId::new(id).ok()?, is_of_command))
+        });
+        Some(made.collect())
+    }
+
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
         let ids = |entries: Vec<Value>| -> BTreeSet<String> {
             entries.iter().filter_map(|entry| text(entry, "id").map(str::to_owned)).collect()

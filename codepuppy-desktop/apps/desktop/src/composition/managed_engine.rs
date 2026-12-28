@@ -2385,6 +2385,10 @@ impl PromptReconcilePort for WatchedPrompts {
         self.connection.probe_queued(session, message)
     }
 
+    fn made_in_queue(&self, session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
+        self.connection.made_in_queue(session)
+    }
+
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
         self.connection.before_command(submission, name)
     }

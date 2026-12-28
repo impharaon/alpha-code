@@ -58,8 +58,8 @@ use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::SavedAt;
 use codepuppy_platform::SystemHttpClient;
 use codepuppy_platform::proxy::DirectDialer;
-use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
+use codepuppy_session::{EngineControl, LastAgent};
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime, Tx};
@@ -2954,4 +2954,47 @@ fn what_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other_one() {
     assert!(last.0 == b && last.1.contains("second of a") && last.1.contains("report.md"), "{last:?}");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
+}
+
+/// The same for a command and for a request to sum the chat up, which wait by names of the engine's own: the words of the
+/// command are in the input again as they were typed, and neither is carried out for whoever signed in, also when the
+/// application was started again before that.
+#[test]
+fn a_command_that_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other_one() {
+    for is_started_again in [false, true] {
+        let machine = machine(&format!("chat-other-account-command-{is_started_again}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        machine.gateway.says_next_of("ready too", 40_000);
+        run.send("ready", SEND);
+        run.ends_with("ready too");
+        run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some());
+        let held = run.is_answered("first of a", "begun");
+        let (host, session) = (run.host.clone(), run.session());
+        fill(&mut run.rt, COMPOSER, "/init mind the tests");
+        key(&mut run.rt, Key::Enter, Mods::NONE);
+        run.wait("the command", |rt| waiting(rt).len() == 1 && value(rt, COMPOSER).is_empty());
+        press(&mut run.rt, CONTEXT_BUTTON);
+        press(&mut run.rt, COMPACT);
+        run.wait("the request", |_| {
+            host.engine_controls().iter().any(|asked| matches!(asked, (EngineControl::Compact { .. }, Ok(()))))
+        });
+        drop(host);
+        if is_started_again {
+            run.quits();
+            run = Run::starts_again(&machine, &session);
+            run.wait("the command", |rt| waiting(rt).len() == 1);
+        }
+        go(&mut run.rt, Surface::Account);
+        sign_in(&machine.world, &mut run.rt, OTHER_ACCOUNT, "acct_b");
+        go(&mut run.rt, Surface::Conversation);
+        drop(held);
+        run.wait("what waited", |rt| value(rt, COMPOSER) == "/init mind the tests" && waiting(rt).is_empty());
+        empty(&mut run.rt, COMPOSER);
+        run.asks("mine, says b", "to b");
+        let of_b = |call: &ModelCall| call.bearer.as_deref().map(subject_of).as_deref() == Some("acct_b");
+        let of_b: Vec<_> = machine.gateway.turns().into_iter().filter(of_b).map(|call| call.turn_users()).collect();
+        assert_eq!(of_b, [["mine, says b"]]);
+        run.quits();
+    }
 }

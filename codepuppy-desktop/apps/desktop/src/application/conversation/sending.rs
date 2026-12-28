@@ -13,7 +13,7 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
+    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord, TakenOut,
     plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
 };
 
@@ -541,15 +541,15 @@ impl HostCore {
                 let is_done = move |taken| StepOutcome::TakenOut { chat: of.clone(), engine: g, taken };
                 let Some(l) = self.server.engine().cloned() else {
                     let ports = self.server.prompts().zip(self.server.control());
-                    let taken = ports.and_then(|(p, c)| take_out(p.as_ref(), c.as_ref(), chat, &left));
-                    self.conversation.session.settle_step_outcome(is_done(taken), now_ms);
+                    let taken = ports.map(|(p, c)| take_out(p.as_ref(), c.as_ref(), chat, &left));
+                    self.conversation.session.settle_step_outcome(is_done(taken.unwrap_or_default()), now_ms);
                     return true;
                 };
                 let chat = chat.clone();
-                self.run_step_job(LaneName::Control, None, now_ms, is_done(None), move || {
+                self.run_step_job(LaneName::Control, None, now_ms, is_done(TakenOut::default()), move || {
                     let taken =
                         l.ask_on(g, |engine| take_out(engine.prompts.as_ref(), engine.control.as_ref(), &chat, &left));
-                    is_done(taken.flatten())
+                    is_done(taken.unwrap_or_default())
                 });
                 false
             }

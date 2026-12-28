@@ -43,7 +43,7 @@ use codepuppy_account::{
     AccessToken, AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource,
     EnvironmentTier, EnvironmentsV1, IssuedCredentials, PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides,
     RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RouteMode, SealError, ServiceAt, SignInGrant,
-    WalletSession,
+    StoredKeys, WalletSession,
 };
 use codepuppy_automation::{
     AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, RunPhase, ScheduleSpec, TurnOutcome,
@@ -1459,6 +1459,67 @@ fn who_signed_out_is_not_signed_in_again_by_a_start_that_cannot_read_that() {
     assert!(!stored.exists(), "it is known to be over, so it is gone");
 }
 
+/// The stored sign-in cannot be read as the application starts, and the user clears the credentials. The file stays where
+/// it is: nothing can be removed there, or the application ended before that. Once all of it can be read again nobody is
+/// signed in by it, however many sign-ins there were before it, and be it that what says so can be read last. Whoever
+/// signs in after the clear stays signed in.
+#[cfg(unix)]
+#[test]
+fn a_sign_in_that_was_cleared_unread_is_over_and_a_later_one_is_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |path: &std::path::Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let is_in = |rt: &Runtime<WindowShell>| host_of(rt).account_snapshot().unwrap().auth_state;
+    let mut seen = Vec::new();
+    // Only the file is closed, or nobody can even see it.
+    for folder_is in [0o500, 0o000] {
+        let root = TempRoot::new("w1-cleared-unread", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let stored = composition.layout.path(LayoutKey::Auth).to_path_buf();
+        let note = composition.layout.path(LayoutKey::State).join("signed-out.json");
+        let start = || {
+            let host = connected(&composition, &Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+            let rt = runtime(host.open_window(Surface::Account), false);
+            host.poll_background();
+            host.flush_background();
+            rt
+        };
+        let website = Arc::new(Website::default());
+        let mut rt = signed_in(&composition, &website, false);
+        for _ in 0..2 {
+            let epoch = host_of(&rt).account_snapshot().unwrap().epoch;
+            let sign_out = feature_account::FeatureAction::SignOut { epoch };
+            host_of(&rt).account_action(rt.state.window(), sign_out).unwrap();
+            refresh(&mut rt);
+            website.browser.will_grant(grant("a", Edition::Cn, None));
+            browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code-again");
+        }
+        drop(rt);
+
+        allow(&stored, 0o000);
+        allow(stored.parent().unwrap(), folder_is);
+        let rt = start();
+        host_of(&rt).clear_as_asked(rt.state.window(), ClearLevel::Credentials).unwrap();
+        production::poll_until(host_of(&rt), "the clear", |host| {
+            matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+        drop(rt);
+        allow(stored.parent().unwrap(), 0o700);
+        allow(&stored, 0o600);
+
+        allow(&note, 0o000);
+        let unsaid = is_in(&start());
+        allow(&note, 0o600);
+        let said = (is_in(&start()), stored.exists());
+        let later = (said.0 == AuthState::SignedOut).then(|| {
+            drop(signed_in(&composition, &Arc::new(Website::default()), false));
+            is_in(&start())
+        });
+        seen.push((unsaid, said, later));
+    }
+    let right = (AuthState::SignedOut, (AuthState::SignedOut, false), Some(AuthState::SignedIn));
+    assert_eq!(seen, [right, right]);
+}
+
 /// The same with everything cleared: what says that the sign-in is over goes no sooner than the sign-in, so the
 /// application may end wherever the clear is.
 #[cfg(unix)]
@@ -1823,12 +1884,13 @@ impl CredentialSealer for OpensAllBut {
 }
 
 /// The stored keys could not be opened as the user replaced one of them and removed another, and at the next start only
-/// what was written then cannot be. Whichever is opened first, and wherever the making of one table of both broke off:
-/// the key that was saved later is right, and the one that was removed stays so.
+/// what was written then cannot be. Models are called with neither of the two any more, and with every other one still.
+/// Whichever is opened first, and wherever the making of one table of both broke off: the key that was saved later is
+/// right, and the one that was removed stays so.
 #[test]
 fn a_key_that_was_replaced_or_removed_does_not_come_back_from_an_older_table() {
     let (older, later) = (("deepseek", "sk-w1-older"), ("deepseek", "sk-w1-later"));
-    let (gone, last) = (("zhipuai", "sk-w1-gone"), ("minimax", "sk-w1-last"));
+    let (gone, kept, last) = (("zhipuai", "sk-w1-gone"), ("moonshotai", "sk-w1-kept"), ("minimax", "sk-w1-last"));
     let root = TempRoot::new("w1-byok-two-tables", BuildChannel::Dev);
     let table = sealed_composition(&root).layout.path(LayoutKey::ByokKeys).to_path_buf();
     let sealer = Arc::new(OpensAllBut::default());
@@ -1844,7 +1906,7 @@ fn a_key_that_was_replaced_or_removed_does_not_come_back_from_an_older_table() {
         link.save_byok_key(provider(id), secret(key)).unwrap();
     };
     let (link, host) = start(&[]);
-    [older, gone].into_iter().for_each(|key| save(&link, key));
+    [older, gone, kept].into_iter().for_each(|key| save(&link, key));
     drop(host);
 
     let (link, host) = start(&[older.1]);
@@ -1854,7 +1916,8 @@ fn a_key_that_was_replaced_or_removed_does_not_come_back_from_an_older_table() {
     drop(host);
 
     let (link, host) = start(&[later.1]);
-    assert_eq!(given(&link, &host), keys(&[older, gone]), "nobody can say better");
+    let mut called_with = vec![given(&link, &host)];
+    assert_eq!(link.byok_status().stored, StoredKeys::PartlyRead, "the page says of the others that it cannot tell");
     let tables: Vec<(std::path::PathBuf, Vec<u8>)> = fs::read_dir(table.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1863,13 +1926,18 @@ fn a_key_that_was_replaced_or_removed_does_not_come_back_from_an_older_table() {
         .collect();
     sealer.0.lock().unwrap().clear();
     save(&link, last);
-    assert_eq!(given(&link, &host), keys(&[later, last]));
+    called_with.push(given(&link, &host));
+    link.remove_byok_key(provider(kept.0)).unwrap();
     drop(host);
-    // As if the application had ended before the others were gone.
-    let gone = tables.iter().filter(|(path, _)| !path.exists());
-    assert!(gone.map(|(path, bytes)| fs::write(path, bytes).unwrap()).count() > 0);
-    let (link, host) = start(&[]);
-    assert_eq!(given(&link, &host), keys(&[later, last]));
+    // As if the application had ended before the others were gone: the one that has it all is right, opened or not.
+    let older_ones = tables.iter().filter(|(path, _)| !path.exists());
+    assert!(older_ones.map(|(path, bytes)| fs::write(path, bytes).unwrap()).count() > 0);
+    for closed in [&[last.1][..], &[]] {
+        let (link, host) = start(closed);
+        called_with.push(given(&link, &host));
+    }
+    let right = [&[kept][..], &[later, last, kept], &[], &[later, last]];
+    assert_eq!(called_with, right.map(keys));
 }
 
 /// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would

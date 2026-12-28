@@ -69,9 +69,10 @@ pub struct StoredAuth {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestoredAccount {
     pub auth: Option<StoredAuth>,
-    /// A stored sign-in of an epoch before this one is over ([`crate::Ports::note_sign_in_over`]).
+    /// Which epoch the next sign-in was to get at the least, as one was noted to be over
+    /// ([`crate::Ports::note_sign_in_over`]).
     pub over_before: Option<AccountEpoch>,
-    /// Whether the stored `auth` file itself was already present on disk when the sign-in was noted over.
+    /// Whether the stored sign-in is the one that was noted to be over.
     pub auth_is_over: bool,
     pub pending_sign_in: Option<PkceChallengeState>,
     pub byok: ByokKeyTable,
@@ -661,12 +662,12 @@ impl AccountService {
             let is_read = auth.is_some() || auth_is_over;
             let (before, told) = (state.epoch, state.restored_epoch);
             if let Some(over) = over_before {
-                // Whoever signs in from here on is none the note is about, should it stay.
+                // Whoever signs in from here on gets a later one than whoever that note is about had.
                 state.epoch = state.epoch.max(over);
             }
             match auth {
                 // The user signed out of or cleared it, and it could not be removed then.
-                Some(stored) if auth_is_over || over_before.is_some_and(|over| stored.epoch < over) => {
+                Some(stored) if auth_is_over => {
                     state.epoch = state.epoch.max(stored.epoch.next());
                     state.left = Some(SignInLeft::Noted);
                 }

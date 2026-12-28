@@ -11,7 +11,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_contracts::storage::{Confidentiality, StorageFailure, Unread};
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
@@ -803,16 +803,15 @@ std::thread_local! {
 #[test]
 fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can() {
     let [first, second, third] = ["deepseek", "minimax", "zhipuai"].map(|id| ProviderId::new(id).unwrap());
-    // What the store has in its table `number`.
-    let table = |number: u32, keys: &[(&ProviderId, &str)], unread: Unread| {
+    // What the store has in its table `number`, and in one that is `closed`.
+    let table = |number: u32, keys: &[(&ProviderId, &str)], closed: Option<u32>| {
         let mut byok = ByokKeyTable::default();
         keys.iter().for_each(|(provider, key)| byok.set((*provider).clone(), secret(key)).unwrap());
-        ByokKeyTable::of_store(vec![(number, byok)], unread)
+        ByokKeyTable::of_store([(number, Ok(byok))].into_iter().chain(closed.map(|one| (one, Err(None)))).collect())
     };
     let look = |looks: KeyLook| KEY_LOOKS.with(|all| all.borrow_mut().push_back(looks));
     let set =
         |provider: &ProviderId, key: &str| Command::SetByokKey { provider: provider.clone(), api_key: secret(key) };
-    let closed = Unread::default().with(0);
     let h = Rc::new(harness());
     h.service.read_stored_keys_with(|_| {
         let next = KEY_LOOKS.with(|all| all.borrow_mut().pop_front()).expect("nothing is left to look at");
@@ -821,7 +820,7 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
     let known = || [&first, &second, &third].map(|of| h.service.byok_key(of).map(|key| key.expose_secret().clone()));
     let some = |key: &str| Some(String::from(key));
     h.service.restore_signed_in(RestoredAccount {
-        byok: table(1, &[(&second, "sk-raw-second")], closed),
+        byok: table(1, &[(&second, "sk-raw-second")], Some(0)),
         ..RestoredAccount::default()
     });
 
@@ -831,7 +830,7 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
 
     // While one looks, the second key is removed.
     let (meanwhile, removes) = (Rc::clone(&h), Command::RemoveByokKey { provider: second.clone() });
-    let read = table(0, &[(&first, "sk-raw-first"), (&second, "sk-raw-second")], Unread::default());
+    let read = table(0, &[(&first, "sk-raw-first"), (&second, "sk-raw-second")], None);
     look(Box::new(move || {
         meanwhile.service.apply(removes).unwrap();
         Ok(read)
@@ -841,7 +840,7 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
     assert_eq!(known(), [None, None, some("sk-raw-third")], "it was removed");
 
     let older = [(&first, "sk-raw-first"), (&second, "sk-raw-second"), (&third, "sk-raw-older")];
-    let read = table(0, &older, Unread::default());
+    let read = table(0, &older, None);
     look(Box::new(move || Ok(read)));
     let before = h.service.byok_status().revision;
     h.service.apply(set(&third, "sk-raw-third")).unwrap();
@@ -852,47 +851,67 @@ fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can(
 }
 
 /// The store has several tables, as one of them could not be opened when a key was changed. Whichever is opened first,
-/// what was changed later is right: a key, the removal of one, and one that waits for its service to be stored.
+/// what was changed later is right: a key, the removal of one, and one that waits for its service to be stored. While
+/// nobody can open what was changed later, there is no key of those it changed, and every other one is.
 #[test]
 fn of_two_keys_of_one_service_the_one_that_was_changed_later_is_right() {
     let [first, second] = ["deepseek", "minimax"].map(|id| ProviderId::new(id).unwrap());
     let at = |address: &str| ServiceAt { provider: ProviderId::new("lab").unwrap(), address: String::from(address) };
     let (kept, gone, waits) = (at("https://kept.test/v1"), at("https://gone.test/v1"), at("https://waits.test/v1"));
+    let (stays, new) = (at("https://stays.test/v1"), at("https://new.test/v1"));
     let print = Sha256Digest::hash_bytes(b"as it was stored");
     let mut older = ByokKeyTable::default();
-    let mut later = ByokKeyTable::of_store(Vec::new(), Unread::default().with(0));
+    let mut later = ByokKeyTable::of_store(vec![(0, Err(None))]);
     for (table, key) in [(&mut older, "sk-raw-older"), (&mut later, "sk-raw-later")] {
         table.set(first.clone(), secret(key)).unwrap();
         table.set(second.clone(), secret(key)).unwrap();
         table.set_service(kept.clone(), secret(key)).unwrap();
         table.set_service(gone.clone(), secret(key)).unwrap();
     }
+    older.set_service(stays.clone(), secret("sk-raw-older")).unwrap();
     older.stage_service(1, waits.clone(), print, secret("sk-raw-older")).unwrap();
     assert!(later.remove(&second));
     later.keep_services(&[kept.clone()].into());
     later.set_service(waits.clone(), secret("sk-raw-later")).unwrap();
-    // As the store hands them out, a table of a later run has what the one before knew.
-    let of = |tables: &[(u32, &ByokKeyTable)], unread: &[u32]| {
-        let unread = unread.iter().fold(Unread::default(), |all, one| all.with(*one));
-        ByokKeyTable::of_store(tables.iter().map(|(number, table)| (*number, table.as_stored())).collect(), unread)
-    };
+    // As the store hands them out: a table of a later run has what the one before knew, and one that is closed says whose
+    // keys it changed.
+    let open = |number: u32, table: &ByokKeyTable| (number, Ok(table.as_stored()));
+    let closed = |number: u32, table: &ByokKeyTable| (number, Err(Some(table.as_stored().changed())));
     let texts = |table: &ByokKeyTable| {
-        let services = [&kept, &gone, &waits].map(|service| table.service_key(service));
+        let services = [&kept, &gone, &waits, &stays].map(|service| table.service_key(service));
         let keys = [table.key(&first), table.key(&second)].into_iter().chain(services);
         keys.map(|key| key.map_or("", |key| key.expose_secret()).to_owned()).collect::<Vec<_>>()
     };
-    let right = ["sk-raw-later", "", "sk-raw-later", "", "sk-raw-later"];
-    let both = of(&[(1, &later), (0, &older)], &[]);
+    let right = ["sk-raw-later", "", "sk-raw-later", "", "sk-raw-later", "sk-raw-older"];
+    let both = ByokKeyTable::of_store(vec![open(1, &later), open(0, &older)]);
     assert_eq!(texts(&both), right);
 
     // The later one cannot be opened at first, or not before the next run, which knows more by then.
-    let mut known = of(&[(0, &older)], &[1]);
-    assert_eq!(texts(&known), ["sk-raw-older", "sk-raw-older", "sk-raw-older", "sk-raw-older", ""]);
-    known.set_service(at("https://new.test/v1"), secret("sk-raw-new")).unwrap();
-    let next = of(&[(2, &known)], &[1]);
+    let mut known = ByokKeyTable::of_store(vec![closed(1, &later), open(0, &older)]);
+    assert_eq!(
+        (texts(&known), known.has_staged()),
+        (["", "", "", "", "", "sk-raw-older"].map(String::from).into(), false)
+    );
+    known.set_service(new.clone(), secret("sk-raw-new")).unwrap();
+    // Nobody can open the older one again: there is no word of its keys, and the later ones are there.
+    let turned = ByokKeyTable::of_store(vec![open(1, &later), closed(0, &older)]);
+    assert_eq!(texts(&turned), ["sk-raw-later", "", "sk-raw-later", "", "sk-raw-later", ""]);
+    // A key that waited for its service to be stored may be right by now, so the one before it is not.
+    let mut waiting = ByokKeyTable::of_store(vec![(0, Err(None))]);
+    waiting.stage_service(1, stays.clone(), print, secret("sk-raw-later")).unwrap();
+    let waiting = ByokKeyTable::of_store(vec![closed(1, &waiting), open(0, &older)]);
+    assert_eq!(texts(&waiting), ["sk-raw-older", "sk-raw-older", "sk-raw-older", "sk-raw-older", "", ""]);
+    // It is damaged and does not even say whose keys it changed, so it may be about any.
+    let silent = ByokKeyTable::of_store(vec![(1, Err(None)), open(0, &older)]);
+    assert_eq!((silent.services().count(), silent.unread().numbers().collect::<Vec<_>>()), (0, vec![0, 1]));
+    assert_eq!((silent.key(&first), silent.has_staged()), (None, false));
+
+    let next = ByokKeyTable::of_store(vec![open(2, &known), closed(1, &later)]);
+    assert_eq!(next.service_key(&new), known.service_key(&new));
     for mut known in [known, next] {
         known.takes(both.clone());
-        known.reconcile_services(&[(kept.clone(), print), (waits.clone(), print), (gone.clone(), print)].into());
+        let active = [&kept, &waits, &gone, &stays].map(|service| (service.clone(), print));
+        known.reconcile_services(&active.into());
         assert_eq!(texts(&known), right);
         assert!(known.unread().is_none() && !known.has_staged());
         assert_eq!(known.as_stored(), {
@@ -900,6 +919,7 @@ fn of_two_keys_of_one_service_the_one_that_was_changed_later_is_right() {
             plain.set(first.clone(), secret("sk-raw-later")).unwrap();
             plain.set_service(kept.clone(), secret("sk-raw-later")).unwrap();
             plain.set_service(waits.clone(), secret("sk-raw-later")).unwrap();
+            plain.set_service(stays.clone(), secret("sk-raw-older")).unwrap();
             plain
         });
     }
@@ -1268,7 +1288,9 @@ fn a_website_that_refuses_the_credentials_is_asked_once_more_with_renewed_ones()
 fn left_of(tag: &str, epoch: AccountEpoch, over_before: Option<AccountEpoch>) -> RestoredAccount {
     let table = CredentialTable::from_issued(issued(tag, at(900_000), true), at(0)).unwrap();
     let auth = StoredAuth { epoch, identity: identity(tag), edition: None, table };
-    RestoredAccount { auth: Some(auth), over_before, ..RestoredAccount::default() }
+    // Unless the sign-in was stored later, a note that counts more is about it.
+    let auth_is_over = over_before.is_some_and(|over| epoch < over);
+    RestoredAccount { auth: Some(auth), over_before, auth_is_over, ..RestoredAccount::default() }
 }
 
 #[test]
@@ -1317,10 +1339,12 @@ fn a_noted_sign_in_is_not_taken_up_again_and_every_later_one_is() {
     let h = harness();
     h.service.restore_signed_in(RestoredAccount { over_before: Some(over), ..RestoredAccount::default() });
     assert_eq!((h.service.sign_in_left(), h.sign_in("b", None) > over), (None, true));
-    for (stored, over) in [(over, Some(over)), (stored, None)] {
+    // The last one was stored after the note by somebody who could not read that, so it counts less.
+    let later = RestoredAccount { auth_is_over: false, ..left_of("a", stored, Some(over)) };
+    for (left, epoch) in [(left_of("a", over, Some(over)), over), (left_of("a", stored, None), stored), (later, over)] {
         let h = harness();
-        let restored = h.service.restore_signed_in(left_of("a", stored, over));
-        assert_eq!((restored.auth_state, restored.epoch), (AuthState::SignedIn, stored), "{over:?}");
+        let restored = h.service.restore_signed_in(left);
+        assert_eq!((restored.auth_state, restored.epoch), (AuthState::SignedIn, epoch));
         assert_eq!(h.service.sign_in_left(), None);
     }
 }
@@ -1709,9 +1733,7 @@ fn every_order_up_to_five_acts_never_revives_an_ended_identity_or_throws_away_a_
 
         fn note_sign_in_over(&self, epoch: AccountEpoch) -> crate::Persisted {
             let mut d = self.0.lock().unwrap();
-            let covered_blob =
-                d.auth_file.as_ref().and_then(|(blob_id, stored)| (!(stored.epoch < epoch)).then_some(*blob_id));
-            d.over_note = Some((epoch, covered_blob));
+            d.over_note = Some((epoch, d.auth_file.as_ref().map(|(blob_id, _)| *blob_id)));
             Ok(())
         }
 
@@ -1724,9 +1746,7 @@ fn every_order_up_to_five_acts_never_revives_an_ended_identity_or_throws_away_a_
         fn read_restored(&self) -> (RestoredAccount, bool) {
             let over_before = self.over_note.map(|(e, _)| e);
             let auth_is_over = match (&self.auth_file, &self.over_note) {
-                (Some((blob_id, stored)), Some((note_epoch, noted_blob))) => {
-                    stored.epoch < *note_epoch || Some(*blob_id) == *noted_blob
-                }
+                (Some((blob_id, _)), Some((_, noted_blob))) => Some(*blob_id) == *noted_blob,
                 _ => false,
             };
             let auth = self.keystore_unlocked.then(|| self.auth_file.as_ref().map(|(_, s)| s.clone())).flatten();

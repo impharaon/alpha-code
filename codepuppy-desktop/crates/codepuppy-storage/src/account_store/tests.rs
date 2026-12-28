@@ -407,7 +407,8 @@ fn a_note_that_a_sign_in_is_over_goes_with_it_or_with_the_next_one() {
     store.note_sign_in_over(AccountEpoch::new(8)).unwrap();
     assert_eq!(noted(), Some(AccountEpoch::new(8)));
     let note = root.0.join("state").join("signed-out.json");
-    assert_eq!(fs::read_to_string(&note).unwrap(), r#"{"epoch":8,"v":1}"#);
+    let auth = Sha256Digest::hash_bytes(&fs::read(root.0.join("credentials").join("auth.json")).unwrap()).to_hex();
+    assert_eq!(fs::read_to_string(&note).unwrap(), format!(r#"{{"auth":"{auth}","epoch":8,"v":1}}"#));
     store.clear(CredentialSlot::ByokKeys).unwrap();
     assert!(noted().is_some());
     sign_in(9);
@@ -527,8 +528,11 @@ fn an_unreadable_end_note_covers_only_what_lay_there_and_ended_sign_in_with_lock
     let _ = root_8;
 }
 
+/// The sign-in that was noted to be over is the one in the file that lay there: whether that could be read then, was
+/// closed or could not even be seen, and however many sign-ins there were before it, which a start that cannot read it
+/// does not know. One that is stored afterwards is none the note is about, should it stay.
 #[test]
-fn an_unreadable_end_note_covers_only_what_lay_there_and_never_a_sign_in_stored_after_it() {
+fn a_note_is_about_the_file_that_lay_there_and_never_about_a_sign_in_stored_after_it() {
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
 
@@ -553,62 +557,85 @@ fn an_unreadable_end_note_covers_only_what_lay_there_and_never_a_sign_in_stored_
     }
 
     let (tbl, old_id) = (table(), identity());
-    // Item 6: `auth.json` is unreadable (0000) when `note_sign_in_over(2)` runs -> covers that exact file,
-    // and NEVER covers Account B stored afterwards (epoch 3) even when `signed-out.json` could not be removed.
-    let sealer_6 = Arc::new(LockableSealer(AtomicBool::new(true)));
-    let (store_6, _, root_6) = store("unreadable-note-scope", sealer_6.clone());
-    let auth_path = root_6.0.join("credentials").join("auth.json");
-    let state_dir = root_6.0.join("state");
-    let note_path = state_dir.join("signed-out.json");
-    store_6
-        .store(CredentialRecord::Auth {
-            epoch: AccountEpoch::new(1),
-            identity: Some(&old_id),
-            edition: Some(Edition::Cn),
-            table: &tbl,
-        })
-        .unwrap();
-    chmod("000", &auth_path);
-    store_6.note_sign_in_over(AccountEpoch::new(2)).unwrap();
-
-    // While the old unreadable file still lies there, it IS covered and not reported as unreadable.
-    let still_there = store_6.read_restored();
-    assert_eq!((still_there.restored.auth_is_over, still_there.unreadable), (true, Vec::<LayoutKey>::new()));
-
-    // Restore permissions on `credentials/`, freeze `state/signed-out.json` so `forget_note` cannot unlink or truncate it,
-    // and store Account B (epoch 3).
-    chmod("600", &auth_path);
-    chmod("400", &note_path);
-    chmod("500", &state_dir);
-
     let new_id = AccountIdentity {
         account_id: AccountId::new("acct-2").unwrap(),
         display_name: String::from("Bob"),
         masked_phone_or_email: String::from("b***@example.com"),
     };
-    let store_res = store_6.store(CredentialRecord::Auth {
-        epoch: AccountEpoch::new(3),
-        identity: Some(&new_id),
-        edition: Some(Edition::Intl),
-        table: &tbl,
-    });
-    let after_b_unlocked = store_6.read_restored();
-    sealer_6.0.store(false, Ordering::SeqCst);
-    let after_b_locked = store_6.read_restored();
+    // How the file and its folder are as the note is written, and the epochs of what is stored, of the note and of what
+    // is stored later.
+    let closings = [("600", "700"), ("000", "700"), ("600", "000")];
+    let epochs = [(1, 2, 3), (4, 2, 3), (4, 9, 3)];
+    let orders = closings.into_iter().flat_map(|closed| epochs.map(|epochs| (closed, epochs)));
+    for (at, ((file, folder), (stored, noted, later))) in orders.enumerate() {
+        let sealer = Arc::new(LockableSealer(AtomicBool::new(true)));
+        let (store, _, root) = store(&format!("noted-{at}"), sealer.clone());
+        let auth_path = root.0.join("credentials").join("auth.json");
+        let (credentials, state) = (root.0.join("credentials"), root.0.join("state"));
+        let note_path = state.join("signed-out.json");
+        let sign_in = |epoch, identity| {
+            let epoch = AccountEpoch::new(epoch);
+            let edition = Some(Edition::Cn);
+            store.store(CredentialRecord::Auth { epoch, identity: Some(identity), edition, table: &tbl })
+        };
+        sign_in(stored, &old_id).unwrap();
+        chmod(file, &auth_path);
+        chmod(folder, &credentials);
+        store.note_sign_in_over(AccountEpoch::new(noted)).unwrap();
+        // As long as it is closed, and once it can be read again.
+        let over = || {
+            let report = store.read_restored();
+            (report.restored.auth_is_over, report.unreadable.contains(&LayoutKey::Auth))
+        };
+        let while_closed = over();
+        chmod("700", &credentials);
+        chmod("600", &auth_path);
+        let once_open = over();
 
-    // Restore permissions before assertions so `Root::drop` cleans up even on failure.
-    chmod("700", &state_dir);
-    chmod("600", &note_path);
+        // Nothing can be removed or written in the folder of the note as somebody signs in.
+        chmod("400", &note_path);
+        chmod("500", &state);
+        let signed_in = sign_in(later, &new_id);
+        let unlocked = store.read_restored();
+        sealer.0.store(false, Ordering::SeqCst);
+        let locked = store.read_restored();
+        // Before anything is asserted, so that the folder goes also when this fails.
+        chmod("700", &state);
+        chmod("600", &note_path);
 
-    assert!(store_res.is_ok() && note_path.exists());
-    assert_eq!(
-        (
-            after_b_unlocked.restored.auth.map(|a| a.identity),
-            after_b_unlocked.restored.auth_is_over,
-            after_b_unlocked.unreadable,
-            after_b_locked.restored.auth_is_over,
-            after_b_locked.unreadable,
-        ),
-        (Some(new_id), false, Vec::<LayoutKey>::new(), false, vec![LayoutKey::Auth]),
-    );
+        let order = format!("{file} {folder} {stored} {noted} {later}");
+        assert!(signed_in.is_ok() && note_path.exists(), "{order}");
+        assert_eq!([while_closed, once_open], [(true, false); 2], "{order}");
+        let is_in = unlocked.restored.auth.map(|auth| auth.identity);
+        assert_eq!((is_in.as_ref(), unlocked.restored.auth_is_over), (Some(&new_id), false), "{order}");
+        assert_eq!(unlocked.unreadable, Vec::<LayoutKey>::new(), "{order}");
+        assert_eq!((locked.restored.auth_is_over, locked.unreadable), (false, vec![LayoutKey::Auth]), "{order}");
+    }
+}
+
+/// Whose keys were changed while another table could not be read stands beside the sealed keys, for whoever cannot open
+/// those. It names nobody, and it is not there once there is one table again.
+#[test]
+fn a_table_beside_another_one_says_whose_keys_it_changed_and_names_nobody() {
+    let (store, _, root) = store("changed", Arc::new(FlipSealer));
+    let credentials = root.0.join("credentials");
+    let relay = ServiceAt { provider: ProviderId::new("relay").unwrap(), address: String::from("https://a.test/v1") };
+    let change = |keys: &mut ByokKeyTable| {
+        keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
+        keys.set_service(relay.clone(), Redacted::new(String::from("sk-relay"))).unwrap();
+        store.store(CredentialRecord::ByokKeys(keys)).unwrap();
+    };
+    let read = |name: &str| fs::read_to_string(credentials.join(name)).unwrap();
+    let mut keys = ByokKeyTable::default();
+    change(&mut keys);
+    assert!(!read("byok-keys.json").contains("changed"));
+
+    fs::write(credentials.join("byok-keys.json"), b"{").unwrap();
+    let mut keys = store.read_keys().unwrap();
+    change(&mut keys);
+    let (name, bytes) = ("byok-keys.1.without.0.json", read("byok-keys.1.without.0.json"));
+    let said: Value = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(said["changed"].as_array().map(Vec::len), Some(2), "{name}");
+    assert!(["deepseek", "relay", "a.test", "sk-"].iter().all(|text| !bytes.contains(text)), "{bytes}");
+    assert_eq!(decode_changed(bytes.as_bytes()), Some(keys.changed()));
 }

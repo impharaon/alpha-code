@@ -335,6 +335,21 @@ pub struct ServiceAt {
     pub address: String,
 }
 
+impl ServiceAt {
+    fn digest(&self) -> Sha256Digest {
+        digest_of(&self.provider, &self.address)
+    }
+}
+
+/// Whose keys a table has or removed, and for which table each was changed; `None` is for that one. It is known where
+/// nobody can open the keys, so it names nobody.
+pub type ChangedKeys = BTreeSet<(Sha256Digest, Option<u32>)>;
+
+/// Whose key it is, where nobody is named. A provider the application knows has no address.
+fn digest_of(provider: &ProviderId, address: &str) -> Sha256Digest {
+    Sha256Digest::hash_bytes(format!("{}\n{address}", provider.as_str()).as_bytes())
+}
+
 /// A key as its table has it. A store that cannot read all its tables has more than one of them, and of two keys of one
 /// service the one that was changed later is right, whichever table is read first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -421,14 +436,39 @@ impl ByokKeyTable {
         Ok(table)
     }
 
-    /// The keys of a store that has these `tables`, each with its number, and could not read what is `unread`.
-    pub fn of_store(tables: Vec<(u32, Self)>, unread: Unread) -> Self {
-        let mut all = Self::default();
-        for (number, mut table) in tables {
-            table.held_mut().for_each(|held| held.of = held.of.or(Some(number)));
-            all.takes(table);
+    /// The keys of a store that has these `tables`, each with its number: what is in it, or of one that nobody can open
+    /// whose keys it changed, if it says that. An earlier key of those was replaced or removed, so it is not among
+    /// these. Of a table before one that does not say it nobody knows what still counts: it is unread like that one.
+    pub fn of_store(tables: Vec<(u32, Result<Self, Option<ChangedKeys>>)>) -> Self {
+        let silent = tables.iter().filter(|(_, table)| matches!(table, Err(None))).map(|(number, _)| *number).max();
+        let (mut all, mut unread, mut changed) = (Self::default(), Unread::default(), Vec::new());
+        for (number, table) in tables {
+            match table {
+                Ok(mut table) if silent.is_none_or(|silent| silent < number) => {
+                    table.held_mut().for_each(|held| held.of = held.of.or(Some(number)));
+                    all.takes(table);
+                }
+                closed => {
+                    unread = unread.with(number);
+                    let said = closed.err().flatten().unwrap_or_default();
+                    changed.extend(said.into_iter().map(|(whose, of)| (whose, of.or(Some(number)))));
+                }
+            }
         }
+        let is_right = |whose, held: &HeldKey| !changed.iter().any(|(other, of)| *other == whose && *of > held.of);
+        all.providers.retain(|provider, held| is_right(digest_of(provider, ""), held));
+        all.services.retain(|service, held| is_right(service.digest(), held));
+        all.staged.retain(|_, staged| is_right(staged.service.digest(), &staged.held));
         Self { unread, ..all }
+    }
+
+    /// Whose keys it has or removed.
+    pub fn changed(&self) -> ChangedKeys {
+        let providers = self.providers.iter().map(|(provider, held)| (digest_of(provider, ""), held.of));
+        let services = self.services.iter().map(|(service, held)| (service.digest(), held.of));
+        // One that waits for its service to be stored may be right by now.
+        let staged = self.staged.values().map(|staged| (staged.service.digest(), staged.held.of));
+        providers.chain(services).chain(staged).collect()
     }
 
     /// This table as it is stored: what counts of it, and as long as another one is unread since when.

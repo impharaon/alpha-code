@@ -3,7 +3,9 @@
 //! - `Auth` and `ByokKeys` are login credentials: they are written only as a sealed envelope
 //!   `{"v":1,"enc":"<base64>"}` produced by the operating-system key store (ADR-052). Without a
 //!   key store the write is refused, so a sign-in lives in memory only for this run and a BYOK
-//!   edit is refused; plaintext login credentials are never written.
+//!   edit is refused; plaintext login credentials are never written. Beside `enc` stands what must be
+//!   known where nobody can open it: the epoch of a sign-in, and whose keys a table changed that lies
+//!   beside another one, each as a digest.
 //! - `Pkce` is the short-lived pending browser sign-in (ADR-017): owner-only JSON, single use.
 //! - `EnvFile` is the user's own hand-written `KEY=VALUE` secrets file: read-only on startup
 //!   (and removed on a data clear); the app never writes plaintext `codepuppy.env`.
@@ -21,9 +23,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use codepuppy_account::UnavailableSealer;
 use codepuppy_account::{
-    AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
-    CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, HeldKey, Persisted, PkceChallengeState,
-    PlatformPurposeScope, Ports, RestoredAccount, SealError, ServiceAt, StagedServiceKey, StoredAuth, TokenPurpose,
+    AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, ChangedKeys, CredentialRecord, CredentialSealer,
+    CredentialSlot, CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, HeldKey, Persisted,
+    PkceChallengeState, PlatformPurposeScope, Ports, RestoredAccount, SealError, ServiceAt, StagedServiceKey,
+    StoredAuth, TokenPurpose,
 };
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
@@ -43,7 +46,8 @@ const ENVELOPE_VERSION: u64 = 1;
 const DISCOVERY_SCHEMA: u64 = 1;
 /// Version of the note about a sign-in that is over.
 const OVER_SCHEMA: u64 = 1;
-/// Below the state folder, so it can be written where the credentials cannot be: `{"v":1,"epoch":<epoch>}`.
+/// Below the state folder, so it can be written where the credentials cannot be: `{"v":1,"epoch":<epoch>}` and what
+/// marks the file that held the sign-in.
 const OVER_FILE: &str = "signed-out.json";
 /// Purpose name of the archive credential inside a sealed auth record.
 const ARCHIVE_PURPOSE: &str = "archive";
@@ -192,24 +196,20 @@ impl CredentialFileStore {
         }
     }
 
-    fn sealed(&self, plaintext: &Value) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
-        self.sealed_with(None, plaintext)
-    }
-
-    fn sealed_with(
+    /// The sealed `plaintext`, and the field `beside` it that can be read without the key store.
+    fn sealed(
         &self,
-        epoch: Option<AccountEpoch>,
+        beside: Option<(&str, Value)>,
         plaintext: &Value,
     ) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
         let bytes = serde_json::to_vec(plaintext).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         // No key store: refuse rather than write a login credential in plaintext.
         let sealed =
             self.sealer.seal(&bytes).map_err(|_| MutationFailure::definite(StorageFailure::KeyStoreUnavailable))?;
-        let envelope = match epoch {
-            Some(epoch) => json!({ "v": ENVELOPE_VERSION, "epoch": epoch.get(), "enc": encode_base64(&sealed) }),
-            None => json!({ "v": ENVELOPE_VERSION, "enc": encode_base64(&sealed) }),
-        };
-        serde_json::to_vec(&envelope).map_err(|_| MutationFailure::definite(StorageFailure::Other))
+        let mut envelope = Map::from_iter(beside.map(|(field, value)| (field.to_owned(), value)));
+        envelope.insert(String::from("v"), json!(ENVELOPE_VERSION));
+        envelope.insert(String::from("enc"), encode_base64(&sealed).into());
+        Ok(Value::Object(envelope).to_string().into_bytes())
     }
 
     /// What `decode` makes of the sealed `bytes`.
@@ -233,18 +233,18 @@ impl CredentialFileStore {
     }
 
     /// The stored provider keys, for a change that writes all of them. What nobody can open holds keys all the same:
-    /// the table [says so](ByokKeyTable::unread), and they stay where they are. What cannot be read, or not without the
-    /// key store, is waited for.
+    /// the table [says so](ByokKeyTable::unread), and they stay where they are. Whose keys it changed is known, so
+    /// nobody is given an older one of those. What cannot be read, or not without the key store, is waited for.
     pub fn read_keys(&self) -> Result<ByokKeyTable, StorageFailure> {
         // The key store is asked once all of them can be read.
         if let Some(failure) = self.byok.look(None, |_| Ok(())).closed {
             return Err(failure);
         }
-        let found = self.byok.look(None, |bytes| self.opened(bytes, decode_byok));
-        match found.closed {
-            Some(failure) => Err(failure),
-            None => Ok(ByokKeyTable::of_store(found.documents, found.unread.unwrap_or_default())),
-        }
+        let found = self.byok.look(None, |bytes| match self.opened(bytes, decode_byok) {
+            Err(StorageFailure::Unreadable) => Ok(Err(decode_changed(bytes))),
+            opened => opened.map(Ok),
+        });
+        found.closed.map_or_else(|| Ok(ByokKeyTable::of_store(found.documents)), Err)
     }
 
     /// Reads every credential file once. Nothing is created, renamed, repaired or deleted.
@@ -305,9 +305,7 @@ impl CredentialFileStore {
         }
         let digest = bytes.as_ref().ok().map(|bytes| Sha256Digest::hash_bytes(bytes));
         let opened = bytes.and_then(|bytes| self.opened_auth(&bytes));
-        let epoch = opened.as_ref().ok().map(|stored| stored.epoch).or(written);
-        let stamp = file_stamp(&self.auth);
-        restored.auth_is_over = note.is_some_and(|note| note.covers(epoch, digest, stamp));
+        restored.auth_is_over = note.is_some_and(|note| note.is_about(digest, file_stamp(&self.auth)));
         match opened {
             Ok(stored) => restored.auth = Some(stored),
             Err(failure) if !restored.auth_is_over => return Err(failure),
@@ -320,7 +318,8 @@ impl CredentialFileStore {
     fn read_over(&self) -> Result<Option<OverNote>, StorageFailure> {
         match read_raw(&self.over)? {
             RawReadOutcome::Bytes(bytes) if !bytes.is_empty() => {
-                decode_over(&bytes).map(Some).ok_or(StorageFailure::Unreadable)
+                let noted = file_stamp(&self.over).map_or(u64::MAX, |(_, written)| written);
+                decode_over(&bytes, noted).map(Some).ok_or(StorageFailure::Unreadable)
             }
             RawReadOutcome::Bytes(_) | RawReadOutcome::Missing => Ok(None),
         }
@@ -352,10 +351,13 @@ impl Ports for CredentialFileStore {
         let slot = record.slot();
         let bytes = match record {
             CredentialRecord::Auth { epoch, identity, edition, table } => {
-                self.sealed_with(Some(epoch), &encode_auth(epoch, identity, edition, table))?
+                self.sealed(Some(("epoch", json!(epoch.get()))), &encode_auth(epoch, identity, edition, table))?
             }
             CredentialRecord::ByokKeys(keys) => {
-                return self.byok.commit(keys.unread(), &self.sealed(&encode_byok(&keys.as_stored()))?);
+                let stored = keys.as_stored();
+                // Only beside others does it matter whose keys it changed.
+                let changed = (!keys.unread().is_none()).then(|| ("changed", encode_changed(&stored.changed())));
+                return self.byok.commit(keys.unread(), &self.sealed(changed, &encode_byok(&stored))?);
             }
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
         };
@@ -380,17 +382,12 @@ impl Ports for CredentialFileStore {
         match read_raw(&self.auth) {
             Ok(RawReadOutcome::Missing) => {}
             Ok(RawReadOutcome::Bytes(bytes)) => {
-                let already_covered = envelope_epoch(&bytes).is_some_and(|stored_epoch| stored_epoch < epoch);
-                if !already_covered {
-                    fields.insert(String::from("auth"), json!(Sha256Digest::hash_bytes(&bytes).to_hex()));
-                }
+                fields.insert(String::from("auth"), json!(Sha256Digest::hash_bytes(&bytes).to_hex()));
             }
             Err(_) => {
-                let marker = match file_stamp(&self.auth) {
-                    Some((a, b)) => json!([a, b]),
-                    None => json!(true),
-                };
-                fields.insert(String::from("unreadable"), marker);
+                let stamp = file_stamp(&self.auth);
+                let mark = stamp.map_or(json!(true), |(length, written)| json!([length, written]));
+                fields.insert(String::from("unreadable"), mark);
             }
         }
         let note = Value::Object(fields).to_string();
@@ -516,49 +513,69 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((meta.len(), u64::try_from(modified).unwrap_or(u64::MAX)))
 }
 
-enum UnreadableCover {
+/// Which file held the sign-in that is over.
+enum EndedIn {
+    /// None: nothing was stored.
     None,
-    File(u64, u64),
-    DirBlocked,
+    /// The one with these bytes.
+    Bytes(Sha256Digest),
+    /// Nobody could read it: the one of this length that was written then.
+    Stamp(u64, u64),
+    /// Nobody could even see it: whichever was written by then.
+    By(u64),
 }
 
+/// What says that a sign-in is over. It is about the file that lay there and about none that was stored since: the
+/// epoch of neither says which is which, as nobody knows that of a file that could not be read.
 struct OverNote {
     epoch: AccountEpoch,
-    auth_sha256: Option<Sha256Digest>,
-    unreadable: UnreadableCover,
+    ended: EndedIn,
 }
 
 impl OverNote {
-    /// Whether it is about the stored sign-in of `epoch`, as far as anybody can tell which that is, in the file with
-    /// `digest` and `stamp`.
-    fn covers(&self, epoch: Option<AccountEpoch>, digest: Option<Sha256Digest>, stamp: Option<(u64, u64)>) -> bool {
-        let is_unread_one = match self.unreadable {
-            UnreadableCover::File(length, written) => stamp == Some((length, written)),
-            UnreadableCover::DirBlocked => true,
-            UnreadableCover::None => false,
-        };
-        epoch.is_some_and(|epoch| epoch < self.epoch)
-            || digest.is_some() && self.auth_sha256 == digest
-            || is_unread_one && epoch.is_none_or(|epoch| epoch <= self.epoch)
+    /// Whether it is about the file with `digest` and `stamp`, as far as anybody can read or see it.
+    fn is_about(&self, digest: Option<Sha256Digest>, stamp: Option<(u64, u64)>) -> bool {
+        match self.ended {
+            EndedIn::None => false,
+            EndedIn::Bytes(ended) => digest == Some(ended),
+            EndedIn::Stamp(length, written) => stamp == Some((length, written)),
+            EndedIn::By(noted) => stamp.is_none_or(|(_, written)| written <= noted),
+        }
     }
 }
 
-fn decode_over(bytes: &[u8]) -> Option<OverNote> {
+/// The note that was written at `noted`.
+fn decode_over(bytes: &[u8], noted: u64) -> Option<OverNote> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     if value.get("v")?.as_u64()? != OVER_SCHEMA {
         return None;
     }
     let epoch = AccountEpoch::new(value.get("epoch")?.as_u64()?);
-    let auth_sha256 = match value.get("auth") {
-        None | Some(Value::Null) => None,
-        Some(hex) => Some(Sha256Digest::parse_hex(hex.as_str()?).ok()?),
+    let ended = match (value.get("auth"), value.get("unreadable")) {
+        (Some(hex), _) => EndedIn::Bytes(Sha256Digest::parse_hex(hex.as_str()?).ok()?),
+        (None, Some(Value::Array(stamp))) => EndedIn::Stamp(stamp.first()?.as_u64()?, stamp.get(1)?.as_u64()?),
+        (None, Some(_)) => EndedIn::By(noted),
+        (None, None) => EndedIn::None,
     };
-    let unreadable = match value.get("unreadable") {
-        Some(Value::Bool(true)) => UnreadableCover::DirBlocked,
-        Some(Value::Array(pair)) if pair.len() == 2 => UnreadableCover::File(pair[0].as_u64()?, pair[1].as_u64()?),
-        _ => UnreadableCover::None,
-    };
-    Some(OverNote { epoch, auth_sha256, unreadable })
+    Some(OverNote { epoch, ended })
+}
+
+fn encode_changed(changed: &ChangedKeys) -> Value {
+    changed.iter().map(|(whose, of)| json!([whose.to_hex(), of])).collect()
+}
+
+/// Whose keys the table in `bytes` changed; `None` when it does not say.
+fn decode_changed(bytes: &[u8]) -> Option<ChangedKeys> {
+    let envelope: Value = serde_json::from_slice(bytes).ok()?;
+    let changed = envelope.get("changed")?.as_array()?.iter();
+    changed
+        .map(|one| Some((Sha256Digest::parse_hex(one.get(0)?.as_str()?).ok()?, decode_number(one.get(1)?)?)))
+        .collect()
+}
+
+/// The number of a table; `null` for the one it stands in.
+fn decode_number(value: &Value) -> Option<Option<u32>> {
+    if value.is_null() { Some(None) } else { u32::try_from(value.as_u64()?).ok().map(Some) }
 }
 
 /// What `held` is, with what is `said` of whose it is.
@@ -575,11 +592,7 @@ fn decode_key(value: &Value) -> Option<HeldKey> {
         Value::Null => None,
         key => Some(Redacted::new(key.as_str()?.to_owned())),
     };
-    let of = match value.get("of") {
-        None => None,
-        Some(of) => Some(u32::try_from(of.as_u64()?).ok()?),
-    };
-    Some(HeldKey { key, of })
+    Some(HeldKey { key, of: value.get("of").map_or(Some(None), decode_number)? })
 }
 
 fn encode_service(service: &ServiceAt) -> Map<String, Value> {

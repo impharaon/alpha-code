@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::session::{PlannedTask, SentComment, TaskState};
+use codepuppy_contracts::session::{AnsweredQuestion, PlannedTask, SentComment, TaskState};
 use codepuppy_ui::components::{
     AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
     ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
@@ -221,6 +221,9 @@ fn steps(is_open: bool) -> Vec<Node> {
         StepDetail::Error("error: script \"test\" exited with code 1".into()),
         StepDetail::Origin(say("Code Puppy 内置 · 本机").into()),
     ]);
+    let options = [("名称后面", true), ("最后一列", false)].map(|(words, is_chosen)| (words.to_owned(), is_chosen));
+    let answered =
+        AnsweredQuestion { question: "状态放在哪一列？".to_owned(), options: options.into(), own: Vec::new() };
     nodes![
         TurnStep::new("gallery/step-0")
             .icon(StepIcon::Thought)
@@ -238,6 +241,9 @@ fn steps(is_open: bool) -> Vec<Node> {
             .detail(vec![StepDetail::Note(say("这一步的输入和结果不在这里显示。").into())]),
         step("gallery/step-4", StepIcon::Connector, "第三方工具", "context7 resolve")
             .detail(vec![StepDetail::Note(say("这个工具来自第三方，我们不显示它收到和返回的内容。").into())]),
+        step("gallery/step-5", StepIcon::Question, "问了你", "状态放在哪一列？")
+            .end(vec![say("你选了 名称后面").into()])
+            .detail(vec![StepDetail::Answers([answered].into())]),
     ]
 }
 

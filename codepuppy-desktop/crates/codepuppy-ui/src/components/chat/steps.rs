@@ -2,8 +2,9 @@
 //! says how much it was, behind it stands one line for each step, and behind that what there is to know.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use codepuppy_contracts::session::{ChangedRow, Excerpt, FoundLine, FoundPage, StepFile};
+use codepuppy_contracts::session::{AnsweredQuestion, ChangedRow, Excerpt, FoundLine, FoundPage, StepFile};
 use rune::{ColorSpan, El, Icon, TxHandler, col, el, row};
 
 use super::super::changes::counts;
@@ -12,7 +13,7 @@ use super::super::code::copy_button;
 use super::super::draw::{Draw, around, dot, pulse, rest};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
-use super::results::{change, files, found_lines, found_pages, text_of, written};
+use super::results::{answers, change, files, found_lines, found_pages, text_of, written};
 use crate::diff::diff_count;
 use crate::i18n::Message;
 use crate::icons::stroked;
@@ -148,6 +149,8 @@ pub enum StepDetail {
     Pages { pages: Excerpt<[FoundPage]>, list: &'static str, from: usize },
     /// The file that was written: how it begins, and how many lines it has.
     Written { path: String, text: Excerpt<str>, lines: usize },
+    /// What the user was asked, and which of the options they chose or what they wrote.
+    Answers(Arc<[AnsweredQuestion]>),
     /// What the model thought.
     Thought(String),
     /// What went wrong, in the words of the tool. It can be copied.
@@ -399,6 +402,7 @@ impl TurnStep {
                 StepDetail::Lines(all) => scrolls(found_lines(draw, &place, all)),
                 StepDetail::Pages { pages, list, from } => scrolls(found_pages(draw, &place, pages, (*list, *from))),
                 StepDetail::Written { path, text, lines } => scrolls(written(draw, &place, path, text, *lines)),
+                StepDetail::Answers(asked) => scrolls(answers(draw, asked)),
                 StepDetail::Note(words) => {
                     let ink = palette.text_secondary;
                     draw.words(draw.say(words), TextSize::Caption, Weight::Regular, ink).px(12.0).py(9.0)

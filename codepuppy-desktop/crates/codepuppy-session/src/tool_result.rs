@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use codepuppy_contracts::session::{
-    ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, PlannedTask, StepFile, StepResult, TaskState,
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, PlannedTask, StepFile, StepResult, TaskState,
 };
 
 use crate::tool_display::{REDACTED, is_invisible_format, sanitize, scrub_secrets};
@@ -133,6 +133,17 @@ pub fn files_changed<'a>(files: impl IntoIterator<Item = (&'a str, FileFate, u32
 pub fn tasks<'a>(tasks: impl IntoIterator<Item = (&'a str, TaskState)>) -> StepResult {
     let task = |(words, state)| PlannedTask { words: item(words), state };
     StepResult::Tasks(tasks.into_iter().take(READ_ITEMS).map(task).collect())
+}
+
+/// What the user was asked: each question with the options it had and what was answered to it.
+pub fn answered<'a>(asked: impl IntoIterator<Item = (&'a str, Vec<&'a str>, Vec<&'a str>)>) -> StepResult {
+    let whole = |words: &str| scrub_secrets(plain(readable(words).0).trim());
+    let question = |(question, options, answers): (&str, Vec<&str>, Vec<&str>)| AnsweredQuestion {
+        question: whole(question),
+        options: options.iter().take(READ_ITEMS).map(|words| (item(words), answers.contains(words))).collect(),
+        own: answers.iter().filter(|words| !options.contains(words)).take(READ_ITEMS).map(|own| whole(own)).collect(),
+    };
+    StepResult::Answers(asked.into_iter().take(READ_ITEMS).map(question).collect())
 }
 
 /// The files at `paths`, which were found or are in the folder that was read. `is_short` when the tool left some out.

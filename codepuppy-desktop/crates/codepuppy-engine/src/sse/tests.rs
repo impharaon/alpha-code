@@ -4,7 +4,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    ChangedRow, FailureCause, FileFate, FoundLine, KeptIn, NetLayer, PlannedTask, StepResult, TaskState,
+    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, KeptIn, NetLayer, PlannedTask, StepResult,
+    TaskState,
 };
 use codepuppy_session::timeline::{
     HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
@@ -780,6 +781,30 @@ fn a_list_of_tasks_gives_each_with_what_became_of_it() {
         task("开会", TaskState::Dropped),
     ];
     assert_eq!(gave("todowrite", todos, end), Some(StepResult::Tasks(tasks.into())));
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/question.ts`.
+#[test]
+fn an_answered_question_gives_what_was_asked_and_what_the_user_said() {
+    let option = |label: &str| json!({ "label": label, "description": "…" });
+    let input = json!({ "questions": [
+        { "question": "Which day?", "header": "Day", "options": [option("Monday"), option("Friday")] },
+        { "question": "Who comes?", "header": "People", "options": [option("Everybody")], "multiple": true },
+    ] });
+    let told = json!([{ "type": "text", "text": "User has answered your questions: …" }]);
+    let answers = json!({ "answers": [["Friday"], ["Everybody", "and the dog"]] });
+    let end = json!({ "content": told, "metadata": of_the_engine("question", answers) });
+    let asked = |question: &str, options: &[(&str, bool)], own: &[&str]| AnsweredQuestion {
+        question: question.to_owned(),
+        options: options.iter().map(|(words, is_chosen)| ((*words).to_owned(), *is_chosen)).collect(),
+        own: own.iter().map(|own| (*own).to_owned()).collect(),
+    };
+    let both = [
+        asked("Which day?", &[("Monday", false), ("Friday", true)], &[]),
+        asked("Who comes?", &[("Everybody", true)], &["and the dog"]),
+    ];
+    assert_eq!(gave("question", input.clone(), end), Some(StepResult::Answers(both.into())));
+    assert_eq!(crate::session_shapes::input_summary(Some(&input)), "Which day?");
 }
 
 /// The shapes are those of `tool-edit.test.ts`, `tool-patch.test.ts` and `tool-write.test.ts` in `packages/core/test`.

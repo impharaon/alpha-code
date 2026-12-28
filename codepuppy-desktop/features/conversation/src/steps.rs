@@ -2,7 +2,7 @@
 //! line, and all of them stand behind one that says how much it was. While the turn runs that one says what it
 //! is at.
 
-use codepuppy_contracts::session::{FailureCause, StepResult};
+use codepuppy_contracts::session::{AnsweredQuestion, FailureCause, StepResult};
 use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node, UiIntent};
 
@@ -259,6 +259,7 @@ fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
         (Some(StepResult::Pages(pages)), _) if !pages.all.is_empty() => {
             Some(StepDetail::Pages { pages: pages.clone(), list: LINKS, from: mark(&row.part) })
         }
+        (Some(StepResult::Answers(asked)), _) if !asked.is_empty() => Some(StepDetail::Answers(asked.clone())),
         (_, Message::StepCommand) => about.map(|line| StepDetail::Command { line, wrote: "".into() }),
         _ => about.map(StepDetail::Output),
     }
@@ -322,6 +323,18 @@ fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
     about.into_iter().chain(why).chain(model).chain(hidden).chain(open).chain([origin]).collect()
 }
 
+/// What the user answered, at the end of a line: so much of it that the line stays one.
+fn chosen(asked: &AnsweredQuestion, catalog: &I18nCatalog) -> Option<ChoiceLabel> {
+    const LETTERS: usize = 48;
+    let answers = asked.answers().collect::<Vec<_>>().join(catalog.text(Message::CommonListSeparator));
+    let answers = answers.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = match answers.char_indices().nth(LETTERS) {
+        Some((end, _)) => format!("{}…", &answers[..end]),
+        None => answers,
+    };
+    (!shown.is_empty()).then(|| catalog.filled(Message::StepYouChose, &shown).into())
+}
+
 /// How long the longest of `calls` took, if that is worth a word.
 fn length(calls: &[Call<'_>], catalog: &I18nCatalog) -> Option<ChoiceLabel> {
     let longest = calls.iter().filter_map(|(_, card)| card.time.took).max();
@@ -361,6 +374,7 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
             (words, None, Some(catalog.filled(Message::StepExit, &code.to_string()).into()))
         }
         Some(StepResult::Changed { added, removed, .. }) => (words, Some((*added, *removed)), None),
+        Some(StepResult::Answers(asked)) => (words, None, asked.first().and_then(|asked| chosen(asked, catalog))),
         // How many there are says more than that there are some.
         Some(StepResult::Files(files)) if known(card).is_some_and(|(_, does)| does == Message::StepPatch) => {
             let lines = files.all.iter().filter_map(|file| file.fate);

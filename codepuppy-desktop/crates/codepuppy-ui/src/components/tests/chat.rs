@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use codepuppy_contracts::session::{ChangedRow, Excerpt, FileFate, LineChange, SentComment, StepFile};
+use codepuppy_contracts::session::{
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, LineChange, SentComment, StepFile,
+};
 use rune::clipboard;
 
 use super::*;
@@ -392,6 +394,25 @@ fn a_change_shows_its_lines_and_files_what_became_of_them() {
     {
         assert!(words(&rt).iter().any(|words| words == wanted), "{wanted} in {:?}", words(&rt));
     }
+}
+
+/// What the user chose is told apart also for who does not see it.
+#[test]
+fn an_answered_question_shows_its_options_and_which_were_chosen() {
+    let asked = AnsweredQuestion {
+        question: text("哪一天？"),
+        options: vec![(text("周一"), false), (text("周五"), true)],
+        own: vec![text("晚上也行")],
+    };
+    let step = step("test/run", "问了你", "哪一天？").detail(vec![StepDetail::Answers([asked].into())]);
+    let mut rt = window(nodes![handled(nodes![step])]);
+    press_at(&mut rt, "test/steps");
+    press_at(&mut rt, "test/run");
+    for words in ["哪一天？", "周一", "周五", "晚上也行"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
+    let is_said = |words: &str| rt.elements().iter().any(|info| info.label.as_deref() == Some(words));
+    assert!(is_said("你选了 周五") && is_said("你选了 晚上也行") && !is_said("你选了 周一"));
 }
 
 #[test]

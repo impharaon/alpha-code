@@ -252,12 +252,13 @@ impl ToolDisplays {
     }
 }
 
-/// What a card says about the call's input: the first member that names its subject.
-fn input_summary(input: Option<&Value>) -> String {
+/// What a card says about the call's input: the first member that names its subject, or the first thing it asks the user.
+pub(crate) fn input_summary(input: Option<&Value>) -> String {
     const SUBJECTS: [&str; 9] =
         ["command", "filePath", "path", "pattern", "query", "url", "description", "name", "prompt"];
     let input = input.unwrap_or(&Value::Null);
-    SUBJECTS.iter().find_map(|subject| text(input, subject)).unwrap_or_default().to_owned()
+    let asked = || text(input.get("questions")?.get(0)?, "question");
+    SUBJECTS.iter().find_map(|subject| text(input, subject)).or_else(asked).unwrap_or_default().to_owned()
 }
 
 /// What the model says a command is for.

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_contracts::session::{
-    ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
+    AnsweredQuestion, ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
 };
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
@@ -683,6 +683,45 @@ fn a_step_that_changed_files_opens_to_what_it_changed() {
     let words = words(&rt);
     for wanted in ["周一", "周二", "a.md", "b.md", "~/周报.md", "# 周报", "改动过大，不在此内联展示"]
     {
+        assert!(words.iter().any(|words| words == wanted), "{wanted} in {words:?}");
+    }
+}
+
+#[test]
+fn a_question_that_was_answered_says_what_the_user_chose_and_opens_to_all_there_was() {
+    let question = |question: &str, options: &[(&str, bool)], own: &[&str]| AnsweredQuestion {
+        question: text(question),
+        options: options.iter().map(|(words, is_chosen)| (text(words), *is_chosen)).collect(),
+        own: own.iter().map(|own| text(own)).collect(),
+    };
+    let step = |part: &str, about: &str, all: Vec<AnsweredQuestion>| {
+        let done = card("question", ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
+        row(part, TimelineItemView::ToolCard(gave(StepResult::Answers(all.into()), done)))
+    };
+    let wordy = "先写结果，".repeat(20);
+    let mut rt = runtime(&chat(vec![
+        asked("msg_1", "写周报"),
+        step(
+            "both",
+            "给谁看？",
+            vec![
+                question("给谁看？", &[("负责人", true), ("项目组", true), ("所有人", false)], &[]),
+                question("什么时候要？", &[("周五", false)], &[]),
+            ],
+        ),
+        said("aside", "好的。"),
+        step("own", "怎么写？", vec![question("怎么写？", &[], &[&wordy])]),
+        said("answer", "写好了。"),
+    ]));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert_eq!(label(&rt, "conversation/item-both"), "问了你 给谁看？ 你选了 负责人、项目组");
+    let own = label(&rt, "conversation/item-own");
+    assert!(own.starts_with("问了你 怎么写？ 你选了 先写结果") && own.ends_with('…'), "{own}");
+    for part in ["both", "own"] {
+        press(&mut rt, &format!("conversation/item-{part}"));
+    }
+    let words = words(&rt);
+    for wanted in ["给谁看？", "负责人", "项目组", "所有人", "什么时候要？", "周五", &wordy] {
         assert!(words.iter().any(|words| words == wanted), "{wanted} in {words:?}");
     }
 }

@@ -238,19 +238,24 @@ fn an_export_leaves_what_another_program_put_there_meanwhile() {
     let mut desktop = Desktop::new("chats-taken");
     let _engine = desktop.keeps_a_chat();
     let place = desktop.outside.folder.path.join("chats.db");
-    desktop.runs(Command::ExportChats);
-    // The lane is at something else until the other program was there.
-    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
-    *desktop.folders.before_opening.lock().unwrap() = Some(Box::new(move || waits.recv().unwrap()));
-    desktop.host.run_command(desktop.window, Command::OpenBackups).unwrap();
-    desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
-    desktop.redraw();
-    fs::write(&place, "theirs").unwrap();
-    goes_on.send(()).unwrap();
-    desktop.settles();
-    assert_eq!(desktop.says(), refused(Message::WorkspaceFileCopyTaken));
-    assert_eq!(fs::read_to_string(&place).unwrap(), "theirs");
-    assert!(desktop.folders.shown.lock().unwrap().is_empty());
+    for shown in [None, Some("what the dialog asked about")] {
+        fs::remove_file(&place).ok();
+        shown.into_iter().for_each(|shown| fs::write(&place, shown).unwrap());
+        desktop.runs(Command::ExportChats);
+        // The lane is at something else until the other program was there.
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        *desktop.folders.before_opening.lock().unwrap() = Some(Box::new(move || waits.recv().unwrap()));
+        desktop.host.run_command(desktop.window, Command::OpenBackups).unwrap();
+        desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
+        desktop.redraw();
+        fs::write(place.with_extension("new"), "theirs").unwrap();
+        fs::rename(place.with_extension("new"), &place).unwrap();
+        goes_on.send(()).unwrap();
+        desktop.settles();
+        assert_eq!(desktop.says(), refused(Message::WorkspaceFileCopyTaken), "{shown:?}");
+        assert_eq!(fs::read_to_string(&place).unwrap(), "theirs", "{shown:?}");
+        assert!(desktop.folders.shown.lock().unwrap().is_empty());
+    }
 
     // The dialog has asked about it now.
     desktop.runs(Command::ExportChats);

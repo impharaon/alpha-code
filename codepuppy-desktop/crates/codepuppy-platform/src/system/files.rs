@@ -40,23 +40,44 @@ pub enum Handed<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyPlace {
     path: PathBuf,
-    /// Something was there, and the dialog of the system has asked whether it may be replaced.
-    was_taken: bool,
+    /// What was there. The dialog of the system has asked whether it may be replaced.
+    was_there: Option<Found>,
+}
+
+/// What stands at a path, with every link followed. A link that leads nowhere stands there itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Found {
+    real: PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl Found {
+    fn at(path: &Path) -> Option<Found> {
+        let own = fs::symlink_metadata(path).ok()?;
+        let led = fs::canonicalize(path).and_then(|real| Ok((fs::metadata(&real)?, real)));
+        let (about, real) = led.unwrap_or_else(|_| (own, path.to_path_buf()));
+        Some(Found { identity: identity_of(&real, &about).ok(), real })
+    }
 }
 
 impl CopyPlace {
     /// The user has chosen `path` just now.
     pub fn chosen_now(path: PathBuf) -> CopyPlace {
-        CopyPlace { was_taken: fs::symlink_metadata(&path).is_ok(), path }
+        CopyPlace { was_there: Found::at(&path), path }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Whether what is there may be replaced.
-    pub const fn was_taken(&self) -> bool {
-        self.was_taken
+    /// Whether something is replaced there now, which is what the user was asked about. `Taken`: something else is
+    /// there by now, or the way there leads elsewhere.
+    pub fn replaces(&self) -> Result<bool, SystemFailure> {
+        match Found::at(&self.path) {
+            None => Ok(false),
+            now if now == self.was_there => Ok(true),
+            Some(_) => Err(SystemFailure::Taken),
+        }
     }
 }
 
@@ -237,7 +258,7 @@ pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> Result<(), SystemFailure> 
 
 fn copy_to_with(from: &Path, to: &CopyPlace, store: Option<&dyn FileReplacePort>) -> Result<(), SystemFailure> {
     let source = fs::canonicalize(from)?;
-    if to.was_taken && fs::canonicalize(&to.path).is_ok_and(|there| there == source) {
+    if to.was_there.as_ref().is_some_and(|there| there.real == source) {
         return Ok(());
     }
     write_place(to, store, |path, file| {
@@ -255,7 +276,8 @@ fn write_place(
     store: Option<&dyn FileReplacePort>,
     write: impl Fn(&Path, Option<File>) -> io::Result<()>,
 ) -> Result<(), SystemFailure> {
-    if !to.was_taken {
+    let replaces = to.replaces()?;
+    let Some(there) = to.was_there.as_ref().filter(|_| replaces) else {
         let Some(store) = store else { return Ok(put_where_free(&to.path, |p, f| write(p, Some(f)))?) };
         let parent = canonical_path(to.path.parent().ok_or(SystemFailure::Gone)?)?;
         let name = to.path.file_name().and_then(|n| n.to_str()).ok_or(SystemFailure::NotPermitted)?;
@@ -269,13 +291,13 @@ fn write_place(
             CommitOutcome::Failed(FileFailure::Missing) => Err(SystemFailure::Gone),
             CommitOutcome::Failed(_) | CommitOutcome::Unknown(_) => Err(SystemFailure::Unknown),
         };
-    }
-    let there = fs::canonicalize(&to.path).ok();
-    let target = there.as_deref().unwrap_or(&to.path);
-    match put_in_place(target, |p, f| write(p, Some(f))) {
+    };
+    // To write it may take a while.
+    let is_still_there = || to.replaces().map(drop).map_err(|_| io::Error::from(ErrorKind::AlreadyExists));
+    match put_in_place(&there.real, |p, f| write(p, Some(f)).and_then(|()| is_still_there())) {
         // The user chose this one place, and beside it the system may let us write nothing.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            Ok(put_straight_to(target, true, |p, f| write(p, Some(f)))?)
+            Ok(put_straight_to(&there.real, true, |p, f| is_still_there().and_then(|()| write(p, Some(f))))?)
         }
         written => Ok(written?),
     }
@@ -392,6 +414,62 @@ mod tests {
         fs::write(folder.join("free.csv"), "theirs").unwrap();
         assert_eq!(save_text("ours", &free), Err(SystemFailure::Taken));
         assert_eq!(fs::read_to_string(folder.join("free.csv")).unwrap(), "theirs");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The user said that this one file may be replaced. What came into its place since, or where the way there leads
+    /// by now, they were not asked about.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_replaces_only_the_file_that_was_there_when_the_user_chose_it() {
+        use std::os::unix::fs::symlink;
+        let folder = fs::canonicalize(folder("swapped")).unwrap();
+        let (project, elsewhere) = (folder.join("project"), folder.join("home"));
+        let (bills, notes, from) = (project.join("bills.csv"), elsewhere.join("bills.csv"), folder.join("from.csv"));
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(&notes, "what the user wrote").unwrap();
+        fs::write(&from, "new").unwrap();
+        let swap = |swapped: &str| match swapped {
+            "a link" => {
+                fs::remove_file(&bills).unwrap();
+                symlink(&notes, &bills).unwrap();
+            }
+            "a folder that is a link" => {
+                fs::remove_dir_all(&project).unwrap();
+                symlink(&elsewhere, &project).unwrap();
+            }
+            _ => {
+                fs::write(project.join("other"), "what the user wrote").unwrap();
+                fs::rename(project.join("other"), &bills).unwrap();
+            }
+        };
+        let export = |way: &str, to: &CopyPlace| match way {
+            "words" => save_text("new", to),
+            _ => SystemFiles::default().save_copy(Handed::Own(&from), to),
+        };
+        for swapped in ["a link", "a folder that is a link", "another file"] {
+            for way in ["words", "a copy"] {
+                fs::remove_file(&project).or_else(|_| fs::remove_dir_all(&project)).ok();
+                fs::create_dir_all(&project).unwrap();
+                fs::write(&bills, "older").unwrap();
+                let place = now(&bills);
+                swap(swapped);
+                let done = export(way, &place);
+                let kept = [&notes, &bills].map(|path| fs::read_to_string(path).unwrap());
+                assert_eq!(
+                    (done, kept),
+                    (Err(SystemFailure::Taken), ["what the user wrote"; 2].map(String::from)),
+                    "{way}, {swapped}"
+                );
+                assert!(fs::read_dir(&project).unwrap().count() == 1, "nothing it began is left: {way}, {swapped}");
+            }
+        }
+        // It was taken away since: nothing is replaced, and the place is the one the user chose.
+        fs::remove_file(&bills).unwrap();
+        fs::write(&bills, "older").unwrap();
+        let place = now(&bills);
+        fs::remove_file(&bills).unwrap();
+        assert_eq!((save_text("new", &place), fs::read_to_string(&bills).unwrap()), (Ok(()), String::from("new")));
         fs::remove_dir_all(&folder).unwrap();
     }
 

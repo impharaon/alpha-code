@@ -149,7 +149,7 @@ fn page() -> ViewProps {
         has_chat: true,
         folder: String::from("src"),
         files: FilesState::Listed(vec![item("src/bin", FileNodeKind::Folder), main]),
-        changes: Some(vec![
+        changes: ChangesState::Listed(vec![
             ChangedFileView {
                 path: String::from("src/main.rs"),
                 kind: ChangeKind::Modified,
@@ -424,8 +424,20 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
     let unselected = view(&ViewProps { selected_change: None, ..props.clone() });
     assert!(unselected.find(HUNKS_KEY).is_none());
     assert!(unselected.find("workspace/hunks-omitted").is_none());
-    let none = view(&ViewProps { changes: Some(Vec::new()), ..props.clone() });
+    let none = view(&ViewProps { changes: ChangesState::Listed(Vec::new()), ..props.clone() });
     assert!(none.find("workspace/changes-none").is_some() && none.find(CHANGES_KEY).is_none());
+    // That git gave no answer is not that nothing changed. It is asked again from there.
+    let unread = ViewProps {
+        changes: ChangesState::Failed(Message::WorkspaceGitMissing),
+        directory: page().directory,
+        ..props.clone()
+    };
+    let failed = view(&unread);
+    assert_eq!(failed.validate(), Ok(()));
+    assert!(["workspace/changes-none", CHANGES_KEY].iter().all(|key| failed.find(key).is_none()));
+    let again = press(&mut runtime(failed, Locale::ZhCn), "workspace/changes-read");
+    let again = again.and_then(|intent| intent_action(&unread, intent));
+    assert_eq!(again, Some(FeatureAction::ShowReview(ReviewShown::All)));
 
     let entry = |words| press_entry(&props, REVIEW_MENU_KEY, words);
     assert_eq!(entry("本回合变更"), Some(FeatureAction::ShowReview(ReviewShown::Turn)));
@@ -862,7 +874,7 @@ fn a_long_way_to_a_folder_stays_inside_the_rail() {
         typed: deep.clone(),
         files: FilesState::Listed(vec![item(&format!("{long}/{long}/{long}.rs"), FileNodeKind::File)]),
         produced: ProducedState::Files(vec![named]),
-        changes: Some(vec![change("a.rs"), change(&format!("{long}.rs"))]),
+        changes: ChangesState::Listed(vec![change("a.rs"), change(&format!("{long}.rs"))]),
         ..page()
     };
     let review = |review_shown| ViewProps { tab: WorkspaceTab::Review, review_shown, ..far.clone() };

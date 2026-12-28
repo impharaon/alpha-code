@@ -596,7 +596,8 @@ pub struct WorkspaceGit {
 
 impl WorkspaceGit {
     pub fn new(root: CanonicalDirectory) -> Result<Self, GitError> {
-        Ok(Self { git: installed_git().ok_or(GitError::Missing)?, root })
+        let git = installed_git().ok_or_else(|| repository_of(&root, GitError::Missing))?;
+        Ok(Self { git, root })
     }
 
     /// Every changed file of the workspace, by path.
@@ -1097,7 +1098,12 @@ impl WorkspaceGit {
 
     fn inside_a_repository(&self) -> Result<(), GitError> {
         let (status, printed) = self.run(&["rev-parse", "--is-inside-work-tree"], GIT_READ_TIMEOUT)?;
-        if status.success() && printed.starts_with(b"true") { Ok(()) } else { Err(GitError::NoRepository) }
+        match status.success() {
+            true if printed.starts_with(b"true") => Ok(()),
+            // Inside of the repository's own storage.
+            true => Err(GitError::NoRepository),
+            false => Err(repository_of(&self.root, GitError::Refused)),
+        }
     }
 
     fn read(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
@@ -1201,6 +1207,38 @@ impl WorkspaceGit {
         let fed = writer.and_then(|w| w.join().ok());
         Ok((status, fed, answer.and_then(|answer| answer.join().ok())))
     }
+}
+
+/// Why nothing is known of the repository `root` is in: `unread` when there is one. Git answers for one it cannot
+/// read, be it broken or somebody else's, as it does for a folder without one.
+fn repository_of(root: &CanonicalDirectory, unread: GitError) -> GitError {
+    /// What every repository has. Git takes a folder without any of it for no repository.
+    const KEPT: [&str; 3] = ["HEAD", "objects", "refs"];
+    let is_there = |place: &Path| match place.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(error) => Err(GitError::NotRun(failure_of(error.kind()))),
+    };
+    let holds_one = |folder: &Path| {
+        let storage = folder.join(".git");
+        // A worktree and a submodule have a file there that says where it is.
+        let is_folder = storage.metadata().is_ok_and(|found| found.is_dir());
+        if !is_folder {
+            return is_there(&storage);
+        }
+        KEPT.iter().try_fold(false, |found, name| Ok(found || is_there(&storage.join(name))?))
+    };
+    let disk = |folder: &Path| folder.metadata().ok().and_then(|found| commit_identity_of(&found)).map(|it| it.volume);
+    let root = Path::new(root.as_str());
+    // Git looks no further than the disk the folder is on.
+    for folder in root.ancestors().take_while(|folder| disk(folder) == disk(root)) {
+        match holds_one(folder) {
+            Ok(false) => {}
+            Ok(true) => return unread,
+            Err(error) => return error,
+        }
+    }
+    GitError::NoRepository
 }
 
 fn parse_git_oid(printed: &[u8]) -> Result<String, GitError> {

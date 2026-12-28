@@ -25,8 +25,8 @@ use codepuppy_workspace::{
     ways_to,
 };
 use feature_workspace::{
-    ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
-    TextLaid, WorkspaceTab,
+    ChangeAction, ChangesState, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState,
+    ReviewShown, TextLaid, WorkspaceTab,
 };
 
 use super::receipts::{Scope, nothing};
@@ -64,8 +64,7 @@ pub struct WorkspaceFacts {
     pub files: Vec<feature_workspace::FileTreeItemView>,
     /// The folders whose files were asked for, by their path; the open one is empty.
     pub folders: BTreeMap<String, FolderLook>,
-    /// What git says; `None` until it was asked, and when it gave no answer.
-    pub changes: Option<Vec<feature_workspace::ChangedFileView>>,
+    pub changes: ChangesState,
     /// Git was asked.
     pub is_git_asked: bool,
     /// Hunks of each changed path.
@@ -285,7 +284,7 @@ enum LookAt {
     },
 }
 
-/// What a look found; a part that could not be read leaves what the page already shows.
+/// What a look found.
 enum Found {
     Tree(BTreeSet<String>, Result<TreeFound, DomainError>),
     Changes(Result<ChangesFound, DomainError>),
@@ -583,7 +582,7 @@ impl Own<'_, WorkspaceScope> {
                 facts.files = files;
             }
             Found::Changes(Ok(ChangesFound { changes, shown })) => {
-                facts.changes = Some(workspace_binding::change_items(changes));
+                facts.changes = workspace_binding::change_items(changes);
                 // A diff kept for a file that changed since would show what is no longer there.
                 facts.hunks.clear();
                 facts.hunks_omitted.clear();
@@ -603,7 +602,10 @@ impl Own<'_, WorkspaceScope> {
                 }
                 return Some(error.into());
             }
-            Found::Changes(Err(error)) => return Some(error.into()),
+            Found::Changes(Err(error)) => {
+                facts.changes = ChangesState::Failed(workspace_binding::error_message(&error));
+                return Some(error.into());
+            }
         }
         None
     }
@@ -1649,7 +1651,7 @@ impl HostCore {
             let found = looks.map(|look| look.run(&directory));
             Box::new(move |own, _, effects| {
                 own.service.folder_looked_at(&seen);
-                // Nobody pressed for this look: one that failed leaves the page as it was.
+                // Nobody pressed for this look: the page alone says that it failed.
                 found.into_iter().for_each(|found| drop(own.show_found(&seen, found)));
                 let changed = ChangedFiles::Reported(changed);
                 effects.look_again(WorkspaceEffect::FilesChanged { workspace: seen, changed });
@@ -1704,7 +1706,7 @@ impl HostCore {
                 let is_deleted = |change: &feature_workspace::ChangedFileView| {
                     change.path == path && change.kind == feature_workspace::ChangeKind::Deleted
                 };
-                facts.changes.iter().flatten().any(is_deleted)
+                facts.changes.listed().iter().any(is_deleted)
             });
             // Only the diff can show a file that is not there any more. The page of the changes stays: the
             // diff is on it, and the file under a tab of its own.
@@ -2520,7 +2522,7 @@ mod tests {
     }
 
     fn changes(host: &DesktopHost, window: WindowId) -> Vec<String> {
-        props(host, window).changes.into_iter().flatten().map(|change| change.path).collect()
+        props(host, window).changes.listed().iter().map(|change| change.path.clone()).collect()
     }
 
     fn page_state(host: &DesktopHost, window: WindowId) -> PreviewPaneState {
@@ -2649,6 +2651,39 @@ mod tests {
         assert!(host.workspaces_snapshot().open.is_empty() && host.core.borrow().workspace.facts.is_empty());
         let next = host.open_window(Surface::Workspace).window();
         assert_eq!(host.chat(next), None, "a folder closed everywhere is not opened again by itself");
+    }
+
+    /// Git cannot read the repository any more after it said that nothing changed: the page does not go on saying
+    /// so, whoever asked, and has the changes once Git can.
+    #[test]
+    fn a_repository_git_cannot_read_is_not_shown_as_one_without_changes() {
+        let folder = Folder::repository("unread", &[("a.txt", "a\n")]);
+        let host = real_host(Some(&folder), |_| {});
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 900.0), Env::new(false, 2.0));
+        look_at_all(&host, window);
+        draw(&mut rt);
+        let shown = |rt: &Runtime<WindowShell>| {
+            ["workspace/changes-none", "workspace/changes-failed"].map(|key| rt.find(key).is_some())
+        };
+        assert_eq!(shown(&rt), [true, false]);
+
+        let head = folder.read(".git/HEAD");
+        folder.put(".git/HEAD", "broken");
+        folder.put("a.txt", "changed\n");
+        let file = folder.0.join("a.txt").to_string_lossy().into_owned();
+        let event = String::from("evt_1");
+        assert!(host.folder_changed(&FolderChange { event, directory: folder.directory(), file }));
+        draw(&mut rt);
+        assert_eq!((shown(&rt), changes(&host, window)), ([false, true], Vec::new()), "nobody asked");
+        look_at_all(&host, window);
+        draw(&mut rt);
+        assert_eq!((shown(&rt), changes(&host, window)), ([false, true], Vec::new()), "the user looks");
+
+        folder.put(".git/HEAD", &head);
+        press(&mut rt, "workspace/changes-read");
+        assert_eq!((shown(&rt), changes(&host, window)), ([false; 2], vec![String::from("a.txt")]));
     }
 
     /// Presses `key` on the page the window shows, without waiting for what is on its way: the next
@@ -5313,7 +5348,7 @@ mod tests {
         look_at_all(&host, window);
         draw(&mut rt);
         press(&mut rt, &change_button(0, "open"));
-        assert_eq!(props(&host, window).changes.as_ref().unwrap()[0].additions, 2100);
+        assert_eq!(props(&host, window).changes.listed()[0].additions, 2100);
         // 1 context line ("start") + 2100 added lines = 2101 total; DIFF_LINES = 2000 -> 101 omitted.
         let omitted_notice = rt.elements().into_iter().filter_map(|info| info.text).any(|text| text.contains("… +101"));
         assert!(omitted_notice, "cut diff must tell the user how many lines are missing (… +101)");

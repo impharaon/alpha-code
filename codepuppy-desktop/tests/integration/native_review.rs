@@ -270,11 +270,22 @@ fn what_keeps_the_changes_from_the_page_is_said_and_read_again_works() {
         says(rt, "workspace/turn-state") == Some(Message::WorkspaceTurnNoRepository.key())
     });
 
-    repository(&world.folder.path, &[("a.rs", "b\n")]);
-    world.engine.state().compares_nothing = true;
-    world.engine.end_turn(&session);
+    // One that Git cannot read is not a folder without one.
     let failed =
         |rt: &Runtime<WindowShell>| says(rt, "workspace/turn-state") == Some(Message::WorkspaceTurnFailed.key());
+    repository(&world.folder.path, &[("a.rs", "b\n")]);
+    let head = world.folder.path.join(".git/HEAD");
+    let kept = std::fs::read(&head).unwrap();
+    std::fs::write(&head, "broken").unwrap();
+    world.engine.say(&session, "one moment");
+    until(&mut rt, "that the repository cannot be read", failed);
+    std::fs::write(&head, kept).unwrap();
+    press(&mut rt, "workspace/turn-read");
+    let clean = Some(Message::WorkspaceTurnClean.key());
+    until(&mut rt, "that nothing changed", |rt| says(rt, "workspace/turn-state") == clean);
+
+    world.engine.state().compares_nothing = true;
+    world.engine.end_turn(&session);
     until(&mut rt, "the failure", failed);
     press(&mut rt, "workspace/turn-read");
     until(&mut rt, "the failure again", failed);

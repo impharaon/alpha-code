@@ -688,6 +688,33 @@ fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     assert_eq!(outside.prefix(), Err(GitError::NoRepository));
 }
 
+/// Git says the same of a folder without a repository and of a repository it cannot read.
+#[test]
+fn a_repository_git_cannot_read_is_not_taken_for_none() {
+    let (scratch, git) = repository("unread", &[("inner/a.txt", "a\n")]);
+    put(&scratch, "inner/a.txt", "changed\n");
+    let inner = WorkspaceGit::new(CanonicalDirectory::new(scratch.path().join("inner").to_str().unwrap()).unwrap());
+    let inner = inner.unwrap();
+    let says = || [git.changes().map(drop), inner.changes().map(drop), inner.prefix().map(drop)];
+    assert_eq!(says(), [Ok(()); 3]);
+    let storage = scratch.path().join(".git");
+    let head = std::fs::read(storage.join("HEAD")).unwrap();
+    std::fs::write(storage.join("HEAD"), "\0").unwrap();
+    assert_eq!(says(), [Err(GitError::Refused); 3], "its head is broken");
+    std::fs::write(storage.join("HEAD"), head).unwrap();
+    assert_eq!(says(), [Ok(()); 3]);
+    // A worktree whose repository went away.
+    let away = scratch.path().join("away");
+    std::fs::rename(&storage, &away).unwrap();
+    std::fs::write(&storage, "gitdir: /nowhere/at/all\n").unwrap();
+    assert_eq!(says(), [Err(GitError::Refused); 3], "what it belongs to is not there");
+    std::fs::remove_file(&storage).unwrap();
+    // Git keeps nothing in these.
+    assert_eq!(says(), [Err(GitError::NoRepository); 3]);
+    std::fs::create_dir(&storage).unwrap();
+    assert_eq!(says(), [Err(GitError::NoRepository); 3]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_behind_a_link_out_of_the_workspace_is_neither_staged_nor_reverted() {

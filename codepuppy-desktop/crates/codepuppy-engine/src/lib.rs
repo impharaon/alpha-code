@@ -27,7 +27,7 @@ pub mod storage;
 #[cfg(test)]
 mod test_support;
 
-pub use attached::{bytes_as_sent, copy_as_pressed, is_copied, is_still_at, read_as_pressed, version_now};
+pub use attached::{SentFile, copy_as_pressed, is_copied, is_still_at, read_as_pressed, version_now};
 pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter};
 pub use client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,
@@ -36,8 +36,8 @@ pub use client::{
 pub use connection::{
     CallEnd, ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCall, ConnectorCalls, ConnectorSignIn,
     ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
-    EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, LocalConnector,
-    OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
+    EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, Lineage,
+    LocalConnector, OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use managed::{

@@ -667,7 +667,11 @@ impl Shared {
     }
 
     fn deliver(&self, frame: &SseFrame) {
-        let event = serde_json::from_str::<serde_json::Value>(&frame.data).unwrap_or_default();
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+            // Nobody knows what it said, so it is missing like one that never came.
+            let cursor = lock(&self.state).cursor.clone();
+            return self.publish(&EngineLiveNotification::GapDetected { cursor });
+        };
         // The engine sends no `id:` lines today; its events carry their id themselves.
         let id = frame.id.as_deref().or_else(|| event.get("id").and_then(serde_json::Value::as_str));
         let projected = lock(&self.projector).project(&event);

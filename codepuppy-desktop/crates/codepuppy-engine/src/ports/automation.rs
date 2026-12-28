@@ -213,7 +213,7 @@ impl EngineConnectionHandle {
     /// Whether the engine that ran the last turn of `session` is gone. Unread, the next probe asks again.
     fn is_left_open(&self, session: &SessionId, at_work: AtWork) -> bool {
         let is_quiet = !at_work.background && !at_work.session;
-        is_quiet && read_info(self, session).is_ok_and(|info| was_cut_off(self, session, &info))
+        is_quiet && read_info(self, session).and_then(|info| was_cut_off(self, session, &info)) == Ok(true)
     }
 
     /// The last text of the answer `message`, paginating up to [`MAX_PAGES`] and distinguishing transient

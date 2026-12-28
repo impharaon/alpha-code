@@ -91,7 +91,8 @@ pub enum ProjectionOutcome {
     Written,
     /// The new projection equals the current last-good document; nothing was written.
     Unchanged,
-    /// The user's part of the last-good document is the one it had; without layers it was left untouched.
+    /// The user's part of the last-good document is the one it had; without layers it was left untouched. While that part
+    /// cannot be read nothing is written, and the projection failed.
     KeptLastGood { cause: KeepCause, last_good: LastGoodState },
     /// The atomic write failed; `Definite` keeps the old document, `Ambiguous` may not.
     WriteFailed(MutationFailure<StorageFailure>),
@@ -305,19 +306,19 @@ fn encode(user: Map<String, Value>, layers: Option<&ConfigLayers>) -> Option<Vec
     Some(bytes)
 }
 
-/// The user's part of the last-good document. `None` when it cannot be told apart.
-fn users_part(store: &dyn EngineConfigStore) -> Option<Map<String, Value>> {
-    let bytes = match store.read_last_good() {
-        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
+/// The user's part of the last-good document, or why nobody can read that. Nothing of one that is no document is the
+/// user's: the engine could not read it either.
+fn users_part(store: &dyn EngineConfigStore) -> Result<Map<String, Value>, StorageFailure> {
+    let bytes = match store.read_last_good()? {
+        RawReadOutcome::Bytes(bytes) => bytes,
         // The user never had a configuration that could be read.
-        Ok(RawReadOutcome::Missing) => return Some(Map::new()),
-        Err(_) => return None,
+        RawReadOutcome::Missing => return Ok(Map::new()),
     };
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let kept = text.lines().next().and_then(|first| first.strip_prefix(USERS_PART));
-    match kept.map_or_else(|| parse_jsonc(&bytes).ok(), |kept| serde_json::from_str(kept).ok())? {
-        Value::Object(user) => Some(user),
-        _ => None,
+    let first = std::str::from_utf8(&bytes).ok().and_then(|text| text.lines().next());
+    let kept = first.and_then(|first| first.strip_prefix(USERS_PART));
+    match kept.map_or_else(|| parse_jsonc(&bytes).ok(), |kept| serde_json::from_str(kept).ok()) {
+        Some(Value::Object(user)) => Ok(user),
+        _ => Ok(Map::new()),
     }
 }
 
@@ -332,8 +333,12 @@ fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) 
     let keep = |cause| {
         let kept = ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store) };
         let Some(layers) = layers else { return kept };
-        // Nothing of a document nobody can read is the user's; the engine could not read it either.
-        match put(store, users_part(store).unwrap_or_default(), Some(layers)) {
+        // What the user wrote is in there and nowhere else, so nothing is written over it unread.
+        let user = match users_part(store) {
+            Ok(user) => user,
+            Err(failure) => return ProjectionOutcome::WriteFailed(MutationFailure::definite(failure)),
+        };
+        match put(store, user, Some(layers)) {
             failed @ ProjectionOutcome::WriteFailed(_) => failed,
             _ => kept,
         }

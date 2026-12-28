@@ -631,6 +631,35 @@ fn revert_waits_for_turn_end_on_busy_and_sends_twice_total() {
     assert!(sessions.take_checkpoint_notices().is_empty());
 }
 
+/// The stream breaks and comes back within one engine, whose turn goes on meanwhile. What the user wants to go back to
+/// waits for the end of that turn all the same: only another engine knows nothing of it.
+#[test]
+fn a_revert_that_waits_outlives_a_break_of_the_stream_of_the_same_engine() {
+    use crate::{CheckpointDropReason, SessionEffect};
+
+    for (goes_on_with, sent, dropped) in [(1, true, Vec::new()), (2, false, vec![CheckpointDropReason::EngineChanged])]
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        let revert = sessions.edit_message(&chat_key, &mid("msg_3"), address).unwrap();
+        answered(&mut sessions, Err(ControlFailure::Busy));
+
+        sessions.apply(Command::StreamDisconnected).unwrap();
+        assert_eq!(sessions.take_effects(), Vec::new(), "nobody knows yet whether it goes on");
+        sessions.apply(Command::StreamReconnected { generation: generation(goes_on_with) }).unwrap();
+        // The turn ended while nobody listened.
+        read(
+            &mut sessions,
+            HistorySnapshot { generation: generation(goes_on_with), seq: EventSeq::new(20), ..history(None) },
+        );
+        let effects = if sent { vec![SessionEffect::Control(revert)] } else { Vec::new() };
+        let told: Vec<_> = sessions.take_checkpoint_notices().into_iter().map(|notice| notice.reason).collect();
+        assert_eq!((sessions.take_effects(), told), (effects, dropped), "engine {goes_on_with}");
+    }
+}
+
 #[test]
 fn revert_busy_when_turn_never_ends_sends_no_more_reports_reason_and_keeps_composer_free() {
     use crate::{CheckpointDropReason, CheckpointNotice};
@@ -656,7 +685,7 @@ fn revert_busy_when_turn_never_ends_sends_no_more_reports_reason_and_keeps_compo
         assert_eq!(draft(&sessions, &chat_key).0, "half a thought, typed freely");
 
         // Turn never ends: stream disconnects -> wish dropped with plain notice, no further send.
-        sessions.apply(Command::StreamDisconnected).unwrap();
+        sessions.apply(Command::EngineGone).unwrap();
         assert!(sessions.take_effects().is_empty(), "no further send");
         assert!(sessions.snapshot().moving.is_empty(), "moving cleared");
         assert_eq!(

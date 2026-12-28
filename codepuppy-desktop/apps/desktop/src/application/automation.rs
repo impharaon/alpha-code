@@ -1561,9 +1561,10 @@ mod tests {
             Ok(asks.iter().filter(|asked| &asked.session == session).cloned().collect())
         }
 
-        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> codepuppy_engine::Lineage {
             let works_for = self.0.inbox.works_for.lock().unwrap();
-            Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
+            let line = std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned());
+            Ok(Some(line.collect()))
         }
 
         fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -3474,7 +3475,12 @@ mod tests {
     fn doubt_131_paid_schedule_question_read_failure_keeps_chat_and_rereads_answer() {
         let world = World::new("model-read-retry-131");
         let host = world.start();
-        let (_, mut rt) = unclear(&host);
+        let (window, mut rt) = unclear(&host);
+        let plan = || {
+            let core = host.core.borrow();
+            core.windows.get(&window).unwrap().parts.automation().new.as_ref().and_then(|new| new.plan.schedule())
+        };
+        let unasked = plan();
         press(&mut rt, ASK);
         rest(&host);
 
@@ -3485,15 +3491,15 @@ mod tests {
         world.engines.inbox.fail_report_reads.store(1, Ordering::SeqCst);
         answers(&world, &host, done());
         let failed_on_first_read = reads(&mut rt, &said(Message::AutomationModelUnavailable));
-        let removed_before_read = world.engines.inbox.removed.lock().unwrap().len();
+        let before_read = (plan() == unasked, world.engines.inbox.removed.lock().unwrap().len());
 
         // Next 1s poll re-reads the completed answer, fills in the schedule, and only then removes the temporary chat.
         world.clock.advance_millis(1_100);
         rest(&host);
-        let parsed = reads(&mut rt, "已识别为 每天 11:30");
-        let removed_after_read = world.engines.inbox.removed.lock().unwrap().len();
+        let after_read = (plan(), world.engines.inbox.removed.lock().unwrap().len());
 
-        assert_eq!((failed_on_first_read, removed_before_read, parsed, removed_after_read), (false, 0, true, 1),);
+        let every_day = Some(ScheduleSpec::cron("30 11 * * *").unwrap());
+        assert_eq!((failed_on_first_read, before_read, after_read), (false, (true, 0), (every_day, 1)));
         nothing_is_left(&world, &host);
         host.shutdown(PATIENCE);
     }

@@ -321,6 +321,32 @@ fn what_was_written_of_an_answer_stays_when_its_engine_is_gone() {
     assert_eq!(shown(&sessions).1, ExecutionStatus::Running { turn_id: None });
 }
 
+/// A history that cannot say how the last turn stands says nothing of it, so what was heard last counts on and another
+/// look is taken at once. Whichever can say it tells what became of the turn.
+#[test]
+fn a_history_that_cannot_say_how_the_turn_stands_is_followed_by_one_more() {
+    use HistoryExecution::{CutOff, Idle, Unread};
+    let s = || session("ses_1");
+    for (is_stopped, is_news) in [(false, true), (true, false)] {
+        let mut sessions = SessionService::new();
+        sessions.apply_history(s(), history(1, 0, Vec::new(), Idle)).unwrap();
+        sessions.apply_live_event(s(), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
+        if is_stopped {
+            sessions.apply(Command::RequestStop { session: s() }).unwrap();
+        }
+        sessions.apply(Command::StreamDisconnected).unwrap();
+        let mut reads = |execution| {
+            let report = sessions.apply_history(s(), history(2, 0, Vec::new(), execution)).unwrap();
+            let status = sessions.snapshot().timeline(&s()).unwrap().status().clone();
+            (report.needs_another_snapshot, report.has_ended, status)
+        };
+        let waits = ExecutionStatus::Disconnected { pending_reconcile: true };
+        assert_eq!(reads(Unread), (true, false, waits.clone()));
+        assert_eq!(reads(Unread), (false, false, waits), "the next one is read when something is heard of the chat");
+        assert_eq!(reads(CutOff), (false, is_news, ExecutionStatus::CutOff));
+    }
+}
+
 /// What a chat was at is over once, whichever way that was heard of: here nobody was listening.
 #[test]
 fn what_ended_while_nobody_listened_is_news_once_unless_the_user_stopped_it() {

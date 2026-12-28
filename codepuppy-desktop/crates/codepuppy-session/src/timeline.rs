@@ -277,6 +277,8 @@ pub enum HistoryExecution {
     Idle,
     /// It ran none, and the last one has no end: its engine was gone before it was done.
     CutOff,
+    /// It ran none, and whether the last one came to its end could not be read.
+    Unread,
     Running {
         turn_id: Option<TurnId>,
     },
@@ -416,6 +418,8 @@ pub struct SessionTimeline {
     pending_generation: Option<EngineGeneration>,
     buffer: Vec<LiveEvent>,
     buffer_overflowed: bool,
+    /// The last history could not say how the turn stands, and another one was asked for because of that.
+    is_execution_unread: bool,
 }
 
 impl SessionTimeline {
@@ -440,6 +444,7 @@ impl SessionTimeline {
             pending_generation: None,
             buffer: Vec::new(),
             buffer_overflowed: false,
+            is_execution_unread: false,
         }
     }
 
@@ -711,16 +716,17 @@ impl SessionTimeline {
         // A status written by a live event newer than the snapshot stays; only the local
         // disconnected overlay gives way to what the engine last reported.
         let status_is_newer = same_generation && self.status_seq.is_some_and(|last| last > floor);
+        let reported = match snapshot.execution {
+            HistoryExecution::Idle => Some(ExecutionStatus::Idle),
+            HistoryExecution::CutOff => Some(ExecutionStatus::CutOff),
+            HistoryExecution::Running { turn_id } => Some(ExecutionStatus::Running { turn_id }),
+            HistoryExecution::Unread => None,
+        };
         if status_is_newer {
             if matches!(self.status, ExecutionStatus::Disconnected { .. }) {
                 self.status = self.reported_status.clone();
             }
-        } else {
-            let reported = match snapshot.execution {
-                HistoryExecution::Idle => ExecutionStatus::Idle,
-                HistoryExecution::CutOff => ExecutionStatus::CutOff,
-                HistoryExecution::Running { turn_id } => ExecutionStatus::Running { turn_id },
-            };
+        } else if let Some(reported) = reported {
             // A history does not say what its turn is at. What was heard of it still holds.
             let goes_on =
                 |phase: &TurnPhase| !reported.rests() || *phase == TurnPhase::Admitted && !snapshot.inbox.is_empty();
@@ -728,6 +734,10 @@ impl SessionTimeline {
             self.reported_status = reported.clone();
             self.status = reported;
             self.status_seq = Some(floor);
+        } else {
+            // What was reported last goes on counting: the history that can say it tells what became of that.
+            self.status = ExecutionStatus::Disconnected { pending_reconcile: true };
+            (self.status_seq, self.phase) = (None, None);
         }
         let inbox = self.merge_inbox(snapshot.inbox, floor);
         self.dock.reset(inbox);
@@ -782,6 +792,15 @@ impl SessionTimeline {
                 Some(ExecutionStatus::Idle) => self.reported_status == ExecutionStatus::CutOff,
                 _ => false,
             };
+        // Unless an event that came since says it.
+        let is_unread = matches!(self.status, ExecutionStatus::Disconnected { .. });
+        if is_unread {
+            // One more look is taken at once, and after that one with whatever is heard of the chat next.
+            report.needs_another_snapshot = !self.is_execution_unread;
+            self.was_stopping = was_stopping;
+            self.awaiting_snapshot = true;
+        }
+        self.is_execution_unread = is_unread;
         if std::mem::take(&mut self.buffer_overflowed) {
             report.needs_another_snapshot = true;
             self.status = ExecutionStatus::Disconnected { pending_reconcile: true };

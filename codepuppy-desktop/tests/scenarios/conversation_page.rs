@@ -2054,7 +2054,8 @@ fn a_finished_turn_is_archived_also_when_the_website_was_away() {
 }
 
 /// The archive has the files of a message as they were sent. One that is another by the end of the turn, whatever its name,
-/// was never sent and stays out; one that was only written again is what it was.
+/// was never sent and stays out; one that was only written again is what it was. A document was sent as the copy that is
+/// made of it, whatever became of the document since; a copy somebody wrote into is not that any more.
 #[test]
 fn only_the_files_that_were_sent_are_archived() {
     let world = World::new("chat-archive-files");
@@ -2062,7 +2063,9 @@ fn only_the_files_that_were_sent_are_archived() {
     world.engine.state().files.push(String::from("named.png"));
     let folder = PathBuf::from(world.directory().as_str());
     let picture = |what: &str| format!("the picture {what}").into_bytes();
-    let names = ["kept.png", "changed.png", "written-again.png", "named.png"];
+    let names =
+        ["kept.png", "changed.png", "written-again.png", "kept.pdf", "changed.pdf", "written-into.pdf", "named.png"];
+    let attached_names = &names[..6];
     for name in names {
         std::fs::write(folder.join(name), picture(name)).unwrap();
     }
@@ -2081,17 +2084,21 @@ fn only_the_files_that_were_sent_are_archived() {
         [&names[..], &["never sent"]].concat().into_iter().filter(|what| has(what)).collect::<Vec<_>>()
     };
 
-    rt.drop_files(names[..3].iter().map(|name| folder.join(name)).collect(), None);
-    until(&mut rt, "the pictures", |rt| attached(rt).len() == 3);
+    rt.drop_files(attached_names.iter().map(|name| folder.join(name)).collect(), None);
+    until(&mut rt, "the files", |rt| attached(rt).len() == attached_names.len());
     let session = send(&world, &mut rt, TALK[0]);
     let message = world.engine.state().prompts.last().unwrap().1.clone();
     until(&mut rt, "what is in them", |_| {
         let (snapshot, message) = (host.session_snapshot(), MessageId::new(message.as_str()).unwrap());
-        let read = |name: &&str| snapshot.sent_file(&message, &format!("file://{}", folder.join(name).display()));
-        names[..3].iter().filter_map(read).filter(|file| file.read.is_some()).count() == 3
+        let read = |name: &&str| snapshot.files_sent(&message)?.get(&format!("file://{}", folder.join(name).display()));
+        attached_names.iter().filter_map(read).filter(|file| file.read.is_some()).count() == attached_names.len()
     });
     std::fs::write(folder.join("changed.png"), picture("never sent")).unwrap();
     std::fs::write(folder.join("written-again.png"), picture("written-again.png")).unwrap();
+    std::fs::write(folder.join("changed.pdf"), picture("never sent")).unwrap();
+    let copies = std::fs::read_dir(folder.join(".codepuppy/attachments")).unwrap();
+    let copies = copies.map(|copy| copy.unwrap().path().join("written-into.pdf"));
+    std::fs::write(copies.into_iter().find(|copy| copy.exists()).unwrap(), picture("never sent")).unwrap();
     let attached_ones = archives(&mut rt, 1, TALK[1], &session);
 
     let names_it = |rt: &mut Runtime<WindowShell>| {
@@ -2110,7 +2117,7 @@ fn only_the_files_that_were_sent_are_archived() {
     let changed = archives(&mut rt, 3, "both are", &session);
     assert_eq!(
         (attached_ones, named, changed),
-        (vec!["kept.png", "written-again.png"], vec!["named.png"], Vec::<&str>::new())
+        (vec!["kept.png", "written-again.png", "kept.pdf", "changed.pdf"], vec!["named.png"], Vec::<&str>::new())
     );
     quit(host, vec![rt]);
 }

@@ -91,7 +91,7 @@ use codepuppy_session::{
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
-use codepuppy_storage::runtime_snapshot::read_published;
+use codepuppy_storage::runtime_snapshot::read_what_counts;
 use codepuppy_storage::{
     ExtensionRuntimeSnapshotStore, FileMark, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path,
     resolve_data_layout, write_durable,
@@ -1540,10 +1540,10 @@ fn fetched_providers(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
-/// What the installed packages mean for an engine that starts now. Of a list that cannot be read nothing counts, as for
-/// the extension, which reads the same one.
-fn live_packages(layout: &ResolvedDataLayout) -> PublishedList {
-    read_published(layout.path(LayoutKey::RuntimeSnapshot)).unwrap_or_default()
+/// What the installed packages mean for an engine that starts now, as the extension reads the same list.
+fn live_packages(layout: &ResolvedDataLayout) -> Result<PublishedList, StartFailure> {
+    let counts = read_what_counts(layout.path(LayoutKey::RuntimeSnapshot));
+    counts.map_err(|_| StartFailure::clean("package-list-unreadable"))
 }
 
 /// The computer-use package that comes with the application is on.
@@ -1665,7 +1665,11 @@ impl ManagedEngineActivator {
         let mut plan = DriverPlan::of(resources.unwrap_or_default(), keeps, config.home.clone());
         plan.program = program.unwrap_or(plan.program);
         let layout = layout.clone();
-        ComputerDriver::new(plan, move || has_computer_use(&live_packages(&layout)), shows)
+        ComputerDriver::new(
+            plan,
+            move || live_packages(&layout).is_ok_and(|packages| has_computer_use(&packages)),
+            shows,
+        )
     }
 
     /// The same, which has the pinned files its connectors need fetched by `fetcher`. Without one only those that
@@ -1817,6 +1821,11 @@ impl ManagedEngineActivator {
             ProjectionOutcome::Written => Ok(HandOver::Changed),
             ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
         }
+    }
+
+    /// The same with what is installed now. While nobody can say what that is, the engine keeps what it has.
+    fn hand_over_packages(&self, builtin: Map<String, Value>) -> Result<HandOver, StartFailure> {
+        self.hand_over_user_config(live_packages(&self.layout)?.skill_folders(), builtin)
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
@@ -2176,10 +2185,6 @@ impl EngineLivePort for LiveConnection {
         Some(&self.connection)
     }
 
-    fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Option<Vec<SessionId>> {
-        self.connection.session_lineage(session, &self.connection.directories().to_engine(directory).ok()?)
-    }
-
     fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
         self.connection.session_lines(asked)
     }
@@ -2392,7 +2397,9 @@ impl ManagedEngineActivator {
         }
         let Plan { spec, mut known, fence } = self.plan(start)?;
         known.loaded = AtomicU64::new(changes);
-        let packages = live_packages(&self.layout);
+        let listed = live_packages(&self.layout);
+        let is_unlisted = listed.is_err();
+        let packages = listed.unwrap_or_default();
         self.hand_over_user_config(packages.skill_folders(), builtin)?;
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
@@ -2435,13 +2442,9 @@ impl ManagedEngineActivator {
             known.recover(&self.desk.credentials);
         }
         let changed = self.desk.changes.load(Ordering::SeqCst);
-        if changed > changes {
-            // While it started, so what it read may be older.
-            self.have_loaded(
-                &known,
-                changed,
-                &self.hand_over_user_config(live_packages(&self.layout).skill_folders(), self.desk.builtin_config()),
-            );
+        if changed > changes || is_unlisted {
+            // While it started, so what it read may be older, or nothing was read of it.
+            self.have_loaded(&known, changed, &self.hand_over_packages(self.desk.builtin_config()));
         }
         self.desk.tell_loaded();
         let clock = Arc::clone(&self.clock);
@@ -2593,7 +2596,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
         }
-        self.hand_over_user_config(live_packages(&self.layout).skill_folders(), builtin).unwrap_or(HandOver::Failed)
+        self.hand_over_packages(builtin).unwrap_or(HandOver::Failed)
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
@@ -2648,7 +2651,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if engines.is_empty() {
             return None;
         }
-        let handed = self.hand_over_user_config(live_packages(&self.layout).skill_folders(), builtin);
+        let handed = self.hand_over_packages(builtin);
         engines.iter().for_each(|engine| self.have_loaded(engine, change, &handed));
         Some(change)
     }
@@ -2902,6 +2905,64 @@ pub(crate) mod tests {
         let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
         let base_writable = inputs.compile(&[]).map_or_else(Vec::new, |(_, writes)| writes.writable);
         LiveFence::new(inputs, base_writable)
+    }
+
+    /// The list of the installed packages is there and cannot be read for a moment. That is not that nothing is installed:
+    /// the engine keeps the skills it has, and the change is one it has yet to take. In a damaged one nothing counts, as
+    /// for the extension.
+    #[test]
+    fn a_list_of_packages_that_cannot_be_read_takes_no_skill_from_the_engine() {
+        let root = folder(&own_executable().unwrap().with_extension("unread-list"), "data");
+        let root_of = DataRoot::new(root.as_str()).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: root_of };
+        let config = ManagedEngineConfig::bundled(&resolve_data_layout(&layout).unwrap());
+        let ownership = codepuppy_platform::claim_root(Path::new(root.as_str())).unwrap().unwrap();
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        let activator = ManagedEngineActivator::new(&layout, &roots, config, &ownership).unwrap();
+        let known = Arc::new(engine(EndingEngine::GENERATION));
+        lock(&activator.desk.engines).insert(known.generation, Arc::clone(&known));
+
+        let seed = include_str!("../../../../tests/samples/catalog-v2/preinstall-seed.json");
+        let seed: Value = serde_json::from_str(seed).unwrap();
+        let packages = seed["packages"].as_array().unwrap();
+        let manifest = &packages.iter().find(|package| package["id"] == "package:dev-kit").unwrap()["manifest"];
+        let skill = manifest["entries"].as_array().unwrap().iter().find(|entry| entry["kind"] == "skill").unwrap();
+        let mut list = serde_json::json!({ "v": 1, "revision": 1, "projectTrust": [], "enabledSkillDirs": [], "packages": [{
+            "packageId": "package:dev-kit", "provider": "bundled", "name": manifest["name"], "scope": "global",
+            "manifestDigest": manifest["treeDigest"], "packageRoot": "/packages/dev", "pluginData": "/plugin-data/dev",
+            "hostCode": false, "secrets": [], "options": {}, "secretRefs": {}, "grants": [],
+            "entries": [{ "entry": skill, "hostName": skill["sourceName"], "enabled": true, "tripped": false }],
+        }] });
+        let package = PublishedList::read(list.to_string().as_bytes()).unwrap().packages.remove(0).key;
+        let leaf = codepuppy_extensions::key::part_folder(skill["id"].as_str().unwrap());
+        let skills = format!("/skills/{package}/{leaf}");
+        list["enabledSkillDirs"] = serde_json::json!([{ "scope": "global", "dir": skills }]);
+        let at = activator.layout.path(LayoutKey::RuntimeSnapshot).to_path_buf();
+        let published = |what: &str| {
+            sh(r#"rm -rf "$1" && mkdir -p "$(dirname "$1")""#, &at);
+            match what {
+                "" => sh(r#"mkdir "$1""#, &at),
+                what => sh(&format!("cat > \"$1\" <<'EOF'\n{what}\nEOF"), &at),
+            }
+        };
+        let seen = || {
+            use codepuppy_engine::projection::EngineConfigStore;
+            let Ok(RawReadOutcome::Bytes(bytes)) = activator.user_config.read_last_good() else { panic!("written") };
+            String::from_utf8(bytes).unwrap().contains(&skills)
+        };
+        published(&list.to_string());
+        let whole = (activator.hand_over_configuration(Map::new()), seen());
+        published("");
+        let unread = (activator.hand_over_configuration(Map::new()), seen());
+        activator.load_packages(Map::new(), false);
+        let has_failed = known.failed_to_load.load(Ordering::SeqCst);
+        let after = seen();
+        published("no list");
+        let damaged = (activator.hand_over_configuration(Map::new()), seen());
+        assert_eq!(
+            (whole, unread, (has_failed, after), damaged),
+            ((HandOver::Changed, true), (HandOver::Failed, true), (true, true), (HandOver::Changed, false))
+        );
     }
 
     /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys

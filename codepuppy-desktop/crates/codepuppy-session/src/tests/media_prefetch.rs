@@ -679,7 +679,7 @@ fn what_was_in_a_file_is_known_of_a_message_that_arrived_before_it_was_read() {
         has.sessions.apply(Command::AttachUnread { key: chat.clone(), attachment: audio() }).unwrap();
         has.sessions.look_at_files(&chat, &told(0x21));
         let (said, _) = has.sends(&chat);
-        let sent = |has: &Windows| has.sessions.snapshot().sent_file(&said, &audio().url);
+        let sent = |has: &Windows| has.sessions.snapshot().files_sent(&said)?.get(&audio().url).copied();
         assert_eq!(sent(&has), None, "it did not arrive yet");
         has.sessions.settle_prompt_submission(&said, PromptAdmission::Admitted.into()).unwrap();
         has.sessions.note_files_read(&said, &version_of(says, 0x03));

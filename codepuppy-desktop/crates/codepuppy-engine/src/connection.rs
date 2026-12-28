@@ -49,7 +49,7 @@ pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
-pub use self::history::{EngineReadError, SessionLine};
+pub use self::history::{EngineReadError, Lineage, SessionLine};
 pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).

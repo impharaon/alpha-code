@@ -511,6 +511,9 @@ impl SessionService {
             Command::SetTrustedToolBindings { bindings } => self.trusted = bindings,
             Command::StreamDisconnected => {
                 self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect);
+            }
+            Command::EngineGone => {
+                self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect);
                 self.drop_waiting_reverts(
                     |moving| moving.phase == MovingPhase::WaitingForTurnEnd,
                     CheckpointDropReason::EngineChanged,

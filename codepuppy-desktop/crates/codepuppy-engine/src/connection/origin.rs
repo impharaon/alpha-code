@@ -186,7 +186,7 @@ impl EngineConnectionHandle {
 
     /// Follows what `began` in `session` up to the chat it is done for, by message sequence and linking ids alone.
     fn traced(&self, session: &SessionId, directory: &str, mut began: Began) -> Option<WorkOrigin> {
-        let sessions = self.sessions_up(session, directory)?;
+        let sessions = self.sessions_up(session, directory).ok()??;
         let mut is_driven = began.by_step;
         for pair in sessions.windows(2) {
             let [(child_id, _), (parent, chat)] = pair else { return None };

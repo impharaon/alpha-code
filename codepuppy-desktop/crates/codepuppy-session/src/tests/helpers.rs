@@ -66,6 +66,20 @@ fn a_subagent_belongs_to_the_chat_at_the_end_of_its_line() {
     assert!(sessions.snapshot().is_in_chat(&session("ses_c"), &session("ses_2")));
 }
 
+/// The engine lets subagents work for each other as deep as its configuration says. Every one of them is of its chat, and
+/// the last one keeps it at work.
+#[test]
+fn a_subagent_belongs_to_its_chat_however_long_the_line_is() {
+    const LAST: usize = 40;
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::ChatOpened { session: session("ses_0"), directory: dir() }).unwrap();
+    (1..=LAST).for_each(|at| found(&mut sessions, &format!("ses_{at}"), &format!("ses_{}", at - 1), None));
+    let last = format!("ses_{LAST}");
+    starts(&mut sessions, &last, 1);
+    let chat = sessions.snapshot().chat_of(&session(&last)).as_str().to_owned();
+    assert_eq!((chat.as_str(), at_work(&sessions, "ses_0")), ("ses_0", vec![last]));
+}
+
 fn title_of_gone(sessions: &SessionService) -> Option<Helper> {
     sessions.snapshot().helper(&session("ses_a")).cloned()
 }

@@ -101,7 +101,7 @@ pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySiz
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
-pub use repository::VersionControl;
+pub use repository::{Unanswered, VersionControl};
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
 pub use single_instance::{
     ArrivedLaunch, HandedLaunch, InstanceClaim, LaunchReceipt, PendingLaunch, RootOwnership, RunningInstance,

@@ -599,9 +599,10 @@ impl Snapshot {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
     }
 
-    /// What the file at `url` was as the admitted `message` was sent with it. `None` where nobody knows.
-    pub fn sent_file(&self, message: &MessageId, url: &str) -> Option<FileVersion> {
-        self.sent_files.get(message)?.get(url).copied()
+    /// The files that went out with the admitted `message` by their addresses, each as it was then. `None` where nobody
+    /// knows.
+    pub fn files_sent(&self, message: &MessageId) -> Option<&BTreeMap<String, FileVersion>> {
+        self.sent_files.get(message)
     }
 
     /// The message the user sent from here that `message` of `session` is: itself, or the command the engine made
@@ -951,8 +952,10 @@ pub enum Command {
     SetTrustedToolBindings {
         bindings: TrustedBindingSet,
     },
-    /// The engine event stream dropped; every timeline waits for a history snapshot.
+    /// The engine event stream dropped; every timeline waits for a history snapshot. The engine may be there all the same.
     StreamDisconnected,
+    /// The engine is gone, and its stream with it: it will not tell the end of a turn that a go-back waits for.
+    EngineGone,
     /// The engine ended while the user was still asked about these calls of `session`.
     EndUnanswered {
         session: SessionId,

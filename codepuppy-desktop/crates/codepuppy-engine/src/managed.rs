@@ -363,7 +363,7 @@ impl Running {
         let connection = self.connections.open(spec)?;
         let connected = (|| {
             let info = connection.handshake()?;
-            connection.look_for_left_work();
+            connection.look_for_left_work(self.clock.now_utc());
             let events = connection.subscribe();
             self.wait_events(&connection, deadline)?;
             // With the lock, a stop or a closed pipe is either seen here or sees a ready engine.

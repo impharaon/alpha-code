@@ -139,27 +139,20 @@ fn a_session_is_followed_up_to_the_chat_it_works_for() {
         }
     });
     let engine = external(&server);
-    let lineage = |id: &str| {
-        let found = engine.session_lineage(&SessionId::new(id).unwrap(), "/work/repo")?;
-        Some(found.iter().map(|session| session.as_str().to_owned()).collect::<Vec<_>>())
-    };
-    assert_eq!(lineage("ses_chat").unwrap(), ["ses_chat"]);
-    assert_eq!(lineage("ses_grandchild").unwrap(), ["ses_grandchild", "ses_child", "ses_chat"]);
-    let none = [
-        "ses_unknown",
-        "ses_elsewhere",
-        "ses_stray",
-        "ses_orphan",
-        "ses_circle",
-        "ses_nameless",
-        "ses_placeless",
-        "ses_mute",
-    ];
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let lineage = |id: &str| engine.session_lineage(&SessionId::new(id).unwrap(), &directory);
+    let line = |sessions: &[&str]| Ok(Some(sessions.iter().map(|id| SessionId::new(*id).unwrap()).collect()));
+    assert_eq!(lineage("ses_chat"), line(&["ses_chat"]));
+    assert_eq!(lineage("ses_grandchild"), line(&["ses_grandchild", "ses_child", "ses_chat"]));
+    let none =
+        ["ses_unknown", "ses_elsewhere", "ses_stray", "ses_orphan", "ses_circle", "ses_nameless", "ses_placeless"];
     for id in none {
-        assert_eq!(lineage(id), None, "{id}");
+        assert_eq!(lineage(id), Ok(None), "{id}");
     }
+    let unread = |id: &str| matches!(lineage(id), Err(EngineReadError::Unavailable(_)));
+    assert!(unread("ses_mute"), "nobody knows whom it works for");
     drop(server);
-    assert_eq!(lineage("ses_chat"), None, "an engine that is gone says nothing");
+    assert!(unread("ses_chat"), "an engine that is gone says nothing");
 }
 
 // ── sending ─────────────────────────────────────────────────────────────────────────────────

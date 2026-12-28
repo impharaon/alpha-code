@@ -2173,10 +2173,6 @@ impl EngineLivePort for LiveConnection {
         Some(&self.connection)
     }
 
-    fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Option<Vec<SessionId>> {
-        self.connection.session_lineage(session, &self.connection.directories().to_engine(directory).ok()?)
-    }
-
     fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
         self.connection.session_lines(asked)
     }

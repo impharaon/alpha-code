@@ -685,7 +685,9 @@ impl HostCore {
             let read = move || -> Settle<ServerScope> {
                 let read = engine.read_session(&asked, generation).map(Box::new);
                 Box::new(move |own, standing, effects| {
-                    own.news.histories.ended(&asked);
+                    // Nobody else would ask again for what waits for the user there.
+                    let waits = read.as_ref().map(|read| &read.approvals);
+                    own.news.histories.ended_with(&asked, !matches!(waits, Some(Err(unread)) if unread.may_pass()));
                     let read = read.filter(|_| standing.is_current());
                     effects.look_again(EngineEffect::SessionRead { session: asked, known, read });
                     None
@@ -734,11 +736,12 @@ impl HostCore {
             let known: Vec<_> = self.server.news.questions.iter().filter_map(in_folder).collect();
             let (engine, asked, unasked) = (Arc::clone(engine), directory.clone(), directory.clone());
             let read = move || -> Settle<ServerScope> {
-                let waiting = engine.elicitations(&asked, generation).and_then(Result::ok);
+                let waiting = engine.elicitations(&asked, generation);
                 Box::new(move |own, _, effects| {
-                    own.news.question_folders.ended(&asked);
+                    let is_unsaid = matches!(waiting, Some(Err(unread)) if unread.may_pass());
+                    own.news.question_folders.ended_with(&asked, !is_unsaid);
                     // Without an answer they stay as they are until its stream comes back.
-                    if let Some(waiting) = waiting {
+                    if let Some(Ok(waiting)) = waiting {
                         effects.raise(EngineEffect::QuestionsRead { known, waiting });
                     }
                     None
@@ -1432,8 +1435,9 @@ mod tests {
         told: Mutex<Vec<codepuppy_session::ElicitationReply>>,
         /// What becomes of the next of those answers; the ones after them are taken.
         takes: Mutex<VecDeque<Result<(), ControlFailure>>>,
-        /// The session each session works for.
+        /// The session each session works for, which it does not say the next so many times.
         works_for: Mutex<BTreeMap<SessionId, SessionId>>,
+        unsaid: AtomicU64,
         /// The subagents it says run now, and the requests it says wait.
         lines: Mutex<Vec<SessionLine>>,
         asks: Mutex<Vec<EngineApproval>>,
@@ -1640,9 +1644,14 @@ mod tests {
             !self.0.is_opening.load(Ordering::SeqCst)
         }
 
-        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> codepuppy_engine::Lineage {
+            let is_unsaid = |left: u64| left.checked_sub(1);
+            if self.0.unsaid.try_update(Ordering::SeqCst, Ordering::SeqCst, is_unsaid).is_ok() {
+                return Err(EngineReadError::Opening);
+            }
             let works_for = self.0.works_for.lock().unwrap();
-            Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
+            let line = std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned());
+            Ok(Some(line.collect()))
         }
 
         fn connection(&self) -> Option<&EngineConnectionHandle> {
@@ -2484,6 +2493,48 @@ mod tests {
         settle(&host);
         assert_eq!(told()[2..], [of("frm_7", "ses_run"), of("frm_7", "ses_run")]);
         assert_eq!(waiting_questions(&host), ["frm_3", "frm_4"]);
+    }
+
+    /// The engine does not say at once whom the session works for that asks. That is not that it works for nobody: what a
+    /// run asks gets on no page and is taken back, and what anybody else asks waits for the user, once the engine says so.
+    #[test]
+    fn what_a_session_asks_waits_until_the_engine_says_whom_it_works_for() {
+        for (asks, card, question_waits, is_taken_back) in
+            [("ses_child", vec![], vec![], true), ("ses_else", vec!["per_1"], vec!["frm_1"], false)]
+        {
+            let engine = Arc::<Engine>::default();
+            let host = application(&format!("asks-for-{asks}"), &engine);
+            let window = host.open_window(Surface::Conversation).window();
+            send(&host, &engine, window, "你好");
+            settle(&host);
+            let directory = host.chat(window).unwrap().directory;
+            engine.works_for.lock().unwrap().insert(session("ses_child"), session("ses_run"));
+            let unattended = BTreeMap::from([(session("ses_run"), None)]);
+            host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(unattended);
+
+            let asked = EngineElicitation { prompt: question("frm_1", asks), directory: Ok(directory.clone()) };
+            engine.waits.lock().unwrap().push(asked.clone());
+            engine.unsaid.store(1, Ordering::SeqCst);
+            engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
+            settle(&host);
+            let told = engine.told.lock().unwrap().len();
+            assert_eq!(
+                (waiting_questions(&host), told),
+                (question_waits.iter().map(ToString::to_string).collect(), usize::from(is_taken_back)),
+                "{asks}"
+            );
+
+            ask_from(&host, &engine, (asks, &directory), "per_1", ("edit", &["a.md"], serde_json::Value::Null), None);
+            let Some(EngineLiveNotification::ApprovalAsked(waits)) = engine.says.lock().unwrap().back().cloned() else {
+                panic!("the engine asked");
+            };
+            engine.asks.lock().unwrap().push(waits);
+            engine.histories.lock().unwrap().extend([Ok(history(1)), Ok(history(1))]);
+            engine.unsaid.store(1, Ordering::SeqCst);
+            settle(&host);
+            let cards: Vec<_> = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
+            assert_eq!(cards, card, "{asks}");
+        }
     }
 
     /// T17: the engine watches the folders that are open, and is told that they are; none is started for it.

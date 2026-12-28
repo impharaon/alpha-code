@@ -8,9 +8,6 @@ use crate::dock::{DockEffect, DockRefusal, request_stop};
 use crate::timeline::SessionTimeline;
 use crate::{DomainError, Snapshot};
 
-/// How far a line of subagents is followed. The engine lets a few work for each other.
-const DEPTH: usize = 16;
-
 /// A session that works for another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Helper {
@@ -25,7 +22,8 @@ impl Snapshot {
     /// `session` and behind it the ones it works for, up to the one that works for none.
     fn line<'a>(&'a self, session: &'a SessionId) -> impl Iterator<Item = &'a SessionId> {
         let next = |session: &&'a SessionId| self.helpers.get(*session).map(|helper| &helper.works_for);
-        std::iter::successors(Some(session), next).take(DEPTH)
+        // One that leads back to itself has no more in it than there are.
+        std::iter::successors(Some(session), next).take(self.helpers.len() + 1)
     }
 
     /// The chat that `session` belongs to: itself, unless it works for another one.

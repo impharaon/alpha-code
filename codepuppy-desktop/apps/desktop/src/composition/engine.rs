@@ -42,7 +42,7 @@ use codepuppy_engine::life::{End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
-    EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
+    EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
     LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
@@ -152,11 +152,10 @@ pub trait EngineLivePort: Send + Sync {
     fn connection(&self) -> Option<&EngineConnectionHandle> {
         None
     }
-    /// `session`, which works in `directory`, and behind it the ones it works for. `None` when the engine
-    /// does not say. Waits for the engine, so never on the UI thread.
-    fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Option<Vec<SessionId>> {
-        let connection = self.connection()?;
-        connection.session_lineage(session, &connection.directories().to_engine(directory).ok()?)
+    /// `session`, which works in `directory`, and behind it the ones it works for. `None` when the engine does not
+    /// name them all, an error while it does not say. Waits for the engine, so never on the UI thread.
+    fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Lineage {
+        self.connection().map_or(Ok(None), |connection| connection.session_lineage(session, directory))
     }
     /// The sessions that run now and those of `asked`, each with whom it works for. Waits for the engine, so never
     /// on the UI thread.
@@ -1816,19 +1815,19 @@ impl LazyEngine {
     }
 
     /// Whether `session`, which works in `directory`, is a run nobody attends or works for one, as the
-    /// engine has it.
+    /// engine has it. While it does not say, nobody knows whose what the session asks is.
     fn is_unattended(
         &self,
         live: &dyn EngineLivePort,
         session: &SessionId,
         directory: Option<&CanonicalDirectory>,
-    ) -> bool {
+    ) -> Result<bool, EngineReadError> {
         // Not held while the engine is asked.
         let unattended = self.unattended().clone();
-        let lineage =
-            directory.filter(|_| !unattended.is_empty()).and_then(|directory| live.lineage(session, directory));
-        unattended.contains_key(session)
-            || lineage.is_some_and(|all| all.iter().any(|one| unattended.contains_key(one)))
+        let is_one = |session: &SessionId| unattended.contains_key(session);
+        let asked = directory.filter(|_| !unattended.is_empty() && !is_one(session));
+        let works_for = asked.map(|directory| live.lineage(session, directory)).transpose()?.flatten();
+        Ok(is_one(session) || works_for.is_some_and(|all| all.iter().any(is_one)))
     }
 
     /// The sessions the engine of `generation` runs now and those of `asked`, each with whom it works for; `None`
@@ -1855,13 +1854,11 @@ impl LazyEngine {
         let held = self.join(generation, owner, EngineDemand::RECOVERY)?;
         let read = |engine: &EngineRuntimePorts| {
             let history = engine.live.history(session);
-            let mut approvals = engine.live.pending_approvals(session);
-            if let Ok(waiting) = &mut approvals
-                && let Some(EngineApproval { session, directory, .. }) = waiting.first()
-                && self.is_unattended(engine.live.as_ref(), session, directory.as_ref().ok())
-            {
-                waiting.clear();
-            }
+            let approvals = engine.live.pending_approvals(session).and_then(|waiting| {
+                let Some(EngineApproval { session, directory, .. }) = waiting.first() else { return Ok(waiting) };
+                let is_of_a_run = self.is_unattended(engine.live.as_ref(), session, directory.as_ref().ok())?;
+                Ok(if is_of_a_run { Vec::new() } else { waiting })
+            });
             SessionRead { history, approvals }
         };
         self.try_using(held, read).ok()
@@ -1956,18 +1953,16 @@ impl LazyEngine {
         generation: EngineGeneration,
     ) -> Option<Result<Vec<EngineElicitation>, EngineReadError>> {
         self.on_engine_of(generation, "conversation.questions", |engine| {
-            let mut waiting = engine.live.elicitations(directory)?;
-            waiting.retain(|asked| match &asked.prompt.owner {
-                ElicitationOwner::Session(session) => {
-                    let unattended = self.is_unattended(engine.live.as_ref(), session, Some(directory));
-                    if unattended {
-                        let question = (generation, session.clone(), asked.prompt.id.clone());
-                        self.take_back(engine, directory, question);
-                    }
-                    !unattended
+            let mut waiting = Vec::new();
+            for asked in engine.live.elicitations(directory)? {
+                if let ElicitationOwner::Session(session) = &asked.prompt.owner
+                    && self.is_unattended(engine.live.as_ref(), session, Some(directory))?
+                {
+                    self.take_back(engine, directory, (generation, session.clone(), asked.prompt.id.clone()));
+                } else {
+                    waiting.push(asked);
                 }
-                ElicitationOwner::Global => true,
-            });
+            }
             Ok(waiting)
         })
     }

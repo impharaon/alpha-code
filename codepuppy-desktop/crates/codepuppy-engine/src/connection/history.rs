@@ -7,7 +7,7 @@
 //! kept once, as a message; one that arrives later is on the live stream.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,8 +41,6 @@ const MAX_PAGES: usize = 5_000;
 /// How long an engine may take to open a folder.
 const OPENS_WITHIN: Duration = Duration::from_secs(5);
 const OPENS_POLL: Duration = Duration::from_millis(25);
-/// How far down the subagents of subagents are followed.
-const SUBAGENT_DEPTH: usize = 16;
 
 /// A session of the engine and whom it works for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +51,9 @@ pub struct SessionLine {
     /// Whether it runs now.
     pub runs: bool,
 }
+
+/// A session and behind it the ones it works for. `None` where the engine does not name them all.
+pub type Lineage = Result<Option<Vec<SessionId>>, EngineReadError>;
 
 /// Why a read has no result. Reads have no effect and can be repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -68,6 +69,13 @@ pub enum EngineReadError {
     /// Nothing found says nothing yet: ask again later.
     #[error("the engine has not opened the folder yet")]
     Opening,
+}
+
+impl EngineReadError {
+    /// Whether the same question may get its answer in a moment.
+    pub const fn may_pass(self) -> bool {
+        !matches!(self, Self::SessionNotFound | Self::Malformed)
+    }
 }
 
 /// Reads a JSON answer.
@@ -224,10 +232,11 @@ pub(crate) fn helper_of(session: &SessionId, info: &Value) -> Option<Helper> {
     Some(Helper { session: session.clone(), works_for, title: text(info, "title").map(str::to_owned) })
 }
 
-/// The line of `session`: itself and behind it the ones it works for, as far as they work for another one.
+/// The line of `session`: itself and behind it the ones it works for, as far as they work for another one. A circle ends
+/// where it comes back to one of them.
 fn read_line(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Vec<Helper>, EngineReadError> {
-    let (mut line, mut asked) = (Vec::new(), session.clone());
-    for _ in 0..SUBAGENT_DEPTH {
+    let (mut line, mut asked) = (Vec::<Helper>::new(), session.clone());
+    while line.iter().all(|known| known.session != asked) {
         let Some(helper) = helper_of(&asked, &read_info(connection, &asked)?) else { break };
         asked.clone_from(&helper.works_for);
         line.push(helper);
@@ -596,20 +605,13 @@ pub(super) fn tool_writes(
     session: &SessionId,
 ) -> Result<Vec<ToolWrite>, EngineReadError> {
     let (mut writes, mut known) = (Vec::new(), BTreeSet::from([session.clone()]));
-    let mut level = vec![session.clone()];
-    for _ in 0..=SUBAGENT_DEPTH {
-        let mut sent = Vec::new();
-        for session in level {
-            for message in read_all_messages(connection, &session)? {
-                let found = writes_of(&message);
-                writes.extend(found.writes);
-                sent.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
-            }
+    let mut unread = VecDeque::from([session.clone()]);
+    while let Some(session) = unread.pop_front() {
+        for message in read_all_messages(connection, &session)? {
+            let found = writes_of(&message);
+            writes.extend(found.writes);
+            unread.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
         }
-        if sent.is_empty() {
-            break;
-        }
-        level = sent;
     }
     Ok(writes)
 }

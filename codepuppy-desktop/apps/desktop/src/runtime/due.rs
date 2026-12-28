@@ -1,7 +1,8 @@
 //! What has to be looked at again, each thing by one look at a time.
 //!
 //! A thing can be wanted while it is looked at: it may have changed after that look began, so another one follows
-//! when that one has ended. Nothing is looked at again by itself: whoever began a look says what became of it.
+//! when that one has ended. Whoever began a look says what became of it: one that came to nothing is taken once more,
+//! and then the thing is left to whoever wants it next.
 
 use std::collections::BTreeSet;
 
@@ -10,11 +11,13 @@ use std::collections::BTreeSet;
 pub struct Due<K> {
     wanted: BTreeSet<K>,
     on_its_way: BTreeSet<K>,
+    /// Those whose last look came to nothing.
+    failed: BTreeSet<K>,
 }
 
 impl<K> Default for Due<K> {
     fn default() -> Self {
-        Self { wanted: BTreeSet::new(), on_its_way: BTreeSet::new() }
+        Self { wanted: BTreeSet::new(), on_its_way: BTreeSet::new(), failed: BTreeSet::new() }
     }
 }
 
@@ -56,7 +59,16 @@ impl<K: Clone + Ord> Due<K> {
 
     /// The look at `key` is over, whatever came of it.
     pub fn ended(&mut self, key: &K) {
+        self.ended_with(key, true);
+    }
+
+    /// The look at `key` is over. When it was not `answered` the reason may be gone by now.
+    pub fn ended_with(&mut self, key: &K, answered: bool) {
         self.on_its_way.remove(key);
+        if !self.failed.remove(key) && !answered {
+            self.failed.insert(key.clone());
+            self.want(key.clone());
+        }
     }
 
     /// Nobody looked at `key` after all, so it is wanted again.
@@ -112,6 +124,21 @@ mod tests {
         due.ended(&"a");
         due.lost("b");
         assert_eq!((due.take(), due.take()), (Some("b"), None));
+    }
+
+    #[test]
+    fn a_look_that_came_to_nothing_is_taken_once_more() {
+        for (answered, taken) in [([false; 3], [true, true, false]), ([false, true, false], [true, true, false])] {
+            let mut due = due(&["a"]);
+            let looks = answered.map(|answered| {
+                let is_taken = due.take().is_some();
+                due.ended_with(&"a", answered);
+                is_taken
+            });
+            assert_eq!(looks, taken);
+            due.want("a");
+            assert!(due.take().is_some(), "whoever wants it next is heard");
+        }
     }
 
     #[test]

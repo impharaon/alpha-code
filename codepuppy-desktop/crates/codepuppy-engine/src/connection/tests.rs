@@ -246,6 +246,49 @@ fn a_session_is_read_with_everybody_it_works_for() {
     );
 }
 
+/// The engine lets subagents work for each other as deep as its configuration says
+/// (`experimental.subagent_depth`). Whom the last one works for and what it wrote is no secret at any depth, and a line
+/// that leads back to where it began ends there.
+#[test]
+fn a_line_of_subagents_is_followed_to_its_end_however_long_it_is() {
+    const LAST: usize = 40;
+    let server = LoopbackServer::start(|request| {
+        let path = request.target.split('?').next().unwrap_or_default().trim_start_matches("/api/session/").to_owned();
+        let of = |name: &str| name.strip_prefix("ses_").and_then(|at| at.parse::<usize>().ok());
+        match (path.as_str(), path.strip_suffix("/message").and_then(of), of(&path)) {
+            ("active", ..) => Reply::Json(200, json!({ "data": { format!("ses_{LAST}"): {}, "ses_round": {} } })),
+            ("ses_round", ..) => Reply::Json(200, json!({ "data": { "id": "ses_round", "parentID": "ses_round" } })),
+            (_, Some(at), _) => {
+                let (name, input, metadata) = match at {
+                    LAST => ("write", json!({ "path": "/work/report.docx" }), json!({})),
+                    _ => ("subagent", json!({}), json!({ "sessionID": format!("ses_{}", at + 1) })),
+                };
+                let display = json!({
+                    "identity": { "source": "builtin", "origin": "", "name": name }, "technicalId": name,
+                    "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+                });
+                let mut state = json!({ "status": "completed", "input": input, "metadata": metadata, "content": [] });
+                state["metadata"]["codepuppyDisplay"] = display;
+                let time = json!({ "created": 1, "ran": 2, "completed": 3 });
+                let call = json!({ "type": "tool", "id": "call_1", "name": name, "time": time, "state": state });
+                let answer = json!({ "id": format!("msg_{at}"), "type": "assistant", "content": [call] });
+                Reply::Json(200, json!({ "data": [answer], "cursor": {} }))
+            }
+            (id, _, Some(at)) => {
+                let parent = (at > 0).then(|| format!("ses_{}", at - 1));
+                Reply::Json(200, json!({ "data": { "id": id, "parentID": parent } }))
+            }
+            _ => error(404, "SessionNotFoundError"),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let lines = handle.session_lines(&BTreeSet::new()).unwrap();
+    let ends: Vec<_> = lines.iter().map(|one| (one.line.len(), one.line.last().unwrap().works_for.as_str())).collect();
+    let writes: Vec<_> = handle.tool_writes(&session("ses_0")).unwrap().into_iter().map(|write| write.path).collect();
+    assert_eq!((ends, writes), (vec![(LAST, "ses_0"), (1, "ses_round")], vec![String::from("/work/report.docx")]));
+}
+
 /// The session says whether the chat was taken back. While it says nothing the messages are good all the same, and that it
 /// was not taken back is not what they say.
 #[test]

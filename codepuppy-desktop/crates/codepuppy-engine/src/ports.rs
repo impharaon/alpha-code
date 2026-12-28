@@ -35,7 +35,8 @@ use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
 use crate::connection::history::{
-    EngineReadError, find_in_folder, read, read_back_to, read_helpers, read_helpers_at_work, read_inbox, read_last_few,
+    EngineReadError, Lineage, find_in_folder, read, read_back_to, read_helpers, read_helpers_at_work, read_inbox,
+    read_info, read_last_few,
 };
 use crate::connection::left_work::next_of_user;
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
@@ -186,30 +187,43 @@ impl EngineConnectionHandle {
     }
 
     /// `session` and behind it the ones it works for, up to the one that works for none, as the engine has
-    /// them now. `None` unless it names every one of them, each in `directory`. Waits for the engine.
-    pub fn session_lineage(&self, session: &SessionId, directory: &str) -> Option<Vec<SessionId>> {
-        Some(self.sessions_up(session, directory)?.into_iter().map(|(session, _)| session).collect())
+    /// them now. `None` unless it names every one of them, each in `directory`; an error while it does not say. Waits for
+    /// the engine.
+    pub fn session_lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Lineage {
+        let Ok(directory) = self.directories().to_engine(directory) else { return Ok(None) };
+        let sessions = self.sessions_up(session, &directory)?;
+        Ok(sessions.map(|sessions| sessions.into_iter().map(|(session, _)| session).collect()))
     }
 
     /// The same with what the engine keeps about each.
-    pub(crate) fn sessions_up(&self, session: &SessionId, directory: &str) -> Option<Vec<(SessionId, Value)>> {
+    pub(crate) fn sessions_up(
+        &self,
+        session: &SessionId,
+        directory: &str,
+    ) -> Result<Option<Vec<(SessionId, Value)>>, EngineReadError> {
         let (mut sessions, mut next) = (Vec::new(), Some(session.clone()));
         while let Some(asked) = next {
             // A circle has no end that anybody could have declared.
             if sessions.iter().any(|(known, _)| *known == asked) {
-                return None;
+                return Ok(None);
             }
-            let mut answer = read(self, &EngineRequest::get(&["api", "session", asked.as_str()])).ok()?;
-            let info = answer.get_mut("data").map(Value::take)?;
-            let works_in = text(info.get("location")?, "directory")?;
-            if text(&info, "id") != Some(asked.as_str()) || !same_directory(works_in, directory) {
-                return None;
+            let info = match read_info(self, &asked) {
+                Ok(info) => info,
+                Err(EngineReadError::SessionNotFound) => return Ok(None),
+                Err(unread) => return Err(unread),
+            };
+            let works_in = info.pointer("/location/directory").and_then(Value::as_str);
+            let is_there = works_in.is_some_and(|works_in| same_directory(works_in, directory));
+            if text(&info, "id") != Some(asked.as_str()) || !is_there {
+                return Ok(None);
             }
             let parent = info.get("parentID").filter(|parent| !parent.is_null());
-            next = parent.map(|parent| SessionId::new(parent.as_str().unwrap_or_default())).transpose().ok()?;
+            let parent = parent.map(|parent| SessionId::new(parent.as_str().unwrap_or_default())).transpose();
+            let Ok(parent) = parent else { return Ok(None) };
+            next = parent;
             sessions.push((asked, info));
         }
-        Some(sessions)
+        Ok(Some(sessions))
     }
 
     /// Whether `shell`, which `session` started in `directory`, still runs. `None` when the engine does not say

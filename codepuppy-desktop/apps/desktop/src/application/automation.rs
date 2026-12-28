@@ -1559,9 +1559,10 @@ mod tests {
             Ok(asks.iter().filter(|asked| &asked.session == session).cloned().collect())
         }
 
-        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+        fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> codepuppy_engine::Lineage {
             let works_for = self.0.inbox.works_for.lock().unwrap();
-            Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
+            let line = std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned());
+            Ok(Some(line.collect()))
         }
 
         fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {

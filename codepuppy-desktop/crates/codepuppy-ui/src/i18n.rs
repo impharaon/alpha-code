@@ -425,6 +425,42 @@ messages! {
     SettingsKeybindTaken = "settings.keybinds.taken" { zh: "已被「{}」使用", en: "Already used by “{}”" }
     SettingsKeybindNotChanged = "settings.keybinds.not-changed" { zh: "没改:已被「{}」使用", en: "Not changed: already used by “{}”" }
     SettingsKeybindUnusable = "settings.keybinds.unusable" { zh: "这个键不能用,换一个", en: "That key can’t be used. Try another." }
+    // How much the application keeps on this computer, and what of it can go (`StorageSection.tsx` of the released client).
+    SettingsStorage = "settings.storage" { zh: "本机存储", en: "Storage on this computer" }
+    SettingsStorageUsage = "settings.storage.usage" { zh: "本机存储占用", en: "What takes up the space" }
+    SettingsStorageChats = "settings.storage.chats" { zh: "会话记录", en: "Chats" }
+    SettingsStorageExtensions = "settings.storage.extensions" { zh: "扩展与组件", en: "Extensions and components" }
+    SettingsStorageCache = "settings.storage.cache" { zh: "缓存", en: "Cache" }
+    SettingsStorageBackups = "settings.storage.backups" { zh: "备份", en: "Backups" }
+    SettingsStorageUnneeded = "settings.storage.unneeded" { zh: "可回收的缓存", en: "Cache that can go" }
+    SettingsStorageCheck = "settings.storage.check" { zh: "重新检查", en: "Check again" }
+    SettingsStorageFree = "settings.storage.free" { zh: "立即回收", en: "Free up now" }
+    SettingsStorageChecking = "settings.storage.checking" { zh: "正在检查…", en: "Checking…" }
+    SettingsStorageFreeing = "settings.storage.freeing" { zh: "正在回收…", en: "Freeing up…" }
+    SettingsStorageBusy = "settings.storage.busy" {
+        zh: "扩展正在安装或更新，稍后再试",
+        en: "Extensions are being installed or updated. Try again in a moment."
+    }
+    SettingsStorageUnreadable = "settings.storage.unreadable" {
+        zh: "检查到异常，这次没有回收任何内容",
+        en: "Something is wrong with the list of extensions, so nothing was removed."
+    }
+    SettingsStorageUnfinished = "settings.storage.unfinished" {
+        zh: "检查没有完成，可以再试一次",
+        en: "The check didn’t finish. You can try again."
+    }
+    SettingsStorageFreed = "settings.storage.freed" { zh: "已回收 {} 个", en: "{} removed" }
+    SettingsStorageCanGo = "settings.storage.can-go" { zh: "{} 个可回收", en: "{} can go" }
+    SettingsStorageAll = "settings.storage.all" { zh: "共 {} 个", en: "{} in all" }
+    SettingsStorageLeft = "settings.storage.left" {
+        zh: "{} 个这次没能删除",
+        en: "{} couldn’t be removed this time"
+    }
+    SettingsStorageUnaffected = "settings.storage.unaffected" {
+        zh: "已安装的扩展不受影响",
+        en: "Installed extensions stay as they are"
+    }
+    SettingsStorageNothing = "settings.storage.nothing" { zh: "没有可回收的缓存", en: "There is nothing to free up" }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
@@ -2577,6 +2613,10 @@ messages! {
         zh: "引擎正在启动，就绪后自动发送",
         en: "The engine is starting. Your message goes out once it’s ready."
     }
+    ConversationHeldUntilReady = "conversation.held.until-ready" {
+        zh: "就绪后自动发送",
+        en: "Your message goes out once it’s ready."
+    }
     ConversationFollows = "conversation.follows" {
         zh: "命令还在运行，结束后自动发送",
         en: "A command is still running. Your message goes out when it ends."
@@ -2752,6 +2792,14 @@ messages! {
     }
     ComposerModelLoading = "composer.model.loading" { zh: "正在读取模型…", en: "Reading model…" }
     ComposerModelFailed = "composer.model.failed" { zh: "模型读取失败", en: "Model read failed" }
+    // An engine that is late (`codepuppy-composer.tsx` of the released client), with the seconds it was waited for.
+    ComposerEngineSilent = "composer.engine.silent" {
+        zh: "本机引擎暂未响应",
+        en: "The local engine isn’t responding"
+    }
+    ComposerEngineRestarting = "composer.engine.restarting" { zh: "引擎正在重启", en: "The engine is restarting" }
+    ComposerWaited = "composer.engine.waited" { zh: "（已等待 {} 秒）", en: " ({} s)" }
+    ComposerEngineRestart = "composer.engine.restart" { zh: "重启引擎", en: "Restart engine" }
     ComposerStop = "composer.stop" { zh: "停止生成", en: "Stop generating" }
     ComposerStopping = "composer.stopping" { zh: "正在停止", en: "Stopping" }
     ComposerContextUsage = "composer.context" { zh: "上下文用量 {}%", en: "Context usage {}%" }
@@ -3234,6 +3282,18 @@ messages! {
         en: "Global configuration is not active"
     }
     ConfigurationOpen = "configuration.open" { zh: "打开配置", en: "Open configuration" }
+    // Why, with the reason or the names of the parts.
+    ConfigurationNotLoaded = "configuration.not-loaded" {
+        zh: "引擎无法加载此配置（{}）",
+        en: "The engine can’t load this configuration ({})"
+    }
+    ConfigurationMalformed = "configuration.malformed" { zh: "格式有误", en: "invalid format" }
+    ConfigurationNoText = "configuration.no-text" { zh: "不是文本", en: "not text" }
+    ConfigurationUnread = "configuration.unread" { zh: "文件读不出来", en: "the file can’t be read" }
+    ConfigurationPartsIgnored = "configuration.parts-ignored" {
+        zh: "引擎忽略了部分配置项（{}）",
+        en: "The engine ignored parts of the configuration ({})"
+    }
 
     // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
     ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }
@@ -3617,6 +3677,15 @@ messages! {
     }
     UpdateNews = "update.news" { zh: "已更新到 {}", en: "Updated to {}" }
     UpdateNewsShow = "update.news.show" { zh: "更新内容", en: "What's new" }
+    GuideTitle = "guide.title" { zh: "欢迎来到 Code Puppy", en: "Welcome to Code Puppy" }
+    GuideWords = "guide.words" { zh: "三步开始你的第一个项目", en: "Start your first project in three steps" }
+    GuideSignIn = "guide.sign-in" { zh: "登录账号", en: "Sign in" }
+    GuideModel = "guide.model" { zh: "选择模型", en: "Choose a model" }
+    GuideProject = "guide.project" { zh: "打开第一个项目", en: "Open your first project" }
+    GuideDone = "guide.done" { zh: "已完成", en: "Done" }
+    GuideNow = "guide.now" { zh: "进行中", en: "In progress" }
+    GuideGoOn = "guide.go-on" { zh: "继续", en: "Continue" }
+    GuideSkip = "guide.skip" { zh: "跳过，使用自己的 API 密钥", en: "Skip and use your own API key" }
     RecoveryKicker = "recovery.kicker" { zh: "恢复", en: "RECOVERY" }
     RecoveryRunning = "recovery.running" { zh: "正在执行恢复操作…", en: "Running recovery action…" }
     RecoveryNotDone = "recovery.not-done" {

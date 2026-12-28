@@ -1,14 +1,12 @@
 //! The files that go with messages, as the page of a chat shows them: over the text of the composer, in a message on its
 //! way and in the ones that arrived. What each looks like and where its reader stands is known beside the chat.
 
-use std::collections::BTreeMap;
-
 use codepuppy_contracts::entities::{MessageId, PartId};
 use codepuppy_engine::{file_part, reader_of};
 use codepuppy_models::ImageRoute;
-use codepuppy_preview::{ShownFiles, SmallPicture};
-use codepuppy_session::timeline::{AttachmentPart, FileState, ReaderState, ReadingFault, SessionTimeline};
-use codepuppy_session::{AttachmentClass, AttachmentRef, Draft, classify_attachment};
+use codepuppy_preview::{LargePicture, ShownFiles};
+use codepuppy_session::timeline::{AttachmentPart, FileState, ReadingFault, SessionTimeline};
+use codepuppy_session::{AttachmentClass, AttachmentRef, Draft, ReaderStates, classify_attachment};
 use codepuppy_ui::components::{Picture, PictureRoute};
 use codepuppy_ui::{Message, Tone};
 use feature_conversation::{
@@ -20,7 +18,7 @@ use feature_conversation::{
 pub struct KnownFiles<'a> {
     pub looks: &'a ShownFiles,
     /// Where the connectors stand that read them, in the folder of the chat. `None` while the engine has not said it.
-    pub readers: Option<&'a BTreeMap<&'static str, ReaderState>>,
+    pub readers: Option<&'a ReaderStates>,
 }
 
 /// The file at `url` with what its `name` and its `mime` say of it. `is_read_here` says that a tool of this computer
@@ -113,12 +111,12 @@ fn picture(picture: &codepuppy_preview::Picture) -> Picture {
     Picture { width: picture.width, height: picture.height, rgba: picture.rgba.clone() }
 }
 
-/// The picture `page` calls `id` as it is looked at large, with the pixels it has small until the `large` ones are there.
-/// `None` when it is not there to see.
-pub fn large_picture(page: &ViewProps, id: &str, large: Option<&SmallPicture>) -> Option<LargePictureView> {
-    let file = page.files().find(|file| file.id() == id)?;
+/// The picture of `page` that is `looked` at large, with the pixels it has small until the others are there. `None` when
+/// it is not there to see.
+pub fn large_picture(page: &ViewProps, looked: &LargePicture) -> Option<LargePictureView> {
+    let file = page.files().find(|file| file.id() == looked.name())?;
     let Some(PictureView::Shown { picture: small, size }) = &file.picture else { return None };
-    let picture = large.map_or_else(|| small.clone(), |large| picture(&large.picture));
+    let picture = looked.picture().map_or_else(|| small.clone(), |large| picture(&large.picture));
     Some(LargePictureView { name: file.name.clone(), picture, size: *size, bytes: file.size })
 }
 

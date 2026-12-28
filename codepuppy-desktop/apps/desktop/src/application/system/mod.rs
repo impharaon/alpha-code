@@ -10,6 +10,8 @@ use codepuppy_platform::system::app_update::AppUpdatePort;
 use codepuppy_platform::system::command_line::CommandLinePort;
 use codepuppy_platform::system::files::SystemFilesPort;
 use codepuppy_platform::system::relaunch::RelaunchPort;
+use codepuppy_storage::usage::StoragePlaces;
+use codepuppy_workspace::Welcome;
 
 use self::command_line::CommandLine;
 use super::pages::Place;
@@ -27,13 +29,16 @@ pub mod diagnosis;
 mod news;
 mod papers;
 mod sleep;
+mod storage;
 pub mod updates;
+mod welcome;
 
 use self::alerts::Alerts;
 use self::broken::BrokenPages;
 use self::chats::Chats;
 use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
+use self::storage::Storage;
 use self::updates::Updates;
 
 /// The release that runs, and what the functions of the system need from outside. Without a port its function
@@ -44,6 +49,8 @@ pub struct SystemPorts {
     pub version: String,
     /// What was new in it and in the releases before it. Without one nobody asks which release ran before.
     pub changelog: &'static str,
+    /// Whoever opens it for the first time is led through the first steps.
+    pub welcomes: bool,
     /// Replaces the application by a newer release; `None` in a development build, which is not replaced.
     pub updates: Option<Arc<dyn AppUpdatePort>>,
     pub logs: Option<Logs>,
@@ -53,6 +60,8 @@ pub struct SystemPorts {
     pub licences: Option<PathBuf>,
     /// The command in a terminal, on a system that has one.
     pub command_line: Option<Arc<dyn CommandLinePort>>,
+    /// Where the application keeps what takes room.
+    pub storage: Option<StoragePlaces>,
     /// The tools that come with it. Without them every tool but the engine's own is shown as someone else's.
     pub own_tools: TrustedBindingSet,
 }
@@ -63,12 +72,14 @@ impl Default for SystemPorts {
         Self {
             version,
             changelog: "",
+            welcomes: false,
             updates: None,
             logs: None,
             chats: None,
             relaunch: None,
             licences: None,
             command_line: None,
+            storage: None,
             own_tools: TrustedBindingSet::default(),
         }
     }
@@ -79,7 +90,9 @@ pub(super) struct SystemScope {
     updates: Updates,
     alerts: Alerts,
     news: News,
+    welcome: Welcome,
     diagnosis: Diagnosis,
+    storage: Storage,
     chats: Option<Chats>,
     relaunch: Option<Arc<dyn RelaunchPort>>,
     licences: Option<PathBuf>,
@@ -101,6 +114,10 @@ impl SystemScope {
 
     pub(super) const fn diagnosis(&self) -> &Diagnosis {
         &self.diagnosis
+    }
+
+    pub(super) const fn storage(&self) -> &Storage {
+        &self.storage
     }
 }
 
@@ -202,13 +219,26 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line, own_tools: _ } =
-            ports;
+        let SystemPorts {
+            version,
+            changelog,
+            welcomes,
+            updates,
+            logs,
+            chats,
+            relaunch,
+            licences,
+            command_line,
+            storage,
+            own_tools: _,
+        } = ports;
         Self {
             updates: Updates::new(updates),
             alerts: Alerts::default(),
             news: News::new(version, changelog, app_state),
+            welcome: if welcomes { Welcome::Unread } else { Welcome::Over },
             diagnosis: Diagnosis::new(logs),
+            storage: Storage::new(storage),
             chats,
             relaunch,
             licences,

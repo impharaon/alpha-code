@@ -4,6 +4,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 use rune::{Beat, El, LoopSpec, Sequence, col, el, row};
 
+use super::chart::ems;
 use super::draw::{Draw, pulse};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, NodeKey, OptionalLabel, Part, Role, Width};
@@ -565,7 +566,7 @@ impl StackedMeter {
     }
 
     with! {
-        /// The legend in one line of columns instead of a line for each part.
+        /// The legend in equal columns beside each other, as many as have room, instead of a line for each part.
         fn in_columns() => is_in_columns = true;
     }
 
@@ -619,13 +620,23 @@ impl Part for StackedMeter {
             .enumerate()
             .map(|(at, part)| el().h_full().w_frac(share(part.value)).shrink().fill(series(palette, at).color()));
         let bar = row().w_full().h(8.0).gap(2.0).clip_rounded(3.0).fill(palette.inset_background.color());
+        // Each column has room for the longest words, with what stands before and between them: how much it is has to
+        // be read whole.
+        let shown = self.parts.iter().map(|part| (&part.label, &part.shown));
+        let shown = shown.chain(self.rest.iter().map(|(label, shown)| (label, shown)));
+        let widest = shown.map(|(label, shown)| ems(&draw.say(label)) + ems(&draw.say(shown))).fold(0.0, f32::max);
+        let column = widest * draw.theme.typography.caption + 20.0;
         let line = |ink: Swatch, label: String, shown: String| {
             let swatch = el().size(8.0, 8.0).radius(2.0).fill(ink.color());
             let name = draw.line(label, TextSize::Caption, Weight::Regular, palette.text_secondary);
             let shown = draw.line(shown, TextSize::Caption, Weight::Medium, palette.text_primary);
             let name = row().items_center().gap(6.0).shrink().child(swatch).child(name);
             let line = row().items_center().gap(6.0).child(name).child(shown.font_features([(*b"tnum", 1)]));
-            if self.is_in_columns { line.grow(1.0).shrink() } else { line.w_full().justify_between() }
+            if self.is_in_columns {
+                line.grow(1.0).shrink().flex_basis(column)
+            } else {
+                line.w_full().justify_between()
+            }
         };
         let named = self
             .parts
@@ -634,7 +645,7 @@ impl Part for StackedMeter {
             .map(|(at, part)| line(series(palette, at), draw.say(&part.label), draw.say(&part.shown)));
         let rest =
             self.rest.iter().map(|(label, shown)| line(palette.inset_background, draw.say(label), draw.say(shown)));
-        let legend = if self.is_in_columns { row().gap(12.0) } else { col().gap(6.0) };
+        let legend = if self.is_in_columns { row().flex_wrap().gaps(6.0, 12.0) } else { col().gap(6.0) };
         let legend = legend.w_full().mt(10.0).a11y_hidden().children(named).children(rest);
         col()
             .key(&*self.key)

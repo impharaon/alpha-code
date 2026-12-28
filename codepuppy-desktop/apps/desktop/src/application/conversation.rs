@@ -9,13 +9,14 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, file_revision, resolve_contained_file};
+use codepuppy_preview::{LargePicture, ShownFiles};
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::tool_display::{ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
-    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, FileVersion,
-    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, SendWaits, StartedChat, SubmissionRecord, UnsentTexts,
+    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileReaders, FileRefusal,
+    FileVersion, MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, SendWaits, StartedChat, SubmissionRecord, UnsentTexts,
     classify_attachment,
 };
 use codepuppy_ui::Message;
@@ -25,7 +26,6 @@ use self::composer::ComposerList;
 use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
-use self::looks::{LookedAt, Looks};
 use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
@@ -61,7 +61,9 @@ pub(super) struct ConversationScope {
     /// What each folder has for a message to name, as the engine said last.
     offers: BTreeMap<CanonicalDirectory, FolderOffers>,
     usages: ChatUsages,
-    looks: Looks,
+    /// What the files on the pages look like, and where their readers stand.
+    files: ShownFiles,
+    readers: FileReaders,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
     /// Why the last send of a chat with no open window went nowhere; shown once any window opens that chat.
@@ -113,7 +115,7 @@ pub(crate) struct ConversationWindow {
     /// The address of a page the user wants to see.
     opens: Option<String>,
     /// The picture the window looks at large.
-    looks_at: Option<LookedAt>,
+    looks_at: Option<LargePicture>,
     /// The form the user wanted to send before everything was in it.
     unfilled: Option<ElicitationRequestId>,
 }
@@ -531,7 +533,8 @@ impl Own<'_, ConversationScope> {
         match read {
             Ok(content) => {
                 let (key, url) = (file.key.clone(), file.url.clone());
-                self.looks.is_attached(&url);
+                // It may be another one by now.
+                self.files.forget(&url);
                 // Ending the read of a file no draft holds any more changes nothing.
                 self.session.apply(codepuppy_session::Command::AttachmentRead { key, url, content }).ok();
                 // The chip says when nobody makes its transcript.

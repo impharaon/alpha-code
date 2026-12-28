@@ -112,6 +112,8 @@ impl HostCore {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
                 let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+                // The guide says itself why a press on it failed.
+                let failure = failure.filter(|_| self.guide(drawing, &catalog).is_none());
                 failure.map(|failure| status_binding::view(&failure, &catalog))
             }
             Place::Approval => {
@@ -137,7 +139,8 @@ impl HostCore {
                 };
                 let chat = parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog));
                 let about = || parts.system().reads_about().then(|| about_binding::view(self.system.news().version()));
-                chat.or_else(clear).or_else(news).or_else(about).or_else(project)
+                let guide = || self.guide(drawing, &catalog);
+                chat.or_else(clear).or_else(news).or_else(about).or_else(guide).or_else(project)
             }
             Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => {
@@ -258,7 +261,7 @@ impl DesktopHost {
                 Some(DialogPress::AskToClear(level)) => self.core.borrow_mut().ask_to_clear(window, level),
                 Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
                 Some(DialogPress::ClearNothing) => self.core.borrow_mut().own::<ClearScope>().clear_nothing(window),
-                None => Ok(()),
+                None => self.guide_intent(window, intent),
             },
             Place::Approval => match intent.command() {
                 Some(Command::ApprovalAllowOnce) => self.submit_approval(window, ApprovalAnswer::AllowOnce),

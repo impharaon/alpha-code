@@ -17,8 +17,8 @@ use codepuppy_ui::{
 use crate::allowed::{AllowedView, SitesView};
 use crate::sections::{
     AlertKind, ComponentId, ComponentView, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_INJECT_KEY,
-    MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY,
-    VersionView, listed_commands, saving_rows, shortcut_field_key,
+    MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, StorageView,
+    TABS_KEY, VersionView, listed_commands, saving_rows, shortcut_field_key,
 };
 use crate::tool_rules::{ToolsAction, ToolsView};
 use crate::{DocumentHealth, SettingsSectionTab};
@@ -218,6 +218,8 @@ pub struct ViewProps {
     /// The export of the logs, and the new start of the engine.
     pub export: StartedView,
     pub restart: StartedView,
+    /// What the application keeps on this computer; `None` where nobody knows the folders.
+    pub storage: Option<StorageView>,
     /// What does not work where the window is.
     pub problems: Vec<ProblemView>,
     /// The parts of this computer the user can have installed; `None` until somebody looked what is here.
@@ -315,6 +317,10 @@ pub enum FeatureAction {
     RevokeRule(SavedRuleView),
     /// Take back the site with this [`crate::allowed::SiteRow::id`].
     RevokeSite(String),
+    /// Looks again how much the application keeps on this computer.
+    CheckStorage,
+    /// Removes what of the extensions none needs any more.
+    FreeStorage,
     /// The logs of the application as one file.
     ExportLogs,
     /// Ends the engine and starts another.
@@ -366,6 +372,8 @@ impl FeatureAction {
             | Self::OpenCapabilityFile
             | Self::RevokeRule(_)
             | Self::RevokeSite(_)
+            | Self::CheckStorage
+            | Self::FreeStorage
             | Self::ExportLogs
             | Self::RestartEngine
             | Self::SolveProblem(_)
@@ -461,6 +469,8 @@ impl FeatureAction {
             | Self::OpenCapabilityFile
             | Self::RevokeRule(_)
             | Self::RevokeSite(_)
+            | Self::CheckStorage
+            | Self::FreeStorage
             | Self::ExportLogs
             | Self::RestartEngine
             | Self::SolveProblem(_)

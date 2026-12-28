@@ -18,6 +18,7 @@ mod merge;
 pub mod runtimes;
 mod service;
 mod sha256;
+pub mod storage;
 mod validate;
 
 pub use capability::{

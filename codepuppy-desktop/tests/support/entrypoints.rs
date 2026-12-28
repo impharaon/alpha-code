@@ -1039,6 +1039,11 @@ pub struct EngineState {
     pub broken: bool,
     /// How often it did not.
     pub failed_starts: usize,
+    /// It neither comes up nor fails: its start goes on until that is given up.
+    pub stuck: bool,
+    /// How many starts were stuck, and how many of them were given up.
+    pub stuck_starts: usize,
+    pub given_up: usize,
     /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
     pub hung: bool,
     /// How often it gave one.
@@ -1770,6 +1775,17 @@ impl EngineActivatorPort for Engine {
             if state.broken {
                 state.failed_starts += 1;
                 return Err(StartFailure::clean("engine-exited"));
+            }
+            if state.stuck {
+                state.stuck_starts += 1;
+                drop(state);
+                // A case that broke off meanwhile has its host end all the same.
+                let began = Instant::now();
+                while !start.cancel.is_cancelled() && began.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.state().given_up += 1;
+                return Err(StartFailure::clean("engine-start-cancelled"));
             }
         }
         let refused = |_| StartFailure::clean("engine-connection-refused");

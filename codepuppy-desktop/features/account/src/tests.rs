@@ -1,10 +1,11 @@
 //! The states of the account page and of the menu rendered headlessly, and their intents.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use codepuppy_ui::components::overlay_layer;
+use codepuppy_ui::components::{guide_step_key, overlay_layer};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, page_window, render_node};
 
+use super::guide::GuideAction;
 use super::menu::{MenuAccount, MenuAction, MenuProps, MenuSummary, TrendView};
 use super::wallet::{WALLET_VIEW_KEY, WalletProps, WalletTrouble};
 use super::*;
@@ -153,6 +154,39 @@ fn is_drawn(props: &ViewProps, key: &str) -> bool {
     runtime(view(props), Locale::ZhCn).find(key).is_some()
 }
 
+/// What each state of the sign-in makes of the guide: how far its steps are, and what its button does next. It can
+/// always be left.
+#[test]
+fn the_guide_says_how_far_it_is_and_its_button_does_what_comes_next() {
+    let waits = AccountViewState::SigningInPkce { state_hint: String::from("K7QF-2M") };
+    let here = AccountViewState::SignedIn(Box::new(account()));
+    let (due, later) = (["登录账号 进行中", "选择模型"], ["登录账号 已完成", "选择模型 进行中"]);
+    let sign_in = FeatureAction::SignIn(AccountEditionChoice::Intl);
+    let cases = [
+        (AccountViewState::SignedOut, due, guide::SIGN_IN, "登录", GuideAction::Account(sign_in)),
+        (AccountViewState::Unread, due, guide::SIGN_IN, "登录", GuideAction::Account(sign_in)),
+        (waits, due, guide::CANCEL, "取消登录", GuideAction::Account(FeatureAction::CancelSignIn)),
+        (here, later, guide::GO_ON, "继续", GuideAction::GoOn),
+    ];
+    for (state, [first, second], button, words, action) in cases {
+        let account = props(state);
+        let mut rt = runtime(guide::view(&account, None).unwrap(), Locale::ZhCn);
+        let steps = [0, 1, 2].map(|index| label(&rt, &guide_step_key(guide::GUIDE, index)));
+        assert_eq!(steps, [first, second, "打开第一个项目"], "{account:?}");
+        assert_eq!(label(&rt, button), words);
+        assert_eq!(guide::intent_action(&account, press(&mut rt, button)), Some(action));
+        assert_eq!(guide::intent_action(&account, press(&mut rt, guide::SKIP)), Some(GuideAction::Skip));
+        let is_waiting = matches!(account.state, AccountViewState::SigningInPkce { .. });
+        assert_eq!(rt.find("guide/pkce-hint").is_some(), is_waiting, "the code of the browser: {account:?}");
+        assert!(rt.find(guide::FAILED).is_none());
+        let failed = guide::view(&account, Some(Message::AccountServiceUnreachable.into())).unwrap();
+        assert!(runtime(failed, Locale::ZhCn).find(guide::FAILED).is_some(), "{account:?}");
+    }
+    // A press that comes when the account is another one already does nothing.
+    let late = props(AccountViewState::SignedIn(Box::new(account())));
+    assert_eq!(guide::intent_action(&late, Command::AccountSignIn.into()), None);
+}
+
 #[test]
 fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
     let failed = SignedInView {
@@ -180,6 +214,9 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
             ..account()
         })),
     ];
+    let why = || Some(Message::AccountServiceUnreachable.into());
+    let guides: Vec<Node> = states.iter().filter_map(|state| guide::view(&props(state.clone()), why())).collect();
+    assert_eq!(guides.len(), states.len() - 1, "there is none while nobody knows who is signed in");
     let pages = states.map(|state| view(&props(state)));
     let trouble = [None, Some(WalletTrouble::SignInOver), Some(WalletTrouble::Failed(Message::AccountUnreachable))];
     let (page, epoch) = (WebPage::TopUp, AccountEpoch::new(1));
@@ -193,7 +230,7 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
         menu(MenuAccount::SignedIn, Some(plan())),
         MenuProps { is_open: false, summary: None, is_copied: true, ..menu(MenuAccount::SignedIn, None) },
     ];
-    for tree in pages.into_iter().chain(wallets).chain(menus.map(|props| menu::view(&props))) {
+    for tree in pages.into_iter().chain(guides).chain(wallets).chain(menus.map(|props| menu::view(&props))) {
         assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");

@@ -67,7 +67,7 @@ pub use project::{project_of, project_opened_by};
 pub use projection::{
     ConfigDiagnostic, ConfigLayers, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause,
     LastGoodState, ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay,
-    project_user_engine_config,
+    project_user_engine_config, retired_spellings,
 };
 pub use registration::ReplayRegistrationSource;
 pub use session_shapes::file_part;

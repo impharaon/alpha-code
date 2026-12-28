@@ -128,6 +128,7 @@ use codepuppy_platform::{
     make_executable,
 };
 use codepuppy_preview::PreviewReadError;
+use codepuppy_settings::storage::{StorageFound, StorageStep};
 pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
     CommittedLedgerRead, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord, HostCodeAttemptRecord,
@@ -2406,6 +2407,11 @@ impl ExtensionsHost {
     /// The user of `window` does not agree to what it was asked, or closed it.
     pub fn dismiss_consent(&mut self, window: WindowId) {
         self.installs.dismiss(window);
+    }
+
+    /// Looks what the packages keep on this computer, and has what none needs any more removed where `step` says so.
+    pub(super) fn review_content(&self, step: StorageStep) -> StorageFound {
+        self.store.review_content(step)
     }
 
     /// Installs a package whose files are here, unless what the user agreed to is withdrawn, removed or

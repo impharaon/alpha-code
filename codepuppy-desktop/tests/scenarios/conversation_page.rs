@@ -1885,16 +1885,17 @@ fn sent_files(rt: &Runtime<WindowShell>) -> Vec<String> {
     rt.elements().into_iter().filter_map(|info| info.key).filter(is_file).collect()
 }
 
+/// How wide and high the picture at `key` is, once it is there to see.
+fn seen(rt: &Runtime<WindowShell>, key: &str) -> Option<(u32, u32)> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let shown = page.component::<AttachedPicture>(key)?;
+    shown.picture.as_ref().and(shown.size)
+}
+
 /// A picture that goes along is there to see: small over the text and in its message, large when it is pressed. Over the
 /// text it says how the chosen model gets it. In its message it is what was sent, whatever stands at its place since.
 #[test]
 fn a_picture_that_goes_along_is_seen_small_and_large() {
-    /// How wide and high the picture at `key` is, once it is there to see.
-    fn seen(rt: &Runtime<WindowShell>, key: &str) -> Option<(u32, u32)> {
-        let page = host_of(rt).page(id_of(rt)).unwrap();
-        let shown = page.component::<AttachedPicture>(key)?;
-        shown.picture.as_ref().and(shown.size)
-    }
     let world = World::new("chat-picture");
     let host = world.start();
     let mut rt = window(&host);
@@ -1943,6 +1944,37 @@ fn a_picture_that_goes_along_is_seen_small_and_large() {
     assert_eq!(large(&rt), Some((40, 40)));
     press(&mut rt, &format!("{LARGE_PICTURE}:close"));
     assert_eq!(large(&rt), None);
+    quit(host, vec![rt]);
+}
+
+/// One that moves is a picture as well, the one it begins with, and a photo stands upright however the camera was held.
+#[test]
+fn a_picture_that_moves_and_a_photo_taken_on_its_side_are_there_to_see() {
+    /// 20 by 10 pixels, of which the first one is drawn.
+    const MOVES: &[u8] =
+        b"GIF89a\x14\0\x0a\0\x80\0\0\xc8\x28\x3c\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    const PHOTO: &[u8] = include_bytes!("../../crates/codepuppy-preview/samples/pillow-turned.jpg");
+    let world = World::new("chat-picture-kinds");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let folder = PathBuf::from(world.directory().as_str());
+    for (name, bytes) in [("moves.gif", MOVES), ("side.jpg", PHOTO)] {
+        std::fs::write(folder.join(name), bytes).unwrap();
+        attach(&mut rt, &folder.join(name));
+    }
+    let both = [Some((20, 10)), Some((24, 40))];
+    until(&mut rt, "the small pictures", |rt| [0, 1].map(|at| seen(rt, &format!("{ATTACHED_FILES}#{at}"))) == both);
+    sent(&world, &mut rt, "look at these");
+    let files = <[String; 2]>::try_from(sent_files(&rt)).unwrap();
+    assert_eq!(files.each_ref().map(|file| seen(&rt, file)), both);
+    for (file, name, size) in [(&files[0], "moves.gif", (20, 10)), (&files[1], "side.jpg", (24, 40))] {
+        press(&mut rt, &format!("{file}:open"));
+        let page = host.page(id_of(&rt)).unwrap();
+        let large = page.component::<PictureDialog>(LARGE_PICTURE).unwrap();
+        assert_eq!((large.picture.width, large.picture.height), size, "{name}");
+        press(&mut rt, &format!("{LARGE_PICTURE}:close"));
+    }
     quit(host, vec![rt]);
 }
 

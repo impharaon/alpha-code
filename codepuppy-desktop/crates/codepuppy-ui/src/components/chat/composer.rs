@@ -7,6 +7,7 @@ use super::super::layout::{TextSize, Weight};
 use super::super::status::drawn_share;
 use super::super::{ChoiceLabel, Fact, Gate, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width};
 use super::attachments::PictureRoute;
+use crate::Message;
 use crate::icons::{IconName, stroked};
 use crate::theme::{Palette, Swatch};
 use crate::tokens::{focus, leading, radius};
@@ -523,6 +524,7 @@ pub struct ComposerNotice {
     pub key: NodeKey,
     pub words: ChoiceLabel,
     pub detail: Option<ChoiceLabel>,
+    pub since: Option<i64>,
     pub look: NoticeLook,
     pub is_busy: bool,
     /// The words of a button at its end, with its key and what it sends.
@@ -535,6 +537,7 @@ impl ComposerNotice {
             key: key.into(),
             words: words.into(),
             detail: None,
+            since: None,
             look: NoticeLook::default(),
             is_busy: false,
             action: None,
@@ -544,6 +547,8 @@ impl ComposerNotice {
     with! {
         /// Why, or what to do now.
         fn detail(words: impl Into<OptionalLabel>) => detail = words.into().0;
+        /// Since when it is waited for, in milliseconds since the epoch: it says how long.
+        fn since(began: Option<i64>) => since = began;
         fn look(look: NoticeLook) => look = look;
         /// Something is going on: a small ring turns before the words.
         fn busy() => is_busy = true;
@@ -595,12 +600,13 @@ impl Part for ComposerNotice {
             }
         };
         let is_unsent = self.look == NoticeLook::Unsent;
-        let (size, weight) = match (self.look, &self.detail) {
-            (NoticeLook::Unsent, _) => (TextSize::Small, Weight::Strong),
-            (NoticeLook::Quiet, Some(_)) => (TextSize::Caption, Weight::Medium),
+        let says_more = self.detail.is_some() || self.since.is_some();
+        let (size, weight) = match self.look {
+            NoticeLook::Unsent => (TextSize::Small, Weight::Strong),
+            NoticeLook::Quiet if says_more => (TextSize::Caption, Weight::Medium),
             _ => (TextSize::Caption, Weight::Regular),
         };
-        let ink = if self.look == NoticeLook::Quiet && self.detail.is_none() { quiet } else { ink };
+        let ink = if self.look == NoticeLook::Quiet && !says_more { quiet } else { ink };
         let line = |words: &ChoiceLabel, size, weight, ink| draw.words(draw.say(words), size, weight, ink);
         let detail = self.detail.as_ref().map(|words| line(words, TextSize::Caption, Weight::Regular, quiet));
         let action = self
@@ -608,6 +614,18 @@ impl Part for ComposerNotice {
             .as_ref()
             .map(|action| around(&action.0, row().grow(1.0).justify_end().child(words_button(draw, action, link))));
         let ring = self.is_busy.then(|| draw.loader(11.0, palette.text_secondary));
+        let words = line(&self.words, size, weight, ink);
+        let words = match self.since {
+            Some(since) => {
+                let catalog = *draw.catalog;
+                let says =
+                    move |millis: i64| catalog.filled(Message::ComposerWaited, &(millis.max(0) / 1_000).to_string());
+                let key = format!("{}:clock", self.key);
+                let clock = draw.clock(key, since, says, TextSize::Caption, Weight::Regular, quiet);
+                row().items_center().shrink().child(words).child(clock)
+            }
+            None => words,
+        };
         let mut notice = row()
             .key(&*self.key)
             .role(self.role().aria())
@@ -621,7 +639,7 @@ impl Part for ComposerNotice {
             .radius(radius::MD)
             .fill(ground.color())
             .children(ring)
-            .child(line(&self.words, size, weight, ink))
+            .child(words)
             .children(detail)
             .children(action);
         if is_unsent {

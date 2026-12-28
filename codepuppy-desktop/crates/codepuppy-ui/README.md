@@ -145,7 +145,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Form::new(key, children)` | Fields and their two buttons: `.submit(..) .cancel(..) .submit_label(..) .busy(..) .error(..) .two_columns()`. |
 | `FormField::new(key, label, control)` | Label, hint and error of a control that has none of its own. `Fieldset::new(key, legend, children)` for fields that belong together. |
 | `InlineNotice::new(key, tone, words)` | Something to know, beside what it is about: `.title(..) .actions(..)`. |
-| `Banner::new(key, tone, words)` | The state of the whole page in one line at its top: `.icon(..) .actions(..)`. |
+| `Banner::new(key, tone, words)` | The state of the whole page in one line at its top: `.icon(..) .detail(..) .actions(..)`. |
 | `EmptyState::new(key, title)` | Nothing is here yet: `.icon(..) .description(..) .actions(..)`. |
 | `FilterBar::new(key, label, children)`, `FilterChip::new(key, label, is_on)` | The conditions of a list. A chip `.value(..)` opens a `Menu` or a `Popover`; `.dashed()` adds a condition. |
 | `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`, `.dimmed(..)` for one that is out of use. |
@@ -214,7 +214,7 @@ One block with the text, what goes along with it, and its controls. The page giv
 | `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .size(..) .detail(..) .remove(key, label, press)`; `.press(key, intent)` when it opens something. In a message it is `.sent()`, and says what became of it with a sign before the words, `.mark(Some(Tone::Success))`, and what helps after them, `.way(key, label, press)`. `.small(icon)` is the low one of a comment on a line. |
 | `AttachedPicture::new(key, name)` | A picture that goes along: `.picture(pixels, size)` as soon as it is read, `.place(PicturePlace::Alone)` in a message, `.route(..)` for how the model gets it, `.open(key, label, press) .remove(key, label, press)`. |
 | `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. `.clear(press)` takes all of it back, once there are two. |
-| `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
+| `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .since(began) .action(key, label, press)`. |
 | `QuestionCard::new(key, label, questions)` | What the assistant asks, over the composer: `QuestionPart::new(key, words, answers).kicker(..).help(..)` for each question. Its buttons `.submit(button)` and `.dismiss(button)` stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
 | `OptionPills::new(LIST, label, options, picked)` | The answers of a question to pick from: one of them, or with `.multiple(true)` several. The page keeps which. |
 | `DockLine::new(key, words)` | Where the chat stands, with a way back: `.detail(key, words) .action(Button)`. |

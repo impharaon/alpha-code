@@ -178,8 +178,8 @@ fn label(choice: &codepuppy_ui::Choice) -> String {
     codepuppy_ui::render::choice_text(choice, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs))
 }
 
-/// The user broke the configuration by hand: home says that it has no effect, and opens it there and in the
-/// settings with their editor. Mended, home is quiet again.
+/// The user broke the configuration by hand: home says that it has no effect and why, and opens it there and in the
+/// settings with their editor. It also names the parts the engine does not take. Mended, home is quiet again.
 #[test]
 fn a_configuration_without_effect_is_named_on_home_and_opened() {
     use feature_conversation::CONFIGURATION;
@@ -190,6 +190,12 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     let (_host, mut rt) = desktop.start(true, Surface::Conversation);
     let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION).is_some();
     until(&mut rt, "the line on home", is_named);
+    let says = |rt: &Runtime<WindowShell>, words: &str| {
+        rt.elements().iter().any(|info| info.text.as_ref().is_some_and(|text| text.contains(words)))
+    };
+    let catalog = codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs);
+    let why = catalog.text(Message::ConfigurationMalformed);
+    assert!(says(&rt, &catalog.filled(Message::ConfigurationNotLoaded, why)), "{why}");
     let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
         press(rt, button);
         rt.state.host().flush_background();
@@ -207,7 +213,15 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
     opened(&mut rt, "settings/capability-open", &["the default one"]);
 
+    fs::write(&path, r#"{"agent":{"old":{}},"mcp":{"servers":{},"docs":{"url":"https://mcp.example.test"}}}"#).unwrap();
+    go(&mut rt, Surface::Conversation);
+    let parts = "agent → agents, mcp.docs → mcp.servers.docs";
+    let ignored = catalog.filled(Message::ConfigurationPartsIgnored, parts);
+    until(&mut rt, "the parts that have no effect", |rt| is_named(rt) && says(rt, &ignored));
+    opened(&mut rt, "home/configuration-open", &["the default one"]);
+
     fs::write(&path, r#"{"mcp":{}}"#).unwrap();
+    go(&mut rt, Surface::Models);
     go(&mut rt, Surface::Conversation);
     until(&mut rt, "a quiet home", |rt| !is_named(rt));
 }

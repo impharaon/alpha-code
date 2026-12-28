@@ -673,14 +673,7 @@ impl PreviewService {
                 shown(WebSurfaceProfile::HtmlPreviewSandbox, image.media().map(PageFormat::Media))
             }
             Carrier::Native if image.media() == Some(MediaFormat::Avif) => PreviewStatus::Unsupported,
-            Carrier::Native => {
-                let picture = if image.is_decoded() {
-                    self.decode(window, content.digest, out)
-                } else {
-                    PictureState::NotDecoded
-                };
-                ready(PreviewBody::Image { summary: image, picture })
-            }
+            Carrier::Native => ready(self.image(window, content.digest, image, out)),
             Carrier::Web(profile) => shown(profile, None),
             Carrier::Player => {
                 let ContentKind::Recording { format } = kind else {
@@ -773,7 +766,7 @@ impl PreviewService {
             PageFormat::Media(MediaFormat::Avif) => PreviewStatus::Unsupported,
             PageFormat::Media(format) if format.is_picture() => {
                 let bytes = self.documents.document(&source_digest).unwrap_or_default();
-                let body = PreviewBody::Image { summary: ImageSummary::of(&bytes), picture: PictureState::NotDecoded };
+                let body = self.image(window, source_digest, ImageSummary::of(&bytes), out);
                 PreviewStatus::Ready(ReadyPreview { kind: ContentKind::ImageMedia, content: Some(content), body })
             }
             PageFormat::Media(_) => PreviewStatus::Unsupported,
@@ -834,6 +827,20 @@ impl PreviewService {
             pane.zoom = PageZoom::default();
             pane.laid_out = None;
         }
+    }
+
+    /// The image with `source_digest` where no page shows it: its pixels, or what its `summary` says when nothing here
+    /// decodes them.
+    fn image(
+        &mut self,
+        window: WindowId,
+        source_digest: Sha256Digest,
+        summary: ImageSummary,
+        out: &mut Outcome,
+    ) -> PreviewBody {
+        let is_decoded = summary.is_decoded();
+        let picture = if is_decoded { self.decode(window, source_digest, out) } else { PictureState::NotDecoded };
+        PreviewBody::Image { summary, picture }
     }
 
     /// Has the pixels of the image with `source_digest` decoded; its facts are shown meanwhile.

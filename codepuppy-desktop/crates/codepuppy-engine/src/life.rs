@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::primitives::UtcTimestamp;
 
 /// How long after each loss in a row the next start is, as in the released client (`sidecar-self-heal.ts`).
 const PAUSES: [Duration; 5] = [
@@ -25,6 +26,10 @@ const SILENT_IN_A_PLUGIN: Duration = Duration::from_secs(30);
 const SILENT: Duration = Duration::from_secs(120);
 /// How long nothing is expected of an engine after the computer woke, or the host stood still itself.
 const GRACE: Duration = Duration::from_secs(30);
+/// How long somebody waits for an engine before they are told that it does not come, and from when on it is worth to have
+/// it started anew, as in the released client (`codepuppy-composer.tsx`).
+const LATE: Duration = Duration::from_secs(10);
+const STUCK: Duration = Duration::from_secs(30);
 
 /// What an engine that runs can be behind in: it has it from its start, or could not take it up since.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,6 +116,8 @@ pub enum Fact {
     Missed,
     /// Nobody waits any more for what the one that is gone was at: the chats were removed.
     NotMissed,
+    /// The user has another one take the place of the one there is, or of the start under way.
+    Anew,
     /// The computer goes to sleep.
     Slept,
     /// The computer woke.
@@ -133,6 +140,40 @@ pub enum Next {
     UntilUsed,
     /// So many were lost in a row that none starts by itself any more. The next press begins anew.
     GiveUp,
+}
+
+/// An engine somebody waits for does not come, or says nothing any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delay {
+    pub since: MonotonicInstant,
+    /// It takes the place of one that was lost, or that the user [had end](Fact::Anew).
+    pub is_another: bool,
+    /// It has been so long that the user is offered to have it started anew.
+    pub is_stuck: bool,
+}
+
+/// The [`Delay`] as the pages say it, with the time of day since when. That is worked out once for each, as the two
+/// clocks are never read at the same moment: the pages change only when there is something else to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToldDelay(Option<(Delay, UtcTimestamp)>);
+
+impl ToldDelay {
+    /// `delay` is how it is `now`, at that `time_of_day`. Returns whether that is something else than before.
+    pub fn follow(&mut self, delay: Option<Delay>, now: MonotonicInstant, time_of_day: UtcTimestamp) -> bool {
+        if self.0.map(|(told, _)| told) == delay {
+            return false;
+        }
+        self.0 = delay.map(|delay| {
+            let waited = now.saturating_elapsed_since(delay.since) / 1_000_000;
+            let since = time_of_day.epoch_millis().saturating_sub(i64::try_from(waited).unwrap_or(i64::MAX));
+            (delay, UtcTimestamp::from_epoch_millis(since))
+        });
+        true
+    }
+
+    pub const fn told(&self) -> Option<(Delay, UtcTimestamp)> {
+        self.0
+    }
 }
 
 /// How an engine ended.
@@ -166,10 +207,13 @@ struct Engine {
     /// Its last sign of life, or the later moment from which on its silence counts.
     heard: Option<MonotonicInstant>,
     looked: Option<MonotonicInstant>,
+    /// Since when it is waited for.
+    due: MonotonicInstant,
+    is_another: bool,
 }
 
 impl Engine {
-    const fn starts(generation: EngineGeneration) -> Self {
+    const fn starts(generation: EngineGeneration, due: MonotonicInstant, is_another: bool) -> Self {
         Self {
             generation,
             stage: Stage::Starts,
@@ -179,6 +223,8 @@ impl Engine {
             runs_code: false,
             heard: None,
             looked: None,
+            due,
+            is_another,
         }
     }
 
@@ -215,6 +261,10 @@ pub struct Life {
     /// One is being asked for to [come by itself](Next::BringBack), before its start has begun.
     bringing_back: bool,
     is_missed: bool,
+    /// When the one was lost that is missed, whatever became of those that were to take its place.
+    missed_since: Option<MonotonicInstant>,
+    /// The user has the next one take the place of the last.
+    is_anew: bool,
     is_asleep: bool,
     restarts: Restarts,
 }
@@ -225,7 +275,8 @@ impl Life {
         match fact {
             Fact::Starts(generation) => {
                 if self.engine.as_ref().is_none_or(|last| last.generation < generation) {
-                    self.engine = Some(Engine::starts(generation));
+                    let is_another = std::mem::take(&mut self.is_anew) || self.is_missed;
+                    self.engine = Some(Engine::starts(generation, self.missed_since.unwrap_or(now), is_another));
                     self.bringing_back = false;
                 }
             }
@@ -233,7 +284,8 @@ impl Life {
                 if let Some(engine) = self.present(generation).filter(|engine| engine.stage == Stage::Starts) {
                     engine.stage = Stage::Runs;
                     engine.heard = engine.heard.map(|heard| heard.max(now));
-                    self.is_missed = false;
+                    (self.is_missed, self.is_anew) = (false, false);
+                    self.missed_since = None;
                     self.restarts.runs(now);
                 }
             }
@@ -290,7 +342,13 @@ impl Life {
             Fact::Missed => self.is_missed |= !self.engine.as_ref().is_some_and(|engine| engine.stage == Stage::Runs),
             Fact::NotMissed => {
                 self.is_missed = false;
+                self.missed_since = None;
                 self.bringing_back = false;
+            }
+            Fact::Anew => {
+                self.is_anew = true;
+                // The time it is waited for begins anew as well.
+                self.missed_since = None;
             }
             Fact::Slept => self.is_asleep = true,
             Fact::Woke => self.wakes(now),
@@ -307,6 +365,22 @@ impl Life {
             None if self.bringing_back => Next::Keep,
             None => self.restarts.left(now).map_or(Next::GiveUp, Next::BringBack),
         }
+    }
+
+    /// How it is for whoever waits for the engine. `None` while that is there, or may come in good time.
+    pub fn delay(&self, now: MonotonicInstant) -> Option<Delay> {
+        let last = self.engine.as_ref();
+        let (since, is_another, limit) = match last.map(|engine| (engine, engine.stage)) {
+            // The one the user wants instead has yet to begin.
+            _ if self.is_anew => return None,
+            Some((engine, Stage::Starts)) => (engine.due, engine.is_another, LATE),
+            // One that works may say nothing for a moment.
+            Some((engine, Stage::Runs)) => (engine.heard.filter(|_| !self.is_asleep)?, false, STUCK),
+            _ if self.next(Need::Nobody, now) == Next::GiveUp => return None,
+            _ => (self.missed_since?, true, LATE),
+        };
+        let is_stuck = has_passed(since, STUCK, now);
+        has_passed(since, limit, now).then_some(Delay { since, is_another, is_stuck })
     }
 
     /// The engine that was started last, and how it ended if it has.
@@ -328,10 +402,16 @@ impl Life {
 
     fn ends(&mut self, generation: EngineGeneration, end: End, now: MonotonicInstant) {
         let Some(engine) = self.present(generation) else { return };
+        let since = match engine.stage {
+            Stage::Starts => engine.due,
+            _ if end == End::Silent => engine.heard.unwrap_or(now),
+            _ => now,
+        };
         engine.stage = Stage::Ended(end);
         match end {
             End::Broke | End::Silent => {
                 self.is_missed = true;
+                self.missed_since.get_or_insert(since);
                 self.restarts.lost(now);
             }
             End::NotStarted => self.restarts.lost(now),
@@ -404,7 +484,7 @@ fn has_passed(from: MonotonicInstant, pause: Duration, now: MonotonicInstant) ->
 mod tests {
     use super::Aspect::{Account, Files, Folders, Packages, Projects};
     use super::Fact::{
-        Behind, BringingBack, Ended, Hangs, Heard, LetGo, Looked, Missed, NotBroughtBack, NotMissed, NotStarted,
+        Anew, Behind, BringingBack, Ended, Hangs, Heard, LetGo, Looked, Missed, NotBroughtBack, NotMissed, NotStarted,
         Replaced, Slept, Started, Starts, Waits, Woke,
     };
     use super::Need::{InTheFence, Look, Nobody, Turn};
@@ -583,6 +663,81 @@ mod tests {
         };
         assert_eq!(pressed([Starts(nth(7)), NotStarted(nth(7)), Missed]), GiveUp, "whoever pressed is told");
         assert_eq!(pressed([Starts(nth(7)), Started(nth(7)), Ended(nth(7))]), AFTER_A_SECOND, "another row begins");
+    }
+
+    #[test]
+    fn whoever_waits_for_an_engine_hears_since_when_and_may_soon_have_it_started_anew() {
+        let starts = |facts: Vec<(u64, Fact)>| after([(0, Starts(ONE))].into_iter().chain(facts));
+        let late = |since, is_another| (at(since), is_another);
+        let of_the_first = late(0, false);
+        // When they are told and when they are offered more, and since when they wait by then.
+        let table = [
+            ("its start takes its time", starts(vec![]), Some((10, 30, of_the_first))),
+            ("it runs", starts(vec![(40, Started(ONE))]), None),
+            ("nobody misses it", starts(vec![(5, Started(ONE)), (9, LetGo(ONE))]), None),
+            ("its start came to nothing", starts(vec![(9, NotStarted(ONE))]), None),
+            ("it is lost", while_one_runs([(9, Ended(ONE))]), Some((19, 39, late(9, true)))),
+            (
+                "the next ones come to nothing",
+                while_one_runs([(9, Ended(ONE)), (10, Starts(TWO)), (12, NotStarted(TWO))]),
+                Some((19, 39, late(9, true))),
+            ),
+            (
+                "the next one starts",
+                while_one_runs([(9, Ended(ONE)), (10, Starts(TWO))]),
+                Some((19, 39, late(9, true))),
+            ),
+            ("the chats were removed", while_one_runs([(9, Ended(ONE)), (10, NotMissed)]), None),
+            ("the user wants another", starts(vec![(35, Anew)]), None),
+            (
+                "which starts",
+                starts(vec![(35, Anew), (36, LetGo(ONE)), (36, Starts(TWO))]),
+                Some((46, 66, late(36, true))),
+            ),
+            (
+                "and which runs already, before one is needed again",
+                after([(0, Starts(ONE)), (35, Anew), (36, Started(ONE)), (40, LetGo(ONE)), (50, Starts(TWO))]),
+                Some((60, 80, late(50, false))),
+            ),
+            ("it says nothing any more", while_one_runs([(5, Heard(ONE))]), Some((35, 35, late(5, false)))),
+            ("the computer sleeps", while_one_runs([(5, Slept)]), None),
+            ("and woke", while_one_runs([(5, Slept), (50, Woke)]), Some((110, 110, late(80, false)))),
+        ];
+        for (what, life, expected) in table {
+            let Some((told, offered, (since, is_another))) = expected else {
+                assert_eq!(life.delay(at(999)), None, "{what}: {life:?}");
+                continue;
+            };
+            let delay = |is_stuck| Some(Delay { since, is_another, is_stuck });
+            assert_eq!(life.delay(at(told - 1)), None, "{what}: {life:?}");
+            assert_eq!(life.delay(at(told)), delay(told == offered), "{what}: {life:?}");
+            let before = (told != offered).then(|| delay(false)).flatten();
+            assert_eq!([offered - 1, offered].map(|second| life.delay(at(second))), [before, delay(true)], "{what}");
+        }
+        // Once none comes any more by itself, that is what is said, and not how long.
+        let mut life = while_one_runs([(0, Ended(ONE))]);
+        for nth in (2..=6).map(EngineGeneration::new) {
+            assert!(life.delay(at(20)).is_some(), "{life:?}");
+            [Starts(nth), NotStarted(nth)].into_iter().for_each(|fact| life.take(fact, at(20)));
+        }
+        assert_eq!((life.next(Nobody, at(20)), life.delay(at(20))), (GiveUp, None));
+    }
+
+    #[test]
+    fn the_pages_hear_of_a_delay_once_with_the_time_of_day_it_began() {
+        let (mut told, noon) = (ToldDelay::default(), UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let before_noon = |seconds: i64| UtcTimestamp::from_epoch_millis(noon.epoch_millis() - seconds * 1_000);
+        let late = |is_stuck| Delay { since: at(5), is_another: false, is_stuck };
+        assert!(!told.follow(None, at(9), noon));
+        assert!(told.follow(Some(late(false)), at(17), noon));
+        assert_eq!(told.told(), Some((late(false), before_noon(12))));
+        // The clocks do not go alike, and no page is drawn anew for that.
+        assert!(!told.follow(Some(late(false)), at(20), noon));
+        assert_eq!(told.told(), Some((late(false), before_noon(12))));
+        assert!(told.follow(Some(late(true)), at(35), noon));
+        assert_eq!(told.told(), Some((late(true), before_noon(30))));
+        assert!(told.follow(None, at(36), noon));
+        assert_eq!(told.told(), None);
     }
 
     /// The host may hear only as the next one starts already that a chat ran on the one that is gone.

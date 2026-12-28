@@ -2,8 +2,8 @@
 //!
 //! The header is all [`ImageSummary`] reads of a raster image. Its pixels are decoded by
 //! [`decode_picture`], a pure function of the verified bytes that an adapter runs on any thread but the
-//! one that draws. It takes PNG, JPEG and WebP; anything else, and an image that is cut or altered, has
-//! no pixels.
+//! one that draws. It takes PNG, JPEG, WebP and the picture a GIF begins with; anything else, and an image
+//! that is cut or altered, has no pixels. A photo is seen as it was taken, however the camera was held.
 
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use crate::content::MediaFormat;
 use crate::convert::xml::{Event, Xml};
 use crate::office::CancellationToken;
 
+mod gif;
 mod jpeg;
 mod png;
 mod vp8;
@@ -123,6 +124,7 @@ pub(crate) fn pixels_of(source: &[u8], cancel: &CancellationToken) -> Option<Pic
         "image/png" => png::decode(source, cancel),
         "image/jpeg" => jpeg::decode(source, cancel),
         "image/webp" => webp::decode(source, cancel),
+        "image/gif" => gif::decode(source, cancel),
         _ => None,
     }
 }
@@ -240,10 +242,10 @@ pub struct ImageSummary {
 impl ImageSummary {
     /// Whether [`decode_picture`] takes images of this type.
     pub(crate) fn is_decoded(&self) -> bool {
-        matches!(self.media_type, Some("image/png" | "image/jpeg" | "image/webp"))
+        matches!(self.media_type, Some("image/png" | "image/jpeg" | "image/webp" | "image/gif"))
     }
 
-    /// What it is for a page that shows it, where its pixels are not decoded.
+    /// What it is for a page that shows it, which is asked first: there it moves, or is drawn.
     pub(crate) fn media(&self) -> Option<MediaFormat> {
         MediaFormat::ALL.into_iter().find(|format| format.is_picture() && Some(format.media_type()) == self.media_type)
     }
@@ -281,18 +283,40 @@ fn gif(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((little(bytes, 6, 2)?, little(bytes, 8, 2)?))
 }
 
-/// The size in the frame header, which follows any number of other segments.
+/// How the camera was held that took a photo, as the photo says it in `segment` (Exif 2.32, tag 274): 1 is upright, and
+/// from 5 on what it sent as rows are columns.
+fn turn(segment: &[u8]) -> Option<u32> {
+    let said = segment.strip_prefix(b"Exif\0\0")?;
+    let number: fn(&[u8], usize, usize) -> Option<u32> = match said.get(..4)? {
+        b"II*\0" => little,
+        b"MM\0*" => big,
+        _ => return None,
+    };
+    let list = usize::try_from(number(said, 4, 4)?).ok()?;
+    let count = usize::try_from(number(said, list, 2)?).ok()?;
+    let entry = (0..count).map(|index| list + 2 + index * 12).find(|entry| number(said, *entry, 2) == Some(274))?;
+    number(said, entry + 8, 2).filter(|turn| (1..=8).contains(turn))
+}
+
+/// The size in the frame header, which follows any number of other segments, as the picture is seen.
 fn jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut at = 2;
+    let (mut at, mut held) = (2, None);
     loop {
         let marker = big(bytes, at, 2)?;
         match marker {
             // Filling between segments.
             0xffff => at += 1,
             0xffc0..=0xffcf if !matches!(marker, 0xffc4 | 0xffc8 | 0xffcc) => {
-                return Some((big(bytes, at + 7, 2)?, big(bytes, at + 5, 2)?));
+                let (across, down) = (big(bytes, at + 7, 2)?, big(bytes, at + 5, 2)?);
+                return Some(if held >= Some(5) { (down, across) } else { (across, down) });
             }
-            0xffc0..=0xfffe if marker != 0xffd9 => at += 2 + usize::try_from(big(bytes, at + 2, 2)?).ok()?,
+            0xffc0..=0xfffe if marker != 0xffd9 => {
+                let end = at + 2 + usize::try_from(big(bytes, at + 2, 2)?).ok()?;
+                if marker == 0xffe1 {
+                    held = held.or_else(|| turn(bytes.get(at + 4..end)?));
+                }
+                at = end;
+            }
             _ => return None,
         }
     }
@@ -426,6 +450,24 @@ pub(crate) mod tests {
     const GIF: &str = "47494638376130002000810000c850280000000000000000002c00000000300020004008410001081c48b0a0 \
          c18308132a5cc8b0a1c38710234a9c48b1a2c58b18336adcc8b1a3c78f20438a1c49b2a4c9932853aa5cc9b2 \
          a5cb973063ca9c49b3a6cd990101003b";
+    /// Another part of the disc, 20 by 16 pixels of 16 colours in four passes.
+    const PASSES_GIF: &str = "47494638376114001000830000e690147bac60e67c14e670147578bf4ea9da5bab425482b6546e9ae66414e6 \
+         5514785fbea93b51575a835746665732492c0000000014001000400892001f081c4850208383080f3640c0f0 \
+         80430210090c984891a2838b171b68d4b86081828f203f3a2c40b280819327030058c97265418c301b8404e9 \
+         60e342861d1724d8c993270287404b9e1440b468d19224511a08c054654b9705076244385320cc8c1b67d2c4 \
+         ba3167cfaf1b19fe8c48e06b4fb1400f443460b46d5aa428db1a3d80d4244aa64f59c2bddb3400c9a7010100 \
+         3b";
+    /// The same in 12 colours with a hole, and then the other way round: one that moves.
+    const MOVING_GIF: &str = "4749463839611400100083000057557be69014573249e66414e6551457557b4ea9da547daf5bab42a93b517b \
+         ac6000000000000000000000000000000021ff0b4e45545343415045322e30030100000021f9040908000000 \
+         2c000000001400100000087d0005081c4850608283080f165c98908043870b05169838f1a14582140168ac68 \
+         f1a1c4891a436aecf8902248911a07a85ca9d2244a912c57ba7c9932e68089070ed0ac1933a74f9a3655facc \
+         493380d1a3467d1a586a202402a45073323580a06a5505508f1e984ad5aa02ac590370b58ae0ebd7b053c99a \
+         fdba146a400021f90409080000002c00000000140010008357557be69014573249e66414e6551457557b4ea9 \
+         da547daf5bab42a93b517bac60000000000000000000000000000000087b0013081c285080c183080d1258b8 \
+         9060c2870c23169838f1a1c2880c2702d848112146861b4372ac286080c993264586a43811e549952259ba4c \
+         097364cb9935371e38701327cc9d4003081d2ab426d09d4493220869a0a981a049852a404095aad3a707a24a \
+         9d5af5ea53ad0ac272b57a356953b161ab22b81a10003b";
     const LOSSY_WEBP: &str = "524946464800000057454250565038203c0000007003009d012a300020003ed166ac512825a422a56801001a \
          096700c506800037b9df230000fed0cafd7c014f547fdc199f57607645ee989adcce0000";
     const LOSSLESS_WEBP: &str = "524946461e000000574542505650384c110000002f2fc007000750a82217a5ff8188e87f0000";
@@ -550,6 +592,7 @@ pub(crate) mod tests {
             ),
             (bytes_of(LOSSY_DISC), (20, 14), 234, "b0554105618130c46b46f7c0df11043fa4da1401962abd0509b6858250104130"),
             (bytes_of(ALPHA_DISC), (20, 14), 280, "57c1c44ae8ff2c1926c7b1691fff915bb6200e8b62df7470669aa530f0f25646"),
+            (bytes_of(PASSES_GIF), (20, 16), 16, "787a79dbf9eb2f355739c471a95676037e4a67f01194da8b527d120976f0a6cf"),
         ]
     }
 
@@ -563,6 +606,7 @@ pub(crate) mod tests {
         vec![
             (include_bytes!("../samples/pillow.png").to_vec(), size, 1, exact),
             (include_bytes!("../samples/pillow.jpg").to_vec(), size, 1, jpeg),
+            (bytes_of(GIF), size, 1, exact),
             (bytes_of(LOSSLESS_WEBP), size, 1, exact),
             (bytes_of(LOSSY_WEBP), size, 5, lossy),
             (bytes_of(ALPHA_WEBP), size, 5, alpha),
@@ -579,6 +623,100 @@ pub(crate) mod tests {
             assert_eq!(seen.len(), colours, "{name}");
             assert_eq!(Sha256Digest::hash_bytes(&picture.rgba).to_hex(), digest, "{name}");
         }
+    }
+
+    #[test]
+    fn a_photo_is_seen_as_it_was_taken_however_the_camera_was_held() {
+        let photo = include_bytes!("../samples/pillow-turned.jpg");
+        let seen = |bytes: &[u8]| {
+            let picture = decoded(bytes).unwrap();
+            let size = (picture.width, picture.height);
+            assert_eq!(ImageSummary::of(bytes).size, Some(size));
+            (size, Sha256Digest::hash_bytes(&picture.rgba).to_hex())
+        };
+        // What Pillow's own `ImageOps.exif_transpose` makes of it, by the number it says.
+        let (wide, high) = ((40, 24), (24, 40));
+        let upright = [
+            (wide, "efd4e0039b2c30bb44450b8bf6eb6661e3fd7361e37ac74a666c87e4ef0f4ca4"),
+            (wide, "6f5cac9dd581694ec50576883c6f7a71eab6c111606464f51ec4b4baa7977503"),
+            (wide, "9398ceda314e08f6edead2afdcb3b12eb6501b2f277007042fbe2a2365a74bce"),
+            (wide, "ea48a0b7f3748fce2b5066b07384b83acc8acdada8cda87e795d2db67b6df2e1"),
+            (high, "562bfd1d6df6fffcc524fa239a2a547d06021719f42872e8812b8cdc29ea90c0"),
+            (high, "98ef02696d3d84822b694fe905c2187a800884cc47b66c07937d55dbbff584fb"),
+            (high, "b4fb14d250eef9663d460a4780c816976a260035aed1d83dd5e446baf083f648"),
+            (high, "ceb4d15dbd9a5b5cf5bfb1de999d93fc7342efbca6abb840dad3e97445614802"),
+        ]
+        .map(|(size, digest)| (size, digest.to_owned()));
+        for (turn, upright) in (1..).zip(&upright) {
+            let mut held = photo.to_vec();
+            held[49] = turn;
+            assert_eq!(seen(&held), *upright, "{turn}");
+        }
+        // Most phones write the numbers the other way round.
+        let mut other = photo.to_vec();
+        other[30..56].copy_from_slice(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        assert_eq!(seen(&other), upright[5]);
+        let mut unknown = photo.to_vec();
+        unknown[49] = 9;
+        assert_eq!(seen(&unknown), upright[0]);
+    }
+
+    #[test]
+    fn a_gif_is_seen_as_the_picture_it_begins_with_and_in_its_place() {
+        let moving = bytes_of(MOVING_GIF);
+        let first = decoded(&moving).unwrap();
+        assert_eq!((first.width, first.height), (20, 16));
+        let digest = "dae11b9b57a095dee087d1630bcc985c429477112a02ff65506d8c248bf89a38";
+        assert_eq!(Sha256Digest::hash_bytes(&first.rgba).to_hex(), digest);
+        assert!(first.rgba.chunks(4).any(|pixel| pixel[3] == 0), "one sees through its hole");
+        let second = moving.windows(3).rposition(|bytes| bytes == [0x21, 0xf9, 4]).unwrap();
+        assert_eq!(decoded(&moving[..second]), Some(first), "nothing of the others is waited for");
+        assert_eq!(decoded(&moving[..second - 1]), None);
+
+        // Around one that is smaller than the whole there is nothing.
+        let mut bytes = bytes_of(PASSES_GIF);
+        let part = decoded(&bytes).unwrap();
+        (bytes[6], bytes[8], bytes[62], bytes[64]) = (24, 20, 3, 2);
+        let whole = decoded(&bytes).unwrap();
+        assert_eq!((whole.width, whole.height), (24, 20));
+        for (at, pixel) in whole.rgba.chunks(4).enumerate() {
+            let place = (at % 24).checked_sub(3).zip((at / 24).checked_sub(2)).filter(|(x, y)| *x < 20 && *y < 16);
+            let meant = place.map_or(&[0; 4][..], |(x, y)| &part.rgba[(y * 20 + x) * 4..][..4]);
+            assert_eq!(pixel, meant, "{at}");
+        }
+    }
+
+    /// Whoever writes a GIF may go on with the strings there are once they are as many as can be.
+    #[test]
+    fn a_gif_is_read_on_when_there_is_no_room_for_another_string() {
+        let (width, height) = (80_u16, 60_u16);
+        let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let numbers: Vec<u8> = places.map(|(x, y)| ((x * 7 + y * 3 + x * y) % 4) as u8).collect();
+        // Every number stands alone, and each but the first makes one more string.
+        let (mut length, mut strings) = (3, 6);
+        let mut bits = Vec::new();
+        let mut put =
+            |code: u8, length: u32| bits.extend((0..length).map(|bit| code.checked_shr(bit).unwrap_or(0) & 1));
+        put(4, length);
+        for (at, number) in numbers.iter().enumerate() {
+            put(*number, length);
+            if at > 0 && strings < 1 << 12 {
+                strings += 1;
+                length += u32::from(strings == 1 << length && length < 12);
+            }
+        }
+        assert_eq!((strings, length), (1 << 12, 12), "they are as many as can be");
+        let packed: Vec<u8> =
+            bits.chunks(8).map(|bits| bits.iter().rev().fold(0, |byte, bit| byte << 1 | bit)).collect();
+        let size = [width.to_le_bytes(), height.to_le_bytes()].concat();
+        let mut bytes = [b"GIF89a".as_slice(), &size, &[0x81, 0, 0]].concat();
+        bytes.extend((0..4).flat_map(|shade| [shade * 80; 3]));
+        bytes.extend([&[0x2c, 0, 0, 0, 0][..], &size, &[0, 2]].concat());
+        packed.chunks(255).for_each(|part| bytes.extend([&[part.len() as u8][..], part].concat()));
+        bytes.extend([0, 0x3b]);
+        let picture = decoded(&bytes).unwrap();
+        let seen: Vec<u8> = picture.rgba.chunks(4).map(|pixel| pixel[0] / 80).collect();
+        assert_eq!(seen, numbers);
     }
 
     #[test]
@@ -616,7 +754,7 @@ pub(crate) mod tests {
         altered[200] ^= 1;
         assert_eq!(decoded(&altered), None);
         assert_eq!(decoded(b"not an image"), None);
-        assert_eq!(decoded(&bytes_of(GIF)), None, "no pixels are read of a type that is not decoded");
+        assert_eq!(decoded(&bytes_of(AVIF)), None, "no pixels are read of a type that is not decoded");
         let stopped = job();
         stopped.cancel.cancel();
         assert_eq!(decode_picture(&stopped, include_bytes!("../samples/pillow-rgb.png")), None);
@@ -678,7 +816,11 @@ pub(crate) mod tests {
         lossless[21..25].copy_from_slice(&[0xff, 0xff, 0xff, 0x0f]);
         let mut lossy = bytes_of(LOSSY_WEBP);
         lossy[26..30].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
-        for bytes in [lossless, lossy] {
+        // And a GIF, whose only picture is as large as the whole.
+        let mut gif = bytes_of(GIF);
+        gif[6..10].fill(0xff);
+        gif[30..34].fill(0xff);
+        for bytes in [lossless, lossy, gif] {
             assert!(ImageSummary::of(&bytes).size.is_some_and(|(width, _)| width >= 16_383));
             assert_eq!(decoded(&bytes), None);
         }
@@ -738,7 +880,7 @@ pub(crate) mod tests {
         };
         assert_eq!([0, 1, 2].map(|channel| u32::from(small.rgba[channel])), [0, 1, 2].map(mean));
         assert_eq!(decode_small(&sample[..sample.len() / 2], &[whole(20, 12)]), None);
-        assert_eq!(decode_small(&bytes_of(GIF), &[whole(20, 12)]), None, "of a type that is not decoded");
+        assert_eq!(decode_small(&bytes_of(AVIF), &[whole(20, 12)]), None, "of a type that is not decoded");
     }
 
     #[test]

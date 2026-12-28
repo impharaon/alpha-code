@@ -117,7 +117,7 @@ impl Part for InlineNotice {
     }
 }
 
-/// The state of the whole window or of a whole page, in one line at its top.
+/// The state of the whole window or of a whole page, in one line at its top, and why it is so in another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Banner {
@@ -125,18 +125,21 @@ pub struct Banner {
     pub tone: Tone,
     pub icon: Option<IconName>,
     pub words: ChoiceLabel,
+    pub detail: Option<ChoiceLabel>,
     pub actions: Vec<Node>,
 }
 
 impl Banner {
     /// `tone` is one of info, warning and danger.
     pub fn new(key: impl Into<NodeKey>, tone: Tone, words: impl Into<ChoiceLabel>) -> Banner {
-        Banner { key: key.into(), tone, icon: None, words: words.into(), actions: Vec::new() }
+        Banner { key: key.into(), tone, icon: None, words: words.into(), detail: None, actions: Vec::new() }
     }
 
     with! {
         /// Another icon than that of the tone.
         fn icon(name: IconName) => icon = Some(name);
+        /// Why it is so, in a line under it.
+        fn detail(words: impl Into<OptionalLabel>) => detail = words.into().0;
         /// The buttons at its end.
         fn actions(actions: Vec<Node>) => actions = actions;
     }
@@ -161,6 +164,7 @@ impl Part for Banner {
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(Some(&self.words)));
+        tell(Fact::Words(self.detail.as_ref()));
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
@@ -168,7 +172,11 @@ impl Part for Banner {
         let colors = palette.tone(self.tone);
         let ink = if self.tone == Tone::Info { palette.text_primary } else { colors.on_surface };
         let said = draw.say(&self.words);
-        let words = draw.words(said.clone(), TextSize::Small, Weight::Regular, ink).a11y_hidden();
+        let weight = if self.detail.is_some() { Weight::Strong } else { Weight::Regular };
+        let words = draw.words(said.clone(), TextSize::Small, weight, ink).a11y_hidden();
+        // It is called by its first line, and the other is read as what it has to say.
+        let detail =
+            self.detail.as_ref().map(|detail| draw.words(draw.say(detail), TextSize::Small, Weight::Regular, ink));
         let actions = (!self.actions.is_empty())
             .then(|| row().items_center().gap(4.0).flex_wrap().max_w_full().children(draw.nodes(&self.actions)));
         row()
@@ -188,7 +196,7 @@ impl Part for Banner {
                     .grow(1.0)
                     .shrink()
                     .gap(10.0)
-                    .child(draw.beside_buttons(col()).child(words))
+                    .child(draw.beside_buttons(col()).child(words).children(detail))
                     .children(actions),
             )
     }

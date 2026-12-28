@@ -140,16 +140,19 @@ fn a_notice_is_called_by_its_first_line_and_nothing_is_read_twice() {
         InlineNotice::new("test/titled", Tone::Danger, text("请检查网络")).title(text("没有加载出来")),
         InlineNotice::new("test/plain", Tone::Info, text("下一个对话开始生效")),
         Banner::new("test/offline", Tone::Warning, text("离线")),
+        Banner::new("test/unused", Tone::Warning, text("没有生效")).detail(text("格式有误")),
     ]);
-    let names = ["test/titled", "test/plain", "test/offline"].map(|key| read(&rt, key).label().map(str::to_owned));
-    assert_eq!(names, ["没有加载出来", "下一个对话开始生效", "离线"].map(|name| Some(name.to_owned())));
+    let keys = ["test/titled", "test/plain", "test/offline", "test/unused"];
+    let names = keys.map(|key| read(&rt, key).label().map(str::to_owned));
+    let expected = ["没有加载出来", "下一个对话开始生效", "离线", "没有生效"];
+    assert_eq!(names, expected.map(|name| Some(name.to_owned())));
     let nodes = rt.accessibility_tree().nodes;
     let times = |words: &str| {
         let is_said = |node: &&A11yNode| node.label() == Some(words) || node.value() == Some(words);
         nodes.iter().map(|(_, node)| node).filter(is_said).count()
     };
-    let said = ["没有加载出来", "请检查网络", "下一个对话开始生效", "离线"].map(times);
-    assert_eq!(said, [1, 1, 1, 1]);
+    let said = ["没有加载出来", "请检查网络", "下一个对话开始生效", "离线", "没有生效", "格式有误"].map(times);
+    assert_eq!(said, [1; 6]);
 }
 
 #[test]

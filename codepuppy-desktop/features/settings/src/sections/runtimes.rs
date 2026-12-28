@@ -149,7 +149,7 @@ pub(super) fn contents() -> Vec<Message> {
 
 /// `bytes` as the released client writes them (`formatBytes`).
 #[expect(clippy::cast_precision_loss, reason = "a size to one decimal")]
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;

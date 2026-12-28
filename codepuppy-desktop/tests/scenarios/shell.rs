@@ -7,6 +7,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[path = "../support/entrypoints.rs"]
@@ -41,7 +42,7 @@ use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{
     DesktopHost, HostError, Place, Surface, UserFiles, WindowShell, headless_smoke, parse_arguments,
 };
-use codepuppy_ui::components::{menu_item_key, palette_row_key};
+use codepuppy_ui::components::{guide_step_key, menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY, TITLE_WITHIN_KEY,
@@ -50,8 +51,9 @@ use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
+use feature_account::guide::{CANCEL, FAILED, GO_ON, GUIDE, SIGN_IN, SKIP};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{COMPOSER, GREETING};
+use feature_conversation::{COMPOSER, GREETING, MODELS};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
@@ -1333,6 +1335,102 @@ fn a_chat_needs_no_folder_to_be_chosen_first() {
     let mut rt = window(&start_by_itself(&world, &default), FIRST_PAGE, WINDOW_SIZE.0);
     until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
     world.nothing_left_this_computer();
+}
+
+/// The application as somebody gets it: whoever is new here is led through the first steps.
+fn start_for_somebody_new(world: &World, default: &CanonicalDirectory) -> DesktopHost {
+    let mut composed = world.compose();
+    let default_folder = Some(default.as_str().into());
+    composed.environment.user_files = UserFiles { system: None, default_folder };
+    composed.environment.system.welcomes = true;
+    composed.desktop_host(world.config(None))
+}
+
+/// What the steps of the guide say; `None` while there is no guide.
+fn guide_steps(rt: &Runtime<WindowShell>) -> Option<[String; 3]> {
+    element(rt, GUIDE)?;
+    Some([0, 1, 2].map(|index| label_of(rt, &guide_step_key(GUIDE, index)).unwrap()))
+}
+
+/// The guide of a first start leads through the browser to the list of the models. It is there at every start until
+/// the user goes on, and then in no window any more.
+#[test]
+fn somebody_new_is_led_to_the_models_until_they_go_on() {
+    let world = World::new("shell-guide");
+    let home = TempRoot::new("shell-guide-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    let due = Some(["Sign in In progress", "Choose a model", "Open your first project"].map(String::from));
+    let start = || {
+        let host = start_for_somebody_new(&world, &default);
+        let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+        until(&mut rt, "the guide", |rt| guide_steps(rt).is_some());
+        (host, rt)
+    };
+    // Whoever closes the window without a word finds it again.
+    drop(start().1);
+    let (host, mut rt) = start();
+    let mut beside = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    assert_eq!([guide_steps(&rt), guide_steps(&beside)], [due.clone(), due.clone()]);
+
+    // What went wrong is said on the card, and not a second time behind it.
+    world.browser.1.store(true, Ordering::SeqCst);
+    press(&mut rt, SIGN_IN);
+    until(&mut rt, "why no browser came", |rt| element(rt, FAILED).is_some());
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none() && guide_steps(&rt) == due);
+    world.browser.1.store(false, Ordering::SeqCst);
+
+    press(&mut rt, SIGN_IN);
+    until(&mut rt, "the browser", |rt| element(rt, CANCEL).is_some());
+    assert!(element(&rt, FAILED).is_none() && element(&rt, SKIP).is_some());
+    press(&mut rt, CANCEL);
+    until(&mut rt, "another way in", |rt| element(rt, SIGN_IN).is_some());
+    sign_in(&world, &mut rt, SIGN_IN, "sam");
+    until(&mut rt, "the next step", |rt| guide_steps(rt).is_some_and(|steps| steps[0] == "Sign in Done"));
+    assert_eq!(guide_steps(&rt).unwrap()[1], "Choose a model In progress");
+
+    press(&mut rt, GO_ON);
+    until(&mut rt, "the models to choose from", |rt| element(rt, MODELS).is_some());
+    refresh(&mut beside);
+    assert_eq!([guide_steps(&rt), guide_steps(&beside)], [None, None]);
+    assert!(element(&beside, MODELS).is_none(), "the list is open where it was asked for");
+    drop((beside, rt, host));
+
+    let host = start_for_somebody_new(&world, &default);
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    (0..3).for_each(|_| refresh(&mut rt));
+    assert_eq!(guide_steps(&rt), None, "once is enough");
+    world.nothing_left_this_computer();
+}
+
+/// Whoever finds the way alone leaves it with the last button or with Escape, and gets to the first page.
+#[test]
+fn whoever_skips_the_guide_is_at_home() {
+    for way in [None, Some(SKIP)] {
+        let world = World::new("shell-guide-left");
+        let home = TempRoot::new("shell-guide-left-home", BuildChannel::Dev);
+        let default = default_folder(&home);
+        let host = start_for_somebody_new(&world, &default);
+        let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+        until(&mut rt, "the guide", |rt| guide_steps(rt).is_some());
+        // The keyboard is on none of its buttons, and what is typed goes nowhere behind it.
+        key(&mut rt, Key::Enter, Mods::NONE);
+        type_text(&mut rt, "typed too early");
+        assert!(guide_steps(&rt).is_some() && world.browser.opened().is_empty());
+        assert_eq!(value(&rt, COMPOSER), "");
+        match way {
+            Some(button) => press(&mut rt, button),
+            None => key(&mut rt, Key::Escape, Mods::NONE),
+        }
+        refresh(&mut rt);
+        assert!(guide_steps(&rt).is_none() && element(&rt, MODELS).is_none() && element(&rt, GREETING).is_some());
+        type_text(&mut rt, "the first question");
+        assert_eq!(value(&rt, COMPOSER), "the first question", "the keyboard is in the message again: {way:?}");
+        drop((rt, host));
+        let host = start_for_somebody_new(&world, &default);
+        let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+        (0..3).for_each(|_| refresh(&mut rt));
+        assert_eq!(guide_steps(&rt), None, "{way:?}");
+    }
 }
 
 /// Where the default folder cannot be made, the window says so and goes on in the project of the last run.

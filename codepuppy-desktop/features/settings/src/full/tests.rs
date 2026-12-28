@@ -92,6 +92,17 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         os_sandbox: false,
         export: StartedView::default(),
         restart: StartedView::default(),
+        storage: Some(StorageView {
+            kinds: Some(vec![
+                (Message::SettingsStorageChats, 3 << 29),
+                (Message::SettingsStorageExtensions, 212 << 20),
+                (Message::SettingsStorageCache, 9_000),
+                (Message::SettingsStorageBackups, 0),
+            ]),
+            said: String::from("2 个可回收 · 共 14 个 · 已安装的扩展不受影响"),
+            can_free: true,
+            ..StorageView::default()
+        }),
         problems: Vec::new(),
         components: Some(Vec::new()),
         version: VersionView::default(),
@@ -178,6 +189,8 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::RevokeRule(_)
         | A::RevokeSite(_)
         | A::Tools(_)
+        | A::CheckStorage
+        | A::FreeStorage
         | A::ExportLogs
         | A::RestartEngine
         | A::SolveProblem(_)
@@ -614,6 +627,49 @@ fn memory_projection_states_gate_save_and_reload() {
     ));
     let rt = runtime(tree, Locale::EnUs);
     assert_eq!(element(&rt, "settings/memory-text").label.as_deref(), Some("Memory"));
+}
+
+/// 本机存储 of the released page (`StorageSection.tsx`): how much of each kind there is and how much of all, and what of
+/// the extensions can go. That is freed only where there is something, and one thing is done at a time.
+#[test]
+fn what_is_kept_here_is_shown_by_kind_and_what_no_extension_needs_can_go() {
+    let mut props = props(SettingsSectionTab::Memory);
+    let pressed = |props: &ViewProps| {
+        ["settings.storage.check", "settings.storage.free"].map(|id| intent_action(props, UiIntent::Command(id)))
+    };
+    let usable = |props: &ViewProps| {
+        let page = view(props);
+        ["settings/storage-check", "settings/storage-free"].map(|key| can_press(&page, key))
+    };
+    let drawn = |props: &ViewProps| -> Vec<String> {
+        runtime(view(props), Locale::ZhCn).elements().into_iter().filter_map(|info| info.text).collect()
+    };
+    let said = drawn(&props);
+    let of_each = ["会话记录", "1.5 GB", "扩展与组件", "212 MB", "缓存", "9 KB", "备份", "0 B"];
+    for words in of_each.into_iter().chain(["本机存储", "1.7 GB", "2 个可回收 · 共 14 个 · 已安装的扩展不受影响"])
+    {
+        assert!(said.iter().any(|said| said == words), "{words}: {said:?}");
+    }
+    let (check, free) = (Some(FeatureAction::CheckStorage), Some(FeatureAction::FreeStorage));
+    assert_eq!((pressed(&props), usable(&props)), ([check.clone(), free], [true, true]));
+
+    let mut storage = props.storage.take().unwrap();
+    storage.can_free = false;
+    props.storage = Some(storage.clone());
+    assert_eq!((pressed(&props), usable(&props)), ([check, None], [true, false]));
+    let nodes = runtime(view(&props), Locale::ZhCn).accessibility_tree().nodes;
+    let mut buttons = nodes.iter().filter(|(_, node)| node.author_id() == Some("settings/storage-free"));
+    assert_eq!(buttons.next().and_then(|(_, node)| node.description()), Some("没有可回收的缓存"), "it says why");
+    for (is_checking, is_freeing) in [(true, false), (false, true)] {
+        props.storage = Some(StorageView { is_checking, is_freeing, can_free: true, ..storage.clone() });
+        assert_eq!((pressed(&props), usable(&props)), ([None, None], [false, false]), "one is under way");
+    }
+    // Before anybody looked there is nothing to say of how much there is, and where nobody can look no card.
+    props.storage = Some(StorageView::default());
+    assert!(!drawn(&props).iter().any(|said| said == "会话记录"));
+    props.storage = None;
+    assert!(view(&props).find("settings/storage").is_none());
+    assert_eq!(pressed(&props), [None, None]);
 }
 
 /// The shortcuts of the released page (`keybinds.ts`) in its groups, each with its keys now.

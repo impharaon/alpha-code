@@ -3,7 +3,7 @@
 
 use rune::{El, col, el, row};
 
-use super::super::draw::{Draw, outlined, rest, wrapping_row};
+use super::super::draw::{Draw, outlined, wrapping_row};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role};
 use crate::icons::{IconName, icon};
@@ -98,17 +98,23 @@ impl Part for ExtensionCard {
         let mono = scale.code(TextSize::Small.points(scale) * (11.5 / 12.5));
         let name = rune::text(self.name.clone()).font(mono.lh(mono.size * leading::SNUG)).shrink().truncate();
         let small = |words: String, weight, ink| draw.label(words, TextSize::Small, weight, ink);
-        let head = row()
+        // At a size there is no room for on one line, what is done goes on in the next.
+        let does = small(does, Weight::Medium, palette.text_primary);
+        let does = if scale.body > 20.0 { does } else { does.shrink_by(0.0) };
+        let what = draw
+            .beside_buttons(row())
             .items_center()
             .gap(8.0)
-            .pl(10.0)
-            .pr(6.0)
-            .py(draw.inset(36.0, TextSize::Small))
             .child(icon(self.icon, 14.0, palette.text_muted))
-            .child(small(does, Weight::Medium, palette.text_primary).shrink_by(0.0))
-            .child(name.color(palette.text_muted.color()).a11y_hidden().help_when_truncated(self.name.clone()))
-            .child(rest(8.0))
-            .children(draw.nodes(self.places.at(0)));
+            .child(does)
+            .child(name.color(palette.text_muted.color()).a11y_hidden().help_when_truncated(self.name.clone()));
+        // It goes under that as one: a dot stays beside the words before it, which wrap where they have to.
+        let meta = self.places.at(0);
+        let meta = (!meta.is_empty()).then(|| {
+            row().items_center().gap(8.0).max_w_full().children(draw.nodes(meta).into_iter().map(|part| part.shrink()))
+        });
+        let head = wrapping_row().gaps(4.0, 8.0).pl(10.0).pr(6.0).py(draw.inset(36.0, TextSize::Small));
+        let head = head.child(what).children(meta);
 
         let about = about.map(|about| small(about, Weight::Regular, palette.text_muted));
         let title = small(title, Weight::Strong, palette.text_primary);

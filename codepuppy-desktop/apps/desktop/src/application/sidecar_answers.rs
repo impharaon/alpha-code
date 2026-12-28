@@ -780,7 +780,7 @@ impl HostCore {
             notes: Arc::clone(self.cloud.answered()),
             gate: Arc::clone(self.cloud.answering()),
             delegated: Arc::new(domains),
-            connector_apps: self.connector_apps.clone(),
+            connector_apps: self.workspace.connector_apps().cloned(),
         }
     }
 

@@ -105,7 +105,6 @@ use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::ScheduleTicker;
 use self::cloud::tasks::CloudWindow;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
-use self::connector_apps::ConnectorAppsPort;
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
 use self::customization::{ExtensionsEffect, ExtensionsScope};
 pub(crate) use self::customization::{ProjectAnswer, ProjectQuestion};
@@ -342,7 +341,6 @@ struct HostCore {
     data_clear: ClearScope,
     system: SystemScope,
     runtimes: RuntimesScope,
-    connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -506,6 +504,7 @@ impl DesktopHost {
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
+            apps: connector_apps,
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),
@@ -529,9 +528,8 @@ impl DesktopHost {
             data_clear,
             system,
             runtimes: RuntimesScope::start(runtimes),
-            connector_apps,
         };
-        if let Some(apps) = &core.connector_apps {
+        if let Some(apps) = core.workspace.connector_apps() {
             let waker = core.kernel.waker.clone();
             apps.wakes(Box::new(move || waker.wake()));
         }

@@ -788,7 +788,7 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
         (TaskStateView::NeedsSignIn, "需要重新登录该服务"),
     ] {
         let (mut rt, props) = shown(task("k/t", state));
-        assert_eq!(label(&rt, "conversation/item-step:task-0:state"), words);
+        assert_eq!(label(&rt, "conversation/item-step:task-0:words"), words);
         assert!(does(&mut rt, &props, cancel).is_some(), "{state:?}");
     }
     let (mut rt, props) = shown(task("k/t", TaskStateView::Cancelling));

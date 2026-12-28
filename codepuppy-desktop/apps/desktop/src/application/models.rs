@@ -3828,7 +3828,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(20));
-        // Poll absorbs AccountDone::Restored, which queues restore_stored_models (account_link.rs:145) behind hold_host.
+        // Poll absorbs AccountDone::Looked, which queues restore_stored_models (account_link.rs:145) behind hold_host.
         host.poll_background();
 
         // Sign out to a new account epoch before the delayed restore_stored_models runs.

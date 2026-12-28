@@ -2336,7 +2336,7 @@ pub fn open_package_secrets(store: &Path, sealer: &dyn CredentialSealer, items: 
             }
             SecretOutcome::Completed { opened, unreadable }
         }
-        Err(SealError::Unavailable) => {
+        Err(SealError::Unavailable | SealError::NotAsked) => {
             let waiting = candidates.into_iter().map(|(item, ..)| item.clone()).collect();
             SecretOutcome::KeyStoreUnavailable { waiting, unreadable }
         }

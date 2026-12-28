@@ -11,10 +11,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
+use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides};
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{
-    DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
+    DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -35,10 +35,10 @@ use codepuppy_settings::CapabilityEditService;
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
-    CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
-    EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsavedFilesStore, UnsentTextsFileStore,
-    WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
+    CloudStateFileStore, CredentialFileStore, CredentialLook, CredentialSealer, CustomProvidersFileStore,
+    DataRootWiper, EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb,
+    PackagesDbError, PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsavedFilesStore,
+    UnsentTextsFileStore, WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -383,9 +383,9 @@ impl Composition {
         let packages_source = self.packages_source();
         // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
         // gets its ledger from the first install.
-        let (report, packages) = match environment.start {
-            StartOrder::BeforeFirstFrame => (Some(self.credentials.read_restored()), packages_source.open()),
-            StartOrder::AfterFirstFrame => (None, packages_source.unopened()),
+        let packages = match environment.start {
+            StartOrder::BeforeFirstFrame => packages_source.open(),
+            StartOrder::AfterFirstFrame => packages_source.unopened(),
         };
         let roots = WorkspaceRoots::default();
         let HostEnvironment {
@@ -440,8 +440,7 @@ impl Composition {
             clock,
             ids,
             credentials: Box::new(self.credentials.clone()),
-            credential_files: self.credentials.clone(),
-            restored: report.map(|report| (report.restored, report.unreadable)),
+            sign_in: CredentialLook::new(self.credentials.clone()),
             tier,
             process_endpoints,
             gateway,
@@ -723,11 +722,8 @@ pub(crate) struct HostParts {
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdMintPort>,
     pub credentials: Box<dyn codepuppy_account::Ports>,
-    /// The same files, for a restore after the first frame.
-    pub credential_files: CredentialFileStore,
-    /// What the credential files held at start, and the ones that exist but could not be read (kept
-    /// as they are); `None` when they are read after the first frame.
-    pub restored: Option<(RestoredAccount, Vec<LayoutKey>)>,
+    /// The looks at the same files, the first of them before or after the first frame.
+    pub sign_in: CredentialLook,
     pub tier: EnvironmentTier,
     pub process_endpoints: ProcessEndpointOverrides,
     pub gateway: Arc<dyn AccountGateway>,

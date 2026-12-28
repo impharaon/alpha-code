@@ -235,7 +235,7 @@ pub struct Kept<D> {
 }
 
 /// Whether what went wrong at `since` is left alone still.
-fn rests(since: Option<MonotonicInstant>, now: MonotonicInstant) -> bool {
+pub(crate) fn rests(since: Option<MonotonicInstant>, now: MonotonicInstant) -> bool {
     since.is_some_and(|since| now.saturating_elapsed_since(since) < AGAIN_NANOS)
 }
 

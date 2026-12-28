@@ -28,7 +28,7 @@ mod test_support;
 pub mod workspace_files;
 pub mod write_locations_store;
 
-pub use account_store::{CredentialFileStore, CredentialReadReport};
+pub use account_store::{CredentialFileStore, CredentialLook, CredentialReadReport};
 pub use app_store::{AppStateFileStore, AppStateWriteError};
 pub use approval_journal::{
     ApprovalDecisionJournalStore, DecisionJournalError, MissingRejectionDecision, PersistedDecisionKind,

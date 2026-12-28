@@ -223,6 +223,154 @@ fn unreadable_files_are_reported_and_left_exactly_as_they_are() {
     assert_eq!(fs::read(root.0.join("cache").join("endpoints-discovered.json")).unwrap(), b"{\"schema_version\":2}");
 }
 
+/// A key store that counts how often it is asked, and says no first as often as it is told.
+#[derive(Default)]
+struct AskedSealer {
+    asked: AtomicUsize,
+    refuses: std::sync::Mutex<Vec<SealError>>,
+}
+
+impl CredentialSealer for AskedSealer {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        FlipSealer.seal(plaintext)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.refuses.lock().unwrap().pop().map_or_else(|| FlipSealer.open(sealed), Err)
+    }
+}
+
+const fn at_second(second: u64) -> MonotonicInstant {
+    MonotonicInstant::from_nanos(second * 1_000_000_000)
+}
+
+/// A start finds one of its files closed. What it could read counts, and what it could not is read as soon as it can
+/// be. The key store is asked for what is read, each time once.
+#[test]
+fn what_a_start_finds_closed_is_looked_at_again_until_it_is_read_and_costs_no_question() {
+    let sealer = Arc::new(AskedSealer::default());
+    let (store, _, root) = store("read-later", sealer.clone());
+    let (table, identity) = (table(), identity());
+    let epoch = AccountEpoch::new(3);
+    store.store(CredentialRecord::Auth { epoch, identity: Some(&identity), edition: None, table: &table }).unwrap();
+    let mut keys = ByokKeyTable::default();
+    keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
+    store.store(CredentialRecord::ByokKeys(&keys)).unwrap();
+    let pending = PkceChallengeState::new(
+        String::from("n"),
+        Redacted::new(String::from(VERIFIER)),
+        UtcTimestamp::UNIX_EPOCH,
+        None,
+    )
+    .unwrap();
+    store.store(CredentialRecord::Pkce(&pending)).unwrap();
+    let credentials = root.0.join("credentials");
+    fs::write(credentials.join("codepuppy.env"), "EXA_API_KEY=exa\n").unwrap();
+    let discovery =
+        DiscoveredEndpoints::new("https://w.test", "https://p.test", "https://a.test", "https://c.test", None).unwrap();
+    store.store_discovery(&discovery).unwrap();
+    // What says that a sign-in is over is about none.
+    let note = root.0.join("state").join("signed-out.json");
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    fs::write(&note, b"").unwrap();
+    let all = store.read_restored().restored;
+
+    let nothing = RestoredAccount::default;
+    let without_note = RestoredAccount { auth: None, over_before: Some(epoch.next()), ..all.clone() };
+    // The file, what counts without it, what it brings, and how often the key store is asked for the one and the other.
+    let cases = [
+        (credentials.join("auth.json"), LayoutKey::Auth, RestoredAccount { auth: None, ..all.clone() }, 1, 1),
+        (note, LayoutKey::Auth, without_note, 1, 1),
+        (
+            credentials.join("byok-keys.json"),
+            LayoutKey::ByokKeys,
+            RestoredAccount { byok: nothing().byok, ..all.clone() },
+            1,
+            1,
+        ),
+        (
+            credentials.join("pkce.json"),
+            LayoutKey::Pkce,
+            RestoredAccount { pending_sign_in: None, ..all.clone() },
+            2,
+            0,
+        ),
+        (
+            credentials.join("codepuppy.env"),
+            LayoutKey::EnvFile,
+            RestoredAccount { env_secrets: nothing().env_secrets, ..all.clone() },
+            2,
+            0,
+        ),
+        (
+            root.0.join("cache").join("endpoints-discovered.json"),
+            LayoutKey::DiscoveredEndpoints,
+            RestoredAccount { discovery: None, ..all.clone() },
+            2,
+            0,
+        ),
+    ];
+    for (file, key, meanwhile, first, later) in cases {
+        let aside = root.0.join("aside");
+        // A folder in its place cannot be read either, on any system.
+        fs::rename(&file, &aside).unwrap();
+        fs::create_dir(&file).unwrap();
+        sealer.asked.store(0, Ordering::SeqCst);
+        let mut looks = CredentialLook::new(store.clone());
+        let mut look = looks.begins(at_second(0)).unwrap();
+        assert!(looks.is_under_way() && looks.begins(at_second(60)).is_none(), "one at a time");
+        looks.not_begun();
+        assert!(looks.is_due(at_second(0)) && look.unreadable().is_empty());
+        assert_eq!(look.run(at_second(0)), Some(meanwhile), "{}", file.display());
+        for begun in [0, 5, 10, 15] {
+            assert_eq!(
+                (look.unreadable(), sealer.asked.load(Ordering::SeqCst)),
+                (&[key][..], first),
+                "{}",
+                file.display()
+            );
+            assert_eq!(look.may_sign_in_soon(), key == LayoutKey::Auth && begun < 15);
+            assert!(!look.is_due(at_second(begun + 4)) && look.is_due(at_second(begun + 5)));
+            assert_eq!(look.run(at_second(begun + 5)), None);
+        }
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&aside, &file).unwrap();
+        let found = look.run(at_second(25)).unwrap();
+        assert_eq!((look.unreadable(), look.is_due(at_second(99)), look.may_sign_in_soon()), (&[][..], false, false));
+        assert_eq!(sealer.asked.load(Ordering::SeqCst), first + later, "{}", file.display());
+        let of_it = |restored: &RestoredAccount| match key {
+            LayoutKey::Auth => RestoredAccount { auth: restored.auth.clone(), ..nothing() },
+            LayoutKey::ByokKeys => RestoredAccount { byok: restored.byok.clone(), ..nothing() },
+            LayoutKey::Pkce => RestoredAccount { pending_sign_in: restored.pending_sign_in.clone(), ..nothing() },
+            LayoutKey::EnvFile => RestoredAccount { env_secrets: restored.env_secrets.clone(), ..nothing() },
+            _ => RestoredAccount { discovery: restored.discovery.clone(), ..nothing() },
+        };
+        assert_eq!(found, of_it(&all), "{}: nothing else is read twice", file.display());
+    }
+}
+
+/// What asks the key store did not start: nobody was asked, so it is tried again. What the key store refused is not, as
+/// each time may be a question to the user.
+#[test]
+fn a_key_store_that_was_not_asked_is_asked_again_and_one_that_refused_is_not() {
+    for (said, is_asked_again) in [(SealError::NotAsked, true), (SealError::Unavailable, false)] {
+        let sealer = Arc::new(AskedSealer::default());
+        let (store, _, _root) = store("not-asked", sealer.clone());
+        let (table, identity) = (table(), identity());
+        let epoch = AccountEpoch::new(3);
+        store.store(CredentialRecord::Auth { epoch, identity: Some(&identity), edition: None, table: &table }).unwrap();
+        sealer.refuses.lock().unwrap().push(said);
+        let mut look = CredentialLook::new(store);
+        assert_eq!(look.run(at_second(0)), Some(RestoredAccount::default()));
+        assert_eq!((look.unreadable(), look.is_due(at_second(5))), (&[LayoutKey::Auth][..], is_asked_again));
+        if is_asked_again {
+            assert_eq!(look.run(at_second(5)).unwrap().auth.map(|auth| auth.identity), Some(identity));
+        }
+        assert_eq!(sealer.asked.load(Ordering::SeqCst), if is_asked_again { 2 } else { 1 });
+    }
+}
+
 #[test]
 fn base64_round_trips_every_length() {
     for length in 0..40u8 {

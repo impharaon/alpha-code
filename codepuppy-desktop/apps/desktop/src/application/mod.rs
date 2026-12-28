@@ -362,8 +362,7 @@ impl DesktopHost {
             clock,
             ids,
             credentials,
-            credential_files,
-            restored,
+            mut sign_in,
             tier,
             process_endpoints,
             gateway,
@@ -421,7 +420,7 @@ impl DesktopHost {
             // Whether someone is signed in is not known until the credential files are read.
             facts.verified = false;
         }
-        let (restored, unreadable) = restored.unwrap_or_default();
+        let restored = if is_staged { None } else { sign_in.run(clock.monotonic()) }.unwrap_or_default();
         let is_restoring = restored.auth.is_some();
         // The identity settles first; every scope below starts under it.
         let account = AccountScope::start(AccountStart {
@@ -430,7 +429,6 @@ impl DesktopHost {
             tier,
             epoch: facts.epoch,
             restored,
-            unreadable,
             settings: Arc::clone(&settings),
             process: process_endpoints,
             link: account_link,
@@ -507,7 +505,7 @@ impl DesktopHost {
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),
             kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
-            start: StagedStart::new(order, credential_files),
+            start: StagedStart::new(order, sign_in),
             links: DeepLinkQueue::default(),
             settings,
             account,

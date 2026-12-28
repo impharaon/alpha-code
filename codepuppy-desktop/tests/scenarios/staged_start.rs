@@ -21,7 +21,7 @@ use codepuppy_account::{AuthState, Command as AccountCommand};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory};
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::Redacted;
@@ -382,6 +382,68 @@ fn a_stored_sign_in_is_restored_after_the_first_frame_and_its_key_is_read_off_th
     assert_eq!(host.models_snapshot().account_epoch, host.account_snapshot().unwrap().epoch, "everybody heard it");
     assert!(outside.keys.asked() > asked);
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), 0);
+}
+
+/// One read goes wrong as the application starts, as while another program holds the file. What is stored is there all
+/// the same: it is read again in the same run, as soon as it can be, and everybody hears of it. Until then nobody asks
+/// the key store for it.
+#[cfg(unix)]
+#[test]
+fn what_a_start_could_not_read_of_the_sign_in_is_in_force_once_it_can_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("c4-read-later", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let first = outside.start(&root);
+    let (window, rt) = open_drawn(&first, Surface::Account);
+    sign_in(&first, &outside, window, SUBJECT);
+    save_own_key(&first);
+    first.flush_background();
+    drop((rt, first));
+    let layout = root.compose().layout;
+    // It said that an earlier sign-in is over and could not be removed: it is about none any more.
+    let note = layout.path(LayoutKey::State).join("signed-out.json");
+    std::fs::write(&note, b"").unwrap();
+    let in_force =
+        |host: &DesktopHost| (published_account(host), host.account_service().unwrap().byok_status().configured.len());
+    let statuses = || {
+        let sent = outside.http.sent();
+        sent.iter().filter(|one| one.bearer && one.url.ends_with("/v1/cloud/account-status")).count()
+    };
+    let everything = (Some(String::from(SUBJECT)), 1);
+    let cases = [
+        (layout.path(LayoutKey::Auth).to_path_buf(), (None, 1)),
+        (note, (None, 1)),
+        (layout.path(LayoutKey::ByokKeys).to_path_buf(), (everything.0.clone(), 0)),
+    ];
+    for (file, meanwhile) in cases {
+        let allow = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let before = statuses();
+        allow(0o000);
+        let host = outside.start(&root);
+        let (_, rt) = open_drawn(&host, Surface::Account);
+        poll_until(&host, "the restore", settled);
+        let asked = outside.keys.asked();
+        let some_time_passes = || {
+            outside.clock.advance_millis(5_000);
+            host.poll_background();
+            poll_until(&host, "another look", settled);
+        };
+        for _ in 0..3 {
+            assert_eq!((in_force(&host), outside.keys.asked()), (meanwhile.clone(), asked), "{}", file.display());
+            some_time_passes();
+        }
+        allow(0o600);
+        some_time_passes();
+        assert_eq!(
+            (in_force(&host), host.unreadable_credentials()),
+            (everything.clone(), vec![]),
+            "{}",
+            file.display()
+        );
+        assert!(statuses() > before, "the platform is asked what the account may use");
+        assert_eq!(restored(&host).len(), 6, "all of it is one start");
+        drop((rt, host));
+    }
 }
 
 #[test]

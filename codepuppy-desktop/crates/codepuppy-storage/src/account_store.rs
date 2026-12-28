@@ -28,12 +28,13 @@ use codepuppy_account::{
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure, Unread};
 use serde_json::{Map, Value, json};
 
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
-use crate::kept::WholeDocument;
+use crate::kept::{WholeDocument, rests};
 use crate::layout::relative_path;
 
 /// Version of the sealed credential envelope.
@@ -62,12 +63,84 @@ pub(crate) fn over_note() -> PathBuf {
     Path::new(relative_path(LayoutKey::State)).join(OVER_FILE)
 }
 
+/// The files a start restores the credentials from.
+const RESTORED: [LayoutKey; 5] =
+    [LayoutKey::Auth, LayoutKey::Pkce, LayoutKey::ByokKeys, LayoutKey::EnvFile, LayoutKey::DiscoveredEndpoints];
+/// With how many looks what needs the sign-in waits for it: about a quarter of a minute.
+const AWAITED_LOOKS: u32 = 4;
+
 /// What a cold start found in the credential files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CredentialReadReport {
     pub restored: RestoredAccount,
     /// Files that exist but could not be read or opened; their bytes are left as they are.
     pub unreadable: Vec<LayoutKey>,
+    /// Those of them that another look may read, without anybody being asked to unlock the key store once more.
+    closed: Vec<LayoutKey>,
+}
+
+/// The looks of a start at the credential files. What cannot be read just then, as while another program holds it, is
+/// looked at again after a moment and for as long as the application runs. The key store is asked only for what can be
+/// read, and never again for what it refused: each time may be a question to the user.
+#[derive(Clone, Debug)]
+pub struct CredentialLook {
+    files: CredentialFileStore,
+    unreadable: Vec<LayoutKey>,
+    /// What is still to be read.
+    left: Vec<LayoutKey>,
+    looked: Option<MonotonicInstant>,
+    looks: u32,
+    /// The next one is made just now, and what comes back takes the place of this.
+    is_under_way: bool,
+}
+
+impl CredentialLook {
+    pub fn new(files: CredentialFileStore) -> Self {
+        let (unreadable, left) = (Vec::new(), RESTORED.to_vec());
+        Self { files, unreadable, left, looked: None, looks: 0, is_under_way: false }
+    }
+
+    /// Whether to look at `now`.
+    pub fn is_due(&self, now: MonotonicInstant) -> bool {
+        !self.is_under_way && !self.left.is_empty() && !rests(self.looked, now)
+    }
+
+    pub const fn is_under_way(&self) -> bool {
+        self.is_under_way
+    }
+
+    /// The look that is due at `now`, for whoever [makes](Self::run) it away from the frame.
+    pub fn begins(&mut self, now: MonotonicInstant) -> Option<Self> {
+        let next = self.is_due(now).then(|| self.clone())?;
+        self.is_under_way = true;
+        Some(next)
+    }
+
+    /// Nobody made the look that had begun.
+    pub const fn not_begun(&mut self) {
+        self.is_under_way = false;
+    }
+
+    /// Whether somebody may be signed in by a look that is worth waiting for.
+    pub fn may_sign_in_soon(&self) -> bool {
+        self.looks < AWAITED_LOOKS && self.left.contains(&LayoutKey::Auth)
+    }
+
+    /// The files that exist but could not be read or opened so far.
+    pub fn unreadable(&self) -> &[LayoutKey] {
+        &self.unreadable
+    }
+
+    /// Looks at `now` at what is left. Returns what was read; `None` from a later look that found all of it as it was.
+    pub fn run(&mut self, now: MonotonicInstant) -> Option<RestoredAccount> {
+        let is_first = self.looked.replace(now).is_none();
+        self.looks = self.looks.saturating_add(1);
+        let report = self.files.read(&self.left);
+        self.unreadable.retain(|key| !self.left.contains(key));
+        self.unreadable.extend(report.unreadable);
+        let left = std::mem::replace(&mut self.left, report.closed);
+        (is_first || self.left.len() < left.len()).then_some(report.restored)
+    }
 }
 
 /// The credential files of one data root.
@@ -139,36 +212,35 @@ impl CredentialFileStore {
         serde_json::to_vec(&envelope).map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }
 
-    fn opened(&self, bytes: &[u8]) -> Result<Value, SealError> {
-        let envelope: Value = serde_json::from_slice(bytes).map_err(|_| SealError::Unreadable)?;
+    /// What `decode` makes of the sealed `bytes`.
+    fn opened<T>(&self, bytes: &[u8], decode: impl Fn(&Value) -> Option<T>) -> Result<T, StorageFailure> {
+        let unreadable = StorageFailure::Unreadable;
+        let envelope: Value = serde_json::from_slice(bytes).map_err(|_| unreadable)?;
         let is_ours = envelope.get("v").and_then(Value::as_u64) == Some(ENVELOPE_VERSION);
         let sealed = envelope.get("enc").filter(|_| is_ours).and_then(Value::as_str).and_then(decode_base64);
-        let plaintext = self.sealer.open(&sealed.ok_or(SealError::Unreadable)?)?;
-        serde_json::from_slice(&plaintext).map_err(|_| SealError::Unreadable)
-    }
-
-    fn opened_auth(&self, bytes: &[u8]) -> Option<StoredAuth> {
-        let outer = envelope_epoch(bytes);
-        let stored = decode_auth(&self.opened(bytes).ok()?)?;
-        if outer.is_some_and(|epoch| epoch != stored.epoch) {
-            return None;
-        }
-        Some(stored)
-    }
-
-    fn opened_keys(&self, bytes: &[u8]) -> Result<ByokKeyTable, StorageFailure> {
-        let opened = self.opened(bytes).map_err(|error| match error {
+        let plaintext = self.sealer.open(&sealed.ok_or(unreadable)?).map_err(|error| match error {
             SealError::Unavailable => StorageFailure::KeyStoreUnavailable,
-            SealError::Unreadable => StorageFailure::Unreadable,
+            SealError::NotAsked => StorageFailure::Interrupted,
+            SealError::Unreadable => unreadable,
         })?;
-        decode_byok(&opened).ok_or(StorageFailure::Unreadable)
+        serde_json::from_slice(&plaintext).ok().as_ref().and_then(decode).ok_or(unreadable)
+    }
+
+    fn opened_auth(&self, bytes: &[u8]) -> Result<StoredAuth, StorageFailure> {
+        let outer = envelope_epoch(bytes);
+        let is_the_one = |stored: &StoredAuth| outer.is_none_or(|epoch| epoch == stored.epoch);
+        self.opened(bytes, |value| decode_auth(value).filter(is_the_one))
     }
 
     /// The stored provider keys, for a change that writes all of them. What nobody can open holds keys all the same:
     /// the table [says so](ByokKeyTable::unread), and they stay where they are. What cannot be read, or not without the
     /// key store, is waited for.
     pub fn read_keys(&self) -> Result<ByokKeyTable, StorageFailure> {
-        let found = self.byok.look(Unread::ALL, |bytes| self.opened_keys(bytes));
+        // The key store is asked once all of them can be read.
+        if let Some(failure) = self.byok.look(Unread::ALL, |_| Ok(())).closed {
+            return Err(failure);
+        }
+        let found = self.byok.look(Unread::ALL, |bytes| self.opened(bytes, decode_byok));
         if let Some(failure) = found.closed {
             return Err(failure);
         }
@@ -179,95 +251,71 @@ impl CredentialFileStore {
 
     /// Reads every credential file once. Nothing is created, renamed, repaired or deleted.
     pub fn read_restored(&self) -> CredentialReadReport {
+        self.read(&RESTORED)
+    }
+
+    fn read(&self, keys: &[LayoutKey]) -> CredentialReadReport {
         let mut report = CredentialReadReport::default();
-        let mut read = |key: LayoutKey, path: &Path| match read_raw(path) {
-            Ok(RawReadOutcome::Missing) => None,
-            Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
-            Err(_) => {
-                report.unreadable.push(key);
-                None
-            }
-        };
-        let auth_raw = read_raw(&self.auth);
-        let pkce = read(LayoutKey::Pkce, &self.pkce);
-        let env = read(LayoutKey::EnvFile, &self.env);
-        let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
-        let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
-        let over = self.read_over();
-        let is_over_unread = over.is_err();
-        let over = over.unwrap_or_default();
-        let mut restored =
-            RestoredAccount { over_before: over.as_ref().map(|note| note.epoch), ..RestoredAccount::default() };
-        match auth_raw {
-            Ok(RawReadOutcome::Missing) => {}
-            Err(_) => {
-                let stamp = file_stamp(&self.auth);
-                let covered = over.as_ref().is_some_and(|note| match note.unreadable {
-                    UnreadableCover::File(a, b) => stamp == Some((a, b)),
-                    UnreadableCover::DirBlocked => true,
-                    UnreadableCover::None => false,
-                });
-                restored.auth_is_over = covered;
-                if !covered {
-                    unreadable(LayoutKey::Auth);
-                }
-            }
-            Ok(RawReadOutcome::Bytes(bytes)) => {
-                let digest = Sha256Digest::hash_bytes(&bytes);
-                let stamp = file_stamp(&self.auth);
-                let decoded = self.opened_auth(&bytes);
-                let known_epoch = decoded.as_ref().map(|s| s.epoch).or_else(|| envelope_epoch(&bytes));
-                let covered = over.as_ref().is_some_and(|note| {
-                    known_epoch.is_some_and(|e| e < note.epoch)
-                        || note.auth_sha256 == Some(digest)
-                        || match note.unreadable {
-                            UnreadableCover::File(a, b) => {
-                                stamp == Some((a, b)) && known_epoch.is_none_or(|e| e <= note.epoch)
-                            }
-                            UnreadableCover::DirBlocked => known_epoch.is_none_or(|e| e <= note.epoch),
-                            UnreadableCover::None => false,
-                        }
-                });
-                restored.auth_is_over = covered;
-                match decoded {
-                    // Whether this sign-in is over stands where nobody can read it: it is taken up by nobody, and
-                    // stays until that is known.
-                    Some(stored) if is_over_unread => {
-                        restored.over_before = Some(stored.epoch.next());
-                        unreadable(LayoutKey::Auth);
-                    }
-                    Some(stored) => restored.auth = Some(stored),
-                    None if !covered => unreadable(LayoutKey::Auth),
-                    None => {}
-                }
+        for key in keys {
+            let Err(failure) = self.read_into(&mut report.restored, *key) else { continue };
+            report.unreadable.push(*key);
+            if !matches!(failure, StorageFailure::Unreadable | StorageFailure::KeyStoreUnavailable) {
+                report.closed.push(*key);
             }
         }
-        if let Some(bytes) = pkce {
-            match decode_pkce(&bytes) {
-                Some(pending) => restored.pending_sign_in = Some(pending),
-                None => unreadable(LayoutKey::Pkce),
-            }
-        }
-        let keys = self.read_keys();
-        if keys.as_ref().map_or(true, |keys| !keys.unread().is_none()) {
-            unreadable(LayoutKey::ByokKeys);
-        }
-        // Without an answer nothing is known of them: whoever changes one looks again.
-        restored.byok = keys.unwrap_or_default();
-        if let Some(bytes) = env {
-            match std::str::from_utf8(&bytes) {
-                Ok(text) => restored.env_secrets = decode_env(text),
-                Err(_) => unreadable(LayoutKey::EnvFile),
-            }
-        }
-        if let Some(bytes) = discovery {
-            match decode_discovery(&bytes) {
-                Some(found) => restored.discovery = Some(found),
-                None => unreadable(LayoutKey::DiscoveredEndpoints),
-            }
-        }
-        report.restored = restored;
         report
+    }
+
+    fn read_into(&self, restored: &mut RestoredAccount, key: LayoutKey) -> Result<(), StorageFailure> {
+        match key {
+            LayoutKey::Auth => return self.read_auth(restored),
+            LayoutKey::Pkce => restored.pending_sign_in = read_as(&self.pkce, decode_pkce)?,
+            LayoutKey::EnvFile => {
+                let read = read_as(&self.env, |bytes| std::str::from_utf8(bytes).ok().map(decode_env))?;
+                restored.env_secrets = read.unwrap_or_default();
+            }
+            LayoutKey::DiscoveredEndpoints => restored.discovery = read_as(&self.discovery, decode_discovery)?,
+            _ => {
+                // Without an answer nothing is known of them: whoever changes one looks again.
+                restored.byok = self.read_keys()?;
+                return if restored.byok.unread().is_none() { Ok(()) } else { Err(StorageFailure::Unreadable) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads who is signed in, and what says that this is over. The key store is asked once both can be read.
+    fn read_auth(&self, restored: &mut RestoredAccount) -> Result<(), StorageFailure> {
+        // In this order: a sign-in that ends meanwhile is noted to be over before it goes.
+        let read = read_raw(&self.auth);
+        let (note, unread) = match self.read_over() {
+            Ok(note) => (note, None),
+            Err(failure) => (None, Some(failure)),
+        };
+        restored.over_before = note.as_ref().map(|note| note.epoch);
+        let bytes = match read {
+            Ok(RawReadOutcome::Missing) => return Ok(()),
+            Ok(RawReadOutcome::Bytes(bytes)) => Ok(bytes),
+            Err(failure) => Err(failure),
+        };
+        let written = bytes.as_ref().ok().and_then(|bytes| envelope_epoch(bytes));
+        if let (Ok(_), Some(failure)) = (&bytes, unread) {
+            // Whether this sign-in is over stands where nobody can read it: it is taken up by nobody, and stays until
+            // that is known.
+            restored.over_before = written.map(|epoch| epoch.next());
+            return Err(failure);
+        }
+        let digest = bytes.as_ref().ok().map(|bytes| Sha256Digest::hash_bytes(bytes));
+        let opened = bytes.and_then(|bytes| self.opened_auth(&bytes));
+        let epoch = opened.as_ref().ok().map(|stored| stored.epoch).or(written);
+        let stamp = file_stamp(&self.auth);
+        restored.auth_is_over = note.is_some_and(|note| note.covers(epoch, digest, stamp));
+        match opened {
+            Ok(stored) => restored.auth = Some(stored),
+            Err(failure) if !restored.auth_is_over => return Err(failure),
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// What is noted about a sign-in that is over; an empty note is about none.
@@ -448,6 +496,14 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
 }
 
+/// What `decode` makes of the file at `path`; `None` where there is none.
+fn read_as<T>(path: &Path, decode: impl Fn(&[u8]) -> Option<T>) -> Result<Option<T>, StorageFailure> {
+    match read_raw(path)? {
+        RawReadOutcome::Missing => Ok(None),
+        RawReadOutcome::Bytes(bytes) => decode(&bytes).map(Some).ok_or(StorageFailure::Unreadable),
+    }
+}
+
 fn envelope_epoch(bytes: &[u8]) -> Option<AccountEpoch> {
     let envelope: Value = serde_json::from_slice(bytes).ok()?;
     if envelope.get("v")?.as_u64()? != ENVELOPE_VERSION || envelope.get("enc").and_then(Value::as_str).is_none() {
@@ -472,6 +528,21 @@ struct OverNote {
     epoch: AccountEpoch,
     auth_sha256: Option<Sha256Digest>,
     unreadable: UnreadableCover,
+}
+
+impl OverNote {
+    /// Whether it is about the stored sign-in of `epoch`, as far as anybody can tell which that is, in the file with
+    /// `digest` and `stamp`.
+    fn covers(&self, epoch: Option<AccountEpoch>, digest: Option<Sha256Digest>, stamp: Option<(u64, u64)>) -> bool {
+        let is_unread_one = match self.unreadable {
+            UnreadableCover::File(length, written) => stamp == Some((length, written)),
+            UnreadableCover::DirBlocked => true,
+            UnreadableCover::None => false,
+        };
+        epoch.is_some_and(|epoch| epoch < self.epoch)
+            || digest.is_some() && self.auth_sha256 == digest
+            || is_unread_one && epoch.is_none_or(|epoch| epoch <= self.epoch)
+    }
 }
 
 fn decode_over(bytes: &[u8]) -> Option<OverNote> {

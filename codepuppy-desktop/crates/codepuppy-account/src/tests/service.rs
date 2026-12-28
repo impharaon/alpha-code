@@ -1243,6 +1243,40 @@ fn a_noted_sign_in_is_not_taken_up_again_and_every_later_one_is() {
     }
 }
 
+/// The first look could not read the stored sign-in, and at most what says that one is over. Who is found by a later one
+/// is signed in under an epoch nobody heard of before, as what was begun meanwhile is still theirs. Unless it is over.
+#[test]
+fn a_sign_in_that_only_a_later_look_can_read_is_taken_up_and_everybody_hears_of_it() {
+    let (begun, stored) = (AccountEpoch::new(0), AccountEpoch::new(4));
+    for told in [None, Some(stored), Some(stored.next())] {
+        let h = harness();
+        let unread = RestoredAccount { over_before: told, ..RestoredAccount::default() };
+        let before = h.service.restore_signed_in(unread.clone());
+        assert_eq!((before.auth_state, before.epoch), (AuthState::SignedOut, told.unwrap_or(begun)));
+        assert_eq!(h.service.restore_signed_in(unread.clone()), before, "a look that finds no more changes nothing");
+
+        let signed_in = h.service.restore_signed_in(left_of("a", stored, None));
+        assert_eq!((signed_in.auth_state, &signed_in.account), (AuthState::SignedIn, &Some(identity("a").account_id)));
+        assert!(signed_in.epoch > before.epoch && signed_in.epoch >= stored, "{told:?}: {:?}", signed_in.epoch);
+        for asked in [begun, before.epoch] {
+            assert!(h.service.continues_epoch(asked, signed_in.epoch), "{told:?}");
+        }
+        assert_eq!(h.service.account_origin(&signed_in), AccountOrigin::Restored(identity("a").account_id));
+        assert_eq!(h.service.restore_signed_in(left_of("b", stored, None)), signed_in, "and it stays that one");
+
+        // The later look finds that it is over, or the user signed in as somebody else before it.
+        let h = harness();
+        h.service.restore_signed_in(unread.clone());
+        let over = h.service.restore_signed_in(left_of("a", stored, Some(stored.next())));
+        assert_eq!((over.auth_state, h.service.sign_in_left()), (AuthState::SignedOut, Some(SignInLeft::Noted)));
+        let h = harness();
+        h.service.restore_signed_in(unread);
+        h.sign_in("b", None);
+        let kept = h.service.restore_signed_in(left_of("a", stored, None));
+        assert_eq!(kept.account, Some(identity("b").account_id));
+    }
+}
+
 #[test]
 fn a_cleared_or_signed_out_account_never_comes_back_from_a_late_restore_and_tracks_origin() {
     let pre_read = || {

@@ -3622,13 +3622,16 @@ mod launch_inputs {
             run("(version 1)(allow default)", "true").then_some(ran)
         }
 
-        /// Everything the data root says of the permissions.
+        /// Everything the data root says of what the user allowed. Beside that it knows what was ever open in a fence, since
+        /// none of it may start outside of one: that allows nothing and is left out here.
         #[cfg(target_os = "macos")]
         fn on_disk(bench: &Bench) -> String {
             let (policy, layout) = (bench.root.compose().policy, bench.layout());
-            let documents = PolicyDocument::ALL.iter().map(|document| policy.path(*document));
             let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
-            documents.chain([layout.path(LayoutKey::WriteLocations)]).map(read).collect()
+            let mut known: Value = serde_json::from_str(&read(layout.path(LayoutKey::WriteLocations))).unwrap();
+            known.as_object_mut().unwrap().remove("were_open").unwrap();
+            let documents = PolicyDocument::ALL.iter().map(|document| read(policy.path(*document)));
+            documents.chain([known.to_string()]).collect()
         }
 
         /// BR-07, BR-09 and BR-10: the engine is told where the caches are, and its fence opens them and the places
@@ -3720,6 +3723,9 @@ mod launch_inputs {
             let gone = EngineGeneration::new(generation.get() + 7);
             assert_eq!(engine.open_directory(gone, &data_root, SOON), DirectoryOpened::Unconfirmed);
             assert_eq!((told().len(), on_disk(&bench)), (4, said));
+            for folder in [&one, &two] {
+                assert!(!next_engine_writes(&bench, folder), "the user is asked again");
+            }
             assert_eq!(extension.heard("start").len(), 1, "nothing was started again");
             assert_eq!(engine.running_generation(), Some(generation));
             engine.give_back(held);
@@ -3899,12 +3905,18 @@ mod launch_inputs {
                 poll_until(&self.host, "the turn", runs);
             }
 
-            /// The user takes the only folder that is open for good back on the page of the permissions.
-            fn takes_back(&self, bench: &Bench, folder: &CanonicalDirectory) {
+            /// The page of the permissions, where the user finds what they allowed.
+            fn permissions(&self) -> WindowId {
                 let page = self.host.open_window(Surface::Settings).window();
                 let permissions = SettingsAction::SelectSection(SettingsSectionTab::Tools);
                 self.host.settings_action(page, permissions).unwrap();
                 self.host.flush_background();
+                page
+            }
+
+            /// The user takes the only folder that is open for good back there.
+            fn takes_back(&self, bench: &Bench, folder: &CanonicalDirectory) {
+                let page = self.permissions();
                 assert_eq!(self.listed(page), [folder.as_str()]);
                 let taken_back = UiIntent::Choose { listbox: ALLOWED, index: 0 };
                 self.host.settings_intent(page, taken_back).unwrap();
@@ -4289,7 +4301,8 @@ mod launch_inputs {
             assert!(!chat.writes_in(&beside) && !next_engine_writes(&bench, &beside), "nobody opened it");
             chat.is_the_only_engine(1);
             assert!(chat.host.pending_approvals().is_empty());
-            assert_eq!(documents(), said, "that is no rule the user would find among those they gave");
+            assert_eq!(documents(), said, "that is no rule of theirs");
+            assert_eq!(chat.listed(chat.permissions()), [""; 0], "the user finds none among those they gave");
         }
 
         /// The engine has the project open before the first message there reaches it, also where it did not take the
@@ -4394,7 +4407,7 @@ mod launch_inputs {
         }
 
         /// The card of a chat opens the folder in the engine that asks before it answers the engine, and
-        /// "once" is as long as that engine runs: nothing is written of it, and the next one starts without.
+        /// "once" is as long as that engine runs: it becomes no rule, and the next one starts without.
         #[cfg(target_os = "macos")]
         #[test]
         fn an_approved_card_opens_its_folder_in_the_engine_that_asks() {
@@ -4416,6 +4429,7 @@ mod launch_inputs {
             chat.sends_to_engine(2);
             assert!(!chat.writes_in(&opened), "the user is asked again");
             assert!(!on_disk(&bench).contains(opened.as_str()), "{}", on_disk(&bench));
+            assert_eq!(chat.listed(chat.permissions()), [""; 0], "the user allowed nothing for good");
         }
 
         /// "Always" is one rule of the account and the project. Every engine of that account starts with the

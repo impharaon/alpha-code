@@ -70,7 +70,7 @@ use codepuppy_ui::{ChoiceLabel, Message, list_item_key};
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, ELICITATION_SUBMIT, elicitation_input};
-use feature_customization::{ItemRef, REQUEST_KEY, installed_key};
+use feature_customization::{ItemRef, REQUEST_KEY, installed_key, offer_key};
 use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use production::{CountingKeys, account_of, poll_until};
@@ -703,6 +703,9 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     }
     show_packages(&mut run.rt);
     run.wait("the catalog", |rt| !offered(rt).is_empty());
+    // The page has its name in the language of this start, and the card is to have the same.
+    let offer = cards(&run.rt, &offer_key(&PackageId::new("package:dev-kit").unwrap()));
+    let [(_, name)] = &offer[..] else { panic!("{offer:?}: {:?}", offered(&run.rt)) };
     go(&mut run.rt, Surface::Conversation);
 
     let install = json!({ "id": "package:dev-kit" });
@@ -711,7 +714,7 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     assert_eq!(installed(machine), without);
     let page = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
     let named = page.component::<ApprovalTarget>(&card("target")).unwrap().target.clone();
-    assert_eq!(named.as_deref(), Some("开发工具包 扩展包"));
+    assert_eq!(named, Some(said(&run.rt, Message::InstallOfPackage).replace("{}", name)));
     press(&mut run.rt, &card("allow-once"));
     run.wait("the package", |_| installed(machine) == with_the_kit);
     run.answered("answer to the install");

@@ -17,8 +17,10 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_extensions::admission::canonical_json;
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_platform::addon_runners::AddonRunners;
 use codepuppy_platform::assets::holds_exactly;
 use codepuppy_platform::network::file_address;
+use codepuppy_platform::own_folder;
 use codepuppy_storage::{read_raw, relative_path};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +38,8 @@ const DECLARATIONS: &str = "office-mcp/tools.json";
 /// the installation keeps.
 const PYTHON_MIRROR: &str = "python-mirror";
 const CACHES: &str = "first-party-cache";
+/// Below the folder of the launchers: what the installations of extensions fetched.
+const ADDONS: &str = "addons";
 
 /// What stands for a place in the command of a declaration.
 const RESOURCES: &str = "{codepuppyResources}";
@@ -101,6 +105,7 @@ pub(super) struct Installed<'a> {
 /// The services of one engine.
 pub(super) struct Services {
     resources: PathBuf,
+    data_root: CanonicalDirectory,
     launchers: LauncherEnvironment,
     packed: BTreeMap<String, Sha256Digest>,
     declarations: BTreeMap<String, Declaration>,
@@ -159,6 +164,7 @@ impl Services {
         );
         Some(Self {
             resources: resources.to_path_buf(),
+            data_root: data_root.clone(),
             launchers: launchers.ok()?,
             packed: packed.files,
             declarations,
@@ -181,6 +187,14 @@ impl Services {
         let folder = self.resources.join(LAUNCHERS);
         let is_whole = self.is_whole.get_or_init(|| holds_exactly(&folder, &self.packed, LAUNCHERS_LIST));
         is_whole.then_some(&self.launchers)
+    }
+
+    /// The same programs for the installation an extension declares, once they were found to be what was packed. What
+    /// they load lies where no fence of this data root lets anybody write.
+    pub fn addon_runners(&self) -> Option<AddonRunners> {
+        let launchers = self.checked()?;
+        let own = own_folder(&self.data_root, &format!("{}/{ADDONS}", relative_path(LayoutKey::ConnectorLaunchers)))?;
+        Some(launchers.for_addons(Path::new(own.as_str())))
     }
 
     /// What `connector` is started with (`appPathBindings`), in the very words the engine knows it by.

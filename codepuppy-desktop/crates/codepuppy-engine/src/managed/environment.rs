@@ -47,9 +47,9 @@ const PASSED_ON_WINDOWS: &[&str] = &["SystemRoot", "COMSPEC", "PATHEXT", "APPDAT
 
 /// What a package manager runs with that this process starts for a shell of the engine.
 pub struct OutsideVariables {
-    /// Brew and the commands of the extensions: what the shell has, the caches of its tools included.
+    /// Brew: what the shell has, the caches of its tools included.
     pub of_the_engine: Variables,
-    /// An installer: the user's own, so that it installs where they would find it.
+    /// An installer and a command of an extension: the user's own, so that it installs where they would find it.
     pub of_the_user: Variables,
 }
 

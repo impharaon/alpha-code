@@ -127,7 +127,7 @@ impl Launches {
 
     /// The same programs for the installation an extension declares, once they were found to be what was packed.
     pub fn addon_runners(&self) -> Option<AddonRunners> {
-        self.services.as_ref().and_then(Services::checked).map(LauncherEnvironment::for_addons)
+        self.services.as_ref().and_then(Services::addon_runners)
     }
 
     /// What the installation has for the process of `connector`.

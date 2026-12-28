@@ -1,6 +1,6 @@
 //! Where the tools of the user write outside of every project without a question, in the fences of one data root
-//! (BR-07, BR-09 and BR-10), and what installations were given there. `codepuppy_platform` finds out where the places
-//! are at a time, and `codepuppy_storage` keeps this.
+//! (BR-07, BR-09 and BR-10), what installations were given there, and every place a fence ever left open.
+//! `codepuppy_platform` finds out where the places are at a time, and `codepuppy_storage` keeps this.
 //!
 //! What runs in a fence may write a place, and so put a link in its stead. A place therefore stays bound to where
 //! it was when it was first seen: one that leads elsewhere by now is closed (`planWritableLocations`).
@@ -48,9 +48,9 @@ pub struct CargoHome {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteLocations {
     places: Vec<FoundPlace>,
-    /// Every real place that was ever open to an installation: what lies there may be anybody's. It allows nothing.
+    /// Every real place that was ever open in a fence: what lies there may be anybody's. It allows nothing.
     #[serde(default)]
-    installs: Vec<OpenPlace>,
+    were_open: Vec<OpenPlace>,
     /// The installations somebody allowed for good.
     #[serde(default)]
     allowed: Vec<AllowedInstall>,
@@ -82,6 +82,11 @@ impl LookedAt {
 }
 
 impl WriteLocations {
+    /// What is known where the record cannot be read: any place may have been open.
+    pub fn unknown() -> Self {
+        Self { were_open: vec![OpenPlace::Folder("/".to_owned())], ..Self::default() }
+    }
+
     /// Which of the places that were `found` are open around what is `protected`, for the user whose real home is
     /// `home`. A place that was not seen before is bound to where it is now. Where nobody answered in time, each is
     /// where it was when it was first seen, and what was missing then still is.
@@ -106,18 +111,25 @@ impl WriteLocations {
             if is_closed || !protected.may_be_free(&place.real, home) {
                 continue;
             }
-            let open = match self.places.iter_mut().find(|known| known.listed == place.listed) {
+            let is_known = match self.places.iter_mut().find(|known| known.listed == place.listed) {
                 Some(known) if known.real != place.real => continue,
                 Some(known) => {
                     known.missing.clone_from(&place.missing);
-                    &mut looked.known
+                    true
                 }
                 None => {
                     self.places.push(place.clone());
-                    &mut looked.new
+                    false
                 }
             };
-            open.places.extend(place.missing.into_iter().map(OpenPlace::File));
+            for made in place.missing.into_iter().map(OpenPlace::File) {
+                // What was there the last time is as new as a place nobody has seen.
+                let open = if is_known && self.were_open.contains(&made) { &mut looked.known } else { &mut looked.new };
+                self.let_write(std::slice::from_ref(&made));
+                open.places.push(made);
+            }
+            self.let_write(std::slice::from_ref(&place.real));
+            let open = if is_known { &mut looked.known } else { &mut looked.new };
             if is_cache {
                 open.caches.extend(CanonicalDirectory::new(place.real.path().to_owned()));
             } else {
@@ -127,15 +139,15 @@ impl WriteLocations {
         looked
     }
 
-    /// The places that were ever open to an installation.
+    /// The places that were ever open in a fence.
     pub fn were_open(&self) -> &[OpenPlace] {
-        &self.installs
+        &self.were_open
     }
 
-    /// `places` open for an installation. They may not where that is not kept: what is brought there would be taken for
-    /// a program nobody could have changed.
-    pub fn open_for_an_installation(&mut self, places: &[OpenPlace]) {
-        add(&mut self.installs, places);
+    /// `places` are open in a fence. Those of an installation may not be where that is not kept: what is brought there
+    /// would be taken for something nobody could have changed.
+    pub fn let_write(&mut self, places: &[OpenPlace]) {
+        add(&mut self.were_open, places);
     }
 
     /// The user allows `install` for good alongside any other approved projects or prefixes.
@@ -284,15 +296,35 @@ mod tests {
     /// The document as it lies in the data roots.
     #[test]
     fn what_is_kept_reads_back() {
-        let written = r#"{"places":[{"listed":{"file":"/u/.npmrc"},"real":{"file":"/u/npmrc"},"missing":["/u/x"]}]}"#;
+        let written = r#"{"places":[{"listed":{"file":"/u/.npmrc"},"real":{"file":"/u/npmrc"},"missing":["/u/x"]}],
+            "were_open":[{"file":"/u/x"},{"file":"/u/npmrc"}]}"#;
         let mut known: WriteLocations = serde_json::from_str(written).unwrap();
         assert_eq!(open(&mut known, None, true), ["/u/x", "/u/npmrc"]);
-        assert!(known.were_open().is_empty() && known.programs().is_empty());
+        assert!(known.programs().is_empty());
         for _ in 0..2 {
-            known.open_for_an_installation(&[folder("/u/npm")]);
+            known.let_write(&[folder("/u/npm")]);
             known.find_programs_in("/u/npm/bin".into());
         }
         let known: WriteLocations = serde_json::from_slice(&serde_json::to_vec(&known).unwrap()).unwrap();
-        assert_eq!((known.were_open(), known.programs()), (&[folder("/u/npm")][..], &["/u/npm/bin".to_owned()][..]));
+        assert_eq!(known.were_open(), [file("/u/x"), file("/u/npmrc"), folder("/u/npm")]);
+        assert_eq!(known.programs(), ["/u/npm/bin"]);
+    }
+
+    /// AC-14: what was open once was open, also when it is closed or gone by now, and what had to be made for it was too.
+    #[test]
+    fn every_place_that_was_open_stays_on_record() {
+        let at = |real: &str, missing: &[&str]| Some(vec![found(folder("/u/go/bin"), folder(real), missing)]);
+        let mut known = WriteLocations::default();
+        open(&mut known, at("/u/go/bin", &["/u/go"]), true);
+        assert!(open(&mut known, at("/u/elsewhere", &[]), true).is_empty());
+        open(&mut known, at("/u/go/bin", &[]), true);
+        open(&mut known, Some(vec![found(folder("/u/.cargo/registry"), folder("/disk/registry"), &[])]), true);
+        assert_eq!(known.were_open(), [file("/u/go"), folder("/u/go/bin"), folder("/disk/registry")]);
+        // Its folder went, and could not be put on record as one that is made again.
+        let mut other = WriteLocations::default();
+        open(&mut other, at("/u/go/bin", &[]), true);
+        assert_eq!(open(&mut other.clone(), at("/u/go/bin", &["/u/go"]), false), ["/u/go/bin"]);
+        assert_eq!(open(&mut other, at("/u/go/bin", &["/u/go"]), true), ["/u/go/bin", "/u/go"]);
+        assert_eq!(WriteLocations::unknown().were_open(), [folder("/")]);
     }
 }

@@ -83,13 +83,15 @@ impl OpenWrites<'_> {
         self.writable.iter().any(|folder| lies_in(folder.as_str())) || self.free.iter().any(is_open)
     }
 
-    /// Whether a program in there may write `real`.
-    pub fn may_write(&self, real: &Path) -> bool {
-        let is_free = |real: &str| self.free.iter().any(|place| place.holds(real));
-        real.to_str().is_none_or(|path| {
-            self.writable.iter().any(|folder| crate::directory_fence::directory_path_covers(folder.as_str(), path))
-                || is_free(path)
-        })
+    /// Everything that is open.
+    pub fn places(&self) -> impl Iterator<Item = OpenPlace> + '_ {
+        let folders = self.writable.iter().map(|folder| OpenPlace::Folder(folder.as_str().to_owned()));
+        folders.chain(self.free.iter().cloned())
+    }
+
+    /// Whether what runs in there may have a part in what is at `real` ([`OpenPlace::reaches`]).
+    pub fn reaches(&self, real: &str) -> bool {
+        self.places().any(|place| place.reaches(real))
     }
 }
 
@@ -147,9 +149,7 @@ impl WriteFence {
     pub fn reaches(&self, place: &Path, plan: impl FnOnce(&str) -> Option<String>) -> bool {
         let folder = place.parent().and_then(Path::to_str).and_then(plan);
         let Some((folder, name)) = folder.zip(place.file_name().and_then(|name| name.to_str())) else { return true };
-        let real = format!("{}/{name}", folder.trim_end_matches('/'));
-        let roots = self.writable.iter().map(|root| OpenPlace::Folder(root.as_str().to_owned()));
-        roots.chain(self.free.iter().cloned()).any(|place| place.reaches(&real))
+        self.open().reaches(&format!("{}/{name}", folder.trim_end_matches('/')))
     }
 
     /// Judges a write probe from the active `fence`, the resolved `real` target path, and `protected`.
@@ -286,7 +286,7 @@ mod tests {
         let writable = [CanonicalDirectory::new("/work").unwrap()];
         let fence = OpenWrites { writable: &writable, free: &[OpenPlace::Folder("/home/.local/bin".into())] };
         let open = ["/work/run", "/home/.local/bin/uvx", "/opt/homebrew/bin/uvx", "/workshop/run"];
-        assert_eq!(open.map(|path| fence.may_write(Path::new(path))), [true, true, false, false]);
+        assert_eq!(open.map(|path| fence.reaches(path)), [true, true, false, false]);
     }
 
     #[test]

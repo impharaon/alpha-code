@@ -93,16 +93,16 @@ fn an_engine_is_told_where_its_launchers_and_document_tools_are() {
 }
 
 #[test]
-fn the_installation_an_extension_declares_gets_the_programs_of_the_connectors_and_a_python_of_its_own() {
+fn the_installation_an_extension_declares_gets_the_programs_of_the_connectors_and_a_folder_of_its_own() {
     let own = "/app/engine/connector-launchers";
     let expected = AddonRunners {
         uvx: format!("{own}/uv/uvx").into(),
         node: "/app/engine/node/bin/node".into(),
         npx_cli: format!("{own}/node/lib/node_modules/npm/bin/npx-cli.js").into(),
         python: Some("3.12.16".into()),
-        pythons: "/u/U/runtimes/connector-runtime/addon-python".into(),
+        own: "/u/U/addons".into(),
     };
-    assert_eq!(launchers().for_addons(), expected);
+    assert_eq!(launchers().for_addons(Path::new("/u/U/addons")), expected);
 }
 
 #[test]

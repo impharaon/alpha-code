@@ -15,8 +15,9 @@ pub struct AddonRunners {
     pub npx_cli: PathBuf,
     /// The Python `uvx` runs a package with.
     pub python: Option<String>,
-    /// Where `uvx` keeps the Pythons it fetches for them. The one the connectors have stays as they left it.
-    pub pythons: PathBuf,
+    /// The folder both keep in what they load: the packages, and the Pythons `uvx` fetches for them. It is there, and no
+    /// fence leaves it open. What the shells and the connectors keep is anybody's in one.
+    pub own: PathBuf,
 }
 
 /// How a program is started.
@@ -43,20 +44,28 @@ impl AddonRunners {
         mut variables: BTreeMap<OsString, OsString>,
     ) -> Option<AddonLaunch> {
         let argv = argv.iter().map(OsString::from);
-        let (executable, args) = match program {
-            "uvx" => (&self.uvx, argv.collect()),
-            "npx" => (&self.node, [self.npx_cli.clone().into_os_string()].into_iter().chain(argv).collect()),
+        let own = |name: &str| Some(self.own.join(name).into_os_string());
+        let (executable, args, told) = match program {
+            "uvx" => {
+                let told = vec![
+                    ("UV_PYTHON", self.python.as_ref().map(OsString::from)),
+                    ("UV_PYTHON_PREFERENCE", Some("only-managed".into())),
+                    ("UV_PYTHON_INSTALL_BIN", Some("false".into())),
+                    ("UV_PYTHON_INSTALL_DIR", own("python")),
+                    ("UV_CACHE_DIR", own("uv")),
+                    ("UV_TOOL_DIR", own("tools")),
+                ];
+                (&self.uvx, argv.collect(), told)
+            }
+            "npx" => {
+                // It would run what the project it starts in has by that name.
+                let elsewhere = [self.npx_cli.as_os_str(), "--prefix".as_ref(), self.own.as_os_str()];
+                let args = elsewhere.map(OsStr::to_owned).into_iter().chain(argv).collect();
+                (&self.node, args, vec![("npm_config_cache", own("npm"))])
+            }
             _ => return None,
         };
-        if program == "uvx" {
-            let own = [
-                ("UV_PYTHON", self.python.as_deref().map(OsStr::new)),
-                ("UV_PYTHON_PREFERENCE", Some(OsStr::new("only-managed"))),
-                ("UV_PYTHON_INSTALL_BIN", Some(OsStr::new("false"))),
-                ("UV_PYTHON_INSTALL_DIR", Some(self.pythons.as_os_str())),
-            ];
-            variables.extend(own.into_iter().filter_map(|(name, value)| Some((name.into(), value?.into()))));
-        }
+        variables.extend(told.into_iter().filter_map(|(name, value)| Some((name.into(), value?))));
         // What the package itself starts by name is found here first.
         let mut folders: Vec<_> = [&self.uvx, &self.node].iter().filter_map(|program| program.parent()).collect();
         folders.dedup();
@@ -79,7 +88,7 @@ mod tests {
             node: "/app/node/bin/node".into(),
             npx_cli: "/app/runners/npx-cli.js".into(),
             python: Some(String::from("3.12.11")),
-            pythons: "/data/addon-python".into(),
+            own: "/data/addons".into(),
         }
     }
 
@@ -100,7 +109,8 @@ mod tests {
     /// The commands and what they come to are those of `package-manager-execution.test.ts`.
     #[test]
     fn an_addon_that_names_uvx_or_npx_runs_on_the_programs_of_the_application() {
-        let user = [("PATH", "/user/bin:/usr/bin:/bin"), ("UV_PYTHON", "3.9"), ("HOME", "/user")];
+        let kept = [("UV_CACHE_DIR", "/shells/uv"), ("npm_config_cache", "/shells/npm")];
+        let user = [("PATH", "/user/bin:/usr/bin:/bin"), ("UV_PYTHON", "3.9"), ("HOME", "/user"), kept[0], kept[1]];
         let uvx = started("uvx", &["sketchpad-mcp==1.0.0", "install-addon", "--target", "My Add-ons"], &user);
         let (executable, args, variables) = uvx.unwrap();
         assert_eq!(executable, "/app/runners/uvx");
@@ -108,18 +118,23 @@ mod tests {
         let expected = [
             "HOME=/user",
             "PATH=/app/runners:/app/node/bin:/user/bin:/usr/bin:/bin",
+            "UV_CACHE_DIR=/data/addons/uv",
             "UV_PYTHON=3.12.11",
             "UV_PYTHON_INSTALL_BIN=false",
-            "UV_PYTHON_INSTALL_DIR=/data/addon-python",
+            "UV_PYTHON_INSTALL_DIR=/data/addons/python",
             "UV_PYTHON_PREFERENCE=only-managed",
+            "UV_TOOL_DIR=/data/addons/tools",
+            "npm_config_cache=/shells/npm",
         ];
         assert_eq!(variables, expected);
         let (executable, args, variables) = started("npx", &["-y", "sketchpad-addon@1.0.0", "install"], &user).unwrap();
         assert_eq!(executable, "/app/node/bin/node");
-        assert_eq!(args, "/app/runners/npx-cli.js|-y|sketchpad-addon@1.0.0|install");
-        assert_eq!(variables, ["HOME=/user", expected[1], "UV_PYTHON=3.9"]);
+        assert_eq!(args, "/app/runners/npx-cli.js|--prefix|/data/addons|-y|sketchpad-addon@1.0.0|install");
+        let shells = "UV_CACHE_DIR=/shells/uv";
+        let own = "npm_config_cache=/data/addons/npm";
+        assert_eq!(variables, ["HOME=/user", expected[1], shells, "UV_PYTHON=3.9", own]);
         // One that has no path at all still finds the programs, and nothing of the folder it runs in.
-        assert_eq!(started("npx", &[], &[]).unwrap().2, ["PATH=/app/runners:/app/node/bin"]);
+        assert_eq!(started("npx", &[], &[]).unwrap().2, ["PATH=/app/runners:/app/node/bin", own]);
         assert_eq!(started("blender", &["--install"], &user), None);
     }
 }

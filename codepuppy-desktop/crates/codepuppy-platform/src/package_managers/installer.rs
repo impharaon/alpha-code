@@ -89,13 +89,16 @@ pub(super) fn installer(
 /// Whether the user can change nothing on the way to `folder`: each part of it as it is written is the system's, and
 /// so is where it leads.
 fn is_system_folder(folder: &Path) -> bool {
+    is_the_systems(folder) && canonical_path(folder).is_ok_and(|real| nobody_writes(&real))
+}
+
+/// Whether each part of `path` as it is written is the system's. Where a link in it leads is another matter.
+pub(super) fn is_the_systems(path: &Path) -> bool {
     let of_the_system = |part: &Path| {
         let meta = symlink_metadata(part);
         meta.is_ok_and(|meta| is_roots(&meta, !meta.is_symlink()))
     };
-    folder.is_absolute()
-        && folder.ancestors().all(of_the_system)
-        && canonical_path(folder).is_ok_and(|real| nobody_writes(&real))
+    path.is_absolute() && path.ancestors().all(of_the_system)
 }
 
 /// Whether `real` and every folder above it are the system's.

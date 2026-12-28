@@ -279,14 +279,15 @@ impl LauncherEnvironment {
         &self.environment
     }
 
-    /// The same programs for the installation an extension declares, which runs outside the fence.
-    pub fn for_addons(&self) -> AddonRunners {
+    /// The same programs for the installation an extension declares, which runs outside the fence. `own` is the folder
+    /// they keep in what they load.
+    pub fn for_addons(&self, own: &Path) -> AddonRunners {
         AddonRunners {
             uvx: Path::new(&self.uvx.0).to_path_buf(),
             node: Path::new(&self.node.0).to_path_buf(),
             npx_cli: Path::new(&self.npx_cli.0).to_path_buf(),
             python: self.environment.get("UV_PYTHON").cloned(),
-            pythons: self.runtime_root().join("addon-python"),
+            own: own.to_path_buf(),
         }
     }
 

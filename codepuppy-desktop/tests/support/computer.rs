@@ -642,7 +642,8 @@ fn run_on_a_computer(
         folder,
     };
     write(&computer.project().join("notes.txt"), b"notes\n");
-    std::fs::create_dir_all(computer.home().join("Library")).unwrap();
+    // Every home has it.
+    std::fs::create_dir_all(computer.home().join("Library/Application Support")).unwrap();
     computer.shells_start_with(&[], "");
     sets_up(&computer, runtime);
 

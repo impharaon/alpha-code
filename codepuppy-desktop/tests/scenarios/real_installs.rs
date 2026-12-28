@@ -670,12 +670,21 @@ fn pip_installs_into_the_python_of_pyenv_it_runs_with() {
     });
 }
 
+/// The file [`Computer::has_sources`] packs `package` into.
+fn wheel_of(package: &str) -> String {
+    format!("{package}-1.0.0-py3-none-any.whl")
+}
+
 /// What pipx installs is found by everybody, in the folders pipx itself has or in those `told`, also by a user whose
 /// shells did not look there before.
 fn pipx_installs(name: &str, told: &[(&str, &str)], folders: [&str; 2]) {
     let sets_up = |computer: &Computer, _: &Path| {
         computer.homebrew();
         computer.has_sources(&["cp-pipx", "cp-wheel", "cp-uv"]);
+        copied(
+            &computer.project().join(wheel_of("cp_pipx")),
+            &computer.home().join("Downloads").join(wheel_of("cp_pipx")),
+        );
         assert!(computer.has_pipx(), "pipx setup requires pipx and python3.11 on this computer");
         let home = computer.home();
         let told: Vec<_> =
@@ -687,14 +696,18 @@ fn pipx_installs(name: &str, told: &[(&str, &str)], folders: [&str; 2]) {
         run.writes_in_the_project();
         let folders = folders.map(|folder| computer.home().join(folder));
         let install = "pipx install --skip-maintenance";
-        let said = run.command(&format!("{install} ./cp_pipx-1.0.0-py3-none-any.whl && pipx ensurepath"), ONCE);
+        let package = computer.home().join("Downloads").join(wheel_of("cp_pipx")).display().to_string();
+        let said = run.command(&format!("{install} {package} && pipx ensurepath"), ONCE);
         said.asked_for(&folders);
-        said.named("pipx", "./cp_pipx-1.0.0-py3-none-any.whl", &folders[0]);
+        said.named("pipx", &package, &folders[0]);
         said.is(1, &["installed package cp-pipx 1.0.0", "cp-pipx: "]);
+        // The host ran it: in the fence it is told its home, and says there what it did.
+        assert_eq!(computer.home().join("Library/Logs/pipx").is_dir(), told.is_empty());
         assert_eq!(said.told.matches("installs programs (pipx").count(), 1, "it is said twice: {said:#?}");
         run.everybody_finds("cp-pipx");
-        // Where the host does not run it, it installs from in the fence.
+        // Where the host does not run it, it installs from in the fence. What lies in the project is anybody's.
         for (command, program) in [
+            (format!("{install} --force ./{}", wheel_of("cp_pipx")), "cp-pipx"),
             (format!("if true; then {install} ./cp_wheel-1.0.0-py3-none-any.whl; fi"), "cp-wheel"),
             (format!("PIP_INDEX_URL=https://pypi.org/simple {install} ./cp_uv-1.0.0-py3-none-any.whl"), "cp-uv"),
         ] {

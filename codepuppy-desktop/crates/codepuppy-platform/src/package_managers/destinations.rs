@@ -15,8 +15,9 @@ use super::installs::{
     assigned_name, global_change, global_install, goes_on_in, last_part, parted, program_index, runs_as_written,
 };
 use super::managers::{Held, Installs, Manager, NOWHERE, PUTS_ON_THE_PATH, Told, VOLTA, is_understood};
+use super::origins::{is_address, named_by};
 use super::{EnginePackageManagers, PlannedCommand, Variables};
-use crate::fence::SANDBOX_EXEC;
+use crate::fence::{SANDBOX_EXEC, led_through, real_path};
 use crate::fs_identity::{canonical_path, identity_of};
 use crate::process::ProcessSpec;
 use crate::subprocess::{ToolRun, printed_by, run};
@@ -48,6 +49,9 @@ pub struct Destination {
     pub is_theirs: bool,
     /// Whether this process runs it, outside of the fence, unless something in its command keeps it in there.
     pub leaves: bool,
+    /// Where what it then starts or loads of what is there already lies, with every link on the way. `None` when nobody
+    /// can tell.
+    pub loads: Option<Vec<String>>,
 }
 
 /// What a command does to the programs of the whole computer.
@@ -150,13 +154,27 @@ impl EnginePackageManagers {
         if named.first() == Some(&PUTS_ON_THE_PATH) {
             return None;
         }
-        let packages = named.iter().skip(by.verbs()).map(|name| (*name).to_owned()).collect();
+        let packages: Vec<_> = named.iter().skip(by.verbs()).map(|name| (*name).to_owned()).collect();
+        let argv = words.get(1..)?;
+        let mut leaves = work == Work::Installs && self.0.runs(manager, program, argv, cwd);
+        // What it is given to load. One that is told no package takes what lies where it starts.
+        let given = match manager.loads {
+            None => Some(Vec::new()),
+            Some(_) if packages.is_empty() => None,
+            Some(_) => {
+                let words = options.iter().copied().chain(packages.iter().map(String::as_str));
+                words
+                    .map(|word| loaded_for(word, at))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|all| ways_to(&all.concat()))
+            }
+        };
         let mut variables = self.0.setup.variables.clone();
-        let places = if manager.name() == "brew" {
+        let mut places = if manager.name() == "brew" {
             // Its folder is known. What stands in front of it says who runs it, not where it installs.
             let brew = installation_of(program, cwd, &variables, &self.0.setup.installations)?;
             let (folders, programs) = (vec![brew.prefix().to_path_buf()], vec![brew.programs()]);
-            Places { folders, programs, ..Places::default() }
+            Places { folders, programs, loads: Some(Vec::new()), ..Places::default() }
         } else {
             if !runs_as_written(in_front) {
                 return None;
@@ -167,23 +185,62 @@ impl EnginePackageManagers {
                     return None;
                 }
                 variables.insert(name.into(), value.into());
+                // With one of its own it runs in the fence.
+                leaves = false;
             }
-            // It is started before the user agreed to anything, so it has to be the manager they have.
+            if leaves && given.is_some() {
+                // It runs with the folders of the user then, and may go by them: the engine has others.
+                for name in ["XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"].map(OsString::from) {
+                    match self.0.setup.own_variables.get(&name) {
+                        Some(own) => variables.insert(name, own.clone()),
+                        None => variables.remove(&name),
+                    };
+                }
+            }
+            // It is started before the user agreed to anything, so it has to be the manager they have, or one that nobody
+            // in a fence could have put there.
             let is_theirs = || first_executable(name, cwd, &variables).as_deref() == Some(Path::new(program));
-            if program.contains('/') && !is_theirs() {
+            if program.contains('/') && !leaves && !is_theirs() {
                 return None;
             }
             let module = own.get(1..own.len() - args.len())?;
             Asker { manager, program, module, options: &options, cwd }.places(&variables, ask)?
         };
-        let Places { folders, programs, writes, also, first } = places;
+        places.loads = places.loads.zip(given).map(|(own, given)| [own, given].concat());
+        let Places { folders, programs, writes, also, first, loads } = places;
         // Without the first of what it writes in each it installs nothing, and the user finds it by the programs.
         let is_theirs = first.iter().chain(&programs).all(|place| may_write(place));
-        let argv = words.get(1..)?;
-        let leaves = work == Work::Installs && self.0.runs(manager, program, argv, cwd);
         let (manager, words) = (manager.name(), words.to_vec());
-        Some(Destination { work, manager, words, packages, folders, programs, writes, also, is_theirs, leaves })
+        Some(Destination { work, manager, words, packages, folders, programs, writes, also, is_theirs, leaves, loads })
     }
+}
+
+/// What an installation loads of this computer for `word` of its command, which a shell runs `at` a folder: what it names
+/// by a whole path. `None` where that may be anything, as it counts from that folder or is for another to read.
+fn loaded_for(word: &str, at: Option<&Path>) -> Option<Vec<String>> {
+    /// What follows these is handed on to another, or is where it installs too, and may count from that folder.
+    const HANDED_ON: [&str; 4] = ["--pip-args", "--bindir", "-n", "--build-root"];
+    if HANDED_ON.contains(&word.split('=').next().unwrap_or(word)) {
+        return None;
+    }
+    let at = at?;
+    let named = named_by(word, at, true);
+    // It is made there first, or is a gem that goes before the one of that name elsewhere.
+    let is_made = named.is_empty() && word.contains('/') && !is_address(word);
+    let name = word.split(':').next().unwrap_or(word);
+    let is_its_gem = |file: std::fs::DirEntry| {
+        file.file_name().to_str().is_some_and(|file| file.starts_with(name) && file.ends_with(".gem"))
+    };
+    let lies_there = || std::fs::read_dir(at).into_iter().flatten().flatten().any(is_its_gem);
+    let is_there = is_made || named.iter().any(|path| path.is_relative()) || lies_there();
+    let named = named.into_iter().map(|path| path.to_str().map(str::to_owned));
+    if is_there { None } else { named.collect() }
+}
+
+/// Every way to each of `all`, `None` when nobody can tell one.
+fn ways_to(all: &[String]) -> Option<Vec<String>> {
+    let ways = all.iter().map(|place| real_path(place).map(|_| led_through(place)));
+    Some(ways.collect::<Option<Vec<_>>>()?.concat())
 }
 
 impl Destination {
@@ -219,6 +276,8 @@ struct Places {
     also: Vec<OpenPlace>,
     /// The first of what it writes in each folder.
     first: Vec<PathBuf>,
+    /// As in [`Destination::loads`].
+    loads: Option<Vec<String>>,
 }
 
 /// One manager as a command names it, which is asked where it installs.
@@ -260,6 +319,12 @@ impl Asker<'_> {
                 .extend(target.programs.iter().map(|name| PathBuf::from(Held::Folder(name).of(&folder).path())));
             places.folders.push(PathBuf::from(folder));
         }
+        let first = places.writes.iter().take(targets.first().map_or(0, |first| first.holds.len()));
+        let first: Vec<_> = first.map(|place| place.path().to_owned()).collect();
+        places.loads = match self.manager.loads {
+            Some(told) => self.loads(first, told, &program, variables, ask),
+            None => Some(Vec::new()),
+        };
         // A version manager writes programs of its own for what was installed, and only those are found.
         if let Some(shims) = shims_of(&program, &leads_to) {
             places.writes.push(OpenPlace::Folder(shims.to_str()?.to_owned()));
@@ -275,18 +340,44 @@ impl Asker<'_> {
         (!places.folders.is_empty()).then_some(places)
     }
 
+    /// Every way to what an installation loads: to each of `all`, and to the folders that `told` names beside them. `None`
+    /// when nobody can tell one.
+    fn loads(
+        &self,
+        mut all: Vec<String>,
+        told: &[Told],
+        program: &Path,
+        variables: &Variables,
+        ask: Ask<'_>,
+    ) -> Option<Vec<String>> {
+        for told in told {
+            match told {
+                // It names all of its folders.
+                Told::Itself(question, _) => {
+                    all.extend(self.asks(question, variables, ask)?.split(':').map(str::to_owned));
+                }
+                told => all.extend(self.told(*told, program, variables, ask)),
+            }
+        }
+        ways_to(&all)
+    }
+
+    /// What the manager says when it is asked `question`.
+    fn asks(&self, question: &[&str], variables: &Variables, ask: Ask<'_>) -> Option<String> {
+        let options = if self.manager.hears_options { self.options } else { &[] };
+        let asked = [self.program].into_iter().chain(self.module.iter().copied());
+        let asked = asked.chain(question.iter().copied()).chain(options.iter().copied());
+        ask(asked.map(str::to_owned).collect(), self.cwd, variables)
+    }
+
     /// The folder `told` tells, an absolute one.
     fn told(&self, told: Told, program: &Path, variables: &Variables, ask: Ask<'_>) -> Option<String> {
         let home = variables.get(&OsString::from("HOME"))?.to_str()?;
         let below = |folder: &str, name: &'static str| Held::Folder(name).of(folder).path().to_owned();
         let absolute = |folder: &String| Path::new(folder).is_absolute();
+        // One names all of its folders, the one it installs into first.
         let mut itself = |question: &[&str], within: &'static str| {
-            let options = if self.manager.hears_options { self.options } else { &[] };
-            let asked = [self.program].into_iter().chain(self.module.iter().copied());
-            let asked = asked.chain(question.iter().copied()).chain(options.iter().copied());
-            let said = ask(asked.map(str::to_owned).collect(), self.cwd, variables)?;
-            // One names all of its folders, the one it installs into first.
-            Some(below(said.split(':').next()?, within))
+            Some(below(self.asks(question, variables, ask)?.split(':').next()?, within))
         };
         let folder = match told {
             Told::Option(name, within) => {

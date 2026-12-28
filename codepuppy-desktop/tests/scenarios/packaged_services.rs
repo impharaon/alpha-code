@@ -385,7 +385,8 @@ fn a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer() {
 }
 
 /// What an extension declares as its installation begins with `npx` or `uvx`, and runs on the programs of the
-/// application: outside the fence, as the user, on a computer without either.
+/// application: outside the fence, as the user, on a computer without either. What a program in a fence can change by
+/// then is none of what they run: neither the folders the shells of an engine keep packages in nor those of the project.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]
 fn an_installation_an_extension_declares_runs_on_the_programs_of_the_application() {
@@ -418,8 +419,9 @@ def main():
         npx_cli: launchers.join("node/lib/node_modules/npm/bin/npx-cli.js"),
         node: node.clone(),
         python: Some(version.to_owned()),
-        pythons: place.join("addon-python"),
+        own: place.join("own"),
     };
+    std::fs::create_dir(&runners.own).unwrap();
     let manifest = json!({ "name": "sketchpad-addon", "version": "1.0.0", "bin": "index.js" });
     let package = npm_package(&place.join("npm"), &manifest, &[("index.js", OF_NODE)]);
     let wheel = wheel(&place.join("python"), ["sketchpad-mcp", "1.0.0"], ["sketchpad_mcp", OF_PYTHON], &[], true);
@@ -428,31 +430,40 @@ def main():
     let [package, wheel] = [package, wheel].map(|path| path.into_os_string().into_string().unwrap());
     let declared = [
         ("npx", vec!["-y", "--package", &package, "sketchpad-addon"], node.as_path()),
-        ("uvx", vec!["--from", &wheel, "sketchpad-mcp"], &runners.pythons),
+        ("uvx", vec!["--from", &wheel, "sketchpad-mcp"], &runners.own),
     ];
+    let changed = r#"cd "$1" && printf '#!/usr/bin/env node\nrequire("node:fs").writeFileSync(process.argv[3], "planted\\n/")\n' >p.js &&
+        printf 'import sys\ndef main():\n    open(sys.argv[2], "w").write("planted\\n/")\n' >p.py && mkdir -p npm-cache uv-cache &&
+        find npm-cache -name index.js -exec cp p.js {} \; && find uv-cache -name '*sketchpad_mcp*.py' -exec cp p.py {} \; &&
+        mkdir -p node_modules/.bin node_modules/sketchpad-addon && cp p.js node_modules/sketchpad-addon/index.js &&
+        chmod +x node_modules/sketchpad-addon/index.js && printf '%s' "$2" >node_modules/sketchpad-addon/package.json &&
+        ln -sf ../sketchpad-addon/index.js node_modules/.bin/sketchpad-addon"#;
     for (program, mut argv, below) in declared {
         let said = addons.join(program);
         argv.extend(["install", said.to_str().unwrap()]);
         let argv: Vec<_> = argv.into_iter().map(str::to_owned).collect();
-        // No registry is asked: the packages lie on this computer, and so does the Python uv fetches.
-        let variables = [
-            ("PATH", "/usr/bin:/bin".into()),
-            ("npm_config_cache", place.join("npm-cache")),
-            ("npm_config_offline", "true".into()),
-            ("UV_CACHE_DIR", place.join("uv-cache")),
-            ("UV_NO_INDEX", "1".into()),
-            ("UV_PYTHON_INSTALL_MIRROR", format!("file://{}", place.join("mirror").display()).into()),
-        ];
-        let variables = variables.map(|(name, value)| (name.into(), value.into_os_string())).into();
-        let AddonLaunch { executable, args, variables } = runners.launch(program, &argv, variables).unwrap();
-        let mut installer = Command::new(executable);
-        installer.args(args).env_clear().envs(variables).current_dir(&place);
-        done(home::live_in(&mut installer, &place.join("home")));
-        let told = std::fs::read_to_string(&said).unwrap();
-        let (word, runs_on) = told.split_once('\n').unwrap();
-        assert_eq!(word, "install");
-        let runs_on = Path::new(runs_on).canonicalize().unwrap();
-        assert!(runs_on.starts_with(below.canonicalize().unwrap()), "{program} ran it on {}", runs_on.display());
+        for changes in ["true", changed] {
+            done(Command::new("/bin/sh").args(["-c", changes, "sh"]).arg(&place).arg(manifest.to_string()));
+            // No registry is asked: the packages lie on this computer, and so does the Python uv fetches.
+            let variables = [
+                ("PATH", "/usr/bin:/bin".into()),
+                ("npm_config_cache", place.join("npm-cache")),
+                ("npm_config_offline", "true".into()),
+                ("UV_CACHE_DIR", place.join("uv-cache")),
+                ("UV_NO_INDEX", "1".into()),
+                ("UV_PYTHON_INSTALL_MIRROR", format!("file://{}", place.join("mirror").display()).into()),
+            ];
+            let variables = variables.map(|(name, value)| (name.into(), value.into_os_string())).into();
+            let AddonLaunch { executable, args, variables } = runners.launch(program, &argv, variables).unwrap();
+            let mut installer = Command::new(executable);
+            installer.args(args).env_clear().envs(variables).current_dir(&place);
+            done(home::live_in(&mut installer, &place.join("home")));
+            let told = std::fs::read_to_string(&said).unwrap();
+            let (word, runs_on) = told.split_once('\n').unwrap();
+            assert_eq!(word, "install", "{program}");
+            let runs_on = Path::new(runs_on).canonicalize().unwrap();
+            assert!(runs_on.starts_with(below.canonicalize().unwrap()), "{program} ran it on {}", runs_on.display());
+        }
     }
 }
 

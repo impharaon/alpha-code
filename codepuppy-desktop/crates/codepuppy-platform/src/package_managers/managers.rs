@@ -117,6 +117,9 @@ pub(super) struct Manager {
     pub otherwise: &'static [Target],
     /// Whether it takes the options of a command beside a question.
     pub hears_options: bool,
+    /// What an installation that this process runs starts or loads of what is there already: all it has in the first of
+    /// its folders, and in all of those that these name. `None` where it does nothing with it.
+    pub loads: Option<&'static [Told]>,
     /// Where it installs unless it is told otherwise, by folders of the home of the user.
     pub usual: &'static [(&'static str, &'static [Held])],
     /// What a user tells it by a variable: where it installs, or where it gets that from. Neither a secret nor the way
@@ -135,6 +138,7 @@ const fn manager(names: &'static [&'static str], runner: Runner, installs: Insta
         targets: &[],
         otherwise: &[],
         hears_options: false,
+        loads: None,
         usual: &[],
         told_by: &[],
     }
@@ -373,8 +377,21 @@ const PIPX: Manager = Manager {
     targets: &[
         whole(&[Told::Variable("PIPX_HOME", ""), Told::Usual(IN_PIPX)], &[]),
         whole(&[Told::Variable("PIPX_BIN_DIR", ""), Told::Usual(".local/bin")], &[""]),
+        // It gives up where it cannot make this one, whatever it installs.
+        whole(&[Told::Variable("PIPX_MAN_DIR", ""), Told::Usual(".local/share/man")], &[]),
+        Target {
+            told: &[Told::Variable("PIPX_COMPLETION_DIR", ""), Told::Usual(USUAL_DATA)],
+            holds: &[],
+            also: &[
+                Held::Folder("bash-completion/completions"),
+                Held::Folder("zsh/site-functions"),
+                Held::Folder("fish/vendor_completions.d"),
+            ],
+            programs: &[],
+        },
     ],
-    told_by: &["PIPX_HOME", "PIPX_BIN_DIR", "PIPX_MAN_DIR", "PIPX_DEFAULT_PYTHON"],
+    loads: Some(&[Told::Variable("PIPX_DEFAULT_PYTHON", "")]),
+    told_by: &["PIPX_HOME", "PIPX_BIN_DIR", "PIPX_MAN_DIR", "PIPX_COMPLETION_DIR", "PIPX_DEFAULT_PYTHON"],
     changes: Some(Installs::By(&[
         "upgrade",
         "upgrade-all",
@@ -471,11 +488,13 @@ const GEM: Manager = Manager {
             &[""],
         ),
     ],
+    loads: Some(&[Told::Itself(&["env", "gempath"], "")]),
     told_by: &["GEM_HOME"],
     ..manager(&["gem"], Runner::Host, Installs::By(&["install"]))
 };
 const PORT: Manager = Manager {
     targets: &[Target { told: &[Told::Usual("/opt/local")], holds: WHOLE, also: &[], programs: &["bin"] }],
+    loads: Some(&[]),
     ..manager(&["port"], Runner::Host, Installs::By(&["install"]))
 };
 const MAS: Manager = Manager {
@@ -485,9 +504,27 @@ const MAS: Manager = Manager {
 
 /// These run one package and put nothing on the computer that is called by name.
 const RUNS_ONE: Manager = manager(&["uvx", "npx"], Runner::Application, Installs::By(&[]));
+/// So do these, of which the application has none.
+const RUNS_ONE_IN_THERE: Manager = manager(&["bunx", "pnpx"], Runner::Shell, Installs::By(&[]));
 
-const MANAGERS: [&Manager; 15] =
-    [&BREW, &NPM, &PNPM, &YARN, &BUN, &PIP, &PIP_IN_ITS_PYTHON, &PIPX, &UV, &CARGO, &GO, &GEM, &PORT, &MAS, &RUNS_ONE];
+const MANAGERS: [&Manager; 16] = [
+    &BREW,
+    &NPM,
+    &PNPM,
+    &YARN,
+    &BUN,
+    &PIP,
+    &PIP_IN_ITS_PYTHON,
+    &PIPX,
+    &UV,
+    &CARGO,
+    &GO,
+    &GEM,
+    &PORT,
+    &MAS,
+    &RUNS_ONE,
+    &RUNS_ONE_IN_THERE,
+];
 
 /// Whether what an extension declares for its add-on with `program` is run by the launchers of the application.
 pub(super) fn is_run_by_the_application(program: &str) -> bool {
@@ -641,6 +678,8 @@ pub fn package_manager_variables(
         named("PIP_CACHE_DIR", cache("pip/cache")),
         named("UV_CACHE_DIR", cache("uv/cache")),
         named("UV_PYTHON_INSTALL_DIR", cache("uv/python")),
+        // Beside the home of the user, where an old one keeps this, a fence lets it write nothing.
+        named("GEM_SPEC_CACHE", cache("gem/specs")),
         // It keeps what it checked of a module there too.
         named("GOPATH", cache("go/gopath")),
         named("GOMODCACHE", cache("go/mod")),
@@ -778,6 +817,7 @@ mod tests {
         released.remove("CARGO_INSTALL_ROOT");
         let berry = released.remove("YARN_GLOBAL_FOLDER").unwrap();
         released.insert("YARN_GLOBAL__FOLDER".to_owned(), berry);
+        released.insert("GEM_SPEC_CACHE".to_owned(), "/data/package-managers/gem/specs".to_owned());
         let installs = [
             ("YARN_GLOBAL_FOLDER", "/Users/u/.config/yarn/global"),
             ("UV_TOOL_DIR", "/Users/u/.local/share/uv/tools"),

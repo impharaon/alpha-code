@@ -1782,7 +1782,10 @@ fn a_picture_that_goes_along_is_seen_small_and_large() {
     until(&mut rt, "the large picture", |rt| large(rt) == Some((1_000, 1_000)));
     key(&mut rt, Key::Escape, Mods::NONE);
     assert_eq!(large(&rt), None);
-    // It was painted over, and is attached once more.
+    // It was painted over, and is attached once more. Another window has it in what is written there all the while.
+    let mut other = window(&host);
+    attach(&mut other, &path);
+    until(&mut other, "the small picture there", |rt| seen(rt, &over) == Some((1_000, 600)));
     draw(40, 90);
     rt.drop_files(vec![path.clone()], None);
     until(&mut rt, "what it is now", |rt| seen(rt, &over) == Some((40, 90)));
@@ -1791,7 +1794,7 @@ fn a_picture_that_goes_along_is_seen_small_and_large() {
     let [file] = <[String; 1]>::try_from(sent_files(&rt)).unwrap();
     assert_eq!(seen(&rt, &file), Some((40, 90)), "it was there all the while");
     draw(10, 10);
-    quit(host, vec![rt]);
+    quit(host, vec![rt, other]);
 
     let host = world.start();
     let mut rt = window(&host);

@@ -585,7 +585,15 @@ impl FolderDisk {
     ) -> Result<Option<TurnReview>, DomainError> {
         match self.git.prefix(root) {
             Ok(prefix) => {
-                let files = files.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect();
+                let size = |path: &str| {
+                    let real = self.files.real(root, path).ok()?;
+                    Some(self.files.object_facts(&real)?.bytes)
+                };
+                let reviewed = |patch| {
+                    let file = ReviewFile::new(patch, &prefix);
+                    ReviewFile { size: size(&file.path), ..file }
+                };
+                let files = files.into_iter().map(reviewed).collect();
                 Ok(Some(TurnReview { opened, files }))
             }
             Err(GitError::NoRepository) => Ok(None),

@@ -94,13 +94,14 @@ impl HostCore {
     }
 
     /// Reads what the workspace pages on screen show of their chats and that has gone on since. The changes of a
-    /// chat whose next message has comments on them are read also while the rail is closed: the message says
-    /// which comments are about an older turn.
+    /// chat are read also while the rail is closed: once a turn is over its files stand under the answer, and a message
+    /// with comments on them says which of these are about an older turn.
     pub(super) fn poll_chat_reads(&mut self) {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
         let chats: BTreeSet<SessionId> = chats.collect();
         self.workspace.reviews.keep(&chats);
         self.workspace.produced.keep(&chats);
+        self.hear_of_turns(&chats);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;
@@ -108,8 +109,12 @@ impl HostCore {
             let page = self.rail_page(window);
             let has_comments =
                 || self.draft_key(window).is_some_and(|key| !self.conversation.snapshot().comments_of(&key).is_empty());
-            let Some(chat) = state.chat.clone().filter(|_| page.is_some() || has_comments()) else { continue };
+            let Some(chat) = state.chat.clone() else { continue };
             let Some(session) = chat.session else { continue };
+            let is_over = || state.shows(Surface::Conversation) && !self.chat_mark(&session).is_running;
+            if page.is_none() && !has_comments() && !is_over() {
+                continue;
+            }
             // How many files it changed stands on the tab whatever page is seen. That alone is not worth the
             // start of an engine.
             let is_read = page == Some(WorkspaceTab::Review) && reviewed == ReviewShown::Turn;

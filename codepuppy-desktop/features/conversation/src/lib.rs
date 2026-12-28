@@ -11,6 +11,7 @@ mod composer;
 mod elicitation;
 mod ending;
 mod failure;
+mod files;
 mod helpers;
 mod models;
 mod record;
@@ -367,11 +368,6 @@ pub enum TimelineItemView {
     },
     ToolCard(ToolCardView),
     Attachment(AttachmentChipView),
-    /// A produced file the user can reopen in the preview.
-    Artifact {
-        label: String,
-        preview: PreviewResourceRef,
-    },
     CompactionSummary {
         summary: String,
     },
@@ -432,6 +428,25 @@ pub struct TurnView {
     pub kept: Option<u64>,
     /// Whether the last answer is whole.
     pub is_whole: bool,
+    /// The files it left.
+    pub files: Vec<TurnFileView>,
+}
+
+/// A file a turn made or changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFileView {
+    /// The way to it from the folder of the chat.
+    pub path: String,
+    pub name: String,
+    pub much: Option<FileMuch>,
+    pub opens: bool,
+}
+
+/// How large a file is, or how many of its lines came and went where it is not there any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMuch {
+    Bytes(u64),
+    Lines { added: u32, removed: u32 },
 }
 
 /// Where the timeline is scrolled.
@@ -1278,10 +1293,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),
             _ => None,
         },
-        UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
-            TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
-            _ => None,
-        },
+        UiIntent::Choose { listbox: FILES, index } => {
+            let (row, number) = props.pressed(index)?;
+            files::pressed(props.turns.get(&row.message)?, number).map(FeatureAction::OpenLink)
+        }
         // Where the user scrolled is no action of the page (see `scroll_intent`).
         UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }

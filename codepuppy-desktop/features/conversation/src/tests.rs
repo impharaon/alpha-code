@@ -3,7 +3,6 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_contracts::session::{
     ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
@@ -109,13 +108,6 @@ fn unallowed(part: &str, name: &str, about: &str) -> TimelineRowView {
     row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Waiting)))
 }
 
-fn artifact() -> PreviewResourceRef {
-    PreviewResourceRef::RunArtifact {
-        job_id: CloudJobId::new("job_1").unwrap(),
-        artifact_id: ArtifactId::new("art_1").unwrap(),
-    }
-}
-
 /// All of the chat `ses_1` that has `rows`.
 fn chat(rows: Vec<TimelineRowView>) -> ViewProps {
     let newest = rows.iter().rev().find(|row| row.is_users).map(|row| row.message.to_string());
@@ -129,6 +121,20 @@ fn chat(rows: Vec<TimelineRowView>) -> ViewProps {
     let whole = TurnView { is_whole: true, ..TurnView::default() };
     props.turns = props.begin_turns().map(|row| (row.message.clone(), whole.clone())).collect();
     props
+}
+
+/// `props`, of which the turn `msg_1` left `files`.
+fn left_behind(mut props: ViewProps, files: Vec<TurnFileView>) -> ViewProps {
+    props.turns.get_mut(&message("msg_1")).unwrap().files = files;
+    props
+}
+
+fn left(path: &str, much: Option<FileMuch>, opens: bool) -> TurnFileView {
+    TurnFileView { path: text(path), name: text(path.rsplit('/').next().unwrap()), much, opens }
+}
+
+fn minutes() -> Vec<TurnFileView> {
+    vec![left("out/会议纪要.docx", Some(FileMuch::Bytes(48_000)), true)]
 }
 
 /// A turn that thought, read, asked others and failed at one of them, and what it came to.
@@ -146,7 +152,6 @@ fn answered() -> Vec<TimelineRowView> {
         row("search", TimelineItemView::ToolCard(search)),
         row("lookup", TimelineItemView::ToolCard(lookup)),
         said("answer", "会议有三个结论，见[纪要](https://example.com/notes)。"),
-        row("made", TimelineItemView::Artifact { label: text("会议纪要.docx"), preview: artifact() }),
     ]
 }
 
@@ -568,6 +573,7 @@ fn timed() -> ViewProps {
         tokens: Some(24_000),
         kept: Some(72),
         is_whole: true,
+        files: Vec::new(),
     };
     let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };
     let turns = BTreeMap::from([(message("msg_1"), first), (message("msg_2"), second)]);
@@ -1372,24 +1378,57 @@ fn the_tasks_of_the_assistant_stand_over_the_composer() {
     assert!(find(&runtime(&ViewProps { tasks: Vec::new(), ..props }), TASKS).is_none());
 }
 
+/// The files of a turn stand under its answer once it is over, whatever became of it. One that is gone is named and has
+/// no press.
+#[test]
+fn a_turn_that_is_over_lists_the_files_it_left() {
+    let key = |at: usize| format!("conversation/turn-msg_1:files:{at}");
+    let gone = FileMuch::Lines { added: 0, removed: 12 };
+    let files = vec![
+        left("src/main.rs", Some(FileMuch::Bytes(2_048)), true),
+        left("docs/旧.md", Some(gone), false),
+        left("out/对比.docx", None, true),
+    ];
+    let props = left_behind(chat(answered()), files);
+    let mut rt = runtime(&props);
+    assert!(
+        shows(&rt, "本轮产出") && ["main.rs", "2 KB", "旧.md", "−12", "对比.docx"].iter().all(|text| shows(&rt, text))
+    );
+    assert_eq!([0, 1, 2].map(|at| label(&rt, &key(at))), ["打开 src/main.rs", "docs/旧.md", "打开 out/对比.docx"]);
+    assert_eq!(does(&mut rt, &props, &key(0)), Some(FeatureAction::OpenLink(text("src/main.rs"))));
+    assert_ne!(element(&rt, &key(1)).role, "button");
+    let (foot, first) = (element(&rt, "conversation/turn-msg_1:foot"), element(&rt, &key(0)));
+    assert!(foot.rect[1] < first.rect[1], "under the answer");
+
+    let is_listed = |props: &ViewProps| shows(&runtime(props), "本轮产出");
+    assert!(!is_listed(&ViewProps { execution: ExecutionView::Running, ..props.clone() }), "it still writes");
+    assert!(!is_listed(&chat(answered())), "a turn without files has no list");
+    let stopped = [asked("msg_1", "写一份"), row("stop", TimelineItemView::Stopped { by_user: true })];
+    assert!(is_listed(&left_behind(chat(stopped.into()), minutes())), "a turn that was stopped left them as well");
+
+    let many = (0..30).map(|at| left(&format!("{at}.md"), None, true)).collect();
+    let rt = runtime(&left_behind(chat(answered()), many));
+    assert!(find(&rt, &key(23)).is_some() && find(&rt, &key(24)).is_none() && shows(&rt, "另有 6 个文件"));
+}
+
 /// A press only carries a number, and other rows may stand there by the time it arrives.
 #[test]
 fn a_press_in_a_message_means_what_it_was_drawn_for() {
-    let props = chat(answered());
+    let props = left_behind(chat(answered()), minutes());
     let mut rt = runtime(&props);
     let edit = press(&mut rt, "conversation/item-msg_1:text:0:edit").unwrap();
     let link = UiIntent::Choose { listbox: LINKS, index: turns::mark(&PartId::new("answer").unwrap()) };
-    let file = press(&mut rt, "conversation/item-made").unwrap();
+    let file = press(&mut rt, "conversation/turn-msg_1:files:0").unwrap();
     let presses = [edit, link, file];
     let wants = [
         FeatureAction::EditMessage(message("msg_1")),
         FeatureAction::OpenLink(text("https://example.com/notes")),
-        FeatureAction::OpenPreview(artifact()),
+        FeatureAction::OpenLink(text("out/%E4%BC%9A%E8%AE%AE%E7%BA%AA%E8%A6%81.docx")),
     ];
     assert_eq!(presses.map(|press| intent_action(&props, press)), wants.clone().map(Some));
 
     let earlier = [asked("msg_0", "先说一件事"), said("first", "好的。")];
-    let moved = chat(earlier.into_iter().chain(answered()).collect());
+    let moved = left_behind(chat(earlier.into_iter().chain(answered()).collect()), minutes());
     assert_eq!(presses.map(|press| intent_action(&moved, press)), wants.map(Some), "after others came before it");
     let gone = chat(vec![asked("msg_9", "别的"), said("other", "见[这里](https://example.com)")]);
     assert_eq!(presses.map(|press| intent_action(&gone, press)), [None, None, None]);
@@ -1550,7 +1589,6 @@ fn an_approval_stands_over_the_composer_and_holds_nothing_up() {
 
     // The rest of the page goes on, and each button of the card means one thing.
     assert_eq!(intent_action(&props, ENTER), Some(FeatureAction::Send));
-    assert_eq!(does(&mut rt, &props, "conversation/item-made"), Some(FeatureAction::OpenPreview(artifact())));
     assert_eq!(does(&mut rt, &props, STOP), Some(FeatureAction::Stop));
     for (part, answer) in [
         ("allow-once", ApprovalAnswer::AllowOnce),

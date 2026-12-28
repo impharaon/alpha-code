@@ -261,10 +261,10 @@ fn input_summary(input: Option<&Value>) -> String {
 }
 
 /// What the model says a command is for.
-fn purpose(input: Option<&Value>) -> Option<String> {
+fn purpose(input: Option<&Value>) -> Option<Box<str>> {
     let input = input?;
     text(input, "command")?;
-    text(input, "description").map(str::to_owned)
+    text(input, "description").map(Box::from)
 }
 
 /// Which model a subagent worked on and the one asked for that was not used.
@@ -319,6 +319,9 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let is_ours = is_engines || is_clouds;
     let cause = words.and_then(|words| failure::of_call(words, metadata, input, is_ours));
     let error = words.map(tool_result::error);
+    let made = display.filter(|_| status == ToolCallStatus::Completed);
+    let made = made.map(|display| writes::made_by(display, (input, metadata, content.unwrap_or_default())));
+    let made = made.filter(|made| !made.is_empty()).map(Box::new);
     let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let subagent = is_subagent
@@ -337,7 +340,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, cause: cause.map(Box::new), result, subagent },
+        facts: CallFacts { time, purpose: purpose(input), error, cause: cause.map(Box::new), result, made, subagent },
     }))
 }
 

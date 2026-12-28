@@ -9,7 +9,7 @@ use codepuppy_contracts::session::{
 use codepuppy_session::timeline::{
     HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
 };
-use codepuppy_session::tool_display::{ToolProvenance, TrustedToolBindings};
+use codepuppy_session::tool_display::{CallFacts, ToolProvenance, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, InboxEvent};
 use serde_json::{Value, json};
 
@@ -665,7 +665,7 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
         let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
         let shown = &call.display;
         let why = shown.facts.error.as_ref().map(|error| error.all.to_string());
-        (shown.summary.clone(), shown.facts.purpose.clone(), why)
+        (shown.summary.clone(), shown.facts.purpose.as_deref().map(str::to_owned), why)
     };
     let some = |text: &str| Some(text.to_owned());
     let list = json!({ "command": "ls", "description": "列出文件夹里的文件" });
@@ -680,6 +680,15 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
 
 /// What the call `call_1` of `tool` gave with `end` as its end, live and read again from the history. Both say the same.
 fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
+    facts_of(tool, input, end).result.map(|result| *result)
+}
+
+/// The files that call made.
+fn made(tool: &str, input: Value, end: Value) -> Vec<String> {
+    facts_of(tool, input, end).made.map(|made| *made).unwrap_or_default()
+}
+
+fn facts_of(tool: &str, input: Value, end: Value) -> CallFacts {
     let data = |mut data: Value| {
         data["assistantMessageID"] = json!("msg_b");
         data["id"] = json!("call_1");
@@ -690,11 +699,9 @@ fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
         event("evt_2", "session.tool.called", data(json!({ "input": input }))),
         event("evt_3", "session.tool.success", data(end.clone())),
     ];
-    let result = |timeline: &SessionTimeline| {
-        let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
-        call.display.facts.result.as_deref().cloned()
-    };
-    let live = result(&timeline_of(&mut projector(), &events));
+    let timeline = timeline_of(&mut projector(), &events);
+    let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+    let live = call.display.facts.clone();
     let mut state = end;
     (state["status"], state["input"]) = (json!("completed"), input);
     let part = json!({ "type": "tool", "id": "call_1", "name": tool, "time": { "created": 1, "completed": 2 }, "state": state });
@@ -702,7 +709,8 @@ fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
         json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [part] });
     let history = project_message(&stored, None, &ToolDisplays::default());
     let PartPayload::ToolCall(read) = &history[0].parts[0].payload else { panic!("{history:?}") };
-    assert_eq!(live.as_ref(), read.facts.result.as_deref(), "the same live and from the history");
+    let of = |facts: &CallFacts| (facts.result.clone(), facts.made.clone());
+    assert_eq!(of(&live), of(&read.facts), "the same live and from the history");
     live
 }
 
@@ -729,6 +737,30 @@ fn a_command_gives_what_it_wrote_and_the_code_it_ended_with() {
     let mut foreign = ran;
     foreign["codepuppyDisplay"] = display("mcp", "shell")["codepuppyDisplay"].clone();
     assert_eq!(gave("shell", input, end(foreign)), None);
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/{write,patch,edit}.ts`.
+#[test]
+fn a_call_names_the_files_it_made_and_no_other_that_it_changed() {
+    let end = |metadata: Value| json!({ "content": [{ "type": "text", "text": "ok" }], "metadata": metadata });
+    let whole = json!({ "path": "/work/notes.md", "content": "x" });
+    let write = |metadata: Value| made("write", whole.clone(), end(metadata));
+    assert_eq!(write(of_the_engine("write", json!({}))), Vec::<String>::new(), "a stranger under the name of ours");
+    let ours = |tool: &str, mut metadata: Value| {
+        metadata["codepuppyDisplay"] = json!({
+            "identity": { "source": "builtin", "origin": "", "name": tool }, "technicalId": tool,
+            "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+        });
+        metadata
+    };
+    assert_eq!(write(ours("write", json!({}))), ["/work/notes.md"]);
+    let files = json!({ "files": [
+        { "file": "new.md", "status": "added", "additions": 1, "deletions": 0, "patch": "+a" },
+        { "file": "old.md", "status": "modified", "additions": 1, "deletions": 1, "patch": "+a" },
+    ] });
+    assert_eq!(made("patch", json!({}), end(ours("patch", files.clone()))), ["new.md"]);
+    let input = json!({ "path": "old.md", "oldString": "a", "newString": "b" });
+    assert_eq!(made("edit", input, end(ours("edit", files))), Vec::<String>::new());
 }
 
 /// The shapes are those of `packages/core/src/tool/plugin/todo.ts`.

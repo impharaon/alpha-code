@@ -2809,6 +2809,9 @@ messages! {
     ConversationStepsEarlier = "conversation.steps.earlier" { zh: "前面还有 {} 步", en: "{} earlier steps" }
     ConversationStepsAt = "conversation.steps.at" { zh: "第 {} 步", en: "Step {}" }
     ConversationTurnNew = "conversation.turn.new" { zh: "新一轮", en: "New turn" }
+    ConversationTurnFiles = "conversation.turn.files" { zh: "本轮产出", en: "Files from this turn" }
+    ConversationTurnFilesOpen = "conversation.turn.files.open" { zh: "打开 {}", en: "Open {}" }
+    ConversationTurnFilesMore = "conversation.turn.files.more" { zh: "另有 {} 个文件", en: "{} more files" }
     ConversationTurnRunning = "conversation.turn.running" { zh: "正在生成", en: "Generating" }
     ConversationPrepares = "conversation.phase.prepares" { zh: "正在准备", en: "Starting" }
     ConversationAwaitsReply = "conversation.phase.awaits" { zh: "等待回复", en: "Waiting for a reply" }

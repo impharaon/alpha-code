@@ -23,6 +23,7 @@ mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
+mod turn_files;
 mod unsaved;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +91,7 @@ pub use terminal_input::{
     FlushOutcome, MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
     TerminalKeyAction, TerminalModes, TerminalMods, WriteStep, classify_key,
 };
+pub use turn_files::{HowMuch, TurnFile, TurnFiles};
 pub use unsaved::UnsavedFiles;
 
 use codepuppy_contracts::entities::{

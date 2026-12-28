@@ -37,15 +37,34 @@ fn read_call(tool: &Value, found: &mut MessageWrites) -> Option<()> {
     if !matches!(state.status, StoredToolStatus::Completed) {
         return None;
     }
-    let ToolDisplay { identity, authority, readable, .. } = ToolDisplay::of_metadata(Some(&state.metadata))?;
+    let display = ToolDisplay::of_metadata(Some(&state.metadata))?;
+    read_ended(&display, (&state.input, &state.metadata, &state.content), at, found)
+}
+
+/// The files a call that ended well made, or wrote as a whole.
+pub(super) fn made_by(
+    display: &ToolDisplay,
+    (input, metadata, content): (Option<&Value>, Option<&Value>, &[Value]),
+) -> Vec<String> {
+    let (mut found, nothing) = (MessageWrites::default(), Value::Null);
+    read_ended(display, (input.unwrap_or(&nothing), metadata.unwrap_or(&nothing), content), 0, &mut found);
+    found.writes.into_iter().filter(|wrote| wrote.kind != WriteKind::Changed).map(|wrote| wrote.path).collect()
+}
+
+fn read_ended(
+    ToolDisplay { identity, authority, readable, .. }: &ToolDisplay,
+    (input, metadata, content): (&Value, &Value, &[Value]),
+    at: i64,
+    found: &mut MessageWrites,
+) -> Option<()> {
     let mut wrote = |path: &str, kind| found.writes.push(ToolWrite { path: path.to_owned(), at, kind });
     let is_own = matches!(identity.source, ToolOrigin::Builtin | ToolOrigin::BuiltinV2) && identity.origin.is_empty();
-    match (is_own, identity.name.as_str(), &authority) {
+    match (is_own, identity.name.as_str(), authority) {
         (true, "write", _) => {
-            wrote(text(&state.input, "path").or_else(|| text(&state.input, "filePath"))?, WriteKind::Whole);
+            wrote(text(input, "path").or_else(|| text(input, "filePath"))?, WriteKind::Whole);
         }
         (true, "patch" | "apply_patch", _) => {
-            for file in state.metadata.get("files")?.as_array()? {
+            for file in metadata.get("files")?.as_array()? {
                 let is_new = text(file, "status") == Some("added");
                 if let Some(path) = text(file, "file") {
                     wrote(path, if is_new { WriteKind::Whole } else { WriteKind::Changed });
@@ -53,13 +72,13 @@ fn read_call(tool: &Value, found: &mut MessageWrites) -> Option<()> {
             }
         }
         (true, "subagent" | "task", _) => {
-            found.children.push(SessionId::new(text(&state.metadata, "sessionID")?).ok()?);
+            found.children.push(SessionId::new(text(metadata, "sessionID")?).ok()?);
         }
         (_, name, ToolAuthority::CodepuppyBundled { .. })
             if identity.source == ToolOrigin::Plugin
                 && (name, readable.as_deref()) == (DOCUMENT_TOOL.0, Some(DOCUMENT_TOOL.1)) =>
         {
-            let said = state.metadata.get(DOCUMENT_KEY)?;
+            let said = metadata.get(DOCUMENT_KEY)?;
             let (artifact, is_checked) = (said.get("artifact")?, text(said, "outcome") == Some("rendered"));
             // What was made is often the very file it was made from.
             for (path, digest) in [("sourcePath", "sourceSha256"), ("artifactPath", "artifactSha256")] {
@@ -69,7 +88,7 @@ fn read_call(tool: &Value, found: &mut MessageWrites) -> Option<()> {
         }
         // The host answers a cloud tool with the file it saved, after it compared it with the cloud's own.
         (_, _, ToolAuthority::CodepuppyCloud { .. }) => {
-            let said = state.content.iter().find_map(|item| text(item, "text"))?;
+            let said = content.iter().find_map(|item| text(item, "text"))?;
             let said: Value = serde_json::from_str(said).ok()?;
             let passed = text(&said, "sha256").and_then(|digest| Sha256Digest::parse_hex(digest).ok());
             wrote(text(&said, "saved_path")?, WriteKind::Document { passed });

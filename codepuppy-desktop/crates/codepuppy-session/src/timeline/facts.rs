@@ -115,6 +115,8 @@ pub struct TurnFacts {
     pub model: Option<EngineModelRef>,
     /// What all of it took. Every step of a turn asks the model again, and each of them is an answer of its own.
     pub tokens: Option<TokenCount>,
+    /// The files its calls made or wrote as a whole, as their records call them, in the order they were made.
+    pub made: Vec<String>,
 }
 
 impl SessionTimeline {
@@ -124,13 +126,19 @@ impl SessionTimeline {
         let asked = messages.next_if(|message| message.role == MessageRole::User);
         let began = asked.and_then(|asked| asked.facts.time.began);
         let nothing = TurnFacts { time: Span { began, ended: None }, ..TurnFacts::default() };
-        messages.fold(nothing, |turn, answer| {
+        messages.fold(nothing, |mut turn, answer| {
             let MessageFacts { time, agent, model, tokens } = &answer.facts;
+            let made = answer.parts.iter().filter_map(|part| match &part.content {
+                PartContent::ToolCall(call) => call.display.facts.made.as_deref(),
+                _ => None,
+            });
+            turn.made.extend(made.flatten().cloned());
             TurnFacts {
                 time: Span { began, ended: time.ended },
                 agent: agent.clone().or(turn.agent),
                 model: model.clone().or(turn.model),
                 tokens: tokens.map(|tokens| turn.tokens.unwrap_or_default().with(tokens)).or(turn.tokens),
+                made: turn.made,
             }
         })
     }

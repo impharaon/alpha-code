@@ -2863,6 +2863,93 @@ fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
     quit(host, vec![rt]);
 }
 
+/// The list under the answer that says which files its turn left.
+fn left_files(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let is_file = |key: &str| key.starts_with("conversation/turn-") && key.contains(":files:");
+    let is_named = |key: &str| key.rsplit(':').next().is_some_and(|last| last.parse::<usize>().is_ok());
+    let files = rt.elements().into_iter().filter_map(|info| Some((info.key?, info.label?)));
+    files.filter(|(key, _)| is_file(key) && is_named(key)).collect()
+}
+
+fn reads_file(rt: &Runtime<WindowShell>, text: &str) -> bool {
+    rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|shown| shown.contains(text)))
+}
+
+/// In a folder under version control the turn left what changed. The user sees it once the turn is over, with the rail
+/// closed, and a press shows the file. One that is gone is only named.
+#[test]
+fn a_turn_that_is_over_lists_the_files_it_changed_and_opens_them() {
+    let world = World::new("chat-turn-files");
+    repository(&world.folder.path, &[("docs/plan.txt", "the plan as it is now")]);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "change the plan");
+    world.engine.say(&session, "I changed it");
+    until(&mut rt, "the answer", |rt| shows(rt, "I changed it"));
+    let file = |path: &str, status: &str, (more, less): (u32, u32)| json!({ "file": path, "status": status, "additions": more, "deletions": less, "patch": "" });
+    world.engine.state().chats.get_mut(&session).unwrap().changed =
+        vec![file("docs/plan.txt", "modified", (3, 1)), file("old.txt", "deleted", (0, 12))];
+    refresh(&mut rt);
+    assert_eq!(left_files(&rt), [], "the turn still works on them");
+
+    world.engine.end_turn(&session);
+    until(&mut rt, "the files", |rt| !left_files(rt).is_empty());
+    let files = left_files(&rt);
+    let said: Vec<&str> = files.iter().map(|(_, label)| label.as_str()).collect();
+    assert_eq!(said, ["Open docs/plan.txt", "old.txt"]);
+    for words in ["Files from this turn", "plan.txt", "21 B", "old.txt", "−12"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}: {:?}", drawn(&rt));
+    }
+    assert!(!reads_file(&rt, "the plan as it is now"));
+    press(&mut rt, &files[0].0);
+    until(&mut rt, "the file", |rt| reads_file(rt, "the plan as it is now"));
+    quit(host, vec![rt]);
+}
+
+/// Without version control nothing is compared: the turn left the documents its calls say they made, and no source.
+#[test]
+fn a_turn_in_a_folder_without_version_control_lists_the_documents_it_made() {
+    let world = World::new("chat-turn-documents");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "write the minutes");
+    let folder = world.directory().as_str().to_owned();
+    std::fs::write(Path::new(&folder).join("minutes.md"), "everybody agreed").unwrap();
+    {
+        let mut engine = world.engine.state();
+        let display = json!({ "codepuppyDisplay": {
+            "identity": { "source": "builtin", "origin": "", "name": "write" }, "technicalId": "write",
+            "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+        } });
+        let mut content = Vec::new();
+        let tells = |engine: &mut EngineState, kind: &str, mut data: Value| {
+            (data["sessionID"], data["assistantMessageID"]) = (json!(session), json!("msg_w"));
+            engine.publish(kind, &data, &session);
+        };
+        tells(&mut engine, "session.step.started", json!({}));
+        for (id, path) in [("call_1", format!("{folder}/minutes.md")), ("call_2", String::from("make.rs"))] {
+            let input = json!({ "path": path, "content": "everybody agreed" });
+            tells(&mut engine, "session.tool.input.started", json!({ "id": id, "name": "write" }));
+            tells(&mut engine, "session.tool.called", json!({ "id": id, "input": input }));
+            tells(&mut engine, "session.tool.success", json!({ "id": id, "metadata": display, "content": [] }));
+            let state = json!({ "status": "completed", "input": input, "metadata": display, "content": [] });
+            let time = json!({ "created": 1, "ran": 1, "completed": 2 });
+            content.push(json!({ "type": "tool", "id": id, "name": "write", "time": time, "state": state }));
+        }
+        let said = json!({ "id": "msg_w", "type": "assistant", "time": { "created": 1 }, "content": content });
+        engine.chats.get_mut(&session).unwrap().messages.push(said);
+    }
+    world.engine.end_turn(&session);
+    until(&mut rt, "the document", |rt| !left_files(rt).is_empty());
+    let files = left_files(&rt);
+    assert_eq!(files.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(), ["Open minutes.md"]);
+    press(&mut rt, &files[0].0);
+    until(&mut rt, "the document in the rail", |rt| reads_file(rt, "everybody agreed"));
+    quit(host, vec![rt]);
+}
+
 /// A waiting message left behind in an idle chat — whether queued or already set to steer — goes out immediately
 /// when the user presses "Send now".
 #[test]

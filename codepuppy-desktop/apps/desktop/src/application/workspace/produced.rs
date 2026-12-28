@@ -2,7 +2,7 @@
 //! them. A document that passed the check of its tool is marked for as long as it is still that file.
 
 use codepuppy_preview::is_document;
-use codepuppy_workspace::{ChatFound, ChatReads, FinishedFile};
+use codepuppy_workspace::{ChatFound, ChatReads, FinishedFile, TurnFile};
 use feature_workspace::{ProducedFileView, ProducedState};
 
 use super::chat_reads::ChatReader;
@@ -28,6 +28,27 @@ impl HostCore {
         };
         let view = |file: &FinishedFile| ProducedFileView { path: file.path.clone(), is_checked: file.is_checked };
         ProducedState::Files(files.iter().map(view).collect())
+    }
+
+    /// The files of the turn of `session` that `opened` began, whose calls say that they `made` some in `folder`.
+    pub(in crate::application) fn files_of_turn(
+        &self,
+        session: &SessionId,
+        opened: &MessageId,
+        made: (Option<&CanonicalDirectory>, &[String]),
+    ) -> Vec<TurnFile> {
+        self.workspace.turn_files.listed(session, opened, made, is_document)
+    }
+
+    /// What the engine said of the last turns of `chats` is known of these turns from now on.
+    pub(super) fn hear_of_turns(&mut self, chats: &BTreeSet<SessionId>) {
+        self.workspace.turn_files.keep(chats);
+        for session in chats {
+            let WorkspaceScope { reviews, turn_files, .. } = &mut self.workspace;
+            if reviews.known(session).is_some_and(|review| turn_files.hear(session, review)) {
+                self.windows.redraw_chat(session);
+            }
+        }
     }
 
     pub(super) fn read_produced(&mut self, window: WindowId, session: SessionId, directory: CanonicalDirectory) {

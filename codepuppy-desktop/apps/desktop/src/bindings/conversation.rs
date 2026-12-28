@@ -38,14 +38,15 @@ use codepuppy_session::{
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
+use codepuppy_workspace::{HowMuch, TurnFile};
 use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
-    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
+    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
     ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
     ProviderView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState, TimeView,
     TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView,
-    TurnErrorView, TurnView, ViewProps, WaitsFor,
+    TurnErrorView, TurnFileView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -350,7 +351,7 @@ fn tool_card(
         name: if name.is_empty() { String::from("?") } else { name },
         source: tool_source(tool, owner),
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
-        purpose: tool.facts.purpose.clone(),
+        purpose: tool.facts.purpose.as_deref().map(str::to_owned),
         error: tool.facts.error.clone(),
         cause: tool.facts.cause.as_deref().cloned(),
         result: tool.facts.result.as_deref().cloned(),
@@ -395,9 +396,6 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
             status: ChipStatus::Plain,
         }),
-        PartContent::ArtifactReceipt(receipt) => {
-            TimelineItemView::Artifact { label: receipt.label.clone(), preview: receipt.preview.clone() }
-        }
         PartContent::CompactionSummary(summary) => {
             TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
         }
@@ -521,16 +519,26 @@ pub fn say_when_plans_return(page: &mut ViewProps, ahead: impl Fn(UtcTimestamp) 
     }
 }
 
-/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is.
+fn turn_file(TurnFile { path, name, much, is_there }: TurnFile) -> TurnFileView {
+    let much = much.map(|much| match much {
+        HowMuch::Bytes(bytes) => FileMuch::Bytes(bytes),
+        HowMuch::Lines { added, removed } => FileMuch::Lines { added, removed },
+    });
+    TurnFileView { path, name, much, opens: is_there }
+}
+
+/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is, and
+/// `files` which files the turn left that a message began, and whose calls say that they made some.
 pub fn turns(
     page: &ViewProps,
     timeline: &SessionTimeline,
     models: &ModelsSnapshot,
     hour: impl Fn(UtcTimestamp) -> String,
+    files: impl Fn(&MessageId, &[String]) -> Vec<TurnFile>,
 ) -> BTreeMap<MessageId, TurnView> {
     let name = |model: &EngineModelRef| model_name(models, model);
     let turn = |row: &TimelineRowView| {
-        let TurnFacts { time: span, agent, model, tokens } = timeline.turn_facts(&row.message);
+        let TurnFacts { time: span, agent, model, tokens, made } = timeline.turn_facts(&row.message);
         let view = TurnView {
             time: time(span),
             hour: span.began.map(&hour),
@@ -540,6 +548,7 @@ pub fn turns(
             tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
+            files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)
     };
@@ -1298,7 +1307,21 @@ mod tests {
                 Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
-            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))
+            let left = |opened: &MessageId, _: &[String]| {
+                let much = [Some(HowMuch::Bytes(9)), Some(HowMuch::Lines { added: 0, removed: 2 })];
+                let file = |much| TurnFile {
+                    path: String::from("docs/a.md"),
+                    name: String::from("a.md"),
+                    much,
+                    is_there: matches!(much, Some(HowMuch::Bytes(_))),
+                };
+                if opened == &message(1) { much.map(file).into() } else { Vec::new() }
+            };
+            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()), left)
+        };
+        let file = |much, opens| {
+            let (path, name) = (String::from("docs/a.md"), String::from("a.md"));
+            TurnFileView { path, name, much: Some(much), opens }
         };
         let first = TurnView {
             time: TimeView { began: Some(at(60_000)), took: Some(12_900) },
@@ -1309,6 +1332,7 @@ mod tests {
             tokens: Some(1_234),
             kept: Some(75),
             is_whole: true,
+            files: vec![file(FileMuch::Bytes(9), true), file(FileMuch::Lines { added: 0, removed: 2 }, false)],
         };
         let second = TurnView {
             time: TimeView { began: Some(at(120_000)), took: None },
@@ -1320,11 +1344,12 @@ mod tests {
             tokens: None,
             kept: None,
             is_whole: false,
+            files: Vec::new(),
         };
         let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
         assert_eq!(told(0..6), BTreeMap::from(all));
         // A page that begins within a turn says who wrote it, and not when it was asked.
-        let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), ..first };
+        let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), files: Vec::new(), ..first };
         assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
     }
 

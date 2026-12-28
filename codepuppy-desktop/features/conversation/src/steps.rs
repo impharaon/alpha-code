@@ -279,7 +279,7 @@ pub(crate) fn opens(card: &ToolCardView) -> Option<(Message, FeatureAction)> {
 }
 
 /// The link that leads to the file at `path`, whatever is in its name.
-fn link_to(path: &str) -> String {
+pub(crate) fn link_to(path: &str) -> String {
     let path = path.replace('%', "%25").replace('?', "%3F").replace('#', "%23");
     if path.starts_with('/') { path } else { format!("./{path}") }
 }

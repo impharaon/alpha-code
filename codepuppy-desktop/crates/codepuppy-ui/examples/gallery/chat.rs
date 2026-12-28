@@ -289,7 +289,8 @@ pub fn over(chosen: usize) -> Node {
             .took(say("1 分 12 秒"))
             .steps(steps(false)),
         Markdown::new("gallery/answered", answer),
-        ProducedFile::new("gallery/produced", "计划表对比.pdf").press(GO),
+        ProducedFile::new("gallery/produced", "计划表对比.pdf").size("48 KB").press(GO),
+        ProducedFile::new("gallery/produced-gone", "旧计划.md").lines((0, 12)),
         AnswerFoot::new("gallery/foot", answer)
             .provider(Some(say("deepseek")))
             .agent(say("自动"))

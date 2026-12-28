@@ -153,13 +153,39 @@ fn a_turn_took_what_all_its_answers_took_and_is_told_by_the_last_of_them() {
     assert_eq!((first.agent.as_deref(), first.model), (Some("build"), Some(flash())));
     let all = TokenCount { input: 1_000, output: 20, cache_read: 1_000, ..TokenCount::default() };
     assert_eq!((first.tokens, all.kept()), (Some(all), Some(50)));
-    let second =
-        TurnFacts { time: Span::begun(at(20_000)), agent: Some(text("build")), model: Some(flash()), tokens: None };
+    let time = Span::begun(at(20_000));
+    let second = TurnFacts { time, agent: Some(text("build")), model: Some(flash()), ..TurnFacts::default() };
     assert_eq!(chat.turn_facts(&id(4)), second, "it goes on");
     assert_eq!(chat.turn_facts(&id(6)), TurnFacts::default());
     // From within a turn nobody knows when it was asked.
     let rest = chat.turn_facts(&id(2));
     assert_eq!((rest.time.began, rest.tokens), (None, took(100, 1_000)));
+}
+
+/// The files of a turn are those its calls say they made, call by call; those of a stranger are none.
+#[test]
+fn a_turn_tells_the_files_its_calls_made_in_their_order() {
+    let made = |origin, files: &[&str]| {
+        let files = files.iter().map(|file| text(file)).collect();
+        call(origin, ToolCallStatus::Completed, CallFacts { made: Some(Box::new(files)), ..CallFacts::default() })
+    };
+    let answers = [
+        (MessageRole::User, Vec::new()),
+        (MessageRole::Assistant, vec![made(ToolOrigin::Builtin, &["a.md", "b.md"]), made(ToolOrigin::Mcp, &["x.md"])]),
+        (MessageRole::Assistant, vec![made(ToolOrigin::Builtin, &["c.md"])]),
+        (MessageRole::User, Vec::new()),
+        (MessageRole::Assistant, vec![made(ToolOrigin::Builtin, &["d.md"])]),
+    ];
+    let id = |number: usize| mid(&format!("msg_{number}"));
+    let messages = answers.into_iter().enumerate().map(|(number, (role, parts))| {
+        let part = |(at, payload)| HistoryPart { id: pid(&format!("prt_{number}_{at}")), payload };
+        let stored = stored(MessageFacts::default(), parts.into_iter().enumerate().map(part).collect());
+        HistoryMessage { id: id(number), role, ..stored }
+    });
+    let mut chat = timeline();
+    read(&mut chat, 1, messages.collect(), HistoryExecution::Idle);
+    assert_eq!(chat.turn_facts(&id(0)).made, ["a.md", "b.md", "c.md"]);
+    assert_eq!(chat.turn_facts(&id(3)).made, ["d.md"]);
 }
 
 fn text(text: &str) -> String {
@@ -201,10 +227,11 @@ fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPay
 fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when() {
     let said = CallFacts {
         time: span(1_000, 13_000),
-        purpose: Some(String::from("列出文件 token=abc123")),
+        purpose: Some("列出文件 token=abc123".into()),
         error: Some(crate::tool_result::error("no such file\nsk-0123456789")),
         cause: Some(Box::new(FailureCause::BrokeOff)),
         result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
+        made: Some(Box::new(vec![String::from("a.txt")])),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
                 model: codepuppy_contracts::models::EngineModelRef {
@@ -241,7 +268,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         ("ls", span(1_000, 13_000)),
         "a call that failed is still about something"
     );
-    assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
+    assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}").into()));
     assert_eq!(facts.error, Some(format!("no such file\nsk-{REDACTED}").as_str().into()));
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!(facts.subagent, said.subagent);

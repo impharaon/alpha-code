@@ -35,6 +35,8 @@ pub struct ReviewFile {
     pub deletions: u32,
     /// The digest of its patch: another one says that the file changed again.
     pub patch: Sha256Digest,
+    /// How large it is now, in bytes; `None` when it is not there, or not below the open folder.
+    pub size: Option<u64>,
     pub body: ReviewBody,
 }
 
@@ -79,7 +81,7 @@ impl ReviewFile {
         };
         let path = if outside { way_out(prefix, &path) } else { name.clone() };
         let (digest, body) = (sha256(patch.as_bytes()), body_of(&patch));
-        ReviewFile { path, name, outside, kind, additions, deletions, patch: digest, body }
+        ReviewFile { path, name, outside, kind, additions, deletions, patch: digest, size: None, body }
     }
 
     /// How many blocks of changed lines there are.

@@ -540,8 +540,14 @@ fn what_a_turn_ended_with_is_said_with_its_way_on() {
     let empty = empty.way("test/again", text("修改后再试"), "sample.again");
     let kept = Markdown::new("test/kept", "计划表在 `src/billing`");
     let compacted = CompactionNote::new("test/compacted", text("上下文已压缩"), text("保留要点"), Some(kept));
-    let file = ProducedFile::new("test/file", "对比.pdf").press("sample.open");
-    let mut rt = window(nodes![failed, empty, compacted, file]);
+    let file =
+        ProducedFile::new("test/file", "对比.pdf").label("打开 docs/对比.pdf").size("48 KB").press("sample.open");
+    let gone = ProducedFile::new("test/gone", "旧.md").lines((0, 12));
+    let mut rt = window(nodes![failed, empty, compacted, file, gone]);
+    assert_eq!(read(&rt, "test/file").label(), Some("打开 docs/对比.pdf"));
+    for words in ["对比.pdf", "48 KB", "旧.md", "−12"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
     assert_eq!(read(&rt, "test/failed").role(), A11yRole::Alert);
     assert_eq!(read(&rt, "test/empty").role(), A11yRole::Status);
     assert_eq!(read(&rt, "test/compacted").is_expanded(), Some(false));

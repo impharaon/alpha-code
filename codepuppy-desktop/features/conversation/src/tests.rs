@@ -976,6 +976,22 @@ fn the_numbers_of_a_chart_and_a_table_are_saved_from_the_answer_they_are_in() {
     assert_eq!(saved("block1:export"), table("甲\r\n乙"));
 }
 
+/// The menu on a picture sends its place among those of the answer that are loaded. Another answer may stand there by
+/// then.
+#[test]
+fn a_picture_is_saved_from_the_answer_it_is_in() {
+    let words = "![猫](https://a.cn/cat.png) ![明文](http://a.cn/plain.png)\n\n![狗](https://a.cn/dog.png)";
+    let props = chat(vec![asked("msg_1", "找两张图"), said("aside", "好的。"), said("answer", words)]);
+    let pressed = |number: usize| choose(PICTURES, turns::mark(&PartId::new("answer").unwrap()) + number);
+    let wants = |props: &ViewProps| [0, 1, 2].map(|number| intent_action(props, pressed(number)));
+    let saved = |address: &str| Some(FeatureAction::SavePicture(text(address)));
+    assert_eq!(wants(&props), [saved("https://a.cn/cat.png"), saved("https://a.cn/dog.png"), None]);
+    assert_eq!(wants(&chat(vec![asked("msg_9", "别的"), said("other", words)])), [None, None, None]);
+    // The page says of all its pictures where a press on them goes.
+    let row = &props.timeline[2];
+    assert_eq!(turns::written(row, words).pictures, Some(PICTURES));
+}
+
 #[test]
 fn a_call_that_folds_by_the_settings_is_opened_and_closed_by_the_page() {
     let folds = |part: &str, expanded| {

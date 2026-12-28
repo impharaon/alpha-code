@@ -1,10 +1,13 @@
 //! What an answer shows beside its words. Its blocks can be open by themselves in the preview: the history of a pane
 //! names them, and their text is kept here, so that one is there again whatever became of the chat it is from. Its
-//! numbers are saved as files.
+//! numbers and pictures are saved as files.
 
 use std::rc::Rc;
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::picture_name;
+use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
 use codepuppy_ui::components::drawings::Drawings;
 use codepuppy_ui::components::markdown_table;
 use codepuppy_ui::{I18nCatalog, Message};
@@ -42,6 +45,20 @@ impl HostCore {
         Ok(())
     }
 
+    /// Has the system ask where the file of the picture at `address` goes.
+    pub(in crate::application) fn save_answer_picture(
+        &mut self,
+        window: WindowId,
+        address: String,
+    ) -> Result<(), HostError> {
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        let file = self.workspace.drawings().and_then(|desk| desk.kept(&address));
+        let otherwise = I18nCatalog::new(locale).text(Message::AnswerPicture).to_owned();
+        let name = picture_name(&address, file.as_deref(), &otherwise);
+        self.windows.ask_system(window, SystemAsk::SavePicture { name, address });
+        Ok(())
+    }
+
     /// Opens a block of an answer by itself in the preview of `window`: `source`, with the words `info` after its
     /// fence. One that is open stays where it is.
     pub(in crate::application) fn open_answer_block(
@@ -76,5 +93,29 @@ impl DesktopHost {
     pub(crate) fn drawings(&self, window: WindowId) -> Option<Rc<dyn Drawings>> {
         let desk = self.core.borrow().workspace.drawings().cloned()?;
         Some(Rc::new(WindowDrawings { desk, window }))
+    }
+
+    /// The user said where the picture at `address` goes, in a dialog of `window`. The file is the one that came, whether
+    /// it could be shown or not.
+    pub(crate) fn save_picture(&self, window: WindowId, place: PathBuf, address: String) {
+        let place = CopyPlace::chosen_now(place);
+        let (store, desk) = {
+            let core = self.core.borrow();
+            (core.cloud.file_store(), core.workspace.drawings().cloned())
+        };
+        let save = move || -> Settle<WorkspaceScope> {
+            let file = desk.and_then(|desk| desk.file(&address)).ok_or(Message::AnswerPictureNotLoaded);
+            let saved = file.and_then(|file| {
+                save_bytes_with(&file, &place, Some(store.as_ref())).map_err(|failure| match failure {
+                    SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
+                    _ => Message::AnswerPictureNotSaved,
+                })
+            });
+            Box::new(move |_, _, _| saved.err().map(HostError::OperationRefused))
+        };
+        // The user has the file whoever is signed in by then.
+        let save = Job::on(LaneName::Folder, save).asked_in(window).within(&[]);
+        let queued = self.core.borrow_mut().submit(save);
+        self.record_intent_result(window, queued.map_err(HostError::from));
     }
 }

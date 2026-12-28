@@ -13,8 +13,8 @@ use crate::comments::cards;
 use crate::composer::{look, name};
 use crate::steps::{self, Course};
 use crate::{
-    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView, TABLES,
-    TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
+    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, PICTURES, SendingView,
+    TABLES, TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -296,11 +296,11 @@ fn turn(
     Stack::column(key).gap(16).children(nodes).into()
 }
 
-/// `text` as it is written in `row`. Its links, the blocks that open by themselves and the tables that are kept as
-/// a file arrive with the number of the part.
+/// `text` as it is written in `row`. Its links, the blocks that open by themselves, and the tables and pictures that
+/// are kept as a file arrive with the number of the part.
 pub(crate) fn written(row: &TimelineRowView, text: &str) -> Markdown {
     let written = Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part));
-    written.opens(FIGURES).export(TABLES)
+    written.opens(FIGURES).export(TABLES).pictures(PICTURES)
 }
 
 fn compacted(row: &TimelineRowView, summary: &str) -> Node {

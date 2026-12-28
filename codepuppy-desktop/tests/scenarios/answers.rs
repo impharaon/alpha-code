@@ -1,7 +1,8 @@
 //! Scenario (§6.10, INT-codepuppy-native-upgrade): what an answer draws, from the page a user has, in real windows of
 //! the Production desktop over an engine that speaks its own HTTP protocol. The numbers of a chart and a table are in
 //! the file the user names. A formula and a diagram are drawn where their source stood, without anybody touching the
-//! window. A drawing is made larger, copied as it was written, and opened by itself.
+//! window. A drawing is made larger, copied as it was written, and opened by itself. A picture is loaded from where the
+//! answer says it is, and copied and saved from the menu on it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -283,6 +284,85 @@ fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
     host.close_window(closed);
     assert_eq!(desk.news(closed, ""), 0);
     drop(dark);
+    world.nothing_left_this_computer();
+}
+
+/// What stands on the page for the picture with these words.
+fn picture(rt: &Runtime<WindowShell>, words: &str) -> Option<ElementInfo> {
+    rt.elements().into_iter().find(|info| info.role == "img" && info.label.as_deref() == Some(words))
+}
+
+/// Picks `entry` from the menu of a right click on the picture with these words. Returns what saving and copying it is
+/// called there.
+fn picks(rt: &mut Runtime<WindowShell>, words: &str, entry: &str) -> [Option<String>; 2] {
+    let [left, top, width, height] = picture(rt, words).expect("the picture").rect;
+    let (x, y) = (left + width / 2.0, top + height / 2.0);
+    rt.pointer_move(x, y);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    refresh(rt);
+    let menu = rt.popup_menu().expect("a menu");
+    let titles = ["save", "copy"].map(|entry| menu.find(entry).map(|item| item.title().to_owned()));
+    rt.resolve_popup(Some(entry)).expect("the entry");
+    refresh(rt);
+    titles
+}
+
+/// The pictures come over the network of the Production assembly, from a server on this computer.
+#[test]
+fn a_picture_is_shown_copied_and_saved_as_it_came_and_one_that_does_not_come_says_so() {
+    const PLACE: &str = "https://codepuppy.cn/catalog/pictures";
+    let world = World::new("answers-pictures");
+    let file = include_bytes!("../../crates/codepuppy-preview/samples/pillow-rgb.png");
+    world.platform.state().catalog.insert("pictures/a%20cat.png".to_owned(), file.to_vec());
+    let host = world.start();
+    let mut rt = window(&host, false);
+    let words = format!(
+        "Look:\n\n![A cat]({PLACE}/a%20cat.png)\n\n![Gone]({PLACE}/gone.png) ![Plain](http://plain.example.com/a.png)"
+    );
+    answered(&world, &mut rt, &words);
+    by_itself(&mut rt, "the picture", |rt| picture(rt, "A cat").is_some());
+    assert_eq!(picture(&rt, "A cat").unwrap().rect[2..], [40.0, 24.0], "a point for each pixel");
+    by_itself(&mut rt, "the words of the others", |rt| {
+        ["Gone", "Plain"].iter().all(|words| picture(rt, words).is_some())
+    });
+
+    // Its file goes where the user says, letter for letter, and is called as it is there.
+    let [save, copy] = ["Save Image As…", "Copy Image"].map(|title| Some(title.to_owned()));
+    assert_eq!(picks(&mut rt, "A cat", "save"), [save.clone(), copy]);
+    assert_eq!(rt.file_dialog().unwrap().1.file_name.as_deref(), Some("a cat.png"));
+    save_to(&mut rt, None);
+    assert!(rt.file_dialog().is_none() && error(&rt).is_none());
+    picks(&mut rt, "A cat", "save");
+    save_to(&mut rt, Some(&world.folder.path.join("no such folder/cat.png")));
+    let refused = |message: Message| Some(HostError::OperationRefused(message));
+    until(&mut rt, "the refusal", |rt| error(rt) == refused(Message::AnswerPictureNotSaved));
+    let kept = world.folder.path.join("cat.png");
+    picks(&mut rt, "A cat", "save");
+    save_to(&mut rt, Some(&kept));
+    until(&mut rt, "the file", |_| fs::read(&kept).is_ok_and(|there| there == file));
+    assert_eq!(error(&rt), None);
+
+    // The picture itself is on the clipboard, whatever its file is.
+    picks(&mut rt, "A cat", "copy");
+    let mut asked = rt.take_copy_request().expect("something is copied");
+    asked.encode_image().unwrap();
+    assert_eq!(asked.content().image().expect("a picture").size(), (40, 24));
+
+    // One that did not come is asked for once more when it is saved, and says that it is not there.
+    assert_eq!(picks(&mut rt, "Gone", "save"), [save, None]);
+    let gone = world.folder.path.join("gone.png");
+    save_to(&mut rt, Some(&gone));
+    until(&mut rt, "the refusal", |rt| error(rt) == refused(Message::AnswerPictureNotLoaded));
+    assert!(!gone.exists());
+
+    // Nobody learns who looks at it.
+    let asked = world.platform.state().asked.clone();
+    let asked: Vec<_> = asked.iter().filter(|(line, _)| line.contains("/pictures/")).collect();
+    let cat = (String::from("GET /catalog/pictures/a%20cat.png"), None);
+    assert_eq!(asked.iter().filter(|asked| ***asked == cat).count(), 1, "{asked:?}");
+    assert!(asked.iter().all(|(_, whose)| whose.is_none()), "{asked:?}");
+    // What is not read in secret is not asked for at all.
     world.nothing_left_this_computer();
 }
 

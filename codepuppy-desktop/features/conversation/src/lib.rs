@@ -27,7 +27,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Text, markdown_block, markdown_link,
+    OfferLook, Text, markdown_block, markdown_link, markdown_pictures,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
@@ -64,9 +64,10 @@ const LATEST_COMMAND: &str = "conversation.latest";
 const EDIT: &str = "conversation/edit";
 const STEPS: &str = "conversation/steps";
 const LINKS: &str = "conversation/links";
-/// The blocks of an answer that open by themselves, and those whose numbers are kept as a file.
+/// The blocks of an answer that open by themselves, those whose numbers are kept as a file, and its pictures.
 const FIGURES: &str = "conversation/figures";
 const TABLES: &str = "conversation/tables";
+const PICTURES: &str = "conversation/pictures";
 const FILES: &str = "conversation/files";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
@@ -833,6 +834,8 @@ pub enum FeatureAction {
         text: String,
         number: usize,
     },
+    /// Keep the picture of an answer as a file: where the answer says it is.
+    SavePicture(String),
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -910,6 +913,7 @@ impl FeatureAction {
             | Self::OpenPreview(_)
             | Self::OpenBlock { .. }
             | Self::SaveTable { .. }
+            | Self::SavePicture(_)
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
             | Self::ToggleContext
@@ -1198,20 +1202,19 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES), index } => {
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
                 TimelineItemView::AssistantText { text, .. } => text,
                 TimelineItemView::CompactionSummary { summary } => summary,
                 _ => return None,
             };
-            if listbox == LINKS {
-                return markdown_link(text, number).map(FeatureAction::OpenLink);
+            match listbox {
+                LINKS => markdown_link(text, number).map(FeatureAction::OpenLink),
+                TABLES => Some(FeatureAction::SaveTable { text: text.clone(), number }),
+                PICTURES => markdown_pictures(text).into_iter().nth(number).map(FeatureAction::SavePicture),
+                _ => markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source }),
             }
-            if listbox == TABLES {
-                return Some(FeatureAction::SaveTable { text: text.clone(), number });
-            }
-            markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
         UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),

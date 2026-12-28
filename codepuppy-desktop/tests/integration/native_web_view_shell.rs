@@ -1,6 +1,6 @@
 //! The wallet, an HTML preview and a document in real windows of the application: from the button or the file to a
 //! page the system draws in the place the layout has for it, and back to nothing. And an answer, whose formula and
-//! diagram a page off the screen draws.
+//! diagram a page off the screen draws and whose picture is loaded.
 //!
 //! The Production composition runs here with the servers of [`entrypoints`], and Rune runs a window that
 //! opens without taking the keyboard. What is on the screen is asked of the page itself: the wallet
@@ -566,11 +566,14 @@ thread_local! {
     static CHAT: RefCell<Option<Runtime<WindowShell>>> = const { RefCell::new(None) };
 }
 
-/// The assistant answers with a formula and a diagram. The application finds the libraries in its package and has
-/// a page of the system draw both, off the screen, and the answer has the pictures where their source stood.
+/// The assistant answers with a formula, a diagram and a picture. The application finds the libraries in its package
+/// and has a page of the system draw the first two, off the screen, and the answer has all of them where their source
+/// stood.
 fn draws_an_answer() {
+    const CAT: &[u8] = include_bytes!("../../crates/codepuppy-preview/samples/pillow-rgb.png");
     package_page("drawing-page", &drawing_page::drawing_libraries());
     let world = World::new("web-view-answer");
+    world.platform.state().catalog.insert("pictures/cat.png".to_owned(), CAT.to_vec());
     let host = world.start();
     let shell = host.open_window(Surface::Account);
     let mut chat = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
@@ -582,14 +585,18 @@ fn draws_an_answer() {
     let window = Window(app.handle());
     run_while(app, move || {
         let formula = r"\dfrac{1}{\dfrac{2}{\dfrac{3}{x}}}";
-        world.engine.say(&session, &format!("It is ${formula}$.\n\n```mermaid\nflowchart TD\n  A --> B\n```"));
+        let diagram = "```mermaid\nflowchart TD\n  A --> B\n```";
+        let picture = "![A cat](https://codepuppy.cn/catalog/pictures/cat.png)";
+        world.engine.say(&session, &format!("It is ${formula}$.\n\n{diagram}\n\n{picture}"));
         world.engine.end_turn(&session);
         let is_drawn = |chat: &Runtime<WindowShell>| {
             let of = |is_it: &dyn Fn(&ElementInfo) -> bool| chat.elements().into_iter().find(|info| is_it(info));
             let line = of(&|info| info.text.as_ref().is_some_and(|text| text.starts_with("It is $")));
-            let diagram = of(&|info| info.role == "img" && info.label.as_deref() == Some("Diagram"));
-            // Their source is one line, and higher than it is wide.
-            line.is_some_and(|line| line.rect[3] > 50.0) && diagram.is_some_and(|info| info.rect[3] > info.rect[2])
+            let named = |name: &str| of(&|info| info.role == "img" && info.label.as_deref() == Some(name));
+            // The first is one line as long as it is its source, and the diagram is higher than it is wide.
+            line.is_some_and(|line| line.rect[3] > 50.0)
+                && named("Diagram").is_some_and(|info| info.rect[3] > info.rect[2])
+                && named("A cat").is_some_and(|info| info.rect[2..] == [40.0, 24.0])
         };
         // The window is none of the application's, which wakes only its own. Returns what is there instead.
         let draw = move |chat: &mut Option<Runtime<WindowShell>>| {
@@ -601,7 +608,7 @@ fn draws_an_answer() {
         };
         let end = Instant::now() + PATIENCE;
         while let Some(instead) = window.ask(move |_| CHAT.with_borrow_mut(draw)) {
-            assert!(Instant::now() < end, "both are pictures: {instead:?}");
+            assert!(Instant::now() < end, "all three are pictures: {instead:?}");
             thread::sleep(Duration::from_millis(15));
         }
         std::process::exit(0);

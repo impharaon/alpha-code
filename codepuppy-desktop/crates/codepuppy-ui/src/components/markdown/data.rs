@@ -8,7 +8,7 @@ use super::reason::Reason;
 use crate::components::table::{DataCell, DataColumn, DataTable, SortBy, order_of};
 use crate::components::{IconButton, Node};
 use crate::csv::{CsvField, csv_file};
-use crate::i18n::{Message, grouped_digits};
+use crate::i18n::{Message, rounded};
 use crate::icons::IconName;
 use crate::render::UiIntent;
 
@@ -130,7 +130,7 @@ impl Cell {
         let cell = match self {
             Self::Empty => DataCell::default(),
             Self::Is(is) => DataCell::new(if *is { Message::CommonYes } else { Message::CommonNo }),
-            Self::Number(number) => DataCell::new(shown(*number)),
+            Self::Number(number) => DataCell::new(rounded(*number, 3)),
             // A cell is one line: what parts words in it is one space.
             Self::Words(words) => {
                 let words: Vec<_> = words.split([' ', '\t', '\r', '\n']).filter(|word| !word.is_empty()).collect();
@@ -157,31 +157,6 @@ impl Cell {
             Self::Words(words) => CsvField::Words(words.clone()),
         }
     }
-}
-
-/// A number as it is read: a comma between thousands, and three places after the point at most.
-fn shown(number: f64) -> String {
-    let sign = if number.is_sign_negative() { "-" } else { "" };
-    if number.is_infinite() {
-        return format!("{sign}∞");
-    }
-    let digits = number.abs().to_string();
-    let (whole, places) = digits.split_once('.').unwrap_or((&digits, ""));
-    let mut digits: Vec<u8> = whole.bytes().chain(places.bytes().chain(std::iter::repeat(b'0')).take(3)).collect();
-    if places.as_bytes().get(3).is_some_and(|next| *next >= b'5') {
-        // One more in the last place, and in those before it where that was a nine.
-        let nines = digits.iter().rev().take_while(|digit| **digit == b'9').count();
-        let end = digits.len();
-        digits[end - nines..].fill(b'0');
-        match (end - nines).checked_sub(1) {
-            Some(last) => digits[last] += 1,
-            None => digits.insert(0, b'1'),
-        }
-    }
-    let digits = String::from_utf8_lossy(&digits);
-    let (whole, places) = digits.split_at(digits.len() - 3);
-    let places = places.trim_end_matches('0');
-    format!("{sign}{}{}{places}", grouped_digits(whole), if places.is_empty() { "" } else { "." })
 }
 
 #[cfg(test)]
@@ -240,7 +215,7 @@ mod tests {
             (-0.0004, "-0"),
             (f64::NEG_INFINITY, "-∞"),
         ] {
-            assert_eq!(shown(number), words, "{number}");
+            assert_eq!(rounded(number, 3), words, "{number}");
         }
     }
 

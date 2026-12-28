@@ -69,11 +69,6 @@ impl Block {
         is_figure.then_some((language, code))
     }
 
-    /// The source of a table written as data.
-    pub fn data(&self) -> Option<&str> {
-        self.figure().filter(|(language, _)| language.eq_ignore_ascii_case("datatable")).map(|(_, source)| source)
-    }
-
     /// Code whose end is not there yet.
     pub fn is_open(&self) -> bool {
         matches!(self, Block::Code { is_open: true, .. } | Block::Callout { is_open: true, .. })

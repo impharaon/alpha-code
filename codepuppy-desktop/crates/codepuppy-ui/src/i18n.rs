@@ -3593,6 +3593,43 @@ messages! {
         zh: "rows[{index}].{name} 只能是文字、数字、布尔或 null",
         en: "rows[{index}].{name} must be words, a number, true, false or null"
     }
+    AnswerChart = "answer.chart" { zh: "图表", en: "Chart" }
+    AnswerChartItem = "answer.chart.item" { zh: "项目", en: "Item" }
+    AnswerChartSave = "answer.chart.save" { zh: "下载数据", en: "Download the data" }
+    AnswerChartMore = "answer.chart.more" { zh: "比上一个点高 {}", en: "{} more than the point before" }
+    AnswerChartLess = "answer.chart.less" { zh: "比上一个点低 {}", en: "{} less than the point before" }
+    AnswerChartBroken = "answer.chart.broken" { zh: "图表无法显示", en: "The chart cannot be shown" }
+    AnswerChartNotMap = "answer.chart.not-map" { zh: "图表定义必须是对象", en: "The chart must be an object" }
+    AnswerChartType = "answer.chart.type" {
+        zh: "type 必须是 bar / line / area / donut 之一",
+        en: "type must be one of bar / line / area / donut"
+    }
+    AnswerChartTitle = "answer.chart.title" { zh: "title 必须是文字", en: "title must be text" }
+    AnswerChartUnit = "answer.chart.unit" { zh: "unit 必须是文字", en: "unit must be text" }
+    AnswerChartMax = "answer.chart.max" { zh: "max 必须是正数", en: "max must be a number above zero" }
+    AnswerChartLabels = "answer.chart.labels" {
+        zh: "labels 必须是非空的文字列表",
+        en: "labels must be a list of texts with one at least"
+    }
+    AnswerChartSeries = "answer.chart.series" {
+        zh: "series 至少要有一组数据",
+        en: "series needs one row of numbers at least"
+    }
+    AnswerChartSeriesNeeds = "answer.chart.series-needs" {
+        zh: "series[{index}] 需要 name(文字)与 values(数字列表)",
+        en: "series[{index}] needs name (text) and values (a list of numbers)"
+    }
+    AnswerChartSeriesCount = "answer.chart.series-count" {
+        zh: "series[{index}] 有 {count} 个值,labels 有 {name} 个",
+        en: "series[{index}] has {count} values, labels has {name}"
+    }
+    AnswerChartValue = "answer.chart.value" {
+        zh: "series[{index}].values 里有不是有限数字的值",
+        en: "A value in series[{index}].values is no finite number"
+    }
+    AnswerChartDonut = "answer.chart.donut" { zh: "donut 的值不能为负", en: "No value of a donut can be negative" }
+    AnswerCopySource = "answer.copy-source" { zh: "复制源码", en: "Copy the source" }
+    AnswerActualSize = "answer.actual-size" { zh: "恢复原始大小", en: "Back to the actual size" }
     AnswerNoteBroken = "answer.note.broken" { zh: "提示无法显示", en: "The note cannot be shown" }
     AnswerNoteKind = "answer.note.kind" {
         zh: "提示类型「{name}」不受支持,可用:info / success / warning / error",
@@ -3759,6 +3796,32 @@ pub(crate) fn grouped_digits(digits: &str) -> String {
         shown.push(digit);
     }
     shown
+}
+
+/// `number` as it is read: a comma between thousands, and `places` after the point at most.
+pub(crate) fn rounded(number: f64, places: usize) -> String {
+    let sign = if number.is_sign_negative() { "-" } else { "" };
+    if number.is_infinite() {
+        return format!("{sign}∞");
+    }
+    let digits = number.abs().to_string();
+    let (whole, part) = digits.split_once('.').unwrap_or((&digits, ""));
+    let part_bytes = part.bytes().chain(std::iter::repeat(b'0')).take(places);
+    let mut digits: Vec<u8> = whole.bytes().chain(part_bytes).collect();
+    if part.as_bytes().get(places).is_some_and(|next| *next >= b'5') {
+        // One more in the last place, and in those before it where that was a nine.
+        let nines = digits.iter().rev().take_while(|digit| **digit == b'9').count();
+        let end = digits.len();
+        digits[end - nines..].fill(b'0');
+        match (end - nines).checked_sub(1) {
+            Some(last) => digits[last] += 1,
+            None => digits.insert(0, b'1'),
+        }
+    }
+    let digits = String::from_utf8_lossy(&digits);
+    let (whole, part) = digits.split_at(digits.len() - places);
+    let part = part.trim_end_matches('0');
+    format!("{sign}{}{}{part}", grouped_digits(whole), if part.is_empty() { "" } else { "." })
 }
 
 /// `fen` in yuan: `¥1,234.50`.

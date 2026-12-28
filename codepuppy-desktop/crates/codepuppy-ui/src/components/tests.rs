@@ -10,6 +10,7 @@ use crate::theme::{DesktopTheme, PINGFANG, Palette, ThemeChoice};
 use crate::{IconName, NativeSlots, RenderContext, WindowParts, render_node_in};
 
 mod changes;
+mod charts;
 mod chat;
 mod clock;
 mod code;

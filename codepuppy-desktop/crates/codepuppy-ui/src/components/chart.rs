@@ -6,13 +6,15 @@ use super::draw::{Draw, rest, wrapping_row};
 use super::layout::{TextSize, Weight};
 use super::status::series;
 use super::{ChoiceLabel, Fact, NodeKey, Part, Role, Width};
-use crate::i18n::{grouped, yuan};
+use crate::i18n::{rounded, yuan};
 use crate::theme::Swatch;
 
 /// The width the measures of a chart are made for. It is drawn as wide as its place, with all in proportion.
-const DESIGN_WIDTH: f32 = 600.0;
+pub(super) const DESIGN_WIDTH: f32 = 600.0;
+/// How high it is there, unless it is told otherwise.
+pub(super) const DESIGN_HEIGHT: u16 = 220;
 const AXIS_TEXT: f32 = 10.5;
-const LABEL_TEXT: f32 = 11.0;
+pub(super) const LABEL_TEXT: f32 = 11.0;
 
 /// What part of each bar of a [`BarChart`] is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +44,7 @@ impl BarChart {
         bars: impl IntoIterator<Item = T>,
     ) -> BarChart {
         let bars = bars.into_iter().map(Into::into).collect();
-        BarChart { key: key.into(), label: label.into(), bars, series: Vec::new(), height: 220, total: None }
+        BarChart { key: key.into(), label: label.into(), bars, series: Vec::new(), height: DESIGN_HEIGHT, total: None }
     }
 
     with! {
@@ -103,32 +105,35 @@ impl BarChart {
     }
 }
 
-/// The steps of the axis of a chart from nothing up to `most`: round numbers, four or so of them.
-fn steps(most: f64) -> Vec<f64> {
-    let most = if most > 0.0 { most } else { 1.0 };
-    let rough = most / 4.0;
+/// The steps of the axis of a chart from `least` to `most`: round numbers, four or so of them, and nought among
+/// them.
+pub(super) fn steps(least: f64, most: f64) -> Vec<f64> {
+    // Of numbers near the edges of what there is no step could be told any more.
+    let (least, most) = (least.clamp(-1e300, 0.0), most.clamp(0.0, 1e300));
+    let most = if most - least > 1e-300 { most } else { 1.0 };
+    let rough = (most - least) / 4.0;
     let power = 10_f64.powi(rough.log10().floor() as i32);
     let step = [1.0, 2.0, 2.5, 5.0].map(|times| times * power).into_iter().find(|step| *step >= rough * (1.0 - 1e-9));
     let step = step.unwrap_or(10.0 * power);
-    let count = (most / step - 1e-9).ceil().max(1.0) as u32;
-    (0..=count).map(|at| f64::from(at) * step).collect()
+    let (first, last) = ((least / step + 1e-9).floor() as i32, (most / step - 1e-9).ceil() as i32);
+    (first..=last.max(first + 1)).map(|at| f64::from(at) * step).collect()
+}
+
+/// `amount` as a chart reads it out: two places after the point, and below one the first three digits that say
+/// something.
+pub(super) fn read_amount(amount: f64) -> String {
+    let size = amount.abs();
+    let places = if size > 0.0 && size < 1.0 { (2.0 - size.log10().floor()) as usize } else { 2 };
+    rounded(amount, places)
 }
 
 /// `amount` for a place with little room: 「1.25 万」, 「0.05」.
-fn compact(amount: f64) -> String {
-    let (amount, unit) = match amount {
-        amount if amount >= 1e8 => (amount / 1e8, " 亿"),
-        amount if amount >= 1e4 => (amount / 1e4, " 万"),
-        amount => (amount, ""),
-    };
-    // Below one the first three digits that say something, else two after the point.
-    let places = if amount > 0.0 && amount < 1.0 { (2.0 - amount.log10().floor()) as usize } else { 2 };
-    let shown = format!("{amount:.places$}");
-    let shown = shown.trim_end_matches('0').trim_end_matches('.');
-    let (whole, part) = shown.split_once('.').unwrap_or((shown, ""));
-    let whole = whole.parse().map_or_else(|_| whole.to_owned(), grouped);
-    let point = if part.is_empty() { "" } else { "." };
-    format!("{whole}{point}{part}{unit}")
+pub(super) fn compact(amount: f64) -> String {
+    match amount.abs() {
+        size if size >= 1e8 => format!("{} 亿", rounded(amount / 1e8, 2)),
+        size if size >= 1e4 => format!("{} 万", rounded(amount / 1e4, 2)),
+        _ => read_amount(amount),
+    }
 }
 
 /// About how wide `words` are in ems: a Chinese character is one, any other letter 0.6.
@@ -138,7 +143,7 @@ fn ems(words: &str) -> f32 {
 }
 
 /// Which end of words a place of a chart gives.
-enum Anchor {
+pub(super) enum Anchor {
     /// They end here.
     End(f32),
     /// Their middle is here.
@@ -146,7 +151,7 @@ enum Anchor {
 }
 
 /// The words of a chart that stand on the line `baseline`.
-fn placed(words: String, style: TextStyle, ink: Swatch, anchor: Anchor, baseline: f32) -> El {
+pub(super) fn placed(words: String, style: TextStyle, ink: Swatch, anchor: Anchor, baseline: f32) -> El {
     /// Wider than any words of a chart.
     const ROOM: f32 = 400.0;
     // The middle of a line is a little over a third of an em above the line its letters stand on.
@@ -162,6 +167,68 @@ fn placed(words: String, style: TextStyle, ink: Swatch, anchor: Anchor, baseline
         Anchor::Middle(_) => place.justify_center(),
     };
     place.child(words)
+}
+
+/// Where everything in a chart stands, in the measures it is made for, and what is around its bars and lines.
+pub(super) struct Axes {
+    steps: Vec<f64>,
+    ticks: Vec<String>,
+    /// How many times as large it is drawn.
+    pub scale: f32,
+    /// The left end and the top of the place for the bars and lines.
+    pub left: f32,
+    pub over: f32,
+    pub width: f32,
+    pub height: f32,
+    /// How many names stand under it.
+    count: usize,
+}
+
+impl Axes {
+    /// `ticks` say what the lines of the grid at `steps` stand for, `count` names stand under them, and all of it
+    /// is `height` high.
+    pub fn new(steps: Vec<f64>, ticks: Vec<String>, count: usize, height: f32, scale: f32) -> Axes {
+        let gutter = ticks.iter().map(|tick| ems(tick) * AXIS_TEXT).fold(0.0, f32::max).ceil() + 14.0;
+        let left = gutter.min(DESIGN_WIDTH / 2.0);
+        let (width, height) = (DESIGN_WIDTH - left - 10.0, height.max(60.0) - 42.0);
+        Axes { steps, ticks, scale, left, over: 18.0, width, height, count }
+    }
+
+    /// How far down `amount` stands. What is beyond the axis stands at its end.
+    pub fn y(&self, amount: f64) -> f32 {
+        let ends = self.steps.first().zip(self.steps.last());
+        let share = ends.map(|(least, most)| (amount - least) / (most - least)).filter(|share| share.is_finite());
+        self.over + self.height * (1.0 - share.unwrap_or_default().clamp(0.0, 1.0) as f32)
+    }
+
+    /// The room for what stands over one name.
+    pub fn band(&self) -> f32 {
+        self.width / self.count.max(1) as f32
+    }
+
+    /// The middle of what stands over the name at `index`.
+    pub fn middle(&self, index: usize) -> f32 {
+        self.left + self.band() * (index as f32 + 0.5)
+    }
+
+    /// The grid, what its lines stand for, and the `names` under it.
+    pub fn drawn(&self, draw: &Draw<'_>, names: impl Iterator<Item = String>) -> Vec<El> {
+        let (palette, scale) = (draw.palette(), self.scale);
+        let font = |size: f32| draw.theme.typography.regular(size * scale);
+        let grid = self.steps.iter().zip(&self.ticks).flat_map(|(step, tick)| {
+            let y = self.y(*step);
+            let line = el().absolute(self.left * scale, y * scale - 0.5 * scale).size(self.width * scale, scale);
+            let at = Anchor::End((self.left - 8.0) * scale);
+            let tick = placed(tick.clone(), font(AXIS_TEXT), palette.text_muted, at, (y + 3.5) * scale);
+            [line.fill(palette.chart_grid.color()), tick]
+        });
+        let names = names.enumerate().map(|(index, name)| {
+            let at = Anchor::Middle(self.middle(index) * scale);
+            let under = (self.over + self.height + 18.0) * scale;
+            placed(name, font(LABEL_TEXT), palette.text_secondary, at, under)
+        });
+        grid.chain(names).collect()
+    }
 }
 
 impl Part for BarChart {
@@ -186,43 +253,21 @@ impl Part for BarChart {
             width if width > 0.0 => width / DESIGN_WIDTH,
             _ => 1.0,
         };
-        let font = |size: f32| draw.theme.typography.regular(size * scale);
         let sums: Vec<u64> = (0..self.bars.len()).map(|index| self.sum(index)).collect();
-        let steps = steps(sums.iter().max().map_or(0.0, |fen| *fen as f64 / 100.0));
-        let top = steps.last().copied().unwrap_or(1.0);
-        let ticks: Vec<String> = steps.iter().map(|step| format!("¥{}", compact(*step))).collect();
-        let gutter = ticks.iter().map(|tick| ems(tick) * AXIS_TEXT).fold(0.0, f32::max).ceil() + 14.0;
-        let (left, over, width, height) =
-            (gutter, 18.0, DESIGN_WIDTH - gutter - 10.0, f32::from(self.height).max(60.0) - 42.0);
-        let y = |amount: f64| over + height * (1.0 - (amount / top).clamp(0.0, 1.0) as f32);
-
-        let grid = steps.iter().zip(ticks).flat_map(|(step, tick)| {
-            let line = el().absolute(left * scale, y(*step) * scale - 0.5 * scale).size(width * scale, scale);
-            let line = line.fill(palette.chart_grid.color());
-            let tick = placed(
-                tick,
-                font(AXIS_TEXT),
-                palette.text_muted,
-                Anchor::End((left - 8.0) * scale),
-                (y(*step) + 3.5) * scale,
-            );
-            [line, tick]
-        });
-        let band = width / self.bars.len().max(1) as f32;
-        let middle = |index: usize| left + band * (index as f32 + 0.5);
-        let names = self.bars.iter().enumerate().map(|(index, bar)| {
-            let at = Anchor::Middle(middle(index) * scale);
-            placed(draw.say(bar), font(LABEL_TEXT), palette.text_secondary, at, (f32::from(self.height) - 6.0) * scale)
-        });
+        let steps = steps(0.0, sums.iter().max().map_or(0.0, |fen| *fen as f64 / 100.0));
+        let ticks = steps.iter().map(|step| format!("¥{}", compact(*step))).collect();
+        let axes = Axes::new(steps, ticks, self.bars.len(), f32::from(self.height), scale);
+        let (left, over, height, band) = (axes.left, axes.over, axes.height, axes.band());
+        let grid = axes.drawn(draw, self.bars.iter().map(|bar| draw.say(bar)));
 
         let pointed = draw.memory.pointed(&self.key);
         let bars = (0..self.bars.len()).map(|index| {
             let mut under = 0_u64;
             let parts = self.series.iter().enumerate().filter_map(|(at, part)| {
                 let fen = part.fen.get(index).copied().filter(|fen| *fen > 0)?;
-                let bottom = y(under as f64 / 100.0);
+                let bottom = axes.y(under as f64 / 100.0);
                 under = under.saturating_add(fen);
-                let top = y(under as f64 / 100.0);
+                let top = axes.y(under as f64 / 100.0);
                 let bar = el().absolute(band * 0.22 * scale, (top - over) * scale);
                 let bar = bar.size(band * 0.56 * scale, (bottom - top) * scale).radius(2.0 * scale);
                 Some(bar.fill(series(palette, at).color()))
@@ -240,13 +285,13 @@ impl Part for BarChart {
         });
         let bars: Vec<El> = bars.collect();
         let sum = pointed.filter(|index| *index < sums.len()).map(|index| {
-            let (sum, at) = (sums[index], Anchor::Middle(middle(index) * scale));
+            let (sum, at) = (sums[index], Anchor::Middle(axes.middle(index) * scale));
             let font = draw.theme.typography.strong(LABEL_TEXT * scale);
-            placed(yuan(sum), font, palette.text_primary, at, (y(sum as f64 / 100.0) - 6.0) * scale)
+            placed(yuan(sum), font, palette.text_primary, at, (axes.y(sum as f64 / 100.0) - 6.0) * scale)
         });
 
         let (memory, key) = (draw.memory.clone(), self.key.to_string());
-        let plot = el().w_full().h(f32::from(self.height) * scale).children(grid).children(names).children(bars);
+        let plot = el().w_full().h(f32::from(self.height) * scale).children(grid).children(bars);
         let plot = plot.children(sum).on_layout_any(move |[_, _, width, _], tx| {
             if !memory.measure(&key, width) {
                 tx.live_only();
@@ -326,20 +371,51 @@ mod tests {
 
     /// The axis and its words as the released client has them (`chart-geometry.test.ts`).
     #[test]
-    fn the_axis_goes_in_round_steps_over_the_highest_bar() {
-        for (most, ticks) in [
-            (0.0, "0 0.25 0.5 0.75 1"),
-            (4.03, "0 2 4 6"),
-            (3.0, "0 1 2 3"),
-            (100.0, "0 25 50 75 100"),
-            (0.01, "0 0.0025 0.005 0.0075 0.01"),
-            (123_456.0, "0 5 万 10 万 15 万"),
-            (1200.0, "0 500 1,000 1,500"),
+    fn the_axis_goes_in_round_steps_from_the_lowest_amount_to_the_highest() {
+        for (least, most, ticks) in [
+            (0.0, 0.0, "0 0.25 0.5 0.75 1"),
+            (0.0, 4.03, "0 2 4 6"),
+            (0.0, 3.0, "0 1 2 3"),
+            (0.0, 100.0, "0 25 50 75 100"),
+            (0.0, 0.001, "0 0.00025 0.0005 0.00075 0.001"),
+            (0.0, 0.01, "0 0.0025 0.005 0.0075 0.01"),
+            (0.0, 123_456.0, "0 5 万 10 万 15 万"),
+            (0.0, 1200.0, "0 500 1,000 1,500"),
+            (-5.0, 10.0, "-5 0 5 10"),
+            (-12.5, 0.0, "-15 -10 -5 0"),
+            (-3.0, -1.0, "-3 -2 -1 0"),
+            (-0.4, 0.9, "-0.5 0 0.5 1"),
+            (-2_500_000.0, 12_000_000.0, "-500 万 0 500 万 1,000 万 1,500 万"),
         ] {
-            assert_eq!(steps(most).into_iter().map(compact).collect::<Vec<_>>().join(" "), ticks, "{most}");
+            let steps = steps(least, most);
+            assert_eq!(steps.into_iter().map(compact).collect::<Vec<_>>().join(" "), ticks, "{least} to {most}");
         }
-        assert_eq!(compact(12_500.0), "1.25 万");
-        assert_eq!(compact(250_000_000.0), "2.5 亿");
+        // Numbers no chart has room for are still drawn as something.
+        for (least, most) in [(-f64::MAX, f64::MAX), (0.0, f64::MIN_POSITIVE)] {
+            let steps = steps(least, most);
+            let axes = Axes::new(steps.clone(), Vec::new(), 1, 220.0, 1.0);
+            assert!(steps.len() < 12 && axes.y(most).is_finite(), "{steps:?}");
+        }
+    }
+
+    /// `formatValue` and `compactNumber` of the released client.
+    #[test]
+    fn an_amount_is_read_out_with_the_digits_that_say_something() {
+        for (amount, read, short) in [
+            (0.0, "0", "0"),
+            (1200.0, "1,200", "1,200"),
+            (1234.567, "1,234.57", "1,234.57"),
+            (0.12345, "0.123", "0.123"),
+            (-0.00025, "-0.00025", "-0.00025"),
+            (0.9996, "1", "1"),
+            (12.005, "12.01", "12.01"),
+            (12_500.0, "12,500", "1.25 万"),
+            (-12_500.0, "-12,500", "-1.25 万"),
+            (2_345_000_000.0, "2,345,000,000", "23.45 亿"),
+            (99.999, "100", "100"),
+        ] {
+            assert_eq!([read_amount(amount), compact(amount)], [read, short], "{amount}");
+        }
     }
 
     #[test]

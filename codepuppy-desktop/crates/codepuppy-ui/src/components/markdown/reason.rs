@@ -3,12 +3,13 @@
 use super::json::Fault;
 use crate::i18n::{I18nCatalog, Message};
 
-/// A sentence, with the place and the name it speaks of.
+/// A sentence, with the place, the name and the count it speaks of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Reason {
     message: Message,
     index: usize,
     name: String,
+    count: usize,
 }
 
 impl Reason {
@@ -17,12 +18,17 @@ impl Reason {
     }
 
     pub fn at(message: Message, index: usize, name: &str) -> Reason {
-        Reason { message, index, name: name.to_owned() }
+        Reason { message, index, name: name.to_owned(), count: 0 }
+    }
+
+    pub fn counting(self, count: usize) -> Reason {
+        Reason { count, ..self }
     }
 
     pub fn said(&self, catalog: &I18nCatalog) -> String {
         // The name last: it may have braces of its own.
-        catalog.text(self.message).replace("{index}", &self.index.to_string()).replace("{name}", &self.name)
+        let said = catalog.text(self.message).replace("{index}", &self.index.to_string());
+        said.replace("{count}", &self.count.to_string()).replace("{name}", &self.name)
     }
 }
 

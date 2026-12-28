@@ -56,13 +56,17 @@ impl CloudCredentialPort for Credentials {
     }
 }
 
-/// The files being uploaded now.
+/// The files being uploaded now, and how much of which has left.
 #[derive(Default)]
-struct Files(Vec<Vec<u8>>);
+struct Files(Vec<Vec<u8>>, Arc<Mutex<Vec<(Sha256Digest, usize)>>>);
 
 impl UploadSourcePort for Files {
     fn file(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
         self.0.iter().find(|bytes| Sha256Digest::hash_bytes(bytes) == *digest).map(|bytes| Arc::from(bytes.as_slice()))
+    }
+
+    fn left(&self, digest: &Sha256Digest, bytes: usize) {
+        self.1.lock().unwrap().push((*digest, bytes));
     }
 }
 
@@ -377,7 +381,7 @@ fn until<'a>(rest: &'a [u8], delimiter: &str) -> (&'a [u8], &'a [u8]) {
 #[test]
 fn a_video_question_is_a_job_whose_clip_follows_its_envelope_and_manifest() {
     let server = TestServer::start(vec![Reply::json(202, r#"{"job_id":"job_v"}"#)]);
-    let files = Files(vec![CLIP.to_vec()]);
+    let files = Files(vec![CLIP.to_vec()], Arc::default());
     let (transport, credentials) =
         transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
     let request = video("req_video_1", CLIP);
@@ -490,7 +494,7 @@ impl codepuppy_cloud::CloudStoragePorts for NoFiles {
 #[test]
 fn an_archived_turn_is_a_text_field_with_its_attachments_behind_it() {
     let server = TestServer::start(vec![Reply::json(200, "{}"), Reply::json(400, r#"{"error":"turn_not_json"}"#)]);
-    let files = Files(vec![b"%PDF-1".to_vec()]);
+    let files = Files(vec![b"%PDF-1".to_vec()], Arc::default());
     let (transport, _) = transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, TOKEN);
     let request = archived_turn(serde_json::json!(["%PDF-1"]));
     assert_eq!(transport.send(&request).unwrap(), CloudAnswer::Body(b"{}".to_vec()));
@@ -509,6 +513,32 @@ fn an_archived_turn_is_a_text_field_with_its_attachments_behind_it() {
     assert_eq!(transport.send(&archived_turn(serde_json::json!([]))), Err(MutationFailure::definite(refused)));
 }
 
+/// Of the whole body that goes out only the clip counts for whoever waits: nothing of it has left with the envelope, and
+/// all of it before the end of the form.
+#[test]
+fn whoever_waits_for_a_clip_hears_how_much_of_the_clip_has_left() {
+    let server = TestServer::start(vec![Reply::json(202, r#"{"job_id":"job_v"}"#)]);
+    let clip = [CLIP, &vec![7; 300_000]].concat();
+    let left = Arc::<Mutex<Vec<_>>>::default();
+    let files = Files(vec![clip.clone()], Arc::clone(&left));
+    let (transport, _) =
+        transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
+    transport.send(&video("req_video_2", &clip)).unwrap();
+    let left = left.lock().unwrap();
+    assert!(left.iter().all(|(digest, _)| *digest == Sha256Digest::hash_bytes(&clip)));
+    let left: Vec<usize> = left.iter().map(|(_, bytes)| *bytes).collect();
+    assert!(left.len() > 2 && left.is_sorted() && left[0] < 64 * 1024, "{left:?}");
+    assert_eq!(left.last(), Some(&clip.len()));
+
+    let (envelope, watched) = (vec![0; 10], Some((Sha256Digest::hash_bytes(&clip), 10..13)));
+    let body = UploadBody { watched, ..UploadBody::of(envelope, String::new()) };
+    let heard = Arc::<Mutex<Vec<_>>>::default();
+    let sent = body.progress(Arc::new(Files(Vec::new(), Arc::clone(&heard)))).unwrap();
+    [0, 10, 11, 13, 20].into_iter().for_each(|of_the_whole| sent(of_the_whole));
+    let heard: Vec<usize> = heard.lock().unwrap().iter().map(|(_, bytes)| *bytes).collect();
+    assert_eq!(heard, [0, 0, 1, 3, 3]);
+}
+
 /// An upload without its bytes would be refused for good; it stays here and can be sent later.
 #[test]
 fn an_upload_whose_file_is_gone_never_leaves() {
@@ -518,7 +548,7 @@ fn an_upload_whose_file_is_gone_never_leaves() {
     assert_eq!(transport.send(&video("req_gone", CLIP)), kept);
     assert_eq!(transport.send(&archived_turn(serde_json::json!(["%PDF-1"]))), kept);
     let text = b"no container";
-    let files = Files(vec![text.to_vec()]);
+    let files = Files(vec![text.to_vec()], Arc::default());
     let (transport, _) =
         transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
     assert_eq!(transport.send(&video("req_text", text)), kept, "not a video");

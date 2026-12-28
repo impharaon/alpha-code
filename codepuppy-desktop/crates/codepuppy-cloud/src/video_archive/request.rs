@@ -100,8 +100,8 @@ impl Question {
 /// How far a video question is for the call that asked it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoState {
-    /// It is on its way to the cloud, sent by another call that asks the same.
-    Sending,
+    /// It is on its way to the cloud with the footage `clip`, sent by this call or by another one that asks the same.
+    Sending { clip: Sha256Digest },
     /// The answer to sending it was lost. It is only looked up, never sent again.
     Unconfirmed,
     /// The cloud never received it. Starting it again sends it as it was.
@@ -182,6 +182,13 @@ pub enum VideoAction {
     },
     Query(RequestId),
     Cancel(RequestId),
+}
+
+impl VideoAction {
+    /// Whether it takes footage to the cloud, which takes a while.
+    pub const fn sends(&self) -> bool {
+        matches!(self, Self::Start { .. })
+    }
 }
 
 /// Why a call gets no answer to its video question.
@@ -310,14 +317,21 @@ impl CloudJobService {
             // This very call paid for it, and does not pay a second time.
             return self.video_standing(caller, &lost.request_id, ctx);
         }
-        match self.ask(Some(caller), call, clip, planner, ctx) {
-            Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
+        let asked = self.ask(Some(caller), call, clip, planner, ctx);
+        if let Some(request_id) = self.is_left_by(&question, caller) {
+            // While its footage went. The job it has by now is nobody's, unless another call waits for it.
+            return self.cancel_video(caller, &request_id, planner, ctx);
+        }
+        match asked {
+            Ok(VideoAnswer::Open(DispatchOutcome::Refused { request_id, failure, .. })) => {
+                self.is_unheard(caller, request_id, &failure.clone().into());
                 return Err(DomainError::Refused(failure));
             }
             Ok(VideoAnswer::Open(DispatchOutcome::NotReceived { request_id })) => {
                 if let Some(joined) = self.join(&question, Some(caller), ctx)? {
                     return self.video_standing(caller, &joined, ctx);
                 }
+                self.is_unheard(caller, request_id.clone(), &VideoFailure::Unavailable);
                 return Ok(VideoStanding { request_id, state: VideoState::NotReceived });
             }
             Ok(VideoAnswer::Open(DispatchOutcome::DiscardedStaleEpoch { .. })) => return Err(DomainError::StaleEpoch),
@@ -333,6 +347,31 @@ impl CloudJobService {
         }
         let request_id = self.join(&question, Some(caller), ctx)?.ok_or(DomainError::UnknownRequest)?;
         self.video_standing(caller, &request_id, ctx)
+    }
+
+    /// The question of `caller` that is on its way to the cloud now. Its footage takes a while, and whoever asked can be
+    /// told meanwhile that it goes: [`Self::follow_video`] says how it went on, also when nothing is left of it.
+    pub fn video_on_its_way(&self, caller: Sha256Digest) -> Option<VideoStanding> {
+        let ledger = self.ledger();
+        let waits = |run: &&PendingRun| run.asked_by.iter().any(|ask| ask.caller == Some(caller) && !ask.gave_up);
+        let run = ledger.document.runs.iter().filter(waits).find(|run| ledger.busy.contains(&run.request_id))?;
+        Some(VideoStanding {
+            request_id: run.request_id.clone(),
+            state: VideoState::Sending { clip: run.video?.digest },
+        })
+    }
+
+    /// The request of `question` that `caller` waited for and does no more.
+    fn is_left_by(&self, question: &Question, caller: Sha256Digest) -> Option<RequestId> {
+        let ledger = self.ledger();
+        let run = ledger.document.runs.iter().find(|run| question.is_run(run))?;
+        let has_left = run.asked_by.iter().any(|ask| ask.caller == Some(caller) && ask.gave_up);
+        has_left.then(|| run.request_id.clone())
+    }
+
+    /// `request_id` came to nothing because of `why`, and is on no record any more.
+    fn is_unheard(&self, caller: Sha256Digest, request_id: RequestId, why: &VideoFailure) {
+        self.ledger().unheard.insert(request_id, (caller, why.code().to_owned()));
     }
 
     /// How far the question `request_id` of `caller` is. The cloud is asked where that can have
@@ -373,6 +412,9 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
         self.video_standing(caller, request_id, ctx)?;
+        if self.ledger().unheard.remove(request_id).is_some() {
+            return Ok(VideoStanding { request_id: request_id.clone(), state: VideoState::Cancelled });
+        }
         if let Some(job) = self.give_up(caller, request_id, ctx) {
             self.stop(&job, planner, ctx).ok();
         }
@@ -496,18 +538,22 @@ impl CloudJobService {
                 if !now.is(&run.account) {
                     return Err(DomainError::StaleEpoch);
                 }
-                return standing(match &run.state {
+                let on_its_way = run.video.filter(|_| ledger.busy.contains(request_id));
+                return standing(match (&run.state, on_its_way) {
                     _ if gave_up => VideoState::Cancelled,
                     _ if run.is_lost() => {
                         VideoState::Failed { code: VideoFailure::from(CloudFailure::NotFound).code().to_owned() }
                     }
-                    PendingState::Accepted { job, .. } => {
+                    (PendingState::Accepted { job, .. }, _) => {
                         VideoState::Running { job: job.clone(), phase: ledger.phases.get(job).copied() }
                     }
-                    _ if ledger.busy.contains(request_id) => VideoState::Sending,
-                    PendingState::NotReceived => VideoState::NotReceived,
+                    (_, Some(video)) => VideoState::Sending { clip: video.digest },
+                    (PendingState::NotReceived, _) => VideoState::NotReceived,
                     _ => VideoState::Unconfirmed,
                 });
+            }
+            if let Some((_, code)) = ledger.unheard.get(request_id).filter(|(by, _)| *by == caller) {
+                return standing(VideoState::Failed { code: code.clone() });
             }
             let ended = ledger.document.ended.iter().find(|ended| ended.request_id == *request_id);
             ended.cloned().ok_or(DomainError::UnknownRequest)?

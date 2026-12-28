@@ -325,9 +325,13 @@ impl PlatformCloudTransport {
             let body = if upload::uploads(request.route()) {
                 upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
             } else {
-                UploadBody { content_type: String::from("application/json"), bytes: request.body().to_vec() }
+                UploadBody::of(request.body().to_vec(), String::from("application/json"))
             };
-            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?.body(body.bytes);
+            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?;
+            if let Some(sent) = body.progress(Arc::clone(&self.uploads)) {
+                http = http.telling(sent);
+            }
+            http = http.body(body.bytes);
         }
         Ok(http)
     }

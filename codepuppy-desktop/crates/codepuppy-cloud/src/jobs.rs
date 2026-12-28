@@ -437,6 +437,9 @@ pub(crate) struct Ledger {
     pub(crate) phases: BTreeMap<CloudJobId, JobPhase>,
     /// When a call that waits for a video job last asked about it.
     pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
+    /// The video questions that came to nothing on their way to the cloud: which call asked, and the code of why. It may
+    /// have been told before that they go.
+    pub(crate) unheard: BTreeMap<RequestId, (Sha256Digest, String)>,
     /// The attempts at the files of jobs that ended.
     pub(crate) tries: BTreeMap<CloudJobId, Tries>,
     /// The attempts at fetching/saving paid generated images whose bytes are not on disk yet.

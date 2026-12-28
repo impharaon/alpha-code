@@ -37,7 +37,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_account::{
     AccessToken, AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource,
@@ -76,7 +76,8 @@ use codepuppy_desktop::{
 };
 use codepuppy_engine::multiplexer::InboundControl;
 use codepuppy_engine::sidecar_wire::{
-    CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
+    CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext,
+    JsonDocument, VideoUnderstandReply,
 };
 use codepuppy_engine::{HostReply, SidecarInbound, decode_inbound};
 use codepuppy_models::{Command as ModelsCommand, KeptOffer, ModelsService, byok_adapter};
@@ -85,7 +86,7 @@ use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
     CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProbeFailure, ProbeTarget, ProxyFence, SurfaceSpec,
-    WebOrigin, WebSurfaceError,
+    UploadSourcePort, WebOrigin, WebSurfaceError,
 };
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{Env, Runtime};
@@ -1074,6 +1075,110 @@ fn an_engine_asks_about_a_clip_over_the_pipe_and_is_told_what_is_said_in_it() {
     assert_eq!(ask(3, "cloud_video_understand", about())["text"], "仅用于平台 wire 序列化校验");
     let sent = cloud.sent(CloudRoute::VideoUnderstand);
     assert_eq!(sent.len(), 1, "the clip was paid for once");
+}
+
+/// The connection to the cloud as it takes a file along: half of it has left, and there it stands until the cloud
+/// goes on.
+struct Uplink {
+    cloud: Arc<Cloud>,
+    files: Arc<dyn UploadSourcePort>,
+}
+
+impl CloudTransportPort for Uplink {
+    fn send(&self, request: &DirectCloudHttpRequest) -> Sent {
+        for upload in request.uploads() {
+            let file = self.files.file(&upload.digest).unwrap();
+            self.files.left(&upload.digest, file.len() / 2);
+        }
+        self.cloud.send(request)
+    }
+
+    fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
+        self.cloud.reconcile_by_request_id(epoch, request)
+    }
+}
+
+/// A question about a part of a video, as the engine puts it on the pipe. The part takes a while to get to the cloud: the
+/// engine is told at once that it goes, how much of it has left whenever it asks, and what came of it by the same id. A
+/// cloud that refuses it then says so in its own words, as it does before anything was told.
+#[test]
+fn an_engine_hears_how_much_of_a_clip_has_left_and_then_what_came_of_it() {
+    const CLIP: &[u8] = include_bytes!("../samples/platform-sample.mp4");
+    let refused = CloudFailure::PaymentRequired { code: None };
+    let running = json!({ "progress": { "phase": "understanding", "completed": 0, "total": 1, "unit": "items" } });
+    for (answer, came_to) in [
+        (accepted("job_part"), running),
+        (Err(MutationFailure::definite(refused)), json!({ "error": "payment-required" })),
+    ] {
+        let root = TempRoot::new("w1-part", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let website = Arc::new(Website::default());
+        let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
+        let (cloud, files) = (Arc::clone(&website.cloud), Arc::clone(&environment.uploads));
+        environment.cloud_transport = Some(Arc::new(Uplink { cloud: Arc::clone(&cloud), files }));
+        let host = composition.desktop_host(signed_out_config(), environment);
+        host.answer_launches(root.claim()).unwrap();
+        let rt = signed_in_at(&host, &website);
+        let host = host_of(&rt);
+        let cuts = composition.layout.path(LayoutKey::ConnectorRuntime).join("first-party-cache/video");
+        fs::create_dir_all(&cuts).unwrap();
+        fs::write(cuts.join("part.mp4"), CLIP).unwrap();
+        // `VideoCloudRequest` as `cloud_video_understand` of `packages/ext/src/video-understanding.ts` sends it.
+        let ask = |request_id: u64, action: Value| {
+            let mut message = json!({
+                "v": 1, "generation": 1, "requestId": request_id, "kind": "codepuppy.video.understand",
+                "type": "codepuppy.video.understand", "id": request_id,
+                "call": { "directory": "/work", "sessionID": "ses_1", "agent": "build", "callID": "call_1", "messageID": "msg_1" },
+            });
+            message.as_object_mut().unwrap().extend(action.as_object().unwrap().clone());
+            let control = InboundControl {
+                generation: EngineGeneration::new(1),
+                request_id,
+                kind: String::from("codepuppy.video.understand"),
+                payload: message.to_string().into_bytes(),
+            };
+            let asked = decode_inbound(&control).expect("the host serves this tool");
+            match host.sidecar_answers().answer(&engine_of(host), &asked.message) {
+                Some(HostReply::VideoUnderstand(VideoUnderstandReply::Known { request_id, state, .. })) => {
+                    (request_id, serde_json::from_str::<Value>(&state.to_json_text()).unwrap())
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let goes_out = cloud.hold(CloudRoute::VideoUnderstand);
+        cloud.answer(CloudRoute::VideoUnderstand, answer);
+        let start = json!({ "action": "start", "request": {
+            "sourceId": "a".repeat(64),
+            "input": {
+                "schema_version": 1, "question": "what is said?", "model": "qwen3-vl",
+                "source_range": { "start_ms": 0, "end_ms": 40 },
+            },
+            "clip": {
+                "relativePath": "part.mp4", "sha256": Sha256Digest::hash_bytes(CLIP).to_string(), "bytes": CLIP.len(),
+                "mime": "video/mp4",
+            },
+            "sensitivity": { "originalName": "speech.mp4" },
+        } });
+        let (id, told) = ask(1, start);
+        assert_eq!((&told["progress"]["phase"], &told["progress"]["total"]), (&json!("uploading"), &json!(CLIP.len())));
+        goes_out.wait_entered(1);
+        assert_eq!(goes_out.overstayed(), 0, "it was told while the clip was on its way");
+        let query = |request_id: u64| ask(request_id, json!({ "action": "query", "requestId": id }));
+        let half = json!({ "progress": {
+            "phase": "uploading", "completed": CLIP.len() / 2, "total": CLIP.len(), "unit": "bytes",
+        } });
+        assert_eq!(query(2), (id.clone(), half));
+        goes_out.open();
+        let until = Instant::now() + StepGate::PATIENCE;
+        let mut said = query(3).1;
+        while said["progress"]["phase"] == "uploading" {
+            assert!(Instant::now() < until, "{said}");
+            std::thread::yield_now();
+            said = query(4).1;
+        }
+        assert_eq!(said, came_to);
+        assert_eq!(cloud.sent(CloudRoute::VideoUnderstand).len(), 1, "the clip was paid for once");
+    }
 }
 
 /// What an automation's turn hands to the cloud is part of the run: the engine learns that the job

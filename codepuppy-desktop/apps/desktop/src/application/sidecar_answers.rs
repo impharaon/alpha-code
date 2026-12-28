@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Weak};
+use std::sync::{Condvar, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use codepuppy_automation::{CloudJobState, LinkedCloudJob};
@@ -306,15 +306,44 @@ impl DelegatedAnswers for HostDomains {
         };
         // The packages are not held while the clip is on its way.
         let cuts = self.packages(|host| host.video_cuts())??;
-        let EngineVideoAnswer { reply, credentials_moved } =
-            self.cloud.video_understand(engine.account_epoch, &cuts, &request.call, action);
-        if credentials_moved {
-            self.notes.account.store(true, Ordering::SeqCst);
-        }
-        Some(match reply.and_then(|standing| video_reply(&standing)) {
+        let (cloud, notes) = (Arc::clone(&self.cloud), Arc::clone(&self.notes));
+        let (epoch, call, sends) = (engine.account_epoch, request.call.clone(), action.sends());
+        let ask = move |under_way: UnderWay| {
+            let answer = cloud.video_understand(epoch, &cuts, &call, action, under_way);
+            if answer.credentials_moved {
+                notes.account.store(true, Ordering::SeqCst);
+            }
+            answer
+        };
+        let answer = if sends { self.sends_video(ask, &request.call)? } else { ask(Box::new(|| ())) };
+        Some(match answer.reply.and_then(|standing| video_reply(&standing, answer.sent)) {
             Ok(reply) => reply,
             Err(failure) => VideoUnderstandReply::failed(failure.code()),
         })
+    }
+}
+
+impl HostDomains {
+    /// Has `ask` send a clip on a thread of its own, which counts as an answer of its own for whoever empties the data
+    /// root. The engine hears at once that it goes, and asks how far it is from then on; what is over before that it
+    /// hears as it is.
+    fn sends_video(
+        &self,
+        ask: impl FnOnce(UnderWay) -> EngineVideoAnswer + Send + 'static,
+        call: &codepuppy_engine::sidecar_wire::CloudCallContext,
+    ) -> Option<EngineVideoAnswer> {
+        let is_same_root = |own: &AdmittedAnswer| ANSWERING.get().is_none_or(|epoch| epoch == own.data_root_epoch);
+        let admitted = self.gate.admit().filter(is_same_root)?;
+        let (tell, told) = mpsc::channel();
+        let goes = tell.clone();
+        let send = move || {
+            let answer = admitted.answering(|| ask(Box::new(move || drop(goes.send(None)))));
+            // Nobody listens any more once it was told that it goes.
+            tell.send(Some(answer)).ok();
+        };
+        std::thread::Builder::new().name(String::from("codepuppy-video-upload")).spawn(send).ok()?;
+        let first = told.recv().ok()?;
+        first.or_else(|| self.cloud.video_on_its_way(call)).or_else(|| told.recv().ok().flatten())
     }
 }
 
@@ -349,13 +378,18 @@ fn video_action(asked: &VideoAction) -> Result<codepuppy_cloud::VideoAction, Vid
     })
 }
 
-/// How far a video question is, as `VideoCloudState` of `packages/ext/host/shared/video-understanding.ts`.
-fn video_reply(VideoStanding { request_id, state }: &VideoStanding) -> Result<VideoUnderstandReply, VideoFailure> {
+/// How far a video question is, as `VideoCloudState` of `packages/ext/host/shared/video-understanding.ts`. Of its clip,
+/// so much of so much was `sent`.
+fn video_reply(
+    VideoStanding { request_id, state }: &VideoStanding,
+    sent: Option<(usize, usize)>,
+) -> Result<VideoUnderstandReply, VideoFailure> {
     use serde_json::json;
     let state = match state {
-        VideoState::Sending => {
-            json!({ "progress": { "phase": "uploading", "completed": 0, "total": 1, "unit": "items" } })
-        }
+        VideoState::Sending { .. } => json!({ "progress": match sent {
+            Some((sent, of)) => json!({ "phase": "uploading", "completed": sent, "total": of, "unit": "bytes" }),
+            None => json!({ "phase": "uploading", "completed": 0, "total": 1, "unit": "items" }),
+        } }),
         // It is looked up until somebody knows more.
         VideoState::Unconfirmed => json!({}),
         VideoState::Running { .. } => {
@@ -1039,19 +1073,27 @@ mod tests {
 
     #[test]
     fn how_far_a_video_question_is_reads_as_the_engine_expects_it() {
-        let told = |state: VideoState| {
+        let told = |state: VideoState, sent: Option<(usize, usize)>| {
             let standing = VideoStanding { request_id: RequestId::new("vid_1").unwrap(), state };
-            let VideoUnderstandReply::Known { ok: true, request_id, state } = video_reply(&standing).unwrap() else {
+            let VideoUnderstandReply::Known { ok: true, request_id, state } = video_reply(&standing, sent).unwrap()
+            else {
                 panic!("the engine loses the question")
             };
             assert_eq!(request_id, "vid_1");
             serde_json::from_str::<serde_json::Value>(&state.to_json_text()).unwrap()
         };
         let job = codepuppy_contracts::entities::CloudJobId::new("job_clip").unwrap();
-        assert_eq!(told(VideoState::Running { job: job.clone(), phase: None })["progress"]["phase"], "understanding");
-        assert_eq!(told(VideoState::Sending)["progress"]["phase"], "uploading");
-        assert_eq!(told(VideoState::Unconfirmed), serde_json::json!({}));
-        assert_eq!(told(VideoState::Cancelled), serde_json::json!({ "error": "cancelled" }));
+        let running = VideoState::Running { job: job.clone(), phase: None };
+        assert_eq!(told(running, None)["progress"]["phase"], "understanding");
+        let sending = || VideoState::Sending { clip: Sha256Digest::hash_bytes(b"clip") };
+        for (sent, progress) in [
+            (None, serde_json::json!({ "phase": "uploading", "completed": 0, "total": 1, "unit": "items" })),
+            (Some((3, 9)), serde_json::json!({ "phase": "uploading", "completed": 3, "total": 9, "unit": "bytes" })),
+        ] {
+            assert_eq!(told(sending(), sent), serde_json::json!({ "progress": progress }));
+        }
+        assert_eq!(told(VideoState::Unconfirmed, None), serde_json::json!({}));
+        assert_eq!(told(VideoState::Cancelled, None), serde_json::json!({ "error": "cancelled" }));
         let transcript = codepuppy_cloud::VideoTranscript {
             model: String::from("qwen3-vl"),
             model_revision: String::from("r1"),
@@ -1061,7 +1103,7 @@ mod tests {
         };
         let range = SourceRange::new(60_000, 60_040).unwrap();
         assert_eq!(
-            told(VideoState::Answered { transcript, range, job, cached: false }),
+            told(VideoState::Answered { transcript, range, job, cached: false }, None),
             serde_json::json!({ "result": {
                 "schema_version": 1, "model": "qwen3-vl", "model_revision": "r1", "text": "hello",
                 "source_range": { "start_ms": 60_000, "end_ms": 60_040 },

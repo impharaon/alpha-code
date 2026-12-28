@@ -9,19 +9,22 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::Redacted;
 
 use crate::crypto::{OsSecretSource, SecretSource};
 use crate::hardening::restrict_file_to_owner;
-use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
+use crate::subprocess::{Complaints, RunError, ToolRun, run_hearing, windows_system_tool};
 
 /// Default cap of a response body.
 pub const DEFAULT_RESPONSE_CAP: usize = 64 * 1024 * 1024;
 /// Largest request body `curl` receives inline in its stdin configuration; a larger one travels in a
 /// [`BodyFile`].
 const CURL_INLINE_BODY_MAX: usize = 4 * 1024 * 1024;
+/// How much of a body goes out at a time.
+const BODY_PART: usize = 64 * 1024;
 /// Largest response head a client of this computer's own services parses.
 pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
 
@@ -177,6 +180,9 @@ fn split_authority(authority: &str) -> Result<(&str, Option<u16>), RequestError>
 /// The header a service of the Anthropic kind reads its key from.
 const API_KEY_HEADER: &str = "x-api-key";
 
+/// Is told how much of a body has left, again and again while it does.
+pub type SentPort = Arc<dyn Fn(usize) + Send + Sync>;
+
 /// One HTTP request. Headers carry no secret; the bearer token and the key travel separately.
 #[derive(Clone)]
 pub struct HttpRequest {
@@ -186,12 +192,13 @@ pub struct HttpRequest {
     bearer: Option<Redacted<String>>,
     api_key: Option<Redacted<String>>,
     body: Vec<u8>,
+    sent: Option<SentPort>,
     timeout: Duration,
 }
 
 impl HttpRequest {
     pub fn new(verb: HttpVerb, url: HttpUrl, timeout: Duration) -> Self {
-        Self { verb, url, headers: Vec::new(), bearer: None, api_key: None, body: Vec::new(), timeout }
+        Self { verb, url, headers: Vec::new(), bearer: None, api_key: None, body: Vec::new(), sent: None, timeout }
     }
 
     /// Adds a header. `Authorization`, `x-api-key`, `Host`, `Content-Length`, `Connection` and
@@ -231,6 +238,12 @@ impl HttpRequest {
     pub fn body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self
+    }
+
+    /// Tells `sent` how much of the body has left while it is on its way.
+    #[must_use]
+    pub fn telling(self, sent: SentPort) -> Self {
+        Self { sent: Some(sent), ..self }
     }
 
     /// The same request for `url` in its place: for a network that answers for an address itself.
@@ -390,8 +403,13 @@ impl HttpExchangePort for LoopbackHttpClient {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"\r\n");
-        wire.extend_from_slice(&request.body);
         stream.write_all(&wire).map_err(|error| io_failure(error.kind()))?;
+        let mut left = 0;
+        for part in request.body.chunks(BODY_PART) {
+            stream.write_all(part).map_err(|error| io_failure(error.kind()))?;
+            left += part.len();
+            request.sent.iter().for_each(|sent| sent(left));
+        }
         stream.flush().map_err(|error| io_failure(error.kind()))?;
         let mut received = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -611,7 +629,8 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
     config.push_str(&format!("url = {}\n", value(request.url.as_str())?));
     config.push_str(&format!("request = \"{}\"\n", request.verb.as_str()));
     for line in [
-        "silent",
+        // The bar is all it says of itself, and [`bar_of`] reads it.
+        if request.sent.is_some() { "progress-bar" } else { "silent" },
         "show-error",
         "include",
         "suppress-connect-headers",
@@ -635,6 +654,29 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
         config.push_str(&format!("data-raw = {body}\n"));
     }
     Ok(config)
+}
+
+/// Hears the bar curl draws of a body of `length` bytes: `####   14.4%`, each over the one before.
+fn bar_of(sent: SentPort, length: usize) -> Complaints {
+    let mut line = Vec::new();
+    Box::new(move |said| {
+        for byte in said {
+            match byte {
+                b'\r' | b'\n' => line.clear(),
+                b'%' => {
+                    let digits = String::from_utf8_lossy(&line);
+                    let share = digits.trim_start_matches('#').trim().parse::<f64>().ok();
+                    if let Some(share) = share.filter(|share| (0.0..=100.0).contains(share)) {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)]
+                        sent((length as f64 * share / 100.0) as usize);
+                    }
+                }
+                // Longer than any bar it draws.
+                _ if line.len() < 512 => line.push(*byte),
+                _ => {}
+            }
+        }
+    })
 }
 
 /// Maps a curl exit status (curl's `libcurl-errors`) to a transport failure.
@@ -670,7 +712,7 @@ impl HttpExchangePort for CurlHttpsClient {
             None => Some(BodyFile::create(&request.body).map_err(|_| TransportFailure::NotPermitted)?),
         };
         let config = curl_config(request, file.as_ref())?;
-        let output = run(ToolRun {
+        let tool = ToolRun {
             program: &self.program,
             // `--disable` must come first: no user `.curlrc` may add options.
             args: vec![OsString::from("--disable"), OsString::from("--config"), OsString::from("-")],
@@ -678,8 +720,9 @@ impl HttpExchangePort for CurlHttpsClient {
             // curl enforces `max-time` itself; this is the backstop for a hung tool.
             timeout: request.timeout.saturating_add(Duration::from_secs(5)),
             stdout_cap: self.response_cap.saturating_add(MAX_HEAD_BYTES * 4),
-        })
-        .map_err(|error| match error {
+        };
+        let bar = request.sent.clone().map(|sent| bar_of(sent, request.body.len()));
+        let output = run_hearing(tool, bar.unwrap_or_else(|| Box::new(|_| ()))).map_err(|error| match error {
             RunError::Spawn(_) => TransportFailure::NotPermitted,
             RunError::TimedOut => TransportFailure::Timeout,
             RunError::Wait(_) => TransportFailure::ConnectionLost,

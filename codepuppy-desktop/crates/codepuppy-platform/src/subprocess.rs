@@ -20,8 +20,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const REST: Duration = Duration::from_millis(200);
 /// How long a killed tool is given to be reaped before it is left behind.
 const KILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
-/// Bytes of stderr kept; stderr is never surfaced, only its presence.
-const STDERR_CAP: usize = 64 * 1024;
+
+/// Hears what a tool writes to its stderr, part by part. Nothing of that is kept or surfaced.
+pub(crate) type Complaints = Box<dyn FnMut(&[u8]) + Send>;
 
 /// A finished run.
 #[derive(Debug)]
@@ -58,8 +59,17 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
     run_while(tool, &mut || true)
 }
 
+/// [`run`], and what the tool complains of is told to `hears` as it comes.
+pub(crate) fn run_hearing(tool: ToolRun<'_>, hears: Complaints) -> Result<RunOutput, RunError> {
+    run_with(tool, &mut || true, hears)
+}
+
 /// [`run`] for as long as `goes_on`, which is asked again and again while the tool works.
 pub(crate) fn run_while(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool) -> Result<RunOutput, RunError> {
+    run_with(tool, goes_on, Box::new(|_| ()))
+}
+
+fn run_with(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool, hears: Complaints) -> Result<RunOutput, RunError> {
     let mut child = Command::new(tool.program)
         .args(&tool.args)
         .stdin(Stdio::piped())
@@ -68,7 +78,7 @@ pub(crate) fn run_while(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool) ->
         .spawn()
         .map_err(|error| RunError::Spawn(error.kind()))?;
     let stdout = child.stdout.take().map(|pipe| drain(pipe, tool.stdout_cap));
-    let stderr = child.stderr.take().map(drain_stderr);
+    let stderr = child.stderr.take().map(|pipe| drain_stderr(pipe, hears));
     // Written on its own thread so a tool that stops reading cannot hold the caller past the
     // deadline; a tool that exits without reading closes the pipe and the exit status decides.
     let writer = child.stdin.take().map(|mut pipe| {
@@ -197,17 +207,11 @@ fn drain(mut pipe: ChildStdout, cap: usize) -> JoinHandle<(Vec<u8>, bool)> {
     })
 }
 
-fn drain_stderr(mut pipe: ChildStderr) -> JoinHandle<()> {
+fn drain_stderr(mut pipe: ChildStderr, mut hears: Complaints) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut sink = Vec::new();
         let mut chunk = [0u8; 4 * 1024];
-        while let Ok(read) = pipe.read(&mut chunk) {
-            if read == 0 {
-                break;
-            }
-            if sink.len() < STDERR_CAP {
-                sink.extend_from_slice(&chunk[..read.min(STDERR_CAP - sink.len())]);
-            }
+        while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+            hears(&chunk[..read]);
         }
     })
 }

@@ -1,6 +1,7 @@
 //! The Docker Engine of this computer, on its own socket: one connection for each request, and one that stays for
 //! what a container reads and writes. No program of Docker's runs, and no file of its settings is read.
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,11 +19,12 @@ use crate::process::{ProcessBirth, listener_of, process_birth};
 const VERSION: &str = "/v1.44";
 /// Links from a place Docker listens at to the socket itself.
 const LONGEST_CHAIN: usize = 8;
-/// How long Docker may take for anything but an image, also right after it was opened. One that says nothing for longer
-/// never will, and whether it did what it was asked is unknown then.
+/// How long Docker says nothing to a request before it is asked [whether it says anything at all](DockerEngine::waits).
 const PATIENCE: Duration = Duration::from_secs(120);
 /// How long it may take to say what is there and to take one thing away. It is asked for that again.
 const TAKES_AWAY_WITHIN: Duration = Duration::from_secs(10);
+/// How long it may take to say that it is there.
+const IS_THERE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Where Docker listens for the user whose home is `home`.
 pub fn docker_places(home: &Path) -> Vec<PathBuf> {
@@ -127,12 +129,12 @@ impl DockerEngine {
         Ok(stream)
     }
 
-    /// Asks for `call`. It takes as long as Docker does, which is [no longer than it may](PATIENCE) unless that fetches an
-    /// image, and ends once `goes_on` says no, which is asked again and again meanwhile; whether Docker still did it is
-    /// unknown then.
+    /// Asks for `call`. It takes as long as Docker does, and ends once that [says nothing at all](Self::waits) or `goes_on`
+    /// says no, which is asked again and again meanwhile; whether Docker still did it is unknown then. An image is fetched
+    /// for as long as `goes_on` says.
     pub fn ask(&self, call: &DockerCall, goes_on: &dyn Fn() -> bool) -> io::Result<DockerAnswer> {
-        let until = Instant::now() + self.patience;
-        let goes_on = || goes_on() && (call.is_fetch() || Instant::now() < until);
+        let waits = self.waits(goes_on);
+        let goes_on = || if call.is_fetch() { goes_on() } else { waits() };
         #[cfg(unix)]
         {
             let answered = self.heard(self.connect().and_then(|stream| unix::ask(stream, call, &goes_on)));
@@ -146,6 +148,28 @@ impl DockerEngine {
             let _ = goes_on;
             Err(io::ErrorKind::Unsupported.into())
         }
+    }
+
+    /// Whether an answer is waited for on, while `goes_on` says so. How long it takes decides nothing: where none came
+    /// [for long](PATIENCE), Docker is asked something small on another connection. One that answers that is slow, and is
+    /// waited for as long again; one that does not says nothing any more.
+    fn waits<'a>(&'a self, goes_on: &'a dyn Fn() -> bool) -> impl Fn() -> bool + 'a {
+        let until = Cell::new(Some(Instant::now() + self.patience));
+        move || {
+            let Some(at) = until.get().filter(|_| goes_on()) else { return false };
+            if Instant::now() >= at {
+                // The answer may have come meanwhile, so it is looked for once more in any case.
+                until.set(self.is_there(goes_on).then(|| Instant::now() + self.patience));
+            }
+            true
+        }
+    }
+
+    /// Whether it says anything, while `goes_on` says so.
+    fn is_there(&self, goes_on: &dyn Fn() -> bool) -> bool {
+        // No longer than the patience with this request itself, which asks nothing more for that reason.
+        let until = Instant::now() + self.patience.min(IS_THERE_WITHIN);
+        self.ask(&DockerCall::ping(), &|| goes_on() && Instant::now() < until).is_ok()
     }
 
     /// Notes of `said` whether Docker hung up.
@@ -194,8 +218,7 @@ impl DockerEngine {
 
     /// Connects to what `container` reads and writes. Before it is started, so that nothing of it is lost.
     pub fn attach(&self, container: &str, goes_on: &dyn Fn() -> bool) -> io::Result<AttachedContainer> {
-        let until = Instant::now() + self.patience;
-        let goes_on = || goes_on() && Instant::now() < until;
+        let goes_on = self.waits(goes_on);
         #[cfg(unix)]
         return self
             .heard(self.connect().and_then(|stream| unix::attach(stream, container, &goes_on, &self.has_hung_up)));

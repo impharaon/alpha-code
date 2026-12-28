@@ -486,7 +486,7 @@ fn chats_found(
     instance: &RunningInstance,
 ) -> Result<(ChatsOfThisStart, Option<Trouble>), CompositionError> {
     let chats = ChatsOfThisStart::new(layout, &EngineStorageRoots::IsolatedUnderDataRoot, instance.ownership())?;
-    let trouble = Trouble::of(chats.standing(), chats.newest_backup().is_some());
+    let trouble = Trouble::of(chats.standing(), chats.has_backup());
     if let Some(trouble) = &trouble {
         log_failed_start(layout, &format!("the application asks before it opens the chats: {trouble:?}"));
     }

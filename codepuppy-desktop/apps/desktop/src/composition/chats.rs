@@ -1,6 +1,5 @@
 //! The chats of one data root, as a start of the application and the functions of its menu look after them.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
@@ -53,9 +52,9 @@ impl ChatsOfThisStart {
         self.database.standing(self.known.as_ref())
     }
 
-    /// The copy [`Self::restore`] puts back, if there is one.
-    pub fn newest_backup(&self) -> Option<PathBuf> {
-        self.database.newest_backup()
+    /// Whether [`Self::restore`] is offered: there is a copy, or nobody can tell for now.
+    pub fn has_backup(&self) -> bool {
+        self.database.newest_backup() != Ok(None)
     }
 
     /// Whether the newest copy is in the place of the chats now. No engine has them open: one a process that

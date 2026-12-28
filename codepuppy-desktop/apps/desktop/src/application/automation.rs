@@ -3439,6 +3439,9 @@ mod tests {
             if is_silent {
                 world.engines.inbox.unreachable.store(1, Ordering::SeqCst);
                 world.clock.advance_millis(31_000);
+                rest(&host);
+                assert!(reads(&mut rt, &said(Message::AutomationAskingModel)), "one look says nothing yet");
+                world.clock.advance_millis(31_000);
             }
             answers(&world, &host, outcome);
             world.engines.inbox.unreachable.store(0, Ordering::SeqCst);

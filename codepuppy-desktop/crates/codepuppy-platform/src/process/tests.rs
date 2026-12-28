@@ -378,6 +378,24 @@ fn a_leader_that_already_exited_still_asks_its_leftover_child_before_killing_it(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The system did not describe the leader as it was started. What that started later goes with it all the same.
+#[cfg(unix)]
+#[test]
+fn what_a_leader_started_ends_with_it_though_the_leader_could_not_be_looked_up_at_first() {
+    let script = "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!; wait";
+    let mut child =
+        ManagedChild::spawn(&ProcessSpec::new("/bin/sh", std::env::temp_dir()).arg("-c").arg(script)).unwrap();
+    let leader_pid = child.pid();
+    let _guard = KillGroup(leader_pid);
+    // As `UnixDescent::new` leaves it then.
+    *child.tracker.descent.lock().unwrap() = UnixDescent { leader_pid, ..UnixDescent::default() };
+    let mut line = String::new();
+    BufReader::new(child.take_stdout().unwrap()).read_line(&mut line).unwrap();
+    let started: u32 = line.trim().parse().unwrap();
+    let outcome = child.stop(Duration::from_secs(3));
+    assert_eq!((outcome.end_state(), gone_within(started, Duration::from_secs(3))), (EndState::Ended, true));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_detached_child_and_grandchild_end_with_their_leader_without_touching_others() {

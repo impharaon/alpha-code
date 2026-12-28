@@ -326,14 +326,18 @@ impl UnixDescent {
             groups: BTreeMap::new(),
         };
         if let Some(info) = unix_sys::process_of(leader_pid) {
-            descent.leader_stamp = Some(info.stamp);
-            descent.leader_started_key = info.started_key;
-            descent.members.insert(info.pid, info);
-            if info.pgid == info.pid && info.pgid > 1 {
-                descent.groups.insert(info.pgid, info.stamp);
-            }
+            descent.is_led_by(info);
         }
         descent
+    }
+
+    fn is_led_by(&mut self, leader: unix_sys::UnixProcess) {
+        self.leader_stamp = Some(leader.stamp);
+        self.leader_started_key = leader.started_key;
+        self.members.insert(leader.pid, leader);
+        if leader.pgid == leader.pid && leader.pgid > 1 {
+            self.groups.insert(leader.pgid, leader.stamp);
+        }
     }
 
     fn from_recorded(leader_pid: u32, stamp: ProcessStamp) -> Self {
@@ -632,7 +636,19 @@ impl SpawnedUnixTree {
 #[cfg(unix)]
 impl ProcessTree for SpawnedUnixTree {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+        if descent.leader_stamp.is_some() {
+            return self.child.try_wait();
+        }
+        // The system did not say who it is as it was started. Its number is nobody else's until it was waited for.
+        if let Some(leader) = unix_sys::process_of(descent.leader_pid) {
+            descent.is_led_by(leader);
+        }
+        let ended = self.child.try_wait()?;
+        if ended.is_some() && descent.leader_stamp.is_none() {
+            descent.leader_pid = 0;
+        }
+        Ok(ended)
     }
 
     fn kill_leader(&mut self) -> io::Result<()> {

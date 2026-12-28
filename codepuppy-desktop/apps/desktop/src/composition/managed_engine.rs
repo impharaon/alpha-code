@@ -2086,7 +2086,7 @@ impl ManagedEngineActivator {
                 installations: self.homebrew.iter().filter_map(|at| HomebrewInstallation::read(at)).collect(),
                 variables: of_the_engine,
                 own_variables: of_the_user,
-                user_proxy: || user_proxy().unwrap_or_default(),
+                user_proxy,
                 addons: Arc::new(move || launches.addon_runners()),
             });
             let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));

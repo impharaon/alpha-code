@@ -136,8 +136,18 @@ impl Bench {
     fn engine_of(&self, told: &[(&str, &str)], addons: Option<AddonRunners>) -> EnginePackageManagers {
         let proxy = || {
             let url = Redacted::new(String::from("http://127.0.0.1:9"));
-            Some(UserProxy { url, bypass: vec![String::from("intranet.example")] })
+            Ok(Some(UserProxy { url, bypass: vec![String::from("intranet.example")] }))
         };
+        self.engine_behind(proxy, told, addons)
+    }
+
+    /// The same behind `proxy`.
+    fn engine_behind(
+        &self,
+        user_proxy: fn() -> Result<Option<UserProxy>, ProxyUnread>,
+        told: &[(&str, &str)],
+        addons: Option<AddonRunners>,
+    ) -> EnginePackageManagers {
         let path = told.iter().find(|(name, _)| *name == "PATH").map_or("", |(_, path)| *path);
         let setup = PackageManagerSetup {
             helper: helper().to_path_buf(),
@@ -145,7 +155,7 @@ impl Bench {
             installations: vec![self.installation.clone()],
             variables: variables(told),
             own_variables: variables(&[("PATH", path), ("SET", "user")]),
-            user_proxy: proxy,
+            user_proxy,
             addons: Arc::new(move || addons.clone()),
         };
         self.proxy.package_managers().open(setup).unwrap()
@@ -237,6 +247,33 @@ fn ended(shell: Child) -> (String, String, Option<i32>) {
     let output = shell.wait_with_output().unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     (text(&output.stdout), text(&output.stderr), output.status.code())
+}
+
+/// L-19. The proxy of the user that is not known is not none: what runs outside then reaches nobody, and says why.
+#[test]
+fn what_runs_outside_never_leaves_past_a_proxy_that_could_not_be_read() {
+    let bench = Bench::new("proxy", TELLS);
+    let told = [("PATH", "/usr/bin:/bin"), ("SET", "engine")];
+    for (proxy, complaint, set) in [
+        (
+            (|| Err(ProxyUnread)) as fn() -> Result<Option<UserProxy>, ProxyUnread>,
+            "the network settings of this computer could not be read\ncomplaint\n",
+            "http://127.0.0.1:1",
+        ),
+        (|| Ok(None), "complaint\n", "none"),
+    ] {
+        let engine = bench.engine_behind(proxy, &told, None);
+        let lease = ask(&engine, bench.command("brew", &["list"])).unwrap();
+        let shell = shell(&lease, &proof(&lease, 0), &["brew", "list"]);
+        assert!(engine.bind(&lease.execution_id, shell.id()));
+        let (said, complained, code) = ended(shell);
+        let set = format!("set engine {set} {LOOPBACK_HOSTS} none none none");
+        assert_eq!(
+            (said.lines().nth(2), complained.as_str(), code),
+            (Some(set.as_str()), complaint, Some(7)),
+            "{said}"
+        );
+    }
 }
 
 #[test]

@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
-use crate::network::UserProxy;
+use crate::network::{ProxyUnread, UserProxy};
 use crate::process::{EndState, TrackedGroup};
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
 pub use asked::ShellCommand;
@@ -148,7 +148,7 @@ pub struct PackageManagerSetup {
     /// engine keep is anybody's in a fence.
     pub own_variables: Variables,
     /// The proxy the user leaves through, asked for each time.
-    pub user_proxy: fn() -> Option<UserProxy>,
+    pub user_proxy: fn() -> Result<Option<UserProxy>, ProxyUnread>,
     /// The programs of the application that run an add-on, asked for each time: `None` when it has none.
     pub addons: Arc<dyn Fn() -> Option<AddonRunners> + Send + Sync>,
 }

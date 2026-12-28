@@ -392,7 +392,7 @@ mod tests {
                 installations: Vec::new(),
                 variables: Default::default(),
                 own_variables: Default::default(),
-                user_proxy: || None,
+                user_proxy: || Ok(None),
                 addons: Arc::new(|| None),
             })
             .unwrap();
@@ -559,7 +559,7 @@ mod tests {
                     installations: HomebrewInstallation::read(&base.join("brew")).into_iter().collect(),
                     variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
                     own_variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
-                    user_proxy: || None,
+                    user_proxy: || Ok(None),
                     addons: Arc::new(|| None),
                 })
                 .unwrap();

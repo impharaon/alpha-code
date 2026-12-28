@@ -8,12 +8,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope};
 use std::time::Duration;
 
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Engine, Granted, Launch, NodeState, PackageStop, PlannedCommand};
 use crate::crypto::{decode_base64, encode_base64, sha256};
+use crate::network::UserProxy;
 use crate::process::{EndState, ManagedChild, ProcessSpec, TrackedGroup};
 use crate::proxy::{Chunk, close_with, head_end, read_some, write_all};
 
@@ -437,6 +438,12 @@ impl Drop for Running<'_> {
     }
 }
 
+/// Told this proxy a program reaches nobody, as those in the fence do while that of the user is not known: with none it
+/// would leave past it.
+fn nobody() -> UserProxy {
+    UserProxy { url: Redacted::new("http://127.0.0.1:1".to_owned()), bypass: Vec::new() }
+}
+
 impl Engine {
     /// Tells `left`, which `Ledger::running` counts, to end, off this thread. What does not is kept to be told again.
     pub(super) fn end(self: &Arc<Self>, mut left: Left) {
@@ -472,12 +479,19 @@ impl Engine {
         };
         let served = served.and_then(|()| if run.stopped().is_some() { Err(INACTIVE) } else { Ok(()) });
         if served.is_ok() {
-            let launch = self.launch(&command, (self.setup.user_proxy)().as_ref());
+            let proxy = (self.setup.user_proxy)();
+            let told = proxy.clone().unwrap_or_else(|_| Some(nobody()));
+            let launch = self.launch(&command, told.as_ref());
             let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
             write_all(client, head.as_bytes()).ok();
             let answer = Answer { client, told: Mutex::default() };
             match launch {
-                Some(launch) => self.run(&run, &answer, frames, launch, &command),
+                Some(launch) => {
+                    if let Err(unread) = proxy {
+                        answer.output("stderr", format!("{unread}\n").as_bytes());
+                    }
+                    self.run(&run, &answer, frames, launch, &command);
+                }
                 None => answer.end(&json!({ "type": "fenced" })),
             }
         }

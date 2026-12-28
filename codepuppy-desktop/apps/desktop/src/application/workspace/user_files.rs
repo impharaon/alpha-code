@@ -247,6 +247,25 @@ impl HostCore {
         Ok(self.submit(folder_job(hand).asked_in(window))?)
     }
 
+    /// Shows the folder that `make` names, which has files of the user in it that the application writes.
+    pub(in crate::application) fn open_own_folder(
+        &mut self,
+        window: WindowId,
+        make: impl FnOnce() -> Result<PathBuf, HostError> + Send + 'static,
+    ) -> Result<(), HostError> {
+        let system = self.workspace.folders.files.system.clone();
+        let hand = move || -> Settle<WorkspaceScope> {
+            let open = HandOn::Open { editor: None };
+            let done = make().and_then(|folder| {
+                let done = system
+                    .map_or(Err(SystemFailure::Unsupported), |system| open.run(system.as_ref(), Handed::Own(&folder)));
+                done.map_err(|failure| HostError::OperationRefused(open.refusal(failure)))
+            });
+            Box::new(move |_, _, _| done.err())
+        };
+        Ok(self.submit(folder_job(hand).asked_in(window))?)
+    }
+
     pub(super) fn look_at_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Look)
     }

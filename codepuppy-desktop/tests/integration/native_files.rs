@@ -68,11 +68,11 @@ struct Applications {
 
 impl Applications {
     /// Each is a file of the workspace and handed over as one, so that nothing else in its place goes along;
-    /// but for the configuration, which is the application's own.
+    /// but for the configuration, which is the application's own, and the folder of the memories, the user's own.
     fn take(&self, handed: Handed<'_>, by: &str) -> Result<(), SystemFailure> {
         let file = match handed {
             Handed::OfWorkspace { workspace, file } => workspace.join(file),
-            Handed::Own(path) if path.ends_with("config.jsonc") => path.to_owned(),
+            Handed::Own(path) if path.ends_with("config.jsonc") || path.ends_with("Memory") => path.to_owned(),
             Handed::Own(_) => panic!("{handed:?} goes to {by}"),
         };
         self.given.lock().unwrap().push((file, by.to_owned()));
@@ -232,6 +232,21 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     go(&mut rt, Surface::Customization);
     let docs = feature_customization::written_key(&feature_customization::Written::Connector(String::from("docs")));
     until(&mut rt, "their own connector", |rt| element(rt, &docs).is_some() && !is_told(rt));
+}
+
+/// The memories are files in the folder of the user. The button opens it, also before there is a memory.
+#[test]
+fn the_folder_of_the_memories_is_opened_from_the_settings() {
+    let desktop = Desktop::new("files-memories");
+    let folder = desktop.default_folder().join("Memory");
+    let (_host, mut rt) = desktop.start(false, Surface::Settings);
+    press(&mut rt, "settings/tab-memory");
+    until(&mut rt, "the page", |rt| element(rt, "settings/memory-empty").is_some());
+    assert!(!folder.exists(), "nothing is made before it is needed");
+    press(&mut rt, "settings/memory-folder");
+    rt.state.host().flush_background();
+    assert_eq!(desktop.applications.given(), [(folder.clone(), String::from("the default one"))]);
+    assert_eq!((error(&rt), folder.is_dir()), (None, true));
 }
 
 /// The key that opens a project asks the system for the folder, a new chat begins in the one that was

@@ -68,12 +68,12 @@ pub use identity::{
 pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
 pub use links::{LinkTarget, link_target};
 pub use memory::{
-    DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
-    MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES,
-    MemoryBatchRecord, MemoryCommitError, MemoryContextKey, MemoryDocument, MemoryDoneRecord, MemoryEditOutcome,
-    MemoryEntry, MemoryEntryId, MemoryError, MemoryInjection, MemoryJobRecord, MemoryPorts, MemoryProjection,
-    MemoryRefreshKind, MemoryRequest, MemoryScope, MemoryService, MemorySyncRecord, MemoryWorkerState,
-    SettledMemoryItem, build_injection, decode_memory, encode_memory, memory_context_limit, memory_revision,
+    MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES, Memory,
+    MemoryAnswer, MemoryBatchRecord, MemoryCarrier, MemoryCommitError, MemoryContextKey, MemoryContextPorts,
+    MemoryDoneRecord, MemoryDraft, MemoryEnd, MemoryError, MemoryField, MemoryFile, MemoryFilter, MemoryId,
+    MemoryInput, MemoryItem, MemoryJobRecord, MemoryListing, MemoryMark, MemoryPage, MemoryPorts, MemoryPress,
+    MemoryRequest, MemoryScope, MemoryService, MemoryState, MemorySyncRecord, MemoryUnread, MemoryWorkerState,
+    NumberedRefresh, ReadContext, SettledMemoryItem, carried_into, memory_project,
 };
 pub use produced::{ChatOutput, ChatWrites, FinishedFile, ToolWrite, WriteKind, is_work_file};
 pub use project_output::{

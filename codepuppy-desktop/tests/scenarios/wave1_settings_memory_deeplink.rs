@@ -1,13 +1,14 @@
-//! Scenario (wave 1, T10/T13): the settings page, the memory file, deep links and data clear as
+//! Scenario (wave 1, T10/T13): the settings page, the memories, deep links and data clear as
 //! the desktop host composes them. Two windows edit disjoint groups across every settings
 //! section and every edit lands exactly once; text typed into the settings fields through keys
-//! and the input method stays the window's until it is applied; an edit of the memory file
-//! outside the desktop is never overwritten by a window still holding the old text, and memory
-//! candidates are confirmed or dismissed one by one; links that arrive before any window is ready
-//! wait and land in arrival order on the first frame, and a chat link opens its own workspace and
-//! session without touching another draft; the engine keeps its projection of the capability config
-//! while the user mends it; and a clear wipes only after every writer drained,
-//! a data clear emptying the data root and nothing outside it.
+//! and the input method stays the window's until it is applied; every memory is a file in the
+//! folder of the user, which the page lists, adds, changes, gives to a project and deletes; an
+//! edit of that file outside the desktop is never overwritten by a window still holding the old
+//! text, and a proposed memory is confirmed or deleted with its own buttons; links that arrive before
+//! any window is ready wait and land in arrival order on the first frame, and a chat link opens its
+//! own workspace and session without touching another draft; the engine keeps its projection of the
+//! capability config while the user mends it; and a clear wipes only after every writer drained,
+//! a data clear emptying the data root and nothing outside it, the memories included.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/desktop.rs"]
@@ -17,19 +18,21 @@ mod support;
 mod fixtures;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_desktop::{Composition, DesktopHost, LinkOutcome, Surface};
+use codepuppy_desktop::bindings::status::TOAST_KEY;
+use codepuppy_desktop::{DesktopHost, LinkOutcome, Surface, WindowShell};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{CapabilityEdit, CapabilityEditError, CapabilityKey};
-use codepuppy_ui::components::Component;
-use codepuppy_ui::host::{Ime, Key, Mods};
-use codepuppy_ui::{ChoiceLabel, Locale, Node};
-use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase, InterfaceLanguage, MemoryScope};
+use codepuppy_ui::components::{Component, SettingRow};
+use codepuppy_ui::host::{Ime, Key, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Node};
+use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase, InterfaceLanguage};
 use feature_conversation::COMPOSER;
 use feature_models::DRAFT_KEY;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
@@ -37,17 +40,131 @@ use fixtures::*;
 use serde_json::json;
 use support::*;
 
-/// The user's private memory file: inside the data root, so a data clear takes it with the rest.
-fn memory_file(composition: &Composition) -> PathBuf {
-    composition.memory.path(&MemoryScope::UserPrivate)
+/// The memories `rt` lists: what each is called and which chats use it.
+fn memories(rt: &Runtime<WindowShell>) -> Vec<[String; 2]> {
+    let host = host_of(rt);
+    let page = host.page(rt.state.window()).unwrap();
+    let say = I18nCatalog::new(Locale::EnUs);
+    let text = |label: ChoiceLabel| match label {
+        ChoiceLabel::Text(text) => text,
+        ChoiceLabel::Message(key) => say.text_or_key(key).to_owned(),
+    };
+    let row = |index| page.component::<SettingRow>(&format!("settings/memory-item:{index}")).cloned();
+    let said = |row: SettingRow| {
+        let about = text(row.description.unwrap());
+        [text(row.title), about.rsplit_once(" · ").unwrap().0.to_owned()]
+    };
+    (0..).map_while(row).map(said).collect()
 }
 
-/// The memory text `window` shows, and whether its status is an alert (conflict or unavailable).
-fn memory_view(host: &DesktopHost, window: WindowId) -> (String, bool) {
-    let page = host.page(window).unwrap();
-    let Some(Node::TextInput { value, .. }) = page.find("settings/memory-text") else { panic!("no memory text") };
-    let alert = matches!(page.find("settings/memory-status"), Some(Node::Alert { .. }));
-    (value.clone(), alert)
+/// Redraws `rt` as the loop of the application does until `done`: what another program wrote is found by itself.
+fn follow(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(rt) {
+        assert!(Instant::now() < deadline, "no {what}: {:?}", memories(rt));
+        std::thread::sleep(Duration::from_millis(5));
+        refresh(rt);
+    }
+}
+
+/// The names of the files in the folder of the memories.
+fn memory_files(user: &TempRoot) -> Vec<PathBuf> {
+    let Ok(listed) = fs::read_dir(user.path.join("Memory")) else { return Vec::new() };
+    let mut files: Vec<_> = listed.map(|file| file.unwrap().path()).collect();
+    files.sort();
+    files
+}
+
+/// The lines of the head of `file` without its identity, and the text below it.
+fn memory_text(file: &Path) -> (Vec<String>, String) {
+    let text = fs::read_to_string(file).unwrap();
+    let (head, body) = text.strip_prefix("---\n").unwrap().split_once("---\n").unwrap();
+    let head = head.lines().filter(|line| !line.starts_with("id: ")).map(str::to_owned).collect();
+    (head, body.to_owned())
+}
+
+const PRIVATE: [&str; 2] = ["user-private", "active"];
+
+/// The memories in the folder the user sees, by the page: one is added, changed, given to another project's chats and
+/// deleted, each in its own file, and every window and the engines follow.
+#[test]
+fn every_memory_is_a_file_of_the_user_and_the_page_adds_changes_gives_and_deletes_it() {
+    let (root, user) = (TempRoot::new("w1-memories", BuildChannel::Dev), TempRoot::new("w1-user", BuildChannel::Dev));
+    let composition = sealed_composition(&root);
+    let of_before =
+        write_memory(&user.path, "847b96a2", "Use small commits", ["project:/repo/b", "active"], "One each.");
+    let gateway = Arc::new(ScriptedGateway::default());
+    let host = start(&composition, &gateway, Extras::of_user(&user));
+    let (w1, w2) = (host.open_window(Surface::Settings), host.open_window(Surface::Settings));
+    let mut rt1 = runtime(w1, false);
+    let mut rt2 = runtime(w2, false);
+    press(&mut rt1, "settings/tab-memory");
+    press(&mut rt2, "settings/tab-memory");
+    let say = I18nCatalog::new(Locale::EnUs);
+    let [here, everywhere] =
+        [codepuppy_ui::Message::SettingsMemoryHere, codepuppy_ui::Message::SettingsMemoryEverywhere]
+            .map(|message| say.text(message).to_owned());
+    let shown = |rows: &[[&str; 2]]| rows.iter().map(|row| row.map(str::to_owned)).collect::<Vec<_>>();
+    follow(&mut rt1, "memory of before", |rt| memories(rt) == shown(&[["Use small commits", "b"]]));
+
+    // A new one belongs to the project of the window. It is stored in a file of its own, named after its title.
+    press(&mut rt1, "settings/memory-add");
+    press(&mut rt1, "settings/memory-title");
+    type_text(&mut rt1, "Answer in Chinese");
+    press(&mut rt1, "settings/memory-body");
+    type_text(&mut rt1, "First the answer");
+    key(&mut rt1, Key::Enter, Mods::NONE);
+    ime(&mut rt1, Ime::Commit(String::from("再说原因")));
+    assert_eq!(memory_files(&user), std::slice::from_ref(&of_before), "typing writes nothing");
+    press(&mut rt1, "settings/memory-save");
+    assert!(element(&rt1, "settings/memory-dialog").is_none());
+    let files = memory_files(&user);
+    let added = files.iter().find(|file| **file != of_before).unwrap().clone();
+    assert_eq!(files.len(), 2);
+    assert!(added.file_name().unwrap().to_str().unwrap().starts_with("answer-in-chinese-"), "{added:?}");
+    let of_window = format!("scope: project:{}", workspace().as_str());
+    let head = |scope: &str| {
+        ["title: Answer in Chinese", scope, "state: active"].into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(memory_text(&added), (head(&of_window), String::from("First the answer\n再说原因\n")));
+    refresh(&mut rt2);
+    for rt in [&rt1, &rt2] {
+        assert_eq!(memories(rt), shown(&[["Answer in Chinese", &here], ["Use small commits", "b"]]));
+    }
+    // The window lists those its project carries, or all.
+    press(&mut rt2, "settings/memory-filter#1");
+    assert_eq!(memories(&rt2), shown(&[["Answer in Chinese", &here]]));
+    press(&mut rt2, "settings/memory-filter#0");
+
+    // It is given to every project, and its text is changed: the same file.
+    let carried = || {
+        let own = root.path.join("memory-context").join("fbe36458120d71342f60b678619dd8fc.md");
+        fs::read_to_string(own).unwrap_or_default()
+    };
+    assert!(!carried().contains("First the answer"));
+    press(&mut rt2, "settings/memory-edit:0");
+    assert_eq!(field(&host, rt2.state.window(), "settings/memory-title").0, "Answer in Chinese");
+    pick_option(&mut rt2, "settings/memory-scope", &everywhere);
+    press(&mut rt2, "settings/memory-body");
+    type_text(&mut rt2, ". ");
+    press(&mut rt2, "settings/memory-save");
+    assert_eq!(memory_files(&user), files);
+    let (stored, body) = memory_text(&added);
+    assert_eq!(stored, head("scope: user-private"));
+    assert!(body.contains(". ") && body.contains("再说原因"), "{body}");
+    assert_eq!(memories(&rt2)[0], ["Answer in Chinese", &everywhere]);
+    assert!(carried().contains("再说原因"), "the engines are told of it at once: {}", carried());
+
+    // Deleted, by the button of its row.
+    press(&mut rt2, "settings/memory-delete:0");
+    let words = say.filled(codepuppy_ui::Message::SettingsMemoryDeleted, "Answer in Chinese");
+    assert!(rt2.elements().iter().any(|info| info.text.as_deref() == Some(&words)), "{TOAST_KEY} says so");
+    assert_eq!(memory_files(&user), std::slice::from_ref(&of_before));
+    assert!(!carried().contains("再说原因"));
+    refresh(&mut rt1);
+    assert_eq!(memories(&rt1), shown(&[["Use small commits", "b"]]));
+    assert_eq!(memory_text(&of_before).1, "One each.\n", "nobody touched that one");
+    assert!(!root.path.join("state/memory").exists(), "nothing of them is kept a second time");
 }
 
 #[test]
@@ -128,69 +245,56 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
 }
 
 #[test]
-fn a_hand_edit_of_the_memory_file_is_never_overwritten_by_a_window_holding_the_old_text() {
-    let root = TempRoot::new("w1-memory", BuildChannel::Dev);
+fn a_hand_edit_of_a_memory_is_never_overwritten_by_a_window_holding_the_old_text() {
+    let (root, user) =
+        (TempRoot::new("w1-memory", BuildChannel::Dev), TempRoot::new("w1-memory-user", BuildChannel::Dev));
     let composition = sealed_composition(&root);
+    let file = write_memory(&user.path, "commits", "Commits", PRIVATE, "prefer small ones");
     let gateway = Arc::new(ScriptedGateway::default());
-    let host = start(&composition, &gateway, Extras::none());
-    let (w1, w2) = (host.open_window(Surface::Settings), host.open_window(Surface::Settings));
-    let (id1, id2) = (w1.window(), w2.window());
-    let mut rt1 = runtime(w1, false);
-    let mut rt2 = runtime(w2, false);
-    press(&mut rt1, "settings/tab-memory");
-    press(&mut rt2, "settings/tab-memory");
-    assert_eq!(memory_view(&host, id1), (String::new(), false));
+    let host = start(&composition, &gateway, Extras::of_user(&user));
+    let shell = host.open_window(Surface::Settings);
+    let window = shell.window();
+    let mut rt = runtime(shell, false);
+    press(&mut rt, "settings/tab-memory");
+    follow(&mut rt, "list", |rt| memories(rt).len() == 1);
+    press(&mut rt, "settings/memory-edit:0");
+    assert_eq!(field(&host, window, "settings/memory-body").0, "prefer small ones\n");
 
-    // Window 1 writes a first entry; window 2, which has no draft, shows it.
-    host.set_memory_draft(id1, "- prefer small commits").unwrap();
-    press(&mut rt1, "settings/memory-save");
-    let file = memory_file(&composition);
-    assert!(fs::read_to_string(&file).unwrap().contains("prefer small commits"));
-    refresh(&mut rt2);
-    assert_eq!(memory_view(&host, id2), (String::from("- prefer small commits\n"), false));
-
-    // Window 1 starts another edit; meanwhile the user edits the file in an editor.
-    let draft = "- prefer small commits\n- run the gate before pushing";
-    host.set_memory_draft(id1, draft).unwrap();
-    let mut by_hand = fs::read_to_string(&file).unwrap();
-    by_hand.push_str("- [x] keep the changelog current\n");
-    fs::write(&file, &by_hand).unwrap();
-    host.refresh_memory();
-    refresh(&mut rt1);
-    refresh(&mut rt2);
-    assert_eq!(memory_view(&host, id1), (draft.to_owned(), true), "window 1 keeps its text and is told");
-    let (shown, alert) = memory_view(&host, id2);
-    assert!(shown.contains("keep the changelog current") && !alert, "window 2 shows the file as it is: {shown}");
-
-    // Saving the stale text is refused off the frame path; the hand edit stays.
-    host.settings_action(id1, SettingsAction::SaveMemory(draft.to_owned())).unwrap();
-    refresh(&mut rt1);
+    // The user edits the file in an editor meanwhile, with a line of their own in its head.
+    let by_hand =
+        "---\nid: commits\ntitle: Commit rules\nscope: user-private\ntags: git\n---\nkeep the changelog current\n";
+    fs::write(&file, by_hand).unwrap();
+    follow(&mut rt, "edit", |rt| memories(rt)[0][0] == "Commit rules");
+    press(&mut rt, "settings/memory-title");
+    type_text(&mut rt, "!");
+    let typed = field(&host, window, "settings/memory-title").0;
+    press(&mut rt, "settings/memory-save");
+    let changed = I18nCatalog::new(Locale::EnUs).text(codepuppy_ui::Message::SettingsMemoryChanged);
+    assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(changed)), "the user is told why");
     assert_eq!(fs::read_to_string(&file).unwrap(), by_hand);
-    assert_eq!(memory_view(&host, id1), (draft.to_owned(), true), "the draft is kept and the conflict shown");
+    assert_eq!(field(&host, window, "settings/memory-title").0, typed, "what was typed stays");
 
-    // Reload rebuilds the view from the file; the user re-applies the edit and it lands.
-    press(&mut rt1, "settings/memory-reload");
-    let (rebuilt, alert) = memory_view(&host, id1);
-    assert!(!alert);
-    assert_eq!(rebuilt, "- prefer small commits\n- keep the changelog current\n");
-    host.set_memory_draft(id1, &format!("{rebuilt}- run the gate before pushing")).unwrap();
-    press(&mut rt1, "settings/memory-save");
-    let stored = fs::read_to_string(&file).unwrap();
-    for entry in ["prefer small commits", "keep the changelog current", "run the gate before pushing"] {
-        assert!(stored.contains(entry), "{entry} in {stored}");
-    }
-    assert!(stored.contains("keep the changelog current <!-- mem:"), "the hand-written entry got an identity");
-    refresh(&mut rt2);
-    assert_eq!(memory_view(&host, id2).0, format!("{rebuilt}- run the gate before pushing\n"));
+    // Opened again it shows the file as it is, the edit lands, and the line of the user stays.
+    press(&mut rt, "settings/memory-dialog:close");
+    press(&mut rt, "settings/memory-edit:0");
+    assert_eq!(field(&host, window, "settings/memory-body").0, "keep the changelog current\n");
+    press(&mut rt, "settings/memory-title");
+    type_text(&mut rt, "!");
+    press(&mut rt, "settings/memory-save");
+    let (head, body) = memory_text(&file);
+    assert_eq!(body, "keep the changelog current\n");
+    assert_eq!(head[1..], ["scope: user-private", "state: active", "tags: git"], "{head:?}");
+    assert!(head[0].contains('!'), "{head:?}");
 }
 
 #[test]
 fn links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_first_frame() {
     let root = TempRoot::new("w1-links", BuildChannel::Dev);
+    let user = TempRoot::new("w1-links-user", BuildChannel::Dev);
     let composition = sealed_composition(&root);
-    write(&memory_file(&composition), b"- answer in English\n");
+    write_memory(&user.path, "language", "Answer in English", PRIVATE, "");
     let gateway = Arc::new(ScriptedGateway::default());
-    let host = start(&composition, &gateway, Extras::none());
+    let host = start(&composition, &gateway, Extras::of_user(&user));
 
     // Cold start: the operating system hands over links before the first window exists.
     assert_eq!(host.ingest_deep_link("codepuppy://chat?prompt=Summarize%20the%20diff").unwrap(), LinkOutcome::Queued);
@@ -205,17 +309,17 @@ fn links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_fi
     let shell = host.open_window(Surface::Models);
     let window = shell.window();
     assert_eq!(host.pending_deep_links(), 3);
-    // The user edits the memory file before that window draws: the link shows the file as it is.
-    write(&memory_file(&composition), b"- answer in English\n- [x] cite the file you changed\n");
+    // The user edits the memory before that window draws: the link shows the file as it is.
+    write_memory(&user.path, "language", "Answer in Welsh", PRIVATE, "");
     let mut rt = runtime(shell, false);
     let host = host_of(&rt);
     assert_eq!(host.pending_deep_links(), 0, "the first frame took every waiting link");
     assert_eq!(host.draft(window), "Summarize the diff", "the chat link filled the draft");
     assert_eq!(host.window(window).unwrap().surface, Surface::Settings, "the last link decides the page");
     assert_eq!(host.settings_section(window), Some(SettingsSectionTab::Memory));
-    refresh(&mut rt);
+    follow(&mut rt, "memory", |rt| !memories(rt).is_empty());
+    assert_eq!(memories(&rt)[0][0], "Answer in Welsh");
     let host = host_of(&rt);
-    assert_eq!(memory_view(host, window), (String::from("- answer in English\n- cite the file you changed\n"), false));
 
     // Once a window is ready, a link lands at once.
     assert_eq!(
@@ -341,6 +445,8 @@ fn field(host: &DesktopHost, window: WindowId, key: &str) -> (String, Option<Str
     match node(host, window, key) {
         Node::TextInput { value, .. } => (value, None),
         Node::Textbox { value, preedit, .. } => (value, preedit),
+        Node::Component(Component::TextField(field)) => (field.value, field.preedit),
+        Node::Component(Component::TextArea(area)) => (area.value, area.preedit),
         other => panic!("{key} is not a text field: {other:?}"),
     }
 }
@@ -445,66 +551,64 @@ fn text_typed_into_the_settings_with_keys_and_the_input_method_stays_the_windows
         assert_eq!(field(&host, id, TEXT), (String::from("{} // 宋体\n"), None));
     }
     assert!(element(&rt1, SAVE).unwrap().disabled);
-
-    // In the memory editor Return starts a new line, and Save writes the text.
-    press(&mut rt1, "settings/tab-memory");
-    press(&mut rt1, "settings/memory-text");
-    type_text(&mut rt1, "- answer in English");
-    key(&mut rt1, Key::Enter, Mods::NONE);
-    ime(&mut rt1, Ime::Commit(String::from("- 引用改动的文件")));
-    assert_eq!(field(&host, id1, "settings/memory-text").0, "- answer in English\n- 引用改动的文件");
-    assert!(!memory_file(&composition).exists(), "typing writes nothing");
-    press(&mut rt1, "settings/memory-save");
-    let stored = fs::read_to_string(memory_file(&composition)).unwrap();
-    assert!(stored.contains("answer in English") && stored.contains("引用改动的文件"), "{stored}");
 }
 
+/// The assistant may write a memory for the user to decide about. It is told above the list, and each has its own
+/// buttons.
 #[test]
-fn each_memory_candidate_is_confirmed_or_dismissed_with_its_own_button() {
-    let root = TempRoot::new("w1-candidates", BuildChannel::Dev);
+fn a_proposed_memory_is_confirmed_or_deleted_with_its_own_button() {
+    let (root, user) =
+        (TempRoot::new("w1-proposed", BuildChannel::Dev), TempRoot::new("w1-proposed-user", BuildChannel::Dev));
     let composition = sealed_composition(&root);
-    let file = memory_file(&composition);
-    write(&file, b"- prefer small commits\n- [ ] use two-space indents\n- [ ] run the gate before pushing\n");
+    let proposed = ["user-private", "candidate"];
+    let kept = write_memory(&user.path, "kept", "Prefer small commits", PRIVATE, "");
+    let indents = write_memory(&user.path, "indents", "Use two-space indents", proposed, "never tabs");
+    let gate = write_memory(&user.path, "gate", "Run the gate before pushing", proposed, "all of it");
     let gateway = Arc::new(ScriptedGateway::default());
-    let host = start(&composition, &gateway, Extras::none());
+    let host = start(&composition, &gateway, Extras::of_user(&user));
     let (w1, w2) = (host.open_window(Surface::Settings), host.open_window(Surface::Settings));
-    let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
     press(&mut rt1, "settings/tab-memory");
     press(&mut rt2, "settings/tab-memory");
-    let candidates = |window| match host.page(window).unwrap().find("settings/memory-candidates") {
-        Some(Node::ActionList { entries, .. }) => entries.clone(),
-        _ => Vec::new(),
+    follow(&mut rt1, "list", |rt| memories(rt).len() == 3);
+    let index = |rt: &Runtime<WindowShell>, title: &str| memories(rt).iter().position(|row| row[0] == title).unwrap();
+    let carried = || {
+        let own = root.path.join("memory-context").join("fbe36458120d71342f60b678619dd8fc.md");
+        fs::read_to_string(own).unwrap_or_default()
     };
-    assert_eq!(candidates(id1), ["use two-space indents", "run the gate before pushing"]);
-    assert_eq!(memory_view(&host, id1).0, "- prefer small commits\n", "candidates are not part of the text");
+    follow(&mut rt1, "copy of the engine", |_| carried().contains("Prefer small commits"));
+    assert!(!carried().contains("never tabs"), "nobody confirmed it");
+    assert!(index(&rt1, "Prefer small commits") == 2, "those that wait are first");
+    let says = |rt: &Runtime<WindowShell>, waiting: usize| {
+        let words =
+            I18nCatalog::new(Locale::EnUs).filled(codepuppy_ui::Message::SettingsMemoryWaiting, &waiting.to_string());
+        rt.elements().iter().any(|info| info.text.as_deref() == Some(&words))
+    };
+    assert!(says(&rt1, 2));
+    press(&mut rt1, "settings/memory-review");
+    assert_eq!(focused(&rt1).as_deref(), Some("settings/memory-confirm:0"));
 
-    // Window 1 confirms the first candidate: it joins the memory text, in the file and on screen.
-    press(&mut rt1, &codepuppy_ui::action_list_key("settings/memory-candidates", 0, "confirm"));
-    assert_eq!(candidates(id1), ["run the gate before pushing"]);
-    assert_eq!(memory_view(&host, id1), (String::from("- prefer small commits\n- use two-space indents\n"), false));
-    let stored = fs::read_to_string(&file).unwrap();
-    assert!(stored.contains("- [x] use two-space indents"), "{stored}");
-    assert!(stored.contains("- [ ] run the gate before pushing"), "{stored}");
+    let first = index(&rt1, "Use two-space indents");
+    press(&mut rt1, &format!("settings/memory-confirm:{first}"));
+    assert_eq!(memory_text(&indents).0[2], "state: active");
+    assert_eq!(memory_text(&gate).0[2], "state: candidate");
+    assert!(carried().contains("never tabs") && says(&rt1, 1), "{}", carried());
 
-    // Window 2 still shows both. A press on the first is about that one, and the other keeps waiting.
-    let (x, y) = rt2.find(&codepuppy_ui::action_list_key("settings/memory-candidates", 0, "dismiss")).unwrap();
+    // Window 2 still shows both. A press on the first is about that one, which waits no more.
+    let (x, y) = rt2.find(&format!("settings/memory-confirm:{first}")).unwrap();
+    let before = fs::read_to_string(&indents).unwrap();
     rt2.pointer_down(x, y);
     rt2.pointer_up(x, y);
     refresh(&mut rt2);
-    assert_eq!(fs::read_to_string(&file).unwrap(), stored, "the row it was pressed in has another one by now");
-
-    // Window 2 sees it and dismisses the other: it is deleted from the file.
-    refresh(&mut rt2);
-    assert_eq!(candidates(id2), ["run the gate before pushing"]);
-    press(&mut rt2, &codepuppy_ui::action_list_key("settings/memory-candidates", 0, "dismiss"));
-    assert!(candidates(id2).is_empty());
-    let stored = fs::read_to_string(&file).unwrap();
-    assert!(!stored.contains("run the gate before pushing"), "{stored}");
-    assert_eq!(memory_view(&host, id2), (String::from("- prefer small commits\n- use two-space indents\n"), false));
-    refresh(&mut rt1);
-    assert!(candidates(id1).is_empty());
+    assert_eq!(fs::read_to_string(&indents).unwrap(), before);
+    assert_eq!(memory_text(&gate).0[2], "state: candidate", "the other keeps waiting");
+    let other = index(&rt2, "Run the gate before pushing");
+    press(&mut rt2, &format!("settings/memory-delete:{other}"));
+    let mut left = [kept, indents];
+    left.sort();
+    assert_eq!(memory_files(&user), left);
+    assert!(element(&rt2, "settings/memory-waiting").is_none());
 }
 
 #[test]
@@ -585,8 +689,10 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     let root = TempRoot::new("w1-data-clear", BuildChannel::Dev);
     let outside = TempRoot::new("w1-data-clear-outside", BuildChannel::Dev);
     write(&outside.path.join("keep.txt"), b"not the desktop's");
+    let user = TempRoot::new("w1-data-clear-user", BuildChannel::Dev);
     let composition = sealed_composition(&root);
-    write(&memory_file(&composition), b"- answer in English\n");
+    let memory = write_memory(&user.path, "language", "Answer in English", PRIVATE, "");
+    write(composition.layout.path(LayoutKey::Config), b"{}");
     let bytes = composition.wiper.bytes();
     assert!(bytes > Some(0));
     #[cfg(unix)]
@@ -594,7 +700,7 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     assert_eq!(composition.wiper.bytes(), bytes, "what a link leads to does not go and does not count");
     let gateway = Arc::new(ScriptedGateway::default());
     let clock = clock();
-    let host = start(&composition, &gateway, Extras { clock: Arc::clone(&clock), ..Extras::none() });
+    let host = start(&composition, &gateway, Extras { clock: Arc::clone(&clock), ..Extras::of_user(&user) });
     let account = host.open_window(Surface::Account);
     let settings = host.open_window(Surface::Settings);
     let chat = host.open_window(Surface::Models);
@@ -609,32 +715,33 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     press(&mut settings_rt, "settings/tab-appearance");
     host.settings_action(settings_id, SettingsAction::SetFontSize(18)).unwrap();
     press(&mut settings_rt, "settings/tab-memory");
-    assert_eq!(memory_view(host, settings_id).0, "- answer in English\n");
-    host.set_memory_draft(settings_id, "- an unsaved thought").unwrap();
+    follow(&mut settings_rt, "memory", |rt| memories(rt).len() == 1);
+    press(&mut settings_rt, "settings/memory-add");
+    press(&mut settings_rt, "settings/memory-title");
+    type_text(&mut settings_rt, "Saved while clearing");
     press(&mut chat_rt, DRAFT_KEY);
     type_text(&mut chat_rt, "an unsent prompt");
     assert!(composition.layout.path(LayoutKey::Auth).exists());
     assert!(composition.layout.path(LayoutKey::Settings).exists());
 
-    // A settings edit and a memory save queued after the clear began still land before the wipe,
-    // and go with it: nothing written for the old data reappears after the clear.
+    // A settings edit queued after the clear began still lands before the wipe and goes with it: nothing written for
+    // the old data reappears after the clear. The memories are files of the user in their own folder: every one stays.
     host.clear_as_asked(settings_id, ClearLevel::Data).unwrap();
     host.settings_action(settings_id, SettingsAction::SetFontSize(20)).unwrap();
-    host.settings_action(settings_id, SettingsAction::SaveMemory(String::from("- saved while clearing"))).unwrap();
+    host.settings_action(settings_id, SettingsAction::SaveMemory).unwrap();
     host.flush_background();
     let done = host.clear_phase();
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
     assert_eq!(host.pending_settings_writes(), 0);
     host.flush_background();
-    assert!(!memory_file(&composition).exists(), "the memory saved while clearing went with the wipe");
+    assert!(memory_files(&user).contains(&memory) && memory_files(&user).len() == 2, "{:?}", memory_files(&user));
 
     // The data root is empty; what a link inside it pointed at is not the desktop's and stays.
     assert!(root.path.is_dir(), "the root itself stays for the next start");
     assert_eq!(fs::read_dir(&root.path).unwrap().count(), 0, "every entry inside the data root is gone");
     assert_eq!(fs::read(outside.path.join("keep.txt")).unwrap(), b"not the desktop's");
 
-    // Every service shows the first run: signed out in a new epoch, default settings, no memory,
-    // no typed drafts.
+    // Every service shows the first run: signed out in a new epoch, default settings, no typed drafts.
     let snapshot = host.account_snapshot().unwrap();
     assert_eq!(snapshot.auth_state, AuthState::SignedOut);
     assert!(snapshot.epoch > signed_in_epoch);
@@ -642,7 +749,7 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size).unwrap_or(14), 14);
     refresh(&mut settings_rt);
     refresh(&mut chat_rt);
-    assert_eq!(memory_view(host, settings_id), (String::new(), false));
+    follow(&mut settings_rt, "memories", |rt| memories(rt).len() == 2);
     assert_eq!(host.draft(chat_id), "");
     drop((rt, settings_rt, chat_rt));
 

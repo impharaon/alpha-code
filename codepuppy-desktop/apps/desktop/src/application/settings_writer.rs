@@ -33,7 +33,7 @@ use codepuppy_ui::I18nCatalog;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use super::HostError;
-use super::memory_worker::MemorySyncOutcome;
+use super::memory_worker::{MemorySyncOutcome, sync_outcome};
 use crate::bindings::settings::{
     DesktopSettings, SettingsEffect, apply, capability_view, not_loaded, parts_ignored, set_new_chat_model,
 };
@@ -124,10 +124,8 @@ impl WriterState {
             SettingsEffect::Read => self.service.shared_snapshot().ui.is_some(),
             SettingsEffect::Refused(_) => false,
         };
-        let memory_sync = self.context.as_ref().filter(|_| carries && can_sync).map(|context| {
-            let (seq, res) = context.refresh_numbered();
-            MemorySyncOutcome { seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
-        });
+        let context = self.context.as_ref().filter(|_| carries && can_sync);
+        let memory_sync = context.map(|context| sync_outcome(context.refresh()));
         WriteOutcome { effect, memory_sync }
     }
 

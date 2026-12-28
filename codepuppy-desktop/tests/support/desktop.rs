@@ -153,6 +153,15 @@ pub fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// Puts the memory `id` of the user into `folder`, their own one, as 0.3.10 writes it, and returns its file. `scope` is
+/// `user-private`, `project:<directory>` or `unassigned`; `state` is `active` or `candidate`.
+pub fn write_memory(folder: &Path, id: &str, title: &str, [scope, state]: [&str; 2], body: &str) -> PathBuf {
+    let file = folder.join("Memory").join(format!("{id}.md"));
+    let head = format!("---\nid: {id}\ntitle: {title}\nscope: {scope}\nstate: {state}\n---\n");
+    write(&file, format!("{head}{body}\n").as_bytes());
+    file
+}
+
 /// Leaves `models` in the data root of `composition` as what an engine registered. For a host without an
 /// engine of its own, which does not ask what it registered them for. The application leaves its own.
 pub fn write_engine_models(composition: &Composition, models: &[(&str, &str)]) {

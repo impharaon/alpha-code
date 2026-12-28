@@ -461,26 +461,55 @@ messages! {
         en: "Installed extensions stay as they are"
     }
     SettingsStorageNothing = "settings.storage.nothing" { zh: "没有可回收的缓存", en: "There is nothing to free up" }
-    SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
-    SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
-    SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
-    SettingsMemoryTextPlaceholder = "settings.memory.text.placeholder" { zh: "还没有记忆内容", en: "No memory yet" }
-    SettingsMemorySynced = "settings.memory.synced" { zh: "记忆已是最新", en: "Memory is up to date" }
-    SettingsMemoryPending = "settings.memory.pending" { zh: "记忆正在更新", en: "Memory is updating" }
-    SettingsMemoryConflict = "settings.memory.conflict" {
-        zh: "记忆已在别处修改，请重新载入后再保存",
-        en: "Memory changed elsewhere. Reload it before saving."
+    SettingsMemoryTitle = "settings.memory.title" { zh: "长期记忆", en: "Long-term memory" }
+    SettingsMemoryOpenFolder = "settings.memory.open-folder" { zh: "打开记忆文件夹", en: "Open memory folder" }
+    SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中使用记忆", en: "Use memory in chats" }
+    SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入", en: "Most to bring along" }
+    SettingsMemoryUnit = "settings.memory.unit" { zh: "条", en: "items" }
+    SettingsMemoryWaiting = "settings.memory.waiting" {
+        zh: "有 {} 条来自对话的新记忆等你确认",
+        en: "{} new memories from chats wait for your confirmation"
     }
-    SettingsMemoryUnavailable = "settings.memory.unavailable" { zh: "暂时读不到记忆", en: "Memory can’t be read right now" }
+    SettingsMemoryItems = "settings.memory.items" { zh: "记忆条目", en: "Memories" }
+    SettingsMemoryWhich = "settings.memory.which" { zh: "显示哪些记忆", en: "Which memories to show" }
+    SettingsMemoryAll = "settings.memory.all" { zh: "全部", en: "All" }
+    SettingsMemoryOfProject = "settings.memory.of-project" { zh: "当前项目", en: "This project" }
+    SettingsMemoryAdd = "settings.memory.add" { zh: "添加", en: "Add" }
+    SettingsMemoryEmpty = "settings.memory.empty" { zh: "还没有长期记忆", en: "No long-term memory yet" }
+    SettingsMemoryEmptyHint = "settings.memory.empty.hint" {
+        zh: "在对话里说「记住…」,或在这里添加",
+        en: "Say “remember…” in a chat, or add one here"
+    }
+    SettingsMemoryWaits = "settings.memory.waits" { zh: "待确认", en: "To confirm" }
+    SettingsMemoryConfirm = "settings.memory.confirm" { zh: "确认", en: "Confirm" }
+    SettingsMemoryEdit = "settings.memory.edit" { zh: "编辑 {}", en: "Edit {}" }
+    SettingsMemoryDelete = "settings.memory.delete" { zh: "删除 {}", en: "Delete {}" }
+    SettingsMemoryNew = "settings.memory.new" { zh: "添加记忆", en: "Add memory" }
+    SettingsMemoryChange = "settings.memory.change" { zh: "编辑记忆", en: "Edit memory" }
+    SettingsMemoryName = "settings.memory.name" { zh: "标题", en: "Title" }
+    SettingsMemoryBody = "settings.memory.body" { zh: "内容", en: "Content" }
+    SettingsMemoryCarriedInto = "settings.memory.carried-into" { zh: "带入哪些对话", en: "Which chats use it" }
+    SettingsMemoryHere = "settings.memory.here" { zh: "本项目", en: "This project" }
+    SettingsMemoryEverywhere = "settings.memory.everywhere" { zh: "所有项目", en: "All projects" }
+    SettingsMemoryNowhere = "settings.memory.nowhere" { zh: "未指定(不带入对话)", en: "Not set (not used in chats)" }
+    SettingsMemoryNameFirst = "settings.memory.name-first" { zh: "先写一个标题", en: "Write a title first" }
+    SettingsMemoryDeleted = "settings.memory.deleted" { zh: "已删除「{}」", en: "Deleted “{}”" }
+    SettingsMemoryNotOpened = "settings.memory.not-opened" { zh: "没能打开这条记忆", en: "Couldn’t open this memory" }
+    SettingsMemoryNotSaved = "settings.memory.not-saved" { zh: "没能保存", en: "Couldn’t save" }
+    SettingsMemoryNotDeleted = "settings.memory.not-deleted" { zh: "没能删除", en: "Couldn’t delete" }
+    SettingsMemoryNotConfirmed = "settings.memory.not-confirmed" { zh: "没能确认", en: "Couldn’t confirm" }
+    SettingsMemoryChanged = "settings.memory.changed" {
+        zh: "这条记忆刚被改过,请重新打开再改",
+        en: "This memory was just changed. Open it again, then edit."
+    }
+    SettingsMemoryUnavailable = "settings.memory.unavailable" {
+        zh: "暂时读不到记忆",
+        en: "Memory can’t be read right now"
+    }
     SettingsMemoryNoText = "settings.memory.no-text" {
         zh: "记忆文件不是文本，没有改动它，请用其他应用修正",
         en: "The memory file isn’t text and was left as it is. Correct it in another app."
     }
-    SettingsMemorySave = "settings.memory.save" { zh: "保存记忆", en: "Save memory" }
-    SettingsMemoryReload = "settings.memory.reload" { zh: "重新载入记忆", en: "Reload memory" }
-    SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }
-    SettingsMemoryCandidateConfirm = "settings.memory.candidate.confirm" { zh: "确认", en: "Confirm" }
-    SettingsMemoryCandidateDismiss = "settings.memory.candidate.dismiss" { zh: "忽略并删除", en: "Dismiss and delete" }
     SettingsNotifyAgent = "settings.notify.agent" { zh: "助手完成时通知", en: "Notify when the assistant finishes" }
     SettingsNotifyPermissions = "settings.notify.permissions" { zh: "需要批准时通知", en: "Notify when approval is needed" }
     SettingsNotifyErrors = "settings.notify.errors" { zh: "出错时通知", en: "Notify on errors" }

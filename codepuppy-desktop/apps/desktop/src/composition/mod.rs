@@ -40,7 +40,7 @@ use codepuppy_storage::{
     CloudStateFileStore, CredentialFileStore, CredentialLook, CredentialSealer, CustomProvidersFileStore,
     DataRootWiper, EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb,
     PackagesDbError, PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsavedFilesStore,
-    UnsentTextsFileStore, WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
+    UnsentTextsFileStore, WorkspaceFileStore, WriteHardening, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -170,8 +170,6 @@ pub struct Composition {
     pub perception: PerceptionFiles,
     /// The endpoint route word and the imported instructions directory the engine reads.
     pub engine_inputs: EngineInputFiles,
-    /// The user's memory files, inside the data root so a data clear takes them.
-    pub memory: MemoryFileStore,
     /// The one-click data clear of this data root.
     pub wiper: DataRootWiper,
     /// The engine's extension runtime snapshot, published only from committed ledger rows.
@@ -211,7 +209,6 @@ pub struct SealedAccountComposition {
     capability_config: CapabilityConfigFileStore,
     perception: PerceptionFiles,
     engine_inputs: EngineInputFiles,
-    memory: MemoryFileStore,
     wiper: DataRootWiper,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
     custom_providers: CustomProvidersFileStore,
@@ -238,7 +235,6 @@ impl SealedAccountComposition {
             capability_config: self.capability_config,
             perception: self.perception,
             engine_inputs: self.engine_inputs,
-            memory: self.memory,
             wiper: self.wiper,
             runtime_snapshot: self.runtime_snapshot,
             custom_providers: self.custom_providers,
@@ -299,7 +295,6 @@ pub fn compose_with_sealer(
     let capability_config = CapabilityConfigFileStore::new(&resolved, hardening.clone());
     let perception = PerceptionFiles::new(&resolved, hardening.clone())?;
     let engine_inputs = EngineInputFiles::new(&resolved, hardening.clone());
-    let memory = MemoryFileStore::new(data_root_memory_dir(&resolved), hardening.clone());
     let wiper = DataRootWiper::new(&resolved, hardening.clone());
     let runtime_snapshot = ExtensionRuntimeSnapshotStore::new(&resolved, hardening.clone());
     let custom_providers = CustomProvidersFileStore::new(&resolved, hardening.clone());
@@ -320,7 +315,6 @@ pub fn compose_with_sealer(
         capability_config,
         perception,
         engine_inputs,
-        memory,
         wiper,
         runtime_snapshot,
         custom_providers,
@@ -450,7 +444,7 @@ impl Composition {
             process_endpoints,
             gateway,
             secrets,
-            memory: Box::new(self.memory.clone()),
+            memory: Box::new(MemoryFileStore::new(user_files.default_folder.as_deref(), self.hardening.0.clone())),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
             engine_database: self.engine_storage.database.clone(),

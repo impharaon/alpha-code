@@ -333,15 +333,9 @@ impl DesktopHost {
         Some((field, core.setting_text(window, field)?))
     }
 
-    /// Replaces the text of a settings field with what the user typed: the memory editor's text
-    /// is the window's memory draft, the other one's is the window's text draft.
+    /// Replaces the text of a settings field with what the user typed.
     pub(super) fn edit_settings_field(&self, window: WindowId, field: SettingsTextField, text: String) {
-        if field == SettingsTextField::Memory {
-            // A memory that cannot be read takes no typing; the key is still consumed.
-            self.set_memory_draft(window, &text).ok();
-            return;
-        }
-        self.core.borrow_mut().own::<SettingsScope>().type_capability(window, text);
+        self.core.borrow_mut().own::<SettingsScope>().type_setting(window, field, text);
     }
 
     /// The page text field `focused` names in `window`, with its current text.
@@ -624,7 +618,7 @@ impl DesktopHost {
                     self.edit_settings_field(window, field, text);
                 }
             }
-            Key::Enter => self.edit_settings_field(window, field, format!("{current}\n")),
+            Key::Enter if field.is_multiline() => self.edit_settings_field(window, field, format!("{current}\n")),
             _ => return false,
         }
         true

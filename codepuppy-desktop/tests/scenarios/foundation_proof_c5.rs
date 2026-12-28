@@ -69,7 +69,7 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics, ShutdownReport, StartFailure, StopReport};
 use codepuppy_desktop::{
-    CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
+    CompositionProfile, DesktopHost, HostSeams, Surface, UserFiles, WINDOW_SIZE, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_engine::{
@@ -86,7 +86,6 @@ use codepuppy_session::{
 };
 use codepuppy_ui::approval_part_key;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
-use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON, TIERS};
 use feature_settings::FeatureAction as SettingsAction;
@@ -556,6 +555,18 @@ impl Machine {
         CanonicalDirectory::new(project.to_str().unwrap()).unwrap()
     }
 
+    /// The folder the user has for themselves, with their memories.
+    fn user_folder(&self) -> PathBuf {
+        self.app().parent().unwrap().join("code-puppy")
+    }
+
+    /// The project's memory, or the one for every project, as another program writes it.
+    fn remember(&self, of_project: bool, state: &str, text: &str) -> PathBuf {
+        let scope = if of_project { format!("project:{}", self.project().as_str()) } else { "user-private".into() };
+        let id = format!("{}-{state}", if of_project { "project" } else { "own" });
+        write_memory(&self.user_folder(), &id, "note", [&scope, state], text)
+    }
+
     /// The Production host the application starts, on the activator it starts engines with. The
     /// environment of the process pins the platform to this computer.
     fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
@@ -588,6 +599,7 @@ impl Machine {
             // The ids the application mints; the engine takes them as they are.
             ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),
             process_endpoints,
+            user_files: UserFiles { system: None, default_folder: Some(self.user_folder()) },
             ..self.outside.seams()
         };
         let composed =
@@ -1287,20 +1299,22 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     // everywhere is typed on the settings page. The engine runs before either is there.
     assert_eq!(told(&mut desk, "one", "reply-one"), Vec::<&str>::new());
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
-    let project = MemoryScope::Project(desk.host.workspaces_snapshot().open[0].project.clone());
-    let kept = format!("- [x] {PROJECT_MEMORY}\n- [ ] {PROPOSED_MEMORY}\n");
-    machine.root.compose().memory.commit_memory(&project, None, kept.as_bytes()).unwrap();
+    machine.remember(true, "active", PROJECT_MEMORY);
+    machine.remember(true, "candidate", PROPOSED_MEMORY);
     desk.press(settings, "settings/tab-memory");
-    desk.until("the memory", |desk| {
-        desk.drawn(settings, "settings/memory-save") && desk.host.pending_memory_jobs() == 0
-    });
-    desk.turn();
-    desk.press(settings, "settings/memory-text");
-    desk.rt(settings).ime(Ime::Commit(format!("- {USER_MEMORY}")));
-    desk.turn();
+    desk.until("the memories", |desk| desk.drawn(settings, "settings/memory-item:1"));
+    desk.press(settings, "settings/memory-add");
+    desk.until("the dialog", |desk| desk.drawn(settings, "settings/memory-title"));
+    for (field, text) in [("settings/memory-title", "languages"), ("settings/memory-body", USER_MEMORY)] {
+        desk.press(settings, field);
+        desk.rt(settings).ime(Ime::Commit(text.to_owned()));
+        desk.turn();
+    }
+    // It would belong to the project; the user has it everywhere.
+    desk.press(settings, "settings/memory-scope");
+    desk.press(settings, "settings/memory-scope#1");
     desk.press(settings, "settings/memory-save");
-    desk.until("the memory file", |desk| desk.host.pending_memory_jobs() == 0);
-    desk.turn();
+    desk.until("the memory file", |desk| desk.drawn(settings, "settings/memory-item:2"));
     assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);
 
     // One item at most: the project's own comes first.
@@ -1338,8 +1352,7 @@ fn memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_ar
     let composition = machine.root.compose();
     let off = json!({ "v": 1, "ui": { "memory": { "inject": false } } });
     write(composition.layout.path(LayoutKey::Settings), off.to_string().as_bytes());
-    let kept = format!("- [x] {USER_MEMORY}\n");
-    composition.memory.commit_memory(&MemoryScope::UserPrivate, None, kept.as_bytes()).unwrap();
+    machine.remember(false, "active", USER_MEMORY);
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
@@ -1373,8 +1386,7 @@ fn memories_that_were_switched_off_when_the_engine_started_reach_it_once_they_ar
 fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
     let machine = Machine::new("c5-memory-outside");
     machine.ran_before();
-    let memory = machine.root.compose().memory;
-    memory.commit_memory(&MemoryScope::UserPrivate, None, format!("- [x] {USER_MEMORY}\n").as_bytes()).unwrap();
+    let own = machine.remember(false, "active", USER_MEMORY);
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let chat = desk.open(Surface::Models);
@@ -1402,14 +1414,13 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
 
     assert_eq!(told(&mut desk, "one", "reply-one"), [USER_MEMORY]);
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
-    // The last entry of the user's own file is deleted, and the project gets a file it never had.
-    let project = MemoryScope::Project(desk.host.workspaces_snapshot().open[0].project.clone());
-    std::fs::write(memory.path(&MemoryScope::UserPrivate), "").unwrap();
-    std::fs::write(memory.path(&project), format!("- [x] {PROJECT_MEMORY}\n")).unwrap();
+    // The text of the user's own memory is deleted, and the project gets one it never had.
+    std::fs::write(&own, "---\nscope: user-private\n---\n").unwrap();
+    let project = machine.remember(true, "active", PROJECT_MEMORY);
     let edited = changed(&mut desk, "the edit", &|| !holds(USER_MEMORY) && holds(PROJECT_MEMORY));
     assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY]);
     // That file goes as a whole.
-    std::fs::remove_file(memory.path(&project)).unwrap();
+    std::fs::remove_file(project).unwrap();
     let removed = changed(&mut desk, "the removal", &|| !holds(PROJECT_MEMORY));
     assert_eq!(told(&mut desk, "three", "reply-three"), Vec::<&str>::new());
 

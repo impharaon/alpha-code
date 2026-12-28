@@ -33,15 +33,15 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::application::{ClearLeftBehind, ClearWriterKind};
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY};
 use codepuppy_desktop::runtime::ResourceKind;
-use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
+use codepuppy_desktop::{
+    AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface, UserFiles,
+};
 use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, WalletOwner};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_session::AttachmentRef;
 use codepuppy_ui::frame::{SIDEBAR_EDGE_KEY, SIDEBAR_KEY};
 use codepuppy_ui::host::{Ime, Key, Mods};
-use codepuppy_workspace::{
-    ClearAbortReason, ClearLevel, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope,
-};
+use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::FeatureAction as ConversationAction;
@@ -172,8 +172,18 @@ type Drawn = codepuppy_ui::host::Runtime<codepuppy_desktop::WindowShell>;
 /// The Production host of `root` with `terminals` and a window on the settings, once everything the data
 /// root holds was restored.
 fn start(outside: &Outside, root: &TempRoot, terminals: &Arc<Terminals>) -> (DesktopHost, WindowId, Drawn) {
+    start_with(outside, root, terminals, UserFiles::default())
+}
+
+fn start_with(
+    outside: &Outside,
+    root: &TempRoot,
+    terminals: &Arc<Terminals>,
+    user_files: UserFiles,
+) -> (DesktopHost, WindowId, Drawn) {
     let mut composed = outside.compose(root, CompositionProfile::Production).unwrap();
     composed.environment.pty = Some(terminals.clone());
+    composed.environment.user_files = user_files;
     let host = composed.desktop_host(outside.config());
     let (window, rt) = open_drawn(&host, Surface::Settings);
     after_the_warm_up(&host, outside);
@@ -465,16 +475,19 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
 
 /// What goes on by itself in the application writes nothing while a clear removes: not what engines read of
 /// the memory, which follows the settings, the open folders and a clock, and not a task that is due. The
-/// files the clear has removed by then stay away.
+/// files the clear has removed by then stay away. The memories themselves are files of the user in their own folder,
+/// which no clear touches.
 #[test]
-fn nothing_is_written_by_itself_while_a_clear_removes_and_no_private_memory_comes_back() {
+fn nothing_is_written_by_itself_while_a_clear_removes_and_the_memories_of_the_user_stay() {
     const NOTE: &str = "only for me";
     let root = TempRoot::new("clear-memory", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    let memory = root.compose().memory;
-    memory.commit_memory(&MemoryScope::UserPrivate, None, format!("- [x] {NOTE}\n").as_bytes()).unwrap();
+    let theirs = TempRoot::new("clear-memory-user", BuildChannel::Dev);
+    let note = theirs.path.join("Memory").join("note.md");
+    write(&note, format!("---\nscope: user-private\n---\n{NOTE}\n").as_bytes());
     let terminals = Arc::<Terminals>::default();
-    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let user_files = UserFiles { system: None, default_folder: Some(theirs.path.clone()) };
+    let (host, window, _rt) = start_with(&outside, &root, &terminals, user_files);
     let carried = root.path.join(MEMORY_CONTEXT_DIR);
     let says = |folder: &Path| files(folder).into_values().any(|bytes| String::from_utf8_lossy(&bytes).contains(NOTE));
     poll_until(&host, "the memory engines read", |_| says(&carried));

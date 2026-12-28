@@ -8,6 +8,7 @@ use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
 use codepuppy_session::record::{ChatFigures, ContextUsage, RecordFormat};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_ui::system::local_time;
+use codepuppy_workspace::carried_into;
 use feature_conversation::ChatInfoView;
 
 use super::*;
@@ -129,14 +130,13 @@ impl HostCore {
             return;
         }
         let (settings, memory) = (self.settings.shared_snapshot(), self.settings.memory());
-        let open = self.workspace.snapshot().open;
-        let project = open.into_iter().find(|open| open.directory == directory).map(|open| open.project);
         let asked = session.clone();
         let read = move || -> Settle<ConversationScope> {
             let reading = engine.glance(generation, |connection| connection.context_of(&asked, &directory).ok());
             let usage = reading.flatten().map(|reading| {
-                let remembered = memory.injection(project.as_ref(), &ui_value(&settings).memory);
-                ContextUsage::of(reading, &remembered.render())
+                // While they cannot be read nobody knows how much of it they are.
+                let memories = memory.memories().unwrap_or_default();
+                ContextUsage::of(reading, &carried_into(&directory, &memories, &ui_value(&settings).memory))
             });
             Box::new(move |own, standing, effects| {
                 let again = own.usages.reading.remove(&asked).unwrap_or_default();

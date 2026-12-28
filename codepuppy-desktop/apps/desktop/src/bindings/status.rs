@@ -28,7 +28,9 @@ use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
-use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
+use codepuppy_workspace::{
+    ClearAbortReason, ClearError, DeepLinkError, MemoryEnd, MemoryError, MemoryPress, MemoryUnread,
+};
 
 use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
@@ -193,7 +195,6 @@ pub(crate) fn window_error(error: &HostError) -> Message {
         HostError::Workspace(error) => workspace::error_message(error),
         HostError::NoChatSession => Message::ConversationNoChat,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
-        HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
         HostError::Memory(error) => memory_error(error),
         HostError::Preview(error) => preview_error(error),
         HostError::Account(error) => account_error(error),
@@ -243,16 +244,44 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
 
 const fn memory_error(error: &MemoryError) -> Message {
     match error {
-        MemoryError::ReadFailed(StorageFailure::PermissionDenied) => Message::WorkspaceFileNoPermission,
-        MemoryError::ReadFailed(StorageFailure::NotAFile | StorageFailure::OutsideDataRoot) => Message::AppDataBlocked,
-        MemoryError::ReadFailed(_) => Message::SettingsMemoryUnavailable,
-        MemoryError::Unreadable { .. } => Message::SettingsMemoryNoText,
-        MemoryError::RevisionConflict { .. } => Message::SettingsMemoryConflict,
-        MemoryError::InvalidInput => Message::SettingsErrorInvalidInput,
+        MemoryError::ReadFailed(failure) => memory_unread(&MemoryUnread::Failed(*failure)),
+        MemoryError::Changed => Message::SettingsMemoryChanged,
+        MemoryError::InvalidInput => Message::SettingsMemoryNameFirst,
         MemoryError::NotFound | MemoryError::NotACandidate => Message::AppItemChanged,
         MemoryError::WriteFailed(Some(failure)) => write_error(failure),
         MemoryError::WriteFailed(None) => Message::SettingsErrorWriteFailed,
     }
+}
+
+/// Why nobody knows what a memory file says, or whether there is one.
+pub(crate) const fn memory_unread(why: &MemoryUnread) -> Message {
+    match why {
+        MemoryUnread::NoText => Message::SettingsMemoryNoText,
+        MemoryUnread::Failed(StorageFailure::PermissionDenied) => Message::WorkspaceFileNoPermission,
+        MemoryUnread::Failed(StorageFailure::NotAFile | StorageFailure::OutsideDataRoot) => Message::AppDataBlocked,
+        MemoryUnread::Failed(_) => Message::SettingsMemoryUnavailable,
+    }
+}
+
+/// What a window says of the end of a press about the memories.
+pub fn memory_ended(end: &MemoryEnd<HostError>, catalog: &I18nCatalog) -> Toast {
+    let (press, error) = match end {
+        MemoryEnd::Deleted(title) => {
+            let words = catalog.filled(Message::SettingsMemoryDeleted, title);
+            return Toast::new(TOAST_KEY, ToastLook::Success, words);
+        }
+        MemoryEnd::NotDone(press, error) => (press, error),
+    };
+    let not_done = match press {
+        _ if *error == HostError::Memory(MemoryError::Changed) => {
+            return Toast::new(TOAST_KEY, ToastLook::Error, Message::SettingsMemoryChanged);
+        }
+        MemoryPress::Open => Message::SettingsMemoryNotOpened,
+        MemoryPress::Save => Message::SettingsMemoryNotSaved,
+        MemoryPress::Confirm => Message::SettingsMemoryNotConfirmed,
+        MemoryPress::Delete => Message::SettingsMemoryNotDeleted,
+    };
+    Toast::new(TOAST_KEY, ToastLook::Error, not_done).detail(window_error(error))
 }
 
 const fn preview_error(error: &PreviewError) -> Message {

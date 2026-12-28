@@ -1,4 +1,4 @@
-//! Settings use cases: settings writes, the memory editor, the capability document and app-shell state.
+//! Settings use cases: settings writes, the memories, the capability document and app-shell state.
 //! A clear that is pressed for on the settings page is its own use case ([`super::data_clear`]).
 //!
 //! What is of the settings alone is on [`Own`] and [`SettingsScope`]. The host's part is where another use case is in it:
@@ -12,12 +12,13 @@ use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_settings::storage::StorageStep;
 use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, KnownEntries};
 use codepuppy_ui::I18nCatalog;
-use codepuppy_workspace::{MemoryError, MemoryProjection};
+use codepuppy_workspace::{
+    MemoryContextKey, MemoryField, MemoryFilter, MemoryId, MemoryListing, MemoryPage, MemoryRequest, memory_project,
+};
 use feature_settings::{ComponentView, EditorChoice};
 
-use super::memory_worker::{
-    MemoryBatch, MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemorySyncOutcome, MemoryWorker,
-};
+use super::input::single_line;
+use super::memory_worker::{MemoryBatch, MemoryDone, MemoryJob, MemorySyncOutcome, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::build_identity::version_view;
@@ -25,6 +26,7 @@ use crate::bindings::components;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
 use crate::runtime::LastRefusal;
+use crate::shell::SystemAsk;
 
 mod editors;
 mod language;
@@ -44,7 +46,8 @@ pub(super) struct SettingsScope {
     app_state: AppStateFileStore,
     /// Memory reads and writes run on this lane, off the frame and input path.
     memory: MemoryWorker,
-    memory_scope: MemoryScope,
+    /// The memories as they were read last; `None` until they were.
+    memories: Option<Result<MemoryListing, HostError>>,
     /// The language of the windows while none is picked: that of the system.
     system_language: Locale,
     /// What was picked was read, or is picked since.
@@ -66,7 +69,7 @@ pub(super) struct SettingsScope {
 #[derive(Default)]
 pub(crate) struct SettingsWindow {
     section: SettingsSectionTab,
-    memory: WindowMemory,
+    memory: MemoryPage,
     /// The edit that picks a scheme in this window and ends its switch once saved: its number and the
     /// scheme.
     scheme_edit: Option<(u64, ThemeChoice)>,
@@ -92,7 +95,7 @@ impl WindowPart for SettingsWindow {
     }
 
     fn take_back(&mut self, left: Self, _: bool) {
-        if self.memory.draft.is_none() && self.memory.writing == 0 {
+        if self.memory.draft.is_none() {
             self.memory = left.memory;
         }
         self.unsaved_scheme = self.unsaved_scheme.or(left.unsaved_scheme);
@@ -126,81 +129,6 @@ impl SettingsWindow {
     }
 }
 
-/// What one window shows of the memory projection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowMemory {
-    /// The projection the window's draft is based on; `None` while it cannot be read.
-    pub base: Option<MemoryProjection>,
-    /// Why it cannot be.
-    pub unread: Option<HostError>,
-    /// The window's unsaved text; `None` shows the base text.
-    pub draft: Option<String>,
-    /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
-    pub conflict: bool,
-    /// The window's own writes still with the memory worker.
-    pub writing: usize,
-    /// The last write of this window refused for a reason other than a conflict.
-    pub refused: LastRefusal<HostError>,
-}
-
-impl WindowMemory {
-    /// Adopts a fresh read: a window without a draft simply shows it; a window with a draft keeps
-    /// its text and is told the memory changed underneath it.
-    pub fn observe(&mut self, current: Result<MemoryProjection, HostError>) {
-        match current {
-            Ok(projection) => {
-                let moved = self.base.as_ref().is_some_and(|base| base.revision != projection.revision);
-                if self.draft.is_some() && moved {
-                    self.conflict = true;
-                } else if self.draft.is_none() {
-                    self.base = Some(projection);
-                    self.conflict = false;
-                }
-            }
-            Err(HostError::Memory(MemoryError::RevisionConflict { current })) => {
-                self.conflict = true;
-                if self.draft.is_none() {
-                    self.base = Some(*current);
-                }
-            }
-            Err(unread) => {
-                if self.draft.is_none() {
-                    self.base = None;
-                    self.unread = Some(unread);
-                }
-            }
-        }
-    }
-
-    /// Throws the draft away and shows `current`.
-    pub fn reload(&mut self, current: Result<MemoryProjection, HostError>) {
-        self.draft = None;
-        self.conflict = false;
-        self.refused.clear();
-        (self.base, self.unread) = match current {
-            Ok(projection) => (Some(projection), None),
-            Err(unread) => (None, Some(unread)),
-        };
-    }
-
-    /// The result of this window's own write `seq`. A text typed while the write was in flight stays.
-    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, HostError>) {
-        self.writing = self.writing.saturating_sub(1);
-        match result {
-            Ok(projection) => {
-                if self.draft.as_deref() == saved_text {
-                    self.draft = None;
-                }
-                self.base = Some(projection);
-                self.conflict = false;
-                self.refused.committed(seq);
-            }
-            Err(conflict @ HostError::Memory(MemoryError::RevisionConflict { .. })) => self.observe(Err(conflict)),
-            Err(error) => self.refused.refused(seq, error),
-        }
-    }
-}
-
 /// What the settings do for others, and for their own receipts.
 pub(super) enum SettingsEffect {
     /// Read the capability document again.
@@ -227,7 +155,7 @@ impl SettingsScope {
             writer,
             app_state,
             memory,
-            memory_scope: MemoryScope::UserPrivate,
+            memories: None,
             system_language,
             is_language_known,
             left_language: None,
@@ -312,6 +240,11 @@ impl SettingsScope {
     }
 }
 
+/// The project of the window in `state`, as memories name it.
+fn project_of(state: &WindowState) -> Option<MemoryContextKey> {
+    memory_project(state.chat.as_ref().map(|chat| &chat.directory))
+}
+
 impl Own<'_, SettingsScope> {
     /// `window` typed `text` over the capability document, which nobody can before it was read.
     pub(super) fn type_capability(&mut self, window: WindowId, text: String) {
@@ -371,46 +304,29 @@ impl Own<'_, SettingsScope> {
         Ok(WriteJob { window, base, edit })
     }
 
-    /// Takes over the memory jobs that ended, in the windows they are for. Results of another scope are not
-    /// this host's and are dropped.
-    fn memory_ended(&mut self, ready: Vec<MemoryDone>) {
-        for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
-            if scope != self.memory_scope {
-                continue;
-            }
-            match purpose {
-                MemoryPurpose::Observe(only) => {
-                    for window in self.windows() {
-                        if only.is_none_or(|only| only == window)
-                            && let Some(part) = self.window(window)
-                        {
-                            part.memory.observe(result.clone());
-                        }
-                    }
-                }
-                MemoryPurpose::Reload(window) => {
-                    if let Some(part) = self.window(window) {
-                        part.memory.reload(result);
-                    }
-                }
-                MemoryPurpose::Write(window) => {
-                    // Every other window adopts what the write left, whatever the outcome.
-                    let stored = match &result {
-                        Ok(projection) => Some(projection.clone()),
-                        Err(HostError::Memory(MemoryError::RevisionConflict { current })) => Some((**current).clone()),
-                        Err(_) => None,
-                    };
-                    for other in self.windows() {
-                        let Some(part) = self.window(other) else { continue };
-                        if other == window {
-                            part.memory.written(seq, saved_text.as_deref(), result.clone());
-                        } else if let Some(stored) = &stored {
-                            part.memory.observe(Ok(stored.clone()));
-                        }
-                    }
-                }
-            }
+    /// `window` typed `text` into `field` of the settings page.
+    pub(super) fn type_setting(&mut self, window: WindowId, field: SettingsTextField, text: String) {
+        let (field, text) = match field {
+            SettingsTextField::Capability => return self.type_capability(window, text),
+            SettingsTextField::MemoryTitle => (MemoryField::Title, single_line(&text)),
+            SettingsTextField::MemoryBody => (MemoryField::Body, text),
+        };
+        if let Some(part) = self.window(window) {
+            part.memory.type_in(field, text);
         }
+        self.redraw(window);
+    }
+
+    /// Takes over the list as it was read now.
+    fn memories_read(&mut self, listing: Result<MemoryListing, HostError>) -> bool {
+        if self.memories.as_ref() == Some(&listing) {
+            return false;
+        }
+        self.memories = Some(listing);
+        for window in self.windows() {
+            self.redraw(window);
+        }
+        true
     }
 
     /// Records the latest `memory-context/` refresh outcome if its sequence is newest, and redraws
@@ -597,7 +513,11 @@ impl HostCore {
             editors: self.settings.editors.clone(),
             can_try_sounds: self.system.sounds().is_some(),
             recording: part.recorder.as_ref().map(|recorder| recorder.shown.clone()),
-            memory: settings_binding::memory_view(&part.memory),
+            memory: settings_binding::memory_view(
+                self.settings.memories.as_ref(),
+                &part.memory,
+                project_of(state).as_ref(),
+            ),
             capability: self
                 .settings
                 .writer
@@ -655,7 +575,6 @@ impl HostCore {
         }
         match section {
             SettingsSectionTab::Memory => {
-                self.observe_memory(Some(window));
                 // Where a lane takes nothing now, the next visit asks again.
                 self.review_storage(StorageStep::Check).ok();
             }
@@ -703,28 +622,95 @@ impl HostCore {
 
     // ── the writer and the memory ────────────────────────────────────────────────────────────
 
-    /// Queues a memory job of this host's scope.
-    fn submit_memory(&mut self, purpose: MemoryPurpose, request: MemoryRequest) {
-        let job = MemoryJob { purpose, scope: self.settings.memory_scope.clone(), request };
-        self.kernel.count_work();
-        self.settings.memory.submit(job);
+    /// `window` does `press` about the memories, which may ask for something that is number `seq` then.
+    fn press_memory(
+        &mut self,
+        window: WindowId,
+        press: impl FnOnce(&mut MemoryPage, u64) -> Option<MemoryRequest>,
+    ) -> Result<(), HostError> {
+        let seq = self.settings.memory.number_job();
+        let mut own = self.own::<SettingsScope>();
+        let request = press(&mut own.window(window).ok_or(HostError::UnknownWindow)?.memory, seq);
+        self.windows.redraw(window);
+        if let Some(request) = request {
+            self.kernel.count_work();
+            self.settings.memory.submit(seq, MemoryJob { purpose: window, request });
+        }
+        Ok(())
     }
 
-    /// Applies finished memory jobs and background `memory-context/` refresh outcomes to every window.
+    /// `window` lists all memories, and the keyboard is at the first one that waits for the user.
+    fn review_memories(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.press_memory(window, |page, _| {
+            page.filter = MemoryFilter::All;
+            None
+        })?;
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let props = self.settings_props(window, state, &self.settings.shared_snapshot());
+        if let Some(button) = feature_settings::first_waiting_memory(&props) {
+            self.windows.ask_system(window, SystemAsk::FocusPart(button));
+        }
+        Ok(())
+    }
+
+    /// Does what `window` presses about the memories. `None` when `action` is about something else.
+    fn memory_action(&mut self, window: WindowId, action: &SettingsAction) -> Option<Result<(), HostError>> {
+        let project = self.windows.get(&window).and_then(project_of);
+        Some(match action {
+            SettingsAction::OpenMemoryFolder => {
+                let memory = self.settings.memory();
+                self.open_own_folder(window, move || Ok(memory.folder()?))
+            }
+            SettingsAction::ReviewMemories => self.review_memories(window),
+            SettingsAction::ListMemories { of_project } => self.press_memory(window, |page, _| {
+                page.filter = if *of_project { MemoryFilter::Project } else { MemoryFilter::All };
+                None
+            }),
+            SettingsAction::AddMemory => self.press_memory(window, |page, _| {
+                page.add(project);
+                None
+            }),
+            SettingsAction::EditMemory(id) => {
+                self.press_memory(window, |page, seq| Some(page.open(MemoryId::shown_as(id), seq)))
+            }
+            SettingsAction::GiveMemoryTo(chosen) => self.press_memory(window, |page, _| {
+                let scopes = page.draft.as_ref()?.scopes(project.as_ref());
+                let is_chosen = |scope: &_| settings_binding::memory_scope(scope, project.as_ref()) == *chosen;
+                page.belong_to(scopes.into_iter().find(is_chosen)?);
+                None
+            }),
+            SettingsAction::SaveMemory => self.press_memory(window, |page, seq| page.save(seq)),
+            SettingsAction::CloseMemory => self.press_memory(window, |page, _| {
+                page.close();
+                None
+            }),
+            SettingsAction::ConfirmMemory { id, shown } => self.press_memory(window, |_, _| {
+                Some(MemoryRequest::Confirm { id: MemoryId::shown_as(id), expected: shown.clone() })
+            }),
+            SettingsAction::DeleteMemory(id) => {
+                self.press_memory(window, |_, _| Some(MemoryRequest::Delete(MemoryId::shown_as(id))))
+            }
+            _ => return None,
+        })
+    }
+
+    /// Takes over what the worker did and found since.
     fn absorb_memory(&mut self, batch: MemoryBatch) -> bool {
-        if batch.jobs.is_empty() && batch.context_sync.is_none() {
-            return false;
-        }
-        let had_jobs = !batch.jobs.is_empty();
+        let MemoryBatch { jobs, listing, context_sync } = batch;
         let mut own = self.own::<SettingsScope>();
-        if had_jobs {
-            own.memory_ended(batch.jobs);
+        let is_read = listing.is_some_and(|listing| own.memories_read(listing));
+        let is_synced = context_sync.is_some_and(|sync| own.apply_memory_sync(sync));
+        let has_ended = !jobs.is_empty();
+        for MemoryDone { purpose: window, press, seq, result } in jobs {
+            let mut own = self.own::<SettingsScope>();
+            let Some(end) = own.window(window).map(|part| part.memory.ended(seq, press, result)) else { continue };
+            self.windows.redraw(window);
+            let Some(locale) = self.windows.get(&window).map(|state| state.summary.locale) else { continue };
+            if let Some(end) = end {
+                self.say(window, status_binding::memory_ended(&end, &I18nCatalog::new(locale)));
+            }
         }
-        let sync_changed = batch.context_sync.is_some_and(|sync| own.apply_memory_sync(sync));
-        if had_jobs {
-            self.kernel.redraw();
-        }
-        had_jobs || sync_changed
+        is_read || is_synced || has_ended
     }
 
     /// Applies finished settings writes to the windows that asked for them. What the settings are by then is no news
@@ -738,13 +724,7 @@ impl HostCore {
         true
     }
 
-    /// Asks for a fresh read of the memory for every window (or only `only`); the windows take it
-    /// when it arrives.
-    pub(super) fn observe_memory(&mut self, only: Option<WindowId>) {
-        self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
-    }
-
-    /// What engines read of the memory follows the settings, the open projects and the files.
+    /// The list, and what engines read of the memories, follow the files and the settings.
     fn follow_memory(&mut self) {
         if self.may_begin().is_ok() {
             self.settings.memory.follow();
@@ -778,11 +758,11 @@ impl HostCore {
         self.absorb_memory(jobs);
     }
 
-    /// The data root was emptied: every window reads the memory and the capability document again.
+    /// The data root was emptied: every window reads the capability document again. The memories are files of the user
+    /// outside of it and stay.
     pub(super) fn settings_cleared(&mut self) {
         self.settings.memory_context_seq = 0;
         self.settings.memory_context_error = None;
-        self.observe_memory(None);
         self.settings.writer.capability.reset();
         self.observe_capability();
     }
@@ -871,52 +851,9 @@ impl DesktopHost {
             core.data_clear.root(),
             Arc::clone(&core.settings.store),
             core.settings.memory.service(),
-            Arc::clone(core.workspace.service()),
         ));
         core.settings.writer.connect_memory(Arc::clone(&context));
         core.settings.memory.connect(context);
-    }
-
-    /// The window's unsaved memory text, typed by the user.
-    pub fn set_memory_draft(&self, window: WindowId, text: &str) -> Result<(), HostError> {
-        let mut core = self.core.borrow_mut();
-        let mut own = core.own::<SettingsScope>();
-        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-        if part.memory.base.is_none() {
-            return Err(HostError::MemoryUnavailable);
-        }
-        part.memory.draft = Some(text.to_owned());
-        core.windows.redraw(window);
-        Ok(())
-    }
-
-    /// Re-reads the memory after it changed outside the desktop (the user edited the file). A
-    /// window without a draft shows the new text; one with a draft is told it changed.
-    pub fn refresh_memory(&self) {
-        self.core.borrow_mut().observe_memory(None);
-    }
-
-    /// Queues `request` as `window`'s own memory write, guarded by the revision it showed.
-    pub(super) fn write_memory(
-        &self,
-        window: WindowId,
-        request: impl FnOnce(RevisionToken) -> MemoryRequest,
-    ) -> Result<(), HostError> {
-        let mut core = self.core.borrow_mut();
-        let mut own = core.own::<SettingsScope>();
-        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-        let revision =
-            part.memory.base.as_ref().map(|base| base.revision.clone()).ok_or(HostError::MemoryUnavailable)?;
-        let request = request(revision);
-        if let MemoryRequest::Edit { text, .. } = &request {
-            // The window keeps showing what it saves until the write lands.
-            part.memory.draft = Some(text.clone());
-        }
-        part.memory.writing += 1;
-        part.memory.refused.clear();
-        core.submit_memory(MemoryPurpose::Write(window), request);
-        core.kernel.redraw();
-        Ok(())
     }
 
     /// The app-shell state as stored.
@@ -933,24 +870,16 @@ impl DesktopHost {
             let mut props = core.settings_props(window, state, &settings);
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
             let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
-            let waiting = props.memory.candidates.clone();
             if let Some(drawn) = drawn {
                 // The press was made on the lists as they were drawn.
                 props.tools.clone_from(&drawn.props.tools);
                 props.allowed.clone_from(&drawn.props.allowed);
                 props.sites.clone_from(&drawn.props.sites);
-                props.memory.candidates.clone_from(&drawn.props.memory.candidates);
+                props.memory.clone_from(&drawn.props.memory);
                 props.problems.clone_from(&drawn.props.problems);
                 props.editors.clone_from(&drawn.props.editors);
             }
             let action = feature_settings::intent_action(&props, intent);
-            let action = action.filter(|action| match action {
-                // One that was kept or dropped since does not wait any more.
-                SettingsAction::ConfirmMemoryCandidate(id) | SettingsAction::DismissMemoryCandidate(id) => {
-                    waiting.iter().any(|candidate| candidate.id == *id)
-                }
-                _ => true,
-            });
             (action, drawn.and_then(|drawn| drawn.rules.clone()), drawn.and_then(|drawn| drawn.tools.clone()))
         };
         match action.filter(|action| self.accepts(window, action.depends_on())) {
@@ -966,22 +895,10 @@ impl DesktopHost {
         is_open.then_some(()).ok_or(HostError::UnknownWindow)
     }
 
-    /// Forwards a settings page action: the section stays in the window, the memory
-    /// text and the memory candidates go to the memory worker, the capability document to its own
-    /// editor, everything else to the settings writer.
+    /// Forwards a settings page action: the section stays in the window, what is about the memories goes to their
+    /// worker, the capability document to its own editor, everything else to the settings writer.
     pub fn settings_action(&self, window: WindowId, action: SettingsAction) -> Result<(), HostError> {
         let action = match action {
-            SettingsAction::SaveMemory(text) => {
-                return self.write_memory(window, |expected| MemoryRequest::Edit { expected, text });
-            }
-            SettingsAction::ConfirmMemoryCandidate(id) => {
-                let id = MemoryEntryId::new(id).ok_or(HostError::MemoryUnavailable)?;
-                return self.write_memory(window, |expected| MemoryRequest::Confirm { expected, id });
-            }
-            SettingsAction::DismissMemoryCandidate(id) => {
-                let id = MemoryEntryId::new(id).ok_or(HostError::MemoryUnavailable)?;
-                return self.write_memory(window, |expected| MemoryRequest::Dismiss { expected, id });
-            }
             SettingsAction::SaveCapability(text) => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().save_capability(window, text);
@@ -1036,15 +953,13 @@ impl DesktopHost {
         if !core.windows.contains_key(&window) {
             return Err(HostError::UnknownWindow);
         }
+        if let Some(done) = core.memory_action(window, &action) {
+            return done;
+        }
         match action {
             SettingsAction::SelectSection(section) => {
                 core.open_section(window, section);
                 core.windows.redraw(window);
-                return Ok(());
-            }
-            SettingsAction::ReloadMemory => {
-                core.submit_memory(MemoryPurpose::Reload(window), MemoryRequest::Read);
-                core.kernel.redraw();
                 return Ok(());
             }
             SettingsAction::RecordShortcut(command) => {
@@ -1122,8 +1037,8 @@ mod tests {
     use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize};
     use codepuppy_session::{ControlFailure, EngineControl, HistorySnapshot, ReconcileOutcome};
     use codepuppy_settings::CapabilityConfigPorts;
-    use codepuppy_ui::Node;
-    use codepuppy_workspace::MemoryPorts;
+    use codepuppy_ui::components::SettingRow;
+    use codepuppy_ui::{ChoiceLabel, Node};
     use feature_settings::CAPABILITY_CLASHES;
 
     use super::*;
@@ -1299,7 +1214,7 @@ mod tests {
         }
     }
 
-    /// The data root of one test of this checkout, empty before and after it.
+    /// The data root of one test of this checkout and the folder of its user beside it, empty before and after it.
     struct Root(crate::Composition);
 
     impl Root {
@@ -1312,7 +1227,40 @@ mod tests {
             root
         }
 
+        /// Where the user of this test works without a project: their memories are in it.
+        fn user_folder(&self) -> std::path::PathBuf {
+            self.0.layout.root().with_extension("user")
+        }
+
+        /// A host that has the folder of the user.
+        fn host(&self, workspace: Option<&Path>) -> DesktopHost {
+            let user_files = UserFiles { system: None, default_folder: Some(self.user_folder()) };
+            let environment = HostEnvironment { user_files, ..HostEnvironment::system(|_| None) };
+            self.0.desktop_host(crate::bootstrap::launch_config(workspace).unwrap(), environment)
+        }
+
+        /// The memory of the project in `directory`, or of every project, as another program writes it into its file.
+        fn remember(&self, directory: Option<&str>, text: &str) {
+            let scope = directory.map_or(String::from("user-private"), |directory| format!("project:{directory}"));
+            let head = format!("---\nid: {}\ntitle: 记\nscope: {scope}\n---\n", memory_id(directory));
+            let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+            let written = format!("{head}{text}\n");
+            let file = self.memory_file(directory);
+            codepuppy_storage::write_durable(&file, written.as_bytes(), ordinary, &crate::PlatformWriteHardening)
+                .unwrap();
+        }
+
+        /// Deletes the memory `file` as another program does.
+        fn forget(&self, file: std::path::PathBuf) {
+            super::super::input::tests::run_tool("/bin/rm", &[file.to_str().unwrap()], self.0.layout.root());
+        }
+
+        fn memory_file(&self, directory: Option<&str>) -> std::path::PathBuf {
+            self.user_folder().join("Memory").join(format!("{}.md", memory_id(directory)))
+        }
+
         fn empty(&self) {
+            codepuppy_platform::own_files::remove_folder(&self.user_folder()).unwrap();
             let host = crate::desktop_host(&self.0, None).unwrap();
             host.clear_as_asked(host.open_window(Surface::Settings).window(), ClearLevel::Data).unwrap();
             host.flush_background();
@@ -1321,15 +1269,20 @@ mod tests {
 
         /// Puts what a clear has to take into the data root.
         fn fill(&self) {
-            self.0.memory.commit_memory(&MemoryScope::UserPrivate, None, b"- [x] of the user").unwrap();
+            let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+            codepuppy_storage::write_durable(&self.limit(), b"{}", ordinary, &crate::PlatformWriteHardening).unwrap();
             self.0.capability_config.commit_config(b"{}").unwrap();
+        }
+
+        fn limit(&self) -> std::path::PathBuf {
+            self.0.layout.root().join(codepuppy_workspace::MEMORY_CONTEXT_DIR).join("limit.json")
         }
 
         /// Whether what [`Self::fill`] put there is all there (`Some(true)`) or all gone (`Some(false)`).
         fn is_filled(&self) -> Option<bool> {
-            let memory = self.0.memory.read_memory(&MemoryScope::UserPrivate).unwrap() != RawReadOutcome::Missing;
+            let limit = codepuppy_storage::read_raw(&self.limit()).unwrap() != RawReadOutcome::Missing;
             let config = self.0.capability_config.read_config().unwrap() != RawReadOutcome::Missing;
-            (memory == config).then_some(memory)
+            (limit == config).then_some(limit)
         }
 
         fn config_text(&self) -> String {
@@ -1834,33 +1787,66 @@ mod tests {
         files.into_iter().filter_map(|file| Some((file.name.clone(), text(&file.name)?))).collect()
     }
 
-    #[test]
-    fn a_running_engine_is_given_the_memory_as_it_is_now_and_as_the_settings_allow() {
-        const ITEM: &str = "<!-- codepuppy-memory item -->\n";
-        const OWN: &str = "fbe36458120d71342f60b678619dd8fc.md";
-        let own_header = "<!-- codepuppy-memory projectKey:user-private -->\n";
-        let root = Root::new("carried");
-        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-settings-workspace"))).unwrap();
-        let host = root.0.desktop_host(config, HostEnvironment::system(|_| None));
-        let window = host.open_window(Surface::Conversation).window();
-        let act = |action| {
-            host.settings_action(window, action).unwrap();
-            host.flush_background();
+    /// What [`Root::remember`] calls the memory of `directory`.
+    fn memory_id(directory: Option<&str>) -> String {
+        directory.map_or(String::from("mine"), |directory| directory.replace('/', "-"))
+    }
+
+    /// The part of a context file that has `text`, which [`Root::remember`] stored for `directory`.
+    fn item(directory: Option<&str>, text: &str) -> Option<String> {
+        Some(format!("<!-- codepuppy-memory item -->\n## 记 [{}]\n{text}\n", memory_id(directory)))
+    }
+
+    /// The file a chat in `directory` is given, or the one every chat is, below its header.
+    fn carried_in(root: &Root, directory: Option<&str>) -> Option<String> {
+        let of = |directory| {
+            codepuppy_workspace::MemoryContextKey::of_directory(&CanonicalDirectory::new(directory).unwrap())
         };
-        act(SettingsAction::SelectSection(SettingsSectionTab::Memory));
+        let key = directory.map_or(codepuppy_workspace::MemoryContextKey::user_private(), of);
+        carried(root).get(&key.file_name()).map(|text| text.split_once('\n').unwrap().1.to_owned())
+    }
+
+    /// Polls `host` as the application does until `done`.
+    fn follow_until(host: &DesktopHost, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            host.poll_background();
+        }
+    }
+
+    /// The titles the page of `window` lists.
+    fn listed(host: &DesktopHost, window: WindowId) -> Vec<String> {
+        let page = host.page(window).unwrap();
+        let row = |index| page.component::<SettingRow>(&format!("settings/memory-item:{index}")).cloned();
+        let title = |row: SettingRow| match row.title {
+            ChoiceLabel::Text(title) => title,
+            ChoiceLabel::Message(key) => panic!("{key}"),
+        };
+        (0..).map_while(row).map(title).collect()
+    }
+
+    const OPEN: Option<&str> = Some("/work/open");
+
+    #[test]
+    fn a_running_engine_is_given_the_memories_as_they_are_now_and_as_the_settings_allow() {
+        let root = Root::new("carried");
+        let host = root.host(None);
+        let window = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        follow_until(&host, "list", || host.core.borrow().settings.memories.is_some());
+        host.flush_background();
         assert_eq!(carried(&root), BTreeMap::new(), "a data root with nothing to carry gets no files");
 
-        // The project's own memory is the user's file; the page edits what goes along everywhere.
-        let open = host.workspaces_snapshot().open;
-        let project = MemoryScope::Project(open[0].project.clone());
-        root.0.memory.commit_memory(&project, None, b"- [x] of the project\n- [ ] only proposed\n").unwrap();
-        act(SettingsAction::SaveMemory(String::from("- of the user\n")));
-        let theirs = format!("<!-- codepuppy-memory projectKey:{} -->\n", open[0].directory.as_str());
-        let files = carried(&root);
-        assert_eq!(files.len(), 3, "{files:?}");
-        assert_eq!(files["limit.json"], "{\"maxItems\":5}\n");
-        assert_eq!(files[OWN], format!("{own_header}{ITEM}of the user\n"));
-        assert!(files.values().any(|text| *text == format!("{theirs}{ITEM}of the project\n")), "{files:?}");
+        // No window is in the project: a chat of it may still run.
+        root.remember(OPEN, "of the project");
+        root.remember(None, "of the user");
+        let both = || [None, OPEN].map(|directory| carried_in(&root, directory));
+        let all = [item(None, "of the user"), item(OPEN, "of the project")];
+        follow_until(&host, "memory", || both() == all);
+        host.flush_background();
+        assert_eq!(carried(&root)["limit.json"], "{\"maxItems\":5}\n");
 
         // Each setting holds once it is saved: nothing but the settings writer has run since.
         let set = |action| {
@@ -1869,160 +1855,88 @@ mod tests {
         };
         set(SettingsAction::SetMemoryMaxItems(1));
         assert_eq!(carried(&root)["limit.json"], "{\"maxItems\":1}\n");
+        let nothing = [(); 2].map(|()| Some(String::new()));
         set(SettingsAction::SetMemoryInject(false));
-        let mut silent: Vec<String> = carried(&root).into_values().collect();
-        silent.sort();
-        let mut headers = vec![own_header.to_owned(), theirs, String::from("{\"maxItems\":1}\n")];
-        headers.sort();
-        assert_eq!(silent, headers, "no memory is left for the engine to read");
-        let kept = root.0.memory.read_memory(&project).unwrap();
-        assert!(matches!(kept, RawReadOutcome::Bytes(kept) if kept.starts_with(b"- [x] of the project")));
+        assert_eq!(both(), nothing, "no memory is left for the engine to read");
+        assert!(root.memory_file(OPEN).exists() && root.memory_file(None).exists(), "the user keeps them");
 
         // An edit made while it is off is not carried either, and is there once it is on again.
-        act(SettingsAction::SaveMemory(String::from("- changed\n")));
-        assert_eq!(carried(&root)[OWN], own_header);
+        root.remember(None, "changed");
+        let watched = Instant::now() + 3 * crate::application::background::TICK_EVERY;
+        follow_until(&host, "end of the watch", || {
+            assert_eq!(both(), nothing);
+            Instant::now() > watched
+        });
         set(SettingsAction::SetMemoryInject(true));
-        assert_eq!(carried(&root)[OWN], format!("{own_header}{ITEM}changed\n"));
-        act(SettingsAction::SaveMemory(String::new()));
-        assert_eq!(carried(&root)[OWN], own_header, "what the user removed is gone from the next call on");
+        assert_eq!(both(), [item(None, "changed"), item(OPEN, "of the project")]);
     }
 
-    /// The file a chat in `directory` is given, below its header.
-    fn carried_in(root: &Root, directory: &str) -> Option<String> {
-        let key = codepuppy_workspace::MemoryContextKey::of_directory(&CanonicalDirectory::new(directory).unwrap());
-        carried(root).get(&key.file_name()).map(|text| text.split_once('\n').unwrap().1.to_owned())
-    }
-
-    /// Opens `directory` in `window` and stores `text` as its project's memory.
-    fn open_with_memory(host: &DesktopHost, root: &Root, window: WindowId, directory: &str, text: &str) {
-        let attach = WorkspaceCommand::Attach {
-            owner: ServerOwner::Managed,
-            endpoint: None,
-            directory: directory.to_owned(),
-            window,
-        };
-        let open = host.core.borrow().workspace.service().handle(attach).unwrap().snapshot.open;
-        let open = open.iter().find(|open| open.directory.as_str() == directory).unwrap();
-        root.0.memory.commit_memory(&MemoryScope::Project(open.project.clone()), None, text.as_bytes()).unwrap();
-        // Written outside the desktop, so it is told.
-        host.refresh_memory();
-    }
-
-    #[test]
-    fn a_closed_project_stops_and_starts_carrying_its_memory_with_the_others() {
-        let root = Root::new("carried-closed");
-        let host = crate::desktop_host(&root.0, None).unwrap();
-        let window = host.open_window(Surface::Settings).window();
-        open_with_memory(&host, &root, window, "/work/open", "- [x] kept open\n");
-        open_with_memory(&host, &root, WindowId::new(900), "/work/closed", "- [x] of a chat still running\n");
-        host.flush_background();
-        let close = WorkspaceCommand::CloseWindow { window: WindowId::new(900) };
-        host.core.borrow().workspace.service().handle(close).unwrap();
-        host.flush_background();
-
-        let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
-        let both = || ["/work/open", "/work/closed"].map(|directory| carried_in(&root, directory));
-        let all = [item("kept open"), item("of a chat still running")];
-        assert_eq!(both(), all);
-        for (inject, expected) in [(false, [(); 2].map(|()| Some(String::new()))), (true, all)] {
-            host.settings_action(window, SettingsAction::SetMemoryInject(inject)).unwrap();
-            host.flush_settings();
-            assert_eq!(both(), expected);
-        }
-    }
-
-    /// The user edits these files in other programs too. Nobody tells the application: it finds out by
-    /// itself, as long as it is polled. A file that is removed is `foundation_proof_c5`'s.
+    /// The user edits these files in other programs too. Nobody tells the application: it finds out by itself, as long
+    /// as it is polled, in every window and for the engines.
     #[test]
     fn a_memory_file_that_is_changed_outside_is_followed_without_being_told() {
-        const OWN: &str = "fbe36458120d71342f60b678619dd8fc.md";
         let root = Root::new("carried-outside");
-        let host = crate::desktop_host(&root.0, None).unwrap();
-        let window = host.open_window(Surface::Settings).window();
-        root.0.memory.commit_memory(&MemoryScope::UserPrivate, None, b"- [x] of the user\n").unwrap();
-        open_with_memory(&host, &root, window, "/work/open", "- [x] of the project\n");
-        host.flush_background();
-        let project = MemoryScope::Project(host.workspaces_snapshot().open[0].project.clone());
-        let own = || carried(&root).get(OWN).map(|text| text.split_once('\n').unwrap().1.to_owned());
-        let both = || (own(), carried_in(&root, "/work/open"));
-        let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
-        let nothing = || Some(String::new());
-        let follows = |expected: (Option<String>, Option<String>)| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while both() != expected {
-                assert!(Instant::now() < deadline, "{:?} did not become {expected:?}", both());
-                std::thread::sleep(Duration::from_millis(5));
-                host.poll_background();
-            }
-        };
-        assert_eq!(both(), (item("of the user"), item("of the project")));
-
-        // Past the memory domain, as another program writes them.
-        let edit = |scope: &MemoryScope, text: &str| {
-            root.0.memory.commit_memory(scope, None, text.as_bytes()).unwrap();
-        };
-        // As long as before, so only what it says is different.
-        edit(&project, "- [x] of the PROJECT\n");
-        follows((item("of the user"), item("of the PROJECT")));
-        // The last entry goes, in one file and then in the other.
-        edit(&project, "");
-        follows((item("of the user"), nothing()));
-        edit(&MemoryScope::UserPrivate, "");
-        follows((nothing(), nothing()));
-        // What is written anew is carried again.
-        edit(&MemoryScope::UserPrivate, "- [x] once more\n");
-        follows((item("once more"), nothing()));
-
-        // At rest nothing is left to do, and a memory that is switched off is not even followed.
-        host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
-        host.flush_settings();
-        edit(&MemoryScope::UserPrivate, "- [x] while it is off\n");
-        let watched = Instant::now() + 3 * crate::application::background::TICK_EVERY;
-        while Instant::now() < watched {
-            host.poll_background();
-            assert_eq!(both(), (nothing(), nothing()));
-            std::thread::sleep(Duration::from_millis(5));
+        let host = root.host(None);
+        let windows = [host.open_window(Surface::Settings).window(), host.open_window(Surface::Settings).window()];
+        for window in windows {
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
         }
+        let both = || [None, OPEN].map(|directory| carried_in(&root, directory));
+        let follows = |what: &str, expected: [Option<String>; 2], titles: usize| {
+            follow_until(&host, what, || {
+                both() == expected && windows.iter().all(|window| listed(&host, *window).len() == titles)
+            });
+        };
+        root.remember(None, "of the user");
+        root.remember(OPEN, "of the project");
+        follows("first look", [item(None, "of the user"), item(OPEN, "of the project")], 2);
+        // As long as before, so only what it says is different.
+        root.remember(OPEN, "of the PROJECT");
+        follows("change", [item(None, "of the user"), item(OPEN, "of the PROJECT")], 2);
+        // One file goes, and then the other; what is written anew is there again.
+        root.forget(root.memory_file(OPEN));
+        follows("removal", [item(None, "of the user"), Some(String::new())], 1);
+        root.forget(root.memory_file(None));
+        follows("last removal", [(); 2].map(|()| Some(String::new())), 0);
+        root.remember(None, "once more");
+        follows("new one", [item(None, "once more"), Some(String::new())], 1);
     }
 
-    /// A look at a memory file that goes wrong says nothing about the memory: the engine keeps what it was given.
+    /// A look at a memory file that goes wrong says nothing about the memory: the engine keeps what it was given, and
+    /// the page names the file.
     #[test]
     fn a_memory_that_cannot_be_read_for_a_moment_stays_with_the_running_engine() {
         let root = Root::new("carried-closed-file");
-        let host = crate::desktop_host(&root.0, None).unwrap();
+        let host = root.host(None);
         let window = host.open_window(Surface::Settings).window();
-        open_with_memory(&host, &root, window, "/work/open", "- [x] of the project\n");
-        root.0.memory.commit_memory(&MemoryScope::UserPrivate, None, b"- [x] of the user\n").unwrap();
-        host.refresh_memory();
-        host.flush_background();
-        let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
-        assert_eq!(carried_in(&root, "/work/open"), item("of the project"));
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        root.remember(OPEN, "of the project");
+        follow_until(&host, "memory", || carried_in(&root, OPEN) == item(OPEN, "of the project"));
 
-        let project = MemoryScope::Project(host.workspaces_snapshot().open[0].project.clone());
-        let file = root.0.memory.path(&project);
-        let [file, aside] = [file.clone(), file.with_extension("aside")].map(|path| path.to_str().unwrap().to_owned());
-        let tool = |program, args: &[&str]| super::input::tests::run_tool(program, args, root.0.layout.root());
-        // Another thing is in its place, and what it says there now nobody can read.
-        tool("/bin/mv", &[&file, &aside]);
-        tool("/bin/mkdir", &[&file]);
-        host.settings_action(window, SettingsAction::SetMemoryMaxItems(7)).unwrap();
-        host.refresh_memory();
+        let file = root.memory_file(OPEN);
+        let mode = |mode| {
+            super::input::tests::run_tool("/bin/chmod", &[mode, file.to_str().unwrap()], root.0.layout.root());
+        };
+        let closed = || {
+            let page = host.page(window).unwrap();
+            page.component::<SettingRow>("settings/memory-file:0").cloned().map(|row| (row.title, row.description))
+        };
+        mode("000");
+        // Something else changes, so all of it is looked at again.
+        root.remember(None, "of the user");
+        follow_until(&host, "other one", || carried_in(&root, None) == item(None, "of the user"));
         host.flush_background();
-        assert_eq!(carried_in(&root, "/work/open"), item("of the project"), "it is no empty memory");
+        assert_eq!(carried_in(&root, OPEN), item(OPEN, "of the project"), "it is no empty memory");
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(closed(), Some((name.into(), Some(Message::WorkspaceFileNoPermission.into()))));
         // Off is off, whatever can be read.
-        for inject in [false, true] {
-            host.settings_action(window, SettingsAction::SetMemoryInject(inject)).unwrap();
-            host.flush_background();
-            assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
-        }
-        tool("/bin/rmdir", &[&file]);
-        tool("/bin/mv", &[&aside, &file]);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while carried_in(&root, "/work/open") != item("of the project") {
-            assert!(Instant::now() < deadline, "it is looked at again by itself");
-            std::thread::sleep(Duration::from_millis(5));
-            host.poll_background();
-        }
+        host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
+        host.flush_background();
+        assert_eq!(carried_in(&root, OPEN).as_deref(), Some(""));
+        mode("600");
+        host.settings_action(window, SettingsAction::SetMemoryInject(true)).unwrap();
+        host.flush_background();
+        assert_eq!(carried_in(&root, OPEN), item(OPEN, "of the project"));
     }
 
     /// The files of closed projects are known by what is in them alone. One that cannot be looked into may still tell a
@@ -2030,18 +1944,12 @@ mod tests {
     #[test]
     fn a_memory_that_may_still_be_carried_after_it_was_turned_off_is_said_and_taken_back() {
         let root = Root::new("carried-closed-copy");
-        let host = crate::desktop_host(&root.0, None).unwrap();
+        let host = root.host(None);
         let window = host.open_window(Surface::Settings).window();
         host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
-        open_with_memory(&host, &root, WindowId::new(900), "/work/closed", "- [x] of a chat still running\n");
-        host.flush_background();
-        host.core
-            .borrow()
-            .workspace
-            .service()
-            .handle(WorkspaceCommand::CloseWindow { window: WindowId::new(900) })
-            .unwrap();
-        host.flush_background();
+        let closed = Some("/work/closed");
+        root.remember(closed, "of a chat still running");
+        follow_until(&host, "memory", || carried_in(&root, closed) == item(closed, "of a chat still running"));
         let key =
             codepuppy_workspace::MemoryContextKey::of_directory(&CanonicalDirectory::new("/work/closed").unwrap());
         let copy = root.0.layout.root().join("memory-context").join(key.file_name());
@@ -2056,10 +1964,10 @@ mod tests {
         host.flush_background();
         let said = row();
         mode("600");
-        assert_eq!(said, codepuppy_ui::components::SaveStatus::Error, "{:?}", carried_in(&root, "/work/closed"));
+        assert_eq!(said, codepuppy_ui::components::SaveStatus::Error, "{:?}", carried_in(&root, closed));
         let deadline = Instant::now() + Duration::from_secs(30);
-        while carried_in(&root, "/work/closed").as_deref() != Some("") || row() == said {
-            assert!(Instant::now() < deadline, "{:?} {:?}", carried_in(&root, "/work/closed"), row());
+        while carried_in(&root, closed).as_deref() != Some("") || row() == said {
+            assert!(Instant::now() < deadline, "{:?} {:?}", carried_in(&root, closed), row());
             std::thread::sleep(Duration::from_millis(5));
             host.poll_background();
         }
@@ -2068,27 +1976,30 @@ mod tests {
     #[test]
     fn memory_that_was_turned_off_stays_off_while_the_settings_cannot_be_read() {
         let root = Root::new("carried-unread");
-        let host = crate::desktop_host(&root.0, None).unwrap();
+        let host = root.host(None);
         let window = host.open_window(Surface::Settings).window();
-        open_with_memory(&host, &root, window, "/work/open", "- [x] mine\n");
-        host.flush_background();
+        root.remember(OPEN, "mine");
+        follow_until(&host, "memory", || carried_in(&root, OPEN) == item(OPEN, "mine"));
         host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
         host.flush_background();
-        assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
+        assert_eq!(carried_in(&root, OPEN).as_deref(), Some(""));
 
         codepuppy_settings::Ports::commit_document(&root.0.settings, b"{ broken").unwrap();
         host.settings_action(window, SettingsAction::Reload).unwrap();
         host.flush_settings();
-        host.refresh_memory();
-        host.flush_background();
         assert!(host.settings_snapshot().ui.is_none());
-        assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
+        root.remember(OPEN, "mine still");
+        let watched = Instant::now() + 3 * crate::application::background::TICK_EVERY;
+        follow_until(&host, "end of the watch", || {
+            assert_eq!(carried_in(&root, OPEN).as_deref(), Some(""));
+            Instant::now() > watched
+        });
     }
 
     #[test]
     fn a_choice_running_engines_cannot_hear_of_is_refused_and_can_be_made_again() {
         let root = Root::new("carried-refused");
-        let host = crate::desktop_host(&root.0, None).unwrap();
+        let host = root.host(None);
         let window = host.open_window(Surface::Settings).window();
         let other = host.open_window(Surface::Settings).window();
         for win in [window, other] {
@@ -2125,13 +2036,13 @@ mod tests {
         host.flush_background();
         assert_eq!(refusal(&host, window), None);
         assert_eq!(row_state(other, "settings/memory-inject:row").0, codepuppy_ui::components::SaveStatus::Error);
-        host.settings_action(window, SettingsAction::SaveMemory(String::from("- of the user\n"))).unwrap();
+        // A memory that is stored is there, also when the engines cannot hear of it.
+        host.settings_action(window, SettingsAction::AddMemory).unwrap();
+        host.edit_settings_field(window, SettingsTextField::MemoryTitle, String::from("回答用中文"));
+        host.settings_action(window, SettingsAction::SaveMemory).unwrap();
         host.flush_background();
-        let said = node(&host, window, "settings/memory-status");
-        assert!(
-            matches!(said, Some(Node::Notice { message, .. }) if message == codepuppy_ui::Message::SettingsMemorySynced.key()),
-            "saved memory text must be shown as saved even when engine copy sync fails: {said:?}"
-        );
+        assert_eq!([window, other].map(|window| listed(&host, window)), [(); 2].map(|()| [String::from("回答用中文")]));
+        assert!(node(&host, window, "settings/memory-dialog").is_none());
 
         // Retrying from the other window re-applies the stored value (`false`), never flipping it back to `true`.
         host.settings_action(other, SettingsAction::Retry(feature_settings::MEMORY_INJECT_KEY)).unwrap();
@@ -2212,22 +2123,22 @@ mod tests {
     #[test]
     fn an_older_background_refresh_success_never_clears_a_newer_settings_sync_failure() {
         let root = Root::new("older-good-newer-bad");
-        let host = crate::desktop_host(&root.0, None).unwrap();
+        let host = root.host(None);
         let window = host.open_window(Surface::Settings).window();
         host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
         host.settings_action(window, SettingsAction::SetMemoryMaxItems(7)).unwrap();
         host.flush_background();
 
-        // Queue a memory read whose run_and_carry refresh succeeds on the memory worker, leaving its completion unread.
-        {
-            let mut core = host.core.borrow_mut();
-            core.settings.memory.submit(MemoryJob {
-                purpose: MemoryPurpose::Observe(Some(window)),
-                scope: MemoryScope::UserPrivate,
-                request: MemoryRequest::Read,
-            });
+        // The worker refreshes what engines read, and nobody takes that back yet.
+        root.remember(None, "of the user");
+        host.settings_action(window, SettingsAction::EditMemory(memory_id(None))).unwrap();
+        let worker = host.core.borrow().settings.memory.gauge();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while worker.load().unread == 0 || worker.load().held() > worker.load().unread {
+            assert!(Instant::now() < deadline, "no refresh");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(carried_in(&root, None), item(None, "of the user"));
 
         // Now block memory-context/ and submit a newer memory setting change on SettingsWriter without draining MemoryWorker first.
         let folder = root.0.layout.root().join("memory-context");

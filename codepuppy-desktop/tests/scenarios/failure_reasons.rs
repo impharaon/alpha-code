@@ -385,28 +385,33 @@ fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unre
 
 // ── the memory ──────────────────────────────────────────────────────────────────────────────
 
-/// A memory that was not saved is not up to date: the page says why, and keeps what was typed for the press
-/// that works.
+/// A memory that was not saved stays in its dialog as it was typed: the page says why, for the press that works.
 #[test]
 fn a_memory_the_disk_did_not_take_says_why_and_stays_typed() {
-    let world = World::new("reasons-memory");
+    let mut world = World::new("reasons-memory");
+    let user = TempRoot::new("reasons-memory-user", BuildChannel::Dev);
+    world.user_files.default_folder = Some(user.path.clone());
     let host = world.start();
-    let file = world.root.compose().memory.path(&codepuppy_workspace::MemoryScope::UserPrivate);
-    let folder = file.parent().unwrap();
-    std::fs::create_dir_all(folder).unwrap();
+    let folder = user.path.join("Memory");
+    std::fs::create_dir_all(&folder).unwrap();
     let mut rt = window(&host, Surface::Settings);
     press(&mut rt, "settings/tab-memory");
-    fill(&mut rt, "settings/memory-text", "small commits");
-    allow(folder, 0o500);
+    press(&mut rt, "settings/memory-add");
+    fill(&mut rt, "settings/memory-title", "small commits");
+    allow(&folder, 0o500);
     press(&mut rt, "settings/memory-save");
-    let status = |rt: &Runtime<WindowShell>| says(rt, "settings/memory-status");
-    until(&mut rt, "its end", |rt| status(rt) != Some(Message::SettingsMemoryPending.key()));
-    allow(folder, 0o700);
-    assert_eq!(status(&rt), Some(Message::AppDataNoPermission.key()));
-    assert_eq!(value(&rt, "settings/memory-text"), "small commits");
+    let is_said = |rt: &Runtime<WindowShell>, message: Message| {
+        let words = I18nCatalog::new(Locale::EnUs).text(message);
+        rt.elements().iter().any(|info| info.text.as_deref() == Some(words))
+    };
+    until(&mut rt, "its end", |rt| is_said(rt, Message::SettingsMemoryNotSaved));
+    allow(&folder, 0o700);
+    assert!(is_said(&rt, Message::WorkspaceFileNoPermission) || is_said(&rt, Message::AppDataNoPermission));
+    assert_eq!(value(&rt, "settings/memory-title"), "small commits");
     press(&mut rt, "settings/memory-save");
-    until(&mut rt, "the save", |rt| status(rt) == Some(Message::SettingsMemorySynced.key()));
-    assert!(std::fs::read_to_string(&file).unwrap().contains("small commits"));
+    until(&mut rt, "the save", |rt| element(rt, "settings/memory-item:0").is_some());
+    let stored = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+    assert!(std::fs::read_to_string(stored).unwrap().contains("title: small commits"));
 }
 
 // ── what was allowed for good ───────────────────────────────────────────────────────────────

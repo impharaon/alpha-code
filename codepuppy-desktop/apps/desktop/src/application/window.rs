@@ -152,7 +152,6 @@ impl DesktopHost {
         core.windows.insert(window, state);
         core.own::<ConversationScope>().show_unsent(window);
         core.kernel.redraw();
-        core.observe_memory(Some(window));
         let workspace =
             core.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone());
         // A window's preview pane follows the workspace its chat is in; reads it was not authorised

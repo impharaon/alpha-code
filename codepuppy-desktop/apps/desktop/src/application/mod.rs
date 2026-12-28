@@ -20,8 +20,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{EngineModelRef, ModelKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
-    EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, RevisionToken,
-    Sha256Digest,
+    EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, Sha256Digest,
 };
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::CodePuppySettings;
@@ -51,8 +50,7 @@ use codepuppy_ui::{
 };
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, ClearError, ClearLevel, ClearPhase, Command as WorkspaceCommand, DeepLinkError,
-    DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot,
-    WorkspaceService,
+    DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
 #[cfg(test)]
 use codepuppy_workspace::{ClearSubsystem, DataClearCoordinator};
@@ -80,7 +78,7 @@ use crate::composition::account_link::{AccountFactsSource, CatalogFeedPort};
 use crate::composition::egress::EngineEgress;
 use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
-    DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
+    DesktopMemory, DesktopWorkspaces, HostWorkspaces, SharedClock, SharedRegistration, WorkspaceRoots,
 };
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
@@ -178,7 +176,6 @@ pub(crate) use customization::{CustomizationWindow, ForeignFailure, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub(crate) use models::ServiceTest;
-pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
 pub use system::updates::UpdateState;
@@ -247,8 +244,6 @@ pub enum HostError {
     Gateway(#[from] GatewayError),
     #[error(transparent)]
     DeepLink(#[from] DeepLinkError),
-    #[error("no memory is available")]
-    MemoryUnavailable,
     #[error(transparent)]
     Memory(#[from] codepuppy_workspace::MemoryError),
     #[error(transparent)]
@@ -445,8 +440,7 @@ impl DesktopHost {
             egress,
         });
         let fence = EpochFence { account_epoch: account.epoch(), engine_generation, workspace_id: None };
-        let memory: Arc<DesktopMemory> =
-            Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
+        let memory: Arc<DesktopMemory> = Arc::new(DesktopMemory::new(memory, SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
         let data_clear = ClearScope::start(wiper, &engine_database);
         let settings = SettingsScope::start(settings, app_state.clone(), memory, language, &diagnostics, &writes);

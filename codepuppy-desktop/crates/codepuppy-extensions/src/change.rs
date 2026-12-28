@@ -707,6 +707,12 @@ impl ConnectorRegistrations {
         self.held.get(place).is_some_and(|held| held.spec.project.as_ref() == project)
     }
 
+    /// Whether what an engine lists as `listed` at `place` came with no package: the user has a connector of that name
+    /// there. It is nobody's to test, sign in to or replace but the user's.
+    pub fn is_the_users(&self, place: &ConnectorPlace, listed: ListedConnector) -> bool {
+        !listed.is_free() && !self.held.contains_key(place)
+    }
+
     /// Whether a connector of `project` that was switched off still remains active in any of `folders`.
     pub fn still_active_anywhere(
         &self,

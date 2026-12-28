@@ -1337,6 +1337,32 @@ fn a_service_of_the_users_own_outlasts_a_package_that_has_a_connector_of_its_nam
     }
 }
 
+/// The user has a connector of that name in the project: it is not what a test of the package is about, and a sign-in to
+/// the service of the package neither goes to it nor takes its place.
+#[test]
+fn a_package_is_neither_tested_nor_signed_in_to_through_a_connector_of_the_users_own() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let own = json!({ "type": "local", "command": ["my-notes"] });
+    let runs = Runs {
+        folders: vec!["/work/site"],
+        held: BTreeMap::from([(("/work/site".into(), "notes".into()), (own.clone(), "connected"))]),
+        ..Runs::default()
+    };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("own-of-that-name", &engine);
+    let (launch, context) = launch_of(&desk);
+    let launch = ConnectorLaunch { directory: Some(site.clone()), ..launch };
+    let tested = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context);
+    let request = AuthorizationRequest { project: Some(site), ..request() };
+    let signed_in = desk.connectors.authorize(&request);
+    let said = engine.said.lock().unwrap();
+    let stands = said.runs.as_ref().unwrap().config("/work/site", "notes").cloned();
+    assert_eq!(
+        (tested.err().map(|failure| failure.code.as_str().to_owned()), signed_in.err(), stands),
+        (Some(CONNECTOR_OUT_OF_REACH.to_owned()), Some(AuthorizationFailure::Refused), Some(own))
+    );
+}
+
 #[test]
 fn a_folder_where_a_connector_cannot_be_ended_holds_up_no_other_and_is_asked_again() {
     let folders = ["/work/a", "/work/b"];

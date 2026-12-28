@@ -807,12 +807,17 @@ impl EngineConnectors {
                 return Ok((found.ok_or(EngineReadError::Refused)?, Some(place)));
             }
         }
-        if let Some(found) = find()?.filter(EngineConnector::signs_in) {
+        let (found, folder) = (find()?, project.as_ref().or(engine.default_directory()));
+        let place = folder.map(|folder| place_of(engine, name, folder));
+        if place.as_ref().is_some_and(|place| self.registrations().is_the_users(place, listed_of(found.as_ref()))) {
+            return Err(EngineReadError::Refused);
+        }
+        if let Some(found) = found.filter(EngineConnector::signs_in) {
             return Ok((found, None));
         }
         engine.add_remote_connector(name, url, project.as_ref())?;
-        if let Some(folder) = project.as_ref().or(engine.default_directory()) {
-            self.registrations().record_confirmed(place_of(engine, name, folder), spec);
+        if let Some(place) = place {
+            self.registrations().record_confirmed(place, spec);
         }
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
     }
@@ -934,6 +939,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
             let folder = listing.project.as_ref().or(engine.default_directory());
             if let Some(folder) = folder {
                 let place = place_of(engine, &listing.name, folder);
+                if self.0.registrations().is_the_users(&place, listed_of(listed.as_ref())) {
+                    // That one works says nothing about this one.
+                    return Ok(None);
+                }
                 let target = self.0.resolve_target(engine, launch, &listing.name, folder);
                 let needs_enable = EngineConnectors::spec_of(launch, &target).map_or_else(
                     || listed_of(listed.as_ref()).is_free(),

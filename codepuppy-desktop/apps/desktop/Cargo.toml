@@ -322,6 +322,10 @@ name = "packaged_recovery"
 path = "../../tests/scenarios/packaged_recovery.rs"
 
 [[test]]
+name = "packaged_account"
+path = "../../tests/scenarios/packaged_account.rs"
+
+[[test]]
 name = "packaged_services"
 path = "../../tests/scenarios/packaged_services.rs"
 

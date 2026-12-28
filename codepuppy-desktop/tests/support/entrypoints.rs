@@ -285,6 +285,8 @@ pub struct PlatformState {
     pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
+    /// Whose sessions of the website were made for the page of a wallet, in order.
+    pub wallets_opened: Vec<String>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
     pub wallet_page: String,
     /// Every connection ends without an answer.
@@ -703,6 +705,7 @@ impl Platform {
                 Reply::Json(200, state.grant(&subject))
             }
             "POST /api/auth/desktop-session" => {
+                state.wallets_opened.push(subject_of(asked.body["refresh_token"].as_str().unwrap()));
                 let cookie = ("Set-Cookie", String::from("alpha_session=ticket; Path=/; HttpOnly"));
                 Reply::Raw(200, vec![cookie], json!({ "expiresAt": NOW + 600_000 }).to_string().into_bytes())
             }

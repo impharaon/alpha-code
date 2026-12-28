@@ -233,6 +233,8 @@ pub struct ProvidersProps {
     pub providers: Vec<ProviderRow>,
     /// The file of the endpoints is damaged: none can be saved before it is set aside.
     pub is_damaged: bool,
+    /// Which endpoints are switched off could not be read: they are shown by what was known before, or as on.
+    pub is_unsure: bool,
     pub platform: PlatformProps,
     pub dialog: Option<ProviderDialog>,
 }
@@ -295,6 +297,11 @@ fn damaged() -> Node {
         .into()
 }
 
+/// Says that it could not be read which endpoints are switched off.
+fn unsure() -> Node {
+    InlineNotice::new("models/custom-unsure", Tone::Danger, Message::AppRecordUnreadable).into()
+}
+
 /// Says why the model of this window waits, with the way to the account.
 fn needs_credit() -> Node {
     let account = Button::new("models/open-account", Command::SurfaceAccount.label()).sm();
@@ -309,6 +316,7 @@ fn parts(props: &ProvidersProps) -> Vec<Node> {
     let new_chat = SettingGroup::new("models/new-chat-card", None::<Message>);
     parts.push(new_chat.children(vec![props.new_chat.view()]).into());
     parts.extend(props.is_damaged.then(damaged));
+    parts.extend(props.is_unsure.then(unsure));
     parts.push(providers(props));
     parts.push(props.platform.view());
     parts.extend(props.dialog.as_ref().map(ProviderDialog::view));

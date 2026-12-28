@@ -276,6 +276,7 @@ impl HostCore {
         ProvidersProps {
             is_reading: !self.start.account_known(),
             is_damaged: self.models.custom_list() == CustomListState::Damaged,
+            is_unsure: self.models.switches_unread && models.custom_providers.is_some(),
             platform: providers_binding::platform(&facts, &part.providers.query, &catalog),
             dialog: part
                 .form()

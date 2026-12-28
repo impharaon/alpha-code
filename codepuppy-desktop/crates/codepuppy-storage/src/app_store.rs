@@ -258,6 +258,14 @@ impl AppStateFileStore {
         read_raw(&self.path).map(|raw| decode_app_state(&raw))
     }
 
+    /// The state as it is stored; `None` while nobody can say, because the file cannot be read or is corrupt.
+    pub fn known(&self) -> Option<AppStateV1> {
+        match self.read().ok()? {
+            AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => Some(state),
+            AppStateDocument::Corrupt { .. } => None,
+        }
+    }
+
     /// Applies `command` to what is stored now (along with any earlier deferred silent changes) and
     /// commits the result. On failure `command` is not deferred.
     pub fn update(&self, command: AppStateCommand) -> Result<AppStateV1, AppStateWriteError> {
@@ -428,6 +436,7 @@ mod tests {
         let (root, layout, hardening) = root("app-first");
         let store = AppStateFileStore::new(&layout, hardening);
         assert!(matches!(store.read().unwrap(), AppStateDocument::Missing { .. }));
+        assert_eq!(store.known(), Some(AppStateV1::default()), "nothing was said so far");
         assert!(!root.0.join("state").exists(), "a read creates nothing");
         let next = store.update(AppStateCommand::CompleteOnboarding).unwrap();
         assert!(next.onboarding_completed);
@@ -483,6 +492,7 @@ mod tests {
         fs::write(&path, b"{\"v\":1,\"pendingRuns\":[]}").unwrap();
         let document = store.read().unwrap();
         assert!(matches!(document, AppStateDocument::Corrupt { .. }));
+        assert_eq!(store.known(), None, "it may have said anything");
         assert_eq!(store.update(AppStateCommand::CompleteOnboarding), Err(AppStateWriteError::Corrupt));
         assert_eq!(fs::read(&path).unwrap(), b"{\"v\":1,\"pendingRuns\":[]}");
     }

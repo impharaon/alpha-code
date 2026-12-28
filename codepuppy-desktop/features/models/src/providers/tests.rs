@@ -168,7 +168,7 @@ fn every_state_of_the_page_has_its_words_in_both_languages() {
     let states = [
         ProvidersProps { is_reading: true, ..ProvidersProps::default() },
         ProvidersProps::default(),
-        ProvidersProps { needs_credit: true, is_damaged: true, ..props() },
+        ProvidersProps { needs_credit: true, is_damaged: true, is_unsure: true, ..props() },
         ProvidersProps {
             providers: [
                 direct(KeyView::Environment, Some(TestView::Running)),

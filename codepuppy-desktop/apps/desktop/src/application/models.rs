@@ -47,6 +47,17 @@ fn models_job(lane: LaneName, work: impl FnOnce() -> Settle<ModelsScope> + Send 
     Job::on(lane, work).draws_what_it_says()
 }
 
+/// Looks at files, and what was found is taken in.
+fn look(found: impl FnOnce() -> ModelsEffect + Send + 'static) -> Job<ModelsScope> {
+    models_job(LaneName::Host, move || {
+        let found = found();
+        Box::new(move |_, _, effects| {
+            effects.look_again(found);
+            None
+        })
+    })
+}
+
 const fn endpoint_field(field: CustomProviderField) -> EndpointField {
     match field {
         CustomProviderField::Id => EndpointField::Id,
@@ -65,6 +76,8 @@ pub(super) struct ModelsScope {
     start_catalog: CatalogFacts,
     endpoint_store: codepuppy_storage::CustomProvidersFileStore,
     app_state: AppStateFileStore,
+    /// Which own services are switched off was not read, or could not be the last time.
+    switches_unread: bool,
     keys: ByokKeyStatus,
     registers: Option<WindowId>,
     custom_error: Option<HostError>,
@@ -191,7 +204,6 @@ pub(super) enum ModelsEffect {
     FetchCatalog,
     CatalogFetched(PlatformFetchTicket, Result<Vec<u8>, CatalogFetchError>),
     StoredCatalogRead { ticket: StoredCatalogTicket, bytes: Option<Vec<u8>>, written_at: Option<UtcTimestamp> },
-    WantProviders,
     ProvidersFetched(ProviderFetchTicket, Result<Vec<u8>, CatalogFetchError>),
     Unreached,
     ListSaved { removed: Option<ProviderId>, written: WrittenCustomList },
@@ -202,14 +214,16 @@ pub(super) enum ModelsEffect {
     KeysChanged { changed: bool, register: bool },
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
     SwitchStored(Option<BTreeSet<ProviderId>>),
-    Restored((EndpointsReadTicket, Option<StoredCatalogTicket>), Option<BTreeSet<ProviderId>>, StoredCustomProviders),
-    EndpointsRead { ticket: EndpointsReadTicket, custom: StoredCustomProviders },
+    Restored((EndpointsReadTicket, Option<StoredCatalogTicket>), FoundEndpoints),
+    EndpointsRead(EndpointsReadTicket, FoundEndpoints),
     StoredModelsRead { ticket: StoredModelsTicket, stored: Option<Box<StoredModels>>, last_used: Option<ModelKey> },
     RestoreLost,
     RegistrationRead { ticket: RegistrationTicket, found: Registered },
 }
 
 pub(super) type StoredCustomProviders = Result<Option<CustomProvidersDocumentV1>, CustomProvidersDocumentError>;
+/// Which own services are switched off, unless that could not be read, and their list.
+type FoundEndpoints = (Option<BTreeSet<ProviderId>>, StoredCustomProviders);
 type Registered = Result<EngineModelsSnapshot, CatalogError>;
 type WrittenCustomList = (CustomSaveOutcome, Result<(), HostError>);
 
@@ -246,10 +260,7 @@ fn catalog_path(root: &Path, key: LayoutKey) -> PathBuf {
 }
 
 fn switched_off(left: &AppStateFileStore) -> Option<BTreeSet<ProviderId>> {
-    match left.read().ok()? {
-        AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => Some(state.services_off),
-        AppStateDocument::Corrupt { .. } => None,
-    }
+    left.known().map(|state| state.services_off)
 }
 
 fn unheard() -> WrittenCustomList {
@@ -320,6 +331,7 @@ impl ModelsScope {
             start_catalog: catalog,
             endpoint_store: endpoints,
             app_state,
+            switches_unread: true,
             keys: ByokKeyStatus::default(),
             registers: None,
             custom_error: None,
@@ -427,14 +439,11 @@ impl ModelsScope {
 
     pub(super) fn stored_catalog_job(&self, root: &Path, ticket: StoredCatalogTicket) -> Job<ModelsScope> {
         let path = catalog_path(root, LayoutKey::LiveModels);
-        models_job(LaneName::Host, move || -> Settle<ModelsScope> {
+        let read = look(move || {
             let (bytes, written_at) = read_stored_catalog(&path);
-            Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::StoredCatalogRead { ticket, bytes, written_at });
-                None
-            })
-        })
-        .within(&[])
+            ModelsEffect::StoredCatalogRead { ticket, bytes, written_at }
+        });
+        read.within(&[])
     }
 }
 
@@ -537,10 +546,7 @@ impl HostCore {
             self.sync_custom_credentials_only();
         }
         if outcome.reread_custom {
-            self.kernel.diagnostics.frame().note_blocking();
-            let ticket = self.models.endpoints_restore_ticket();
-            let document = list_in(&self.models.endpoint_store.read_document(), &self.account.keyed_services());
-            self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off: None, document });
+            self.restore_endpoints_now();
         }
         if let Some(bytes) = outcome.keep_byok_bytes {
             self.keep_catalog_file(LayoutKey::ByokCatalog, bytes, true).ok();
@@ -587,7 +593,6 @@ impl HostCore {
                 self.apply_models_event(ModelsEvent::StoredPlatformCatalogRead { ticket, bytes, written_at });
             }
             ModelsEffect::Unreached => self.apply_models_event(ModelsEvent::PlatformListUnreached { epoch, now }),
-            ModelsEffect::WantProviders => self.apply_models_event(ModelsEvent::BeginProviderList { now }),
             ModelsEffect::ProvidersFetched(ticket, found) => {
                 self.apply_models_event(ModelsEvent::ProvidersCatalogFetched {
                     ticket,
@@ -627,10 +632,12 @@ impl HostCore {
                 }
             }
             ModelsEffect::KeyEdited { edit, stored } => return self.provider_key_edited(&edit, stored),
-            ModelsEffect::SwitchStored(off) => self.apply_models_event(ModelsEvent::SwitchStored(off)),
-            ModelsEffect::Restored((ticket, catalog), switches_off, custom) => {
-                let document = list_in(&custom, &self.account.keyed_services());
-                self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off, document });
+            ModelsEffect::SwitchStored(off) => {
+                self.models.switches_unread = off.is_none();
+                self.apply_models_event(ModelsEvent::SwitchStored(off));
+            }
+            ModelsEffect::Restored((ticket, catalog), found) => {
+                self.restore_endpoints(ticket, found);
                 if self.start.account_known() {
                     self.forget_loose_keys();
                 }
@@ -638,12 +645,17 @@ impl HostCore {
                     self.queue(self.models.stored_catalog_job(self.data_clear.root(), cat)).ok();
                 }
             }
-            ModelsEffect::EndpointsRead { ticket, custom } => {
+            // This application alone writes the switches: they are taken from a look only while they are not known.
+            ModelsEffect::EndpointsRead(ticket, found) if self.models.switches_unread => {
+                self.restore_endpoints(ticket, found);
+            }
+            ModelsEffect::EndpointsRead(ticket, (_, custom)) => {
                 let document = list_in(&custom, &self.account.keyed_services());
                 self.apply_models_event(ModelsEvent::CustomEndpointsRead { ticket, document });
             }
             ModelsEffect::StoredModelsRead { ticket, stored, last_used } => {
                 self.apply_models_event(ModelsEvent::StoredModelsRead { ticket, stored, last_used });
+                self.apply_models_event(ModelsEvent::BeginProviderList { now });
             }
             ModelsEffect::RegistrationRead { ticket, found } => {
                 let current_seen = self.server.registrations();
@@ -671,12 +683,7 @@ impl HostCore {
         (self.models.custom_error, self.models.registers) = (None, None);
         self.models.keys = ByokKeyStatus::default();
         let (ticket, cat) = (self.models.endpoints_restore_ticket(), self.models.stored_catalog_ticket());
-        let document = list_in(&custom, &self.account.keyed_services());
-        self.apply_models_event(ModelsEvent::CustomEndpointsRestored {
-            ticket,
-            switches_off: Some(BTreeSet::new()),
-            document,
-        });
+        self.restore_endpoints(ticket, (Some(BTreeSet::new()), custom));
         self.queue(self.models.stored_catalog_job(self.data_clear.root(), cat)).ok();
         self.apply_models_event(ModelsEvent::EngineRegistered { epoch, found: engine });
         self.apply_models_event(ModelsEvent::KeepProviderList { now });
@@ -685,14 +692,9 @@ impl HostCore {
 
     pub(super) fn read_stored_endpoints(&mut self) -> Result<(), TaskSubmitError> {
         let (ticket, cat) = (self.models.endpoints_restore_ticket(), self.models.stored_catalog_ticket());
-        let (custom, left) = (self.models.endpoint_store.clone(), self.models.app_state.clone());
-        let read = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
-            let (custom, switches_off) = (custom.read_document(), switched_off(&left));
-            Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::Restored((ticket, Some(cat)), switches_off, custom));
-                None
-            })
-        });
+        let (list, left) = (self.models.endpoint_store.clone(), self.models.app_state.clone());
+        let found = move || (switched_off(&left), list.read_document());
+        let read = look(move || ModelsEffect::Restored((ticket, Some(cat)), found()));
         self.queue(read.within(&[]).if_lost(|_, _, effects| effects.look_again(ModelsEffect::RestoreLost)))
     }
 
@@ -997,12 +999,13 @@ impl HostCore {
 
     pub(super) fn repair_endpoints(&mut self, window: WindowId) -> Result<(), HostError> {
         let (ticket, store) = (self.models.endpoints_restore_ticket(), self.models.endpoint_store.clone());
+        let left = self.models.app_state.clone();
         let repair = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
             let is_damaged = list_in(&store.read_document(), &BTreeSet::new()) == Err(CustomListState::Damaged);
             let aside = if is_damaged { store.set_aside() } else { Ok(()) };
-            let custom = store.read_document();
+            let found = (switched_off(&left), store.read_document());
             Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::Restored((ticket, None), None, custom));
+                effects.look_again(ModelsEffect::Restored((ticket, None), found));
                 aside.err().map(|e| HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(e))))
             })
         });
@@ -1305,12 +1308,22 @@ impl HostCore {
         result
     }
 
-    pub(super) fn load_custom_providers(&mut self) {
-        let switches_off = switched_off(&self.models.app_state);
+    /// Takes in what a look at the own services found.
+    fn restore_endpoints(&mut self, ticket: EndpointsReadTicket, (switches_off, custom): FoundEndpoints) {
+        let document = list_in(&custom, &self.account.keyed_services());
+        self.models.switches_unread = switches_off.is_none();
+        self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket, switches_off, document });
+    }
+
+    /// Looks at them here and now.
+    fn restore_endpoints_now(&mut self) {
         self.kernel.diagnostics.frame().note_blocking();
-        let ep_ticket = self.models.endpoints_restore_ticket();
-        let document = list_in(&self.models.endpoint_store.read_document(), &self.account.keyed_services());
-        self.apply_models_event(ModelsEvent::CustomEndpointsRestored { ticket: ep_ticket, switches_off, document });
+        let found = (switched_off(&self.models.app_state), self.models.endpoint_store.read_document());
+        self.restore_endpoints(self.models.endpoints_restore_ticket(), found);
+    }
+
+    pub(super) fn load_custom_providers(&mut self) {
+        self.restore_endpoints_now();
         let ticket = self.models.stored_catalog_ticket();
         let (bytes, written_at) = read_stored_catalog(&catalog_path(self.data_clear.root(), LayoutKey::LiveModels));
         self.apply_models_event(ModelsEvent::StoredPlatformCatalogRead { ticket, bytes, written_at });
@@ -1326,14 +1339,10 @@ impl HostCore {
     pub(super) fn restore_stored_models(&mut self) {
         let (ticket, engine, left) =
             (self.models.stored_models_ticket(), self.server.engine().cloned(), self.models.app_state.clone());
-        let read = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
+        let read = look(move || {
             let stored = engine.map(|engine| Box::new(engine.stored_models()));
-            let last_used = left.read().ok().and_then(|document| document.state().window.selected_model);
-            Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::StoredModelsRead { ticket, stored, last_used });
-                effects.look_again(ModelsEffect::WantProviders);
-                None
-            })
+            let last_used = left.known().and_then(|state| state.window.selected_model);
+            ModelsEffect::StoredModelsRead { ticket, stored, last_used }
         });
         if self.queue(read.within(&[])).is_err() {
             let now = self.kernel.clock.monotonic();
@@ -1385,14 +1394,8 @@ impl HostCore {
 
     pub(super) fn look_at_endpoints(&mut self) {
         let Some(ticket) = self.models.begin_endpoints_read() else { return };
-        let store = self.models.endpoint_store.clone();
-        let read = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
-            let custom = store.read_document();
-            Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::EndpointsRead { ticket, custom });
-                None
-            })
-        });
+        let (list, left) = (self.models.endpoint_store.clone(), self.models.app_state.clone());
+        let read = look(move || ModelsEffect::EndpointsRead(ticket, (switched_off(&left), list.read_document())));
         self.submit(read.within(&[Scope::Root])).ok();
     }
 

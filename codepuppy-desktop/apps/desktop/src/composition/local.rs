@@ -7,8 +7,7 @@
 //! domain what a decision releases and where it counts. The storage writes the documents the engine's
 //! fence and policy read, and the engine adapter says what the engine calls a project.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -36,14 +35,13 @@ use codepuppy_platform::fence::{OfficeSockets, is_there, led_through, real_path}
 use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
-    ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
-    own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
+    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, own_folder,
+    plan_directory, restat_directory, restat_within, user_folders, user_home,
 };
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
-use codepuppy_storage::io::classify;
 use codepuppy_storage::{
-    ClearGate, PolicyJsonStores, RootWipeOutcome, RootWipePort, read_raw, relative_path, write_durable,
+    ClearGate, PolicyJsonStores, RootWipeOutcome, RootWipePort, read_files, read_raw, relative_path, write_durable,
 };
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
@@ -709,27 +707,35 @@ impl MemoryContext {
         let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
         made_of(None);
         let mut read = ReadMemories::new();
-        let written = self.written_before()?;
-        let mut scopes = BTreeMap::from([(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate))]);
+        let written = read_files(&self.folder).map_err(MutationFailure::definite)?;
+        let mut scopes = BTreeMap::new();
+        // Whoever's memories were written here before, by this run or an earlier one: a project that is closed now may
+        // still have a chat that runs.
+        let mut closed = Vec::new();
+        for (name, read) in written.iter().flatten() {
+            match read {
+                Ok(RawReadOutcome::Bytes(bytes)) => {
+                    let key = MemoryContextKey::of_file(&String::from_utf8_lossy(bytes));
+                    scopes.extend(key.map(|key| (key.clone(), project_of(&key))));
+                }
+                Ok(RawReadOutcome::Missing) => {}
+                Err(failure) => closed.push((name, *failure)),
+            }
+        }
+        scopes.insert(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate));
         for (id, folder) in &now.open {
             scopes.insert(MemoryContextKey::of_directory(folder), Some(MemoryScope::Project(id.clone())));
         }
-        for key in written.iter().flatten() {
-            scopes.entry(key.clone()).or_insert_with(|| project_of(key));
-        }
         let mut carried = |scope: Option<MemoryScope>| {
-            let Some(scope) = scope.filter(|_| now.settings.inject) else { return Vec::new() };
-            // Looked up first: an edit between the two is taken for one that is still to follow.
-            let at = self.memory.stored_revision(&scope).ok();
-            // A memory that cannot be read is not carried, as in the domain's own injection.
-            let entries = self.memory.read(&scope).map(|memory| memory.confirmed).unwrap_or_default();
+            let Some(scope) = scope.filter(|_| now.settings.inject) else { return Some(Vec::new()) };
+            let (entries, at) = self.memory.carried(&scope).unzip();
             read.push((scope, at));
             entries
         };
         let mut carries = now.settings.max_items != MEMORY_CONTEXT_DEFAULT_ITEMS;
         let mut files = vec![(MEMORY_CONTEXT_LIMIT_FILE.to_owned(), memory_context_limit(&now.settings))];
         for (key, scope) in scopes {
-            let entries = carried(scope);
+            let Some(entries) = carried(scope) else { continue };
             carries |= !entries.is_empty();
             files.push((key.file_name(), key.render(&entries)));
         }
@@ -737,36 +743,13 @@ impl MemoryContext {
             let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
             outcomes.into_iter().collect::<Result<(), _>>()?;
         }
+        // One nobody can look into, and that is not one of these, may go on telling what it holds.
+        if let Some((_, failure)) = closed.into_iter().find(|(name, _)| files.iter().all(|(own, _)| own != *name)) {
+            return Err(MutationFailure::definite(failure));
+        }
         *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
         made_of(Some(read));
         Ok(())
-    }
-
-    /// Whose memories were written here before, by this run or an earlier one: a project that is closed
-    /// now may still have a chat that runs. `None` when nothing ever was.
-    fn written_before(&self) -> Result<Option<Vec<MemoryContextKey>>, MutationFailure<StorageFailure>> {
-        let unlisted = |error: &io::Error| MutationFailure::definite(classify(error));
-        let folder = match codepuppy_platform::directory_identity(&self.folder) {
-            Ok(folder) => folder.canonical,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unlisted(&error)),
-        };
-        let root = CanonicalDirectory::new(folder.to_string_lossy())
-            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        // Every one of them: a file that was passed over would go on telling what it holds.
-        let all = BTreeMap::from([(String::new(), usize::MAX)]);
-        let listed = codepuppy_platform::filesystem::list_tree_with_limits(&root, &BTreeSet::new(), &all, usize::MAX)
-            .map_err(|error| match error {
-            ContainmentError::Io(kind) => unlisted(&kind.into()),
-            ContainmentError::Missing | ContainmentError::Outside | ContainmentError::NotAFile => {
-                MutationFailure::definite(StorageFailure::Other)
-            }
-        })?;
-        let key = |name: &str| match read_raw(&folder.join(name)) {
-            Ok(RawReadOutcome::Bytes(bytes)) => MemoryContextKey::of_file(&String::from_utf8_lossy(&bytes)),
-            _ => None,
-        };
-        Ok(Some(listed.iter().filter_map(|file| key(&file.name)).collect()))
     }
 
     fn write(&self, name: &str, text: &str) -> Result<(), MutationFailure<StorageFailure>> {

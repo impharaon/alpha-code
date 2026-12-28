@@ -269,8 +269,14 @@ impl TaskForm {
         out
     }
 
+    fn is_what_was_sent(&self, values: &BTreeMap<String, String>, body: &[u8]) -> bool {
+        let sent = self.typed_from_body(body);
+        self.fields.iter().all(|field| field.value(values) == field.value(&sent))
+    }
+
     /// Prepares a re-ask of an existing [`RunPhase::Unconfirmed`] run under its original
-    /// `request_id` and persisted body when the form holds that unconfirmed task (I-46).
+    /// `request_id` and persisted body when `values` still are what that unconfirmed task was sent
+    /// with (I-46). Filled in otherwise, they are a task of their own.
     pub fn prepare_or_reask(
         &self,
         values: &BTreeMap<String, String>,
@@ -279,6 +285,7 @@ impl TaskForm {
     ) -> Option<PreparedTask> {
         if let Some(run) = unconfirmed.filter(|r| r.phase == RunPhase::Unconfirmed)
             && let Some(body) = &run.request_body
+            && self.is_what_was_sent(values, body)
         {
             let account = current.id.clone().filter(|a| *a == run.account)?;
             return Some(PreparedTask {

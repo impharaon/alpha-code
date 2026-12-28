@@ -3293,6 +3293,10 @@ messages! {
     AnswerPictureCopy = "answer.picture.copy" { zh: "复制图片", en: "Copy Image" }
     AnswerTable = "answer.table" { zh: "数据表", en: "Table" }
     AnswerTableExport = "answer.table.export" { zh: "导出 CSV", en: "Export CSV" }
+    AnswerTableNotSaved = "answer.table.not-saved" {
+        zh: "数据没有存下来，请换个位置重试",
+        en: "The data wasn’t saved. Try another place."
+    }
     AnswerTableBroken = "answer.table.broken" { zh: "数据表无法显示", en: "The table cannot be shown" }
     AnswerTableNotJson = "answer.table.not-json" {
         zh: "不是合法的 JSON:第 {index} 行第 {name} 个字读不下去",

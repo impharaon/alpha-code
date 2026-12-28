@@ -1,7 +1,7 @@
 //! Scenario (§6.10, INT-codepuppy-native-upgrade): what an answer draws, from the page a user has, in real windows of
-//! the Production desktop over an engine that speaks its own HTTP protocol. A formula and a diagram are drawn where
-//! their source stood, without anybody touching the window. A drawing is made larger, copied as it was written, and
-//! opened by itself.
+//! the Production desktop over an engine that speaks its own HTTP protocol. The numbers of a chart and a table are in
+//! the file the user names. A formula and a diagram are drawn where their source stood, without anybody touching the
+//! window. A drawing is made larger, copied as it was written, and opened by itself.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -17,6 +17,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,11 +28,16 @@ use codepuppy_desktop::{DesktopHost, DrawingPagePort, HostError, Surface, Window
 use codepuppy_platform::WebSurfaceHandle;
 use codepuppy_platform::web_surface::DrawingFailure;
 use codepuppy_preview::{Drawing, DrawingKind, Drawn, Picture};
+use codepuppy_ui::Message;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
 use entrypoints::*;
 use feature_workspace::MARKDOWN_KEY;
 use support::*;
 
+const CHART: &str = r#"{"type":"bar","title":"Takings 2026/27","labels":["January","February"],"series":[{"name":"Shop","values":[1200,-400.5]},{"name":"Web","values":[80,90]}]}"#;
+/// Its numbers as a file.
+const TAKINGS: &str = "\u{feff}Item,Shop,Web\r\nJanuary,1200,80\r\nFebruary,-400.5,90";
+const TABLE: &str = r#"{"columns":[{"key":"name","label":"Name"},{"key":"price","label":"Price"}],"rows":[{"name":"Pear","price":3},{"name":"Fig","price":12.5}]}"#;
 const DIAGRAM: &str = "flowchart TD\n  A --> B";
 
 fn window(host: &DesktopHost, is_dark: bool) -> Runtime<WindowShell> {
@@ -69,8 +76,97 @@ fn copied(rt: &mut Runtime<WindowShell>) -> String {
     words
 }
 
+/// The user says that the file goes to `place`, or closes the dialog.
+fn save_to(rt: &mut Runtime<WindowShell>, place: Option<&Path>) {
+    rt.resolve_file_dialog(place.map(Path::to_owned)).expect("the user is asked where it goes");
+    refresh(rt);
+}
+
 fn error(rt: &Runtime<WindowShell>) -> Option<HostError> {
     host_of(rt).job_error(id_of(rt))
+}
+
+fn is_there(rt: &mut Runtime<WindowShell>, place: &Path) -> String {
+    until(rt, "the file", |_| place.exists());
+    assert_eq!(error(rt), None);
+    fs::read_to_string(place).unwrap()
+}
+
+#[test]
+fn the_numbers_of_a_chart_and_a_table_are_in_the_file_the_user_names() {
+    let world = World::new("answers-numbers");
+    let host = world.start();
+    let mut rt = window(&host, false);
+    answered(&world, &mut rt, &format!("```chart\n{CHART}\n```\n\n```datatable\n{TABLE}\n```"));
+    let place = |name: &str| world.folder.path.join(name);
+
+    // Closing the dialog saves nothing, and a place that takes nothing is said.
+    press_in(&mut rt, 0, ":save");
+    let (_, options) = rt.file_dialog().expect("the user says where it goes");
+    assert_eq!(options.file_name.as_deref(), Some("Takings 2026_27.csv"));
+    save_to(&mut rt, None);
+    assert!(rt.file_dialog().is_none() && error(&rt).is_none());
+    press_in(&mut rt, 0, ":save");
+    save_to(&mut rt, Some(&place("no such folder").join("takings.csv")));
+    let refused = HostError::OperationRefused(Message::AnswerTableNotSaved);
+    until(&mut rt, "the refusal", |rt| error(rt) == Some(refused.clone()));
+
+    press_in(&mut rt, 0, ":save");
+    save_to(&mut rt, Some(&place("takings.csv")));
+    assert_eq!(is_there(&mut rt, &place("takings.csv")), TAKINGS);
+
+    // A table goes with its rows as the user has them, from the answer and when it is open by itself.
+    let as_written = "\u{feff}Name,Price\r\nPear,3\r\nFig,12.5";
+    press_in(&mut rt, 1, ":export");
+    assert_eq!(rt.file_dialog().unwrap().1.file_name.as_deref(), Some("Table.csv"));
+    save_to(&mut rt, Some(&place("as-written.csv")));
+    assert_eq!(is_there(&mut rt, &place("as-written.csv")), as_written);
+    press_in(&mut rt, 1, ":head0");
+    press_in(&mut rt, 1, ":export");
+    save_to(&mut rt, Some(&place("sorted.csv")));
+    assert_eq!(is_there(&mut rt, &place("sorted.csv")), "\u{feff}Name,Price\r\nFig,12.5\r\nPear,3");
+    press_in(&mut rt, 1, ":open");
+    let export = format!("{MARKDOWN_KEY}:block0:export");
+    until(&mut rt, "the table by itself", |rt| element(rt, &export).is_some());
+    press(&mut rt, &export);
+    refresh(&mut rt);
+    save_to(&mut rt, Some(&place("by-itself.csv")));
+    assert_eq!(is_there(&mut rt, &place("by-itself.csv")), as_written);
+    world.nothing_left_this_computer();
+}
+
+#[test]
+fn a_chart_is_made_larger_copied_as_it_was_written_and_opened_by_itself() {
+    let world = World::new("answers-buttons");
+    let host = world.start();
+    let mut rt = window(&host, false);
+    answered(&world, &mut rt, &format!("```chart\n{CHART}\n```"));
+    let wide = |rt: &Runtime<WindowShell>| block(rt, 0, ":at0").unwrap().rect[2];
+    let before = wide(&rt);
+    press_in(&mut rt, 0, ":larger");
+    assert!(wide(&rt) > 1.2 * before, "{} of {before}", wide(&rt));
+    press_in(&mut rt, 0, ":actual");
+    assert!((wide(&rt) - before).abs() < 1.0, "{} of {before}", wide(&rt));
+    press_in(&mut rt, 0, ":smaller");
+    assert!(wide(&rt) < 0.8 * before, "{} of {before}", wide(&rt));
+    press_in(&mut rt, 0, ":copy");
+    assert_eq!(copied(&mut rt), CHART);
+
+    // By itself it has the same buttons, but the one that led there.
+    press_in(&mut rt, 0, ":open");
+    let own = |part: &str| format!("{MARKDOWN_KEY}:block0:{part}");
+    until(&mut rt, "the chart by itself", |rt| element(rt, &own("at0")).is_some());
+    let before = element(&rt, &own("at0")).unwrap().rect[2];
+    press(&mut rt, &own("larger"));
+    assert!(element(&rt, &own("at0")).unwrap().rect[2] > 1.2 * before);
+    press(&mut rt, &own("copy"));
+    assert_eq!(copied(&mut rt), CHART);
+    assert!(element(&rt, &own("open")).is_none());
+    press(&mut rt, &own("save"));
+    refresh(&mut rt);
+    let place = world.folder.path.join("by itself.csv");
+    save_to(&mut rt, Some(&place));
+    assert_eq!(is_there(&mut rt, &place), TAKINGS);
 }
 
 /// Stands in for the page that draws: whatever it is given is a picture, once the test lets it, but for a source

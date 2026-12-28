@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_ui::components::{
-    AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
+    AnswerFoot, CommentCard, QuestionBubble, fold_key, markdown_table, menu_item_key, overlay_layer, popup_key,
+    queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
@@ -950,6 +951,29 @@ fn a_block_that_is_a_drawing_opens_by_itself() {
         let open = does(&mut rt, &props, &format!("conversation/item-{part}:body:block1:open"));
         assert_eq!(open, Some(FeatureAction::OpenBlock { info: text("mermaid"), source: text(source) }), "{part}");
     }
+}
+
+/// The rows of a table in the order they are in there.
+#[test]
+fn the_numbers_of_a_chart_and_a_table_are_saved_from_the_answer_they_are_in() {
+    let words = "```chart\n{\"type\":\"bar\",\"title\":\"收支\",\"labels\":[\"一月\",\"二月\"],\
+                 \"series\":[{\"name\":\"收入\",\"values\":[3,-1.5]}]}\n```\n\n\
+                 ```datatable\n{\"columns\":[{\"key\":\"a\",\"label\":\"名\"}],\"rows\":[{\"a\":\"乙\"},{\"a\":\"甲\"}]}\n```";
+    let props = chat(vec![asked("msg_1", "画出来"), said("aside", "好的。"), said("answer", words)]);
+    let mut rt = runtime(&props);
+    let mut saved = |button: &str| {
+        let Some(FeatureAction::SaveTable { text, number }) =
+            does(&mut rt, &props, &format!("conversation/item-answer:body:{button}"))
+        else {
+            return None;
+        };
+        markdown_table(&text, number, &I18nCatalog::new(Locale::ZhCn))
+    };
+    assert_eq!(saved("block0:save"), Some((text("收支.csv"), text("\u{feff}项目,收入\r\n一月,3\r\n二月,-1.5"))));
+    let table = |rows: &str| Some((text("数据表.csv"), format!("\u{feff}名\r\n{rows}")));
+    assert_eq!(saved("block1:export"), table("乙\r\n甲"));
+    assert_eq!(saved("block1:head0"), None);
+    assert_eq!(saved("block1:export"), table("甲\r\n乙"));
 }
 
 #[test]

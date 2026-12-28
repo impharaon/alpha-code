@@ -64,8 +64,9 @@ const LATEST_COMMAND: &str = "conversation.latest";
 const EDIT: &str = "conversation/edit";
 const STEPS: &str = "conversation/steps";
 const LINKS: &str = "conversation/links";
-/// The blocks of an answer that open by themselves.
+/// The blocks of an answer that open by themselves, and those whose numbers are kept as a file.
 const FIGURES: &str = "conversation/figures";
+const TABLES: &str = "conversation/tables";
 const FILES: &str = "conversation/files";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
@@ -827,6 +828,11 @@ pub enum FeatureAction {
         info: String,
         source: String,
     },
+    /// Keep the numbers of a table or a chart as a file: the answer it is in, and what its button sent.
+    SaveTable {
+        text: String,
+        number: usize,
+    },
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -903,6 +909,7 @@ impl FeatureAction {
             Self::ReconcileNow
             | Self::OpenPreview(_)
             | Self::OpenBlock { .. }
+            | Self::SaveTable { .. }
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
             | Self::ToggleContext
@@ -1191,7 +1198,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
                 TimelineItemView::AssistantText { text, .. } => text,
@@ -1200,6 +1207,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             };
             if listbox == LINKS {
                 return markdown_link(text, number).map(FeatureAction::OpenLink);
+            }
+            if listbox == TABLES {
+                return Some(FeatureAction::SaveTable { text: text.clone(), number });
             }
             markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }

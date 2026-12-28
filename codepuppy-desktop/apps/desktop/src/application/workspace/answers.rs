@@ -2,8 +2,11 @@
 //! text is kept here, so that one is there again whatever became of the chat it is from.
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_ui::components::markdown_table;
+use codepuppy_ui::{I18nCatalog, Message};
 
 use super::*;
+use crate::shell::SystemAsk;
 
 /// The texts, by what the resources say of them.
 #[derive(Default)]
@@ -19,6 +22,21 @@ impl AnswerBlocks {
 }
 
 impl HostCore {
+    /// Has the system ask where the numbers of a table or a chart go: the one in the answer `text` whose button sent
+    /// `number`.
+    pub(in crate::application) fn save_answer_table(
+        &mut self,
+        window: WindowId,
+        text: &str,
+        number: usize,
+    ) -> Result<(), HostError> {
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        if let Some((name, text)) = markdown_table(text, number, &I18nCatalog::new(locale)) {
+            self.windows.ask_system(window, SystemAsk::SaveText { name, text, failed: Message::AnswerTableNotSaved });
+        }
+        Ok(())
+    }
+
     /// Opens a block of an answer by itself in the preview of `window`: `source`, with the words `info` after its
     /// fence. One that is open stays where it is.
     pub(in crate::application) fn open_answer_block(

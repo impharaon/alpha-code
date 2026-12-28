@@ -75,8 +75,8 @@ pub(crate) enum SystemAsk {
     TaskFolder(TaskKey),
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
-    /// The user says where a file called `name` goes, and it holds `text`.
-    SaveText { name: String, text: String },
+    /// The user says where a file called `name` goes, and it holds `text`. `failed` is said when it is not there.
+    SaveText { name: String, text: String, failed: Message },
     /// The user says where `wanted` goes, beginning in `directory` and called `name` unless they say otherwise.
     Place { wanted: Placed, title: String, directory: PathBuf, name: String },
     /// The application quits.
@@ -1014,16 +1014,16 @@ impl WindowShell {
                     shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
                 });
             }
-            SystemAsk::SaveText { name, text } => {
+            SystemAsk::SaveText { name, text, failed } => {
                 self.has_dialog = true;
                 let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
                 tx.save_file(options, move |shell: &mut Self, place, _| {
                     shell.has_dialog = false;
                     match place {
-                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text),
+                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text, failed),
                         // Closed without a place.
                         Ok(None) => {}
-                        Err(_) => shell.host.text_not_saved(shell.window),
+                        Err(_) => shell.host.text_not_saved(shell.window, failed),
                     }
                 });
             }

@@ -76,6 +76,8 @@ pub const PICTURE_KEY: &str = "workspace/preview-picture";
 pub const READ_AS_KEY: &str = "workspace/preview-reads";
 /// Key of a text in Markdown as it reads, and of its links.
 pub const MARKDOWN_KEY: &str = "workspace/preview-markdown";
+/// Says of which table or chart in it the numbers are kept as a file.
+const TABLES_KEY: &str = "workspace/preview-tables";
 /// Key of the menu of the file that is open.
 pub const FILE_MENU_KEY: &str = "workspace/file-menu";
 /// Key of the menu that says which changes are shown.
@@ -1070,6 +1072,11 @@ pub enum FeatureAction {
     ShowSource(bool),
     /// Follow this link of the text in Markdown, as it is written there.
     OpenLink(String),
+    /// Keep the numbers of the table or the chart that is shown as a file: its text, and what its button sent.
+    SaveTable {
+        text: String,
+        number: usize,
+    },
 }
 
 impl FeatureAction {
@@ -1113,7 +1120,8 @@ impl FeatureAction {
             | Self::RevealFile { .. }
             | Self::SaveCopy { .. }
             | Self::ShowSource(_)
-            | Self::OpenLink(_) => &[DrawnFor::Folder],
+            | Self::OpenLink(_)
+            | Self::SaveTable { .. } => &[DrawnFor::Folder],
         }
     }
 }
@@ -1272,6 +1280,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         UiIntent::Choose { listbox: MARKDOWN_KEY, index } if props.draws_markdown() => {
             props.link_of_page(index).map(FeatureAction::OpenLink)
+        }
+        UiIntent::Choose { listbox: TABLES_KEY, index } if props.draws_block() => {
+            props.markdown().map(|text| FeatureAction::SaveTable { text: text.to_owned(), number: index })
         }
         UiIntent::Choose { listbox: WAY_KEY, index } if props.lists(FilesShown::All) => {
             let names: Vec<&str> = files::folder_names(&props.folder).collect();

@@ -1423,6 +1423,33 @@ fn a_file_of_data_stands_as_what_it_is() {
     assert!(cut.find("workspace/preview-text").is_some());
 }
 
+/// A chart that is open by itself has the button for its numbers. In a file it is code, as in the released client.
+#[test]
+fn the_numbers_of_a_chart_that_is_open_by_itself_are_saved() {
+    let chart = "```chart\n{\"type\":\"bar\",\"labels\":[\"A\"],\"series\":[{\"name\":\"B\",\"values\":[3]}]}\n```\n";
+    let props = |answer: Option<&str>, laid| ViewProps {
+        preview: PreviewPaneView {
+            answer: answer.map(str::to_owned),
+            state: PreviewPaneState::Ready {
+                format: PreviewFormat::Markdown,
+                integrity: None,
+                body: PreviewBodyView::Text { text: Arc::from(chart), more: false, laid },
+            },
+            ..PreviewPaneView::default()
+        },
+        ..on(WorkspaceTab::Preview)
+    };
+    let save = format!("{MARKDOWN_KEY}:block0:save");
+    let block = props(Some("chart"), TextLaid::Lines);
+    let pressed = press(&mut runtime(view(&block), Locale::ZhCn), &save).unwrap();
+    let wanted = FeatureAction::SaveTable { text: chart.to_owned(), number: 0 };
+    assert_eq!(intent_action(&block, pressed), Some(wanted));
+
+    let file = props(None, TextLaid::Page(MarkdownFile::read(chart)));
+    assert!(runtime(view(&file), Locale::ZhCn).find(&save).is_none());
+    assert_eq!(intent_action(&file, pressed), None);
+}
+
 /// A text in Markdown is seen as it reads, with its links, or as it is written. Another text has one way only.
 #[test]
 fn a_text_in_markdown_is_read_or_seen_as_it_is_written() {

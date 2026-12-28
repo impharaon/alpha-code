@@ -1564,6 +1564,9 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 return core.open_answer_block(window, info, &source);
             }
+            ConversationAction::SaveTable { text, number } => {
+                return self.core.borrow_mut().save_answer_table(window, &text, number);
+            }
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.

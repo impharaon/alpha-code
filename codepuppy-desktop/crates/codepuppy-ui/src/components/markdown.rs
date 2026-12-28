@@ -179,6 +179,16 @@ pub fn markdown_pictures(text: &str) -> Vec<String> {
     addresses(&blocks(shown(text))).into_iter().map(str::to_owned).collect()
 }
 
+/// The title of a chart as the name of a file, if one is left of it. The browser the released client saves with puts
+/// `_` where a letter stands in no name.
+fn file_name(title: &str) -> Option<String> {
+    const LONGEST: usize = 60;
+    let is_none = |letter: char| letter.is_control() || r#"/\:*?"<>|"#.contains(letter);
+    let name: String = title.chars().take(LONGEST).collect();
+    let name = name.trim_matches(|letter: char| letter == '.' || letter.is_whitespace()).replace(is_none, "_");
+    Some(name).filter(|name| !name.is_empty())
+}
+
 /// The name and the content of the file for the button with this number of a table or a chart in `text`: CSV,
 /// the rows of a table as they were sorted when it was pressed. The released client asks where to save it.
 pub fn markdown_table(text: &str, number: usize, catalog: &I18nCatalog) -> Option<(String, String)> {
@@ -187,10 +197,11 @@ pub fn markdown_table(text: &str, number: usize, catalog: &I18nCatalog) -> Optio
     let (language, source) = blocks.get(number % LONGEST)?.figure()?;
     let (name, content) = if is_chart(language) {
         let chart = Chart::read(source).ok()?;
-        let name = match chart.name() {
-            ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
-            ChoiceLabel::Text(title) => title,
+        let title = match chart.name() {
+            ChoiceLabel::Text(title) => file_name(&title),
+            ChoiceLabel::Message(_) => None,
         };
+        let name = title.unwrap_or_else(|| catalog.text(Message::AnswerChart).to_owned());
         (name, chart.file(catalog.text(Message::AnswerChartItem)))
     } else if is_table(language) {
         let sorted = order.map(|order| (order / 2, order % 2 == 1));

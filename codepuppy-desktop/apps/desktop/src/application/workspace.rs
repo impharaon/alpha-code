@@ -2218,6 +2218,7 @@ impl DesktopHost {
                 core.own::<WorkspaceScope>().view(window)?.source_of = shown;
             }
             WorkspaceAction::OpenLink(link) => core.follow_link_of_file(window, &link)?,
+            WorkspaceAction::SaveTable { text, number } => core.save_answer_table(window, &text, number)?,
         }
         core.kernel.redraw();
         Ok(())

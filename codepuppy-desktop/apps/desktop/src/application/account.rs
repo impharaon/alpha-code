@@ -1196,7 +1196,7 @@ mod tests {
         let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap().files;
         let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
         let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
-        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());
+        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned(), Message::AccountBillsNotExported);
         write(&place);
         drop(busy);
         desktop.settle();
@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(desktop.host.job_error(desktop.window), Some(taken));
 
         // The same place once more: the dialog has asked about what is there now.
-        desktop.host.save_text(desktop.window, place, "ours".to_owned());
+        desktop.host.save_text(desktop.window, place, "ours".to_owned(), Message::AccountBillsNotExported);
         desktop.settle();
         assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
     }

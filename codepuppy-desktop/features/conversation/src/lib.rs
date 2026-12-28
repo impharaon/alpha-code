@@ -9,6 +9,7 @@
 mod comments;
 mod composer;
 mod elicitation;
+mod failure;
 mod helpers;
 mod models;
 mod record;
@@ -24,7 +25,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, Excerpt, PromptDelivery, SentComment, StepResult};
+use codepuppy_contracts::session::{CommentId, Excerpt, FailureCause, PromptDelivery, SentComment, StepResult};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -277,8 +278,9 @@ pub struct ToolCardView {
     pub summary: Option<String>,
     /// What the model says a command is for.
     pub purpose: Option<String>,
-    /// Why it failed.
+    /// Why it failed, in the words of the tool, and as far as that is known in ours.
     pub error: Option<Excerpt<str>>,
+    pub cause: Option<FailureCause>,
     /// What it gave, for a tool whose step shows that.
     pub result: Option<StepResult>,
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
@@ -359,9 +361,28 @@ pub enum TimelineItemView {
     CompactionSummary {
         summary: String,
     },
-    TurnError {
-        message: String,
-    },
+    TurnError(TurnErrorView),
+}
+
+/// What is known of a turn that failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnErrorView {
+    /// What whoever failed says of it, and what programs call it.
+    pub message: String,
+    pub code: String,
+    pub cause: Option<FailureCause>,
+    /// When there is more of the plan, on the clock of the user.
+    pub returns: Option<String>,
+    /// Whether the user has a key of their own for the model it was asked.
+    pub own_key: bool,
+}
+
+/// A request to the model that did not go through and is made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryView {
+    /// How often it is made with this time.
+    pub attempt: u32,
+    pub cause: Option<FailureCause>,
 }
 
 /// What the engine works as.
@@ -625,6 +646,7 @@ pub struct ViewProps {
     pub waits_for: Option<WaitsFor>,
     /// What keeps the answer that runs from going on.
     pub held_up_by: Option<Message>,
+    pub retries: Option<RetryView>,
     /// In the order they were sent.
     pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -698,6 +720,7 @@ impl ViewProps {
             execution: ExecutionView::Idle,
             waits_for: None,
             held_up_by: None,
+            retries: None,
             sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
@@ -939,6 +962,11 @@ pub enum PageAction {
     SignIn,
     /// Get the models that wait for money.
     OpenAccount,
+    /// Pay something in, on the page of the platform for that.
+    TopUp,
+    /// Go on beyond what the plan gives, which is allowed on the page of the account.
+    PayOver,
+    OpenSettings,
     TogglePlan,
     /// Begin the next chat in this folder.
     OpenFolder(CanonicalDirectory),
@@ -969,6 +997,9 @@ impl PageAction {
             | Self::EnterKey(_)
             | Self::SignIn
             | Self::OpenAccount
+            | Self::TopUp
+            | Self::PayOver
+            | Self::OpenSettings
             | Self::OpenFolder(_)
             | Self::ChooseFolder
             | Self::OpenPlugins
@@ -1111,6 +1142,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         return Some(action);
     }
     if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
+        return Some(action);
+    }
+    if let Some(action) = failure::intent_action(&props.timeline, intent) {
         return Some(action);
     }
     if let Some(action) = page_action(props, intent) {

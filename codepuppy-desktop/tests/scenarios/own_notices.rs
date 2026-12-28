@@ -108,7 +108,9 @@ impl Chat {
         self.says(&session, TimelineEvent::ExecutionStarted { turn_id: None });
         let message_id = MessageId::new(format!("msg_{}", self.seq)).unwrap();
         let part = match failure {
-            Some(message) => PartPayload::TurnError(TurnErrorPart { message: message.to_owned() }),
+            Some(message) => {
+                PartPayload::TurnError(TurnErrorPart { message: message.to_owned(), ..TurnErrorPart::default() })
+            }
             None => PartPayload::Text(TextPart { text: String::from("the answer") }),
         };
         let part_id = PartId::new(format!("prt_{}", self.seq)).unwrap();

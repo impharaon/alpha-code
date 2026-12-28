@@ -3,6 +3,7 @@
 
 use codepuppy_session::composer::PLAN_AGENT;
 use codepuppy_ui::I18nCatalog;
+use feature_account::WebPage;
 use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewProps};
 
 use super::*;
@@ -83,6 +84,7 @@ impl HostCore {
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             props.turns = conversation_binding::turns(&props, timeline, models, hour);
+            conversation_binding::say_when_plans_return(&mut props, |at| self.shell.offset_at(at), &catalog);
         }
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
@@ -149,6 +151,9 @@ impl DesktopHost {
             }
             PageAction::SignIn => self.run_command(window, Command::AccountSignIn),
             PageAction::OpenAccount => self.run_command(window, Command::SurfaceAccount),
+            PageAction::TopUp => self.core.borrow_mut().open_web(window, WebPage::TopUp),
+            PageAction::PayOver => self.core.borrow_mut().open_web(window, WebPage::Account),
+            PageAction::OpenSettings => self.run_command(window, Command::SurfaceSettings),
             PageAction::TogglePlan => self.core.borrow_mut().turn_plan(window),
             PageAction::OpenFolder(folder) => {
                 self.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.as_str().to_owned() })

@@ -11,7 +11,7 @@ use crate::{COMPOSER, PageAction};
 
 /// The model of the next message; it opens the list.
 pub const MODEL_BUTTON: &str = "conversation/model";
-const TOGGLE_COMMAND: &str = "conversation.models.toggle";
+pub(crate) const TOGGLE_COMMAND: &str = "conversation.models.toggle";
 /// The search of the list; the shell routes typed text to it while focused. The one on the page of the models has
 /// the same key: a window has only one of them.
 pub const MODEL_SEARCH: &str = "models/search";

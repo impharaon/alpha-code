@@ -24,6 +24,7 @@ use codepuppy_contracts::entities::{
     EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
 };
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::FailureCause;
 
 use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
@@ -99,9 +100,13 @@ pub struct CompactionSummaryPart {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnErrorPart {
+    /// What whoever failed says of it, as [`crate::tool_result::said_of_failure`] has it.
     pub message: String,
+    /// What programs call it.
+    pub code: String,
+    pub cause: Option<FailureCause>,
 }
 
 /// A part as the timeline keeps it. Tool calls are host-checked cards.

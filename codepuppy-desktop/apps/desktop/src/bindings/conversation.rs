@@ -12,7 +12,8 @@ use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, PromptDelivery,
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, FailureCause,
+    PromptDelivery,
 };
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
@@ -42,14 +43,15 @@ use feature_conversation::{
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
     ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
-    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
-    ViewProps, WaitsFor,
+    ProviderView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState, TimeView,
+    TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView,
+    TurnErrorView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
 use crate::bindings::models as models_binding;
+use crate::bindings::wall_time::WallTime;
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -350,6 +352,7 @@ fn tool_card(
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
         purpose: tool.facts.purpose.clone(),
         error: tool.facts.error.clone(),
+        cause: tool.facts.cause.as_deref().cloned(),
         result: tool.facts.result.as_deref().cloned(),
         work_model,
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
@@ -397,7 +400,13 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
         PartContent::CompactionSummary(summary) => {
             TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
         }
-        PartContent::TurnError(error) => TimelineItemView::TurnError { message: error.message.clone() },
+        PartContent::TurnError(error) => TimelineItemView::TurnError(TurnErrorView {
+            message: error.message.clone(),
+            code: error.code.clone(),
+            cause: error.cause.clone(),
+            returns: None,
+            own_key: row.message.facts.model.as_ref().is_some_and(|model| Payer::of(&model.provider_id) == Payer::User),
+        }),
     }
 }
 
@@ -488,6 +497,25 @@ fn agent_view(id: &str) -> AgentView {
 pub fn hour(at: UtcTimestamp, ahead: i16, catalog: &I18nCatalog) -> String {
     let minutes = at.epoch_millis().div_euclid(60_000).saturating_add(i64::from(ahead)).rem_euclid(24 * 60);
     catalog.time_of_day(minutes / 60, minutes % 60)
+}
+
+/// The request of the turn that runs which is made again.
+fn retries(timeline: &SessionTimeline) -> Option<RetryView> {
+    match timeline.phase() {
+        Some((TurnPhase::Retries { attempt, cause }, _)) => Some(RetryView { attempt: *attempt, cause: cause.clone() }),
+        _ => None,
+    }
+}
+
+/// Says on `page` when there is more of a plan that is used up, where the clock is `ahead` minutes east of Greenwich.
+pub fn say_when_plans_return(page: &mut ViewProps, ahead: impl Fn(UtcTimestamp) -> i16, catalog: &I18nCatalog) {
+    for row in &mut page.timeline {
+        let TimelineItemView::TurnError(failed) = &mut row.item else { continue };
+        let Some(FailureCause::Plan { returns: Some(at), .. }) = failed.cause else { continue };
+        let then = WallTime::at(at, ahead(at));
+        let hour = catalog.time_of_day(then.hour, then.minute);
+        failed.returns = Some(catalog.moment(Some((then.month, then.day)), &hour));
+    }
 }
 
 /// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is.
@@ -793,6 +821,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                 ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
             }
         };
+        props.retries = retries(timeline);
         props.checkpoint =
             timeline.checkpoint().map(|_| CheckpointView { discards: timeline.discards(), detail: None });
         let moving = session.moving.get(timeline.session_id());
@@ -1164,7 +1193,7 @@ mod tests {
     use codepuppy_permissions::fingerprint::OutboundTransport;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
-        PartPayload, TextPart, TimelineEvent, TokenCount,
+        PartPayload, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
     };
     use codepuppy_session::tool_display::TrustedBindingSet;
     use codepuppy_session::{InboxEvent, QueuedPrompt};
@@ -1331,7 +1360,7 @@ mod tests {
             (TurnPhase::AwaitsReply, Message::ConversationAwaitsReply, Some(5_000)),
             (TurnPhase::Writes, Message::ConversationReplies, Some(5_000)),
             (TurnPhase::UsesTool, Message::ConversationUsesTool, Some(5_000)),
-            (TurnPhase::Retries { attempt: 2, message: None }, Message::ConversationRetries, None),
+            (TurnPhase::Retries { attempt: 2, cause: None }, Message::ConversationRetries, None),
         ];
         for (phase, words, since) in phases {
             assert_eq!(now(phase.clone(), None), Some((words, false, since)));
@@ -1358,6 +1387,44 @@ mod tests {
             chat.apply_live(event, &TrustedBindingSet::default());
         }
         assert_eq!(says(&chat, None), Some((Message::ConversationPrepares, false, Some(5_000))));
+    }
+
+    /// The day a plan has more again is that of where the user is, and whoever has a key of their own is told apart.
+    #[test]
+    fn a_failed_answer_says_when_the_plan_returns_and_whose_the_model_is() {
+        let failed = |provider: &str| {
+            let model = EngineModelRef { provider_id: ProviderId::new(provider).unwrap(), ..deepseek("flash") };
+            let facts = MessageFacts { agent: Some(String::from("build")), model: Some(model), ..Default::default() };
+            let mut chat = chat([facts], HistoryExecution::Running { turn_id: None });
+            // 2026-12-03T13:30:00Z
+            let cause = Some(FailureCause::Plan { is_weekly: true, returns: Some(at(1_796_304_600_000)) });
+            let told = TurnErrorPart { message: String::from("no more"), code: String::from("provider.quota"), cause };
+            let again = TurnPhase::Retries { attempt: 3, cause: Some(FailureCause::TooOften) };
+            let events = [
+                TimelineEvent::PhaseChanged { phase: again, since: at(1) },
+                TimelineEvent::PartUpserted {
+                    message_id: message(1),
+                    part_id: PartId::new("error").unwrap(),
+                    part: PartPayload::TurnError(told),
+                },
+            ];
+            for (seq, event) in (2..).zip(events) {
+                let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+                assert_eq!(chat.apply_live(event, &TrustedBindingSet::default()), LiveOutcome::Applied);
+            }
+            let models = ModelsSnapshot::initial(AccountEpoch::new(1));
+            let calls =
+                Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
+            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, calls, false));
+            let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
+            say_when_plans_return(&mut page, |_| 480, &I18nCatalog::new(Locale::ZhCn));
+            assert_eq!(retries(&chat), Some(RetryView { attempt: 3, cause: Some(FailureCause::TooOften) }));
+            let TimelineItemView::TurnError(told) = &page.timeline[1].item else { panic!("{:?}", page.timeline) };
+            (told.returns.clone(), told.own_key, told.code.clone())
+        };
+        let when = Some(String::from("12月3日 21:30"));
+        assert_eq!(failed("deepseek"), (when.clone(), true, String::from("provider.quota")));
+        assert_eq!(failed("codepuppy"), (when, false, String::from("provider.quota")));
     }
 
     /// The form the engine makes of two questions of the assistant (`toField` of

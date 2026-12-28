@@ -5,6 +5,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::timeline::{TimelineEvent, TurnPhase};
 use serde_json::Value;
 
+use crate::session_shapes::failure::of_turn;
 use crate::session_shapes::text;
 
 /// What was told last, with the call it was about.
@@ -85,8 +86,8 @@ impl Phases {
                 self.calls.clear();
                 self.told = Some(Told::Retries);
                 let attempt = data.get("attempt").and_then(Value::as_u64).and_then(|times| times.try_into().ok())?;
-                let message = data.get("error").and_then(|error| text(error, "message")).map(str::to_owned);
-                Some(TimelineEvent::PhaseChanged { phase: TurnPhase::Retries { attempt, message }, since })
+                let cause = data.get("error").and_then(|error| of_turn(error).cause);
+                Some(TimelineEvent::PhaseChanged { phase: TurnPhase::Retries { attempt, cause }, since })
             }
             _ => None,
         }

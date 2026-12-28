@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, FoundPage, LineChange, StepFile};
+use codepuppy_contracts::session::{
+    ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile,
+};
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
 };
@@ -64,6 +66,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         summary: about.map(text),
         purpose: None,
         error: None,
+        cause: None,
         result: None,
         work_model: None,
         is_remote: source == ToolSourceView::Cloud,
@@ -301,8 +304,13 @@ fn choose(listbox: &'static str, index: usize) -> UiIntent {
 #[test]
 fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
     let going = |rows| ViewProps { execution: ExecutionView::Running, ..chat(rows) };
-    let failed =
-        vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError { message: text("额度用完了") })];
+    let failed = vec![
+        asked("msg_1", "你好"),
+        row(
+            "error",
+            TimelineItemView::TurnError(TurnErrorView { message: text("额度用完了"), ..TurnErrorView::default() }),
+        ),
+    ];
     let kept =
         vec![row("kept", TimelineItemView::CompactionSummary { summary: text("前面谈了周报") }), said("a", "好")];
     let states = [
@@ -1024,7 +1032,9 @@ fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
 
 #[test]
 fn a_turn_that_broke_off_says_so_before_it_says_why() {
-    let error = |message: &str| row("error", TimelineItemView::TurnError { message: text(message) });
+    let error = |message: &str| {
+        row("error", TimelineItemView::TurnError(TurnErrorView { message: text(message), ..TurnErrorView::default() }))
+    };
     let broken = vec![asked("msg_1", "你好"), said("answer", "先看"), error("工具服务暂时不可用")];
     let rt = runtime(&chat(broken));
     let notice = element(&rt, "conversation/item-error");
@@ -1033,6 +1043,142 @@ fn a_turn_that_broke_off_says_so_before_it_says_why() {
     assert!(shows(&rt, "先看") && find(&rt, "conversation/turn-msg_1:foot:copy").is_none(), "it is no whole answer");
     // Without a reason nothing is made up.
     assert!(shows(&runtime(&chat(vec![asked("msg_1", "你好"), error("")])), "这轮回复没有完成"));
+}
+
+/// The words of the released client for what is wrong, and beside them what helps. The words of the service stand
+/// behind a line for whoever builds something.
+#[test]
+fn a_turn_that_failed_says_what_is_wrong_and_offers_what_helps() {
+    let failed = |cause, own_key| TurnErrorView {
+        message: text("Payment Required"),
+        code: text("provider.quota 402"),
+        cause: Some(cause),
+        own_key,
+        returns: Some(text("12月3日 21:30")),
+    };
+    let page = |action| FeatureAction::Page(action);
+    let models = || ("models", "换模型", page(PageAction::ToggleModels));
+    let settings = || ("settings", "去设置", page(PageAction::OpenSettings));
+    let plan = |is_weekly, returns| FailureCause::Plan { is_weekly, returns };
+    let returns = Some(UtcTimestamp::from_epoch_millis(1_796_304_600_000));
+    let cases = [
+        (
+            failed(FailureCause::Money, false),
+            "余额或会员不足",
+            vec![("top-up", "充值", page(PageAction::TopUp)), models()],
+        ),
+        (failed(FailureCause::Money, true), "余额或会员不足", vec![models()]),
+        (
+            failed(plan(true, returns), false),
+            "7 天会员额度已用完，将于 12月3日 21:30 恢复",
+            vec![("pay-over", "开启余额扣费", page(PageAction::PayOver))],
+        ),
+        (
+            failed(FailureCause::SignIn, false),
+            "登录状态或 API 密钥无效",
+            vec![("sign-in", "重新登录", page(PageAction::SignIn)), settings()],
+        ),
+        (failed(FailureCause::SignIn, true), "登录状态或 API 密钥无效", vec![settings()]),
+        (
+            failed(FailureCause::ChatFull, false),
+            "对话太长",
+            vec![("new-chat", "新对话", FeatureAction::NewChat), models()],
+        ),
+        (failed(FailureCause::TooOften, false), "请求太频繁，稍后再试", vec![]),
+    ];
+    let error = "conversation/item-error";
+    for (failed, says, ways) in cases {
+        let props = chat(vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError(failed))]);
+        let mut rt = runtime(&props);
+        assert!(shows(&rt, says) && !shows(&rt, "Payment Required"), "{says}");
+        let offered = rt.elements().into_iter().filter_map(|info| info.key);
+        let offered = offered.filter(|key| key.starts_with(error) && !key.ends_with("around")).count();
+        assert_eq!(offered, ways.len() + 2, "{says}: the notice, the line of the details and what helps");
+        for (way, words, wants) in ways {
+            let key = format!("{error}:{way}");
+            assert_eq!((label(&rt, &key).as_str(), does(&mut rt, &props, &key)), (words, Some(wants)));
+        }
+        press(&mut rt, &format!("{error}:behind"));
+        assert_eq!(read(&rt, &format!("{error}:behind")).label(), Some("开发者详情"));
+        assert!(shows(&rt, "provider.quota 402 · Payment Required"));
+    }
+    // What nobody offers any more does nothing.
+    let gone = chat(vec![asked("msg_1", "你好"), said("answer", "好了")]);
+    assert_eq!(intent_action(&gone, UiIntent::Command("conversation.failure.top-up")), None);
+}
+
+/// Where the connection failed says more than that it did, for a turn and for a step of one.
+#[test]
+fn a_connection_that_failed_says_where_and_what_was_not_allowed_says_that() {
+    let net = |layer, host: Option<&str>| FailureCause::Net { layer, host: host.map(text) };
+    let of_turn = |cause| {
+        let failed = TurnErrorView { message: text("fetch failed"), cause: Some(cause), ..TurnErrorView::default() };
+        runtime(&chat(vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError(failed))]))
+    };
+    let kept_in = |why| FailureCause::KeptIn { site: text("example.com:443"), why };
+    for (cause, says) in [
+        (net(NetLayer::Tcp, Some("api.example.com")), "连不上 api.example.com，稍后重试"),
+        (net(NetLayer::Dns, None), "解析不了 对方服务器，检查网络或代理软件后重试"),
+        (FailureCause::BrokeOff, "连接中途断开了"),
+        (kept_in(Some(KeptIn::ByTheUser)), "你拒绝了连接 example.com:443。"),
+        (kept_in(None), "example.com:443 不在本应用允许访问的地址名单里"),
+    ] {
+        let rt = of_turn(cause);
+        assert!(shows(&rt, "这轮回复没有完成") && shows(&rt, says) && !shows(&rt, "fetch failed"), "{says}");
+    }
+
+    let call = |part: &str, name: &str, source, cause| {
+        let card = ToolCardView {
+            cause: Some(cause),
+            ..failed("the words of the tool", card(name, source, Some("https://example.com"), ToolStatusView::Error))
+        };
+        row(part, TimelineItemView::ToolCard(card))
+    };
+    let stranger = ToolSourceView::Connector(text("notes"));
+    let mut asked_nobody = call("ask", "find", stranger, FailureCause::NotAnswered);
+    if let TimelineItemView::ToolCard(card) = &mut asked_nobody.item {
+        (card.summary, card.error) = (None, None);
+    }
+    let props = chat(vec![
+        asked("msg_1", "查一下"),
+        call("net", "webfetch", ToolSourceView::Builtin, net(NetLayer::Timeout, Some("example.com"))),
+        said("between", "再看"),
+        call("kept", "webfetch", ToolSourceView::Builtin, kept_in(None)),
+        asked_nobody,
+        said("answer", "没查到。"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert!(label(&rt, "conversation/item-ask").ends_with(" 没等到你批准"), "{}", label(&rt, "conversation/item-ask"));
+    press(&mut rt, "conversation/item-net");
+    assert!(shows(&rt, "等待 example.com 超时，稍后重试") && shows(&rt, "the words of the tool"));
+    press(&mut rt, "conversation/item-net");
+    press(&mut rt, "conversation/item-kept");
+    assert!(shows(&rt, "网络策略拦下了这次请求") && !shows(&rt, "the words of the tool"));
+    press(&mut rt, "conversation/item-ask");
+    assert!(shows(&rt, "审批已超时，未获批准") && shows(&rt, "请在权限规则中配置允许"));
+}
+
+/// An answer that a later try of the same turn gave is one, whatever went wrong before.
+#[test]
+fn a_turn_whose_next_try_answered_did_not_fail_and_a_try_says_which_it_is() {
+    let error = TimelineItemView::TurnError(TurnErrorView { message: text("overloaded"), ..TurnErrorView::default() });
+    let error = TimelineRowView { message: message("msg_first"), ..row("error", error) };
+    let made_up_for = chat(vec![asked("msg_1", "你好"), error, said("answer", "好了")]);
+    let rt = runtime(&made_up_for);
+    assert!(shows(&rt, "好了") && !shows(&rt, "这轮回复没有完成"));
+
+    let retries = |cause| ViewProps {
+        execution: ExecutionView::Running,
+        retries: Some(RetryView { attempt: 2, cause }),
+        ..chat(vec![asked("msg_1", "你好")])
+    };
+    let says = |props: &ViewProps| label(&runtime(props), "conversation/turn-msg_1:steps");
+    let layer = NetLayer::ConnectTimeout;
+    let slow = retries(Some(FailureCause::Net { layer, host: Some(text("api.example.com")) }));
+    assert_eq!(says(&slow), "正在重试 · 第 2 次 · 连接超时");
+    assert_eq!(says(&retries(None)), "正在重试 · 第 2 次 · 上次请求没有成功");
+    assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..slow }), "");
 }
 
 /// A press only carries a number, and other rows may stand there by the time it arrives.

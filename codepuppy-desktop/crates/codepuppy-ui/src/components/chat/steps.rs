@@ -147,6 +147,8 @@ pub enum StepDetail {
     Thought(String),
     /// What went wrong, in the words of the tool. It can be copied.
     Error(Excerpt<str>),
+    /// The same with why, as the user understands it. Where that `is_enough` the words of the tool are only copied.
+    Because { why: ChoiceLabel, said: Excerpt<str>, is_enough: bool },
     /// A sentence about the step.
     Note(ChoiceLabel),
     /// Where it comes from and where it ran, at the foot.
@@ -364,7 +366,13 @@ impl TurnStep {
                     let words = words_of(text, style.lh(style.size * 1.6)).color(palette.text_secondary.color());
                     scrolls(words.px(12.0).py(9.0))
                 }
-                StepDetail::Error(text) => {
+                StepDetail::Error(text) | StepDetail::Because { said: text, .. } => {
+                    let (why, is_enough) = match detail {
+                        StepDetail::Because { why, is_enough, .. } => (Some(why), *is_enough),
+                        _ => (None, false),
+                    };
+                    let ink = palette.text_primary;
+                    let why = why.map(|why| draw.words(draw.say(why), TextSize::Small, Weight::Regular, ink));
                     let style = draw.theme.typography.as_code(draw.style(TextSize::Caption, Weight::Regular));
                     let (said, more) = text_of(draw, &place, text, None);
                     let words = words_of(said, style.lh(style.size * 1.6)).color(palette.danger.foreground.color());
@@ -375,7 +383,8 @@ impl TurnStep {
                     let head = row().w_full().items_center().gap(9.0).pt(6.0).pl(13.0).pr(8.0);
                     let head = head.child(sign.a11y_hidden()).child(failed).child(rest(0.0)).child(copy);
                     // The words stand under those of the head.
-                    let body = col().w_full().pt(4.0).pr(14.0).pb(10.0).pl(37.0).child(words).children(more);
+                    let body = col().w_full().gap(4.0).pt(4.0).pr(14.0).pb(10.0).pl(37.0).children(why);
+                    let body = if is_enough { body } else { body.child(words).children(more) };
                     col().w_full().child(head).child(scrolls(body))
                 }
                 StepDetail::Change(rows) => scrolls_from(280.0, change(draw, &place, rows)),

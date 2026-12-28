@@ -5,12 +5,13 @@ use codepuppy_contracts::entities::{MessageId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_ui::components::{
     AnswerFoot, AttachmentChip, AttachmentState, CompactionNote, Divider, Markdown, ModeDot, ProducedFile,
-    QuestionBubble, Stack, TurnEnd, TurnNotice,
+    QuestionBubble, Stack,
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::comments::cards;
 use crate::composer::{look, name};
+use crate::failure::{again as tried_again, notice};
 use crate::steps::{self, Course};
 use crate::{
     AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
@@ -82,12 +83,12 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
         let rows = &rows[*start..end];
         let goes_on = has_end && end == props.timeline.len() && goes_on(props, rows);
         let facts = rows.first().and_then(|row| props.turns.get(&row.message)).unwrap_or(&unknown);
-        let course = Course { goes_on, time: facts.time, ..at(props) };
+        let course = Course { goes_on, time: facts.time, ..at(props, catalog) };
         turn(rows, facts, course, props.moving, is_first(*start), catalog)
     });
     let turns: Vec<Node> = turns.collect();
     let sending = props.sending.iter().enumerate().map(|(index, sending)| {
-        let course = Course { goes_on: !sending.waits, ..at(props) };
+        let course = Course { goes_on: !sending.waits, ..at(props, catalog) };
         begun(sending, course, index == 0 && props.total_rows == 0, catalog)
     });
     turns.into_iter().chain(sending).collect()
@@ -144,8 +145,9 @@ fn goes_on(props: &ViewProps, rows: &[TimelineRowView]) -> bool {
 }
 
 /// What a turn that goes on is at.
-fn at(props: &ViewProps) -> Course {
-    let held_up_by = props.held_up_by.filter(|_| props.running());
+fn at(props: &ViewProps, catalog: &I18nCatalog) -> Course {
+    let retries = || props.retries.as_ref().map(|retry| tried_again(retry, catalog).into());
+    let held_up_by = props.held_up_by.map(ChoiceLabel::from).or_else(retries).filter(|_| props.running());
     Course { goes_on: true, waits_for: props.waits_for, held_up_by, ..Course::default() }
 }
 
@@ -253,11 +255,14 @@ fn turn(
         _ => false,
     };
     let steps: Vec<&TimelineRowView> = done.iter().enumerate().filter(is_step).map(|(_, row)| *row).collect();
-    let failure = done.iter().find_map(|row| match &row.item {
-        TimelineItemView::TurnError { message } => Some((row, message)),
+    // What failed before the last answer was made up for by that.
+    let last = done.last().map(|row| &row.message);
+    let failure = done.iter().filter(|row| Some(&row.message) == last).find_map(|row| match &row.item {
+        TimelineItemView::TurnError(failed) => Some((row, failed)),
         _ => None,
     });
     let has_failed = failure.is_some();
+    let is_over = !course.goes_on;
     let course = Course { is_answering: !answered.is_empty(), has_failed, ..course };
 
     let compacted = done.iter().filter_map(|row| match &row.item {
@@ -282,17 +287,14 @@ fn turn(
         _ => None,
     }));
     let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });
-    if facts.is_whole && done.iter().any(is_work) && !course.goes_on && !has_failed {
+    if facts.is_whole && done.iter().any(is_work) && is_over && !has_failed {
         let texts = done.iter().filter_map(|row| match &row.item {
             TimelineItemView::AssistantText { text, .. } => Some(text.trim()).filter(|text| !text.is_empty()),
             _ => None,
         });
         nodes.push(foot(&key, &texts.collect::<Vec<_>>(), facts, catalog));
     }
-    if let Some((row, message)) = failure {
-        let notice = TurnNotice::new(item_key(&row.part), TurnEnd::Failed, Message::ConversationTurnFailed);
-        nodes.push(notice.detail(Some(message.clone()).filter(|message| !message.is_empty())).into());
-    }
+    nodes.extend(failure.map(|(row, failed)| notice(item_key(&row.part), failed, catalog).into()));
     Stack::column(key).gap(16).children(nodes).into()
 }
 

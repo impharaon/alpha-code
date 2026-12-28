@@ -20,7 +20,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_contracts::session::{Excerpt, StepResult};
+use codepuppy_contracts::session::{Excerpt, FailureCause, StepResult};
 use serde::Deserialize;
 
 use crate::timeline::Span;
@@ -257,6 +257,8 @@ pub struct CallFacts {
     pub purpose: Option<String>,
     /// Why it did not work, in the words of the tool, as [`crate::tool_result::error`] has them.
     pub error: Option<Excerpt<str>>,
+    /// Why, as far as that is known.
+    pub cause: Option<Box<FailureCause>>,
     /// What it gave, as [`crate::tool_result`] makes it for the tools whose steps show it.
     pub result: Option<Box<StepResult>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
@@ -354,12 +356,14 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, result, subagent } = report.facts;
+        let CallFacts { time, purpose, error, cause, result, subagent } = report.facts;
         let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
             purpose: told(purpose),
             error: error.filter(|error| is_shown && !error.is_empty()),
+            // That nobody allowed it is no word of the tool.
+            cause: cause.filter(|cause| is_shown || **cause == FailureCause::NotAnswered),
             result: result.filter(|_| is_shown),
             subagent: subagent.filter(|_| is_shown),
         };
@@ -429,14 +433,14 @@ impl ToolDisplaySnapshotV1 {
         self.risk = later.risk;
         let time = self.facts.time.then(later.facts.time);
         if later.is_metadata_only() && !self.is_metadata_only() {
-            self.facts.time = time;
+            (self.facts.time, self.facts.cause) = (time, later.facts.cause);
             return;
         }
         if !later.title.is_empty() {
             self.title = later.title;
         }
         let (summary, facts) = match self.is_metadata_only() {
-            true => (String::new(), CallFacts::default()),
+            true => (String::new(), CallFacts { cause: later.facts.cause, ..CallFacts::default() }),
             false => {
                 let prev = self.facts.subagent.take();
                 let subagent = match (prev, later.facts.subagent) {

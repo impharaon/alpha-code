@@ -4,6 +4,7 @@
 use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::FailureCause;
 
 use super::{MessageRole, SessionTimeline};
 
@@ -147,6 +148,6 @@ pub enum TurnPhase {
     /// A request did not go through and is made again, for this time.
     Retries {
         attempt: u32,
-        message: Option<String>,
+        cause: Option<FailureCause>,
     },
 }

@@ -5,7 +5,9 @@ use codepuppy_contracts::session::{
 };
 
 use crate::tool_display::REDACTED;
-use crate::tool_result::{changed, error, files_changed, files_found, lines_found, pages_found, written, wrote};
+use crate::tool_result::{
+    changed, error, files_changed, files_found, lines_found, pages_found, said_of_failure, written, wrote,
+};
 
 fn output(text: &str) -> Excerpt<str> {
     let StepResult::Wrote { text, .. } = wrote(text, None) else { panic!() };
@@ -168,4 +170,16 @@ fn a_page_that_was_found_opens_where_it_is_and_shows_no_query() {
     let many: Vec<String> = (0..12).map(|number| format!("https://example.com/{number}")).collect();
     let StepResult::Pages(pages) = pages_found(many.iter().map(|url| (url.as_str(), None))) else { panic!() };
     assert_eq!((pages.first().len(), pages.all.len()), (8, 12));
+}
+
+/// What failed is told by a service or by the engine. It may repeat a key, and where a file is here helps nobody.
+#[test]
+fn what_is_said_of_a_failure_names_no_secret_and_no_place_of_this_computer() {
+    let said = "Incorrect API key: sk-proj-0123456789.\nENOENT: open '/Users/ann/work/a b.txt' (see ~/x.log, C:\\a\\b)";
+    let shown = "Incorrect API key: sk-[REDACTED].\nENOENT: open '[REDACTED] b.txt' (see [REDACTED], [REDACTED])";
+    assert_eq!(said_of_failure(said), shown);
+    // An address and a path of the service are no places here.
+    let kept = "POST https://api.example.com/v1/users/tmp failed at /v1/chat and 3/4";
+    assert_eq!(said_of_failure(kept), kept);
+    assert_eq!(said_of_failure(&"字".repeat(5_000)).chars().count(), 4_000);
 }

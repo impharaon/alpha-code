@@ -19,17 +19,16 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
-    ReasoningPart, Span, TextPart, TokenCount, TurnErrorPart,
+    ReasoningPart, Span, TextPart, TokenCount,
 };
-use codepuppy_session::tool_display::{
-    CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel, scrub_secrets,
-};
+use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
 use codepuppy_session::tool_result;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::attached;
 
+pub(crate) mod failure;
 mod results;
 mod writes;
 pub(crate) use writes::writes_of;
@@ -148,8 +147,7 @@ pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
     if kind.contains("abort") || kind.contains("interrupt") {
         return None;
     }
-    // A service may repeat the key it refused.
-    Some(PartPayload::TurnError(TurnErrorPart { message: scrub_secrets(text(error, "message").unwrap_or_default()) }))
+    Some(PartPayload::TurnError(failure::of_turn(error)))
 }
 
 pub(crate) fn error_part_id(message: &str) -> String {
@@ -306,7 +304,7 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let ToolReport { name, display, input, metadata, content, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
-    let error = error.and_then(|error| text(error, "message")).map(tool_result::error);
+    let words = error.and_then(|error| text(error, "message"));
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
     });
@@ -314,7 +312,10 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let is_subagent = is_engines && namespace.is_empty() && matches!(tool, "subagent" | "task");
     // Whether the cloud vouches for its tool the host looks at before anybody sees this.
     let is_clouds = namespace == "codepuppy-cloud" && origin == ToolOrigin::Plugin;
-    let gave = content.filter(|_| (is_engines || is_clouds) && status == ToolCallStatus::Completed);
+    let is_ours = is_engines || is_clouds;
+    let cause = words.and_then(|words| failure::of_call(words, metadata, input, is_ours));
+    let error = words.map(tool_result::error);
+    let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let subagent = is_subagent
         .then(|| {
@@ -332,7 +333,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, result, subagent },
+        facts: CallFacts { time, purpose: purpose(input), error, cause: cause.map(Box::new), result, subagent },
     }))
 }
 

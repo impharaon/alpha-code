@@ -228,7 +228,6 @@ pub(super) enum ModelsEffect {
     FormKeyed { save: Box<FormSave>, stored: Result<(), HostError> },
     FormWritten { save: Box<FormSave>, written: WrittenCustomList },
     FormCommitted { save: Box<FormSave>, saved: CustomProvidersV1, stored: Result<(), HostError> },
-    LooseKeys,
     KeysChanged { changed: bool, register: bool },
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
     SwitchStored(Option<BTreeSet<ProviderId>>),
@@ -621,6 +620,7 @@ impl HostCore {
                     }
                     self.own::<ModelsScope>().forget_tests(&p);
                 }
+                self.forget_loose_keys();
                 return saved;
             }
             ModelsEffect::FormKeyed { save, stored } => return self.custom_form_keyed(*save, stored),
@@ -631,7 +631,6 @@ impl HostCore {
                 self.forget_loose_keys();
                 return ended;
             }
-            ModelsEffect::LooseKeys => self.forget_loose_keys(),
             ModelsEffect::KeysChanged { changed, register } => {
                 if changed {
                     self.sync_keys_to_models(true);
@@ -922,10 +921,24 @@ impl HostCore {
     }
 
     fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
-        let service = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, tell) = (edit.window, move |stored| ModelsEffect::KeyEdited { edit, stored });
-        let store = move || service.apply(command).map(|_| ()).map_err(HostError::Account);
-        Ok(self.submit(told(LaneName::Account, store, Err(HostError::Interrupted), tell).asked_in(window))?)
+        Ok(self.submit(self.keys_job(command, tell)?.asked_in(window))?)
+    }
+
+    /// `command` to the keys of the user and to where they are stored, unless all are removed before its turn.
+    fn keys_job(
+        &self,
+        command: codepuppy_account::Command,
+        tell: impl FnOnce(Result<(), HostError>) -> ModelsEffect + Clone + Send + 'static,
+    ) -> Result<Job<ModelsScope>, HostError> {
+        let (asked, account) = (self.account.epoch(), self.account.service().cloned());
+        let account = account.ok_or(HostError::AccountUnavailable)?;
+        let store = move || {
+            let done = account.apply_to_keys(asked, command).ok_or(HostError::Interrupted)?;
+            let stored = done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore));
+            stored.map_err(HostError::Account)
+        };
+        Ok(told(LaneName::Account, store, Err(HostError::Interrupted), tell))
     }
 
     fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Result<(), HostError> {
@@ -975,23 +988,8 @@ impl HostCore {
             CustomProviderEdit::Replace(typed) => stored.with(known.get(&typed.provider_id), typed),
             edit => stored.apply(edit),
         });
-        let unheard_of = removed.clone();
-        let save = models_job(LaneName::Host, move || -> Settle<ModelsScope> {
-            let written = write();
-            Box::new(move |_, _, effects| {
-                effects.look_again(ModelsEffect::ListSaved { removed, written });
-                effects.look_again(ModelsEffect::LooseKeys);
-                None
-            })
-        })
-        .asked_in(window)
-        .within(&[])
-        .lost_untold()
-        .if_lost(move |_, _, effects| {
-            effects.look_again(ModelsEffect::ListSaved { removed: unheard_of, written: unheard() });
-            effects.look_again(ModelsEffect::LooseKeys);
-        });
-        self.submit(save)?;
+        let tell = move |written| ModelsEffect::ListSaved { removed, written };
+        self.submit(told(LaneName::Host, write, unheard(), tell).asked_in(window).lost_untold())?;
         self.models.custom_error = None;
         self.models.begin_list_edit();
         Ok(())
@@ -1066,12 +1064,10 @@ impl HostCore {
         api_key: Option<Redacted<String>>,
         move_from: Option<ServiceAt>,
     ) -> Result<(), HostError> {
-        let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, op, service, fingerprint) = (save.window, save.op, save.service.clone(), save.typed.pair_digest());
         let cmd = codepuppy_account::Command::StageServiceKey { op, service, fingerprint, api_key, move_from };
-        let store = move || account.apply(cmd).map(|_| ()).map_err(HostError::Account);
         let tell = move |stored| ModelsEffect::FormKeyed { save: Box::new(save), stored };
-        Ok(self.submit(told(LaneName::Account, store, Err(HostError::Interrupted), tell).asked_in(window))?)
+        Ok(self.submit(self.keys_job(cmd, tell)?.asked_in(window))?)
     }
 
     fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
@@ -1096,14 +1092,9 @@ impl HostCore {
             ServiceKeySettlement::Commit { op, replaced_address, saved, .. } => {
                 let provider = save.service.provider.clone();
                 let replaced = replaced_address.map(|address| ServiceAt { provider, address });
-                let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
-                let commit = move || {
-                    let done = account.apply(codepuppy_account::Command::CommitStagedServiceKey { op, replaced });
-                    done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore))
-                        .map_err(HostError::Account)
-                };
+                let commit = codepuppy_account::Command::CommitStagedServiceKey { op, replaced };
                 let tell = move |stored| ModelsEffect::FormCommitted { save: Box::new(save), saved, stored };
-                self.go_on(told(LaneName::Account, commit, Err(HostError::Interrupted), tell))
+                self.go_on(self.keys_job(commit, tell)?)
             }
             ServiceKeySettlement::Abort { op } => {
                 self.abort_staged_op(ServiceKeySettlement::Abort { op });

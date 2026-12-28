@@ -738,6 +738,38 @@ fn a_group_has_not_ended_while_the_system_says_nothing_of_one_that_is_in_it() {
     }
 }
 
+/// One of a group begins its program only after its parent has gone, as whatever goes on in the background does. The
+/// system names launchd as its parent then. It is of the group all the same, and no program that launchd started.
+#[cfg(target_os = "macos")]
+#[test]
+fn one_that_begins_its_program_after_its_parent_has_gone_is_still_of_its_group() {
+    use std::os::unix::process::CommandExt;
+    let mut shell = Command::new("/bin/sh")
+        .args(["-c", "(while kill -0 $$ 2>/dev/null; do :; done; exec /bin/sleep 600) >/dev/null & echo $!; read _"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(shell.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let left: u32 = line.trim().parse().unwrap();
+    let _guards = [KillGroup(shell.id()), KillGroup(left)];
+    let StampLook::Runs(stamp) = process_stamp(shell.id()) else { panic!("the shell runs") };
+    let group = TrackedGroup::from_recorded(shell.id(), stamp);
+    drop(shell.stdin.take());
+    shell.wait().unwrap();
+    let runs = || Command::new("/bin/ps").args(["-o", "command=", "-p", &left.to_string()]).output().unwrap().stdout;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runs().starts_with(b"/bin/sleep 600") {
+        assert!(Instant::now() < deadline, "it never began");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!((group.state(), alive(left)), (EndState::StillThere, true));
+    assert_eq!(group.end(Duration::from_secs(5)), EndState::Ended);
+    assert!(gone_within(left, Duration::from_secs(3)));
+}
+
 #[cfg(unix)]
 #[test]
 fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned_children_stay() {

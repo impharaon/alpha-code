@@ -194,6 +194,8 @@ mod imp {
     const OFFSET_START_SEC: usize = 120;
     const OFFSET_START_USEC: usize = 128;
     const OFFSET_P_PUNIQUEID: usize = 24;
+    const OFFSET_IDVERSION: usize = 32;
+    const OFFSET_ORIG_PPIDVERSION: usize = 36;
     const OFFSET_BORN_ABSTIME: usize = 80;
 
     const CTL_KERN: c_int = 1;
@@ -238,21 +240,28 @@ mod imp {
         u64_at(&raw, OFFSET_BORN_ABSTIME).filter(|&t| t != 0)
     }
 
-    fn is_born_of_launchd(id: c_int) -> bool {
+    /// Whether launchd itself started it. One whose parent has gone names launchd as its parent as well as soon as it begins
+    /// another program, but keeps on record who did start it. `None` when the system does not say.
+    fn is_born_of_launchd(id: c_int) -> Option<bool> {
         if id <= 1 {
-            return true;
+            return Some(true);
         }
+        let own = identity_of(id)?;
+        if u64_at(&own, OFFSET_P_PUNIQUEID)? != LAUNCHD_UNIQUEID {
+            return Some(false);
+        }
+        let started_by = u32_at(&own, OFFSET_ORIG_PPIDVERSION)?;
+        // A system that keeps no such record says 0.
+        Some(started_by == 0 || started_by == u32_at(&identity_of(1)?, OFFSET_IDVERSION)?)
+    }
+
+    fn identity_of(id: c_int) -> Option<Vec<u8>> {
         let mut aligned = [0u64; UNIQIDENTIFIERINFO_BYTES.div_ceil(8)];
-        let Ok(len) = c_int::try_from(UNIQIDENTIFIERINFO_BYTES) else {
-            return true;
-        };
+        let len = c_int::try_from(UNIQIDENTIFIERINFO_BYTES).ok()?;
         // SAFETY: `aligned` is 8-byte aligned and holds `UNIQIDENTIFIERINFO_BYTES` (56) writable bytes.
         let written = unsafe { proc_pidinfo(id, PROC_PIDUNIQIDENTIFIERINFO, 0, aligned.as_mut_ptr().cast(), len) };
-        if usize::try_from(written).ok() != Some(UNIQIDENTIFIERINFO_BYTES) {
-            return true;
-        }
-        let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(UNIQIDENTIFIERINFO_BYTES).collect();
-        u64_at(&raw, OFFSET_P_PUNIQUEID).is_none_or(|parent_uid| parent_uid == LAUNCHD_UNIQUEID)
+        (usize::try_from(written).ok() == Some(UNIQIDENTIFIERINFO_BYTES))
+            .then(|| aligned.iter().flat_map(|w| w.to_ne_bytes()).take(UNIQIDENTIFIERINFO_BYTES).collect())
     }
 
     pub(in crate::process) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
@@ -318,7 +327,7 @@ mod imp {
         let start_us = tvsec.saturating_mul(1_000_000).saturating_add(tvusec);
         // Without its ticks it would match no other look at the same process, and count as another one.
         let stamp = ProcessStamp { abstime: Some(born_abstime(id)?), start_us };
-        let is_born_of_system = is_born_of_launchd(id);
+        let is_born_of_system = is_born_of_launchd(id)?;
         Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec, is_born_of_system })
     }
 

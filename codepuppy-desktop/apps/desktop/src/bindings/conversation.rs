@@ -675,8 +675,8 @@ pub fn approval_view(
         // What is allowed: which folder is written, and by whom.
         for to in &asked.installs {
             let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
-            let is_new = to.work == Work::Installs;
-            lines.push(catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs));
+            let is_new = to.work != Work::Changes;
+            lines.push(catalog.install_goes_to(&to.manager, is_new, &to.packages, &folders, to.is_theirs));
         }
     }
     if let Some(access) = asked.remember.as_ref().and_then(|basis| basis.access) {

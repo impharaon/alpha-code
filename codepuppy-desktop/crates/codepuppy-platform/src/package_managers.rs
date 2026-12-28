@@ -8,6 +8,7 @@
 //! decides what runs. It is what the command named before, once, for a helper that is ours, below that very shell,
 //! and only with a program the fence protects.
 
+mod addons;
 mod asked;
 mod command;
 mod destinations;
@@ -95,6 +96,20 @@ pub struct PlannedCommand {
 }
 
 impl PlannedCommand {
+    /// `words` as a command that says just that runs them in `cwd`. `None` when there are none.
+    fn alone(kind: PlannedKind, words: &[String], cwd: &Path) -> Option<Self> {
+        let (program, argv) = words.split_first()?;
+        Some(Self {
+            node_id: String::new(),
+            kind,
+            program: program.clone(),
+            argv: argv.to_vec(),
+            cwd: cwd.to_path_buf(),
+            assignments: Vec::new(),
+            unset: Vec::new(),
+        })
+    }
+
     /// Whether all it does is to have the shells of the user find what its manager installed.
     pub fn puts_on_the_path(&self) -> bool {
         self.argv.iter().find(|word| !word.starts_with('-')).is_some_and(|word| word == PUTS_ON_THE_PATH)
@@ -237,9 +252,13 @@ impl EnginePackageManagers {
     /// What of `plan` stands in `command`, may leave, and starts with a program the fence protects. The rest stays in
     /// the fence.
     pub fn taken(&self, command: &ShellCommand<'_>, plan: Vec<PlannedCommand>) -> Vec<PlannedCommand> {
-        let engine = &self.0;
-        let confirmed = command.confirmed(plan, &engine.setup.variables).into_iter();
-        confirmed.filter_map(|told| engine.bound(told, command.is_open)).collect()
+        self.bound(command.confirmed(plan, &self.0.setup.variables), command.is_open)
+    }
+
+    /// Those of `commands` that start with a program the fence protects, each with that. `is_open` says whether something
+    /// in a fence may have had a hand in what is at a real path.
+    pub fn bound(&self, commands: Vec<PlannedCommand>, is_open: &dyn Fn(&Path) -> bool) -> Vec<PlannedCommand> {
+        commands.into_iter().filter_map(|command| self.0.bound(command, is_open)).collect()
     }
 
     /// Takes on `ours`, which may be none. An error when there is no service. `awaited` is what the
@@ -510,8 +529,7 @@ impl Engine {
         Grant::Delegated { port: self.setup.port, authorization }
     }
 
-    /// `command` with the program it starts, `None` when that is not one the fence protects. `is_open` says whether
-    /// something in a fence may have had a hand in what is at a real path.
+    /// `command` with the program it starts, `None` when that is not one the fence protects.
     fn bound(&self, mut command: PlannedCommand, is_open: &dyn Fn(&Path) -> bool) -> Option<PlannedCommand> {
         if command.kind != PlannedKind::Addon {
             let can_start = self.can_start(&command);
@@ -546,17 +564,10 @@ impl Engine {
         is_kept.then_some(command)
     }
 
-    /// Whether the installation `program argv` of `manager` runs outside the fence when a command says just that.
-    fn runs(&self, manager: &Manager, program: &str, argv: &[String], cwd: &Path) -> bool {
-        self.can_start(&PlannedCommand {
-            node_id: String::new(),
-            kind: if manager.name() == "brew" { PlannedKind::Homebrew } else { PlannedKind::Install },
-            program: program.to_owned(),
-            argv: argv.to_vec(),
-            cwd: cwd.to_path_buf(),
-            assignments: Vec::new(),
-            unset: Vec::new(),
-        })
+    /// Whether the installation `words` of `manager` runs outside the fence when a command says just that.
+    fn runs(&self, manager: &Manager, words: &[String], cwd: &Path) -> bool {
+        let kind = if manager.name() == "brew" { PlannedKind::Homebrew } else { PlannedKind::Install };
+        PlannedCommand::alone(kind, words, cwd).is_some_and(|command| self.can_start(&command))
     }
 
     fn can_start(&self, command: &PlannedCommand) -> bool {

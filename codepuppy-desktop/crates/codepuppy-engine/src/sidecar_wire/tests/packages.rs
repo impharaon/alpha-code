@@ -186,7 +186,7 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     let landed = |programs: Vec<(String, Called)>| Landed {
         destination: Destination {
             work: Work::Installs,
-            manager: "npm",
+            manager: "npm".into(),
             words: Vec::new(),
             packages: vec!["a".into()],
             folders: vec!["/n".into()],

@@ -7,16 +7,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use codepuppy_permissions::free_writes::OpenPlace;
+use codepuppy_permissions::installs::DeclaredAddon;
 
+use super::addons::{folders_of, named_in};
 use super::command::{singles, word_at_home};
 use super::homebrew::{first_executable, installation_of};
 use super::installer::interpreter_line;
 use super::installs::{
     assigned_name, global_change, global_install, goes_on_in, last_part, parted, program_index, runs_as_written,
 };
-use super::managers::{Held, Installs, Manager, NOWHERE, PUTS_ON_THE_PATH, Told, VOLTA, is_understood};
+use super::managers::{Installs, Manager, NOWHERE, PUTS_ON_THE_PATH, Runner, Told, VOLTA, is_understood, within};
 use super::origins::{is_address, named_by};
-use super::{EnginePackageManagers, PlannedCommand, Variables};
+use super::{EnginePackageManagers, PlannedCommand, PlannedKind, Variables};
 use crate::fence::{SANDBOX_EXEC, led_through, real_path};
 use crate::fs_identity::{canonical_path, identity_of};
 use crate::process::ProcessSpec;
@@ -31,13 +33,13 @@ const ANSWER_BYTES: usize = 16 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     pub work: Work,
-    /// The name of the manager.
-    pub manager: &'static str,
+    /// The name of the manager, or of the program that installs an add-on.
+    pub manager: String,
     /// The program and its arguments, as the user agreed to them.
     pub words: Vec<String>,
     /// What it is asked to install or to change, as the command names it.
     pub packages: Vec<String>,
-    /// The folders it goes to, none of which lies in another.
+    /// The folders it goes to, none of which lies in another. Nothing is opened for it that lies in none of them.
     pub folders: Vec<PathBuf>,
     /// Where the programs are found.
     pub programs: Vec<PathBuf>,
@@ -60,6 +62,8 @@ pub enum Work {
     Installs,
     /// It updates or removes what is installed.
     Changes,
+    /// It adds something to an application, which an extension brings.
+    AddsOn,
 }
 
 /// The words of `command`, when it is a single one and they mean what they say to a shell of the user whose home is
@@ -116,11 +120,87 @@ impl EnginePackageManagers {
         let module = args.len().saturating_sub(own.len());
         let asker = Asker { manager, program, module: &words[1..=module], options: &[], cwd: Path::new(&home) };
         let variables = &self.0.setup.variables;
-        asker.places(variables, &mut asked_once(&fence)).is_some_and(|places| places.folders == to.folders)
+        asker.places(variables, &mut asked_once(&fence)).is_some_and(|places| places.named() == to.folders)
     }
 
     fn home(&self) -> Option<String> {
         self.0.setup.variables.get(&OsString::from("HOME"))?.to_str().map(str::to_owned)
+    }
+
+    /// The words of each of `commands`, as [`Self::of_addons`] takes them.
+    pub fn words_of(&self, commands: &[String]) -> Vec<Option<Vec<String>>> {
+        let home = self.home();
+        commands.iter().map(|command| words_of(command, home.as_deref()?)).collect()
+    }
+
+    /// Those of `commands`, which a shell runs that starts in `cwd`, that install one of `declared`: each as this process
+    /// would run it, `None` when nobody can tell in which folder, and what it writes in the fence. These are the folders of
+    /// its application, those its words name and those of the manager that runs it, as far as each `may_open`. One of
+    /// which nothing is known is left out.
+    pub fn of_addons(
+        &self,
+        commands: &[Option<Vec<String>>],
+        cwd: &Path,
+        declared: &[DeclaredAddon],
+        fence: impl Fn() -> Option<String>,
+        may_open: impl Fn(&OpenPlace) -> bool,
+    ) -> Vec<(Option<PlannedCommand>, Destination)> {
+        let mut ask = asked_once(&fence);
+        let (mut found, mut at) = (Vec::new(), Some(cwd.to_path_buf()));
+        for words in commands {
+            let addon = words.as_ref().and_then(|words| declared.iter().find(|addon| addon.command == *words));
+            // What brew does is its own, whoever declares it.
+            let addon = addon.filter(|addon| addon.command.first().is_some_and(|program| last_part(program) != "brew"));
+            if let Some(to) = addon.and_then(|addon| self.addon(addon, cwd, &may_open, &mut ask)) {
+                let planned = at.as_ref().and_then(|at| PlannedCommand::alone(PlannedKind::Addon, &to.words, at));
+                found.push((planned, to));
+            }
+            at = at.and_then(|at| goes_on_in(&at, words.as_deref()));
+        }
+        found
+    }
+
+    fn addon(
+        &self,
+        addon: &DeclaredAddon,
+        cwd: &Path,
+        may_open: &dyn Fn(&OpenPlace) -> bool,
+        ask: Ask<'_>,
+    ) -> Option<Destination> {
+        let words = addon.command.clone();
+        let program = words.first()?;
+        let name = last_part(program);
+        let own: Vec<&str> = [name].into_iter().chain(words.iter().skip(1).map(String::as_str)).collect();
+        // Where an installation goes is told with it. What the others keep for one run is open in every fence.
+        let keeps = |manager: &&Manager| manager.runner == Runner::Host && global_install(&own).is_none();
+        let kept = Manager::called(name).filter(keeps).and_then(|manager| {
+            let asker = Asker { manager, program, module: &[], options: &[], cwd };
+            asker.places(&self.0.setup.variables, ask).filter(|kept| kept.writes.iter().all(may_open))
+        });
+        // What only some packages bring is not opened for one that installs none, and not named either.
+        let kept = Places { also: Vec::new(), ..kept.unwrap_or_default() };
+        let (mut folders, mut writes) = (kept.named(), kept.writes);
+        for folder in folders_of(addon, Path::new(&self.home()?)).into_iter().chain(named_in(&words)) {
+            let place = OpenPlace::Folder(folder.to_str()?.to_owned());
+            if !folders.iter().any(|known| folder.starts_with(known)) && may_open(&place) {
+                folders.push(folder);
+                writes.push(place);
+            }
+        }
+        (!folders.is_empty()).then(|| Destination {
+            work: Work::AddsOn,
+            manager: name.to_owned(),
+            words: words.clone(),
+            packages: Vec::new(),
+            folders,
+            programs: Vec::new(),
+            writes,
+            also: Vec::new(),
+            // Which of them it needs is known to it alone.
+            is_theirs: true,
+            leaves: true,
+            loads: Some(Vec::new()),
+        })
     }
 
     fn destinations(
@@ -155,15 +235,15 @@ impl EnginePackageManagers {
             return None;
         }
         let packages: Vec<_> = named.iter().skip(by.verbs()).map(|name| (*name).to_owned()).collect();
-        let argv = words.get(1..)?;
-        let mut leaves = work == Work::Installs && self.0.runs(manager, program, argv, cwd);
+        let mut leaves = work == Work::Installs && self.0.runs(manager, words, cwd);
         // What it is given to load. One that is told no package takes what lies where it starts.
         let given = match manager.loads {
             None => Some(Vec::new()),
             Some(_) if packages.is_empty() => None,
             Some(_) => {
-                let words = options.iter().copied().chain(packages.iter().map(String::as_str));
+                let words = beside_its_folder(manager, &options).into_iter();
                 words
+                    .chain(packages.iter().map(String::as_str))
                     .map(|word| loaded_for(word, at))
                     .collect::<Option<Vec<_>>>()
                     .and_then(|all| ways_to(&all.concat()))
@@ -207,12 +287,26 @@ impl EnginePackageManagers {
             Asker { manager, program, module, options: &options, cwd }.places(&variables, ask)?
         };
         places.loads = places.loads.zip(given).map(|(own, given)| [own, given].concat());
-        let Places { folders, programs, writes, also, first, loads } = places;
+        let folders = places.named();
+        let Places { programs, writes, also, first, loads, .. } = places;
         // Without the first of what it writes in each it installs nothing, and the user finds it by the programs.
         let is_theirs = first.iter().chain(&programs).all(|place| may_write(place));
-        let (manager, words) = (manager.name(), words.to_vec());
+        let (manager, words) = (manager.name().to_owned(), words.to_vec());
         Some(Destination { work, manager, words, packages, folders, programs, writes, also, is_theirs, leaves, loads })
     }
+}
+
+/// The words of `options` without a whole path that says the first of the folders `manager` installs into: what is loaded
+/// of that is told with the folder.
+fn beside_its_folder<'a>(manager: &Manager, options: &[&'a str]) -> Vec<&'a str> {
+    let told = manager.targets.first().map_or(&[][..], |target| target.told);
+    let says_it = |option: &str| told.iter().any(|told| matches!(told, Told::Option(name, _) if *name == option));
+    let before = std::iter::once(&"").chain(options);
+    let is_it = |(before, word): &(&&str, &&str)| {
+        let (option, folder) = word.split_once('=').unwrap_or((before, word));
+        says_it(option) && folder.starts_with('/')
+    };
+    before.zip(options).filter(|word| !is_it(word)).map(|(_, word)| *word).collect()
 }
 
 /// What an installation loads of this computer for `word` of its command, which a shell runs `at` a folder: what it names
@@ -244,9 +338,11 @@ fn ways_to(all: &[String]) -> Option<Vec<String>> {
 }
 
 impl Destination {
-    /// Whether `command` is the one it is of.
+    /// Whether `command` is the one it is of. An add-on is started by the path its name led to.
     pub fn is_of(&self, command: &PlannedCommand) -> bool {
-        [&command.program].into_iter().chain(&command.argv).eq(self.words.iter())
+        let PlannedCommand { kind, program, argv, .. } = command;
+        let is_called = |name: &String| name == program || *kind == PlannedKind::Addon && last_part(program) == name;
+        self.words.split_first().is_some_and(|(name, args)| is_called(name) && args == argv)
     }
 }
 
@@ -270,6 +366,7 @@ fn asked_once(fence: &dyn Fn() -> Option<String>) -> impl FnMut(Vec<String>, &Pa
 /// The folders of one installation, and what of them it writes.
 #[derive(Default)]
 struct Places {
+    /// Those in which it writes something whatever it installs.
     folders: Vec<PathBuf>,
     programs: Vec<PathBuf>,
     writes: Vec<OpenPlace>,
@@ -278,6 +375,22 @@ struct Places {
     first: Vec<PathBuf>,
     /// As in [`Destination::loads`].
     loads: Option<Vec<String>>,
+}
+
+impl Places {
+    /// The folders a card names: those it writes in, and what only some packages bring that lies in none of them.
+    fn named(&self) -> Vec<PathBuf> {
+        let also = self.also.iter().map(|place| PathBuf::from(place.path()));
+        let all: Vec<_> = self.folders.iter().cloned().chain(also).collect();
+        let is_in_another = |folder: &PathBuf| all.iter().any(|other| other != folder && folder.starts_with(other));
+        let mut named: Vec<PathBuf> = Vec::new();
+        for folder in all.iter().filter(|folder| !is_in_another(folder)) {
+            if !named.contains(folder) {
+                named.push(folder.clone());
+            }
+        }
+        named
+    }
 }
 
 /// One manager as a command names it, which is asked where it installs.
@@ -307,20 +420,23 @@ impl Asker<'_> {
                 _ => targets = self.manager.otherwise,
             }
         }
+        // What it has in the first of its folders.
+        let mut first = Vec::new();
         let mut places = Places::default();
         for target in targets {
             let folder = target.told.iter().find_map(|told| self.told(*told, &program, variables, ask))?;
-            let holds: Vec<_> = target.holds.iter().map(|held| held.of(&folder)).collect();
+            let holds: Vec<_> = target.holds.iter().flat_map(|held| held.of(&folder)).collect();
+            if places.folders.is_empty() {
+                first = holds.iter().map(|place| place.path().to_owned()).collect();
+            }
             places.first.extend(holds.first().map(|place| PathBuf::from(place.path())));
             places.writes.extend(holds);
-            places.also.extend(target.also.iter().map(|held| held.of(&folder)));
-            places
-                .programs
-                .extend(target.programs.iter().map(|name| PathBuf::from(Held::Folder(name).of(&folder).path())));
-            places.folders.push(PathBuf::from(folder));
+            places.also.extend(target.also.iter().flat_map(|held| held.of(&folder)));
+            places.programs.extend(target.programs.iter().map(|name| PathBuf::from(within(&folder, name))));
+            if !target.holds.is_empty() {
+                places.folders.push(PathBuf::from(folder));
+            }
         }
-        let first = places.writes.iter().take(targets.first().map_or(0, |first| first.holds.len()));
-        let first: Vec<_> = first.map(|place| place.path().to_owned()).collect();
         places.loads = match self.manager.loads {
             Some(told) => self.loads(first, told, &program, variables, ask),
             None => Some(Vec::new()),
@@ -330,13 +446,6 @@ impl Asker<'_> {
             places.writes.push(OpenPlace::Folder(shims.to_str()?.to_owned()));
             places.folders.push(shims.to_path_buf());
         }
-        let all = places.folders.clone();
-        let mut at = 0;
-        places.folders.retain(|folder| {
-            at += 1;
-            let is_first = !all.iter().take(at - 1).any(|earlier| earlier == folder);
-            is_first && !all.iter().any(|other| other != folder && folder.starts_with(other))
-        });
         (!places.folders.is_empty()).then_some(places)
     }
 
@@ -373,26 +482,24 @@ impl Asker<'_> {
     /// The folder `told` tells, an absolute one.
     fn told(&self, told: Told, program: &Path, variables: &Variables, ask: Ask<'_>) -> Option<String> {
         let home = variables.get(&OsString::from("HOME"))?.to_str()?;
-        let below = |folder: &str, name: &'static str| Held::Folder(name).of(folder).path().to_owned();
         let absolute = |folder: &String| Path::new(folder).is_absolute();
         // One names all of its folders, the one it installs into first.
-        let mut itself = |question: &[&str], within: &'static str| {
-            Some(below(self.asks(question, variables, ask)?.split(':').next()?, within))
-        };
+        let mut itself =
+            |question: &[&str], name: &str| Some(within(self.asks(question, variables, ask)?.split(':').next()?, name));
         let folder = match told {
-            Told::Option(name, within) => {
+            Told::Option(name, folder) => {
                 let joined = |option: &&str| option.strip_prefix(name)?.strip_prefix('=').map(str::to_owned);
                 let apart = || {
                     let at = self.options.iter().position(|option| *option == name)?;
                     self.options.get(at + 1).map(|value| (*value).to_owned())
                 };
                 let value = self.options.iter().find_map(joined).or_else(apart)?;
-                below(self.cwd.join(value).to_str()?, within)
+                within(self.cwd.join(value).to_str()?, folder)
             }
-            Told::Variable(name, within) => below(variables.get(&OsString::from(name))?.to_str()?, within),
-            Told::Itself(question, within) => itself(question, within)?,
-            Told::With(option, question, within) => {
-                self.options.contains(&option).then(|| itself(question, within)).flatten()?
+            Told::Variable(name, folder) => within(variables.get(&OsString::from(name))?.to_str()?, folder),
+            Told::Itself(question, folder) => itself(question, folder)?,
+            Told::With(option, question, folder) => {
+                self.options.contains(&option).then(|| itself(question, folder)).flatten()?
             }
             Told::ItsPython(question) => {
                 let python = python_of(program)?;
@@ -400,7 +507,7 @@ impl Asker<'_> {
                 ask(asked.map(str::to_owned).collect(), self.cwd, variables)?
             }
             Told::Usual(name) if name.starts_with('/') => name.to_owned(),
-            Told::Usual(name) => below(home, name),
+            Told::Usual(name) => within(home, name),
         };
         Some(folder).filter(absolute)
     }

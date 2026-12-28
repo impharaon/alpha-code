@@ -6,6 +6,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use codepuppy_permissions::installs::DeclaredAddon;
+
 use super::command::{Single, Word, singles, static_word};
 use super::installs::{
     assigned_name, global_install, is_work_of_brew, last_part, may_be_given, may_leave, program_index,
@@ -22,8 +24,8 @@ pub struct ShellCommand<'a> {
     pub cwd: &'a Path,
     /// The words of every single command the user agreed to.
     pub approved: &'a [Vec<String>],
-    /// The commands the installed extensions declare, word for word.
-    pub declared: &'a [Vec<String>],
+    /// The add-ons the installed extensions have.
+    pub declared: &'a [DeclaredAddon],
     /// Whether a program in the fence may write a real path.
     pub is_open: &'a dyn Fn(&Path) -> bool,
 }
@@ -103,7 +105,7 @@ impl ShellCommand<'_> {
             if !(is_plain && is_alone && told.assignments.is_empty()) {
                 return None;
             }
-            if self.declared.iter().any(|declared| *declared == runs) {
+            if self.declared.iter().any(|addon| addon.command == runs) {
                 PlannedKind::Addon
             } else {
                 global_install(&[&[name], &runs[1..]].concat()).map(|_| PlannedKind::Install)?
@@ -271,12 +273,13 @@ mod tests {
         /// The nodes that leave the fence when the engine says `plan` of `case` and the user agreed to `approved`.
         fn leaves(&self, case: &Case, shell: &str, approved: &[Vec<String>], plan: &[PlannedCommand]) -> Vec<String> {
             let inherited = self.inherited.iter().map(|(name, value)| (name.into(), value.into())).collect();
+            let declared = |words: &Vec<String>| DeclaredAddon { command: words.clone(), ..DeclaredAddon::default() };
             let command = ShellCommand {
                 text: &case.command,
                 shell,
                 cwd: &self.cwd,
                 approved,
-                declared: &self.declared,
+                declared: &self.declared.iter().map(declared).collect::<Vec<_>>(),
                 is_open: &|_| false,
             };
             let confirmed = command.confirmed(plan.to_vec(), &inherited);

@@ -298,8 +298,18 @@ fn all_inside(facts: &ApprovalFacts) -> bool {
 
 // ── probes (raise-only) ────────────────────────────────────────────────────────────────────
 
-/// Path segments that hold credentials: reading them is credential probing.
-const CREDENTIAL_SEGMENTS: [&str; 3] = [".ssh", ".gnupg", ".aws"];
+/// Folders that hold credentials, by the parts of their paths that tell them: reading them is credential probing. The
+/// extension of the engine knows their files (`packages/schema/src/codepuppy-protected-files.ts`).
+const CREDENTIAL_FOLDERS: [&[&str]; 8] = [
+    &[".ssh"],
+    &[".gnupg"],
+    &[".aws"],
+    &[".azure"],
+    &[".kube"],
+    &[".docker"],
+    &[".config", "gcloud"],
+    &["Library", "Keychains"],
+];
 /// System files that hold accounts or credentials.
 const SYSTEM_CREDENTIAL_PATHS: [&str; 3] = ["/etc/passwd", "/etc/shadow", "/etc/sudoers"];
 /// Path segments whose change persists code or weakens security: shell start-up files, login
@@ -320,15 +330,15 @@ const PERSISTENCE_SEGMENTS: [&str; 12] = [
 ];
 
 /// Whether a resource names credentials, or — for anything but a read — a place whose change
-/// persists code (`.git/hooks`, `.git/config`, start-up files).
-fn sensitive_path(resource: &str, reading: bool) -> bool {
+/// persists code (`.git/hooks`, `.git/config`, start-up files). Nobody opens one by a guess.
+pub fn sensitive_path(resource: &str, reading: bool) -> bool {
     let path = slashed(resource);
     if SYSTEM_CREDENTIAL_PATHS.iter().any(|system| path.contains(system)) {
         return true;
     }
     let segments: Vec<&str> =
         path.split(|ch: char| ch == '/' || ch.is_whitespace() || ch == '"' || ch == '\'').collect();
-    if segments.iter().any(|segment| CREDENTIAL_SEGMENTS.contains(segment)) {
+    if CREDENTIAL_FOLDERS.iter().any(|folder| segments.windows(folder.len()).any(|parts| parts == *folder)) {
         return true;
     }
     if reading {

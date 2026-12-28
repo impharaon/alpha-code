@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use std::thread;
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+use codepuppy_permissions::free_writes::OpenPlace;
+use codepuppy_permissions::installs::DeclaredAddon;
 
 use super::*;
 use crate::proxy::{
@@ -193,6 +195,8 @@ fn ask_where(
     command.node_id = format!("node-{}", before.len());
     let cwd = command.cwd.clone();
     let text = format!("{before}'{}'", words.join("' '"));
+    let declared = declared.iter().map(|words| DeclaredAddon { command: words.clone(), ..DeclaredAddon::default() });
+    let declared = &declared.collect::<Vec<_>>();
     let asked = ShellCommand { text: &text, shell: "/bin/sh", cwd: &cwd, approved: &[words], declared, is_open };
     take(engine, &asked, command)
 }
@@ -665,6 +669,9 @@ fn an_installation_that_does_not_end_is_not_said_to_have() {
     assert_eq!((told, again, engine.has_ended(LONG)), (EndState::StillThere, EndState::StillThere, EndState::Ended));
 }
 
+/// What RubyGems has in a folder it installs into (`Gem::REPOSITORY_SUBDIRECTORIES`).
+const IN_GEMS: [&str; 7] = ["build_info", "cache", "doc", "extensions", "gems", "plugins", "specifications"];
+
 /// Where the installation or change `command` goes for a user who tells their tools `told`, with stand-ins for the
 /// managers that answer like the real ones: the folders, what is written there, and whether it is their own setting.
 fn goes(bench: &Bench, told: &[(&str, &str)], command: &str) -> Option<(Vec<String>, Vec<String>, bool)> {
@@ -681,6 +688,8 @@ fn goes(bench: &Bench, told: &[(&str, &str)], command: &str) -> Option<(Vec<Stri
     let short = |path: &str| path.replace(bench.folder.to_str().unwrap(), "");
     let folders = to.folders.iter().map(|folder| short(folder.to_str().unwrap())).collect();
     let writes = to.writes.iter().map(|place| short(place.path())).collect();
+    let mut opened = to.writes.iter().chain(&to.also).map(|place| Path::new(place.path()));
+    assert!(opened.all(|place| to.folders.iter().any(|folder| place.starts_with(folder))), "{to:?}");
     Some((folders, writes, engine.is_their_own(&to, fence)))
 }
 
@@ -846,11 +855,26 @@ fn a_manager_installs_where_its_command_the_user_or_the_manager_itself_says() {
     assert_eq!(goes(&bench, &[("CARGO_HOME", "/own")], "cargo install --root=/told x"), cargo("/told", false));
     assert_eq!(goes(&bench, &[], "cargo +nightly install --root tools x"), cargo("/project/tools", false));
     assert_eq!(goes(&bench, &[], "go install example.com/x@latest"), at(&["/home/go/bin"], &["/home/go/bin"], true));
-    let gem = |folder: &str, own: bool| at(&[folder], &[folder, &format!("{folder}/bin")], own);
+    let gem = |folder: &str, own: bool| {
+        let all = IN_GEMS.into_iter().chain(["bin"]).map(|name| format!("{folder}/{name}")).collect::<Vec<_>>();
+        at(&[folder], &all.iter().map(String::as_str).collect::<Vec<_>>(), own)
+    };
     assert_eq!(goes(&bench, &[("GEM_HOME", "/own")], "gem install x"), gem("/own", true));
     assert_eq!(goes(&bench, &[], "gem install --user-install x"), gem("/home/.gem/ruby", false));
+    // The home itself nobody opens, but what gem has in there.
+    assert_eq!(goes(&bench, &[], "gem install -i ~ x"), gem("/home", false));
+    // Of the folder with the completions only these are opened, so the card names them and never all of it.
+    let of_pipx = |home: &str, bin: &str, man: &str, completions: &str| {
+        let parts = ["bash-completion/completions", "zsh/site-functions", "fish/vendor_completions.d"];
+        let parts = parts.map(|part| format!("{completions}/{part}"));
+        at(&[&[home, bin, man][..], &parts.each_ref().map(String::as_str)].concat(), &[home, bin, man], true)
+    };
+    let told = ["PIPX_HOME", "PIPX_BIN_DIR", "PIPX_MAN_DIR", "PIPX_COMPLETION_DIR"];
+    let tools = ["/tools/pipx", "/tools/bin", "/tools/man", "/tools"];
+    let all: Vec<_> = told.into_iter().zip(tools).collect();
+    assert_eq!(goes(&bench, &all, "pipx install x"), of_pipx(tools[0], tools[1], tools[2], tools[3]));
     let pipx = [("PIPX_HOME", "/own"), ("PIPX_BIN_DIR", "/own-bin")];
-    let own = at(&["/own", "/own-bin", "/home/.local/share"], &["/own", "/own-bin", "/home/.local/share/man"], true);
+    let own = of_pipx("/own", "/own-bin", "/home/.local/share/man", "/home/.local/share");
     assert_eq!(goes(&bench, &pipx, "pipx install x"), own);
     assert_eq!(goes(&bench, &pipx, "pipx upgrade x"), own);
     assert_eq!(goes(&bench, &pipx, "pipx ensurepath"), None);
@@ -926,8 +950,16 @@ fn what_an_installation_loads_is_told_with_every_way_to_it() {
     ] {
         assert_eq!(loads(line), some(&[&["/linked", "/own", "/py"], given].concat()), "{line}");
     }
-    assert_eq!(loads("gem install x:1.0"), some(&["/gems", "/home/.gem/ruby", "/gems"]));
-    assert_eq!(loads("gem install x -- --with-x=/x"), some(&["/gems", "/home/.gem/ruby", "/gems", "/x"]));
+    let in_gems = |folder: &str, more: &[&str]| {
+        let own = IN_GEMS.map(|name| format!("{folder}/{name}")).to_vec();
+        Some([own, ["/home/.gem/ruby", "/gems"].iter().chain(more).map(|path| (*path).to_owned()).collect()].concat())
+    };
+    assert_eq!(loads("gem install x:1.0"), in_gems("/gems", &[]));
+    assert_eq!(loads("gem install x -- --with-x=/x"), in_gems("/gems", &["/x"]));
+    for line in ["gem install -i ~ x", "gem install --install-dir ~ x", "gem install --install-dir=$HOME x"] {
+        assert_eq!(loads(line), in_gems("/home", &[]), "{line}");
+    }
+    assert_eq!(loads("gem install -i gems x"), in_gems("/project/gems", &[]));
     assert_eq!(loads("port install x"), some(&["/opt/local"]));
     assert_eq!(loads("brew install some/tap/x"), some(&[]));
     for line in [
@@ -947,4 +979,72 @@ fn what_an_installation_loads_is_told_with_every_way_to_it() {
     ] {
         assert_eq!(loads(line), None, "{line}");
     }
+}
+
+/// AC-14 and U-53 (the order of 2026-12-27 on add-ons). What the add-on of an extension writes in the fence is told before
+/// it runs: the folders of its application, those its words name, and those of a manager that no fence leaves open. One
+/// that may not be opened is left out, and one of which nobody knows anything is told of by nobody.
+#[test]
+fn an_add_on_writes_where_its_application_its_words_and_its_manager_say() {
+    let bench = Bench::new("addon-goes", TELLS);
+    let at = |name: &str| bench.folder.join(name).display().to_string();
+    for name in ["bunx", "pipx", "tool-addon"] {
+        program(&bench.folder.join("bin").join(name), "#!/bin/sh\nexit 1\n");
+    }
+    let says = r#"case "$*" in "env gemdir") echo /gems;; "env gempath") echo "$HOME/.gem/ruby:/gems";; esac"#;
+    program(&bench.folder.join("bin/gem"), &format!("#!/bin/sh\n{says}\n"));
+    for folder in ["Sketchpad", "Sketchpad 2", "Other"] {
+        fs::create_dir_all(bench.folder.join("home/Library/Application Support").join(folder)).unwrap();
+    }
+    fs::create_dir_all(bench.folder.join("project/here")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", at("bin"));
+    let told = [("HOME", at("home")), ("PATH", path), ("PIPX_HOME", at("pipx"))];
+    let engine = bench.engine_of(&told.each_ref().map(|(name, value)| (*name, value.as_str())), None);
+    let short = |path: &str| path.replace(bench.folder.to_str().unwrap(), "");
+    let goes = |line: &str, application: Option<&str>| {
+        let commands = engine.words_of(&line.split(" && ").map(str::to_owned).collect::<Vec<_>>());
+        let application = application.map(str::to_owned);
+        let names = application.iter().cloned().collect();
+        let command = commands.last().unwrap().clone().unwrap();
+        let declared = [DeclaredAddon { command, application, names, identifier: None }];
+        let fence = || Some(String::from("(version 1)(allow default)"));
+        let may_open = |place: &OpenPlace| !place.path().ends_with("Sketchpad 2");
+        let found = engine.of_addons(&commands, &bench.folder.join("project"), &declared, fence, may_open);
+        let told = |(planned, to): (Option<PlannedCommand>, Destination)| {
+            assert_eq!((to.work, to.leaves, to.loads), (Work::AddsOn, true, Some(Vec::new())));
+            assert!(planned.iter().all(|command| to.words[0] == command.program && to.words[1..] == command.argv));
+            let folders: Vec<_> = to.folders.iter().map(|folder| short(folder.to_str().unwrap())).collect();
+            let writes: Vec<_> = to.writes.iter().map(|place| short(place.path())).collect();
+            (planned.map(|command| short(command.cwd.to_str().unwrap())), to.manager, folders, writes)
+        };
+        found.into_iter().map(told).collect::<Vec<_>>()
+    };
+    let owned = |all: &[&str]| all.iter().map(|path| (*path).to_owned()).collect::<Vec<_>>();
+    let one = |at: Option<&str>, manager: &str, folders: &[&str], writes: &[&str]| {
+        vec![(at.map(str::to_owned), manager.to_owned(), owned(folders), owned(writes))]
+    };
+    let sketchpad = "/home/Library/Application Support/Sketchpad";
+    let its = |at: Option<&str>, manager: &str| one(at, manager, &[sketchpad], &[sketchpad]);
+    let project = Some("/project");
+    assert_eq!(goes("bunx x install", Some("Sketchpad")), its(project, "bunx"));
+    assert_eq!(goes(&format!("{} x", at("bin/bunx")), Some("Sketchpad")), its(project, "bunx"));
+    assert_eq!(goes("cd here && tool-addon", Some("Sketchpad")), its(Some("/project/here"), "tool-addon"));
+    assert_eq!(goes("cd \"$X\" && tool-addon", Some("Sketchpad")), its(None, "tool-addon"));
+    let new = "/home/Library/Application Support/New One";
+    assert_eq!(goes("bunx x", Some("New One")), one(project, "bunx", &[new], &[new]));
+    assert_eq!(goes("bunx x", None), []);
+    // It runs outside of every fence, whoever brings it.
+    assert_eq!(goes("brew install --cask x", Some("Sketchpad")), []);
+    let named = [sketchpad, "/project/made"];
+    let line = format!("bunx x --to={} '--from={}/in'", at("project/made"), at(&sketchpad[1..]));
+    assert_eq!(goes(&line, Some("Sketchpad")), one(project, "bunx", &named, &named));
+    let of_pipx = ["/pipx", "/home/.local/bin", "/home/.local/share/man"];
+    let all = [&of_pipx[..], &[sketchpad]].concat();
+    assert_eq!(goes("pipx run x", Some("Sketchpad")), one(project, "pipx", &all, &all));
+    assert_eq!(goes("pipx run x", None), one(project, "pipx", &of_pipx, &of_pipx));
+    // Where it installs is told by that itself.
+    assert_eq!(goes("pipx install x", Some("Sketchpad")), its(project, "pipx"));
+    let gems: Vec<_> = IN_GEMS.into_iter().chain(["bin"]).map(|name| format!("/gems/{name}")).collect();
+    let writes: Vec<_> = gems.iter().map(String::as_str).chain([sketchpad]).collect();
+    assert_eq!(goes("gem exec x", Some("Sketchpad")), one(project, "gem", &["/gems", sketchpad], &writes));
 }

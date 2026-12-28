@@ -4,13 +4,17 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
+use codepuppy_extensions::language_service::{LanguageReport, LanguageState};
 pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
 use codepuppy_platform::package_managers::{Called, Destination, Landed};
 use codepuppy_platform::{PackageLease, PlannedCommand};
 use serde::{Deserialize, Serialize};
 
-use super::{CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind};
+use super::{
+    CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind, scrub_diagnostic_line,
+};
 
 /// Bytes in a message, which is JSON: two hexadecimal digits each.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -721,5 +725,46 @@ impl PackageLanguageOpen {
     pub(super) fn body(&self) -> PackageLanguageOpenBody<'_> {
         let Self { project_root, file_uri } = self;
         PackageLanguageOpenBody { message_type: kind::PACKAGE_LSP_OPEN, project_root, file_uri }
+    }
+}
+
+/// How a language service of a package does (`PackageLanguageStatusMessage`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LanguageStatusBody {
+    package_id: PackageId,
+    entry_id: String,
+    source_name: String,
+    #[serde(with = "sha256_prefixed")]
+    tree_digest: Sha256Digest,
+    state: LanguageStatus,
+    /// The program that is missing, or what went wrong.
+    #[serde(default)]
+    detail: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum LanguageStatus {
+    Enabled,
+    DependencyMissing,
+    StartError,
+    ProtocolError,
+    DiagnosticsReady,
+}
+
+impl From<LanguageStatusBody> for LanguageReport {
+    fn from(body: LanguageStatusBody) -> Self {
+        let detail = scrub_diagnostic_line(&body.detail);
+        let state = match body.state {
+            LanguageStatus::Enabled => LanguageState::On,
+            LanguageStatus::DependencyMissing => LanguageState::NoProgram(detail),
+            LanguageStatus::StartError => LanguageState::NotStarted(detail),
+            LanguageStatus::ProtocolError => LanguageState::NotUnderstood(detail),
+            LanguageStatus::DiagnosticsReady => LanguageState::Works,
+        };
+        let LanguageStatusBody { package_id: package, entry_id: entry, source_name: name, tree_digest: digest, .. } =
+            body;
+        Self { package, digest, entry, name, state }
     }
 }

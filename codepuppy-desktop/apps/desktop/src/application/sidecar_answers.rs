@@ -611,6 +611,7 @@ impl SidecarAnswers {
             | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
             | SidecarInbound::FolderReady(_)
+            | SidecarInbound::LanguageService(_)
             // The start of a connector is the composition's: it knows the installation and the way out.
             | SidecarInbound::ConnectorLaunch(_)
             | SidecarInbound::LaunchChanged(_)

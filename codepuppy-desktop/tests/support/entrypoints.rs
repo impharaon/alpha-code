@@ -2716,6 +2716,13 @@ pub fn package_status(rt: &Runtime<WindowShell>) -> Option<String> {
     page.component::<StatusMark>("customization/detail-status")?.label.as_ref().map(words_of)
 }
 
+/// What the list says under the name of the package `id`, which is installed for every project.
+pub fn row_says(host: &DesktopHost, window: WindowId, id: &PackageId) -> Option<String> {
+    let item = ItemRef { id: id.clone(), scope: InstallScope::Global };
+    let page = host.page(window).unwrap();
+    page.component::<DirectoryRow>(&installed_key(&item))?.description.as_ref().map(words_of)
+}
+
 /// What the page of the extensions answers a press with.
 pub fn page_says(rt: &Runtime<WindowShell>) -> Option<String> {
     let page = host_of(rt).page(id_of(rt)).unwrap();

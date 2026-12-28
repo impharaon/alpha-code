@@ -849,17 +849,22 @@ mod on_a_managed_engine {
     use feature_workspace::FeatureAction as WorkspaceAction;
 
     use super::*;
+    use crate::entrypoints::row_says;
     use crate::production::{CountingEngine, Outside, open_drawn, poll_until, sign_in};
 
     const SOON: Duration = Duration::from_secs(10);
 
+    /// Once it hears of an opened file it says what its test put into `says`, one after the other.
     const EXTENSION: &str = r#"
-        import { appendFileSync } from "node:fs"
+        import { appendFileSync, existsSync, readFileSync } from "node:fs"
+        const says = `${import.meta.dirname}/says`
         process.parentPort.on("message", ({ data }) => {
           const { type, revision, credentials } = data
           const told = type === "start" ? { type, credentials } : data
           appendFileSync(`${import.meta.dirname}/heard`, `${JSON.stringify(told)}\n`)
           if (type === "credentials" && revision) process.parentPort.postMessage({ type: "credentials.published", revision })
+          if (type === "codepuppy.package.lsp.open" && existsSync(says))
+            for (const said of JSON.parse(readFileSync(says, "utf8"))) process.parentPort.postMessage(said)
         })
     "#;
 
@@ -1311,9 +1316,15 @@ mod on_a_managed_engine {
     /// `acme:<name>` with the one language service of the real pyright plugin
     /// (`packages/codepuppy-kernel/test/plugin-package-lsp-description.v1.json`).
     fn with_language_service(name: &str) -> PackageInstall {
+        language_service_of(name, "pyright-langserver")
+    }
+
+    /// The same with `program` as what it is started with.
+    pub(super) fn language_service_of(name: &str, program: &str) -> PackageInstall {
         let captured = include_str!("../../../packages/codepuppy-kernel/test/plugin-package-lsp-description.v1.json");
         let mut captured: Value = serde_json::from_str(captured).unwrap();
-        let entry = captured["entries"][0].take();
+        let mut entry = captured["entries"][0].take();
+        entry["server"]["command"] = json!([program]);
         let mut definition = bare(name);
         definition["tree"] = captured["tree"].take();
         reseal(&mut definition);
@@ -1335,7 +1346,7 @@ mod on_a_managed_engine {
     }
 
     /// `plugin-language-services`: a language service starts with the first file it is for that the user
-    /// opens, and with nothing else.
+    /// opens, and with nothing else. What the engine says of it stands in the list for as long as it is on.
     #[test]
     fn the_engine_hears_of_an_opened_file_only_when_a_language_service_that_is_on_is_for_it() {
         let (bench, outside) = (Bench::new("w2-language"), Outside::new(CountingEngine::managed()));
@@ -1385,13 +1396,32 @@ mod on_a_managed_engine {
         bench.hears(OPENED, |now| *now == told("two%20words.py"));
 
         // The file changed, so the service reads it again; with the package off nobody asks for it.
+        let pyright = with_language_service("pyright");
+        let says = |state: &str, detail: &str| {
+            json!({
+                "type": "codepuppy.package.lsp.status", "packageId": "acme:pyright", "sourceName": "pyright",
+                "entryId": pyright.components[0].entry_id, "treeDigest": pyright.manifest_digest.to_prefixed(),
+                "state": state, "detail": detail,
+            })
+        };
+        let said = json!([says("start-error", "exit 1"), says("dependency-missing", "pyright-langserver")]);
+        fs::write(bench.app.join("says"), said.to_string()).unwrap();
+        let (list, _list_rt) = open_drawn(&host, Surface::Customization);
+        let packages = feature_customization::CustomizationChannel::Packages;
+        host.customization_action(list, feature_customization::FeatureAction::SelectChannel(packages)).unwrap();
+        let row = |host: &DesktopHost| row_says(host, list, &pid("acme:pyright"));
+        assert_eq!(row(&host), None);
         fs::write(folder.join("two words.py"), "y = 3\n").unwrap();
         open("two words.py");
         bench.hears(OPENED, |_| bench.heard(OPENED).len() == 3);
+        poll_until(&host, "what it said last", |host| {
+            row(host).as_deref() == Some("pyright · 本机缺少程序 pyright-langserver")
+        });
         let item = feature_customization::ItemRef { id: pid("acme:pyright"), scope: InstallScope::Global };
         host.customization_action(window, feature_customization::FeatureAction::ToggleEnabled { item, enabled: false })
             .unwrap();
         host.flush_background();
+        assert_eq!(row(&host), None, "it is off");
         open("one.py");
         host.shutdown(SOON);
         assert_eq!(bench.heard(OPENED).len(), 3);
@@ -1529,6 +1559,7 @@ mod with_the_engine_of_this_repository {
     use feature_customization::{FOREIGN_IMPORT_KEY, OPTIONS_SAVE, option_input};
     use serde_json::json;
 
+    use super::on_a_managed_engine::language_service_of;
     use crate::candidate::{ENGINE_PATIENCE, Machine, connector_package, runtime_of, skill_package};
     use crate::entrypoints::*;
     use crate::pid;
@@ -1765,6 +1796,15 @@ mod with_the_engine_of_this_repository {
         let because = "This test failed: A program it needs to start is missing";
         wait(&mut rt, "the other test", |rt| page_says(rt).as_deref() == Some(because));
         assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationConnectorFailed.key()));
+
+        // A language service it starts by itself, with the first file it is for; that it cannot it says at once.
+        host.install_package(&language_service_of("speech", "/nowhere/language-server")).unwrap();
+        show_packages(&mut rt);
+        let missing = "pyright · Program /nowhere/language-server is not installed on this computer";
+        wait(&mut rt, "the language service", |rt| {
+            clock.advance_millis(100);
+            row_says(&host, id_of(rt), &pid("acme:speech")).as_deref() == Some(missing)
+        });
         let report = host.shutdown(PATIENCE);
         drop((rt, host));
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");

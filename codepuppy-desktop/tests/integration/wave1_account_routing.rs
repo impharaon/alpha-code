@@ -1660,6 +1660,35 @@ fn a_clear_of_the_credentials_leaves_the_sign_ins_an_engine_keeps_behind_a_link(
     world.nothing_left_this_computer();
 }
 
+/// The folder an engine keeps its sign-ins in is closed as the user clears the credentials. That nobody can see them
+/// does not say that there are none.
+#[cfg(unix)]
+#[test]
+fn a_clear_of_the_credentials_takes_no_sign_ins_it_cannot_see_for_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("w1-clear-unseen");
+    let host = world.start();
+    let window = host.open_window(Surface::Settings).window();
+    let database = world.engine.state().database.clone();
+    let folder = database.parent().unwrap();
+    fs::create_dir_all(folder).unwrap();
+    fs::write(&database, b"").unwrap();
+    world.engine.state().sign_ins.insert(String::from("cred_notes"), String::from("mcp_notes"));
+    let allow = |mode| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    production::poll_until(&host, "the clear", |host| {
+        matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+    });
+    allow(0o700);
+    let connectors = codepuppy_desktop::application::ClearLeftBehind { connectors: true, ..Default::default() };
+    let is_told = host.job_error(window) == Some(codepuppy_desktop::HostError::ClearStayed(connectors));
+    let left = world.engine.state().sign_ins.len();
+    assert_eq!((left, is_told), if left == 0 { (0, false) } else { (1, true) }, "{:?}", host.job_error(window));
+    world.nothing_left_this_computer();
+}
+
 /// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would
 /// cost every other.
 #[cfg(unix)]

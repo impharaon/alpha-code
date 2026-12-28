@@ -1357,3 +1357,47 @@ fn a_data_clear_never_deletes_a_foreign_directory_placed_at_the_data_root_path()
     assert!(!matches!(ended, ClearPhase::Completed { .. }), "clear must abort on foreign root: {ended:?}");
     assert!(host.job_error(window).is_some(), "window must report why foreign root was not cleared");
 }
+
+/// What stands at the place of the data root cannot be looked at: a link that leads nowhere for now, as to a disk that
+/// is not connected, or a folder on the way is closed. Such a root is not gone, so nothing is cleared, and whoever is
+/// signed in still is.
+#[cfg(unix)]
+#[test]
+fn a_clear_takes_no_data_root_it_cannot_look_at_for_one_that_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    for (is_closed, level) in [
+        (false, ClearLevel::Data),
+        (true, ClearLevel::Data),
+        (false, ClearLevel::Credentials),
+        (true, ClearLevel::Credentials),
+    ] {
+        let above = TempRoot::new("clear-root-unseen", BuildChannel::Dev);
+        fs::create_dir_all(&above.path).unwrap();
+        let root = TempRoot::under(&above.path, "root", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, rt) = start(&outside, &root, &Arc::default());
+        sign_in(&host, &outside, window, SUBJECT);
+        let moved = above.path.join("moved");
+        let allow = |mode| fs::set_permissions(&above.path, fs::Permissions::from_mode(mode)).unwrap();
+        if is_closed {
+            allow(0o000);
+        } else {
+            fs::rename(&root.path, &moved).unwrap();
+            std::os::unix::fs::symlink(above.path.join("nowhere"), &root.path).unwrap();
+        }
+
+        let ended = clear_of(&host, window, level);
+        allow(0o700);
+        let case = format!("closed: {is_closed}, {level:?}");
+        assert!(matches!(ended, ClearPhase::Aborted { .. }), "{case}: {ended:?}");
+        assert!(host.job_error(window).is_some(), "{case}: the window says that nothing was cleared");
+        assert_eq!(account_of(&host).as_deref(), Some(SUBJECT), "{case}");
+        if !is_closed {
+            fs::remove_file(&root.path).unwrap();
+            fs::rename(&moved, &root.path).unwrap();
+        }
+        drop((host, rt));
+        let (host, _, _rt) = start(&outside, &root, &Arc::default());
+        poll_until(&host, "the stored sign-in", |host| account_of(host).as_deref() == Some(SUBJECT));
+    }
+}

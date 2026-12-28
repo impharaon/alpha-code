@@ -276,7 +276,7 @@ impl ClearedRoot {
     /// other. The wiper looks again at the handle it opens.
     fn is_owned(&self) -> bool {
         let root = self.wiper.root();
-        self.ownership.as_ref().is_none_or(|owner| owner.is_of(root)) || !root.exists()
+        self.ownership.as_ref().is_none_or(|owner| owner.is_of(root)) || self.wiper.is_root_gone()
     }
 
     fn read_again(&self, level: ClearLevel) -> Shown {

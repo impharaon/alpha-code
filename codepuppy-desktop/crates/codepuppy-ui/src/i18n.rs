@@ -2477,6 +2477,10 @@ messages! {
         zh: "引擎正在启动，就绪后自动发送",
         en: "The engine is starting. Your message goes out once it’s ready."
     }
+    ConversationHeldUntilReady = "conversation.held.until-ready" {
+        zh: "就绪后自动发送",
+        en: "Your message goes out once it’s ready."
+    }
     ConversationFollows = "conversation.follows" {
         zh: "命令还在运行，结束后自动发送",
         en: "A command is still running. Your message goes out when it ends."
@@ -2648,6 +2652,14 @@ messages! {
     }
     ComposerModelLoading = "composer.model.loading" { zh: "正在读取模型…", en: "Reading model…" }
     ComposerModelFailed = "composer.model.failed" { zh: "模型读取失败", en: "Model read failed" }
+    // An engine that is late (`codepuppy-composer.tsx` of the released client), with the seconds it was waited for.
+    ComposerEngineSilent = "composer.engine.silent" {
+        zh: "本机引擎暂未响应",
+        en: "The local engine isn’t responding"
+    }
+    ComposerEngineRestarting = "composer.engine.restarting" { zh: "引擎正在重启", en: "The engine is restarting" }
+    ComposerWaited = "composer.engine.waited" { zh: "（已等待 {} 秒）", en: " ({} s)" }
+    ComposerEngineRestart = "composer.engine.restart" { zh: "重启引擎", en: "Restart engine" }
     ComposerStop = "composer.stop" { zh: "停止生成", en: "Stop generating" }
     ComposerStopping = "composer.stopping" { zh: "正在停止", en: "Stopping" }
     ComposerContextUsage = "composer.context" { zh: "上下文用量 {}%", en: "Context usage {}%" }

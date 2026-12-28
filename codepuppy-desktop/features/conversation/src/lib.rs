@@ -133,6 +133,9 @@ const NAME_FILES_COMMAND: &str = "conversation.files.name";
 /// The way to the extensions.
 pub const PLUGINS: &str = "conversation/plugins";
 const PLUGINS_COMMAND: &str = "conversation.plugins";
+/// The button that has another engine take the place of one that does not answer.
+pub const RESTART_ENGINE: &str = "conversation/restart-engine";
+const RESTART_ENGINE_COMMAND: &str = "conversation.engine.restart";
 /// The button that reads a chat again.
 pub const READ_AGAIN: &str = "conversation/read-again";
 const READ_AGAIN_COMMAND: &str = "conversation.read-again";
@@ -196,6 +199,17 @@ pub enum ExecutionView {
     Disconnected {
         pending_reconcile: bool,
     },
+}
+
+/// An engine that does not come in good time, or says nothing any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateEngine {
+    /// Since when it is waited for, in milliseconds since the epoch.
+    pub since: i64,
+    /// It takes the place of another one.
+    pub is_another: bool,
+    /// It has been so long that the user is offered to have it started anew.
+    pub is_stuck: bool,
 }
 
 /// Whose tool it is, as the host verified it (ADR-041).
@@ -662,6 +676,8 @@ pub struct ViewProps {
     pub parent: Option<ParentView>,
     /// Why what the user configured has no effect, or not all of it.
     pub unconfigured: Option<String>,
+    /// The engine, while it is late. That is said where something on the page waits for it.
+    pub late: Option<LateEngine>,
 }
 
 impl ViewProps {
@@ -714,6 +730,7 @@ impl ViewProps {
             helpers: Vec::new(),
             parent: None,
             unconfigured: None,
+            late: None,
         }
     }
 
@@ -955,6 +972,8 @@ pub enum PageAction {
     NameMissing,
     /// Open the file of the configuration that has no effect.
     OpenConfiguration,
+    /// Have another engine take the place of the one that does not answer.
+    RestartEngine,
 }
 
 impl PageAction {
@@ -976,7 +995,8 @@ impl PageAction {
             | Self::OpenPlugins
             | Self::ReadAgain
             | Self::NameMissing
-            | Self::OpenConfiguration => &[],
+            | Self::OpenConfiguration
+            | Self::RestartEngine => &[],
         }
     }
 }
@@ -1236,6 +1256,9 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
         UiIntent::Command(CONFIGURATION_COMMAND) => {
             props.unconfigured.is_some().then_some(PageAction::OpenConfiguration)
+        }
+        UiIntent::Command(RESTART_ENGINE_COMMAND) => {
+            props.late.is_some_and(|late| late.is_stuck).then_some(PageAction::RestartEngine)
         }
         // A chat stays in its folder.
         UiIntent::Choose { listbox: FOLDERS, index } if props.is_first() => {

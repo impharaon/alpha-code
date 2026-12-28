@@ -156,6 +156,20 @@ fn what_a_chat_is_at_is_heard_once_and_seen_with_its_time() {
     assert!((height - 24.0).abs() < 0.1, "{height}");
 }
 
+#[test]
+fn what_is_waited_for_is_heard_once_and_seen_with_its_time() {
+    let notice = ComposerNotice::new("test/late", Message::ComposerEngineRestarting).busy();
+    let notice = notice.since(Some(NOW - 12_000)).action("test/anew", Message::ComposerEngineRestart, GO);
+    let (mut rt, _) = timed(nodes![notice]);
+    assert_eq!(says(&rt, "test/late:clock").as_deref(), Some("（已等待 11 秒）"));
+    rt.frame(0.6);
+    assert_eq!(says(&rt, "test/late:clock").as_deref(), Some("（已等待 12 秒）"));
+    let nodes = rt.accessibility_tree().nodes.into_iter().map(|(_, node)| node);
+    let heard: Vec<String> = nodes.filter_map(|node| node.label().or(node.value()).map(str::to_owned)).collect();
+    let times = |words: &str| heard.iter().filter(|heard| heard.contains(words)).count();
+    assert_eq!([times("引擎正在重启"), times("重启引擎"), times("已等待")], [1, 1, 0], "{heard:?}");
+}
+
 /// Folded, a turn says how much it was and how long it took or takes.
 #[test]
 fn the_line_over_the_steps_says_how_long_the_turn_took() {

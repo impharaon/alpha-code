@@ -361,15 +361,23 @@ pub enum FenceChange {
 
 /// Set when nobody needs a start any more. A driver checks it between steps and gives up early.
 #[derive(Clone, Debug, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+pub struct CancelFlag {
+    is_set: Arc<AtomicBool>,
+    of_all: Option<Arc<AtomicBool>>,
+}
 
 impl CancelFlag {
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.is_set.load(Ordering::SeqCst) || self.of_all.as_ref().is_some_and(|all| all.load(Ordering::SeqCst))
     }
 
-    fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+    /// The flag of one of the attempts of a start: it is given up with that, or alone for another one.
+    pub(crate) fn of_an_attempt(&self) -> Self {
+        Self { is_set: Arc::default(), of_all: Some(Arc::clone(&self.is_set)) }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.is_set.store(true, Ordering::SeqCst);
     }
 }
 

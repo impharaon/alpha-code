@@ -1253,6 +1253,40 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
     }
 }
 
+/// The engine does not come. Whatever waits for it goes on by itself, so the page says for how long that takes already,
+/// and once that is long it has a button for another engine. Where nothing waits nothing is said.
+#[test]
+fn an_engine_that_is_late_is_named_with_how_long_and_then_with_a_way_to_another() {
+    let late = |is_another, is_stuck| Some(LateEngine { since: since(12_400).since().unwrap(), is_another, is_stuck });
+    let held = ViewProps { submission: SubmissionState::Held, ..typed("hi") };
+    let lost = ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: true }, ..chat(answered()) };
+    let reading = ViewProps { history: HistoryView::Reading, ..chat(Vec::new()) };
+    for (page, key, then) in [
+        (&held, HELD, Some("就绪后自动发送")),
+        (&lost, "conversation/syncing", None),
+        (&reading, "conversation/syncing", None),
+    ] {
+        for (is_another, words) in [(false, "本机引擎暂未响应"), (true, "引擎正在重启")] {
+            let rt = runtime(&ViewProps { late: late(is_another, false), ..page.clone() });
+            assert!(element(&rt, key).role == "status" && shows(&rt, words), "{key}");
+            let clock = find(&rt, &format!("{key}:clock")).and_then(|info| info.text).unwrap();
+            assert!(clock.starts_with("（已等待 1") && clock.ends_with(" 秒）"), "{clock}");
+            assert_eq!(then.is_some_and(|then| shows(&rt, then)), then.is_some());
+            assert!(find(&rt, RESTART_ENGINE).is_none(), "it may still come");
+        }
+        let stuck = ViewProps { late: late(true, true), ..page.clone() };
+        let press = press(&mut runtime(&stuck), RESTART_ENGINE).unwrap();
+        assert_eq!(page_action(&stuck, press), Some(PageAction::RestartEngine));
+        assert_eq!(page_action(page, press), None, "it answers by now");
+    }
+    // The page can be used without it.
+    let read = ViewProps { late: late(true, true), ..chat(answered()) };
+    for page in [&read, &ViewProps { late: read.late, ..typed("hi") }] {
+        let rt = runtime(page);
+        assert!(!shows(&rt, "引擎正在重启") && find(&rt, RESTART_ENGINE).is_none());
+    }
+}
+
 /// It says so where it stands. Nothing is at work for it, so the button sends what is written, and gives the message back
 /// where nothing is.
 #[test]

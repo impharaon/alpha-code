@@ -216,6 +216,9 @@ pub fn states(chosen: usize) -> Node {
     let running = ComposerSurface::new("gallery/running", say("输入消息"), "")
         .placeholder(say("继续补充，会排在这轮之后…"))
         .tools_end(nodes![SendButton::new("gallery/stop", say("停止生成"), SendState::Running).press(GO)]);
+    let late =
+        ComposerNotice::new("gallery/late", say("引擎正在重启")).busy().since(*BEGAN).detail(say("就绪后自动发送"));
+    let running = running.notice(nodes![late.action("gallery/late-go", say("重启引擎"), GO)]);
     stage(nodes![full, running, ask_all()])
 }
 

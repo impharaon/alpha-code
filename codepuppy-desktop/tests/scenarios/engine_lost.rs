@@ -46,7 +46,8 @@ use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use entrypoints::*;
 use feature_conversation::FeatureAction as ConversationAction;
 use feature_conversation::{
-    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, RECONCILING, REJECTED, SEND, STOP, elicitation_page,
+    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, RECONCILING, REJECTED, RESTART_ENGINE, SEND, STOP,
+    elicitation_page,
 };
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
@@ -884,6 +885,75 @@ fn a_turn_that_ends_as_the_engine_is_started_anew_is_named_also_when_that_start_
     });
     talk.is_named();
     talk.goes_on();
+    talk.quits();
+}
+
+/// The engine that `talk` waits for since `waited` milliseconds does not get ready for half a minute: from the tenth second
+/// on the page says so with `words`, and at last it has a button for another one.
+fn is_late(talk: &mut Talk, waited: u32, words: Message) {
+    let words = I18nCatalog::new(Locale::EnUs).text(words);
+    let is_offered = |rt: &Runtime<WindowShell>| element(rt, RESTART_ENGINE).is_some();
+    talk.passes(9_000 - waited);
+    assert!(!shows(&talk.rt, words) && !is_offered(&talk.rt), "{:?}", drawn(&talk.rt));
+    talk.passes(1_000);
+    until(&mut talk.rt, "that it is late", |rt| shows(rt, words));
+    talk.passes(19_000);
+    assert!(shows(&talk.rt, words) && !is_offered(&talk.rt), "it may still come");
+    talk.passes(1_000);
+    until(&mut talk.rt, "the way to another one", is_offered);
+}
+
+/// The engine that is to take the place of a lost one does not get ready, nor does the next. The user has another one
+/// started from the composer each time, and the chat goes on where it was.
+#[test]
+fn an_engine_that_does_not_get_ready_makes_room_for_another_with_a_press_in_the_chat() {
+    let mut talk = Talk::begun("stuck-again");
+    let starts = talk.world.engine.start_count();
+    talk.world.engine.state().stuck = true;
+    talk.world.engine.crash();
+    refresh(&mut talk.rt);
+    // The time is counted from the loss, and the next start is a second later.
+    talk.passes(1_000);
+    until(&mut talk.rt, "the start", |_| talk.world.engine.state().stuck_starts == 1);
+    is_late(&mut talk, 1_000, Message::ComposerEngineRestarting);
+    press(&mut talk.rt, RESTART_ENGINE);
+    until(&mut talk.rt, "the next start", |_| talk.world.engine.state().stuck_starts == 2);
+    assert_eq!(talk.world.engine.state().given_up, 1);
+    is_late(&mut talk, 0, Message::ComposerEngineRestarting);
+    talk.world.engine.state().stuck = false;
+    press(&mut talk.rt, RESTART_ENGINE);
+    talk.is_named();
+    assert_eq!((talk.world.engine.state().given_up, talk.world.engine.start_count()), (2, starts + 1));
+    assert!(element(&talk.rt, RESTART_ENGINE).is_none());
+    talk.goes_on();
+    talk.quits();
+}
+
+/// The first engine that is asked for does not get ready, and a message waits for it: it goes out with the one the user
+/// has take its place, once.
+#[test]
+fn a_message_that_waits_for_an_engine_that_does_not_get_ready_goes_out_with_the_next() {
+    let mut talk = Talk::begun("stuck-first");
+    talk.world.engine.end_turn(&talk.session);
+    until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    until(&mut talk.rt, "the last answer", |rt| host_of(rt).pending_background_jobs() == 0);
+    talk.passes(11 * 60_000);
+    poll_until(&talk.host, "the end of the engine nobody uses", |host| {
+        host.resource_states(ResourceKind::Engine).iter().all(|state| *state == RuntimeState::Dormant)
+    });
+    talk.world.engine.state().stuck = true;
+    fill(&mut talk.rt, COMPOSER, "go on");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "the start", |rt| talk.world.engine.state().stuck_starts == 1 && node(rt, HELD).is_some());
+    is_late(&mut talk, 0, Message::ComposerEngineSilent);
+    assert!(shows(&talk.rt, I18nCatalog::new(Locale::EnUs).text(Message::ConversationHeldUntilReady)));
+    talk.world.engine.state().stuck = false;
+    press(&mut talk.rt, RESTART_ENGINE);
+    until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of("go on") == 1);
+    until(&mut talk.rt, "its turn", |rt| node(rt, STOP).is_some() && node(rt, HELD).is_none());
+    talk.waits(60);
+    assert_eq!((talk.world.engine.prompts_of("go on"), talk.world.engine.state().given_up), (1, 1));
+    assert!(element(&talk.rt, WINDOW_ERROR_KEY).is_none());
     talk.quits();
 }
 

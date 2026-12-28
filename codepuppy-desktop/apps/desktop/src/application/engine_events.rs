@@ -8,7 +8,9 @@
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolAuthority, ToolOrigin};
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
+use codepuppy_engine::life::{Delay, ToldDelay};
 use codepuppy_engine::{
     ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, SessionLine,
 };
@@ -122,6 +124,8 @@ pub(super) struct EngineNews {
     lost: Option<EngineGeneration>,
     /// The pages say that no engine comes any more by itself.
     stays_down: bool,
+    /// What they say of one that is late.
+    late: ToldDelay,
     /// The list of the projects and chats, and whether the last try to read it failed.
     chats: Due<()>,
     chats_failed: bool,
@@ -277,6 +281,11 @@ impl ServerScope {
     /// for one.
     pub(super) fn is_out_of_reach(&self, session: &SessionId) -> bool {
         self.stays_down() && self.news.left_open.contains(session) && !self.is_asked_for(session)
+    }
+
+    /// How long the engine has been waited for already, and since when, once that is too long.
+    pub(super) const fn late(&self) -> Option<(Delay, UtcTimestamp)> {
+        self.news.late.told()
     }
 
     /// No engine said yet what `chat` is at.
@@ -511,7 +520,9 @@ impl HostCore {
         }
         engine.bring_back(!self.data_clear.is_running());
         let stays_down = engine.stays_down();
-        if std::mem::replace(&mut self.server.news.stays_down, stays_down) != stays_down {
+        let is_told = std::mem::replace(&mut self.server.news.stays_down, stays_down) == stays_down;
+        let (now, time_of_day) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
+        if self.server.news.late.follow(engine.delay(), now, time_of_day) || !is_told {
             self.kernel.redraw();
         }
     }

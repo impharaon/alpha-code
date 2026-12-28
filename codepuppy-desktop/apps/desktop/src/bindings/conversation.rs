@@ -14,6 +14,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, PromptDelivery,
 };
+use codepuppy_engine::life::Delay;
 use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
 use codepuppy_models::service::CatalogFacts;
 use codepuppy_models::{ListFailure, ModelChoice, Payer, PlatformAccess, Snapshot as ModelsSnapshot};
@@ -43,10 +44,11 @@ use feature_account::{Loaded, OverviewView};
 use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ContextDetailView,
     ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView, ElicitationOptionView,
-    ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView, ModelListView, ModelRowView,
-    ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView, ProviderView, PurseView,
-    QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView,
-    TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps, WaitsFor,
+    ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView, LateEngine, ModelListView,
+    ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView, ProviderView,
+    PurseView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
+    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
+    ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -483,6 +485,11 @@ fn agent_view(id: &str) -> AgentView {
         None if id == PLAN_AGENT => AgentView::Plan,
         None => AgentView::Named(id.to_owned()),
     }
+}
+
+/// The engine that is late, and since when.
+pub const fn late_engine((delay, since): (Delay, UtcTimestamp)) -> LateEngine {
+    LateEngine { since: since.epoch_millis(), is_another: delay.is_another, is_stuck: delay.is_stuck }
 }
 
 /// The time of day `at` where the user is, `ahead` minutes east of Greenwich.

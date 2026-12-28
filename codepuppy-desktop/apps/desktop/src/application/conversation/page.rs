@@ -80,6 +80,7 @@ impl HostCore {
         let mut props = self.conversation_props_with(window, state, models);
         props.locale = state.summary.locale;
         props.unconfigured = self.settings.configuration_fault(&catalog);
+        props.late = self.server.late().map(conversation_binding::late_engine);
         let chat = self.draft_key(window).and_then(|key| self.conversation.chat_of(key));
         props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
@@ -149,6 +150,7 @@ impl DesktopHost {
                 Ok(())
             }
             PageAction::OpenConfiguration => self.core.borrow_mut().open_configuration(window),
+            PageAction::RestartEngine => self.core.borrow_mut().restart_engine(window),
             PageAction::ToggleModels => {
                 // The list opens with all of them, and with what there is now to pay them from.
                 self.picker_action(window, PickerAction::SetSearchQuery(String::new()))?;

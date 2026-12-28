@@ -512,6 +512,24 @@ fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
     changes.map(|change| (change.path, change.kind, change.additions.unwrap(), change.deletions)).collect()
 }
 
+/// The contracts carry no path that is not UTF-8. That one is left out, and those after it are listed as they are.
+#[test]
+fn a_path_that_is_no_text_leaves_the_other_changes_as_they_are() {
+    let (_scratch, git) = repository("no-text", &[("a.txt", "a\n"), ("b.txt", "b\n"), ("z.txt", "z\n")]);
+    let blob = String::from_utf8(git.run(&["rev-parse", ":a.txt"], GIT_READ_TIMEOUT).unwrap().1).unwrap();
+    // No file of that name can lie in a folder of a Mac; the index has one from another computer.
+    let entry = [format!("100644 {}\ta", blob.trim()).as_bytes(), b"\xff.txt\0"].concat();
+    let mut index = std::process::Command::new("git");
+    let index = index.args(["update-index", "--add", "-z", "--index-info"]).current_dir(git.root.as_str());
+    let mut index = index.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut index.stdin.take().unwrap(), &entry).unwrap();
+    assert!(index.wait().unwrap().success());
+    std::fs::write(Path::new(git.root.as_str()).join("b.txt"), "2\n").unwrap();
+    std::fs::remove_file(Path::new(git.root.as_str()).join("z.txt")).unwrap();
+    let changed = [("b.txt", GitChangeKind::Modified, 1, 1), ("z.txt", GitChangeKind::Deleted, 0, 1)];
+    assert_eq!(listed(&git), changed.map(|(path, kind, added, deleted)| (path.to_owned(), kind, added, deleted)));
+}
+
 #[test]
 fn changes_are_listed_shown_staged_and_reverted_one_file_at_a_time() {
     use GitChangeKind::{Added, Deleted, Modified};

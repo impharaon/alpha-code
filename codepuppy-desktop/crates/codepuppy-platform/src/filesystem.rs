@@ -621,7 +621,7 @@ impl WorkspaceGit {
         }
         let listed = self.read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         let mut budget = NEW_FILE_BYTES;
-        for path in records(&listed).map(str::to_owned) {
+        for path in records(&listed).flatten().map(str::to_owned) {
             // A folder with a repository of its own is listed with a trailing separator.
             if path.ends_with('/') {
                 continue;
@@ -1298,12 +1298,9 @@ fn installed_git() -> Option<PathBuf> {
         .find(|git| git.is_file())
 }
 
-/// The records of a `-z` listing; one that is not UTF-8 names no path the contracts can carry.
-fn records(printed: &[u8]) -> impl Iterator<Item = &str> {
-    printed
-        .split(|byte| *byte == 0)
-        .filter_map(|record| std::str::from_utf8(record).ok())
-        .filter(|text| !text.is_empty())
+/// The records of a `-z` listing. `None` for one that is not UTF-8: it names no path the contracts can carry.
+fn records(printed: &[u8]) -> impl Iterator<Item = Option<&str>> {
+    printed.split(|byte| *byte == 0).filter(|record| !record.is_empty()).map(|record| std::str::from_utf8(record).ok())
 }
 
 /// The files of `git diff --raw -z --no-renames`: `:mode mode id id STATUS`, then the path, for each.
@@ -1312,6 +1309,7 @@ fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
     let mut records = records(printed);
     while let Some(raw) = records.next() {
         let Some(path) = records.next() else { break };
+        let (Some(raw), Some(path)) = (raw, path) else { continue };
         let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
             Some('A') => GitChangeKind::Added,
             Some('D') => GitChangeKind::Deleted,
@@ -1327,7 +1325,7 @@ fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
 /// Enters what `git diff --numstat -z --no-renames` says about the files in `found`: `added TAB deleted TAB path`
 /// for each, with `-` for bytes that are no text.
 fn count_lines(found: &mut BTreeMap<String, GitChange>, printed: &[u8]) {
-    for record in records(printed) {
+    for record in records(printed).flatten() {
         let mut fields = record.splitn(3, '\t');
         let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
         let (additions, deletions) = (count(), count());

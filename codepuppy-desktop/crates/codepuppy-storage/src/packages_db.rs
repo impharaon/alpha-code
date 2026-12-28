@@ -40,6 +40,7 @@ use codepuppy_extensions::receiver::goes_to_the_same;
 use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, StoredQuarantine, decide_left_over_tx};
 use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
 use codepuppy_extensions::supervisor::Trip;
+use codepuppy_settings::storage::KeptContent;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -591,6 +592,12 @@ fn remove_tree(path: &Path, cleanup: &mut Cleanup) {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(_) => cleanup.deferred.push(path.to_path_buf()),
     }
+}
+
+/// Whether a change is under way that no row says anything of yet.
+fn is_prepared(connection: &Connection) -> Result<bool, PackagesDbError> {
+    let asked = "SELECT EXISTS (SELECT 1 FROM tx_log WHERE state = 'prepared')";
+    Ok(connection.query_row(asked, [], |row| row.get(0))?)
 }
 
 /// Entries of `dir` (absent reads as empty).
@@ -1243,22 +1250,24 @@ impl PackagesDb {
         Ok(found)
     }
 
-    /// Removes staging directories of no live transaction, and content trees and credentials no committed row
-    /// references. Skipped while any transaction is prepared, because its staged content is not yet
-    /// referenced by a committed row.
-    fn collect_garbage(&self) -> Result<Cleanup, PackagesDbError> {
+    /// What lies here of packages; `None` while a change is prepared, whose content no row names yet.
+    pub fn kept_content(&self) -> Result<Option<KeptContent>, PackagesDbError> {
         let connection = self.lock();
-        let prepared: bool =
-            connection
-                .query_row("SELECT EXISTS (SELECT 1 FROM tx_log WHERE state = 'prepared')", [], |row| row.get(0))?;
-        let mut cleanup = Cleanup::default();
-        if prepared {
-            return Ok(cleanup);
+        if is_prepared(&connection)? {
+            return Ok(None);
         }
-        let live_staging: Vec<String> = connection
-            .prepare("SELECT staging_dir FROM tx_log WHERE state = 'committed' AND staging_dir IS NOT NULL")?
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
+        let (all, unneeded) = self.content(&connection)?;
+        Ok(Some(KeptContent { all, unneeded: unneeded.len() }))
+    }
+
+    /// Removes what no package needs any more, and says what is left.
+    pub fn free_content(&self) -> Result<Option<KeptContent>, PackagesDbError> {
+        self.collect_garbage()?;
+        self.kept_content()
+    }
+
+    /// How many content trees there are, and those no committed row references.
+    fn content(&self, connection: &Connection) -> Result<(usize, Vec<PathBuf>), PackagesDbError> {
         let live_content: Vec<String> = connection
             .prepare(
                 "SELECT content_digest FROM packages WHERE content_digest IS NOT NULL
@@ -1270,19 +1279,39 @@ impl PackagesDb {
             .iter()
             .map(|digest| parse_digest(digest).map(|digest| digest.to_hex()))
             .collect::<Result<_, _>>()?;
+        let (mut all, mut unneeded) = (0, Vec::new());
+        for root in [&self.packages, &self.runtime] {
+            for entry in entries(root)? {
+                all += 1;
+                let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                if !live_hex.iter().any(|hex| hex == name) {
+                    unneeded.push(entry);
+                }
+            }
+        }
+        Ok((all, unneeded))
+    }
+
+    /// Removes staging directories of no live transaction, and content trees and credentials no committed row
+    /// references. Skipped while any transaction is prepared, because its staged content is not yet
+    /// referenced by a committed row.
+    fn collect_garbage(&self) -> Result<Cleanup, PackagesDbError> {
+        let connection = self.lock();
+        let mut cleanup = Cleanup::default();
+        if is_prepared(&connection)? {
+            return Ok(cleanup);
+        }
+        let live_staging: Vec<String> = connection
+            .prepare("SELECT staging_dir FROM tx_log WHERE state = 'committed' AND staging_dir IS NOT NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let (_, unneeded) = self.content(&connection)?;
         for entry in entries(&self.staging)? {
             if !live_staging.iter().any(|dir| Path::new(dir) == entry) {
                 remove_tree(&entry, &mut cleanup);
             }
         }
-        for root in [&self.packages, &self.runtime] {
-            for entry in entries(root)? {
-                let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-                if !live_hex.iter().any(|hex| hex == name) {
-                    remove_tree(&entry, &mut cleanup);
-                }
-            }
-        }
+        unneeded.iter().for_each(|entry| remove_tree(entry, &mut cleanup));
         let live_secrets: Vec<String> = connection
             .prepare("SELECT credential_path FROM package_secrets")?
             .query_map([], |row| row.get(0))?

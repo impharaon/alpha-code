@@ -94,6 +94,7 @@ pub enum SchedulePollStep {
 pub struct ScheduleCadence {
     pub under_way: bool,
     pub followed: Option<MonotonicInstant>,
+    followed_account: Option<Option<AccountId>>,
     pub failed: Option<MonotonicInstant>,
     pub asking_cloud: bool,
     pub asked_cloud: Option<MonotonicInstant>,
@@ -143,6 +144,10 @@ impl ScheduleCadence {
             self.under_way = true;
             return Some(SchedulePollStep::ReadZone);
         };
+        if facts.account_known && self.followed_account.as_ref() != Some(&facts.account) {
+            self.followed = None;
+            self.followed_account = Some(facts.account.clone());
+        }
         let looks_again = cadence_rested(now, self.followed, SCHEDULE_FOLLOW_EVERY);
         let zone_rested = cadence_rested(now, self.zone_read, ZONE_REFRESH_EVERY);
         let candidates =
@@ -582,9 +587,30 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// Single domain rule deciding whether a run belonging to `claimed_by` may be started, steered and paid
+    /// under `account` (once `account_known` is true).
+    pub fn check_account(
+        claimed_by: Option<&AccountId>,
+        account: Option<&AccountId>,
+        account_known: bool,
+    ) -> Result<(), StartVerdict> {
+        if !account_known {
+            Err(StartVerdict::AwaitAccount)
+        } else if claimed_by != account {
+            Err(StartVerdict::Wait(RunWaitReason::ForAccount(claimed_by.cloned())))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether this run belongs to the currently active account (`None` when signed out).
     pub fn is_of_account(&self, current: Option<&AccountId>) -> bool {
-        self.account.as_ref() == current
+        Self::check_account(self.account.as_ref(), current, true).is_ok()
+    }
+
+    /// Whether this run may be started, steered and paid under `facts`.
+    pub fn may_run_under(&self, facts: &StartFacts) -> bool {
+        Self::check_account(self.account.as_ref(), facts.account.as_ref(), facts.account_known).is_ok()
     }
 
     /// Whether this run belongs to an earlier wall clock before a setback beyond [`SETBACK_RELEASE_GRACE_MS`].
@@ -978,15 +1004,24 @@ impl AutomationService {
         if !by_hand && (self.is_effectively_paused_for(effective_account) || !entry.task.enabled) {
             return StartVerdict::Refused;
         }
-        if !by_hand && !facts.account_known {
-            return StartVerdict::AwaitAccount;
+        match claimant {
+            Some((claimed_by, _)) => {
+                if let Err(wait) =
+                    RunRecord::check_account(claimed_by.as_ref(), facts.account.as_ref(), facts.account_known)
+                {
+                    return wait;
+                }
+            }
+            None if !by_hand => {
+                if let Err(wait) =
+                    RunRecord::check_account(facts.account.as_ref(), facts.account.as_ref(), facts.account_known)
+                {
+                    return wait;
+                }
+            }
+            None => {}
         }
-        if let Some((claimed_by, _)) = claimant
-            && claimed_by.as_ref() != facts.account.as_ref()
-        {
-            return StartVerdict::Wait(RunWaitReason::ForAccount(claimed_by.clone()));
-        }
-        if self.is_taken_at(now, monotonic) {
+        if self.is_taken_at(now, monotonic, facts.account.as_ref(), facts.account_known) {
             return StartVerdict::Wait(RunWaitReason::BehindAnotherRun);
         }
         let needs_balance = !by_hand
@@ -1023,8 +1058,10 @@ impl AutomationService {
         if !run.phase.is_waiting() {
             return None;
         }
-        if !run.is_of_account(facts.account.as_ref()) {
-            return Some(RunWaitReason::ForAccount(run.account.clone()));
+        if let Err(StartVerdict::Wait(reason)) =
+            RunRecord::check_account(run.account.as_ref(), facts.account.as_ref(), true)
+        {
+            return Some(reason);
         }
         let ahead_in_queue = self
             .document
@@ -1068,12 +1105,13 @@ impl AutomationService {
         facts: &StartFacts,
     ) -> Option<ScheduleDecision> {
         let due = self.due_at_for(clock, zone, facts.account.as_ref());
+        let has_unfinished = self.has_unfinished_for(facts.account.as_ref(), facts.account_known);
         let need = match due {
             DueWork::Start => ScheduleDecision::Start,
             DueWork::Waits if looks_again => ScheduleDecision::Start,
-            DueWork::Passed if self.has_unfinished() => ScheduleDecision::LookUp,
+            DueWork::Passed if has_unfinished => ScheduleDecision::LookUp,
             DueWork::Passed => ScheduleDecision::Ledger,
-            DueWork::Nothing if looks_again && self.has_unfinished() => ScheduleDecision::LookUp,
+            DueWork::Nothing if looks_again && has_unfinished => ScheduleDecision::LookUp,
             DueWork::Nothing if self.goes_by_the_wall() && zone_rested => ScheduleDecision::Zone,
             DueWork::Waits | DueWork::Nothing => return None,
         };
@@ -1245,15 +1283,26 @@ impl AutomationService {
         unreachable!("u32 occurrence space exhausted")
     }
 
-    /// Whether any sent run is at work, so the next one has to wait: it is to find what that one leaves. One
-    /// whose turn is over and that only waits for the cloud is waited for as long as its task lets a run work
-    /// (timed monotonically so wall-clock setbacks cannot extend the wait), and not at all once nobody wants it any more.
-    fn is_taken(&self, clock: &dyn ClockPort) -> bool {
-        self.is_taken_at(clock.now_utc(), clock.monotonic())
+    /// Whether any sent run occupies the engine for `account`, so the next one has to wait: it is to find what
+    /// that one leaves. A `Staged` run belonging to another account sits frozen in the inbox without running a
+    /// turn and does not block `account`. One whose turn is over and that only waits for the cloud is waited for
+    /// as long as its task lets a run work (timed monotonically so wall-clock setbacks cannot extend the wait),
+    /// and not at all once nobody wants it any more.
+    fn is_taken_for(&self, clock: &dyn ClockPort, account: Option<&AccountId>, account_known: bool) -> bool {
+        self.is_taken_at(clock.now_utc(), clock.monotonic(), account, account_known)
     }
 
-    fn is_taken_at(&self, now: UtcTimestamp, monotonic: MonotonicInstant) -> bool {
+    fn is_taken_at(
+        &self,
+        now: UtcTimestamp,
+        monotonic: MonotonicInstant,
+        account: Option<&AccountId>,
+        account_known: bool,
+    ) -> bool {
         self.document.runs.iter().filter(|run| run.phase.is_sent()).any(|run| {
+            if run.phase == RunPhase::Staged && !self.is_unwanted(run) && account_known && !run.is_of_account(account) {
+                return false;
+            }
             let is_at_work = !run.waits_for_cloud(&BTreeSet::new(), true) || self.at_work.contains_key(&run.run_id);
             let limit_ms = self.options(&run.automation).limit().as_millis();
             let wall_ms = u128::try_from(now.epoch_millis().saturating_sub(run.started_at.epoch_millis())).unwrap_or(0);
@@ -1269,6 +1318,18 @@ impl AutomationService {
     /// Whether a run that was sent has not ended.
     pub fn has_unfinished(&self) -> bool {
         self.document.runs.iter().any(|run| run.phase.is_sent())
+    }
+
+    /// Whether a sent run needs following under `account`: running/pending-stage/unwanted runs, plus `Staged`
+    /// runs belonging to `account` (or before `account_known`). Another account's frozen `Staged` run rests.
+    pub fn has_unfinished_for(&self, account: Option<&AccountId>, account_known: bool) -> bool {
+        self.document.runs.iter().any(|run| {
+            run.phase.is_sent()
+                && (self.is_unwanted(run)
+                    || run.phase != RunPhase::Staged
+                    || !account_known
+                    || run.is_of_account(account))
+        })
     }
 
     /// The cloud jobs unfinished runs wait for.
@@ -1295,7 +1356,7 @@ impl AutomationService {
     /// an engine start under `account`; slots that will be refused (`Duplicate` or unsandboxed) never ask for an engine.
     pub fn due_at_for(&self, clock: &dyn ClockPort, zone: &LocalZone, account: Option<&AccountId>) -> DueWork {
         let now = clock.now_utc();
-        let is_taken = self.is_taken(clock);
+        let is_taken = self.is_taken_for(clock, account, true);
         let mut due = match self.next_waiting_to_start(account).map(|run| &run.phase) {
             Some(RunPhase::Queued) if !is_taken => return DueWork::Start,
             Some(_) => DueWork::Waits,
@@ -1845,8 +1906,11 @@ impl AutomationService {
     /// Starts the run of the current account that waits longest once [`Self::may_start`] permits it (I-46).
     /// Waiting runs claimed by any other account stay frozen with their original `run_id`.
     fn start_waiting(&mut self, report: &mut TickReport, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        while !self.is_taken(ctx.clock) {
+        loop {
             let facts = ctx.unattended.start_facts();
+            if self.is_taken_for(ctx.clock, facts.account.as_ref(), facts.account_known) {
+                break;
+            }
             let Some(candidate) = self.next_waiting_to_start(facts.account.as_ref()).cloned() else {
                 break;
             };
@@ -1940,7 +2004,7 @@ impl AutomationService {
         unattended.push(UnattendedRun { staged: run.staged.clone(), workspace_directory: workspace_directory.clone() });
         let Some(engine) = ctx.unattended.confirm(&unattended) else {
             self.tell_unattended(ctx);
-            if ctx.unattended.current_account() != run.account {
+            if !run.may_run_under(&ctx.unattended.start_facts()) {
                 (run.phase, run.updated_at) = (RunPhase::Queued, ctx.clock.now_utc());
                 self.record(run, ctx)?;
                 return Ok(self.phase_of(&run_id));
@@ -1997,6 +2061,9 @@ impl AutomationService {
         let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
         if run.phase != RunPhase::Staged {
             return Err(DomainError::InvalidState);
+        }
+        if !self.is_unwanted(run) && !run.may_run_under(&ctx.unattended.start_facts()) {
+            return Ok(RunPhase::Staged);
         }
         let staged = run.staged.clone();
         if self.look_up(run_id, &staged, &BTreeSet::new(), ctx) == Standing::Queued {
@@ -2092,7 +2159,11 @@ impl AutomationService {
         let unwanted = self.unfinished_unwanted();
         looked_up.retain(|(run, _)| !unwanted.contains(&run.run_id));
         self.stop_overlong(&mut looked_up, ctx);
-        if !looked_up.iter().any(|(_, standing)| *standing == Standing::Queued) {
+        let facts = ctx.unattended.start_facts();
+        let may_steer_any = looked_up
+            .iter()
+            .any(|(run, standing)| *standing == Standing::Queued && self.may_steer_run(&run.run_id, &facts).is_some());
+        if !may_steer_any {
             self.tell_unattended(ctx);
         } else if ctx.unattended.confirm(&self.unattended()).is_some() {
             for (run, _) in looked_up.iter_mut().filter(|(_, standing)| *standing == Standing::Queued) {
@@ -2361,18 +2432,27 @@ impl AutomationService {
         self.run(run_id).map_or(RunPhase::PendingStage, |run| run.phase.clone())
     }
 
+    fn may_steer_run(&self, run_id: &AutomationRunId, facts: &StartFacts) -> Option<StagedPromptRef> {
+        self.run(run_id).filter(|run| !self.is_unwanted(run) && run.may_run_under(facts)).map(|run| run.staged.clone())
+    }
+
     /// Switches the staged item to `steer` and reads where it stands. The switch's receipt
     /// does not count: an item still queued is switched once more and probed again, and the run
     /// records what the latest probe shows, so a switch that took is Running at once. On an engine that
-    /// does not know the run as unattended nothing is switched, and the run stays staged; that is as
-    /// true of one that took the place of the first between the two switches.
+    /// does not know the run as unattended, or under another account than the one the run belongs to,
+    /// nothing is switched and the run stays staged; that is as true of an engine or account change
+    /// between the two switches.
     fn steer(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) {
-        let wanted = self.run(run_id).filter(|run| !self.is_unwanted(run));
-        let Some(staged) = wanted.map(|run| run.staged.clone()) else { return };
+        let Some(staged) = self.may_steer_run(run_id, &ctx.unattended.start_facts()) else { return };
         let Some(engine) = ctx.unattended.confirm(&self.unattended()) else { return };
+        if self.may_steer_run(run_id, &ctx.unattended.start_facts()).is_none() {
+            return;
+        }
         let _ = engine.steer(&staged);
         let mut probe = ctx.engine.probe(&staged);
-        if probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue }) {
+        if probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue })
+            && self.may_steer_run(run_id, &ctx.unattended.start_facts()).is_some()
+        {
             let _ = engine.steer(&staged);
             probe = ctx.engine.probe(&staged);
         }
@@ -2431,6 +2511,9 @@ impl AutomationService {
         }
         let next = match (probe, &run.phase) {
             (StagedProbe::Unreachable { .. }, _) => return,
+            (StagedProbe::Absent, RunPhase::Staged | RunPhase::PendingStage) if !is_own_account && !is_unwanted => {
+                return;
+            }
             (StagedProbe::Absent, RunPhase::PendingStage) => RunPhase::Failed { reason: RunFailureReason::NotAdmitted },
             (StagedProbe::Absent, _) => RunPhase::Failed { reason: RunFailureReason::Interrupted },
             (StagedProbe::Pending { delivery: PromptDelivery::Queue }, _) => RunPhase::Staged,

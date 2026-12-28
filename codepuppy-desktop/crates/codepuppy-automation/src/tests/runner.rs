@@ -2344,3 +2344,67 @@ fn plan_1_waiting_time_belongs_to_waiting_run_identity_not_cadence() {
     );
     cadence.end_turn();
 }
+
+#[test]
+fn guard_2_staged_waiting_and_followed_run_executes_and_bills_only_owning_account() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_a1", CatchUpPolicy::SkipMissed));
+    service.upsert_task(hourly("auto_a2", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    let mut task_b = hourly("auto_b", CatchUpPolicy::SkipMissed);
+    task_b.enabled = false;
+    service.upsert_task(task_b, &harness.ctx()).unwrap();
+
+    // Under Account A: `auto_a1` stages `r_a` (`RunPhase::Staged`, unsteered, 0 executions) and `auto_a2` queues `w_a`.
+    harness.engine.end_before_next_steer(1);
+    let r_a_id = started(&service.begin(&slot("auto_a1", START), &harness.ctx()).unwrap()).0.clone();
+    let r_a_staged = service.run(&r_a_id).unwrap().staged.clone();
+    let w_a_id = started(&service.begin(&slot("auto_a2", START), &harness.ctx()).unwrap()).0.clone();
+    assert_eq!(
+        (&service.run(&r_a_id).unwrap().phase, &service.run(&w_a_id).unwrap().phase, harness.engine.execution_count(),),
+        (&RunPhase::Staged, &RunPhase::Queued, 0),
+    );
+
+    // Switch to Account B on a fresh engine before `r_a` is steered: neither `advance`, `follow`, nor `tick`
+    // may steer or start Account A's staged/waiting runs on Account B's engine, while Account B's own run can execute.
+    harness.engine.set_account(Some(acct_b));
+    harness.engine.restart();
+    let phase_after_b_advance = service.advance(&r_a_id, &harness.ctx()).unwrap();
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    service.tick(&harness.ctx()).unwrap();
+    let phase_after_b_follow = service.run(&r_a_id).unwrap().phase.clone();
+    let execs_for_a_under_b = harness.engine.execution_count();
+
+    let r_b_id = started(&service.run_now(&automation("auto_b"), &harness.ctx()).unwrap()).0.clone();
+    let b_ran_under_b = matches!(service.run(&r_b_id).unwrap().phase, RunPhase::Running { .. });
+    let r_b_staged = service.run(&r_b_id).unwrap().staged.clone();
+    harness.engine.finish(&r_b_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+
+    // Account A returns: `follow` steers `r_a` under Account A, and after `r_a` completes `tick` starts `w_a`.
+    harness.engine.set_account(Some(acct_a));
+    harness.engine.restart();
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    let r_a_ran_on_a_return = matches!(service.run(&r_a_id).unwrap().phase, RunPhase::Running { .. });
+    harness.engine.finish(&r_a_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    service.tick(&harness.ctx()).unwrap();
+    let w_a_ran_on_a_return = matches!(service.run(&w_a_id).unwrap().phase, RunPhase::Running { .. });
+
+    assert_eq!(
+        (
+            phase_after_b_advance,
+            phase_after_b_follow,
+            execs_for_a_under_b,
+            b_ran_under_b,
+            r_a_ran_on_a_return,
+            w_a_ran_on_a_return,
+        ),
+        (RunPhase::Staged, RunPhase::Staged, 0, true, true, true),
+    );
+}

@@ -994,7 +994,8 @@ impl AutomationView {
         let Ok(service) = &self.service else { return true };
         let Some(zone) = self.zone.as_ref() else { return false };
         let account = self.watch.watched().facts.account.clone();
-        !service.has_unfinished() && service.due_at_for(clock, zone, account.as_ref()) == DueWork::Nothing
+        !service.has_unfinished_for(account.as_ref(), true)
+            && service.due_at_for(clock, zone, account.as_ref()) == DueWork::Nothing
     }
 
     /// Whether a run that was sent has not ended.

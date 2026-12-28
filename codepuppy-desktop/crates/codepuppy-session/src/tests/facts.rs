@@ -13,8 +13,8 @@ use super::timeline::{generation, live, mid, pid};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
-    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TimelineEvent, TokenCount, TurnFacts,
-    TurnPhase,
+    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TextPart, TimelineEvent, TokenCount,
+    TurnFacts, TurnPhase,
 };
 use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
 use crate::tool_result;
@@ -356,14 +356,16 @@ fn that_the_user_stopped_it_outlives_what_is_read_later() {
     assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: true }));
 }
 
+/// The call by which the assistant writes `tasks` down.
+fn list(tasks: &[(&str, TaskState)]) -> PartPayload {
+    let result = Some(Box::new(tool_result::tasks(tasks.iter().copied())));
+    call(ToolOrigin::Builtin, ToolCallStatus::Completed, CallFacts { result, ..CallFacts::default() })
+}
+
 /// The rule of `todoDockVisible` of the released client: the last list counts, while the assistant is at work and has
 /// something left to do.
 #[test]
 fn the_tasks_at_hand_are_those_of_the_last_list_while_there_is_something_to_do() {
-    let list = |tasks: &[(&str, TaskState)]| {
-        let result = Some(Box::new(tool_result::tasks(tasks.iter().copied())));
-        call(ToolOrigin::Builtin, ToolCallStatus::Completed, CallFacts { result, ..CallFacts::default() })
-    };
     let says = |part: &str, payload| TimelineEvent::PartUpserted {
         message_id: mid("msg_b"),
         part_id: pid(part),
@@ -389,4 +391,66 @@ fn the_tasks_at_hand_are_those_of_the_last_list_while_there_is_something_to_do()
     assert_eq!(words(&resting), None, "nobody is at it");
     hear(&mut chat, 4, says("three", list(&[("a", TaskState::Done), ("c", TaskState::Dropped)])));
     assert_eq!(words(&chat), None, "it is through with them");
+}
+
+/// Every frame asks for them, so that must not cost more in a long chat: neither where no list was ever written, nor
+/// where the only one is far above.
+#[test]
+fn the_tasks_at_hand_are_known_without_a_walk_through_the_history() {
+    for count in [160, 1_600, 16_000] {
+        for first in [None, Some(list(&[("a", TaskState::Now)]))] {
+            let is_written = first.is_some();
+            let said = |number| {
+                let words = PartPayload::Text(TextPart { text: String::from("said") });
+                let payload = first.clone().filter(|_| number == 0).unwrap_or(words);
+                HistoryMessage {
+                    id: mid(&format!("msg_{number:06}")),
+                    role: MessageRole::Assistant,
+                    turn_id: None,
+                    facts: MessageFacts::default(),
+                    parts: vec![HistoryPart { id: pid(&format!("prt_{number:06}")), payload }],
+                }
+            };
+            let mut chat = timeline();
+            read(&mut chat, 1, (0..count).map(said).collect(), HistoryExecution::Running { turn_id: None });
+            let before = chat.visits();
+            assert_eq!(chat.tasks_at_hand().map(<[_]>::len), is_written.then_some(1));
+            assert!(chat.visits() - before <= 4, "{count} messages, {is_written}: {}", chat.visits() - before);
+        }
+    }
+}
+
+/// The last list is the one that stands last in the chat, whatever happens to it: an earlier one that is told again
+/// stays an earlier one, and one that is taken out gives way to the one before it.
+#[test]
+fn the_list_before_counts_again_once_the_last_one_is_taken_out() {
+    let words = |chat: &SessionTimeline| Some(chat.tasks_at_hand()?.first()?.words.clone());
+    let writes = |message: &str, part: &str, tasks: &str| TimelineEvent::PartUpserted {
+        message_id: mid(message),
+        part_id: pid(part),
+        part: list(&[(tasks, TaskState::Now)]),
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    for (seq, message, part, tasks) in
+        [(2, "msg_a", "one", "a"), (3, "msg_b", "two", "b"), (4, "msg_b", "three", "c"), (5, "msg_c", "four", "d")]
+    {
+        hear(&mut chat, seq, writes(message, part, tasks));
+        assert_eq!(words(&chat).as_deref(), Some(tasks));
+    }
+    hear(&mut chat, 6, writes("msg_a", "one", "a again"));
+    assert_eq!(words(&chat).as_deref(), Some("d"), "an earlier one was told again");
+    let mut cut = chat.clone();
+    hear(&mut cut, 7, TimelineEvent::HistoryCut { message_id: mid("msg_b") });
+    assert_eq!(words(&cut).as_deref(), Some("a again"));
+
+    hear(&mut chat, 7, TimelineEvent::MessageRemoved { message_id: mid("msg_c") });
+    assert_eq!(words(&chat).as_deref(), Some("c"));
+    hear(&mut chat, 8, TimelineEvent::PartRemoved { message_id: mid("msg_b"), part_id: pid("three") });
+    assert_eq!(words(&chat).as_deref(), Some("b"));
+    // The ones after a message that is taken out move up.
+    hear(&mut chat, 9, TimelineEvent::MessageRemoved { message_id: mid("msg_a") });
+    assert_eq!(words(&chat).as_deref(), Some("b"));
+    hear(&mut chat, 10, TimelineEvent::PartRemoved { message_id: mid("msg_b"), part_id: pid("two") });
+    assert_eq!(words(&chat), None);
 }

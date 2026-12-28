@@ -6,7 +6,7 @@ use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{FailureCause, PlannedTask, StepResult};
 
-use super::{MessageRole, PartContent, SessionTimeline};
+use super::{MessageRole, PartContent, SessionTimeline, TimelinePart};
 
 /// When something began and when it was over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,16 +141,17 @@ impl SessionTimeline {
     /// through with them: a list from before says nothing of a chat that rests (`todoDockVisible` of the released
     /// client).
     pub fn tasks_at_hand(&self) -> Option<&[PlannedTask]> {
-        let parts = self.messages().iter().rev().flat_map(|message| message.parts.iter().rev());
-        let lists = parts.filter_map(|part| match &part.content {
-            PartContent::ToolCall(call) => match call.display.facts.result.as_deref()? {
-                StepResult::Tasks(tasks) => Some(&**tasks),
-                _ => None,
-            },
-            _ => None,
-        });
-        let last = self.is_running().then_some(lists).and_then(|mut lists| lists.next());
+        let last = if self.is_running() { self.messages.last_tasks() } else { None };
         last.filter(|tasks| tasks.iter().any(|task| !task.state.is_over()))
+    }
+}
+
+/// The tasks the assistant wrote down with `part`.
+pub(super) fn tasks_of(part: &TimelinePart) -> Option<&[PlannedTask]> {
+    let PartContent::ToolCall(call) = &part.content else { return None };
+    match call.display.facts.result.as_deref()? {
+        StepResult::Tasks(tasks) => Some(tasks),
+        _ => None,
     }
 }
 

@@ -65,7 +65,7 @@ impl UserProxyDialer {
         if let Some(addresses) = &looked_at {
             let_through(FarEnd::of(addresses));
         }
-        let routes = self.routes.to(target, left());
+        let routes = self.routes.to(target, left()).map_err(|_| DialFailure::ProxyUnreachable)?;
         let mut failure = DialFailure::ProxyUnreachable;
         for (index, route) in routes.iter().enumerate() {
             let share = left() / u32::try_from(routes.len() - index).unwrap_or(u32::MAX);
@@ -517,6 +517,22 @@ mod tests {
         let own = EgressTarget { host: parse_host("127.0.0.1").unwrap(), port: own_port };
         assert!(dialer.dial(&own, DialScope::OwnLoopback, LONG).is_ok());
         assert!(proxy.asked.try_recv().is_err());
+    }
+
+    /// The system did not say at first which proxy is set up: nobody is connected past the one there may be.
+    #[test]
+    fn a_proxy_that_could_not_be_read_of_is_not_gone_around() {
+        let proxy = UserProxyServer::start(ProxyKind::Http, LET_THROUGH);
+        let (settings, asked) = (proxy.settings(), std::sync::atomic::AtomicUsize::new(0));
+        let third_time =
+            move || (asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2).then(|| settings.clone());
+        let dial = |routes, within| {
+            let dialer = UserProxyDialer { routes, direct: DirectDialer { names: Names::default() } };
+            dialer.dial(&target("git.invalid"), DialScope::Authorized, within)
+        };
+        let reached = dial(UserRoutes::played(third_time), LONG).map(|stream| carries(&stream));
+        let never = dial(UserRoutes::played(|| None), Duration::from_millis(200)).map(drop);
+        assert_eq!((reached, never), (Ok(true), Err(DialFailure::ProxyUnreachable)));
     }
 
     /// A name the user allowed is looked up where it always was: by the proxy, which may be the only one to know it.

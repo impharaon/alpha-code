@@ -728,7 +728,9 @@ impl KnownEngine {
     /// Tells the engine the proxy of the user as it is now, for the call that is about to leave the fence.
     fn tell_user_proxy(&self) {
         let Some((process, _)) = self.running.get() else { return };
-        let proxy = user_proxy().and_then(|proxy| EgressProxyEnv::new(proxy.url, proxy.bypass).ok());
+        // Not known now, it stays what the engine was told last.
+        let Ok(proxy) = user_proxy() else { return };
+        let proxy = proxy.and_then(|proxy| EgressProxyEnv::new(proxy.url, proxy.bypass).ok());
         process.notify(&HostNotice::EgressProxy(proxy.unwrap_or_default())).ok();
     }
 
@@ -2060,7 +2062,7 @@ impl ManagedEngineActivator {
                 installations: self.homebrew.iter().filter_map(|at| HomebrewInstallation::read(at)).collect(),
                 variables: of_the_engine,
                 own_variables: of_the_user,
-                user_proxy,
+                user_proxy: || user_proxy().unwrap_or_default(),
                 addons: Arc::new(move || launches.addon_runners()),
             });
             let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));

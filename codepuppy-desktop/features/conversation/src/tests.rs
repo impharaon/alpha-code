@@ -1434,7 +1434,7 @@ fn a_turn_that_is_over_lists_the_files_it_left() {
         shows(&rt, "本轮产出") && ["main.rs", "2 KB", "旧.md", "−12", "对比.docx"].iter().all(|text| shows(&rt, text))
     );
     assert_eq!([0, 1, 2].map(|at| label(&rt, &key(at))), ["打开 src/main.rs", "docs/旧.md", "打开 out/对比.docx"]);
-    assert_eq!(does(&mut rt, &props, &key(0)), Some(FeatureAction::OpenLink(text("src/main.rs"))));
+    assert_eq!(does(&mut rt, &props, &key(0)), Some(FeatureAction::OpenLink(text("./src/main.rs"))));
     assert_ne!(element(&rt, &key(1)).role, "button");
     let (foot, first) = (element(&rt, "conversation/turn-msg_1:foot"), element(&rt, &key(0)));
     assert!(foot.rect[1] < first.rect[1], "under the answer");
@@ -1462,7 +1462,7 @@ fn a_press_in_a_message_means_what_it_was_drawn_for() {
     let wants = [
         FeatureAction::EditMessage(message("msg_1")),
         FeatureAction::OpenLink(text("https://example.com/notes")),
-        FeatureAction::OpenLink(text("out/%E4%BC%9A%E8%AE%AE%E7%BA%AA%E8%A6%81.docx")),
+        FeatureAction::OpenLink(text("./out/会议纪要.docx")),
     ];
     assert_eq!(presses.map(|press| intent_action(&props, press)), wants.clone().map(Some));
 

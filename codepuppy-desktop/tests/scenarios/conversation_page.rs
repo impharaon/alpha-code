@@ -805,7 +805,7 @@ fn of_a_skill_and_a_command_of_one_name_the_picked_one_runs() {
     };
     pick(&mut rt, "Prints it");
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Print to PDF: Prints it"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/pdf Prints it"]);
     let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
     world.engine.end_turn(session.as_str());
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());

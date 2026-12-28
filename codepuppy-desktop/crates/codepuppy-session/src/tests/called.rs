@@ -7,9 +7,9 @@ use codepuppy_contracts::session::PromptAdmission;
 use super::timeline::{history, live, message, mid};
 use super::{dir, key, session};
 use crate::composer::{MadeKind, SentCommand};
-use crate::outgoing::OutgoingStep;
+use crate::outgoing::{OutgoingStep, QueuedProbe};
 use crate::prompt::PromptOrigin;
-use crate::service::{PromptReceipt, SessionService};
+use crate::service::{HeldBack, PromptReceipt, SessionService};
 use crate::timeline::{
     HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, SaidAs, TextPart,
     TimelineEvent,
@@ -139,6 +139,39 @@ fn a_chat_says_what_was_called_also_in_the_next_run() {
         let mut next = talk.restarted();
         next.reads("ses_1", vec![old(), made()]);
         assert_eq!(next.called("ses_1", "msg_made"), deploy, "its message came while nobody was there");
+    }
+}
+
+/// The application is gone between what a command did and its answer. The next run asks what became of it, and what is
+/// found of it says what was called, whether the chat is read before that or after it.
+#[test]
+fn a_command_whose_answer_nobody_heard_is_named_in_the_next_run() {
+    let made = || vec![user("msg_old", "hello", SaidAs::Words), user("msg_made", "Deploy: now", SaidAs::Words)];
+    for is_read_first in [true, false] {
+        let mut talk = Talk::new();
+        talk.reads("ses_1", made()[..1].to_vec());
+        let (id, look) = talk.goes("ses_1", "/deploy now", &["msg_old"]);
+        let on = EngineGeneration::new(1);
+        talk.sessions.end_outgoing_send(&id, Some(on), PromptReceipt::held_back(HeldBack::Command(look)), true);
+        talk.sessions.begin_outgoing_step(&OutgoingStep::Save { id: id.clone(), for_engine: Some(on) });
+        talk.sessions.settle_outgoing_save(&id, Some(on), true, 0);
+        talk.sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: on });
+
+        let mut next = talk.restarted();
+        if is_read_first {
+            next.reads("ses_1", made());
+        }
+        next.sessions.begin_outgoing_step(&OutgoingStep::Ask { id: id.clone(), engine: on, session: session("ses_1") });
+        next.sessions.settle_outgoing_ask(&id, on, QueuedProbe::Delivered, false, 0);
+        if !is_read_first {
+            next.reads("ses_1", made());
+        }
+        let deploy = command("deploy", "now", "/deploy now");
+        assert_eq!(next.called("ses_1", "msg_made"), deploy, "the chat is read first: {is_read_first}");
+        assert_eq!((next.called("ses_1", "msg_old"), next.sessions.snapshot().outgoing.len()), (None, 0));
+        let mut after = next.restarted();
+        after.reads("ses_1", made());
+        assert_eq!(after.called("ses_1", "msg_made"), deploy, "and in the run after that");
     }
 }
 

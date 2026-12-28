@@ -1485,7 +1485,16 @@ impl SessionService {
             }
             QueuedProbe::Delivered => {
                 rec.clear_backoff();
+                let ran = self.snapshot.commands.get_mut(id).map(|command| {
+                    command.said = Some(Box::new(PersistedOutgoing::from_record(rec)));
+                    command.chat.clone()
+                });
                 self.settle_outgoing_delivered(id);
+                if let Some(chat) = ran {
+                    self.snapshot.finds_what_was_called(&chat);
+                    self.snapshot.forgets_what_was_carried_out(&chat);
+                    self.snapshot.sync_outgoing_to_unsent();
+                }
             }
             QueuedProbe::StillQueued => {
                 let is_to_stay = rec.from_restart || !rec.is_in_draft();

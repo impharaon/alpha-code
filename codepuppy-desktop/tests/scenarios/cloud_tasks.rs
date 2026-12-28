@@ -20,11 +20,14 @@ mod wave2;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use codepuppy_contracts::entities::{EngineGeneration, SessionId};
+use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument};
+use codepuppy_engine::sidecar_wire::{
+    CloudCallCertainty, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudToolFailure,
+    JsonDocument,
+};
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
@@ -318,20 +321,9 @@ fn the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat() {
     start(&mut rt, START, Some(&world.folder.path));
     assert!(count(&rt, "1"), "{:?}", drawn(&rt));
 
-    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
-    let call = CloudCallContext {
-        directory: folder.display().to_string(),
-        session_id: String::from("ses_cloud"),
-        agent: String::from("build"),
-        call_id: String::from("call_1"),
-        message_id: String::from("msg_1"),
-    };
-    let input = JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap();
-    let asked = CloudCallRequest { call, tool: CloudCallTool::CloudDispatch, input };
-    let account_epoch = host.account_snapshot().unwrap().epoch;
-    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
-    let answered = host.sidecar_answers().answer(&engine, &SidecarInbound::CloudCall(asked));
-    assert!(matches!(answered, Some(HostReply::CloudCall(CloudCallReply::Succeeded { .. }))), "{answered:?}");
+    let review = CloudCallTool::CloudDispatch;
+    let answered = asks_the_cloud(&world, &host, "ses_cloud", "call_1", review, &json!({ "kind": "code-review" }));
+    assert!(matches!(answered, CloudCallReply::Succeeded { .. }), "{answered:?}");
     go(&mut rt, Surface::Automations);
     settled(&mut rt);
     assert!(count(&rt, "2"), "{:?}", drawn(&rt));
@@ -359,6 +351,32 @@ fn the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat() {
     assert!(element(&rt, ACTIVITY).is_none(), "{:?}", drawn(&rt));
 }
 
+/// The call `id` of the cloud's `tool` that an engine makes for the chat `session` in the folder of `world`.
+fn asks_the_cloud(
+    world: &World,
+    host: &DesktopHost,
+    session: &str,
+    id: &str,
+    tool: CloudCallTool,
+    input: &Value,
+) -> CloudCallReply {
+    let call = CloudCallContext {
+        directory: world.directory().as_str().to_owned(),
+        session_id: session.to_owned(),
+        agent: String::from("build"),
+        call_id: id.to_owned(),
+        message_id: format!("msg_{id}"),
+    };
+    let input = JsonDocument::from_json_text(&input.to_string()).unwrap();
+    // No engine that has ended: nobody waits for the calls of such a one.
+    let (generation, account_epoch) = (world.engine.next_generation(), host.account_snapshot().unwrap().epoch);
+    let engine = AskingEngine { generation, account_epoch, fence: None };
+    match host.sidecar_answers().answer(&engine, &SidecarInbound::CloudCall(CloudCallRequest { call, tool, input })) {
+        Some(HostReply::CloudCall(reply)) => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The model of the chat `session` calls the cloud for a picture, as the extension of the engine does, and the chat
 /// hears of the call. Returns what came of it, for [`has_drawn`].
 fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &str) -> CloudCallReply {
@@ -375,21 +393,7 @@ fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &st
         tell("session.tool.called", json!({ "input": input }));
         tell("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": of_the_cloud() } }));
     }
-    let call = CloudCallContext {
-        directory: world.directory().as_str().to_owned(),
-        session_id: session.to_owned(),
-        agent: String::from("build"),
-        call_id: id.to_owned(),
-        message_id: format!("msg_{id}"),
-    };
-    let input = JsonDocument::from_json_text(&input.to_string()).unwrap();
-    let asked = CloudCallRequest { call, tool: CloudCallTool::CloudImageGenerate, input };
-    let account_epoch = host.account_snapshot().unwrap().epoch;
-    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
-    match host.sidecar_answers().answer(&engine, &SidecarInbound::CloudCall(asked)) {
-        Some(HostReply::CloudCall(reply)) => reply,
-        other => panic!("{other:?}"),
-    }
+    asks_the_cloud(world, host, session, id, CloudCallTool::CloudImageGenerate, &input)
 }
 
 /// Whose the engine says the tool for pictures is.
@@ -405,22 +409,33 @@ fn of_the_cloud() -> Value {
     })
 }
 
-/// The call `id` of [`draws`] ends with `reply`, and the turn with it.
-fn has_drawn(world: &World, session: &str, id: &str, reply: &CloudCallReply) {
-    let mut data = json!({ "sessionID": session, "assistantMessageID": format!("msg_{id}"), "id": id });
-    data["metadata"] = json!({ "codepuppyDisplay": of_the_cloud() });
-    let kind = match reply {
+/// The call `id` of [`draws`] for `prompt` ends with `reply`, and the turn with it. The engine keeps it in its history.
+fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &CloudCallReply) {
+    let metadata = json!({ "codepuppyDisplay": of_the_cloud() });
+    let mut end = json!({ "metadata": metadata });
+    let (kind, status) = match reply {
         CloudCallReply::Succeeded { output, .. } => {
-            data["content"] = json!([{ "type": "text", "text": output.to_json_text() }]);
-            "session.tool.success"
+            end["content"] = json!([{ "type": "text", "text": output.to_json_text() }]);
+            ("session.tool.success", "completed")
         }
         CloudCallReply::Failed { failure, .. } => {
-            data["metadata"]["codepuppyCloudFailure"] = serde_json::to_value(failure).unwrap();
-            data["error"] = json!({ "type": "unknown", "message": "the cloud call failed" });
-            "session.tool.failed"
+            end["metadata"]["codepuppyCloudFailure"] = serde_json::to_value(failure).unwrap();
+            end["error"] = json!({ "type": "unknown", "message": "the cloud call failed" });
+            ("session.tool.failed", "error")
         }
     };
-    world.engine.state().publish(kind, &data, session);
+    let (mut state, mut data) = (end.clone(), end);
+    (state["status"], state["input"]) = (json!(status), json!({ "prompt": prompt }));
+    let call = json!({
+        "type": "tool", "id": id, "name": "cloud_image_generate", "state": state, "time": { "created": NOW, "ran": NOW },
+    });
+    let message =
+        json!({ "id": format!("msg_{id}"), "type": "assistant", "time": { "created": NOW }, "content": [call] });
+    (data["sessionID"], data["assistantMessageID"], data["id"]) = (json!(session), message["id"].clone(), json!(id));
+    let mut engine = world.engine.state();
+    engine.chats.get_mut(session).unwrap().messages.push(message);
+    engine.publish(kind, &data, session);
+    drop(engine);
     world.engine.end_turn(session);
 }
 
@@ -452,9 +467,10 @@ fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying
     put('a');
     let session = send(&world, &mut rt, "draw a cat");
     let reply = draws(&world, &host, &session, "call_1", "a cat in the rain");
+    assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
     until(&mut rt, "that it is made", |rt| tells(rt, Message::PictureMaking));
     assert!(reads(&rt, "a cat in the rain") && element(&rt, &card("call_1", ":view")).is_none(), "{:?}", drawn(&rt));
-    has_drawn(&world, &session, "call_1", &reply);
+    has_drawn(&world, &session, ("call_1", "a cat in the rain"), &reply);
     until(&mut rt, "the picture", |rt| element(rt, &card("call_1", ":picture")).is_some());
     assert!(reads(&rt, "1024 × 512") && !tells(&rt, Message::PictureMaking), "{:?}", drawn(&rt));
     press(&mut rt, &card("call_1", ":open"));
@@ -477,8 +493,9 @@ fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying
     world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
     let session = send(&world, &mut rt, "draw a dog");
     let reply = draws(&world, &host, &session, "call_2", "a dog in the snow");
-    assert!(matches!(reply, CloudCallReply::Failed { .. }), "{reply:?}");
-    has_drawn(&world, &session, "call_2", &reply);
+    let is_kept = |failure: &CloudToolFailure| failure.certainty == Some(CloudCallCertainty::ChargedUnsaved);
+    assert!(matches!(&reply, CloudCallReply::Failed { failure, .. } if is_kept(failure)), "{reply:?}");
+    has_drawn(&world, &session, ("call_2", "a dog in the snow"), &reply);
     until(&mut rt, "that it can be fetched again", |rt| {
         world.clock.advance_millis(1_000);
         element(rt, &card("call_2", ":again")).is_some()

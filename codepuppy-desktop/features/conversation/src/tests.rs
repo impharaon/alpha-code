@@ -545,7 +545,7 @@ fn a_picture_stands_in_its_turn_with_what_can_be_done_with_it() {
     let card = "conversation/item-call_1:picture";
     for (standing, wanted) in standings().into_iter().zip(wanted) {
         let is_told = standing != PictureStanding::Untold;
-        let rows = vec![asked("msg_1", "画一只橘猫"), pictured("call_1", standing.clone()), said("answer", "画好了")];
+        let rows = vec![asked("msg_1", "画一张"), pictured("call_1", standing.clone()), said("answer", "画好了")];
         let props = chat(rows);
         let mut rt = runtime(&props);
         assert_eq!((find(&rt, card).is_some(), shows(&rt, "一只橘猫")), (is_told, is_told), "{standing:?}");

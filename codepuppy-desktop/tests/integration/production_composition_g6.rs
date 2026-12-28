@@ -1975,7 +1975,8 @@ fn a_cloud_call_cancel_frame_over_the_real_pipe_stops_waiting_at_one_post() {
     let root = TempRoot::new("g6-cloud-cancel", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
-    let pending_runs = root.compose().cloud_state.path(CloudStateFile::PendingRuns);
+    // The engine takes its call back once this is there: the first attempt was sent.
+    let is_sent = folder.join("is-sent");
 
     let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
     let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
@@ -2002,21 +2003,19 @@ fn a_cloud_call_cancel_frame_over_the_real_pipe_stops_waiting_at_one_post() {
           const answers = Promise.withResolvers()
           waiting.push({{ left: 1, received: [], answers }})
           port.postMessage({call_msg})
-          const pendingPath = {}
-          const deadline = Date.now() + 5000
           const watch = setInterval(() => {{
-            if (fs.existsSync(pendingPath) || Date.now() >= deadline) {{
+            if (fs.existsSync({})) {{
               clearInterval(watch)
-              setTimeout(() => port.postMessage({{ type: "codepuppy.cloud.call.cancel", id: 81 }}), 15)
+              port.postMessage({{ type: "codepuppy.cloud.call.cancel", id: 81 }})
             }}
-          }}, 5)
+          }}, 1)
           answers.promise.then(({{ received }}) => {{
             clearInterval(watch)
             received.forEach((reply) => console.log("told", JSON.stringify(reply)))
             {ready}
           }})
         }}"#,
-        serde_json::to_string(pending_runs.to_str().unwrap()).unwrap()
+        json!(is_sent)
     );
     let entry = folder.join("cancel-engine.mjs");
     std::fs::write(&entry, script.replace(ready, &asks)).unwrap();
@@ -2055,8 +2054,18 @@ fn a_cloud_call_cancel_frame_over_the_real_pipe_stops_waiting_at_one_post() {
     // forwarding `CloudCallCancelled`, attempt 2 would fire and return 202 `job_unstopped`.
     outside.http.answer(500, &json!({}));
     outside.http.answer(202, &json!({ "schema_version": 1, "job_id": "job_unstopped", "status": "queued" }));
+    let is_dispatch = |request: &SentRequest| request.url.ends_with("/v1/cloud/jobs");
+    let http = Arc::clone(&outside.http);
+    let tells = std::thread::spawn(move || {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !http.sent().iter().any(is_dispatch) && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(is_sent, "").unwrap();
+    });
     press_send(&host, window, "hello engine");
     host.flush_background();
+    tells.join().unwrap();
     assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
 
     let process = activator.process(EnginePurpose::Interactive).unwrap();
@@ -2069,8 +2078,7 @@ fn a_cloud_call_cancel_frame_over_the_real_pipe_stops_waiting_at_one_post() {
     assert_eq!(told.len(), 1, "{:?}", process.output());
     assert_eq!(told[0]["ok"], json!(false), "{}", told[0]);
     assert_eq!(told[0]["failure"]["certainty"], json!("outcome-unknown"), "{}", told[0]);
-    let dispatches: Vec<_> =
-        outside.http.sent().into_iter().filter(|req| req.url.ends_with("/v1/cloud/jobs")).collect();
+    let dispatches: Vec<_> = outside.http.sent().into_iter().filter(is_dispatch).collect();
     assert_eq!(dispatches.len(), 1, "real pipe cancel frame must stop waiting before attempt 2: {dispatches:?}");
     assert_eq!(host.cloud_snapshot().unwrap().pending.len(), 1);
     assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);

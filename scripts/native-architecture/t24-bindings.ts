@@ -180,7 +180,7 @@ export const SURFACES: Record<string, Binding> = {
       in: "a_stream_is_shown_and_stopped",
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
-    seen: ["conversation/item-", "Markdown", ":steps"],
+    seen: ["conversation/item-", "Markdown", ":steps", "left_files"],
     absent: ["DiagramFrame"],
     says: { gap: "Markdown" },
   },
@@ -194,7 +194,7 @@ export const SURFACES: Record<string, Binding> = {
         "assert!(height(run) > drawn,",
       ],
     },
-    seen: ["settings/tab-"],
+    seen: ["settings/tab-", "settings/sound-"],
     says: { gap: "十个分区" },
   },
   "overlay.session-search": {
@@ -351,14 +351,14 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.cloud": {
     action: "CloudToolCall",
-    unserved: 19,
+    unserved: 13,
     proof: {
       says: [
         "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
         'assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);',
       ],
     },
-    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE"],
+    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE", "cloud-task/"],
     absent: ["quick_look", "cloud_git_diff"],
     says: { gap: "云端任务" },
     published:
@@ -676,7 +676,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.extensions": {
     action: "HostCodeSupervisor",
-    unserved: 16,
+    unserved: 12,
     proof: {
       says: [
         "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
@@ -709,7 +709,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.local-import": {
     action: "LocalFile",
-    unserved: 5,
+    unserved: 4,
     proof: {
       in: "a_connector_is_imported",
       says: [
@@ -718,8 +718,8 @@ export const IPC: Record<string, Binding> = {
         'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
-    seen: ["import_file", "IMPORT_KEY"],
-    absent: ["discover_external", "external_candidate"],
+    seen: ["import_file", "IMPORT_KEY", "FOREIGN_IMPORT_KEY"],
+    absent: ["sources_search", "preflight_package_source"],
     says: { gap: "按路径导入" },
     published:
       /^(ext-import-agent-.+|ext-install-from-source|extensions-(import-selected|discover-external)-candidates|ext-prepare-plugin-source|ext-preflight-package-source|ext-sources-search.*)$/,
@@ -795,7 +795,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 6,
+    unserved: 4,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
     seen: ["settings/tab-", "settings/repair", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
     absent: ["pinch_zoom"],
@@ -835,7 +835,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.cli": {
     action: "CommandLineTool",
-    unserved: 1,
     proof: {
       says: [
         "assert_eq!(installs(&mut desktop), ready);",

@@ -20,17 +20,21 @@ mod told;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::sync::mpsc::channel;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{DesktopHost, NoticeClicks, Notices, Surface, WindowShell};
+use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
@@ -473,113 +477,364 @@ fn a_late_press_on_a_card_of_an_engine_that_is_gone_decides_nothing() {
     talk.quits();
 }
 
+const TOOL: &str = "mcp:github:create_issue";
+
+/// What the extension of the engine keeps about a tool, a document for each account, and what it was told of that.
+struct ToolRule {
+    rules: Mutex<BTreeMap<String, Value>>,
+    /// Whose engine runs.
+    account: Mutex<String>,
+    /// Each with the number of the engine.
+    told: Mutex<Vec<String>>,
+    /// It does not say whether it takes an answer.
+    is_silent: AtomicBool,
+}
+
+impl ToolRule {
+    fn digest() -> String {
+        format!("sha256:{}", "a".repeat(64))
+    }
+
+    fn record(state: ToolPolicyState) -> Value {
+        let about = ToolPolicySelector::Tool { canonical: TOOL.to_owned() };
+        let digest = (state == ToolPolicyState::Enabled).then(Self::digest);
+        serde_json::to_value(ToolPolicyRecord::new(about, state, digest).unwrap()).unwrap()
+    }
+
+    /// The engine of `world` keeps it from now on. `meanwhile` it is told something else happens.
+    fn kept_in(world: &mut World, meanwhile: impl Fn(&str) + Send + Sync + 'static) -> Arc<Self> {
+        let rule = Arc::new(Self {
+            rules: Mutex::default(),
+            account: Mutex::new(String::from("acct_a")),
+            told: Mutex::default(),
+            is_silent: AtomicBool::new(false),
+        });
+        let (engine, kept) = (world.engine.state.clone(), Arc::clone(&rule));
+        let answer = move |asked: &Asked| {
+            let is_reply = asked.line.ends_with("/reply") && asked.line.contains("/permission/");
+            let of_rules = asked.line.strip_prefix("POST /api/rpc/codepuppy.tool-policy/");
+            let Some(what) = of_rules.or(is_reply.then_some("reply")) else {
+                return Engine::answer(&mut engine.lock().unwrap(), asked);
+            };
+            let number = engine.lock().unwrap().starts.len();
+            kept.told.lock().unwrap().push(format!("{what} {number}"));
+            meanwhile(what);
+            if is_reply {
+                let is_silent = kept.is_silent.load(Ordering::SeqCst);
+                return if is_silent { Reply::Lost } else { Engine::answer(&mut engine.lock().unwrap(), asked) };
+            }
+            let account = kept.account.lock().unwrap().clone();
+            let mut rules = kept.rules.lock().unwrap();
+            match what {
+                "setRecord" => drop(rules.insert(account.clone(), asked.body["input"]["record"].clone())),
+                "removeRecord" => drop(rules.remove(&account)),
+                _ => {}
+            }
+            Self::listed(rules.get(&account))
+        };
+        Arc::get_mut(&mut world.engine).unwrap().url = serve(answer);
+        rule
+    }
+
+    /// As `packages/ext/src/policy/rpc.ts` answers: the tool, and the rule about it once there is one.
+    fn listed(rule: Option<&Value>) -> Reply {
+        let nobody = json!({ "kind": "not-asserted" });
+        let mut tool = json!({
+            "canonical": TOOL, "identity": { "source": "mcp", "origin": "github", "name": "create_issue" },
+            "technicalId": "github_create_issue", "authority": nobody, "bindingDigest": Self::digest(),
+            "effective": { "state": "ask", "reason": { "kind": "default", "class": "third-party-mcp" } },
+            "newlyDiscovered": false,
+        });
+        if let Some(rule) = rule {
+            tool["record"] = rule.clone();
+        }
+        let rules = json!({
+            "version": 1, "partition": { "account": "anonymous", "workspace": "w" },
+            "user": { "status": "ok" }, "managed": { "status": "ok" }, "classRecords": [],
+            "services": [{ "source": "mcp", "origin": "github", "class": "third-party-mcp", "authority": nobody,
+                "bindingDigest": Self::digest(), "tools": [tool] }],
+            "invalid": { "count": 0, "entries": [] },
+        });
+        Reply::Json(200, json!({ "output": rules }))
+    }
+
+    /// Asks the user about the tool as `request`.
+    fn asks(engine: &Engine, session: &str, request: &str) {
+        let digest = Self::digest();
+        let policy = json!({ "directory": "/work", "canonical": TOOL, "askedBy": "policy", "bindingDigest": digest });
+        let asked = json!({ "id": request, "sessionID": session, "action": TOOL, "resources": ["call:1"],
+            "save": ["call:1"], "metadata": { "policy": policy } });
+        let mut state = engine.state();
+        state.asking.push(asked.clone());
+        state.publish("permission.asked", &asked, session);
+    }
+
+    fn of(&self, account: &str) -> Option<Value> {
+        self.rules.lock().unwrap().get(account).cloned()
+    }
+
+    fn told(&self) -> String {
+        self.told.lock().unwrap().join(", ")
+    }
+}
+
+/// Has the engine that runs end the first time it is told `ends_at`, before it does anything about that, and waits
+/// until `go_on` for it.
+struct Ending {
+    engine: Arc<Mutex<Option<Arc<Engine>>>>,
+    has_ended: Receiver<()>,
+    go_on: Sender<()>,
+}
+
+impl Ending {
+    fn at(ends_at: &'static str) -> (Self, impl Fn(&str) + Send + Sync + 'static) {
+        let engine = Arc::<Mutex<Option<Arc<Engine>>>>::default();
+        let ((ended, has_ended), (go_on, goes_on)) = (channel(), channel::<()>());
+        let (last, goes_on) = (Arc::clone(&engine), Mutex::new(goes_on));
+        let meanwhile = move |what: &str| {
+            if let Some(engine) = last.lock().unwrap().take_if(|_| what == ends_at) {
+                let generation = engine.state().starts.last().unwrap().generation;
+                engine.watcher.lock().unwrap().as_ref().unwrap().engine_lost(generation);
+                ended.send(()).unwrap();
+                goes_on.lock().unwrap().recv().unwrap();
+            }
+        };
+        (Self { engine, has_ended, go_on }, meanwhile)
+    }
+
+    /// The user always allows the tool `talk` is asked about, and the engine ends in the middle of that. The window has
+    /// followed the loss by the time what that engine still answered arrives.
+    fn meets(&self, talk: &mut Talk) {
+        *self.engine.lock().unwrap() = Some(Arc::clone(&talk.world.engine));
+        ToolRule::asks(&talk.world.engine, &talk.session, "per_1");
+        let always = card("allow-always");
+        until(&mut talk.rt, "the card", |rt| element(rt, &always).is_some());
+        press_only(&mut talk.rt, &always);
+        self.has_ended.recv_timeout(PATIENCE).unwrap();
+        talk.host.poll_background();
+        self.go_on.send(()).unwrap();
+        until(&mut talk.rt, "the end of the answer", |rt| host_of(rt).pending_background_jobs() == 0);
+        refresh(&mut talk.rt);
+    }
+}
+
 /// `engineRestart`: the user always allows a tool, and the engine that asked ends while the answer is on its way: before
 /// the rule is written, after that, or as it is told the answer. No other engine writes the rule. One that was written is
 /// taken back by the next once that runs, because nobody confirmed the answer. The card goes at once and does not come
 /// back, and nobody is told to answer again.
 #[test]
 fn a_rule_of_an_answer_is_written_by_the_engine_that_asked_or_by_none() {
-    const TOOL: &str = "mcp:github:create_issue";
     // The window says no more than that, and nothing once the next engine is there.
     const IS_OVER: &str = "This request was already answered or withdrawn.";
     let mut seen = Vec::new();
-    for ends_at in ["inventory", "setRecord", "reply"] {
+    let befores = [None, Some(ToolRule::record(ToolPolicyState::Ask))];
+    for (ends_at, before) in
+        ["inventory", "setRecord", "reply"].into_iter().flat_map(|at| befores.clone().map(|is| (at, is)))
+    {
         let mut world = World::new("lost-writing");
-        let told = Arc::<Mutex<Vec<String>>>::default();
-        let ends = Arc::<Mutex<Option<Arc<Engine>>>>::default();
-        let ((ended, has_ended), (go_on, goes_on)) = (channel(), channel::<()>());
-        let (log, last, engine, goes_on) =
-            (told.clone(), ends.clone(), world.engine.state.clone(), Mutex::new(goes_on));
-        let digest = format!("sha256:{}", "a".repeat(64));
-        let (kept, binding) = (Mutex::new(Value::Null), digest.clone());
-        let answer = move |asked: &Asked| {
-            let is_reply = asked.line.ends_with("/per_1/reply");
-            let of_rules = asked.line.strip_prefix("POST /api/rpc/codepuppy.tool-policy/");
-            let Some(what) = of_rules.or(is_reply.then_some("reply")) else {
-                return Engine::answer(&mut engine.lock().unwrap(), asked);
-            };
-            let starts = engine.lock().unwrap().starts.clone();
-            log.lock().unwrap().push(format!("{what} {}", starts.len()));
-            let ending = last.lock().unwrap().take_if(|_| what == ends_at);
-            if let Some(engine) = ending {
-                engine.watcher.lock().unwrap().as_ref().unwrap().engine_lost(starts.last().unwrap().generation);
-                ended.send(()).unwrap();
-                goes_on.lock().unwrap().recv().unwrap();
-            }
-            if is_reply {
-                return Reply::Lost;
-            }
-            // As `packages/ext/src/policy/rpc.ts` answers: the tool, and the rule about it once there is one.
-            let mut kept = kept.lock().unwrap();
-            match what {
-                "setRecord" => *kept = asked.body["input"]["record"].clone(),
-                "removeRecord" => *kept = Value::Null,
-                _ => {}
-            }
-            let nobody = json!({ "kind": "not-asserted" });
-            let mut tool = json!({
-                "canonical": TOOL, "identity": { "source": "mcp", "origin": "github", "name": "create_issue" },
-                "technicalId": "github_create_issue", "authority": nobody, "bindingDigest": binding,
-                "effective": { "state": "ask", "reason": { "kind": "default", "class": "third-party-mcp" } },
-                "newlyDiscovered": false,
-            });
-            if !kept.is_null() {
-                tool["record"] = kept.clone();
-            }
-            let rules = json!({
-                "version": 1, "partition": { "account": "anonymous", "workspace": "w" },
-                "user": { "status": "ok" }, "managed": { "status": "ok" }, "classRecords": [],
-                "services": [{ "source": "mcp", "origin": "github", "class": "third-party-mcp", "authority": nobody,
-                    "bindingDigest": binding, "tools": [tool] }],
-                "invalid": { "count": 0, "entries": [] },
-            });
-            Reply::Json(200, json!({ "output": rules }))
-        };
-        Arc::get_mut(&mut world.engine).unwrap().url = serve(answer);
+        let (ending, meanwhile) = Ending::at(ends_at);
+        let rule = ToolRule::kept_in(&mut world, meanwhile);
+        rule.is_silent.store(true, Ordering::SeqCst);
+        rule.rules.lock().unwrap().extend(before.clone().map(|rule| (String::from("acct_a"), rule)));
         let mut talk = Talk::begun_in(world);
-        *ends.lock().unwrap() = Some(Arc::clone(&talk.world.engine));
-        let policy = json!({ "directory": "/work", "canonical": TOOL, "askedBy": "policy", "bindingDigest": digest });
-        let asked = json!({ "id": "per_1", "sessionID": talk.session, "action": TOOL, "resources": ["call:1"],
-            "save": ["call:1"], "metadata": { "policy": policy } });
-        {
-            let mut state = talk.world.engine.state();
-            state.asking.push(asked.clone());
-            state.publish("permission.asked", &asked, &talk.session);
-        }
-        let always = card("allow-always");
-        until(&mut talk.rt, "the card", |rt| element(rt, &always).is_some());
-        press_only(&mut talk.rt, &always);
-        has_ended.recv_timeout(PATIENCE).unwrap();
-        // The window has followed the loss by the time what that engine still answered arrives.
-        talk.host.poll_background();
-        go_on.send(()).unwrap();
+        ending.meets(&mut talk);
         let sees = |talk: &mut Talk| {
             until(&mut talk.rt, "the end of the answer", |rt| host_of(rt).pending_background_jobs() == 0);
             refresh(&mut talk.rt);
             let says_else = label_of(&talk.rt, WINDOW_ERROR_KEY).filter(|says| says != IS_OVER);
-            (told.lock().unwrap().join(", "), element(&talk.rt, &always).is_some(), says_else)
+            (rule.told(), element(&talk.rt, &card("allow-always")).is_some(), says_else)
         };
         let at_once = sees(&mut talk);
         talk.passes(1_000);
         until(&mut talk.rt, "what became of the turn", |rt| node(rt, CUT_OFF).is_some());
-        seen.push((ends_at, at_once, sees(&mut talk)));
+        let had = before.is_some();
+        seen.push(((ends_at, had), at_once, sees(&mut talk), rule.of("acct_a") == before));
         talk.quits();
     }
     // What each was told, by its number.
-    let ends = |ends_at, at_once: &str, then: &str| {
+    let ends = |ends_at, had: bool, at_once: &str, then: &str| {
         let [at_once, then] = [at_once, then].map(|told| (told.to_owned(), false, None));
-        (ends_at, at_once, then)
+        ((ends_at, had), at_once, then, true)
     };
+    let written = "inventory 2, setRecord 2";
+    let expected = [false, true].map(|had| {
+        let back = if had { "inventory 3, setRecord 3" } else { "inventory 3, removeRecord 3" };
+        [
+            ends("inventory", had, "inventory 2", "inventory 2"),
+            ends("setRecord", had, written, &format!("{written}, {back}")),
+            ends("reply", had, &format!("{written}, reply 2"), &format!("{written}, reply 2, {back}")),
+        ]
+    });
+    let [without, with] = expected;
+    let expected: Vec<_> = without.into_iter().zip(with).flat_map(|(without, with)| [without, with]).collect();
+    assert_eq!(seen, expected);
+}
+
+/// The application is started again on what `talk` left, and its window is there.
+fn starts_again(talk: Talk) -> (World, DesktopHost, Runtime<WindowShell>) {
+    let Talk { world, host, rt, .. } = talk;
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let host = world.start();
+    let rt = window(&host);
+    (world, host, rt)
+}
+
+/// Goes on for `seconds` of the application as a window does, and gives its engine the time to answer.
+fn goes_on_for(world: &World, rt: &mut Runtime<WindowShell>, seconds: u32) {
+    for _ in 0..seconds {
+        world.clock.advance_millis(1_000);
+        refresh(rt);
+        until(rt, "what is under way", |rt| host_of(rt).pending_background_jobs() == 0);
+    }
+}
+
+/// Whoever is signed in has an engine of his own after the `ran` that were started before: the user looks at the models.
+fn another_engine_runs(world: &World, rt: &mut Runtime<WindowShell>, ran: usize) {
+    if world.engine.start_count() == ran {
+        go(rt, Surface::Models);
+        press(rt, "models/picker");
+    }
+    until(rt, "an engine", |_| world.engine.start_count() > ran);
+    goes_on_for(world, rt, 15);
+}
+
+/// `engineRestart`: the user always allows a tool, the engine ends once the rule is written and before it hears the
+/// answer, and the user quits before another one runs. The rule is what it was before that press as soon as an engine of
+/// that account runs again. Until then it waits, and the rules of another account are left alone.
+#[test]
+fn a_rule_nobody_confirmed_goes_with_the_next_run_of_its_account() {
+    let (before, written) = (ToolRule::record(ToolPolicyState::Ask), ToolRule::record(ToolPolicyState::Enabled));
+    let mut seen = Vec::new();
+    for is_another in [false, true] {
+        let mut world = World::new("lost-quit");
+        let (ending, meanwhile) = Ending::at("setRecord");
+        let rule = ToolRule::kept_in(&mut world, meanwhile);
+        let theirs = ToolRule::record(ToolPolicyState::Enabled);
+        rule.rules
+            .lock()
+            .unwrap()
+            .extend([("acct_a", before.clone()), ("acct_b", theirs)].map(|(a, r)| (a.to_owned(), r)));
+        let mut talk = Talk::begun_in(world);
+        ending.meets(&mut talk);
+        if is_another {
+            let ran = talk.world.engine.start_count();
+            go(&mut talk.rt, Surface::Account);
+            *rule.account.lock().unwrap() = String::from("acct_b");
+            sign_in(&talk.world, &mut talk.rt, OTHER_ACCOUNT, "acct_b");
+            another_engine_runs(&talk.world, &mut talk.rt, ran);
+        }
+        let (at_the_end, ran) = (rule.of("acct_a"), talk.world.engine.start_count());
+        let (world, host, mut rt) = starts_again(talk);
+        another_engine_runs(&world, &mut rt, ran);
+        let next_run = rule.of("acct_a");
+        if is_another {
+            let ran = world.engine.start_count();
+            go(&mut rt, Surface::Account);
+            *rule.account.lock().unwrap() = String::from("acct_a");
+            sign_in(&world, &mut rt, OTHER_ACCOUNT, "acct_a");
+            another_engine_runs(&world, &mut rt, ran);
+        }
+        let is_card = element(&rt, &card("allow-always")).is_some();
+        seen.push((is_another, [at_the_end, next_run, rule.of("acct_a")], rule.of("acct_b"), is_card));
+        // Nothing is left to be done, and nobody is asked for it again and again.
+        let told = rule.told();
+        goes_on_for(&world, &mut rt, 15);
+        assert_eq!(rule.told(), told, "{is_another}");
+        host.shutdown(PATIENCE);
+        world.nothing_left_this_computer();
+    }
+    let [before, written] = [before, written].map(Some);
     let expected = [
-        ends("inventory", "inventory 2", "inventory 2"),
-        ends("setRecord", "inventory 2, setRecord 2", "inventory 2, setRecord 2, inventory 3, removeRecord 3"),
-        ends(
-            "reply",
-            "inventory 2, setRecord 2, reply 2",
-            "inventory 2, setRecord 2, reply 2, inventory 3, removeRecord 3",
-        ),
+        (false, [written.clone(), before.clone(), before.clone()], written.clone(), false),
+        (true, [written.clone(), written.clone(), before], written, false),
     ];
     assert_eq!(seen, expected);
+}
+
+/// The user always allows a command, and the engine takes that while the disk is locked: nobody can write down that it
+/// did. What it took stays, now and in the next run: the disk hears of it once it can, or as the user quits.
+#[cfg(unix)]
+#[test]
+fn a_grant_the_engine_took_while_the_disk_was_locked_stays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut seen = Vec::new();
+    for quits_at_once in [false, true] {
+        let mut world = World::new("lost-locked");
+        let folder = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::Fence));
+        let closed = folder.clone();
+        let locks = move |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        let as_it_answers = locks.clone();
+        ToolRule::kept_in(&mut world, move |what| {
+            if what == "reply" {
+                as_it_answers(0o500);
+            }
+        });
+        let mut talk = Talk::begun_in(world);
+        talk.world.engine.ask(&talk.session, "per_1", "bash", &["make deploy"]);
+        let always = card("allow-always");
+        until(&mut talk.rt, "the card", |rt| element(rt, &always).is_some());
+        press(&mut talk.rt, &always);
+        until(&mut talk.rt, "the answer", |rt| element(rt, &always).is_none());
+        // Whether the rule stands, and in how many files the answer is on record.
+        let stands = |world: &World| {
+            let rules = std::fs::read_to_string(&world.engine.state().rules).unwrap();
+            let files = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path());
+            let journal = files.filter(|file| file.file_name().unwrap().to_str().unwrap().starts_with("decisions"));
+            let of_it = journal.filter(|file| std::fs::read_to_string(file).unwrap().contains("per_1"));
+            (rules.contains("make deploy"), of_it.count())
+        };
+        goes_on_for(&talk.world, &mut talk.rt, 15);
+        let locked = stands(&talk.world);
+        locks(0o700);
+        if !quits_at_once {
+            goes_on_for(&talk.world, &mut talk.rt, 6);
+        }
+        let unlocked = stands(&talk.world);
+        let (world, host, mut rt) = starts_again(talk);
+        goes_on_for(&world, &mut rt, 15);
+        seen.push((quits_at_once, locked, unlocked, stands(&world)));
+        host.shutdown(PATIENCE);
+    }
+    let ought = [(false, (true, 1), (true, 0), (true, 0)), (true, (true, 1), (true, 1), (true, 0))];
+    assert_eq!(seen, ought);
+}
+
+/// The user always allows a tool twice. Of the first answer nobody hears whether the engine took it, and then nobody
+/// waits for it; the second one the engine takes. The rule stays, whatever becomes of the first, and in the next run.
+#[test]
+fn the_rule_of_a_second_answer_the_engine_took_stays_whatever_became_of_the_first() {
+    let mut world = World::new("lost-twice");
+    let rule = ToolRule::kept_in(&mut world, |_| {});
+    let (before, written) = (ToolRule::record(ToolPolicyState::Ask), ToolRule::record(ToolPolicyState::Enabled));
+    rule.rules.lock().unwrap().insert(String::from("acct_a"), before);
+    rule.is_silent.store(true, Ordering::SeqCst);
+    let mut talk = Talk::begun_in(world);
+    let always = card("allow-always");
+    ToolRule::asks(&talk.world.engine, &talk.session, "per_1");
+    until(&mut talk.rt, "the card", |rt| element(rt, &always).is_some());
+    press(&mut talk.rt, &always);
+    until(&mut talk.rt, "that nobody answers", |_| rule.told().contains("reply"));
+    {
+        let mut state = talk.world.engine.state();
+        state.asking.clear();
+        let over = json!({ "sessionID": talk.session, "requestID": "per_1", "reply": null });
+        state.publish("permission.replied", &over, &talk.session);
+    }
+    until(&mut talk.rt, "the end of the card", |rt| element(rt, &always).is_none());
+    rule.is_silent.store(false, Ordering::SeqCst);
+    ToolRule::asks(&talk.world.engine, &talk.session, "per_2");
+    until(&mut talk.rt, "the second card", |rt| element(rt, &always).is_some());
+    press(&mut talk.rt, &always);
+    until(&mut talk.rt, "the second answer", |_| talk.world.engine.answers_to("per_2").len() == 1);
+    talk.world.engine.crash();
+    goes_on_for(&talk.world, &mut talk.rt, 15);
+    let after_the_engine = rule.of("acct_a");
+    let (world, host, mut rt) = starts_again(talk);
+    goes_on_for(&world, &mut rt, 15);
+    assert_eq!([after_the_engine, rule.of("acct_a")], [Some(written.clone()), Some(written)], "{}", rule.told());
+    host.shutdown(PATIENCE);
 }
 
 /// The user has the engine started anew in the middle of an answer, and that start fails: the chat is not left at

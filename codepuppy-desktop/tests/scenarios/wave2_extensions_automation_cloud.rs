@@ -743,7 +743,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let clock = clock();
     let replies = RecordingReplies::new(&composition);
     let port: Arc<dyn ApprovalReplyPort> = replies.clone();
-    let directory = LocalDirectoryApprovals { stores: &composition.policy, account: None };
+    let directory = LocalDirectoryApprovals;
     let protected = ProtectedRoots::default();
     let stores = DecisionStores {
         policy: &composition.policy,
@@ -795,13 +795,13 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let card = desk.get(&first).unwrap().presented();
     let lost = desk.decide(&card, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &ids);
     assert_eq!(lost, Err(ApprovalError::Permissions(DomainError::ReplyUnconfirmed)));
-    let journaled = composition.approval_journal.load().unwrap().remove(&first).expect("journaled before the reply");
+    let journaled = desk.journaled(&first).expect("journaled before the reply").decision.clone();
     drop(desk);
 
     // After a restart the same request is answered again with the original decision id.
     let restarted_ids = TimestampedIdMint::new(clock.now_utc().epoch_millis(), 8);
     let mut desk = ApprovalDesk::new(fence.clone(), Some(composition.approval_journal.clone()));
-    assert_eq!(desk.journaled(&first).map(|record| record.decision_id), Some(journaled.decision_id.clone()));
+    assert_eq!(desk.journaled(&first).map(|record| &record.decision), Some(&journaled));
     desk.ask(first.clone(), session.clone(), facts("cargo"), String::from("cargo test"), fence.clone(), clock.as_ref())
         .unwrap();
     // A different answer than the unconfirmed one is refused rather than sent as a second decision.
@@ -812,11 +812,8 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     );
     let receipt =
         desk.decide(&card, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &restarted_ids).unwrap().unwrap();
-    assert_eq!(receipt.decision_id, journaled.decision_id, "the replay keeps the original decision id");
-    assert!(
-        !composition.approval_journal.load().unwrap().contains_key(&first),
-        "a settled decision leaves the journal"
-    );
+    assert_eq!(receipt.decision_id, journaled.id, "the replay keeps the original decision id");
+    assert!(root.compose().approval_journal.look().read.is_empty(), "a settled decision leaves the journal");
 
     // A card drawn before the engine generation changed decides nothing.
     desk.ask(second.clone(), session, facts("npm"), String::from("npm test"), fence.clone(), clock.as_ref()).unwrap();
@@ -1205,8 +1202,8 @@ mod on_a_managed_engine {
         use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
         use codepuppy_contracts::entities::{AccountEpoch, ApprovalScope, CanonicalDirectory};
-        use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
-        use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, folder_rule};
+        use codepuppy_permissions::directory_fence::folder_rule;
+        use codepuppy_permissions::partitions::partitions_of;
         use codepuppy_permissions::rules::SavedAt;
 
         const CONNECTOR: &str = r#"
@@ -1287,10 +1284,9 @@ mod on_a_managed_engine {
         assert_eq!((first.call("write", &note), Path::new(&note).exists()), (String::from("EPERM"), false));
 
         let stores = bench.root.compose().policy;
-        let approvals = LocalDirectoryApprovals { stores: &stores, account: None };
         let opened = CanonicalDirectory::new(project.to_str().unwrap()).unwrap();
         let rule = folder_rule(&opened, SavedAt::parse("2026-12-24").unwrap());
-        approvals.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        stores.save_rules(&partitions_of(&ApprovalScope::User, None, None), &[rule]).unwrap();
         assert_eq!(first.call("write", &note), "EPERM", "the one that runs stays in the fence it has");
         let mut again = start(2);
         assert_eq!(

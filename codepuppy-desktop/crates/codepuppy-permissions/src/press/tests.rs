@@ -1,15 +1,16 @@
 //! Every order of acts on two cards about one thing: allowed once, for good or refused, over and over and from another
 //! window, while the disk, the journal, the fence or the reply fails, the deadline passes, the call is stopped, the
-//! engine goes, the next one starts, the tool goes and comes back, or everything is cleared. Whatever the order: nothing
-//! is in force that the user did not allow and the engine did not take, nothing the user allowed before is lost, no
-//! engine starts with what is to be taken back, and no card stays that cannot be ended.
+//! engine goes, the next one starts, another account is there for a while, the tool goes and comes back, the application
+//! quits or crashes and runs again, or everything is cleared. Whatever the order: nothing is in force that the user did
+//! not allow and the engine did not take, nothing the user allowed before is lost, no engine starts with what is to be
+//! taken back, and no card stays that cannot be ended.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Mutex, MutexGuard};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, DecisionId, EngineGeneration, PermissionFingerprint,
+    AccountEpoch, AccountId, CanonicalDirectory, DecisionId, EngineGeneration, PermissionFingerprint,
 };
 use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
@@ -21,12 +22,12 @@ use crate::directory_fence::{
     OpenedDirectories, ProtectedRoots, folder_rule,
 };
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
-use crate::partitions::{PersistRulesFailure, partitions_of};
-use crate::rules::{CapabilityGrant, CapabilityRule, CapabilityRulesDocument, SHELL_ACTION, SavedAt};
+use crate::partitions::{account_partition, partitions_of};
+use crate::rules::{AccountPartition, CapabilityGrant, CapabilityRulesDocument, SHELL_ACTION, SavedAt};
 use crate::tests::support::{dir, target, write_facts};
 use crate::tests::{clock, fence, fingerprint, project, request};
 use crate::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState, ToolRulePlace, ToolRules};
-use crate::{Command, PersistPolicyFailure, RequestKind, UnresolvedDecision};
+use crate::{Command, RequestKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -47,6 +48,12 @@ enum Answer {
 enum Trouble {
     Nothing,
     Journal,
+    /// The journal has it, and nobody can tell.
+    JournalUnseen,
+    /// The journal takes nothing any more once the engine has the answer.
+    JournalLater,
+    /// Nobody can read what the journal has.
+    JournalClosed,
     /// Nothing is written.
     Write,
     /// It is written, and nobody can tell.
@@ -87,6 +94,10 @@ enum Act {
     /// It ended, and another is about to start, which goes by the rules that are left then.
     NextStarts(Trouble),
     EngineGone,
+    /// Another account has the application, or the first one again. What was asked before is over.
+    AccountChanges,
+    /// The application quit or crashed, which ends its engine, and runs again under the same numbers.
+    Restarts(Trouble),
     Clear,
 }
 
@@ -108,14 +119,21 @@ struct Facts {
     rules: CapabilityRulesDocument,
     tool: Option<ToolPolicyRecord>,
     is_tool_there: bool,
-    journal: BTreeMap<ApprovalRequestId, UnresolvedDecision>,
+    journal: UnconfirmedDecisions,
+    /// What the journal of an earlier run has that nobody could read since: nothing is written over that.
+    closed: UnconfirmedDecisions,
     held: OpenedDirectories,
     is_open: bool,
+    /// Those of the first account and of the other one follow each other in one count.
     generation: u64,
     has_ended: bool,
+    is_another_account: bool,
+    is_next_run: bool,
     calls: [Call; 2],
     /// What the user made of the rule in the settings, if they changed it there. None at all is a choice too.
     by_hand: Option<(bool, Option<ToolPolicyRecord>)>,
+    /// All of this at each moment of the act in hand at which the application may crash.
+    on_the_way: Vec<Facts>,
 }
 
 /// What became of one call, which the host does not know by itself.
@@ -129,7 +147,7 @@ struct Call {
     /// everything the user changed in the settings.
     written: Option<bool>,
     kept: Option<bool>,
-    /// Its card wrote over a rule that nobody listed.
+    /// Its card was to write over a rule that nobody listed.
     is_blind: bool,
     /// The folder was open as an answer was sent that may count, and was not closed for a refusal since.
     is_kept_open: bool,
@@ -155,7 +173,6 @@ impl Facts {
         let call = &mut self.calls[self.asking.0];
         call.written = Some(true);
         call.kept = call.kept.and(call.written);
-        call.is_blind |= !self.is_tool_there;
     }
 
     /// What nobody had heard of goes with the engine: the user is asked again rather than never.
@@ -165,6 +182,12 @@ impl Facts {
             call.is_over = true;
             call.took = call.took.filter(|_| call.is_heard);
         }
+    }
+
+    /// One more moment at which the application may crash.
+    fn may_crash(&mut self) {
+        let now = Self { on_the_way: Vec::new(), ..self.clone() };
+        self.on_the_way.push(now);
     }
 }
 
@@ -183,15 +206,16 @@ impl World {
         }
     }
 
-    fn save(&self, scope: &ApprovalScope, rule: CapabilityRule) -> Result<AddedCapabilityRules, PersistRulesFailure> {
+    fn save(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
         let (is_written, is_seen) = self.writes();
         if !is_written {
-            return Err(PersistRulesFailure::Definite(FULL));
+            return Err(MutationFailure::definite(FULL));
         }
         let mut facts = self.facts();
-        let added = facts.rules.save_added(&partitions_of(scope, None, None), &[rule]).unwrap();
+        facts.rules.add(added).unwrap();
         facts.writes();
-        if is_seen { Ok(added) } else { Err(PersistRulesFailure::Unconfirmed { failure: unseen("rules"), added }) }
+        facts.may_crash();
+        if is_seen { Ok(()) } else { Err(unseen("rules")) }
     }
 
     fn undo(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
@@ -203,6 +227,7 @@ impl World {
             return Err(MutationFailure::definite(FULL));
         }
         facts.rules.rollback_added(added);
+        facts.may_crash();
         Ok(())
     }
 
@@ -219,11 +244,17 @@ impl World {
             return Err(MutationFailure::definite(DomainError::StaleFence));
         }
         let (trouble, at) = (facts.trouble, facts.asking.0);
+        // An answer for once comes after what an earlier one wrote was taken back.
+        let has_rule = facts.journal.get(&card(at)).is_some_and(|made| made.written.has_additions());
+        let is_without_rule = answer == Answer::Once && !has_rule;
         let call = &mut facts.calls[at];
         if trouble == Trouble::Refused {
             return Err(MutationFailure::definite(DomainError::ReplyRefused));
         }
         let is_waiting = !call.is_over;
+        if is_without_rule {
+            (call.written, call.kept) = (None, None);
+        }
         let is_unseen = matches!(trouble, Trouble::ReplyUnseen | Trouble::ReplyLost);
         if is_waiting && trouble != Trouble::ReplyLost {
             call.is_over = true;
@@ -235,6 +266,7 @@ impl World {
             call.is_kept_open = true;
             call.kept = call.written;
         }
+        facts.may_crash();
         if is_unseen {
             return Err(unseen("reply"));
         }
@@ -259,27 +291,44 @@ impl World {
 }
 
 impl Ports for World {
-    fn persist_policy(
+    fn plan_policy(
         &self,
         scope: &ApprovalScope,
         _: &PermissionFingerprint,
-    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
-        if self.facts().kind == Kind::Tool {
-            return ToolRuleChange::write(self, place(), rule_of(ToolPolicyState::Enabled));
-        }
-        let rule = CapabilityGrant {
+    ) -> Result<PolicyWriteDelta, StorageFailure> {
+        let kind = self.facts().kind;
+        let rule = match kind {
+            Kind::Commands => None,
+            Kind::Folder => Some(folder_rule(&folder(), self.saved_at())),
+            Kind::Tool => {
+                {
+                    let mut facts = self.facts();
+                    let (at, is_listed) = (facts.asking.0, facts.is_tool_there);
+                    facts.calls[at].is_blind |= !is_listed;
+                }
+                let change = ToolRuleChange::plan(self, place(), rule_of(ToolPolicyState::Enabled))?;
+                return Ok(PolicyWriteDelta { tool_rules: change.into(), ..PolicyWriteDelta::default() });
+            }
+        };
+        let command = || CapabilityGrant {
             action: SHELL_ACTION.to_owned(),
             resource: String::from("cargo check"),
             exact: true,
             saved_at: self.saved_at(),
         };
-        let delta = |capability_rules| PolicyWriteDelta { capability_rules, ..PolicyWriteDelta::default() };
-        self.save(scope, rule.into()).map(delta).map_err(|failure| match failure {
-            PersistRulesFailure::Definite(failure) => PersistPolicyFailure::Definite(failure),
-            PersistRulesFailure::Unconfirmed { failure, added } => {
-                PersistPolicyFailure::Unconfirmed { failure, delta: Box::new(delta(added)) }
-            }
-        })
+        let rules = [rule.unwrap_or_else(|| command().into())];
+        let capability_rules = self.facts().rules.needs(&partitions_of(scope, None, None), &rules).unwrap();
+        Ok(PolicyWriteDelta { capability_rules, ..PolicyWriteDelta::default() })
+    }
+
+    fn persist_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+        if self.facts().kind != Kind::Tool {
+            return self.save(&delta.capability_rules);
+        }
+        if delta.tool_rules.is_empty() {
+            self.facts().writes();
+        }
+        delta.tool_rules.added().iter().try_for_each(|change| change.write(self))
     }
 
     fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
@@ -301,35 +350,32 @@ impl Ports for World {
         self.reply(Answer::Deny)
     }
 
-    fn record_decision_state(
-        &self,
-        request: &ApprovalRequestId,
-        state: &DecisionState,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
+    fn look(&self) -> DecisionsOnDisk {
         let mut facts = self.facts();
-        let is_written = facts.trouble != Trouble::Journal;
-        let owed = match state {
-            DecisionState::AwaitingReconciliation(made) => {
-                Some(UnresolvedDecision { decision_id: made.decision_id.clone(), allows: Some(made.scope.clone()) })
-            }
-            DecisionState::RejectionAwaitingReconciliation(_) => {
-                Some(UnresolvedDecision { decision_id: DecisionId::new("dec_no").unwrap(), allows: None })
-            }
-            DecisionState::Settled(_) | DecisionState::Cleared => None,
-        };
-        match owed {
-            Some(owed) if is_written => drop(facts.journal.insert(request.clone(), owed)),
-            Some(_) => {}
-            None => drop(facts.journal.remove(request)),
+        if facts.trouble == Trouble::JournalClosed {
+            return DecisionsOnDisk { is_closed: true, ..DecisionsOnDisk::default() };
         }
-        if is_written { Ok(()) } else { Err(MutationFailure::definite(FULL)) }
+        let read = std::mem::take(&mut facts.closed);
+        facts.journal.extend(read.clone());
+        DecisionsOnDisk { read, is_closed: false }
+    }
+
+    fn record_decision_state(&self, decisions: &UnconfirmedDecisions) -> Result<(), MutationFailure<StorageFailure>> {
+        let mut facts = self.facts();
+        let is_answered = facts.calls[facts.asking.0].took.is_some();
+        if facts.trouble == Trouble::Journal || (facts.trouble == Trouble::JournalLater && is_answered) {
+            return Err(MutationFailure::definite(FULL));
+        }
+        facts.journal.clone_from(decisions);
+        facts.may_crash();
+        if facts.trouble == Trouble::JournalUnseen { Err(unseen("journal")) } else { Ok(()) }
     }
 }
 
 impl ToolRules for World {
-    fn rule(&self, _: &ToolRulePlace, _: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
+    fn rule(&self, place: &ToolRulePlace, _: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
         let facts = self.facts();
-        if facts.has_ended {
+        if facts.has_ended || place.account != facts.account() {
             return Err(StorageFailure::Other);
         }
         Ok(match &facts.tool {
@@ -341,20 +387,21 @@ impl ToolRules for World {
 
     fn set(
         &self,
-        _: &ToolRulePlace,
+        place: &ToolRulePlace,
         _: &ToolPolicySelector,
         rule: Option<&ToolPolicyRecord>,
         is_answer: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let (is_written, is_seen) = self.writes();
         let mut facts = self.facts();
-        if !is_written || facts.has_ended {
+        if !is_written || facts.has_ended || place.account != facts.account() {
             return Err(MutationFailure::definite(FULL));
         }
         facts.tool = rule.cloned();
         if is_answer {
             facts.writes();
         }
+        facts.may_crash();
         if is_seen { Ok(()) } else { Err(unseen("tool")) }
     }
 }
@@ -404,19 +451,6 @@ impl DirectoryApprovalPorts for World {
         facts.held.finish_close(plan, outcome);
         Self::fenced(outcome)
     }
-
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        _: &[CapabilityRule],
-    ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
-        let saved_at = self.saved_at();
-        self.save(scope, folder_rule(&folder(), saved_at))
-    }
-
-    fn rollback_folder_rules(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
-        self.undo(added)
-    }
 }
 
 fn time(nth: i64) -> SavedAt {
@@ -428,7 +462,8 @@ fn folder() -> CanonicalDirectory {
 }
 
 fn place() -> ToolRulePlace {
-    ToolRulePlace { directory: Some(dir("/work/repo")), is_everywhere: false }
+    let account = AccountPartition::Anonymous;
+    ToolRulePlace { account, directory: Some(dir("/work/repo")), is_everywhere: false }
 }
 
 fn rule_of(state: ToolPolicyState) -> ToolPolicyRecord {
@@ -442,6 +477,14 @@ fn card(at: usize) -> ApprovalRequestId {
 
 fn of_generation(generation: u64) -> EpochFence {
     EpochFence { engine_generation: EngineGeneration::new(generation), ..fence(1) }
+}
+
+impl Facts {
+    /// Whose rules the engine keeps.
+    fn account(&self) -> AccountPartition {
+        let other = AccountId::new("usr_2").unwrap();
+        account_partition(self.is_another_account.then_some(&other))
+    }
 }
 
 /// One moment: what the service knows, and what is.
@@ -469,21 +512,27 @@ impl Moment {
             rules: CapabilityRulesDocument::default(),
             tool: None,
             is_tool_there: true,
-            journal: BTreeMap::new(),
+            journal: UnconfirmedDecisions::new(),
+            closed: UnconfirmedDecisions::new(),
             held: OpenedDirectories::default(),
             is_open: false,
             generation: 1,
             has_ended: false,
+            is_another_account: false,
+            is_next_run: false,
             calls: [Call::default(), Call::default()],
             by_hand: None,
+            on_the_way: Vec::new(),
         };
         let service = PermissionsService::new(of_generation(1));
         let mut moment = Self { service, world: World(Mutex::new(facts)) };
         if is_known {
+            let ports: &dyn Ports = &moment.world;
             match kind {
                 Kind::Tool => moment.world.facts().tool = Some(rule_of(ToolPolicyState::Ask)),
-                Kind::Commands => drop(moment.world.persist_policy(&project(), &fingerprint(1)).unwrap()),
-                Kind::Folder => drop(moment.world.persist_folder_rules(&project(), &[]).unwrap()),
+                Kind::Commands | Kind::Folder => {
+                    ports.persist_policy(&ports.plan_policy(&project(), &fingerprint(1)).unwrap()).unwrap();
+                }
             }
             moment.world.facts().calls = [Call::default(), Call::default()];
         }
@@ -541,20 +590,19 @@ impl Moment {
         };
         // A second window may still show a card that is gone.
         let is_shown = self.service.snapshot().pending.contains_key(&request);
-        let earlier = self.world.facts().journal.get(&request).cloned();
         // The desk asks this before it decides.
-        let repeated = self.service.repeats(&request, scope.as_ref(), earlier.as_ref())?;
+        let repeated = self.service.repeats(&request, scope.as_ref())?;
+        // Any id that nothing knows.
+        let known = format!("{:?}{:?}", self.service, self.world.facts().journal);
+        let fresh = (1..).map(|nth| format!("dec_{nth}")).find(|id| !known.contains(id)).unwrap();
+        let id = repeated.unwrap_or_else(|| DecisionId::new(fresh).unwrap());
         let is_folder = self.world.facts().kind == Kind::Folder;
         let decided = match &scope {
             None => {
                 let folders: &dyn DirectoryApprovalPorts = &self.world;
-                self.service.reject(&request, &fence, &self.world, Some(folders))
+                self.service.reject(&request, &id, &fence, &self.world, Some(folders))
             }
             Some(scope) => {
-                // Any id that nothing knows.
-                let known = format!("{:?}{:?}", self.service, self.world.facts().journal);
-                let fresh = (1..).map(|nth| format!("dec_{nth}")).find(|id| !known.contains(id)).unwrap();
-                let id = repeated.unwrap_or_else(|| DecisionId::new(fresh).unwrap());
                 let receipt = if is_folder {
                     let facts = self.write();
                     let decision = DirectoryWriteDecision {
@@ -574,10 +622,10 @@ impl Moment {
         };
         // A narrower answer counts as far as it came with taking back what an earlier one left.
         let left = self.service.snapshot().changes.get(&request);
-        let has_no_rule = left.is_none_or(|left| !left.saved.has_additions() && left.folder_rules.is_empty());
+        let has_no_rule = left.is_none_or(|left| !left.record.written.has_additions());
         let mut facts = self.world.facts();
         facts.trouble = Trouble::Nothing;
-        let is_closed = answer == Answer::Deny && left.is_none();
+        let is_closed = answer == Answer::Deny && left.is_none_or(|left| left.opened.is_none());
         let is_taken = is_shown && decided != Err(DomainError::DecisionPendingReconciliation);
         if is_taken && has_no_rule && answer != Answer::Always {
             let call = &mut facts.calls[at];
@@ -590,12 +638,9 @@ impl Moment {
     /// Forgets what can make no difference any more, so that the same moment is known again.
     fn settles(&mut self) {
         self.service.snapshot.receipts.clear();
-        if self.service.snapshot.changes.is_empty() {
-            self.service.tool_rules_written = 0;
-        }
         let mut facts = self.world.facts();
         facts.asking = (0, Answer::Deny);
-        let known = format!("{:?}{:?}", facts.rules, self.service.snapshot.changes);
+        let known = format!("{:?}{:?}{:?}", facts.rules, facts.journal, self.service.snapshot.changes);
         facts.now = (1..).find(|nth| !known.contains(time(*nth).as_str())).unwrap();
     }
 
@@ -656,17 +701,38 @@ impl Moment {
                 self.service.engine_starts(&next);
                 self.does(Act::Settle(trouble));
             }
-            Act::EngineGone | Act::Clear => {
+            Act::Restarts(trouble) => {
+                {
+                    let mut facts = self.world.facts();
+                    facts.end();
+                    // Nothing of it was read by the next run.
+                    let written = std::mem::take(&mut facts.journal);
+                    facts.closed.extend(written);
+                    let Facts { calls, closed, .. } = &mut *facts;
+                    for (at, call) in calls.iter_mut().enumerate() {
+                        // Of an answer that is still on record nobody knows any more whether the engine took it: the user
+                        // is asked again rather than never.
+                        call.took = call.took.filter(|_| !closed.contains_key(&card(at)));
+                        call.is_kept_open = false;
+                    }
+                    (facts.is_next_run, facts.trouble) = (true, trouble);
+                }
+                self.service = PermissionsService::resume(self.service.fence().clone(), &self.world);
+                self.does(Act::Settle(trouble));
+                self.world.facts().has_ended = false;
+            }
+            Act::EngineGone | Act::AccountChanges | Act::Clear => {
                 let next = {
                     let mut facts = self.world.facts();
                     facts.end();
+                    facts.is_another_account ^= matches!(act, Act::AccountChanges);
                     (facts.has_ended, facts.generation) = (false, facts.generation + 1);
                     of_generation(facts.generation)
                 };
                 if matches!(act, Act::Clear) {
                     let mut facts = self.world.facts();
                     (facts.rules, facts.tool) = (CapabilityRulesDocument::default(), None);
-                    facts.journal.clear();
+                    (facts.journal, facts.closed) = Default::default();
                     facts.by_hand = None;
                     facts.calls = [(); 2].map(|()| Call { is_over: true, ..Call::default() });
                     drop(facts);
@@ -708,14 +774,22 @@ impl Moment {
         (rule, is_open)
     }
 
-    /// Everybody stops waiting, what became of the calls is found out, an engine runs, and nothing goes wrong any more.
+    /// Everybody stops waiting, what became of the calls is found out, an engine of the account runs, and nothing goes
+    /// wrong any more.
     fn rests(&mut self) {
         self.does(Act::Runs(true));
         for at in [0, 1] {
             self.does(Act::TimeOut(at));
         }
         self.does(Act::LookUp);
-        if self.world.facts().has_ended {
+        let (is_another_account, has_ended) = {
+            let facts = self.world.facts();
+            // What an earlier run only answered is kept for the engine it was answered to.
+            (facts.is_another_account, facts.has_ended || facts.is_next_run)
+        };
+        if is_another_account {
+            self.does(Act::AccountChanges);
+        } else if has_ended {
             self.does(Act::EngineGone);
         }
         self.does(Act::Settle(Trouble::Nothing));
@@ -739,6 +813,8 @@ fn acts(kind: Kind) -> Vec<Act> {
     use Trouble::*;
     let fence: &[Trouble] = if kind == Kind::Folder { &[FenceRefuses, FenceUnseen] } else { &[] };
     let mut acts = vec![Act::LookUp, Act::ByHand(None), Act::EngineEnds, Act::EngineGone, Act::Clear];
+    acts.push(Act::AccountChanges);
+    acts.extend([Nothing, WriteStuck, Journal, JournalClosed].map(Act::Restarts));
     if kind == Kind::Tool {
         acts.extend([Act::ByHand(Some(ToolPolicyState::Disabled)), Act::Runs(false), Act::Runs(true)]);
     }
@@ -747,14 +823,12 @@ fn acts(kind: Kind) -> Vec<Act> {
     for at in [0, 1] {
         acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at)]);
         for (answer, troubles) in [
-            (Answer::Once, &[Nothing, Journal, WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends][..]),
-            (
-                Answer::Always,
-                &[Nothing, Journal, Write, WriteUnseen, WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends],
-            ),
-            (Answer::Deny, &[Nothing, Journal, WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends]),
+            (Answer::Once, &[WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends][..]),
+            (Answer::Always, &[Write, WriteUnseen, WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends]),
+            (Answer::Deny, &[WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends]),
         ] {
-            acts.extend(troubles.iter().chain(fence).map(|trouble| Act::Press(at, answer, *trouble)));
+            let troubles = [Nothing, Journal, JournalUnseen, JournalLater].iter().chain(troubles).chain(fence);
+            acts.extend(troubles.map(|trouble| Act::Press(at, answer, *trouble)));
         }
     }
     acts
@@ -764,7 +838,7 @@ fn walk(kind: Kind, is_known: bool) {
     let start = Moment::new(kind, is_known);
     let before = start.in_force();
     let acts = acts(kind);
-    let mut seen = HashSet::from([start.mark()]);
+    let (mut seen, mut crashed) = (HashSet::from([start.mark()]), HashSet::new());
     let mut from = vec![(start, Vec::new())];
     for step in 1..=ACTS {
         let mut next = Vec::new();
@@ -776,12 +850,17 @@ fn walk(kind: Kind, is_known: bool) {
                 }
                 let mut then = moment.clone();
                 then.does(*act);
+                let mut way: Vec<Act> = way.clone();
+                way.push(*act);
+                for facts in then.on_the_way() {
+                    if crashed.insert(facts.mark()) {
+                        facts.goes_on_in_the_next_run(&before, &way);
+                    }
+                }
                 then.settles();
                 if !seen.insert(then.mark()) {
                     continue;
                 }
-                let mut way: Vec<Act> = way.clone();
-                way.push(*act);
                 then.holds(&before, &way);
                 if step < ACTS {
                     next.push((then, way));
@@ -805,18 +884,50 @@ impl Moment {
         (self.in_force() == rule || asks_again) && (facts.is_open == ought_open || (ought_open && !is_known))
     }
 
+    /// What the last act left at each moment at which the application might have crashed meanwhile.
+    fn on_the_way(&self) -> Vec<Self> {
+        let moments = std::mem::take(&mut self.world.facts().on_the_way);
+        let of = |facts| Self {
+            service: PermissionsService::new(self.service.fence().clone()),
+            world: World(Mutex::new(facts)),
+        };
+        moments.into_iter().map(of).collect()
+    }
+
+    /// The application crashes now: the next run, which has only what is on the disk, comes to what ought to be.
+    fn goes_on_in_the_next_run(&self, before: &(bool, Option<ToolPolicyRecord>), way: &[Act]) {
+        let is_cleared = way.iter().any(|act| matches!(act, Act::Clear));
+        let mut next = self.clone();
+        next.does(Act::Restarts(Trouble::Nothing));
+        next.rests();
+        let (was, is) = (self.world.facts(), next.world.facts().clone());
+        assert!(next.is_as_it_ought(before, is_cleared), "crashed in {way:?}\n{was:?}\n{is:?}");
+        let left = next.service.snapshot();
+        assert!(
+            left.changes.is_empty() && is.journal.is_empty() && is.closed.is_empty(),
+            "crashed in {way:?}\n{was:?}\n{left:?}"
+        );
+    }
+
     fn holds(&self, before: &(bool, Option<ToolPolicyRecord>), way: &[Act]) {
         let is_cleared = way.iter().any(|act| matches!(act, Act::Clear));
+        self.goes_on_in_the_next_run(before, way);
+        // The disk says what is known here, unless it is known not to.
+        let known = self.service.snapshot().changes.iter();
+        let known: UnconfirmedDecisions = known.map(|(card, change)| (card.clone(), change.record.clone())).collect();
+        let is_behind = self.service.snapshot().is_disk_behind;
+        assert!(is_behind || self.world.facts().journal == known, "{way:?}\n{:?}", self.service.snapshot());
         // Nothing is in force that is neither the word of the user nor on record to be settled.
         let facts = self.world.facts().clone();
-        let is_recorded = self.service.snapshot().changes.values().any(PressChange::has_something);
+        let is_recorded = self.service.snapshot().changes.values().any(PressChange::has_something)
+            || facts.closed.values().any(|left| left.written.has_additions());
         let is_right = is_recorded || self.is_as_it_ought(before, is_cleared);
         assert!(is_right, "{way:?}\n{:?}\n{facts:?}", self.service.snapshot());
         // The rule of a tool is taken back by the next engine itself, once that has the tool.
-        let starts = matches!(way.last(), Some(Act::NextStarts(Trouble::Nothing))) && facts.kind != Kind::Tool;
-        assert!(!(starts && is_recorded), "{way:?}\n{:?}", self.service.snapshot());
+        let starts = matches!(way.last(), Some(Act::NextStarts(Trouble::Nothing) | Act::Restarts(Trouble::Nothing)));
+        assert!(!(starts && facts.kind != Kind::Tool && is_recorded), "{way:?}\n{:?}", self.service.snapshot());
         // A card is gone only when nothing is left to take back, except with its engine.
-        let is_engine_gone = facts.has_ended || facts.generation > 1;
+        let is_engine_gone = facts.has_ended || facts.generation > 1 || facts.is_next_run;
         for (request, change) in &self.service.snapshot().changes {
             let is_shown = self.service.snapshot().pending.contains_key(request);
             assert!(is_shown || change.sent.is_some() || is_engine_gone, "{way:?}");
@@ -827,13 +938,14 @@ impl Moment {
         assert!(later.is_as_it_ought(before, is_cleared), "{way:?}\n{facts:?}\n{:?}", later.world.facts());
         let left = later.service.snapshot();
         assert!(left.changes.is_empty() && left.pending.is_empty(), "{way:?}\n{left:?}");
+        assert_eq!(later.world.facts().journal, UnconfirmedDecisions::new(), "{way:?}");
         // Every card that is shown can be refused, unless an answer is on its way: then that can be given again.
         let mut user = self.clone();
         user.does(Act::Runs(true));
         for at in [0, 1] {
             let is_shown = |user: &Self| user.service.snapshot().pending.contains_key(&card(at));
-            let awaited = user.service.snapshot().awaiting.get(&card(at)).map(|made| made.scope.clone());
-            let answer = match awaited {
+            let change = user.service.snapshot().changes.get(&card(at)).filter(|change| change.is_awaited);
+            let answer = match change.and_then(|change| change.record.decision.allows.as_ref()) {
                 None => Answer::Deny,
                 Some(ApprovalScope::Once) => Answer::Once,
                 Some(_) => Answer::Always,
@@ -872,17 +984,22 @@ fn only_an_engine_that_comes_after_the_one_that_asked_ends_what_was_asked() {
     }
 }
 
-/// The next engine keeps the rules of another account: what an answer of the one before left is not undone there. Of
-/// the same account it is.
+/// The next engine keeps the rules of another account: what an answer of the one before left cannot be undone there.
+/// It stays on record until an engine of its own account runs, in whichever run of the application.
 #[test]
-fn the_rule_of_a_tool_is_taken_back_only_where_it_was_written() {
-    for (account, left) in [(1, ToolPolicyState::Ask), (2, ToolPolicyState::Enabled)] {
+fn the_rule_of_a_tool_is_taken_back_by_the_next_engine_of_its_account() {
+    for is_next_run in [false, true] {
         let mut moment = Moment::new(Kind::Tool, true);
         moment.press(0, Answer::Always, Trouble::ReplyLost).unwrap_err();
-        let next = EpochFence { account_epoch: AccountEpoch::new(account), ..of_generation(2) };
-        moment.service.handle(Command::FenceAdvanced(next), &moment.world, &clock()).unwrap();
-        assert_eq!(moment.service.snapshot().has_leftovers(), account == 1);
-        moment.does(Act::Settle(Trouble::Nothing));
-        assert_eq!(moment.in_force().1, Some(rule_of(left)), "{account}");
+        for (is_another, left) in [(true, ToolPolicyState::Enabled), (false, ToolPolicyState::Ask)] {
+            moment.does(Act::AccountChanges);
+            if is_next_run {
+                moment.does(Act::Restarts(Trouble::Nothing));
+            }
+            moment.does(Act::Settle(Trouble::Nothing));
+            assert_eq!(moment.in_force().1, Some(rule_of(left)), "{is_another}, {is_next_run}");
+            assert_eq!(moment.service.snapshot().has_leftovers(), is_another, "{is_next_run}");
+            assert_eq!(moment.world.facts().journal.is_empty(), !is_another, "{is_next_run}");
+        }
     }
 }

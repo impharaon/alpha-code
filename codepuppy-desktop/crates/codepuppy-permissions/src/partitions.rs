@@ -12,8 +12,7 @@
 //! the projects that share a name is taken back in all.
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
-use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest};
-use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::fingerprint::ApprovalFacts;
 use crate::press::Needed;
@@ -129,23 +128,6 @@ impl AddedCapabilityRules {
     }
 }
 
-/// Failure when saving capability rules, carrying any additions that may have landed on disk during
-/// an unconfirmed write so a narrower choice or rejection rolls back only those additions.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PersistRulesFailure {
-    Definite(StorageFailure),
-    Unconfirmed { failure: MutationFailure<StorageFailure>, added: AddedCapabilityRules },
-}
-
-impl PersistRulesFailure {
-    pub fn into_mutation_failure(self) -> MutationFailure<StorageFailure> {
-        match self {
-            Self::Definite(error) => MutationFailure::definite(error),
-            Self::Unconfirmed { failure, .. } => failure,
-        }
-    }
-}
-
 /// Where the document keeps what else the project of `own` is called: a workspace beside its own, which no
 /// engine looks anything up in.
 fn names_of(own: &PolicyPartition) -> Option<PolicyPartition> {
@@ -180,10 +162,10 @@ impl CapabilityRulesDocument {
         Ok(())
     }
 
-    /// Saves `rules` across `partitions` without overwriting grants whose `(action, resource)` was
-    /// already present before this call, returning exactly which were added and which were there.
-    pub fn save_added(
-        &mut self,
+    /// What `rules` need across `partitions`: the grants to add, and those of the same `(action, resource)` that are
+    /// there, which stay as they are. Nothing is changed.
+    pub fn needs(
+        &self,
         partitions: &[PolicyPartition],
         rules: &[CapabilityRule],
     ) -> Result<AddedCapabilityRules, RulesDocumentError> {
@@ -226,8 +208,17 @@ impl CapabilityRulesDocument {
                 keep(&names, &named)?;
             }
         }
-        *self = next;
         Ok(needed)
+    }
+
+    /// Adds what of `needed` was not there, unless something of the same `(action, resource)` came since.
+    pub fn add(&mut self, needed: &AddedCapabilityRules) -> Result<(), RulesDocumentError> {
+        for (partition, grant) in &needed.added {
+            if !self.grants_for(partition).iter().any(|there| there.key() == grant.key()) {
+                self.upsert(partition, grant.clone().into())?;
+            }
+        }
+        Ok(())
     }
 
     /// Rolls back only the grants in `added` that still stand as written by that decision, preserving

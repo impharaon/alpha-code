@@ -15,16 +15,14 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
-use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
-use crate::partitions::{AddedCapabilityRules, PersistRulesFailure};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
 use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
     PolicyPartition, SavedAt,
 };
-use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
+use crate::{Admission, DomainError, PermissionsService, PolicyWriteDelta, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown. It may have to be made yet: then it is told
 /// by its path and by the folder it will be made in.
@@ -148,7 +146,7 @@ pub enum FenceGrantFailure {
     NoFence,
 }
 
-/// The fence, the folder-rule store and the file-system identity check.
+/// The fence and the file-system identity check.
 pub trait DirectoryApprovalPorts: Send + Sync {
     /// Resolves and stats the requested path now, also when it is not there yet.
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure>;
@@ -167,18 +165,6 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         directories: &[CanonicalDirectory],
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>>;
-    /// Saves the folder rules in the partition of a persistent scope, in one write, returning the
-    /// exact newly added entries (excluding grants that were already present beforehand).
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<AddedCapabilityRules, PersistRulesFailure>;
-
-    /// Takes back only the folder-rule additions in `added` from an earlier unsettled write before
-    /// settling a narrower choice or rejection.
-    fn rollback_folder_rules(&self, added: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>>;
-
     /// [`Self::grant_fence_directories`] for one directory.
     fn grant_fence_directory(
         &self,
@@ -186,17 +172,6 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         self.grant_fence_directories(std::slice::from_ref(directory), fence)
-    }
-
-    /// [`Self::persist_folder_rules`] for one rule.
-    fn persist_folder_rule(
-        &self,
-        scope: &ApprovalScope,
-        rule: &CapabilityRule,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.persist_folder_rules(scope, std::slice::from_ref(rule))
-            .map(|_| ())
-            .map_err(PersistRulesFailure::into_mutation_failure)
     }
 }
 
@@ -585,11 +560,11 @@ impl PermissionsService {
     ) -> Result<ApprovalReceipt, DomainError> {
         let DirectoryWriteDecision { request, scope, fence, .. } = *decision;
         let fingerprint = canonical_permission_fingerprint(decision.facts);
-        let (candidate, is_again) = match self.admit(request, decision.decision, &fingerprint, scope, fence)? {
+        let (made, is_again) = match self.admit(request, decision.decision, &fingerprint, scope, fence)? {
             Admission::Settled(receipt) => return Ok(receipt),
             Admission::Fresh(_) if self.is_over(request) => return Err(self.end(request, ports, Some(directory))),
-            Admission::Fresh(candidate) => (candidate, false),
-            Admission::Reconciling(candidate) => (candidate, true),
+            Admission::Fresh(made) => (made, false),
+            Admission::Reconciling(made) => (made, true),
         };
         let Some(shown) = decision.facts.target_identity.as_ref() else {
             return Err(DomainError::NotADirectoryTarget);
@@ -603,26 +578,27 @@ impl PermissionsService {
         }
         shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
         if !is_again {
-            self.begin(request, &candidate, ports, Some(directory))?;
-            if let Err(error) = self.open_and_remember(decision, &shown.directories(), directory, clock) {
+            let added = self.begin(request, &made, ports, Some(directory))?;
+            if let Err(error) = self.open_and_remember(decision, &shown.directories(), &added, ports, directory) {
                 self.give_up(request, ports, Some(directory));
                 return Err(error);
             }
         }
-        self.reply_and_settle(request, candidate, ports, Some(directory), clock)
+        self.reply_and_settle(request, scope, made, ports, Some(directory), clock)
     }
 
-    /// Opens `directories` in the fence, and remembers them when the answer is for good. What of it was done is on the
-    /// record of the request, also when the rest failed.
+    /// Opens `directories` in the fence, and writes the rules `added` for them when the answer is for good. What of it was
+    /// done is on the record of the request, also when the rest failed.
     fn open_and_remember(
         &mut self,
         decision: &DirectoryWriteDecision<'_>,
         directories: &[CanonicalDirectory],
+        added: &PolicyWriteDelta,
+        ports: &dyn Ports,
         directory: &dyn DirectoryApprovalPorts,
-        clock: &dyn ClockPort,
     ) -> Result<(), DomainError> {
         let DirectoryWriteDecision { request, scope, fence, .. } = *decision;
-        let change = self.change_for(request, scope);
+        let Some(change) = self.snapshot.changes.get_mut(request) else { return Err(DomainError::UnknownRequest) };
         let is_held = change.opened.as_ref().is_some_and(|(held, _)| !held.is_empty());
         match directory.grant_fence_directories(if is_held { &[] } else { directories }, fence) {
             Ok(()) => change.opened = Some((directories.to_vec(), fence.clone())),
@@ -635,32 +611,19 @@ impl PermissionsService {
                 return Err(DomainError::FenceGrantUnconfirmed);
             }
         }
-        if !is_persistent(scope) {
-            return Ok(());
-        }
-        let saved_at = SavedAt::from_utc(clock.now_utc());
-        let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
-        match directory.persist_folder_rules(scope, &rules) {
-            Ok(added) => change.folder_rules.merge(added),
-            Err(failure) => {
-                if let PersistRulesFailure::Unconfirmed { added, .. } = failure {
-                    change.folder_rules.merge(added);
-                }
-                return Err(DomainError::SaveFailed);
-            }
-        }
-        Ok(())
+        if is_persistent(scope) { self.write_down(request, added, ports) } else { Ok(()) }
     }
 
     /// Rejects a directory-write request. What an earlier answer to it opened is closed before the engine hears of it.
     pub fn reject_directory_write(
         &mut self,
         request: &ApprovalRequestId,
+        decision: &DecisionId,
         fence: &EpochFence,
         ports: &dyn Ports,
         directory: &dyn DirectoryApprovalPorts,
     ) -> Result<(), DomainError> {
-        self.reject(request, fence, ports, Some(directory))
+        self.reject(request, decision, fence, ports, Some(directory))
     }
 }
 

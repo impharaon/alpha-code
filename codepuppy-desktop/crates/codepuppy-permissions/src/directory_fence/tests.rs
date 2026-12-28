@@ -1,5 +1,5 @@
 //! #1994 / R4: re-stat before any mutation, refuse a swapped target with `FingerprintMismatch`,
-//! refuse protected locations, then fence grant, folder rule, record and one `once` reply.
+//! refuse protected locations, then record, fence grant, folder rule and one `once` reply.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -9,8 +9,8 @@ use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use super::*;
 use crate::rules::{MatchPurpose, PolicySelector, RuleEffect};
 use crate::tests::support::{dir, target, write_facts, writes_facts};
-use crate::tests::{Fault, Recorder, clock, decision, fence, project, request};
-use crate::{Command, RequestKind};
+use crate::tests::{Fault, Recorder, clock, decision, fence, project, refusal, request};
+use crate::{Command, RememberPlan, RequestKind, remember_plan};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DirFault {
@@ -57,6 +57,9 @@ impl World {
     }
 
     fn fail(&self, fault: DirFault) {
+        let is_unsaved =
+            matches!(fault, DirFault::PersistFolder | DirFault::PersistAndRevoke | DirFault::PersistAndRefuseRevoke);
+        *self.engine.fault.lock().unwrap() = if is_unsaved { Fault::PersistDefinite } else { Fault::None };
         *self.fault.lock().unwrap() = fault;
     }
 }
@@ -109,30 +112,6 @@ impl DirectoryApprovalPorts for World {
         }
         Ok(())
     }
-
-    fn persist_folder_rules(
-        &self,
-        _scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<crate::partitions::AddedCapabilityRules, crate::partitions::PersistRulesFailure> {
-        let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
-        self.log(format!("folder-rule:{selectors:?}"));
-        if matches!(
-            *self.fault.lock().unwrap(),
-            DirFault::PersistFolder | DirFault::PersistAndRevoke | DirFault::PersistAndRefuseRevoke
-        ) {
-            return Err(crate::partitions::PersistRulesFailure::Definite(StorageFailure::StorageFull));
-        }
-        Ok(crate::partitions::AddedCapabilityRules::default())
-    }
-
-    fn rollback_folder_rules(
-        &self,
-        _added: &crate::partitions::AddedCapabilityRules,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.log(String::from("folder-rollback"));
-        Ok(())
-    }
 }
 
 fn shown_target() -> DirectoryTargetIdentity {
@@ -179,16 +158,9 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
     let world = World::new(&shown_target());
     let mut service = asked(&facts, &world);
     let receipt = decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
-    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "once", "settled"]);
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "persist", "once", "cleared"]);
     assert_eq!(receipt.fingerprint, canonical_permission_fingerprint(&facts));
     assert_eq!(receipt.scope, project());
-    let saved = world.engine.calls()[3].clone();
-    // Saved as V1 does: the engine's `external_directory` action for the folder and below.
-    assert!(
-        saved.contains(r#"action: "external_directory""#) && saved.contains(r#"resource: "/work/repo/out/*""#),
-        "{saved}"
-    );
-    assert!(saved.contains(r#"saved_at: SavedAt("2023-11-14T22:13:20.000Z")"#), "{saved}");
     // The replay returns the receipt and touches nothing.
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Ok(receipt));
     assert_eq!(world.calls().len(), 6);
@@ -197,15 +169,20 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
         let world = World::new(&shown_target());
         let mut service = asked(&facts, &world);
         decide(&mut service, &world, &facts, &scope, "dec_1").unwrap();
-        assert_eq!(world.calls(), ["restat", "awaiting", "grant", "once", "settled"], "{scope:?}: no folder rule");
+        assert_eq!(world.calls(), ["restat", "awaiting", "grant", "once", "cleared"], "{scope:?}: no folder rule");
     }
     let rule = folder_rule(&dir("/work/repo"), SavedAt::from_utc(UtcTimestamp::UNIX_EPOCH));
     assert_eq!(rule.effect, RuleEffect::Allow);
+    // Saved as V1 does: the engine's `external_directory` action for the folder and below, of each folder on the card.
     let PolicySelector::Capability(grant) = &rule.selector else { panic!("{rule:?}") };
     assert_eq!(
         (grant.action.as_str(), grant.resource.as_str(), grant.exact),
         ("external_directory", "/work/repo/*", false)
     );
+    let at = SavedAt::parse("2026-12-28").unwrap();
+    let shown = writes_facts(["/work/one", "/work/two"].map(|path| target(path, path, 1, 2)).to_vec());
+    let rules = ["/work/one", "/work/two"].map(|path| folder_rule(&dir(path), at.clone()));
+    assert_eq!(remember_plan(&shown, None, at), Some(RememberPlan::CapabilityRules(rules.to_vec())));
     // It grants writes into the folder and below, never into a sibling sharing its prefix.
     let below = write_facts(target("/work/repo/out/deep", "/work/repo/out/deep", 1, 2));
     let beside = write_facts(target("/work/repo2", "/work/repo2", 1, 2));
@@ -226,9 +203,7 @@ fn several_directories_are_opened_by_one_grant_each_as_itself_or_none_is() {
     decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
     let calls = world.engine.calls();
     assert_eq!(calls[..4], ["restat:/work/one", "restat:/work/link", "awaiting:per_1", "grant:/work/one,/work/two"]);
-    assert!(calls[4].contains(r#"resource: "/work/one/*""#) && calls[4].contains(r#"resource: "/work/two/*""#));
-    assert!(!calls[4].contains(r#"resource: "/work/*""#), "never through the parent they share");
-    assert_eq!(world.calls()[4..], ["folder-rule", "once", "settled"], "one write, one reply");
+    assert_eq!(world.calls()[4..], ["persist", "once", "cleared"], "one write, one reply");
 
     // Whichever of them is not what the card showed, or may not be opened, none is.
     let hooks = target("/work/repo/.git/hooks", "/work/repo/.git/hooks", 1, 30);
@@ -393,13 +368,13 @@ fn fence_and_folder_rule_failures_release_nothing_and_a_retry_starts_over() {
             fault != DirFault::StatMissing,
             "{fault:?}: any failure before replying to the engine clears the journal"
         );
-        let kept = world.calls().iter().any(|call| call.starts_with("folder-rule"));
+        let kept = world.calls().iter().any(|call| call == "persist");
         assert_eq!(kept, fault == DirFault::PersistFolder, "{fault:?}: no rule for a folder that did not open");
         assert!(service.snapshot().pending.contains_key(&request("per_1")));
         world.fail(DirFault::None);
         let before = world.calls().len();
         decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
-        assert_eq!(&world.calls()[before..], ["restat", "awaiting", "grant", "folder-rule", "once", "settled"]);
+        assert_eq!(&world.calls()[before..], ["restat", "awaiting", "grant", "persist", "once", "cleared"]);
     }
 }
 
@@ -410,10 +385,10 @@ fn an_unconfirmed_reply_is_reconciled_by_replying_again_only() {
     *world.engine.fault.lock().unwrap() = Fault::ReplyAmbiguous;
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::ReplyUnconfirmed));
-    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "once"]);
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "persist", "once"]);
     world.engine.heal();
     decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
-    assert_eq!(&world.calls()[5..], ["restat", "once", "settled"], "no second grant or folder rule");
+    assert_eq!(&world.calls()[5..], ["restat", "once", "cleared"], "no second grant or folder rule");
 }
 
 /// The folder was opened before the engine was answered. Nobody waits for it, so it is closed again and nothing asks.
@@ -429,20 +404,21 @@ fn a_folder_nobody_waits_for_any_more_is_closed_again_and_its_card_goes() {
             Err(DomainError::UnknownRequest),
             "{scope:?}"
         );
-        assert_eq!(world.calls().last().map(String::as_str), Some("revoke"), "{scope:?}: {:?}", world.calls());
+        assert!(world.calls().ends_with(&["revoke", "cleared"].map(str::to_owned)), "{scope:?}: {:?}", world.calls());
         assert_eq!(service.snapshot(), &crate::Snapshot::default(), "{scope:?}");
     }
 
     // It could not be closed: the card stays, because a refusal still closes it. After that nothing is left to do.
     let world = World::new(&shown_target());
     let mut service = asked(&facts, &world);
-    *world.engine.fault.lock().unwrap() = Fault::NobodyWaits;
     world.fail(DirFault::PersistAndRevoke);
+    *world.engine.fault.lock().unwrap() = Fault::NobodyWaits;
     let once = ApprovalScope::Once;
     assert_eq!(decide(&mut service, &world, &facts, &once, "dec_1"), Err(DomainError::ReplyRefused));
     assert!(service.snapshot().pending.contains_key(&request("per_1")));
     world.fail(DirFault::None);
-    let refused = service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world);
+    let refused =
+        service.reject_directory_write(&request("per_1"), &decision("dec_no"), &fence(1), &world.engine, &world);
     assert_eq!(refused, Err(DomainError::UnknownRequest));
     assert_eq!(service.snapshot(), &crate::Snapshot::default());
 
@@ -530,7 +506,7 @@ fn a_generic_request_is_not_decided_as_a_directory_write_and_rejects_drop_the_ta
 
     // A rejected or fenced-out directory write leaves no tag behind.
     let mut service = asked(&facts, &world);
-    service.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &world.engine, &clock()).unwrap();
+    service.handle(refusal(), &world.engine, &clock()).unwrap();
     assert!(service.snapshot().directory_writes.is_empty());
     let mut service = asked(&facts, &world);
     service.handle(Command::FenceAdvanced(fence(2)), &world.engine, &clock()).unwrap();
@@ -602,7 +578,7 @@ fn folder_grants_stay_per_project_for_terminals_and_pre_call_tool_approval() {
     assert!(matches!(eval_for(&rules_b), PolicyVerdict::Ask(_)), "project B pre-call write must still ask");
 }
 
-/// Item 11: directory-write decisions must record `AwaitingReconciliation` before granting the fence
+/// Item 11: directory-write decisions must be on record before granting the fence
 /// or persisting folder rules, and abort before any side effect if the journal write fails.
 #[test]
 fn directory_write_records_decision_state_before_fence_grant_and_folder_rule() {
@@ -610,7 +586,7 @@ fn directory_write_records_decision_state_before_fence_grant_and_folder_rule() {
     let world = World::new(&shown_target());
     let mut service = asked(&facts, &world);
     decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
-    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "once", "settled"]);
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "persist", "once", "cleared"]);
 
     let world = World::new(&shown_target());
     *world.engine.fault.lock().unwrap() = Fault::RecordFailed;
@@ -629,8 +605,8 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     world.fail(DirFault::PersistFolder);
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
-    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke", "cleared"]);
-    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "persist", "revoke", "cleared"]);
+    service.reject_directory_write(&request("per_1"), &decision("dec_no"), &fence(1), &world.engine, &world).unwrap();
     assert_eq!(&world.calls()[6..], ["rejecting", "reject", "cleared"]);
 
     // 2) Save fails AND immediate revoke is unconfirmed: record is NOT cleared until Deny confirms fence closed.
@@ -638,16 +614,17 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     world.fail(DirFault::PersistAndRevoke);
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
-    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke"]);
+    // What is on record then has no rule any more.
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "persist", "revoke", "awaiting"]);
     assert!(service.snapshot().changes.contains_key(&request("per_1")));
     assert_eq!(
-        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        service.reject_directory_write(&request("per_1"), &decision("dec_no"), &fence(1), &world.engine, &world),
         Err(DomainError::FenceGrantUnconfirmed),
         "Deny must not reply or clear record while fence close remains unconfirmed"
     );
     world.fail(DirFault::None);
-    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
-    assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
+    service.reject_directory_write(&request("per_1"), &decision("dec_no"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["revoke", "revoke", "rejecting", "reject", "cleared"]);
     assert!(!service.snapshot().changes.contains_key(&request("per_1")));
 
     // 3) Save fails AND immediate revoke is Refused: folder stays tracked as open; first Deny while still Refused
@@ -658,13 +635,13 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
     assert!(service.snapshot().changes.contains_key(&request("per_1")));
     assert_eq!(
-        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        service.reject_directory_write(&request("per_1"), &decision("dec_no"), &fence(1), &world.engine, &world),
         Err(DomainError::FenceGrantFailed),
         "Deny must not say closed when engine refused the narrower fence"
     );
     assert!(service.snapshot().pending.contains_key(&request("per_1")), "card stays open for retry");
     world.fail(DirFault::None);
-    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    service.reject_directory_write(&request("per_1"), &decision("dec_no"), &fence(1), &world.engine, &world).unwrap();
     assert!(!service.snapshot().changes.contains_key(&request("per_1")));
 }
 

@@ -599,7 +599,11 @@ impl HostCore {
                     self.server.news.histories.want(session);
                 }
             }
-            EngineLiveNotification::Connected => self.look_up_all(generation),
+            EngineLiveNotification::Connected => {
+                self.look_up_all(generation);
+                // The rule of a tool that nobody confirmed goes before that engine gets far.
+                self.settle_leftovers();
+            }
             // Whatever else the engine says may be among what was missed.
             EngineLiveNotification::GapDetected { .. } => {
                 self.look_up_all(generation);
@@ -3072,7 +3076,8 @@ mod tests {
         settle(&host);
         let was_listed = lists();
         may("700");
-        host.core.borrow_mut().settle_leftovers();
+        // Nothing is asked or answered meanwhile.
+        until(&host, "it is tried again", || !lists());
         settle(&host);
         let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
         lazy.give_back(lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap());

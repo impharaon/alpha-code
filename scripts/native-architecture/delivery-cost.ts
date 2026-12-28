@@ -2,9 +2,8 @@
 // AC-22: what the development cost, recomputed from one record of runs (section "开发效率" of the plan).
 // The record holds parts only. Every sum, quotient and duration is made here, and a record that breaks the
 // method, or a statement that does not follow from it, is refused by name.
-//   bun scripts/native-architecture/delivery-cost.ts [record.json]
+//   bun scripts/native-architecture/delivery-cost.ts <record.json>
 import { readFileSync } from "node:fs"
-import { join } from "node:path"
 
 const KINDS = ["build", "architecture", "coordination", "check", "review", "joining", "rework"] as const
 // `passed` is a run that handed back what it was started for. It is not the acceptance of a function.
@@ -208,8 +207,11 @@ export function sentence(cost: ReturnType<typeof recompute>) {
 }
 
 if (import.meta.main) {
-  const path =
-    process.argv[2] ?? join(import.meta.dir, "../../docs/verification/2026-12-28-native-delivery-cost/record.json")
+  const path = process.argv[2]
+  if (!path) {
+    console.error("usage: bun scripts/native-architecture/delivery-cost.ts <record.json>")
+    process.exit(2)
+  }
   const cost = recompute(JSON.parse(readFileSync(path, "utf8")))
   if (cost.refused.length) {
     for (const why of cost.refused) console.error("refused:", why)

@@ -16,7 +16,7 @@ last_reviewed: 2026-12-28
 投入 18142.56 M Token（新输入 652.17 M，缓存输入 17380.40 M，输出 109.99 M）；claude 12697.26 M，codex 602.15 M，agy 4843.15 M；单列的汇合 2711.26 M，单列的返工 2628.35 M；352 条运行记录，其中失败、中断或被拒 13 条；历时 179.1 小时；通过完整验收的功能 0 / 13；不给单个功能的数；不谈节省；缺口 19 项
 
 - 还没有功能通过完整验收，所以只报投入和缺口。缓存输入占绝大部分，不能把总数当成费用。
-- 复算命令是 `bun scripts/native-architecture/delivery-cost.ts`，它还会打印按工具、工作类别和批次的分表。
+- 复算命令是 `bun scripts/native-architecture/delivery-cost.ts <本目录>/record.json`，它还会打印按工具、工作类别和批次的分表。
 - 台账记有 PR-A 合并前检查 8 次，红 7 次；PR-B 13 次，红 6 次。各次的原因写在 `record.json` 的 `repeated`。
 
 ## 口径

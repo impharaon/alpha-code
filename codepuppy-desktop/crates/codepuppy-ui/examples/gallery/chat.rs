@@ -423,7 +423,7 @@ pub fn over(chosen: usize) -> Node {
 /// A turn that goes on: `waits` for the user or not.
 pub fn goes_on(waits: bool, chosen: usize) -> Node {
     let mut steps = steps(true);
-    let last = step("gallery/step-5", StepIcon::Terminal, "运行", "bun run build").code(true);
+    let last = step("gallery/step-6", StepIcon::Terminal, "运行", "bun run build").code(true);
     let state = if waits { TurnStepState::Waiting } else { TurnStepState::Running };
     let end = if waits { "等你批准" } else { "运行中" };
     steps.push(last.state(state).since(*BEGAN).end(vec![say(end).into()]).into());

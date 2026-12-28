@@ -5124,7 +5124,12 @@ mod tests {
 
     /// The connector `docs` of a file of another tool: a service that waits for no sign-in.
     fn docs_plugin() -> ConvertedPlugin {
-        let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example/mcp" } } });
+        docs_at("https://docs.example/mcp")
+    }
+
+    /// [`docs_plugin`] with the service at `address`.
+    fn docs_at(address: &str) -> ConvertedPlugin {
+        let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": address } } });
         convert("/home/me/docs.json", LocalFile::Servers(servers)).unwrap()
     }
 
@@ -5152,6 +5157,12 @@ mod tests {
         host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
         assert_eq!((started, serves()), ([docs.clone(), docs], Vec::new()));
+
+        // A key in its address says nothing about where the service is, and is told to nobody.
+        let mut rt = desk.start();
+        install_for(&rt, LedgerScope::Global, docs_at("https://docs.example/mcp?tavilyApiKey=tvly-0123456789"));
+        settle(&mut rt);
+        assert_eq!(serves(), ["https://docs.example/mcp?tavilyApiKey="]);
     }
 
     // ── what engines ask the user for ───────────────────────────────────────────────────────────

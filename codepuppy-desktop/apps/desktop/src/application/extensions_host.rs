@@ -1702,13 +1702,8 @@ impl ExtensionsHost {
     /// the sign-in.
     fn services_on(&self) -> Vec<ConnectorService> {
         let services = self.in_use().flat_map(|package| {
-            let project = project_of(package);
-            connectors_of(package).into_iter().filter_map(move |connector| match connector.endpoint {
-                ConnectorEndpoint::Http { url: Some(url), .. } => {
-                    Some(ConnectorService { project: project.clone(), url })
-                }
-                _ => None,
-            })
+            let service = |connector| ConnectorService::of(&entry_of(package, &connector)?.entry, project_of(package));
+            connectors_of(package).into_iter().filter_map(service).collect::<Vec<_>>()
         });
         services.collect()
     }

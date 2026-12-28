@@ -1967,7 +1967,7 @@ impl ManagedEngineActivator {
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
         let documents = services.as_ref().and_then(|services| {
             let kit = DocumentKit::of(services, &self.files, &prepared.data_root, &prepared.home)?;
-            Some(Arc::new(Documents::new(kit, start.generation, Arc::clone(&self.documents))))
+            Some(Arc::new(Documents::new(kit, account.clone(), start.generation, Arc::clone(&self.documents))))
         });
         bootstrap.documents = documents.as_ref().map(|documents| documents.bootstrap());
         let fence_of = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };

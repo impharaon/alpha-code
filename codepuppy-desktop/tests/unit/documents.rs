@@ -9,11 +9,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codepuppy_contracts::entities::AccountId;
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_engine::sidecar_wire::{
-    CheckAdmission, CheckRecord, ConnectorLaunchFailure, DeferredCheckState, DocumentArtifact, DocumentCheckReport,
-    DocumentIssue, DocumentKind, DocumentRenderRequest, OfficeTrial, OfficeTrialFault, OfficeTrialOutcome,
-    OfficeTrialReceipt, PinnedFileKey, UninspectedPage,
+    CheckAdmission, CheckRecord, ConnectorLaunchFailure, DeferredCheckState, DeferredDocumentCheck, DocumentArtifact,
+    DocumentCheckReport, DocumentIssue, DocumentKind, DocumentRenderRequest, OfficeTrial, OfficeTrialFault,
+    OfficeTrialOutcome, OfficeTrialReceipt, PinnedFileKey, UninspectedPage,
 };
 use codepuppy_storage::resolve_data_layout;
 use serde_json::json;
@@ -142,12 +143,14 @@ impl Bench {
 
     /// An engine that listens, with the project open.
     fn engine(&self, generation: u64) -> Engine {
-        self.engine_behind(generation, 1_000)
+        self.engine_of("acct_a", generation, 1_000)
     }
 
-    /// The same behind a pipe with room for so many notices.
-    fn engine_behind(&self, generation: u64, room: usize) -> Engine {
-        let documents = Documents::new(self.kit(), EngineGeneration::new(generation), Arc::clone(&self.in_use));
+    /// The same of `account`, behind a pipe with room for so many notices.
+    fn engine_of(&self, account: &str, generation: u64, room: usize) -> Engine {
+        let account = AccountPartition::Account { account_id: AccountId::new(account).unwrap() };
+        let (generation, in_use) = (EngineGeneration::new(generation), Arc::clone(&self.in_use));
+        let documents = Documents::new(self.kit(), account, generation, in_use);
         let (tells, told) = mpsc::sync_channel(room);
         documents.speak_by(Box::new(move |notice| tells.send(notice).unwrap()));
         let engine = Engine { documents: Arc::new(documents), told };
@@ -242,6 +245,13 @@ impl Engine {
             DocumentNotice::Verify(trial) => trial,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Tries out the program that is at `place`, which works.
+    fn has_it_work(&self, place: &Path) {
+        assert_eq!([self.hears_state(), self.hears_state()], [EXTRACT, VERIFY]);
+        self.tried(&self.is_to_try(), "%PDF-1.7");
+        assert_eq!(self.hears_state(), ready(place));
     }
 
     /// Says that the program made a document of `pdf`.
@@ -514,9 +524,7 @@ fn a_check_that_waited_goes_on_in_its_chat_once() {
 
     let engine = bench.engine(8);
     engine.goes_on_in(&check.location);
-    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
-    engine.tried(&engine.is_to_try(), "%PDF-1.7");
-    assert_eq!(engine.hears_state(), ready(&place));
+    engine.has_it_work(&place);
     let told = DeferredDocumentCheck { state: DeferredCheckState::Admitting, ..check.clone() };
     assert_eq!(engine.hears(), DocumentNotice::CheckReady(Box::new(told.clone())));
     // It is told again only to a folder that was opened again.
@@ -535,6 +543,47 @@ fn a_check_that_waited_goes_on_in_its_chat_once() {
     assert!(engine.told.try_recv().is_err());
 }
 
+/// Going on with a check is a turn somebody pays for. One that waits is of the account it was asked for by: the engine of
+/// another is not told of it and has no office program brought here for it. That account finds it as it was. Another
+/// that asks for it in that chat too has it as its own.
+#[test]
+fn a_check_that_waited_goes_on_only_for_the_account_that_asked_for_it() {
+    let bench = Bench::new(b"image");
+    let place = bench.has_office();
+    let check = check(&bench);
+    let kept = || fs::read_to_string(bench.data("document-runtime").join("checks/check_1.json")).unwrap();
+    let first = bench.engine(7);
+    assert_eq!(first.defers(&check), DocumentAnswer::Done);
+    first.documents.close();
+    let waits = kept();
+
+    // Another account signed in, opened the same folder and makes documents itself.
+    let other = bench.engine_of("acct_b", 8, 1_000);
+    other.goes_on_in(&check.location);
+    assert_eq!(other.documents.now().waiting, BTreeSet::new());
+    other.environment(bench.caller()).unwrap();
+    other.has_it_work(&place);
+    other.documents.go_on_with_checks();
+    assert_eq!((other.told.try_recv().ok(), kept()), (None, waits));
+    other.documents.close();
+
+    let told = DocumentNotice::CheckReady(Box::new(DeferredDocumentCheck {
+        state: DeferredCheckState::Admitting,
+        ..check.clone()
+    }));
+    let back = bench.engine(9);
+    back.goes_on_in(&check.location);
+    back.has_it_work(&place);
+    assert_eq!(back.hears(), told);
+    back.documents.close();
+
+    let other = bench.engine_of("acct_b", 10, 1_000);
+    assert_eq!(other.defers(&check), DocumentAnswer::Done);
+    other.goes_on_in(&check.location);
+    other.has_it_work(&place);
+    assert_eq!(other.hears(), told);
+}
+
 /// An engine crashed as its office program was found to work. Whoever saw that still waits for a container of it when a
 /// data clear has it end. It counts as gone once all of it is: what went on for it until then leaves nothing in the
 /// folder the next engine makes its documents in.
@@ -544,7 +593,7 @@ fn an_engine_that_crashed_is_gone_only_when_nothing_goes_on_for_it() {
     let place = bench.has_office();
     let check = check(&bench);
     // It takes what it is told only as somebody listens.
-    let engine = bench.engine_behind(7, 0);
+    let engine = bench.engine_of("acct_a", 7, 0);
     assert_eq!(engine.defers(&check), DocumentAnswer::Done);
     let ending = EndingEngine::new(&bench.root.join("data"), Arc::clone(&engine.documents));
     engine.goes_on_in(&check.location);

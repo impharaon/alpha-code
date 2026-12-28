@@ -291,6 +291,10 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     }
     run.asks_of("not at all", REMOVE);
     run.wait("it is withdrawn", |rt| !waiting(rt).iter().any(|text| text == "not at all"));
+    // A command takes longer to go out than words do. What the engine has when the answer ends is told within the turn.
+    run.wait("the engine has both", |rt| {
+        ["now", "Note it down"].iter().all(|steers| waiting(rt).iter().any(|text| text == steers))
+    });
     assert_eq!(told(&machine), [["the plan"]], "nothing is told while the answer is on its way");
 
     machine.gateway.says_next("second");

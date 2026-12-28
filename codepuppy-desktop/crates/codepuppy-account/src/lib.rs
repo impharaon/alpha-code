@@ -36,7 +36,7 @@ pub use claims::{
     TokenClaimsV1,
 };
 pub use credentials::{
-    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
+    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, ChangedKeys, CredentialError, CredentialGeneration,
     CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, HeldKey, IssuedCredentials, KeyMark, KeySource,
     PkceChallengeState, PlatformPurposeScope, ServiceAt, StagedServiceKey, StoredKeys, TokenPurpose,
 };
@@ -257,8 +257,9 @@ pub trait Ports: Any + Send + Sync {
     fn store(&self, record: CredentialRecord<'_>) -> Persisted;
     /// Removes the slot; removing an absent slot succeeds.
     fn clear(&self, slot: CredentialSlot) -> Persisted;
-    /// Notes apart from the slot that a stored sign-in of an epoch before `epoch` is over, for one that could not be
-    /// removed. The note goes with it, or with the next one that is stored.
+    /// Notes apart from the slot that the sign-in which lies there now is over, for one that could not be removed. It is
+    /// about no other one, whatever epochs they have; the next one gets `epoch` or a later one. The note goes with it, or
+    /// with the next one that is stored.
     fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted;
     /// Keeps the last accepted login discovery for the next start (a rebuildable cache, not a
     /// credential). Best effort: the in-memory discovery stays authoritative when this fails.

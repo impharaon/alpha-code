@@ -1365,6 +1365,23 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
         })
     }
 
+    /// The application the view `handle` shows, if a window has it.
+    pub fn app_in(&self, handle: WebSurfaceHandle) -> Option<McpAppViewId> {
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        shown.values().find(|shown| shown.handle == handle).and_then(|shown| match &shown.target {
+            NativeTarget::McpApp { view_id } => Some(view_id.clone()),
+            NativeTarget::Document { .. } => None,
+        })
+    }
+
+    /// Where the application `view` is shown.
+    pub fn surface_of(&self, view: &McpAppViewId) -> Option<WebSurfaceHandle> {
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_it =
+            |shown: &&ShownPreview| matches!(&shown.target, NativeTarget::McpApp { view_id } if view_id == view);
+        shown.values().find(is_it).map(|shown| shown.handle)
+    }
+
     /// The view of `window`, if it has one.
     pub fn shown_in(&self, window: WindowId) -> Option<WebSurfaceHandle> {
         self.shown.lock().unwrap_or_else(PoisonError::into_inner).get(&window).map(|shown| shown.handle)

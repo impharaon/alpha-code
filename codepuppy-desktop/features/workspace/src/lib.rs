@@ -83,6 +83,7 @@ pub const REVIEW_MENU_KEY: &str = "workspace/review-menu";
 /// Chooses which changes are shown.
 pub const REVIEW_SHOWN_KEY: &str = "workspace/review-shown";
 pub const CLOSE_PREVIEW_COMMAND: &str = "workspace.preview.close";
+pub const VIEW_GOT_IT_COMMAND: &str = "workspace.view.got-it";
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
 pub const PREVIEW_RELOAD_COMMAND: &str = "workspace.preview.reload";
@@ -557,7 +558,38 @@ pub enum PreviewPaneState {
     NoPermission,
     /// The document could not be turned into pages.
     NotConverted,
+    /// The view of a connector is not there, or not any more.
+    NoView(ViewProblem),
     Failed,
+}
+
+/// Why there is no view of a connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewProblem {
+    Invalid,
+    Disconnected,
+    Denied,
+    NotDrawn,
+}
+
+impl ViewProblem {
+    const fn message(self) -> Message {
+        match self {
+            Self::Invalid => Message::ConnectorViewInvalid,
+            Self::Disconnected => Message::ConnectorViewDisconnected,
+            Self::Denied => Message::ConnectorViewDenied,
+            Self::NotDrawn => Message::ConnectorViewNotDrawn,
+        }
+    }
+}
+
+/// What is known of the view of a connector beside its page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectorViewFacts {
+    /// In the words of the connector.
+    pub title: Option<String>,
+    /// Its page was kept from an address, and the user does not know yet.
+    pub was_blocked: bool,
 }
 
 /// How large the document in a native view stands there.
@@ -586,6 +618,8 @@ pub struct PreviewPaneView {
     pub file: Option<String>,
     /// The block of an answer it is on, by its language.
     pub answer: Option<String>,
+    /// The view of a connector it is on.
+    pub view: Option<ConnectorViewFacts>,
     /// What a native view shows can be made larger and smaller.
     pub zoom: Option<ZoomView>,
     /// The native view still lays the document out and shows nothing of it.
@@ -1046,6 +1080,8 @@ pub enum FeatureAction {
     },
     /// Close the file that is open.
     ClosePreview,
+    /// The user knows that the view of a connector was kept from an address.
+    KnowViewBlocked,
     PreviewBack,
     PreviewForward,
     Zoom(ZoomStep),
@@ -1104,6 +1140,7 @@ impl FeatureAction {
             | Self::CloseTerminal { .. }
             | Self::ActOnTerminal { .. }
             | Self::ClosePreview
+            | Self::KnowViewBlocked
             | Self::PreviewBack
             | Self::PreviewForward
             | Self::Zoom(_)
@@ -1183,6 +1220,9 @@ pub fn view(props: &ViewProps) -> Node {
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     let open = props.directory.is_some();
     match intent {
+        UiIntent::Command(VIEW_GOT_IT_COMMAND) => {
+            props.preview.view.as_ref().filter(|view| view.was_blocked).map(|_| FeatureAction::KnowViewBlocked)
+        }
         UiIntent::Command(CLOSE_PREVIEW_COMMAND) => props.rail().has_preview.then_some(FeatureAction::ClosePreview),
         UiIntent::Command(PREVIEW_BACK_COMMAND) => props.preview.can_back.then_some(FeatureAction::PreviewBack),
         UiIntent::Command(PREVIEW_FORWARD_COMMAND) => {

@@ -246,6 +246,7 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::Gone,
         PreviewPaneState::NoPermission,
         PreviewPaneState::NotConverted,
+        PreviewPaneState::NoView(ViewProblem::Disconnected),
         PreviewPaneState::Failed,
     ]
 }
@@ -580,6 +581,53 @@ fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
         assert!(!has(&runtime(view(&props), Locale::ZhCn), "workspace/preview-reload"));
     }
     assert_eq!(said.len(), 4, "{said:?}");
+}
+
+/// As in `packages/ui-mac/src/renderer/features/preview/preview-pane.tsx`.
+#[test]
+fn the_view_of_a_connector_says_that_it_opens_why_it_does_not_and_what_it_was_kept_from() {
+    let of = |state: PreviewPaneState, was_blocked: bool| {
+        let known = ConnectorViewFacts { title: Some(String::from("Sales")), was_blocked };
+        let preview = PreviewPaneView { state, view: Some(known), ..PreviewPaneView::default() };
+        ViewProps { preview, ..on(WorkspaceTab::Preview) }
+    };
+    let drawn = |props: &ViewProps| {
+        let page = view(props);
+        let frame = <&PreviewFrame>::try_from(page.find("workspace/preview-frame").unwrap()).unwrap().clone();
+        assert_eq!((frame.title, frame.is_isolated), (ChoiceLabel::Text(String::from("Sales")), true));
+        runtime(page, Locale::ZhCn)
+    };
+    let loading = of(PreviewPaneState::Loading { format: Some(PreviewFormat::McpApp), read: None }, false);
+    let rt = drawn(&loading);
+    assert!(has(&rt, "workspace/view-loading") && !has(&rt, "workspace/view-failed"));
+
+    let problems = [
+        (ViewProblem::Invalid, "这个应用的资源无效"),
+        (ViewProblem::Disconnected, "连接器已断开，重新连接后再打开"),
+        (ViewProblem::Denied, "没有权限打开这个应用"),
+        (ViewProblem::NotDrawn, "当前系统版本打不开应用视图"),
+    ];
+    for (problem, words) in problems {
+        let rt = drawn(&of(PreviewPaneState::NoView(problem), false));
+        assert_eq!(a11y(&rt, "workspace/view-failed").label(), Some("无法打开应用"));
+        let said: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+        assert!(said.iter().any(|said| said == words), "{said:?}");
+        assert!(rt.find(PREVIEW_SURFACE_KEY).is_none(), "nothing of it is drawn");
+    }
+
+    let open = |was_blocked| {
+        let body = PreviewBodyView::NativeSurface;
+        of(PreviewPaneState::Ready { format: PreviewFormat::McpApp, integrity: None, body }, was_blocked)
+    };
+    let (quiet, blocked) = (open(false), open(true));
+    assert!(!has(&drawn(&quiet), "workspace/view-blocked"));
+    let mut rt = drawn(&blocked);
+    assert!(rt.find(PREVIEW_SURFACE_KEY).is_some(), "it stays open below the notice");
+    let known = press(&mut rt, "workspace/view-got-it").unwrap();
+    assert_eq!(intent_action(&blocked, known), Some(FeatureAction::KnowViewBlocked));
+    let closed = press(&mut rt, "workspace/view-close").unwrap();
+    assert_eq!(intent_action(&blocked, closed), Some(FeatureAction::ClosePreview));
+    assert_eq!(intent_action(&quiet, UiIntent::Command(VIEW_GOT_IT_COMMAND)), None);
 }
 
 #[test]

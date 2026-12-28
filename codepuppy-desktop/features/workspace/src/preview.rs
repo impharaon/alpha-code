@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use codepuppy_ui::components::{
-    Button, CodeView, FileAction, Item, JsonView, Mark, Markdown, MenuItem, Picture, PreviewCard, PreviewFrame,
-    PreviewLoading, PreviewPicture, Segmented, Skeleton, Stack, Status, StatusMark, TableView, file_menu,
+    Button, CodeView, FileAction, InlineNotice, Item, JsonView, Mark, Markdown, MenuItem, Picture, PreviewCard,
+    PreviewFrame, PreviewLoading, PreviewPicture, Segmented, Skeleton, Stack, Status, StatusMark, TableView, file_menu,
 };
 use codepuppy_ui::{BrandName, Choice, ChoiceLabel, CodeFace, IconName, Message, Node, Tone, UiIntent, nodes};
 
@@ -16,7 +16,8 @@ use crate::{
     ImageView, IntegrityBadge, MARKDOWN_KEY, OPEN_WITH_COMMAND, OfficeKindView, PICTURE_KEY, PREVIEW_BACK_COMMAND,
     PREVIEW_FORWARD_COMMAND, PREVIEW_RELOAD_COMMAND, PREVIEW_SURFACE_KEY, PictureView, PreviewBodyView, PreviewFormat,
     PreviewPaneState, PreviewPaneView, QUICK_LOOK_COMMAND, READ_AS_KEY, REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND,
-    TextLaid, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND, typed_line,
+    TextLaid, VIEW_GOT_IT_COMMAND, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND,
+    typed_line,
 };
 
 /// Its tab: the mark of its kind, its name and the button that closes it.
@@ -29,6 +30,7 @@ pub(crate) fn tab(props: &ViewProps) -> Item {
 fn mark(preview: &PreviewPaneView, name: Option<&str>) -> Mark {
     let ending = name.and_then(|name| name.rsplit_once('.')).map(|(_, ending)| ending.to_ascii_lowercase());
     let icon = match ending.as_deref() {
+        _ if preview.view.is_some() => IconName::Plug,
         _ if preview.answer.is_some() => IconName::Chart,
         Some("doc" | "docx") => return BrandName::Word.into(),
         Some("xls" | "xlsx") => return BrandName::Excel.into(),
@@ -130,6 +132,9 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
 
 /// How many lines stand for a document that is laid out, as in the released client.
 const LAID_OUT_LINES: usize = 6;
+
+/// How many stand for a view of a connector that is fetched.
+const VIEW_LINES: usize = 4;
 
 /// Whether something the chat produced is what was recorded of it. A file of the folder has no record, and
 /// neither has a block of an answer.
@@ -237,6 +242,9 @@ fn editor(props: &ViewProps, draft: &DraftView) -> Node {
 fn title(preview: &PreviewPaneView) -> ChoiceLabel {
     if let Some(path) = &preview.file {
         return ChoiceLabel::Text(path.rsplit('/').next().unwrap_or(path).to_owned());
+    }
+    if let Some(title) = preview.view.as_ref().and_then(|view| view.title.clone()) {
+        return ChoiceLabel::Text(title);
     }
     preview.answer.as_deref().map_or(Message::WorkspacePreviewLabel, block_name).into()
 }
@@ -355,6 +363,13 @@ fn body(props: &ViewProps) -> Vec<Node> {
     match &preview.state {
         // Its tab is there with a file only.
         PreviewPaneState::Empty => Vec::new(),
+        PreviewPaneState::Loading { format: Some(PreviewFormat::McpApp), .. } => {
+            nodes![of_connector(preview, Skeleton::new("workspace/view-loading").lines(VIEW_LINES).into())]
+        }
+        PreviewPaneState::NoView(problem) => {
+            let notice = InlineNotice::new("workspace/view-failed", Tone::Danger, problem.message());
+            nodes![of_connector(preview, notice.title(Message::ConnectorViewFailed).into())]
+        }
         PreviewPaneState::Loading { read, .. } => {
             let read = read.map(|(read, all)| {
                 let all = all.map(|all| format!(" / {}", byte_size(all))).unwrap_or_default();
@@ -382,6 +397,19 @@ fn body(props: &ViewProps) -> Vec<Node> {
         PreviewPaneState::NotConverted => refused(props, FAILED, Tone::Danger, Message::WorkspacePreviewNotConverted),
         PreviewPaneState::Failed => refused(props, FAILED, Tone::Danger, Message::WorkspacePreviewFailed),
     }
+}
+
+/// The frame of a view of a connector around what stands in its place.
+fn of_connector(preview: &PreviewPaneView, instead: Node) -> Node {
+    PreviewFrame::new("workspace/preview-frame", title(preview)).isolated().children(vec![instead]).into()
+}
+
+/// The page of a view was kept from an address. Which one is not said: it may tell what is nobody's business.
+fn blocked() -> Node {
+    let know = Button::new("workspace/view-got-it", Message::ConnectorViewGotIt).press(VIEW_GOT_IT_COMMAND);
+    let close = Button::new("workspace/view-close", Message::ConnectorViewClose).press(CLOSE_PREVIEW_COMMAND);
+    let notice = InlineNotice::new("workspace/view-blocked", Tone::Warning, Message::ConnectorViewBlocked);
+    notice.actions(nodes![know, close]).into()
 }
 
 /// What is in the file. What a native view draws has its place in here.
@@ -435,7 +463,8 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
         PreviewBodyView::Image(shown) => vec![image(preview, shown)],
         PreviewBodyView::NativeSurface => {
             let waits = preview.laying_out.then(|| Skeleton::new("workspace/preview-laying-out").lines(LAID_OUT_LINES));
-            let waits = waits.map(Node::from).into_iter();
+            let told = preview.view.as_ref().filter(|view| view.was_blocked).map(|_| blocked());
+            let waits = told.into_iter().chain(waits.map(Node::from));
             waits.chain([Node::NativeRegion { key: PREVIEW_SURFACE_KEY }]).collect()
         }
     };

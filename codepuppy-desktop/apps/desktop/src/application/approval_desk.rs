@@ -877,6 +877,11 @@ fn decision_of(verdict: HeldGateVerdict) -> EgressDecision {
 }
 
 impl EgressDesk {
+    /// How this computer reaches other hosts.
+    pub fn dialer(&self) -> Arc<dyn EgressDialer> {
+        Arc::clone(&self.dialer)
+    }
+
     /// The desk over the egress documents of `documents`. Destinations are reached through `dialer`;
     /// `run` is sixteen random bytes that name this run in the pass log.
     pub fn new(

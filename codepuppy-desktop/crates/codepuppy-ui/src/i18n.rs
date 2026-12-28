@@ -2822,6 +2822,23 @@ messages! {
     ConnectorTaskFailed = "connector.task.failed" { zh: "未能完成", en: "Couldn’t finish" }
     ConnectorTaskCancelled = "connector.task.cancelled" { zh: "已取消", en: "Cancelled" }
     ConnectorViewOpen = "connector.view.open" { zh: "打开交互视图", en: "Open interactive view" }
+    ConnectorViewFailed = "connector.view.failed" { zh: "无法打开应用", en: "This app can’t be opened" }
+    ConnectorViewInvalid = "connector.view.invalid" { zh: "这个应用的资源无效", en: "What the app sent can’t be shown." }
+    ConnectorViewDisconnected = "connector.view.disconnected" {
+        zh: "连接器已断开，重新连接后再打开",
+        en: "The connector is disconnected. Connect it again, then open the view."
+    }
+    ConnectorViewDenied = "connector.view.denied" { zh: "没有权限打开这个应用", en: "You don’t have access to this app." }
+    ConnectorViewNotDrawn = "connector.view.not-drawn" {
+        zh: "当前系统版本打不开应用视图",
+        en: "This version of the system can’t show app views."
+    }
+    ConnectorViewBlocked = "connector.view.blocked" {
+        zh: "已阻止该视图访问未允许的地址",
+        en: "This view was blocked from reaching an address that isn’t allowed"
+    }
+    ConnectorViewGotIt = "connector.view.got-it" { zh: "知道了", en: "Got it" }
+    ConnectorViewClose = "connector.view.close" { zh: "关闭视图", en: "Close this view" }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }

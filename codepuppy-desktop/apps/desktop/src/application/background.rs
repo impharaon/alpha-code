@@ -194,6 +194,7 @@ impl DesktopHost {
         core.forget_outcomes();
         changed |= core.follow_runtimes();
         core.follow_palette();
+        core.follow_connector_views();
         core.follow_preview_views();
         core.store_kept();
         changed

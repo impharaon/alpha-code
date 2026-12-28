@@ -15,6 +15,7 @@ import { engineProjectTrust } from "../../../../../../packages/ext/host/main/eng
 import { buildEngineServerOptions } from "../../../../../../packages/ext/host/main/engine-server-options"
 import { createHostCodeRequester } from "../../../../../../packages/ext/host/main/host-code-requester"
 import { publishInProcessEngine, type EngineFetch } from "../../../../../../packages/ext/host/main/in-process-engine"
+import { serveMcpRuntime } from "../../../../../../packages/ext/host/main/mcp-runtime-message"
 import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../../../../packages/ext/host/main/sidecar-bootstrap-gate"
 import { createCredentialRequester, publishAcknowledged } from "../../../../../../packages/ext/host/main/sidecar-credentials"
 import { assertExtPluginActive } from "../../../../../../packages/ext/host/main/sidecar-ext-ready"
@@ -32,6 +33,7 @@ import {
   installCodePuppyInlineConfigSource,
   publishCodePuppyCredentials,
 } from "../../../../../../packages/util/src/codepuppy-credentials"
+import { mcpRuntimes, onMcpRuntimeEvent } from "../../../../../../packages/util/src/codepuppy-mcp-runtime"
 
 // `packages/ext/scripts/build-engine.ts` does the same to these files. Without it nobody hears whether a tool reads
 // or writes there, and all of it passes for reading.
@@ -48,6 +50,7 @@ Bun.plugin({
 const port = (process as any).parentPort
 const post = (message: unknown) => port.postMessage(message)
 const credentials = createCredentialRequester(post)
+const connectors = serveMcpRuntime({ runtimes: mcpRuntimes, subscribe: onMcpRuntimeEvent, post })
 let packageManager: ReturnType<typeof createPackageManagerEnvironmentRequester> | undefined
 let engine: StoppableEngine | undefined
 
@@ -124,6 +127,7 @@ async function start(command: StartCommand) {
 async function stop() {
   credentials.close("sidecar stopping")
   packageManager?.close()
+  connectors.close()
   try {
     await stopSidecarEngine(engine)
   } finally {
@@ -134,6 +138,7 @@ async function stop() {
 
 port.on("message", (event: { data: unknown }) => {
   if (packageManager?.receive(event.data)) return
+  if (connectors.receive(event.data)) return
   const parsed = parseSidecarCommand(event.data)
   if (parsed.kind === "ignored") return
   if (parsed.kind === "invalid-start") {

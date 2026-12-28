@@ -511,6 +511,41 @@ fn a_question_is_copied_and_edited_from_the_line_that_shows_under_the_pointer() 
     assert_eq!(sent(&mut rt), [GO]);
 }
 
+/// A question that called something says what and what was said to it. What was made of that shows once its line is
+/// pressed, and one that has nothing more to show is no button.
+#[test]
+fn a_question_says_what_it_called_and_opens_to_what_was_made_of_it() {
+    let call = |look, name: &str, said: &str| Some(QuestionCall { look, name: name.to_owned(), said: said.to_owned() });
+    let question = |key: &'static str, made: &str, call| QuestionBubble::new(key, made).call(call);
+    let mut rt = window(nodes![
+        question("test/ran", "Deploy the site:\nto staging", call(CallLook::Command, "deploy", "to\nstaging")),
+        question("test/skill", "", call(CallLook::Skill, "pdf", "")),
+        question("test/prompt", "Ask", call(CallLook::Connector, "docs:ask", "")),
+    ]);
+    let clipboard = clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let heard = |rt: &Runtime<_>, key: &str| {
+        let line = read(rt, key);
+        (line.role(), line.label().map(str::to_owned), line.is_expanded())
+    };
+    let words = |words: &str| Some(words.to_owned());
+    let ran = |is_open| (A11yRole::Button, words("运行命令 · deploy to staging, 查看展开提示词"), Some(is_open));
+    assert_eq!(heard(&rt, "test/ran:call"), ran(false));
+    assert_eq!(heard(&rt, "test/skill:call"), (A11yRole::Group, words("运行技能 · pdf"), None));
+    assert_eq!(
+        heard(&rt, "test/prompt:call"),
+        (A11yRole::Button, words("MCP · docs:ask, 查看展开提示词"), Some(false))
+    );
+    let shows = |rt: &Runtime<_>| rt.elements().iter().any(|info| info.key.as_deref() == Some("test/ran:body"));
+    assert!(!shows(&rt));
+    press_at(&mut rt, "test/ran:call");
+    assert!(shows(&rt) && heard(&rt, "test/ran:call") == ran(true));
+    press_at(&mut rt, "test/ran:copy");
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("Deploy the site:\nto staging"));
+    press_at(&mut rt, "test/ran:call");
+    assert!(!shows(&rt));
+}
+
 /// The comments that went with a question are there as they were written, and are copied with it.
 #[test]
 fn a_question_says_what_was_written_on_lines_of_the_changes() {

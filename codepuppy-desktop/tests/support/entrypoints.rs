@@ -53,8 +53,8 @@ use codepuppy_platform::{
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{
-    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark, TierLook, Toasts,
-    menu_item_key, open_key,
+    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, QuestionBubble, SendState, StatusMark,
+    TierLook, Toasts, menu_item_key, open_key,
 };
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
@@ -1110,7 +1110,7 @@ impl EngineState {
         let payload = &item["payload"];
         chat.messages.push(json!({
             "id": item["id"], "type": "user", "time": { "created": NOW }, "text": payload["text"],
-            "metadata": payload["metadata"], "files": payload["files"],
+            "metadata": payload["metadata"], "files": payload["files"], "skills": payload["skills"],
         }));
         (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
         chat.changed.clear();
@@ -2356,6 +2356,15 @@ pub fn is_said(key: &str) -> bool {
 /// The texts of the chat a window shows, from the first to the last.
 pub fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
     drawn(rt).into_iter().filter(|(key, _)| is_said(key)).map(|row| row.1).collect()
+}
+
+/// What the messages of the chat a window shows called by the name after a `/`, from the first to the last, as it was
+/// written.
+pub fn called(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let keys = rt.elements().into_iter().filter_map(|info| info.key?.strip_suffix(":call").map(str::to_owned));
+    let calls = keys.filter_map(|key| page.component::<QuestionBubble>(&key)?.call.clone());
+    calls.map(|call| format!("/{} {}", call.name, call.said).trim_end().to_owned()).collect()
 }
 
 /// Whether a row of the timeline on screen reads `text`.

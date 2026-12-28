@@ -700,7 +700,7 @@ fn a_command_is_picked_from_the_list_and_run() {
 
     fill(&mut rt, COMPOSER, "to staging");
     hit(&mut rt, Key::Enter);
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     assert!(value(&rt, COMPOSER).is_empty());
     let commanded = world.engine.state().commanded.clone();
     assert_eq!(commanded, [json!({ "name": "deploy", "text": "to staging", "delivery": "queue" })]);
@@ -718,6 +718,63 @@ fn a_command_is_picked_from_the_list_and_run() {
     press(&mut rt, "conversation/send");
     until(&mut rt, "the prompt", |_| world.engine.prompts_of("sum it up") == 1);
     assert_eq!(last_prompt(&world)["skills"], json!([{ "id": "pdf" }]));
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+    quit(host, vec![rt]);
+}
+
+/// The chat says which command or skill was called and what was said to it, and not the text the engine made of that: a
+/// press on the line shows it. To edit the message is to call the same again. All of it is there in the next run.
+#[test]
+fn a_chat_says_what_was_called_and_opens_to_what_was_made_of_it() {
+    let world = World::new("chat-called");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let calls = |rt: &mut Runtime<WindowShell>, text: &str, all: &[&str]| {
+        fill(rt, COMPOSER, text);
+        press(rt, "conversation/send");
+        until(rt, text, |rt| called(rt) == all && value(rt, COMPOSER).is_empty());
+        world.engine.end_turn(&session);
+        until(rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    };
+    calls(&mut rt, "/deploy to staging", &["/deploy to staging"]);
+    calls(&mut rt, "/pdf sum it up", &["/deploy to staging", "/pdf sum it up"]);
+    let line = |rt: &Runtime<WindowShell>, at: usize| {
+        let lines = rt.elements().into_iter().filter_map(|info| info.key.filter(|key| key.ends_with(":call")));
+        lines.collect::<Vec<_>>()[at].clone()
+    };
+    let opens = |rt: &mut Runtime<WindowShell>| {
+        assert_eq!(rows(rt), ["hello"], "what was made of it is not shown by itself");
+        let heard = [0, 1].map(|at| label_of(rt, &line(rt, at)).unwrap());
+        let wanted = ["Ran command · deploy to staging", "Ran skill · pdf sum it up"];
+        assert_eq!(heard, wanted.map(|words| format!("{words}, View expanded prompt")));
+        let first = line(rt, 0);
+        press(rt, &first);
+        refresh(rt);
+        assert_eq!(rows(rt), ["hello", "Deploy the site: to staging"]);
+        press(rt, &first);
+        refresh(rt);
+        assert_eq!(rows(rt), ["hello"]);
+    };
+    opens(&mut rt);
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "what was called", |rt| called(rt) == ["/deploy to staging", "/pdf sum it up"]);
+    opens(&mut rt);
+    for (at, written) in [(1, "/pdf sum it up"), (0, "/deploy to staging")] {
+        let edit = line(&rt, at).replace(":call", ":edit");
+        press(&mut rt, &edit);
+        until(&mut rt, written, |rt| value(rt, COMPOSER) == written);
+    }
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "that it ran again", |_| world.engine.state().commanded.len() == 2);
+    let commanded = world.engine.state().commanded.clone();
+    assert_eq!(commanded[0], commanded[1]);
     assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
     quit(host, vec![rt]);
 }
@@ -787,7 +844,7 @@ fn a_command_that_does_not_run_gives_its_text_back() {
     assert_eq!(world.engine.prompts_of("/deploy to staging"), 0);
     world.engine.state().hides_commands = false;
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     quit(host, vec![rt]);
 }
 
@@ -811,10 +868,10 @@ fn a_command_whose_answer_is_lost_runs_once() {
     world.engine.state().lose_next_answer = true;
     give(&mut rt, "to staging");
     until(&mut rt, "the outcome", |rt| {
-        shows(rt, "Deploy the site: to staging") || says(rt, "conversation/rejected").is_some()
+        called(rt) == ["/deploy to staging"] || says(rt, "conversation/rejected").is_some()
     });
     assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER)), (None, String::new()));
-    assert!(shows(&rt, "Deploy the site: to staging"));
+    assert_eq!(called(&rt), ["/deploy to staging"]);
     assert_eq!(runs("to staging"), 1);
     world.engine.end_turn(&session);
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
@@ -845,7 +902,7 @@ fn a_command_whose_answer_is_lost_runs_once() {
     press(&mut rt, "conversation/reconcile");
     until(&mut rt, "that it was not sent", |rt| says(rt, "conversation/rejected").is_some());
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: nowhere"));
+    until(&mut rt, "the message of the command", |rt| called(rt).last().is_some_and(|last| last == "/deploy nowhere"));
     assert_eq!((runs("nowhere"), value(&rt, COMPOSER)), (1, String::new()));
     quit(host, vec![rt]);
 }
@@ -890,7 +947,7 @@ fn a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed()
     press(&mut rt, "conversation/send");
     until(&mut rt, "the next card", |rt| element(rt, &card("allow-once")).is_some());
     press(&mut rt, &card("allow-once"));
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
     assert_eq!((runs(), host.chat(id_of(&rt)).unwrap().session), (1, Some(session)));
     assert_eq!(world.engine.answers_to("per_first"), []);
@@ -1066,7 +1123,7 @@ fn a_command_that_ran_as_the_application_ended_is_not_there_to_run_again() {
     let mut rt = window(&host);
     go_back_to(&host, &mut rt, &session);
     until(&mut rt, "what became of it", |rt| {
-        shows(rt, "Deploy the site: to staging") && host.session_snapshot().outgoing.is_empty()
+        called(rt) == ["/deploy to staging"] && host.session_snapshot().outgoing.is_empty()
     });
     assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.state().commanded.len()), ("", 1));
     assert!(element(&rt, "conversation/reconcile").is_none());
@@ -2087,7 +2144,7 @@ fn the_turn_of_a_command_is_archived() {
     let session = asked(&world, &mut rt, TALK[0], TALK[1]);
     fill(&mut rt, COMPOSER, "/deploy to staging");
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
     world.engine.say(&session, "deployed");
     world.engine.end_turn(&session);

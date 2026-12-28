@@ -35,10 +35,10 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
-    ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Called, CalledOf, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay,
+    OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
+use codepuppy_ui::components::{CallLook, ChatStatus, OfferIcon, OfferLook, QuestionCall};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use codepuppy_workspace::{HowMuch, TurnFile};
@@ -310,15 +310,37 @@ fn model_name(models: &ModelsSnapshot, model: &EngineModelRef) -> String {
     known.unwrap_or_else(|| model.model_id.as_str().to_owned())
 }
 
-/// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
-fn timeline_row(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_writing: bool) -> TimelineRowView {
+/// What a page shows of `row`, which the turn that runs still writes if `is_writing`. It `called` something if the
+/// user did.
+fn timeline_row(
+    row: TimelineRow<'_>,
+    called: Option<Called<'_>>,
+    chat: &SessionId,
+    calls: Calls<'_>,
+    is_writing: bool,
+) -> TimelineRowView {
     TimelineRowView {
         part: row.part.id.clone(),
         message: row.message.id.clone(),
         is_users: row.message.role == MessageRole::User,
         begins_turn: row.begins_turn(),
-        item: timeline_item(row, chat, calls, is_writing),
+        item: match (&row.part.content, called) {
+            (PartContent::Text(text), Some(called)) => question_call(called, &text.text),
+            _ => timeline_item(row, chat, calls, is_writing),
+        },
     }
+}
+
+/// What `called` was and the text that was made of it.
+fn question_call(called: Called<'_>, made: &str) -> TimelineItemView {
+    let (made, comments) = codepuppy_session::said(made);
+    let look = match called.of {
+        CalledOf::Command => CallLook::Command,
+        CalledOf::Skill => CallLook::Skill,
+        CalledOf::Connector => CallLook::Connector,
+    };
+    let call = QuestionCall { look, name: called.name.to_owned(), said: called.said.to_owned() };
+    TimelineItemView::Called { call, made: made.to_owned(), comments }
 }
 
 const fn time(span: Span) -> TimeView {
@@ -546,7 +568,9 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let shown = rows.into_iter().enumerate().map(|(index, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
-        timeline_row(row, &viewport.session, calls, is_writing)
+        let called = Some(row.message).filter(|message| message.role == MessageRole::User);
+        let called = called.and_then(|message| session.called(message));
+        timeline_row(row, called, &viewport.session, calls, is_writing)
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -1374,7 +1398,7 @@ mod tests {
         let told = |rows: std::ops::Range<usize>| {
             let calls =
                 Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
-            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
+            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             let left = |opened: &MessageId, _: &[String]| {
                 let much = [Some(HowMuch::Bytes(9)), Some(HowMuch::Lines { added: 0, removed: 2 })];
@@ -1518,7 +1542,7 @@ mod tests {
             let models = ModelsSnapshot::initial(AccountEpoch::new(1));
             let calls =
                 Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
-            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
+            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             say_when_plans_return(&mut page, |_| 480, &I18nCatalog::new(Locale::ZhCn));
             assert_eq!(retries(&chat), Some(RetryView { attempt: 3, cause: Some(FailureCause::TooOften) }));

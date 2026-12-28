@@ -5,13 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::session::{AnsweredQuestion, PlannedTask, SentComment, TaskState};
 use codepuppy_ui::components::{
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
-    ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
-    ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown,
-    MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
-    ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField,
-    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice,
-    TurnStep, TurnStepState, TurnSteps, offer_row_key,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, CallLook,
+    ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip,
+    ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark,
+    Markdown, MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills,
+    PanelSide, ProducedFile, QuestionBubble, QuestionCall, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar,
+    Risk, SearchField, SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TaskList, TextField, TierLook,
+    TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
@@ -252,6 +252,10 @@ fn question(key: &'static str, text: &str) -> QuestionBubble {
     question.dot(Some(ModeDot::Tier(TierLook::Auto))).edit("gallery/edit", say("编辑重发"), GO)
 }
 
+fn called(look: CallLook, name: &str, said: &str) -> Option<QuestionCall> {
+    Some(QuestionCall { look, name: say(name), said: say(said) })
+}
+
 /// What was written on two lines of the changes, one of them an older version of its file.
 fn comments() -> Vec<Node> {
     let card = |line: u32, text: &str, note: &str| {
@@ -311,7 +315,11 @@ pub fn over(chosen: usize) -> Node {
             "gallery/turn-1",
             nodes![
                 CompactionNote::new("gallery/compacted", say("上下文已压缩"), say("保留要点"), Some(kept)),
-                question("gallery/question-1", "再快一点"),
+                question("gallery/question-1", "请检查最近一次提交，列出风险。").call(called(
+                    CallLook::Command,
+                    "review",
+                    "最近一次提交"
+                )),
                 TurnNotice::new("gallery/stopped", TurnEnd::Stopped, say("已由你停止")).way(
                     "gallery/go-on",
                     say("继续生成"),

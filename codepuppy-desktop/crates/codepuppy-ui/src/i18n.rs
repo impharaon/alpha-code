@@ -2697,6 +2697,10 @@ messages! {
     }
     ConversationCopyMessage = "conversation.copy.message" { zh: "复制消息", en: "Copy message" }
     ConversationCopyAnswer = "conversation.copy.answer" { zh: "复制回复", en: "Copy response" }
+    ConversationRanCommand = "conversation.called.command" { zh: "运行命令 ·", en: "Ran command ·" }
+    ConversationRanSkill = "conversation.called.skill" { zh: "运行技能 ·", en: "Ran skill ·" }
+    ConversationRanPrompt = "conversation.called.connector" { zh: "MCP ·", en: "MCP ·" }
+    ConversationSeePrompt = "conversation.called.prompt" { zh: "查看展开提示词", en: "View expanded prompt" }
     ConversationTurnFailed = "conversation.turn.failed" { zh: "这轮回复没有完成", en: "This reply didn't finish" }
     FailureMoney = "failure.money" { zh: "余额或会员不足", en: "Not enough balance or membership" }
     FailurePlan = "failure.plan" { zh: "会员额度已用完。", en: "Your membership allowance is used up." }

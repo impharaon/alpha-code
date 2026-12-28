@@ -173,7 +173,8 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
 /// What the user said, with what went along.
 fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog: &I18nCatalog) -> Option<Node> {
     let (sent, dot) = sent(turn, catalog);
-    let (mut first, mut texts, mut comments, mut files) = (None, Vec::new(), Vec::new(), Vec::new());
+    let (mut first, mut call, mut texts) = (None, None, Vec::new());
+    let (mut comments, mut files) = (Vec::new(), Vec::new());
     for row in rows {
         match &row.item {
             TimelineItemView::UserText { text } if !text.is_empty() => {
@@ -185,6 +186,12 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
                 texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
                 comments.extend(sent);
             }
+            TimelineItemView::Called { call: called, made, comments: sent } => {
+                first.get_or_insert(*row);
+                call = Some(called.clone());
+                texts.extend(Some(made.as_str()).filter(|text| !text.is_empty()));
+                comments.extend(sent);
+            }
             TimelineItemView::Attachment(file) => files.push(chip(item_key(&row.part), file).sent().into()),
             _ => {}
         }
@@ -194,7 +201,7 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
         return (!files.is_empty()).then(|| QuestionBubble::new(key, "").files(files).meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let mut question = QuestionBubble::new(key.clone(), texts.join("\n")).files(files).meta(sent).dot(dot);
+    let mut question = QuestionBubble::new(key.clone(), texts.join("\n")).call(call).files(files).meta(sent).dot(dot);
     if !comments.is_empty() {
         let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
         question = question.comments(label, cards(&key, comments.into_iter()));

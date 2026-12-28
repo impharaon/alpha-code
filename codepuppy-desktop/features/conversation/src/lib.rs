@@ -32,7 +32,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, TaskList, Text, markdown_block, markdown_link,
+    OfferLook, QuestionCall, TaskList, Text, markdown_block, markdown_link,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
@@ -404,6 +404,12 @@ pub enum TimelineItemView {
     /// What the user wrote, which may be nothing, and the comments on lines of the changes that went along.
     Commented {
         text: String,
+        comments: Vec<SentComment>,
+    },
+    /// What was called by the name after a `/`, what was said to it and the text that was made of that.
+    Called {
+        call: QuestionCall,
+        made: String,
         comments: Vec<SentComment>,
     },
     AssistantText {
@@ -1316,7 +1322,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             (
                 TimelineRowView {
                     message,
-                    item: TimelineItemView::UserText { .. } | TimelineItemView::Commented { .. },
+                    item:
+                        TimelineItemView::UserText { .. }
+                        | TimelineItemView::Commented { .. }
+                        | TimelineItemView::Called { .. },
                     ..
                 },
                 _,

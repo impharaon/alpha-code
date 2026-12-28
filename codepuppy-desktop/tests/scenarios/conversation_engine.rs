@@ -733,7 +733,10 @@ fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
     machine.gateway.says_next("told");
     write(&folder.join("go"), b"");
     run.ends_with("told");
-    assert_eq!(rows(&run.rt), ["Deploy to staging by friday", "deployed", "and tell me", "told"]);
+    assert_eq!(
+        (rows(&run.rt), called(&run.rt)),
+        (["deployed", "and tell me", "told"].map(String::from).into(), vec!["/deploy to staging".to_owned()])
+    );
     assert_eq!((told(&machine).len(), began()), (2, 2));
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();

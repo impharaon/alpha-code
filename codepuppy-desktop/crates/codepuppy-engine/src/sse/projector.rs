@@ -221,7 +221,9 @@ impl EventProjector {
             }
             self.elicitations.insert(prompt.id.clone(), directory.to_owned());
         }
-        Some(EngineElicitation { prompt, directory: self.directory(directory) })
+        // `packages/core/src/mcp/index.ts`.
+        let is_of_connector = form.pointer("/metadata/kind").and_then(Value::as_str) == Some("mcp-elicitation");
+        Some(EngineElicitation { prompt, is_of_connector, directory: self.directory(directory) })
     }
 
     /// The folder the question `id` was asked in, for one that belongs to no session.

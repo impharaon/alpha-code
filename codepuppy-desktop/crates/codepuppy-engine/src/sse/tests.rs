@@ -1286,6 +1286,7 @@ fn a_question_is_reported_with_its_folder_and_again_when_it_is_over() {
         assert_eq!(asked.directory, Ok(work.clone()));
         assert_eq!((json!(asked.prompt.id), json!(asked.prompt.owner)), (id.clone(), owner.clone()));
         assert_eq!(asked.prompt.fields.len(), 1);
+        assert_eq!(asked.is_of_connector, form["metadata"]["kind"] == "mcp-elicitation", "{form}");
         // Only what belongs to no session has to be found by its folder.
         let folder = projector.folder_of_elicitation(&asked.prompt.id);
         assert_eq!(folder.as_deref(), (owner == "global").then_some("/work"));

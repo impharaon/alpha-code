@@ -45,6 +45,7 @@ pub(crate) mod history;
 pub(crate) mod left_work;
 mod offers;
 mod origin;
+mod plugins;
 mod records;
 mod tool_rules;
 mod user_files;

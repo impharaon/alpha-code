@@ -202,6 +202,11 @@ pub mod kind {
     pub const CONNECTOR_REQUEST: &str = "codepuppy.mcp-runtime.request";
     pub const CONNECTOR_REPLY: &str = "codepuppy.mcp-runtime.reply";
     pub const CONNECTOR_ABORT: &str = "codepuppy.mcp-runtime.abort";
+    /// What the plugins of a chat hear of the user (`PackageSessionMessage`,
+    /// `packages/ext/host/main/codepuppy-sidecar-messages.ts`).
+    pub const PLUGIN_SESSION: &str = "codepuppy.plugin.session";
+    /// They have done what they have for it, or it reached none. The body has no `type` member.
+    pub const PLUGIN_SESSION_REPLY: &str = "codepuppy.plugin.session.reply";
 }
 
 /// Why a message could not be built, decoded or answered.

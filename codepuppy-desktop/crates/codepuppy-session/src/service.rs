@@ -28,6 +28,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot, SendFailure,
 };
 
+use crate::attended::Attended;
 use crate::comments::{Claim, OpenClaims, is_comments, without_comments};
 use crate::composer::{
     CallKind, ENGINE_AGENT, Looked, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts,
@@ -399,6 +400,7 @@ pub struct SessionService {
     checkpoint_notices: Vec<CheckpointNotice>,
     /// Chat keys whose outgoing messages were returned on account change or loss of their engine, so the host says why.
     pub(crate) returned_queued: Vec<DraftKey>,
+    pub(crate) attended: Attended,
 }
 
 impl SessionService {
@@ -575,6 +577,7 @@ impl SessionService {
             }
             Command::HelperFound(helper) => self.snapshot.helper_found(helper),
             Command::ChatGone { session, is_deleted } => {
+                self.nobody_attends(&session);
                 self.drop_moving_revert(&session, CheckpointDropReason::ChatChanged);
                 self.snapshot.moving.remove(&session);
                 self.snapshot.outgoing.retain(|_, rec| {

@@ -2403,6 +2403,7 @@ mod tests {
         let chat = host.chat(window).unwrap();
         let asked = |id: &str, owner: &str| EngineElicitation {
             prompt: question(id, owner),
+            is_of_connector: false,
             directory: Ok(chat.directory.clone()),
         };
         let say = |said: EngineLiveNotification| engine.says.lock().unwrap().push_back(said);
@@ -2452,7 +2453,11 @@ mod tests {
         settle(&host);
         let directory = host.chat(window).unwrap().directory;
         let ask = |id: &str| {
-            let asked = EngineElicitation { prompt: question(id, "global"), directory: Ok(directory.clone()) };
+            let asked = EngineElicitation {
+                prompt: question(id, "global"),
+                is_of_connector: false,
+                directory: Ok(directory.clone()),
+            };
             *engine.waits.lock().unwrap() = vec![asked.clone()];
             engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
             settle(&host);
@@ -2513,8 +2518,11 @@ mod tests {
         let directory = host.chat(window).unwrap().directory;
         engine.works_for.lock().unwrap().insert(session("ses_child"), session("ses_run"));
         host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(BTreeMap::from([(session("ses_run"), None)]));
-        let asked =
-            |id: &str, owner: &str| EngineElicitation { prompt: question(id, owner), directory: Ok(directory.clone()) };
+        let asked = |id: &str, owner: &str| EngineElicitation {
+            prompt: question(id, owner),
+            is_of_connector: false,
+            directory: Ok(directory.clone()),
+        };
         let say = |said: EngineLiveNotification| engine.says.lock().unwrap().push_back(said);
         // Each with who asked it, in the order the engine heard.
         let told = || -> Vec<(String, String)> {
@@ -2580,7 +2588,11 @@ mod tests {
             let unattended = BTreeMap::from([(session("ses_run"), None)]);
             host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(unattended);
 
-            let asked = EngineElicitation { prompt: question("frm_1", asks), directory: Ok(directory.clone()) };
+            let asked = EngineElicitation {
+                prompt: question("frm_1", asks),
+                is_of_connector: false,
+                directory: Ok(directory.clone()),
+            };
             engine.waits.lock().unwrap().push(asked.clone());
             engine.unsaid.store(1, Ordering::SeqCst);
             engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
@@ -2613,8 +2625,11 @@ mod tests {
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ChatsChanged);
         settle(&host);
         let directory = host.chat(window).unwrap().directory;
-        *engine.waits.lock().unwrap() =
-            vec![EngineElicitation { prompt: question("frm_1", "global"), directory: Ok(directory.clone()) }];
+        *engine.waits.lock().unwrap() = vec![EngineElicitation {
+            prompt: question("frm_1", "global"),
+            is_of_connector: false,
+            directory: Ok(directory.clone()),
+        }];
         *engine.chats.lock().unwrap() = Some(vec![kept(&host, window, "ses_1", Some("之后"), 20)]);
         engine.lines.lock().unwrap().push(line("ses_child", "ses_1", true));
         engine.histories.lock().unwrap().extend([Ok(history(9)), Ok(history(9))]);

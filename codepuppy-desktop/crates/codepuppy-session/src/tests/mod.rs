@@ -1,6 +1,7 @@
 //! Unit tests of the session domain on deterministic id ports and a scripted engine.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod attended;
 mod called;
 mod chats;
 mod checkpoint;

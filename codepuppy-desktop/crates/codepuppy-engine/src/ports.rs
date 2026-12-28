@@ -899,8 +899,9 @@ impl EngineConnectionHandle {
         self.effect(&EngineRequest::patch(&["api", "session", session.as_str()], &json!({ "title": name })))
     }
 
-    /// Deletes a chat. One that is gone already is as deleted as it can be.
+    /// Deletes a chat, after its plugins have ended with it. One that is gone already is as deleted as it can be.
     fn delete(&self, session: &SessionId) -> Effect {
+        self.ends_for_plugins(session);
         gone_is_done(self.effect(&EngineRequest::delete(&["api", "session", session.as_str()])))
     }
 

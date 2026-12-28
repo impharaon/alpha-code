@@ -22,7 +22,10 @@ use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::{PackageLease, ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
-use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
+use codepuppy_session::{
+    CallKind, ChatLeft, ChatNews, ChatWaits, EngineControl, EngineControlPort, NewsOfChat, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, SlashCall,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -948,6 +951,75 @@ fn what_is_asked_of_the_connectors_is_answered_refused_or_given_up() {
     bench.supervisor.stop_all();
     assert_eq!(left.wait(SOON), Some(Err(ConnectorFault::EngineLost)));
     assert!(connection.ask_connectors(&view("ui://docs/chart")).is_err(), "nothing is asked of an engine that is gone");
+}
+
+/// What a chat has for the user goes as `parsePackageSessionMessage` (`packages/ext/host/main/codepuppy-sidecar-messages.ts`)
+/// takes it. The answer has no `type` (`packages/ext/src/hub-bridge.ts`) and comes back all the same. A chat is deleted
+/// once its plugins have ended with it, whatever they say of that.
+#[test]
+fn the_plugins_hear_what_a_chat_has_for_the_user_and_end_with_one_that_is_deleted() {
+    let bench = Bench::new("plugins");
+    let StartedEngine { process, connection, .. } = started_with(
+        &bench,
+        &bench.supervisor,
+        "port.on('message', ({ data }) => {
+           if (data.type !== 'codepuppy.plugin.session') return
+           console.log('said', JSON.stringify(data))
+           const answers = () => {
+             if (data.sessionId === 'ses_gone') console.log('said', JSON.stringify('ended'))
+             port.postMessage({ id: data.id, ok: false, error: 'a hook broke' })
+           }
+           setTimeout(answers, 100)
+         })",
+    );
+    let news = |title: Option<&str>, news: ChatNews| NewsOfChat {
+        session: SessionId::new("ses_1").unwrap(),
+        title: title.map(str::to_owned),
+        news,
+    };
+    let waits = |for_what: ChatWaits, called: &str| ChatNews::Waits { for_what, occurrence: called.to_owned() };
+    let all = [
+        news(Some("The report"), ChatNews::Left(ChatLeft::ForAnother)),
+        news(None, ChatNews::Left(ChatLeft::ForNone)),
+        news(None, ChatNews::Left(ChatLeft::SignedOut)),
+        news(Some("The report"), waits(ChatWaits::Permission(String::from("bash")), "per_1")),
+        news(None, waits(ChatWaits::Answer(String::from("Which one?")), "frm_1")),
+        news(Some("The report"), waits(ChatWaits::NextMessage, "msg_1")),
+        news(None, waits(ChatWaits::NextMessage, "msg_2")),
+    ];
+    let answers = all.each_ref().map(|news| connection.plugins_hear(news).unwrap());
+    for answer in &answers {
+        assert!(matches!(answer.wait(SOON), Some(RequestOutcome::Replied { .. })), "{answer:?}");
+    }
+    let told = |kind: &str, message: &str, called: &str, title: Option<&str>| {
+        let mut told = json!({ "notificationType": kind, "message": message, "occurrenceId": called });
+        title.into_iter().for_each(|title| told["title"] = json!(title));
+        json!({ "action": "notification", "notification": told })
+    };
+    let heard = [
+        json!({ "action": "leave", "reason": "resume" }),
+        json!({ "action": "leave", "reason": "clear" }),
+        json!({ "action": "leave", "reason": "logout" }),
+        told("permission_prompt", "bash", "per_1", Some("The report")),
+        told("elicitation_dialog", "Which one?", "frm_1", None),
+        told("idle_prompt", "The report", "msg_1", Some("The report")),
+        told("idle_prompt", "ses_1", "msg_2", None),
+    ];
+    let said_of_it = said(&process).into_iter().map(|mut said| {
+        let said_by = said.as_object_mut().unwrap();
+        assert!(said_by.remove("id").is_some_and(|id| id.is_u64()));
+        assert_eq!(said_by.remove("type"), Some(json!("codepuppy.plugin.session")));
+        assert_eq!(said_by.remove("sessionId"), Some(json!("ses_1")));
+        said
+    });
+    assert_eq!(said_of_it.collect::<Vec<_>>(), heard);
+
+    let gone = SessionId::new("ses_gone").unwrap();
+    connection.control(&EngineControl::Delete { session: gone }).unwrap();
+    let [.., asked, ended] = &said(&process)[..] else { panic!() };
+    assert_eq!((&asked["reason"], ended), (&json!("clear"), &json!("ended")), "it is deleted behind that");
+    bench.supervisor.stop_all();
+    assert!(connection.plugins_hear(&all[0]).is_none(), "nobody hears it any more");
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────

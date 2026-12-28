@@ -77,8 +77,9 @@ pub(super) enum EngineEffect {
     CallStopped(SessionId),
     /// Whether the engine still waits for the answer to this question is not known.
     QuestionUncertain(ElicitationRequestId),
-    /// The engine that was started for what `window` wanted runs, or does not.
-    Started { window: WindowId, wanted: Wanted, runs: bool },
+    /// The engine that was started for what `window` wanted runs, or does not. `None`: the account it was asked for has
+    /// gone, which says nothing of an engine, and whoever is there now is asked anew.
+    Started { window: WindowId, wanted: Wanted, runs: Option<bool> },
     /// The engine said what it holds of a session; `None` when it is gone or says nothing any more.
     /// `known` are the requests of it that were shown before.
     SessionRead { session: SessionId, known: Vec<ApprovalRequestId>, read: Option<Box<SessionRead>> },
@@ -358,11 +359,14 @@ impl HostCore {
                         starting.swap_remove(at);
                     }
                 }
+                let (runs, is_refused) = (runs == Some(true), runs == Some(false));
                 match wanted {
                     Wanted::History(session) if runs => self.read_for(window, session),
-                    Wanted::Chats if !runs => self.chats_unlisted(None),
-                    Wanted::Changes(session) => self.changes_engine_started(session, runs),
-                    Wanted::Files(session) => self.files_engine_started(session, runs),
+                    Wanted::Chats if is_refused => self.chats_unlisted(None),
+                    // The next engine lists them all.
+                    Wanted::Chats if !runs => self.server.news.chats.forget(&()),
+                    Wanted::Changes(session) => self.changes_engine_started(session, !is_refused),
+                    Wanted::Files(session) => self.files_engine_started(session, !is_refused),
                     Wanted::History(_) | Wanted::Chats => {}
                 }
                 self.kernel.redraw();
@@ -410,19 +414,24 @@ impl HostCore {
             Wanted::History(_) => &[Scope::Account, Scope::Session],
             Wanted::Chats | Wanted::Changes(_) | Wanted::Files(_) => &[Scope::Account],
         };
-        let (history, unheard) = (wanted.history().cloned(), wanted.clone());
+        let (history, unheard, unasked) = (wanted.history().cloned(), wanted.clone(), wanted.clone());
+        let ended = move |effects: &mut Effects, wanted, runs| {
+            effects.look_again(EngineEffect::Started { window, wanted, runs });
+        };
         let start = move || -> Settle<ServerScope> {
             let started = engine.request_blocking(owner, EngineDemand::user(subject));
-            let ended = started.map(|held| drop(EngineHold::new(engine, held)));
-            Box::new(move |_, _, effects| {
-                effects.look_again(EngineEffect::Started { window, wanted, runs: ended.is_ok() });
-                ended.err().map(|error| not_started(&error))
+            let started = started.map(|held| drop(EngineHold::new(engine, held)));
+            Box::new(move |_, standing, effects| {
+                let runs = started.is_ok();
+                ended(effects, wanted, (runs || standing.is_current()).then_some(runs));
+                started.err().map(|error| not_started(&error))
             })
         };
-        let start = Job::on(LaneName::Engine, start).asked_in(window).within(within).if_lost(move |_, _, effects| {
-            effects.look_again(EngineEffect::Started { window, wanted: unheard, runs: false });
+        let start = Job::on(LaneName::Engine, start).asked_in(window).within(within);
+        let start = start.if_lost(move |_, standing, effects| {
+            ended(effects, unheard, standing.is_current().then_some(false));
         });
-        self.submit(start)?;
+        self.submit(start.if_not_begun(move |_, _, effects| ended(effects, unasked, None)))?;
         self.server.news.starting.extend(history);
         Ok(())
     }
@@ -615,7 +624,13 @@ impl HostCore {
                 self.workspace.service().folder_changed(&FolderChange { event, directory, file });
             }
             EngineLiveNotification::ModelsChanged => self.server.news.models.want(()),
-            EngineLiveNotification::ConnectorsChanged => self.connectors_changed(),
+            EngineLiveNotification::ConnectorsChanged => {
+                self.connectors_changed();
+                // What is left of a rule about a tool that was not there can be taken back now.
+                if self.approvals.view().snapshot.has_leftovers() {
+                    self.settle_leftovers();
+                }
+            }
             EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
             EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
             EngineLiveNotification::ChatGone { session, is_deleted } => self.chat_gone(session, is_deleted),
@@ -1342,11 +1357,17 @@ mod tests {
     use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_engine::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
-    use codepuppy_engine::{DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure};
+    use codepuppy_engine::{
+        DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure, ToolRulesError, ToolRulesOf,
+    };
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_permissions::rules::AccountPartition;
+    use codepuppy_permissions::tool_inventory::ToolInventory;
+    use codepuppy_permissions::tool_policy::{
+        EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState,
+    };
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, TextPart,
         TimelineEvent,
@@ -1367,6 +1388,7 @@ mod tests {
     use crate::application::approvals::tests::SlowRepository;
     use crate::application::input::tests::run_tool;
     use crate::application::kernel::LOOK_UPS;
+    use crate::application::receipts::nothing;
     use crate::composition::engine::{
         Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart, LazyRegistration,
@@ -1391,6 +1413,8 @@ mod tests {
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
         /// Which engine generation each prompt was submitted to.
         submitted_on: Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>,
+        /// Which of its generations was told to do something with a chat.
+        controls: Mutex<Vec<(u64, codepuppy_session::EngineControl)>>,
         /// How often it was started.
         starts: Mutex<usize>,
         /// The next one that is told to stop is gone once the other end is.
@@ -1422,6 +1446,10 @@ mod tests {
         tool_policy_dir: Mutex<Option<PathBuf>>,
         /// Which of its generations was told to keep a rule about a tool.
         tool_rules: Mutex<Vec<u64>>,
+        /// The connector of [`ISSUES`] runs.
+        lists_issues: AtomicBool,
+        /// What happens while it is told what to do with a chat.
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     /// A connection to an engine that says nothing any more.
@@ -1437,6 +1465,9 @@ mod tests {
         let handle = connections.open(ConnectionSpec::new(identity, None)).unwrap();
         (connections, handle)
     }
+
+    /// A tool of a connector.
+    const ISSUES: &str = "mcp:github:create_issue";
 
     /// The engine as each of its ports.
     struct Handle(Arc<Engine>);
@@ -1507,7 +1538,10 @@ mod tests {
     }
 
     impl EngineControlPort for Handle {
-        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+        fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+            self.0.is_told();
+            let generation = self.0.generation.lock().unwrap().unwrap().get();
+            self.0.controls.lock().unwrap().push((generation, request.clone()));
             Ok(())
         }
 
@@ -1529,6 +1563,11 @@ mod tests {
     }
 
     impl Engine {
+        fn is_told(&self) {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            meanwhile.into_iter().for_each(|happens| happens());
+        }
+
         /// An answer to what another engine asked is refused, as the connection does it.
         fn hears(
             &self,
@@ -1616,36 +1655,45 @@ mod tests {
             DirectoryOpened::Opened
         }
 
+        fn tool_inventory(
+            &self,
+            directory: Option<&CanonicalDirectory>,
+            of: ToolRulesOf,
+        ) -> Result<ToolInventory, ToolRulesError> {
+            let (_, partition, records) = self.tool_records(directory, of)?;
+            let about = ToolPolicySelector::Tool { canonical: String::from(ISSUES) };
+            let record = records.iter().find(|record| *record.selector() == about);
+            let (nobody, digest) =
+                (serde_json::json!({ "kind": "not-asserted" }), format!("sha256:{}", "a".repeat(64)));
+            let service = serde_json::json!({
+                "source": "mcp", "origin": "github", "class": "third-party-mcp", "authority": nobody,
+                "bindingDigest": digest, "tools": [{
+                    "canonical": ISSUES, "identity": { "source": "mcp", "origin": "github", "name": "create_issue" },
+                    "technicalId": "github_create_issue", "authority": nobody, "bindingDigest": digest, "record": record,
+                    "effective": { "state": "ask", "reason": { "kind": "default", "class": "third-party-mcp" } },
+                    "newlyDiscovered": false,
+                }],
+            });
+            let services: Vec<_> = self.0.lists_issues.load(Ordering::SeqCst).then_some(service).into_iter().collect();
+            let inventory = serde_json::json!({
+                "version": 1, "partition": partition, "user": { "status": "ok" }, "managed": { "status": "ok" },
+                "classRecords": [], "services": services, "invalid": { "count": 0, "entries": [] },
+            });
+            Ok(serde_json::from_value(inventory).unwrap())
+        }
+
         fn set_tool_rule(
             &self,
             directory: Option<&CanonicalDirectory>,
-            of: codepuppy_engine::ToolRulesOf,
-            rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
-        ) -> Result<(), codepuppy_engine::ToolRulesError> {
+            of: ToolRulesOf,
+            rule: &ToolPolicyRecord,
+        ) -> Result<(), ToolRulesError> {
             use codepuppy_contracts::primitives::UtcTimestamp;
-            use codepuppy_contracts::storage::RawReadOutcome;
             use codepuppy_engine::managed::write_tool_policy;
             use codepuppy_engine::sidecar_wire::{ToolPolicyWriteReply, ToolPolicyWriteRequest};
-            use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord};
 
             self.0.tool_rules.lock().unwrap().extend(self.0.generation.lock().unwrap().map(|told| told.get()));
-            let Some(folder) = self.0.tool_policy_dir.lock().unwrap().clone() else {
-                return Err(codepuppy_engine::ToolRulesError::Starting);
-            };
-            let workspace = match (of, directory) {
-                (codepuppy_engine::ToolRulesOf::Everywhere, _) | (_, None) => EVERYWHERE.to_owned(),
-                (codepuppy_engine::ToolRulesOf::Folder, Some(dir)) => dir.as_str().to_owned(),
-            };
-            let partition = ToolPolicyPartition::new("anonymous", workspace)
-                .map_err(|_| codepuppy_engine::ToolRulesError::InvalidRule)?;
-            let path = folder.join(partition.file_name());
-            let mut records: Vec<ToolPolicyRecord> = match codepuppy_storage::read_raw(&path) {
-                Ok(RawReadOutcome::Bytes(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .and_then(|doc| serde_json::from_value(doc.get("records")?.clone()).ok())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
+            let (folder, partition, mut records) = self.tool_records(directory, of)?;
             records.retain(|existing| existing.selector() != rule.selector());
             records.push(rule.clone());
             let reply = write_tool_policy(
@@ -1656,8 +1704,35 @@ mod tests {
             );
             match reply {
                 ToolPolicyWriteReply::Written { .. } => Ok(()),
-                ToolPolicyWriteReply::Failed { .. } => Err(codepuppy_engine::ToolRulesError::NotWritten),
+                ToolPolicyWriteReply::Failed { .. } => Err(ToolRulesError::NotWritten),
             }
+        }
+    }
+
+    impl Handle {
+        /// The rules of the tools that are kept for this place, and where.
+        fn tool_records(
+            &self,
+            directory: Option<&CanonicalDirectory>,
+            of: ToolRulesOf,
+        ) -> Result<(PathBuf, ToolPolicyPartition, Vec<ToolPolicyRecord>), ToolRulesError> {
+            use codepuppy_contracts::storage::RawReadOutcome;
+
+            let folder = self.0.tool_policy_dir.lock().unwrap().clone().ok_or(ToolRulesError::Starting)?;
+            let workspace = match (of, directory) {
+                (ToolRulesOf::Everywhere, _) | (_, None) => EVERYWHERE,
+                (ToolRulesOf::Folder, Some(directory)) => directory.as_str(),
+            };
+            let partition =
+                ToolPolicyPartition::new("anonymous", workspace).map_err(|_| ToolRulesError::InvalidRule)?;
+            let records = match codepuppy_storage::read_raw(&folder.join(partition.file_name())) {
+                Ok(RawReadOutcome::Bytes(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|doc| serde_json::from_value(doc.get("records")?.clone()).ok())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Ok((folder, partition, records))
         }
     }
 
@@ -2759,9 +2834,9 @@ mod tests {
                 let asks = |what| ask_from(&host, &engine, ("ses_1", &here), "per_1", what, None);
                 match kind {
                     "tool" => {
-                        let mut says = gate("mcp:github:create_issue", "policy");
+                        let mut says = gate(ISSUES, "policy");
                         says["policy"]["bindingDigest"] = format!("sha256:{}", "a".repeat(64)).into();
-                        asks(("mcp:github:create_issue", &["call:1"], says));
+                        asks((ISSUES, &["call:1"], says));
                     }
                     "command" => asks(("shell", &["ls"], serde_json::Value::Null)),
                     _ => {
@@ -2806,6 +2881,208 @@ mod tests {
             ((kind, next), (Vec::new(), Vec::new(), 1 + usize::from(is_followed)), (Vec::new(), true, said))
         };
         assert_eq!(seen, ways.map(nothing).collect::<Vec<_>>());
+    }
+
+    /// An engine runs before its connectors do. What an answer wrote about a tool of one that the engine before did not
+    /// take is taken back as soon as the tool is there, and not only when something else is decided.
+    #[test]
+    fn the_rule_of_a_tool_is_taken_back_once_the_next_engine_has_the_tool() {
+        let (host, engine, window) = chat("tool-later");
+        let (work, handle) = (CanonicalDirectory::new("/work").unwrap(), Handle(Arc::clone(&engine)));
+        let about = ToolPolicySelector::Tool { canonical: String::from(ISSUES) };
+        let before = ToolPolicyRecord::new(about, ToolPolicyState::Ask, None).unwrap();
+        handle.set_tool_rule(Some(&work), ToolRulesOf::Folder, &before).unwrap();
+        let state = || {
+            let (_, _, records) = handle.tool_records(Some(&work), ToolRulesOf::Folder).unwrap();
+            records.iter().map(ToolPolicyRecord::state).collect::<Vec<_>>()
+        };
+        engine.lists_issues.store(true, Ordering::SeqCst);
+        engine.is_silent.store(true, Ordering::SeqCst);
+        let here = host.chat(window).unwrap().directory;
+        let mut says = gate(ISSUES, "policy");
+        says["policy"]["bindingDigest"] = format!("sha256:{}", "a".repeat(64)).into();
+        ask_from(&host, &engine, ("ses_1", &here), "per_1", (ISSUES, &["call:1"], says), None);
+        settle(&host);
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        let mut seen = vec![("nobody knows whether it was taken", state())];
+
+        engine.lists_issues.store(false, Ordering::SeqCst);
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        lazy.end_running(EngineDemand::user("test"));
+        lazy.give_back(lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap());
+        settle(&host);
+        seen.push(("its connector does not run yet", state()));
+
+        engine.lists_issues.store(true, Ordering::SeqCst);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ConnectorsChanged);
+        settle(&host);
+        seen.push(("the tool is there", state()));
+        let ought = [
+            ("nobody knows whether it was taken", vec![ToolPolicyState::Enabled]),
+            ("its connector does not run yet", vec![ToolPolicyState::Enabled]),
+            ("the tool is there", vec![ToolPolicyState::Ask]),
+        ];
+        assert_eq!(seen, ought);
+    }
+
+    /// Has the engine do something with the chat of `window`.
+    fn control(kind: &str, host: &DesktopHost, window: WindowId) -> EngineControl {
+        let (session, directory) = (session("ses_1"), host.chat(window).unwrap().directory);
+        let tier = Some(PermissionTier::Ask);
+        match kind {
+            "compact" => EngineControl::Compact { session, directory, tier },
+            "send now" => EngineControl::SendNow(codepuppy_session::SendNow {
+                key: host.draft_key(window).unwrap(),
+                session,
+                directory,
+                item: codepuppy_contracts::entities::InboxItemId::new("msg_queued").unwrap(),
+                tier,
+                is_chosen: true,
+                is_kept: false,
+            }),
+            "rename" => EngineControl::Rename { session, name: String::from("a's own") },
+            "delete" => EngineControl::Delete { session },
+            "revert" => EngineControl::Revert { session, message: MessageId::new("msg_1").unwrap() },
+            _ => EngineControl::Unrevert { session },
+        }
+    }
+
+    /// The user signs out. Which chats there are is known by then, so that is no reason to start an engine for whoever is
+    /// there next.
+    fn next_account(host: &DesktopHost) {
+        host.core.borrow_mut().conversation.chats_heard(codepuppy_session::ChatListing::default());
+        host.account_service().unwrap().forget_all_credentials();
+        host.account_changed();
+    }
+
+    /// The account changes while what was asked for under it waits for its turn, or while that is being done. No engine of
+    /// the next account hears of it, and none is started for it.
+    #[test]
+    fn what_was_asked_for_under_an_account_reaches_no_engine_of_the_next() {
+        use feature_settings::tool_rules::ToolsAction;
+
+        // Nor is there a chat to read for them.
+        let next_account = |host: &DesktopHost, window| {
+            host.open_chat_session(window, None).unwrap();
+            next_account(host);
+        };
+        let kinds = ["compact", "send now", "rename", "delete", "revert", "unrevert", "a rule", "the rules"];
+        let mut seen = Vec::new();
+        for kind in kinds {
+            let (host, engine, window) = chat(&format!("of-a-{}", kind.replace([' ', '\''], "-")));
+            let held = [LaneName::Prompt, LaneName::Engine].map(|lane| host.core.borrow_mut().hold_lane(lane));
+            match kind {
+                "a rule" => {
+                    let rule = String::from("tool:mcp:github:create_issue");
+                    let digest = Some(format!("sha256:{}", "a".repeat(64)));
+                    let again = ToolsAction::LetThroughAgain { rule, digest };
+                    host.core.borrow_mut().tools_action(window, again, None).unwrap();
+                }
+                "the rules" => host.core.borrow_mut().tools_action(window, ToolsAction::Reset, None).unwrap(),
+                _ => {
+                    let control = control(kind, &host, window);
+                    host.core.borrow_mut().send_control(Some(window), control).unwrap();
+                }
+            }
+            next_account(&host, window);
+            drop(held);
+            settle(&host);
+            seen.push((kind, "it waits", engine.controls.lock().unwrap().clone(), *engine.starts.lock().unwrap()));
+        }
+        for kind in &kinds[..6] {
+            let (host, engine, window) = chat(&format!("of-a-midway-{}", kind.replace(' ', "-")));
+            let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+            let control = control(kind, &host, window);
+            let ((is_at_it, begins), (has_changed, goes_on)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+            let work = move || {
+                is_at_it.send(()).unwrap();
+                goes_on.recv().unwrap();
+                lazy.control(&control).ok();
+                nothing::<ConversationScope>()
+            };
+            host.core.borrow_mut().submit(Job::on(LaneName::Prompt, work)).unwrap();
+            begins.recv().unwrap();
+            next_account(&host, window);
+            has_changed.send(()).unwrap();
+            settle(&host);
+            seen.push((kind, "it is at it", engine.controls.lock().unwrap().clone(), *engine.starts.lock().unwrap()));
+        }
+        let waits = kinds.into_iter().map(|kind| (kind, "it waits", Vec::new(), 1));
+        let is_at_it = kinds[..6].iter().map(|kind| (*kind, "it is at it", Vec::new(), 1));
+        assert_eq!(seen, waits.chain(is_at_it).collect::<Vec<_>>());
+    }
+
+    /// The account changes before the engine is started that a page waits for. That says nothing of an engine: the page goes
+    /// on waiting for that of whoever is there now, and nobody reads that there is none.
+    #[test]
+    fn a_page_does_not_say_that_there_is_no_engine_when_its_account_went_before_one_was_started() {
+        use feature_workspace::{FeatureAction as WorkspaceAction, FilesShown, ProducedState, WorkspaceTab};
+
+        let (host, engine, window) = chat("page-of-a");
+        host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
+        settle(&host);
+        let starts = || *engine.starts.lock().unwrap();
+        let before = starts();
+        host.core.borrow_mut().server.news.chats_failed = false;
+        let held = host.core.borrow_mut().hold_lane(LaneName::Engine);
+        host.show_column(window, Column::Rail, true);
+        host.workspace_action(window, WorkspaceAction::SelectTab(WorkspaceTab::Files)).unwrap();
+        host.workspace_action(window, WorkspaceAction::ShowFiles(FilesShown::Produced)).unwrap();
+        host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
+        host.poll_background();
+        assert_eq!(host.core.borrow_mut().kernel.lane(LaneName::Engine).pending(), 3, "the list and the page wait");
+        host.account_service().unwrap().forget_all_credentials();
+        drop(held);
+
+        let mut core = host.core.borrow_mut();
+        let ended = core.kernel.lane(LaneName::Engine).finish();
+        core.absorb_jobs(ended);
+        let page = core.workspace_page_props(window, core.windows.get(&window).unwrap());
+        assert_eq!((page.produced, starts()), (ProducedState::Reading, before), "nothing was started for the page");
+        assert!(!core.server.chats_unread() && !core.server.is_listing_chats());
+        drop(core);
+        assert_eq!(host.job_error(window), None);
+    }
+
+    /// The engine does it, and somebody else is signed in before it says so, or before the host hears it. Nobody is told that
+    /// it did: the tier the chat is in is not known from that.
+    #[test]
+    fn what_an_engine_says_to_an_account_that_has_gone_confirms_nothing() {
+        const KINDS: [&str; 2] = ["compact", "send now"];
+        const GOES: [&str; 3] = ["never", "before it is said", "before it is heard"];
+        let ways = || KINDS.into_iter().flat_map(|kind| GOES.map(|goes| (kind, goes)));
+        let seen = ways().map(|(kind, goes)| {
+            let (host, engine, window) =
+                chat(&format!("said-to-a-{}", (kind.to_owned() + "-" + goes).replace(' ', "-")));
+            assert_eq!(shown_tier(&host, window), None, "{kind}: it is of an earlier start");
+            let ((is_at_it, begins), (has_changed, goes_on)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+            *engine.meanwhile.lock().unwrap() = Some(Box::new(move || {
+                is_at_it.send(()).unwrap();
+                goes_on.recv().unwrap();
+            }));
+            let control = control(kind, &host, window);
+            host.core.borrow_mut().send_control(Some(window), control).unwrap();
+            begins.recv().unwrap();
+            let (is_done, was_done) = std::sync::mpsc::channel();
+            let behind = move || {
+                is_done.send(()).unwrap();
+                nothing::<ConversationScope>()
+            };
+            host.core.borrow_mut().queue(Job::on(LaneName::Prompt, behind).within(&[])).unwrap();
+            if goes == "before it is said" {
+                next_account(&host);
+            }
+            has_changed.send(()).unwrap();
+            was_done.recv().unwrap();
+            if goes == "before it is heard" {
+                next_account(&host);
+            }
+            settle(&host);
+            ((kind, goes), engine.controls.lock().unwrap().len(), shown_tier(&host, window))
+        });
+        let ought = |(kind, goes)| ((kind, goes), 1, (goes == GOES[0]).then_some(PermissionTier::Ask));
+        assert_eq!(seen.collect::<Vec<_>>(), ways().map(ought).collect::<Vec<_>>());
     }
 
     // ── computer use ────────────────────────────────────────────────────────────────────────

@@ -574,7 +574,10 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
         assert!(!service.settle_ended(&ports, &NoFolders), "it is in doubt: neither kept nor taken back");
         assert!(service.is_in_doubt(&request("per_1")) && ports.remembers(&project()));
         service.looked_up(&request("per_1"), was_taken);
-        assert_eq!((service.has_leftovers(), service.settle_ended(&ports, &NoFolders)), (!was_taken, !was_taken));
+        assert_eq!(
+            (service.snapshot().has_leftovers(), service.settle_ended(&ports, &NoFolders)),
+            (!was_taken, !was_taken)
+        );
         assert_eq!(ports.remembers(&project()), was_taken);
         assert_eq!(service.snapshot(), &Snapshot::default());
     }

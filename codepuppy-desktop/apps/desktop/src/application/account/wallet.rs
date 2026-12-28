@@ -145,7 +145,9 @@ impl HostCore {
         };
         let lost = WalletIssue::Failed(Message::AccountUnreachable);
         let job = Job::on(LaneName::Cloud, ask).within(&[Scope::Account]);
-        if self.submit(job.if_lost(move |own, _, _| own.wallet_refused(window, attempt, lost))).is_err() {
+        let job = job.if_lost(move |own, _, _| own.wallet_refused(window, attempt, lost));
+        // Its account has gone, and what the window says then is of [`Self::wallet_follows`].
+        if self.submit(job.if_not_begun(|_, _, _| {})).is_err() {
             self.account.wallet_refused(window, attempt, lost);
         }
         Ok(())

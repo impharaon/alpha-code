@@ -22,6 +22,7 @@
 use super::begin::NotNow;
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
+use crate::composition::engine::AskedFor;
 use crate::runtime::LaneWork;
 
 /// What a job can be of, from the widest to the narrowest. A job is of the data root in any case.
@@ -58,6 +59,11 @@ impl Standing {
     pub(super) const fn is_current(self) -> bool {
         matches!(self, Self::Current)
     }
+
+    /// The account it was asked for has gone. What was found is no news to whoever is there now.
+    pub(super) const fn is_of_another_account(self) -> bool {
+        matches!(self, Self::Superseded(Scope::Root | Scope::Account))
+    }
 }
 
 /// Settles what a job of the use case `S` found. A failure it returns shows in the window that asked.
@@ -79,14 +85,13 @@ pub(super) struct Job<S: UseCase> {
     not_begun: Option<Settle<S>>,
     is_told: bool,
     has_kept_place: bool,
-    is_for_account: bool,
     is_by_itself: bool,
     draws_all: bool,
     ignores_engine: bool,
 }
 
 impl<S: UseCase> Job<S> {
-    /// `work` for `lane`, off the frame, under the account and the engine of the moment.
+    /// `work` for `lane`, off the frame, for the account and under the engine of the moment.
     pub(super) fn on(lane: LaneName, work: impl FnOnce() -> Settle<S> + Send + 'static) -> Self {
         Self {
             lane,
@@ -98,7 +103,6 @@ impl<S: UseCase> Job<S> {
             not_begun: None,
             is_told: true,
             has_kept_place: false,
-            is_for_account: false,
             is_by_itself: false,
             draws_all: true,
             ignores_engine: false,
@@ -117,7 +121,9 @@ impl<S: UseCase> Job<S> {
         self
     }
 
-    /// Good for as long as every scope of `scopes` stays as it is, and whatever happens to the others.
+    /// Good for as long as every scope of `scopes` stays as it is, and whatever happens to the others. With
+    /// [`Scope::Account`] among them it is done for that account or not at all: it is lost instead of begun once that has
+    /// gone, and gets no engine of another. What is done whoever is signed in does not name it.
     pub(super) const fn within(mut self, scopes: &'static [Scope]) -> Self {
         self.within = scopes;
         self
@@ -163,13 +169,6 @@ impl<S: UseCase> Job<S> {
         self
     }
 
-    /// What it writes is for the account it was asked for alone: once that has gone the job is lost instead of
-    /// begun, as the next step of another is.
-    pub(super) const fn for_its_account(mut self) -> Self {
-        self.is_for_account = true;
-        self
-    }
-
     /// Nobody pressed for it: it keeps what changed. While a clear empties the data root no lane takes it, for what it
     /// has may be of what is removed; the use case offers it again, as it does when the lane is full.
     pub(super) const fn by_itself(mut self) -> Self {
@@ -183,9 +182,9 @@ impl<S: UseCase> Job<S> {
         self
     }
 
-    /// Settles and reports by data root, account and window, not by the engine generation.
+    /// For what is the computer's own: settled for its window, which hears of it also when another engine runs by then.
     pub(super) const fn across_engine(mut self) -> Self {
-        self.within = &[Scope::Account, Scope::Window];
+        self.within = &[Scope::Window];
         self.ignores_engine = true;
         self
     }
@@ -209,7 +208,6 @@ pub(super) struct HostWork {
     not_begun: Option<HostReceipt>,
     is_told: bool,
     has_kept_place: bool,
-    is_for_account: bool,
     draws_all: bool,
     ignores_engine: bool,
 }
@@ -222,7 +220,6 @@ impl<S: UseCase> From<Job<S>> for HostWork {
             window,
             within,
             request,
-            is_for_account: job.is_for_account,
             draws_all: job.draws_all,
             ignores_engine: job.ignores_engine,
             work: Box::new(move || S::receipt(work())),
@@ -318,7 +315,7 @@ impl HostCore {
     /// Hands `job` to its lane as it is.
     pub(super) fn queue<S: UseCase>(&mut self, job: Job<S>) -> Result<(), TaskSubmitError> {
         self.may_be_handed_over(&job)?;
-        self.queue_work(job.into(), false).map_err(|(reason, _)| reason)
+        self.queue_work(job.into()).map_err(|(reason, _)| reason)
     }
 
     /// At the end of the application, and during a clear that does not remove what it writes,
@@ -335,32 +332,28 @@ impl HostCore {
         self.next(job.into(), standing)
     }
 
-    /// Refused work comes back with its reason and what settles it as lost. The next step of something, or what is
-    /// [written for its account](Job::for_its_account), is not run any more once that has gone from the account
-    /// domain, which this thread may not know yet.
-    fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
+    /// Refused work comes back with its reason and what settles it as lost.
+    fn queue_work(&mut self, job: HostWork) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
         let (lane, has_kept_place) = (job.lane, job.has_kept_place);
-        let (ticket, work) = self.ticketed(job, is_next);
+        let (ticket, work) = self.ticketed(job);
         let to = self.kernel.lane(lane);
         let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
         queued.map_err(|refused| (refused.reason, refused.meta.lost))
     }
 
-    /// `job` as a lane takes it, asked for now.
-    pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
+    /// `job` as a lane takes it, asked for now. That the account it is of has gone the account domain knows before this
+    /// thread does.
+    pub(super) fn ticketed(&mut self, job: HostWork) -> (Ticket, LaneWork<Option<HostReceipt>>) {
         let origin = self.origin(&job);
-        let HostWork { within, work, lost, not_begun, is_told, is_for_account, draws_all, .. } = job;
-        let ticket = Ticket { origin, lost, not_begun, is_told, draws_all };
-        let is_bound = is_next && within.contains(&Scope::Account) || is_for_account;
-        let is_bound = is_bound && self.start.account_known();
-        let account = self.account.service().filter(|_| is_bound).cloned();
-        let epoch = ticket.origin.account;
-        let work = move || {
-            let is_over = account.is_some_and(|account| account.current_epoch() != epoch);
-            (!is_over).then(work)
+        let HostWork { within, work, lost, not_begun, is_told, draws_all, .. } = job;
+        let of_account = within.contains(&Scope::Account);
+        let asked_for = of_account.then(|| AskedFor::new(origin.account, self.account.service().cloned()));
+        let work = move || match asked_for {
+            Some(account) => account.does(work),
+            None => Some(work()),
         };
         self.kernel.count_work();
-        (ticket, Box::new(work))
+        (Ticket { origin, lost, not_begun, is_told, draws_all }, Box::new(work))
     }
 
     /// Whether what `ticket` was asked for is still there.
@@ -453,7 +446,7 @@ impl HostCore {
     /// Does what was raised, in order. Returns the first failure.
     pub(super) fn carry_out(&mut self, effects: Effects) -> Result<(), HostError> {
         let Effects { raised, standing } = effects;
-        let is_gone = matches!(standing, Standing::Superseded(Scope::Root | Scope::Account));
+        let is_gone = standing.is_of_another_account();
         let mut done = Ok(());
         for raised in raised {
             let one = match raised {
@@ -482,7 +475,7 @@ impl HostCore {
             self.settle(work.lost, standing);
             return Err(refused.into());
         }
-        self.queue_work(work, true).map_err(|(refused, lost)| {
+        self.queue_work(work).map_err(|(refused, lost)| {
             self.settle(lost, standing);
             refused.into()
         })
@@ -776,6 +769,51 @@ mod tests {
         let ended = core.kernel.lane(LaneName::Cloud).finish();
         core.absorb_jobs(ended);
         assert_eq!(notes.take(), ["next lost Current"], "it began for an account that has gone");
+    }
+
+    /// Whoever asked for it: what is of an account waits behind the end of that and is not begun. What is no matter of an
+    /// account is.
+    #[test]
+    fn what_is_of_an_account_does_not_begin_once_that_has_gone_and_everything_else_does() {
+        let host = host("of-an-account");
+        let (account, notes) = (host.account_service().unwrap(), Notes::default());
+        let mut core = host.core.borrow_mut();
+        let release = core.hold_lane(LaneName::Cloud);
+        core.submit(notes.job(LaneName::Cloud, "asked")).unwrap();
+        core.submit(notes.job(LaneName::Cloud, "in any case").within(&[Scope::Engine])).unwrap();
+        account.forget_all_credentials();
+        drop(release);
+        let ended = core.kernel.lane(LaneName::Cloud).finish();
+        core.absorb_jobs(ended);
+        assert_eq!(notes.take(), ["in any case", "asked lost Current", "in any case Current"]);
+    }
+
+    /// The first presses come before the start has read who is signed in. They are of that account, and of no later one.
+    #[test]
+    fn what_was_asked_for_before_the_stored_sign_in_was_read_is_done_for_that_account_alone() {
+        use codepuppy_account::{CredentialTable, RestoredAccount, StoredAuth};
+
+        for is_over in [false, true] {
+            let (host, notes) = (host("before-the-sign-in"), Notes::default());
+            let account = host.account_service().unwrap();
+            let mut core = host.core.borrow_mut();
+            let release = core.hold_lane(LaneName::Cloud);
+            core.submit(notes.job(LaneName::Cloud, "asked")).unwrap();
+            let now = codepuppy_contracts::primitives::UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+            let signed_in = super::super::cloud::tests::grant(now);
+            let table = CredentialTable::from_issued(signed_in.credentials, now).unwrap();
+            let auth = StoredAuth { epoch: AccountEpoch::new(5), identity: signed_in.identity, edition: None, table };
+            account.restore_signed_in(RestoredAccount { auth: Some(auth), ..RestoredAccount::default() });
+            assert_eq!(account.current_epoch(), AccountEpoch::new(5));
+            if is_over {
+                account.forget_all_credentials();
+            }
+            drop(release);
+            let ended = core.kernel.lane(LaneName::Cloud).finish();
+            core.absorb_jobs(ended);
+            let ought: &[&str] = if is_over { &["asked lost Current"] } else { &["asked", "asked Current"] };
+            assert_eq!(notes.take(), ought, "over: {is_over}");
+        }
     }
 
     #[test]

@@ -108,7 +108,7 @@ impl HostCore {
             settle(own, effects, found);
             None
         });
-        let job = job.for_its_account().within(&[Scope::Account]).lost_untold();
+        let job = job.within(&[Scope::Account]).lost_untold();
         let is_begun = self.submit(job.if_lost(move |own, _, _| own.follower.ended(errand))).is_ok();
         if is_begun {
             self.cloud.follower.begun(errand);
@@ -188,7 +188,8 @@ impl HostCore {
                 stored.err().map(HostError::Cloud)
             })
         };
-        let store = Job::on(LaneName::Host, store).asked_in(window);
+        // It is on record for that account whoever is signed in by then.
+        let store = Job::on(LaneName::Host, store).asked_in(window).within(&[]);
         self.submit(store.if_lost(move |own, _, _| own.follower.stop_lost(&lost)))?;
         self.cloud.follower.stop_asked(job);
         Ok(())

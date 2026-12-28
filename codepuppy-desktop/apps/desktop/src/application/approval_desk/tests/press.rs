@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_permissions::PolicyBasis;
-use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
+use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_storage::io::WriteHardening;
 
 use super::*;
@@ -15,13 +15,10 @@ use super::*;
 pub(super) struct Tools(pub(super) Mutex<Vec<(ToolRulePlace, ToolPolicyRecord)>>);
 
 impl ToolRules for Tools {
-    fn rule(
-        &self,
-        place: &ToolRulePlace,
-        about: &ToolPolicySelector,
-    ) -> Result<Option<ToolPolicyRecord>, StorageFailure> {
+    fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
         let rules = lock(&self.0);
-        Ok(rules.iter().find(|(at, rule)| at == place && rule.selector() == about).map(|(_, rule)| rule.clone()))
+        let there = rules.iter().find(|(at, rule)| at == place && rule.selector() == about);
+        Ok(there.map_or(KnownRule::Nothing, |(_, rule)| KnownRule::Is(rule.clone())))
     }
 
     fn set(
@@ -44,10 +41,17 @@ pub(super) struct Disk {
     is_full: AtomicBool,
     is_unseen: AtomicBool,
     hidden: Mutex<Vec<PathBuf>>,
+    /// Something was written, or was to be.
+    is_used: AtomicBool,
+    /// What happens while the next document is written.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl WriteHardening for Disk {
     fn restrict_to_owner(&self, _: &Path) -> std::io::Result<()> {
+        self.is_used.store(true, Ordering::SeqCst);
+        let meanwhile = lock(&self.meanwhile).take();
+        meanwhile.into_iter().for_each(|happens| happens());
         if self.is_full.load(Ordering::SeqCst) { Err(std::io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
     }
 
@@ -321,4 +325,51 @@ fn a_site_is_in_force_only_when_its_card_says_so_and_what_failed_can_be_tried_ag
     assert_eq!((kept(), egress.decide(&target) == ALLOWED), (2, false));
     assert_eq!(egress.answer(&mut desk, &card, ApprovalChoice::Deny), Ok(None));
     assert_eq!((kept(), connection.join().unwrap()), (1, REFUSED));
+}
+
+/// The account changes, or another engine takes the place of the one that asked, after the user allowed a site for good
+/// and before that is in force. Nobody waits for the answer any more: it is not written, or taken back if it was, and
+/// whoever comes next is asked, now and after a start.
+#[test]
+fn a_site_is_remembered_only_while_somebody_waits_for_the_answer() {
+    const NEXT: [(&str, ProxyFence); 2] =
+        [("another account", ProxyFence { account_epoch: AccountEpoch::new(2), ..T2 }), ("another engine", T2)];
+    const MOMENTS: [&str; 2] = ["before it is written", "while it is written"];
+    let ways = || NEXT.into_iter().flat_map(|next| MOMENTS.map(|moment| (next, moment)));
+    let seen = ways().map(|((next, fence), moment)| {
+        let root = TestRoot::new("press-site-late");
+        let ((documents, sites), (decisions, journal)) = stores_of(&root);
+        let egress = Egress::over(root, documents);
+        let mut desk = ApprovalDesk::new(host_fence(), Some(decisions));
+        desk.serve_egress(Arc::clone(&egress.desk));
+        let target = to("api.example.com", 443);
+        let connection = egress.connect(&target);
+        egress.held(1);
+        egress.follow(&mut desk);
+        let card = desk.pending()[0].presented();
+
+        let (proxy, of) = (Arc::clone(&egress.proxy), Arc::clone(&egress.desk));
+        let changes = move || {
+            proxy.advance_fence(fence);
+            if fence.account_epoch != T1.account_epoch {
+                of.account_changed(fence.account_epoch);
+            }
+        };
+        // The decision is on record before anything is changed for it.
+        let disk = if moment == MOMENTS[0] { &journal } else { &sites };
+        *lock(&disk.meanwhile) = Some(Box::new(changes));
+        let answered =
+            egress.answer(&mut desk, &card, ApprovalChoice::AlwaysEverywhere).map(|receipt| receipt.is_some());
+        assert!(lock(&disk.meanwhile).is_none(), "{next}, {moment}: nothing was written");
+        assert_eq!(connection.join().unwrap(), denied(EgressDenyReason::Unregistered), "{next}, {moment}");
+        let is_kept = egress.desk.documents.egress_sites().unwrap() != EgressSitesDocument::default();
+        let next_one = EgressRequestContext { lease: egress.lease, fence };
+        let is_asked = asks(&egress.gate().decide(&next_one, &target));
+        let is_written = sites.is_used.load(Ordering::SeqCst);
+        ((next, moment), answered, (is_written, is_kept, is_asked), desk.pending().len())
+    });
+    let nothing =
+        |((next, _), moment)| ((next, moment), Err(ApprovalError::Unknown), (moment == MOMENTS[1], false, true), 0);
+    let ought = ways().map(nothing);
+    assert_eq!(seen.collect::<Vec<_>>(), ought.collect::<Vec<_>>());
 }

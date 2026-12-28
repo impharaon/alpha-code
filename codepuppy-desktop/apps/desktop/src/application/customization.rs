@@ -615,21 +615,22 @@ impl ExtensionsScope {
         took
     }
 
-    /// A look at the ledger as it is, for the host lane.
+    /// A look at the ledger as it is, for the host lane, whoever is signed in by then: it is the computer's.
     fn view_job<T: Send + 'static>(
         &self,
         act: impl FnOnce(&mut ExtensionsHost) -> T + Send + 'static,
         then: impl FnOnce(&mut Own<'_, Self>, T) -> Option<HostError> + Send + 'static,
     ) -> Job<Self> {
         let host = Arc::clone(&self.host);
-        Job::on(LaneName::Host, move || {
+        let look = Job::on(LaneName::Host, move || {
             let (found, look) = act_and_look(&host, act);
             let settle: Settle<Self> = Box::new(move |own, _, _| {
                 own.show(look);
                 then(own, found)
             });
             settle
-        })
+        });
+        look.within(&[])
     }
 
     /// One step of `press` on the host lane: `act` reads or changes the extensions host, the page shows what
@@ -808,7 +809,6 @@ impl ExtensionsScope {
             }
             Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
         })
-        .for_its_account()
     }
 
     /// Changes the abilities the engine brings itself.
@@ -936,14 +936,12 @@ impl ExtensionsScope {
                 None
             }) as Settle<Self>
         };
-        Job::on(LaneName::Host, work).asked_in(window).within(&[Scope::Account]).for_its_account().if_lost(
-            move |own, _, effects| {
-                if let Some(page) = own.window(window) {
-                    page.foreign.abort_batch();
-                }
-                effects.look_again(ExtensionsEffect::LookAgain);
-            },
-        )
+        Job::on(LaneName::Host, work).asked_in(window).within(&[Scope::Account]).if_lost(move |own, _, effects| {
+            if let Some(page) = own.window(window) {
+                page.foreign.abort_batch();
+            }
+            effects.look_again(ExtensionsEffect::LookAgain);
+        })
     }
 }
 
@@ -1186,7 +1184,7 @@ impl HostCore {
             });
             settle
         });
-        self.queue(open.if_lost(|own, _, effects| {
+        self.queue(open.within(&[]).if_lost(|own, _, effects| {
             own.is_read = true;
             effects.look_again(ExtensionsEffect::LookAgain);
         }))
@@ -1236,7 +1234,7 @@ impl HostCore {
             });
             settle
         });
-        self.queue(open.if_lost(|own, _, effects| {
+        self.queue(open.within(&[]).if_lost(|own, _, effects| {
             own.is_read = true;
             effects.look_again(ExtensionsEffect::LookAgain);
         }))?;
@@ -1433,7 +1431,7 @@ impl HostCore {
             })
             .draws_what_it_says();
             // A full lane is asked again with the next turn.
-            self.extensions.leaves_open = self.submit(end).is_err();
+            self.extensions.leaves_open = self.submit(end.within(&[])).is_err();
         }
     }
 
@@ -7828,8 +7826,8 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         assert_eq!(desk2.ledger().installed_packages().unwrap().len(), 2, "window close leaves clean committed rows");
         drop(rt);
 
-        // 3a. Account changed in AccountService while Host lane is held -> `.for_its_account()` drops
-        // work before touching the ledger (zero entries written under the new account).
+        // 3a. Account changed in AccountService while Host lane is held -> the import is of that account and is
+        // dropped before touching the ledger (zero entries written under the new account).
         let fx3 = ForeignFixture::new("ac6-acct");
         let desk3 = Desk::new("foreign-ac6-acct");
         fx3.put(&fx3.home.join(".claude/agents/k1.md"), b"---\nname: k1\n---\nAccount one.\n");

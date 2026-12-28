@@ -606,16 +606,16 @@ impl Own<'_, WorkspaceScope> {
     }
 }
 
-/// `look` into the folder of `chat`, for the folder lane.
+/// `look` into the folder of `chat`.
 fn look_job(chat: ChatSlot, look: Look) -> Job<WorkspaceScope> {
-    Job::on(LaneName::Folder, move || -> Settle<WorkspaceScope> {
+    folder_job(move || {
         let found = look.run(&chat.directory);
         Box::new(move |own, _, _| own.show_found(&chat.workspace, found))
     })
 }
 
-/// A lookup of a folder: whoever the account is by then, the window was attached to it.
-fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) -> Job<WorkspaceScope> {
+/// `work` on the folders and files of the computer, which are the user's whoever is signed in by then.
+fn folder_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) -> Job<WorkspaceScope> {
     Job::on(LaneName::Folder, work).within(&[])
 }
 
@@ -668,7 +668,7 @@ impl HostCore {
                 None
             })
         };
-        Ok(self.submit(Job::on(LaneName::Folder, look_up).asked_in(window))?)
+        Ok(self.submit(folder_job(look_up).asked_in(window))?)
     }
 
     /// The data root was emptied: facts, local listings and open previews go.
@@ -791,7 +791,7 @@ impl HostCore {
                 None
             })
         };
-        if self.submit(Job::on(LaneName::Folder, write).by_itself()).is_err() {
+        if self.submit(folder_job(write).by_itself()).is_err() {
             self.workspace.service.keep_unstored_folder(folder);
         }
     }
@@ -807,7 +807,7 @@ impl HostCore {
             projects.store(&stored);
             nothing()
         };
-        if self.submit(Job::on(LaneName::Folder, write).draws_what_it_says().by_itself()).is_err() {
+        if self.submit(folder_job(write).draws_what_it_says().by_itself()).is_err() {
             self.workspace.projects.keep_unstored(changes);
         }
     }
@@ -880,7 +880,7 @@ impl HostCore {
             })
         };
         // Without a place in the queue the user chooses the folder, as they do without a last one.
-        self.submit(lookup_job(find)).ok();
+        self.submit(folder_job(find)).ok();
     }
 
     /// Lets the windows the last folder was looked up for into it. One that closed leaves it again, one
@@ -940,7 +940,7 @@ impl HostCore {
                     None
                 })
             };
-            let lookup = lookup_job(lookup).asked_in(window).lost_untold().if_lost(move |_, _, effects| {
+            let lookup = folder_job(lookup).asked_in(window).lost_untold().if_lost(move |_, _, effects| {
                 effects.look_again(WorkspaceEffect::FolderFound { window, found: Err(HostError::Interrupted) });
             });
             match self.queue(lookup) {
@@ -1111,6 +1111,7 @@ impl HostCore {
         self.submit(
             Job::on(LaneName::Files, read)
                 .asked_in(window)
+                .within(&[])
                 .lost_untold()
                 .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(lost))),
         )
@@ -1141,6 +1142,7 @@ impl HostCore {
         self.submit(
             Job::on(LaneName::Files, convert)
                 .asked_in(window)
+                .within(&[])
                 .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(ended))),
         )
     }
@@ -1162,6 +1164,7 @@ impl HostCore {
         self.submit(
             Job::on(LaneName::Files, decode)
                 .asked_in(window)
+                .within(&[])
                 .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(ended))),
         )
     }
@@ -1449,7 +1452,7 @@ impl HostCore {
                 None
             })
         };
-        self.submit(lookup_job(open).draws_what_it_says()).ok();
+        self.submit(folder_job(open).draws_what_it_says()).ok();
     }
 
     /// Closes a file of another workspace than `workspace` in `window`: it has no tab in this one.
@@ -1502,7 +1505,7 @@ impl HostCore {
                 None
             })
         };
-        Ok(self.submit(lookup_job(lookup).asked_in(window))?)
+        Ok(self.submit(folder_job(lookup).asked_in(window))?)
     }
 
     fn directory_found(
@@ -1652,8 +1655,8 @@ impl HostCore {
                 None
             })
         };
-        let read = Job::on(LaneName::Folder, read);
-        if self.submit(read.if_lost(move |own, _, _| own.service.keep_folder_news(&of, unseen))).is_err() {
+        let read = folder_job(read).if_lost(move |own, _, _| own.service.keep_folder_news(&of, unseen));
+        if self.submit(read).is_err() {
             self.workspace.service.keep_folder_news(workspace, news);
         }
     }
@@ -1725,7 +1728,7 @@ impl HostCore {
                 done.err().map(|error| DomainError::from(error).into()).or(shown)
             })
         };
-        Ok(self.submit(Job::on(LaneName::Folder, change).asked_in(window))?)
+        Ok(self.submit(folder_job(change).asked_in(window))?)
     }
 
     fn open_file(
@@ -1801,7 +1804,7 @@ impl HostCore {
                 Err(refused) => Some(DomainError::from(refused).into()),
             })
         };
-        Ok(self.submit(Job::on(LaneName::Folder, read).asked_in(window))?)
+        Ok(self.submit(folder_job(read).asked_in(window))?)
     }
 
     /// Saves the edited file, then looks at what git says about it. The edit ends with it, unless more was
@@ -1828,7 +1831,7 @@ impl HostCore {
             })
         };
         // The worker ended with it: it may have written the file before.
-        let write = Job::on(LaneName::Folder, write).asked_in(window).if_lost(move |own, _, effects| {
+        let write = folder_job(write).asked_in(window).if_lost(move |own, _, effects| {
             own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, effects);
         });
         let unsent = key.clone();

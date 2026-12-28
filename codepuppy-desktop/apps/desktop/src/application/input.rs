@@ -1640,7 +1640,8 @@ pub(super) mod tests {
         assert_eq!(attached(&host, &key), ["引擎启动.txt"], "an engine that starts takes no file away");
 
         drop_paths_slowly(&host, &mut rt, vec![folder.with("换了账号.txt")], |host, _| {
-            host.core.borrow_mut().account.set_epoch(AccountEpoch::new(9));
+            host.account_service().unwrap().forget_all_credentials();
+            host.account_changed();
         });
         assert_eq!((attached(&host, &key).len(), host.job_error(window)), (1, None));
 
@@ -1661,6 +1662,24 @@ pub(super) mod tests {
         assert_eq!(host.job_error(window), Some(HostError::NoWorkspace));
         let there = host.draft_key(window).unwrap();
         assert_eq!((attached(&host, &key).len(), attached(&host, &there)), (2, vec![]));
+    }
+
+    /// It is on the draft before it is read, and the draft stays when the account goes.
+    #[test]
+    fn an_attached_file_is_read_whatever_becomes_of_the_account() {
+        let host = host("attach-account");
+        let folder = Folder::new("attach-account");
+        let rt = live(&host, Surface::Conversation);
+        let (window, key) = (rt.state.window(), host.draft_key(rt.state.window()).unwrap());
+        host.flush_background();
+        let release = host.core.borrow_mut().hold_lane(LaneName::Folder);
+        let target = host.core.borrow().drop_target(window);
+        host.core.borrow_mut().attach_dropped(window, &target, vec![folder.with("说明.txt")]).unwrap();
+        host.account_service().unwrap().forget_all_credentials();
+        host.account_changed();
+        drop(release);
+        host.flush_background();
+        assert_eq!((attached(&host, &key), host.job_error(window)), (vec![String::from("说明.txt")], None));
     }
 
     #[test]

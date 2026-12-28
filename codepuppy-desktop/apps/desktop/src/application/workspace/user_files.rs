@@ -155,7 +155,7 @@ impl HostCore {
                 None
             })
         };
-        if self.submit(lookup_job(read)).is_ok() {
+        if self.submit(folder_job(read)).is_ok() {
             // Asked for once. The lane keeps the order, so what is stored after this is known after it too.
             self.workspace.folders.know(Vec::new());
         }
@@ -172,7 +172,7 @@ impl HostCore {
                 None
             })
         };
-        let prepare = lookup_job(prepare).asked_in(window).lost_untold().if_lost(move |_, _, effects| {
+        let prepare = folder_job(prepare).asked_in(window).lost_untold().if_lost(move |_, _, effects| {
             effects.look_again(HostEffect::AskSystem { window, ask: SystemAsk::ChooseFolder { start: None } });
         });
         if self.submit(prepare).is_err() {
@@ -201,7 +201,7 @@ impl HostCore {
             });
             Box::new(move |_, _, _| done.err())
         };
-        Ok(self.submit(Job::on(LaneName::Folder, hand).asked_in(window))?)
+        Ok(self.submit(folder_job(hand).asked_in(window))?)
     }
 
     fn file_in(&self, window: WindowId, path: String) -> Result<DraftKey, HostError> {
@@ -244,7 +244,7 @@ impl HostCore {
             let done = done.map_err(|failure| HostError::OperationRefused(open.refusal(failure)));
             Box::new(move |_, _, _| done.err())
         };
-        Ok(self.submit(Job::on(LaneName::Folder, hand).asked_in(window))?)
+        Ok(self.submit(folder_job(hand).asked_in(window))?)
     }
 
     pub(super) fn look_at_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
@@ -271,7 +271,7 @@ impl HostCore {
                 Err(error) => Some(DomainError::File(error).into()),
             })
         };
-        Ok(self.submit(Job::on(LaneName::Folder, look).asked_in(window))?)
+        Ok(self.submit(folder_job(look).asked_in(window))?)
     }
 
     /// Puts a copy of `file` where the user wants it, with what `window` shows of it.
@@ -285,7 +285,7 @@ impl HostCore {
             let refusal = written.map(|failure| HostError::OperationRefused(HandOn::CopyTo(place).refusal(failure)));
             Box::new(move |_, _, _| refusal)
         };
-        Ok(self.submit(Job::on(LaneName::Folder, write).asked_in(window))?)
+        Ok(self.submit(folder_job(write).asked_in(window))?)
     }
 
     /// Opens what the link in a chat of `window` names: the browser, the preview or nothing.

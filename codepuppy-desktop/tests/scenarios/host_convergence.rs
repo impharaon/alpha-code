@@ -276,8 +276,8 @@ fn closing_a_window_gives_back_only_the_leases_it_held() {
     assert!(host.workspaces_snapshot().open.iter().all(|open| open.id != workspace));
 }
 
-/// Decisions queued under an account that has gone land after the switch: nothing they carry is
-/// shown under the account that replaced it, between them or after them.
+/// Two decisions are on their way when their account goes: the engine gets the one it is asked for by then and never the
+/// one that waits. Nothing they carry is shown under the account that replaced it, between them or after them.
 #[test]
 fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_cards_back() {
     let root = TempRoot::new("c1-stale", BuildChannel::Dev);
@@ -315,15 +315,15 @@ fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_ca
     host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
     assert!(pending(&host).is_empty(), "nothing of the earlier account can be answered");
 
-    // A lands while B is still on its way: its view of the desk is the earlier account's.
-    gate.release(1);
-    gate.wait_entered(2);
-    host.poll_background();
-    assert!(pending(&host).is_empty(), "a decision of the earlier account brought its cards back");
-    assert_eq!(host.job_error(window), None, "and reports nothing to the account that replaced it");
+    // A lands: its view of the desk is the earlier account's. B is not begun any more.
     gate.open();
-    host.flush_background();
-    assert!(pending(&host).is_empty());
+    wait_until("the end of both", || {
+        host.poll_background();
+        assert!(pending(&host).is_empty(), "a decision of the earlier account brought its cards back");
+        host.pending_background_jobs() == 0
+    });
+    assert_eq!(gate.entered(), 1, "an answer was given for an account that had gone");
+    assert_eq!(host.job_error(window), None, "and reports nothing to the account that replaced it");
     assert!(!enabled(&host), "a change of the data root's own ledger is shown once the switch settled");
 
     // The desk decides under the new account: a new request is shown and answered.

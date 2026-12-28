@@ -8,6 +8,7 @@
 //! The adapter that knows how to start and speak to an engine plugs in through
 //! [`EngineActivatorPort`] (it owns the whole instance).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codepuppy_account::AccountService;
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe};
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
@@ -187,6 +189,14 @@ pub trait EngineLivePort: Send + Sync {
     /// unconfirmed open is rolled back before settling or refusing the request. Never on the UI thread.
     fn close_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
         DirectoryOpened::NoFence
+    }
+    /// The tools the engine has for `directory`, each with the user's rule about it. Never on the UI thread.
+    fn tool_inventory(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        of: codepuppy_engine::ToolRulesOf,
+    ) -> Result<codepuppy_permissions::tool_inventory::ToolInventory, codepuppy_engine::ToolRulesError> {
+        self.connection().ok_or(codepuppy_engine::ToolRulesError::Starting)?.tool_inventory(directory, of)
     }
     /// Saves `rule` in the engine's tool policy store (`setRecord` RPC). Never on the UI thread.
     fn set_tool_rule(
@@ -725,6 +735,42 @@ impl EngineLossWatcher for Generations {
 
 // ── the engine every domain port reaches ─────────────────────────────────────────────────────
 
+/// The account some work was asked for. It is done for that one or not at all: once another is signed in it is not begun,
+/// and while a thread is at it that thread gets no engine of another account ([`LazyEngine::account`]).
+#[derive(Clone)]
+pub(crate) struct AskedFor {
+    epoch: AccountEpoch,
+    /// Knows whether a stored sign-in that was read since goes on with what was asked before.
+    account: Option<Arc<AccountService>>,
+}
+
+thread_local! {
+    /// What the work this thread is at was asked for. None for what is of no account, or only of an engine.
+    static ASKED_FOR: RefCell<Option<AskedFor>> = const { RefCell::new(None) };
+}
+
+impl AskedFor {
+    pub(crate) const fn new(epoch: AccountEpoch, account: Option<Arc<AccountService>>) -> Self {
+        Self { epoch, account }
+    }
+
+    fn is(&self, current: AccountEpoch) -> bool {
+        self.account.as_ref().map_or(self.epoch == current, |account| account.continues_epoch(self.epoch, current))
+    }
+
+    /// Does `work` for this account. `None`, and nothing of it is begun, once that is known to have gone.
+    pub(crate) fn does<T>(self, work: impl FnOnce() -> T) -> Option<T> {
+        let known = self.account.as_ref().map(|account| account.current_epoch());
+        if known.is_some_and(|current| !self.is(current)) {
+            return None;
+        }
+        let before = ASKED_FOR.replace(Some(self));
+        let done = work();
+        ASKED_FOR.set(before);
+        Some(done)
+    }
+}
+
 /// A running engine held for one use; give it back with [`LazyEngine::give_back`].
 #[derive(Debug)]
 #[must_use]
@@ -1095,7 +1141,7 @@ impl LazyEngine {
     /// is not part of it: an engine is what has a generation, so asking for one cannot name it.
     pub fn key(&self, purpose: EnginePurpose) -> Result<ResourceKey, AcquireError> {
         let base = KeyBase {
-            account_epoch: KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst))),
+            account_epoch: KeyPart::Known(self.account()?),
             purpose: KeyPart::Known(purpose),
             manager: self.owner.clone(),
             ..KeyBase::local(self.channel, self.data_root)
@@ -1492,6 +1538,19 @@ impl LazyEngine {
         AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst))
     }
 
+    /// The account whose engine is handed out now. There is none for work that was [asked for](AskedFor) another one:
+    /// whatever hands an engine out asks this, last of all as the call begins.
+    fn account(&self) -> Result<AccountEpoch, AcquireError> {
+        let current = self.current_account_epoch();
+        let is_for_it = ASKED_FOR.with_borrow(|asked| asked.as_ref().is_none_or(|asked| asked.is(current)));
+        is_for_it.then_some(current).ok_or(AcquireError::Invalidated)
+    }
+
+    /// Whether the engine of `key` is handed out now.
+    fn is_handed_out(&self, key: &ResourceKey) -> bool {
+        self.account().is_ok_and(|account| key.base().account_epoch == KeyPart::Known(account))
+    }
+
     /// Asks for the engine and waits for it. Never on the UI thread. An engine that still has work is
     /// used as it is: the thread that waits here may be the one that would hear of the end of it.
     pub fn request_blocking(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<HeldEngine, AcquireError> {
@@ -1506,25 +1565,15 @@ impl LazyEngine {
         Ok(HeldEngine { key, leased })
     }
 
-    /// [`Self::request_blocking`] bound to `expected_epoch`: refuses before or after waiting if the
-    /// active account epoch moved, releasing any newly acquired lease so nothing reaches another account's engine.
+    /// [`Self::request_blocking`] for the account of `epoch`: an engine of another one is neither given nor started.
     pub fn request_blocking_for(
         &self,
         owner: LeaseOwner,
         demand: EngineDemand,
-        expected_epoch: AccountEpoch,
+        epoch: AccountEpoch,
     ) -> Result<HeldEngine, AcquireError> {
-        if self.current_account_epoch() != expected_epoch {
-            return Err(AcquireError::Invalidated);
-        }
-        let held = self.request_blocking(owner, demand)?;
-        if held.key.base().account_epoch != KeyPart::Known(expected_epoch)
-            || self.current_account_epoch() != expected_epoch
-        {
-            self.give_back(held);
-            return Err(AcquireError::Invalidated);
-        }
-        Ok(held)
+        let asks = || self.request_blocking(owner, demand);
+        AskedFor::new(epoch, None).does(asks).unwrap_or(Err(AcquireError::Invalidated))
     }
 
     /// Runs `call` on the engine `held` holds and gives it back. The engine is not reclaimed during
@@ -1532,8 +1581,8 @@ impl LazyEngine {
     /// or that worked for an earlier account is not called at all.
     fn try_using<T>(&self, held: HeldEngine, call: impl FnOnce(&EngineRuntimePorts) -> T) -> Result<T, AcquireError> {
         // `account_changed` moves the epoch before it stops engines, so one of the two sees it.
-        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
-        let in_flight = (held.key.base().account_epoch == current)
+        let in_flight = self
+            .is_handed_out(&held.key)
             .then(|| self.registry.occupy_under(&held.key, &held.leased.lease, IdleBlocker::InFlight))
             .flatten();
         let answer = in_flight.map(|_in_flight| call(&held.leased.handle)).ok_or(AcquireError::Invalidated);
@@ -1709,10 +1758,9 @@ impl LazyEngine {
     /// What the engine of `generation` says and takes, without holding it: it may end meanwhile. `None` for
     /// an engine of an earlier account.
     fn live_of(&self, generation: EngineGeneration) -> Option<Arc<dyn EngineLivePort>> {
-        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
         let instances = self.generations.instances();
-        let of_account = |instance: &&Instance| instance.key.base().account_epoch == current;
-        instances.get(&generation).filter(of_account).and_then(|instance| instance.live.clone())
+        let there = instances.get(&generation).filter(|instance| self.is_handed_out(&instance.key));
+        there.and_then(|instance| instance.live.clone())
     }
 
     /// What the engine of `generation` reported about the conversations and folders since the last call,
@@ -2176,11 +2224,10 @@ impl LazyEngine {
     /// The models and tools the running interactive engine registered. One of an earlier account may still be
     /// ending; it says nothing for the account now.
     pub fn registration(&self) -> Option<Result<EngineModelsSnapshot, CatalogError>> {
-        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
         let instances = self.generations.instances();
         let latest = self.generations.latest();
         let (generation, facts) = latest.as_ref()?;
-        (instances.get(generation)?.key.base().account_epoch == current).then(|| facts.clone())
+        self.is_handed_out(&instances.get(generation)?.key).then(|| facts.clone())
     }
 
     /// The generation of the interactive engine that runs now.
@@ -2304,7 +2351,9 @@ impl EngineControlPort for LazyEngine {
                 self.at_running(demand, ask)
             }
         };
-        answer.unwrap_or(Err(ControlFailure::EngineOffline))
+        let answer = answer.unwrap_or(Err(ControlFailure::EngineOffline));
+        // Whoever asked has gone by now, and for whoever is there it confirms nothing.
+        if self.account().is_err() { answer.and(Err(ControlFailure::Unconfirmed)) } else { answer }
     }
 
     /// A question is of the engine that asked it, so none is started to hear the answer. Once the one of
@@ -2654,6 +2703,29 @@ mod tests {
         assert_eq!((reaches(false), starts()), (true, 2));
         engine.account_changed(AccountEpoch::new(2));
         assert_eq!(([true, false].map(reaches), starts()), ([false, false], 2));
+    }
+
+    /// The account changes while work is done for it: from then on that work gets no engine and starts none, and hears of
+    /// none what it registered. What the same thread does after it, or in between for the next account, does.
+    #[test]
+    fn work_that_was_asked_for_under_an_account_gets_no_engine_of_the_next() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = engines(&activator, "/test/asked-for");
+        let demand = EngineDemand::user("test");
+        let asks = || {
+            let held = engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
+            (held.is_ok(), engine.registration().is_some(), activator.starts.load(Ordering::SeqCst))
+        };
+        let of = |epoch| AskedFor::new(AccountEpoch::new(epoch), None);
+        assert_eq!((of(2).does(asks), of(1).does(asks)), (Some((false, false, 0)), Some((true, true, 1))));
+
+        let seen = of(1).does(|| {
+            engine.account_changed(AccountEpoch::new(2));
+            [Some(asks()), of(2).does(asks), Some(asks())]
+        });
+        let nothing = |starts| Some((false, false, starts));
+        assert_eq!(seen, Some([nothing(1), Some((true, true, 2)), nothing(2)]));
+        assert_eq!(asks(), (true, true, 2));
     }
 
     #[test]

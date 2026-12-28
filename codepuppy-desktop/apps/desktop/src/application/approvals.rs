@@ -7,7 +7,7 @@
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, PartId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_engine::{EngineConnectionHandle, ToolRulesError, ToolRulesOf};
+use codepuppy_engine::{ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
@@ -15,7 +15,7 @@ use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::is_persistent;
 use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
 use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
-use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
+use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
 use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
 use codepuppy_session::timeline::PartContent;
@@ -47,21 +47,15 @@ const fn rules_of(place: &ToolRulePlace) -> ToolRulesOf {
 }
 
 impl EngineToolRules<'_> {
-    fn on_engine<T>(&self, is_answer: bool, call: impl FnOnce(&dyn EngineLivePort) -> Option<T>) -> Option<T> {
-        self.engine?.on_live_under(self.fence, is_answer, TOOL_RULES, call).flatten()
+    fn on_engine<T>(&self, is_answer: bool, call: impl FnOnce(&dyn EngineLivePort) -> T) -> Option<T> {
+        self.engine?.on_live_under(self.fence, is_answer, TOOL_RULES, call)
     }
 }
 
 impl ToolRules for EngineToolRules<'_> {
-    fn rule(
-        &self,
-        place: &ToolRulePlace,
-        about: &ToolPolicySelector,
-    ) -> Result<Option<ToolPolicyRecord>, StorageFailure> {
-        let read = |engine: &EngineConnectionHandle| engine.tool_inventory(place.directory.as_ref(), rules_of(place));
-        let read = self.on_engine(false, |engine| engine.connection().map(read)).transpose();
-        let rules = read.map_err(|_| StorageFailure::Other)?;
-        Ok(rules.and_then(|rules| rules.record_of(about).cloned()))
+    fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
+        let read = self.on_engine(false, |engine| engine.tool_inventory(place.directory.as_ref(), rules_of(place)));
+        read.and_then(Result::ok).map(|rules| rules.known_rule(about)).ok_or(StorageFailure::Other)
     }
 
     fn set(
@@ -72,10 +66,9 @@ impl ToolRules for EngineToolRules<'_> {
         is_answer: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let (directory, of) = (place.directory.as_ref(), rules_of(place));
-        let take_away = |engine: &EngineConnectionHandle| engine.remove_tool_rule(directory, of, about);
         let done = self.on_engine(is_answer, |engine| match rule {
-            Some(rule) => Some(engine.set_tool_rule(directory, of, rule)),
-            None => engine.connection().map(take_away),
+            Some(rule) => engine.set_tool_rule(directory, of, rule),
+            None => engine.connection().ok_or(ToolRulesError::Starting)?.remove_tool_rule(directory, of, about),
         });
         done.unwrap_or(Err(ToolRulesError::Starting)).map_err(|error| match error {
             // It may have been written all the same.
@@ -121,20 +114,23 @@ impl DeskStores {
 
     /// Has `desk` take back what was changed for requests that ended without an answer. Whether anything was.
     fn settle(&self, desk: &mut ApprovalDesk) -> bool {
-        desk.service().has_leftovers() && self.with(None, FoldersFound::new(), |stores| desk.settle_ended(stores))
+        let is_any = desk.service().snapshot().has_leftovers();
+        is_any && self.with(None, FoldersFound::new(), |stores| desk.settle_ended(stores))
     }
 }
 
-/// What the approval desk held after its last change.
-#[derive(Clone, Debug, Default)]
+/// What the approval desk held after its last change, and under which fence it was then.
+#[derive(Clone, Debug)]
 pub(in crate::application) struct ApprovalsView {
+    fence: EpochFence,
     pub(super) pending: Vec<PendingApproval>,
     pub(super) snapshot: codepuppy_permissions::Snapshot,
 }
 
 impl ApprovalsView {
     pub(super) fn of(desk: &ApprovalDesk) -> Self {
-        Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
+        let service = desk.service();
+        Self { fence: service.fence().clone(), pending: desk.pending().to_vec(), snapshot: service.snapshot().clone() }
     }
 
     /// The requests the engine asked for in `session`, or in any.
@@ -452,10 +448,13 @@ impl ApprovalHost {
         self.show(view);
     }
 
-    /// Shows what the desk held. A card whose answer is on its way stays away.
+    /// Shows what the desk held. A card whose answer is on its way stays away. Until the desk itself is under the current
+    /// fence, nothing it says is the current identity's.
     fn show(&mut self, mut view: ApprovalsView) {
-        view.pending.retain(|pending| !self.answered.contains(&pending.request));
-        self.view = view;
+        if view.fence == self.fence {
+            view.pending.retain(|pending| !self.answered.contains(&pending.request));
+            self.view = view;
+        }
     }
 
     /// `work` on the desk with its `stores` for the decision lane, asked for in `window`; what ended is settled after it.
@@ -484,9 +483,7 @@ impl ApprovalHost {
                 if let Some(request) = ended {
                     own.answered.remove(&request);
                 }
-                // Until the desk itself is under the current fence, nothing it says is the current
-                // identity's.
-                if !standing.is_current() || own.fence_due {
+                if !standing.is_current() {
                     return None;
                 }
                 own.show(*view);
@@ -504,7 +501,7 @@ impl ApprovalHost {
             if let Some(request) = request {
                 own.answered.remove(&request);
             }
-            if standing.is_current() && !own.fence_due {
+            if standing.is_current() {
                 own.view.pending.extend(card.flatten());
                 effects.look_again(ApprovalsEffect::ReadDesk);
             }
@@ -647,10 +644,16 @@ impl HostCore {
         }
     }
 
-    /// Has the desk do `work`, after every decision queued before it.
+    /// Has the desk do `work`, after every decision queued before it and whoever is signed in by then.
     pub(super) fn submit_desk_work(&mut self, work: DeskWork) -> Result<(), TaskSubmitError> {
         let work = move |desk: &mut ApprovalDesk, _: &DeskStores| work(desk).map(|()| None);
-        self.submit(self.approvals.desk_job(self.desk_stores(), None, None, false, work))
+        self.submit(self.approvals.desk_job(self.desk_stores(), None, None, false, work).within(&[]))
+    }
+
+    /// Has the desk take back what is left of requests that are over, as it does after whatever it did. A lane that cannot
+    /// take this now has something for it to do.
+    pub(super) fn settle_leftovers(&mut self) {
+        self.submit_desk_work(Box::new(|_| Ok(()))).ok();
     }
 
     /// Advances the desk's fence on the decision lane, after every decision queued before it, and has the
@@ -694,21 +697,19 @@ impl HostCore {
         let work = move || -> Settle<ApprovalHost> {
             let (view, is_settled) = advance();
             let view = Box::new(view);
-            Box::new(move |own, standing, effects| {
+            Box::new(move |own, _, effects| {
                 if is_settled {
                     effects.look_again(ApprovalsEffect::RulesChanged);
                 }
-                if standing.is_current() && !own.fence_due {
-                    // Every decision queued before it has landed, so this holds what receipts of the
-                    // earlier fence were not allowed to publish.
-                    own.show(*view);
-                }
+                // Every decision queued before it has landed, so this holds what receipts of the
+                // earlier fence were not allowed to publish.
+                own.show(*view);
                 None
             })
         };
         // A desk that did not move on still has to; the next poll or off-frame caller sees to it.
-        let work = Job::on(LaneName::Decision, work).if_lost(|own, _, _| own.fence_due = true).lost_untold();
-        if self.submit(work).is_ok() {
+        let work = Job::on(LaneName::Decision, work).within(&[]).if_lost(|own, _, _| own.fence_due = true);
+        if self.submit(work.lost_untold()).is_ok() {
             self.approvals.fence_due = false;
         }
     }
@@ -729,12 +730,11 @@ impl HostCore {
             let changed = desk.follow_held(&shown, &fence, clock.as_ref());
             let is_known = desk.look_up_answers(|card| was_carried_out(self.conversation.snapshot(), card));
             let is_new = |(target, _): &(PresentedApproval, _)| !self.approvals.answered.contains(&target.request);
-            let is_due = (changed || is_known) && desk.service().has_leftovers();
+            let is_due = (changed || is_known) && desk.service().snapshot().has_leftovers();
             (changed, is_due, desk.answered_before(clock.as_ref()).find(is_new))
         };
         if is_due {
-            // The desk settles it after whatever it does; a lane that cannot take this now has something for it to do.
-            self.submit_desk_work(Box::new(|_| Ok(()))).ok();
+            self.settle_leftovers();
         }
         if changed {
             self.approvals.publish();
@@ -902,7 +902,9 @@ impl HostCore {
                 None
             })
         };
-        let work = Job::on(LaneName::Decision, work).asked_in(window).within(RULES).lost_untold();
+        // It is taken back whoever is signed in by then.
+        let of = &[Scope::Window, Scope::Workspace];
+        let work = Job::on(LaneName::Decision, work).asked_in(window).within(of).lost_untold();
         let work = work.if_lost(move |own, _, effects| {
             effects.look_again(ApprovalsEffect::RulesChanged);
             if let Some(part) = own.window(window) {
@@ -1672,6 +1674,24 @@ pub(super) mod tests {
         fn make(&self, script: &str) {
             let [settings, kept] = [&self.settings, &self.kept].map(|file| file.to_str().unwrap());
             run_tool("/bin/sh", &["-c", script, "sh", settings, kept], &std::env::temp_dir());
+        }
+    }
+
+    /// Nobody can say what the user chose about a tool while the engine that keeps it cannot be asked. "None" is a choice
+    /// as well, and nobody said that either.
+    #[test]
+    fn a_rule_the_engine_cannot_be_asked_for_is_not_known_to_be_none() {
+        let fence = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        let directory = Some(CanonicalDirectory::new("/work/repo").unwrap());
+        let about = ToolPolicySelector::Tool { canonical: String::from("mcp:github:create_issue") };
+        for is_everywhere in [false, true] {
+            let place = ToolRulePlace { directory: directory.clone(), is_everywhere };
+            let rules = EngineToolRules { engine: None, fence: &fence };
+            assert_eq!(rules.rule(&place, &about), Err(StorageFailure::Other), "{is_everywhere}");
         }
     }
 

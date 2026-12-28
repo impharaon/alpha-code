@@ -315,7 +315,8 @@ impl AutomationScope {
 }
 
 impl AutomationScope {
-    /// `job` for the automation lane. `held` is given back once the change is made.
+    /// `job` for the automation lane, whoever is signed in by then: the ledger is the computer's. `held` is given back
+    /// once the change is made.
     pub(super) fn job(&self, job: AutomationJob, held: Option<EngineHold>) -> Job<Self> {
         let AutomationJob { window, press, change, settled } = job;
         let lost = press.clone();
@@ -340,7 +341,7 @@ impl AutomationScope {
                 failure
             })
         };
-        Job::on(LaneName::Automation, work).asked_in(window).if_lost(move |own, _, effects| {
+        Job::on(LaneName::Automation, work).asked_in(window).within(&[]).if_lost(move |own, _, effects| {
             own.end_press(window, lost.as_ref());
             effects.look_again(AutomationEffect::ReadBack);
         })
@@ -360,7 +361,7 @@ impl AutomationScope {
                 match step {
                     EngineStep::Held(held) => {
                         effects.raise(AutomationEffect::EngineReady);
-                        effects.go_on(own.job(job, Some(held)));
+                        effects.go_on(own.job(job, Some(held)).within(&[Scope::Account, Scope::Engine]));
                     }
                     EngineStep::Waiting(wait) => {
                         effects.go_on(Self::engine_step(job, Box::new(|| EngineStep::wait(wait))));
@@ -464,7 +465,7 @@ impl HostCore {
             });
             settle
         });
-        self.queue(open.if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack)))
+        self.queue(open.within(&[]).if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack)))
     }
 
     /// [`Self::open_stored_automations`] on this thread. Off the frame only.
@@ -680,7 +681,7 @@ impl HostCore {
             turn.answered(wakes.register(&turn.plan));
             Box::new(|_, _, _| None)
         };
-        self.submit(Job::on(LaneName::Automation, work)).is_ok()
+        self.submit(Job::on(LaneName::Automation, work).within(&[])).is_ok()
     }
 
     /// Hands the next turn of the schedule to the background, when there is something to do.

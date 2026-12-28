@@ -208,7 +208,7 @@ fn save_unasked(
     effects: &mut Effects,
     act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<(), LedgerError> + Send + 'static,
 ) {
-    effects.go_on(own.job(AutomationJob::unasked(in_ledger_change(act)), None).within(&[]));
+    effects.go_on(own.job(AutomationJob::unasked(in_ledger_change(act)), None));
 }
 
 fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAnswer, Option<CloudError>)> {
@@ -382,24 +382,22 @@ fn dispatch_open_wish(
                     finish_press(own, window, &done_press, &settled, outcome).or_else(|| done.elsewhere.map(of_another))
                 }),
             };
-            let finish = own.job(finish, None).within(&[Scope::Account]).for_its_account().if_lost(
-                move |own, standing, effects| {
-                    if !standing.is_current() || !lost_desk.is_current() {
-                        release_superseded_wish(own, effects, &lost_f_tag, lost_orphan);
-                        says_lost(own, Err(CloudError::StaleEpoch.into()));
-                    } else {
-                        own.in_flight_wishes.release(&lost_f_tag);
-                        if let Some(CreatedOrphan { attempt, schedule, .. }) = lost_orphan {
-                            save_unasked(own, effects, move |s, c| {
-                                s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c)
-                            });
-                            schedule_immediate_look(own, effects);
-                        }
+            let finish = own.job(finish, None).within(&[Scope::Account]).if_lost(move |own, standing, effects| {
+                if !standing.is_current() || !lost_desk.is_current() {
+                    release_superseded_wish(own, effects, &lost_f_tag, lost_orphan);
+                    says_lost(own, Err(CloudError::StaleEpoch.into()));
+                } else {
+                    own.in_flight_wishes.release(&lost_f_tag);
+                    if let Some(CreatedOrphan { attempt, schedule, .. }) = lost_orphan {
+                        save_unasked(own, effects, move |s, c| {
+                            s.update_cloud_attempt(&attempt, Some(schedule), Vec::new(), c)
+                        });
+                        schedule_immediate_look(own, effects);
                     }
-                    own.end_press(Some(window), Some(&lost_f_press));
-                    effects.look_again(AutomationEffect::ReadBack);
-                },
-            );
+                }
+                own.end_press(Some(window), Some(&lost_f_press));
+                effects.look_again(AutomationEffect::ReadBack);
+            });
             effects.go_on(finish);
             None
         })
@@ -568,12 +566,11 @@ impl HostCore {
             }),
         };
         self.sync_automation_context();
-        let pre_write = self.automation.job(pre_write, None).within(&[Scope::Account]).for_its_account().if_lost(
-            move |own, _, effects| {
+        let pre_write =
+            self.automation.job(pre_write, None).within(&[Scope::Account]).if_lost(move |own, _, effects| {
                 own.end_press(Some(window), Some(&lost_press));
                 effects.look_again(AutomationEffect::ReadBack);
-            },
-        );
+            });
         Ok(self.submit(pre_write)?)
     }
 
@@ -634,7 +631,7 @@ impl HostCore {
                         None
                     }),
                 };
-                let apply = own.job(job, None).within(&[Scope::Account]).for_its_account().if_lost(move |_, _, _| {
+                let apply = own.job(job, None).within(&[Scope::Account]).if_lost(move |_, _, _| {
                     drop(lost_turn);
                 });
                 effects.go_on(apply);

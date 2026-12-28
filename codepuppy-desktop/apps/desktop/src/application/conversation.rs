@@ -1002,7 +1002,8 @@ impl HostCore {
                 None
             })
         };
-        let read = Job::on(LaneName::Folder, read).asked_in(window).within(&[Scope::Account]);
+        // It is on the draft already, which stays whoever is signed in.
+        let read = Job::on(LaneName::Folder, read).asked_in(window).within(&[]);
         let read = read.if_lost(move |own, _, effects| {
             own.attachment_refused(&unread, effects);
         });
@@ -1373,7 +1374,10 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
     let unheard = control.clone();
     let ask = move || -> Settle<ConversationScope> {
         let result = engine.control(&control);
-        Box::new(move |own, _, effects| own.control_ended(control, result, effects))
+        Box::new(move |own, standing, effects| {
+            let result = if standing.is_of_another_account() { Err(ControlFailure::Unconfirmed) } else { result };
+            own.control_ended(control, result, effects)
+        })
     };
     let ask = Job::on(lane, ask).asked_in(window).if_lost(move |own, _, effects| {
         own.control_ended(unheard, Err(ControlFailure::Unconfirmed), effects);

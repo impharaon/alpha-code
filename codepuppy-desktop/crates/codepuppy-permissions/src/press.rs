@@ -126,6 +126,11 @@ impl PressChange {
         self.saved.has_additions() || !self.folder_rules.is_empty() || self.opened.is_some()
     }
 
+    /// Whether this is to be taken back: nobody waits for the request, and the engine took no answer.
+    pub(crate) fn is_over(&self) -> bool {
+        self.standing == Standing::NotTaken
+    }
+
     /// Takes it back, each part dropped as it is done, because a folder is closed once only: the rules first, so that
     /// what is left half-way is a folder that is open once. With `keeps_open` it stays so: another answer needs it.
     fn take_back(
@@ -193,14 +198,9 @@ impl PermissionsService {
         self.snapshot.changes.get(request).is_some_and(|change| change.standing == Standing::InDoubt)
     }
 
-    /// Whether something is to be taken back that was changed for a request nobody waits for any more.
-    pub fn has_leftovers(&self) -> bool {
-        self.snapshot.changes.values().any(|change| change.standing == Standing::NotTaken)
-    }
-
     /// Whether something is to be taken back that was changed for `request`, which nobody waits for any more.
     pub fn is_over(&self, request: &ApprovalRequestId) -> bool {
-        self.snapshot.changes.get(request).is_some_and(|change| change.standing == Standing::NotTaken)
+        self.snapshot.changes.get(request).is_some_and(PressChange::is_over)
     }
 
     /// What became of the call that asked `request` tells whether the engine took an answer to it.
@@ -323,7 +323,7 @@ impl PermissionsService {
         folders: Option<&dyn DirectoryApprovalPorts>,
     ) -> bool {
         let Some(change) = self.snapshot.changes.get(request) else { return true };
-        let is_over = change.standing == Standing::NotTaken;
+        let is_over = change.is_over();
         let may_be_taken = !is_over && change.sent.is_some();
         if may_be_taken && change.sent == change.scope {
             return true;

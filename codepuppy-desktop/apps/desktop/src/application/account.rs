@@ -583,8 +583,8 @@ impl HostCore {
                 None
             })
         };
-        let wipe =
-            Job::on(LaneName::Account, wipe).draws_what_it_says().if_lost(move |own, _, _| own.wipe.note_failed(begun));
+        let wipe = Job::on(LaneName::Account, wipe).within(&[]).draws_what_it_says();
+        let wipe = wipe.if_lost(move |own, _, _| own.wipe.note_failed(begun));
         if self.submit(wipe).is_err() {
             self.account.wipe.requeue();
         }
@@ -1205,6 +1205,33 @@ mod tests {
         desktop.host.save_text(desktop.window, place, "ours".to_owned());
         desktop.settle();
         assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
+    }
+
+    /// The sign-in of the account ends while its wallet waits for its turn. The window says that, and not that the account
+    /// cannot be reached.
+    #[test]
+    fn a_wallet_that_waits_while_the_sign_in_ends_says_that_it_is_over() {
+        use codepuppy_account::{RefreshFailure, RenewalAction, RenewalOutcome};
+
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        desktop.sign_in("a");
+        let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Cloud);
+        let open = AccountAction::OpenWeb { page: WebPage::TopUp, epoch: desktop.epoch() };
+        desktop.host.account_action(desktop.window, open).unwrap();
+        let account = desktop.host.account_service().unwrap();
+        let (epoch, held) = (account.current_epoch(), account.snapshot().credential_generation);
+        let RenewalAction::Initiate { ticket_id, .. } = account.begin_or_join_renewal(epoch, held).unwrap() else {
+            panic!("somebody renews it already")
+        };
+        let over = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+        account.settle_renewal(ticket_id, epoch, over).unwrap();
+        desktop.host.account_changed();
+        drop(busy);
+        desktop.settle();
+        assert_eq!(desktop.website.wallets.lock().unwrap().len(), 0, "nobody asked for it any more");
+        let said = desktop.wallet_says().unwrap();
+        assert!(said.contains("account.reauth") && !said.contains("account.unreachable"), "{said}");
     }
 
     #[test]

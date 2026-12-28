@@ -1,7 +1,8 @@
 //! Every order of acts on two cards about one thing: allowed once, for good or refused, over and over and from another
 //! window, while the disk, the journal, the fence or the reply fails, the deadline passes, the call is stopped, the
-//! engine goes or everything is cleared. Whatever the order: nothing is in force that the user did not allow and the
-//! engine did not take, nothing the user allowed before is lost, and no card stays that cannot be ended.
+//! engine goes, the tool goes and comes back, or everything is cleared. Whatever the order: nothing is in force that the
+//! user did not allow and the engine did not take, nothing the user allowed before is lost, and no card stays that cannot
+//! be ended.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
@@ -24,7 +25,7 @@ use crate::partitions::{PersistRulesFailure, partitions_of};
 use crate::rules::{CapabilityGrant, CapabilityRule, CapabilityRulesDocument, SHELL_ACTION, SavedAt};
 use crate::tests::support::{dir, target, write_facts};
 use crate::tests::{clock, fence, fingerprint, project, request};
-use crate::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState, ToolRulePlace, ToolRules};
+use crate::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState, ToolRulePlace, ToolRules};
 use crate::{Command, PersistPolicyFailure, RequestKind, UnresolvedDecision};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +76,10 @@ enum Act {
     LookUp,
     /// What is left of requests that are over is taken back.
     Settle(Trouble),
-    /// The user changes the rule in the settings.
-    ByHand,
+    /// The user changes the rule in the settings: to this, or they take it away.
+    ByHand(Option<ToolPolicyState>),
+    /// The connector of the tool runs, or it does not. While it does not, nobody lists the rule, and there may be one.
+    Runs(bool),
     /// The engine ended, and nobody has said so yet.
     EngineEnds,
     EngineGone,
@@ -100,14 +103,15 @@ struct Facts {
     now: i64,
     rules: CapabilityRulesDocument,
     tool: Option<ToolPolicyRecord>,
+    is_tool_there: bool,
     journal: BTreeMap<ApprovalRequestId, UnresolvedDecision>,
     held: OpenedDirectories,
     is_open: bool,
     generation: u64,
     has_ended: bool,
     calls: [Call; 2],
-    /// The user changed the rule in the settings.
-    is_by_hand: bool,
+    /// What the user made of the rule in the settings, if they changed it there. None at all is a choice too.
+    by_hand: Option<(bool, Option<ToolPolicyRecord>)>,
 }
 
 /// What became of one call, which the host does not know by itself.
@@ -121,8 +125,16 @@ struct Call {
     /// everything the user changed in the settings.
     written: Option<bool>,
     kept: Option<bool>,
+    /// Its card wrote over a rule that nobody listed.
+    is_blind: bool,
     /// The folder was open as an answer was sent that may count, and was not closed for a refusal since.
     is_kept_open: bool,
+}
+
+impl Call {
+    fn is_carried_out(&self) -> bool {
+        matches!(self.took, Some(Answer::Once | Answer::Always))
+    }
 }
 
 struct World(Mutex<Facts>);
@@ -139,6 +151,7 @@ impl Facts {
         let call = &mut self.calls[self.asking.0];
         call.written = Some(true);
         call.kept = call.kept.and(call.written);
+        call.is_blind |= !self.is_tool_there;
     }
 
     /// What nobody had heard of goes with the engine: the user is asked again rather than never.
@@ -307,8 +320,13 @@ impl Ports for World {
 }
 
 impl ToolRules for World {
-    fn rule(&self, _: &ToolRulePlace, _: &ToolPolicySelector) -> Result<Option<ToolPolicyRecord>, StorageFailure> {
-        Ok(self.facts().tool.clone())
+    fn rule(&self, _: &ToolRulePlace, _: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
+        let facts = self.facts();
+        Ok(match &facts.tool {
+            _ if !facts.is_tool_there => KnownRule::Unlisted,
+            Some(rule) => KnownRule::Is(rule.clone()),
+            None => KnownRule::Nothing,
+        })
     }
 
     fn set(
@@ -440,13 +458,14 @@ impl Moment {
             now: 1,
             rules: CapabilityRulesDocument::default(),
             tool: None,
+            is_tool_there: true,
             journal: BTreeMap::new(),
             held: OpenedDirectories::default(),
             is_open: false,
             generation: 1,
             has_ended: false,
             calls: [Call::default(), Call::default()],
-            is_by_hand: false,
+            by_hand: None,
         };
         let service = PermissionsService::new(of_generation(1));
         let mut moment = Self { service, world: World(Mutex::new(facts)) };
@@ -584,20 +603,21 @@ impl Moment {
                 self.service.settle_ended(&self.world, &self.world);
                 self.world.facts().trouble = Trouble::Nothing;
             }
-            Act::ByHand => {
+            Act::ByHand(state) => {
                 let mut facts = self.world.facts();
-                facts.is_by_hand = true;
+                facts.by_hand = Some((false, state.map(rule_of)));
                 for call in &mut facts.calls {
                     call.written = call.written.map(|_| false);
                     call.kept = call.kept.map(|_| false);
                 }
                 match facts.kind {
-                    Kind::Tool => facts.tool = Some(rule_of(ToolPolicyState::Disabled)),
+                    Kind::Tool => facts.tool = state.map(rule_of),
                     Kind::Commands | Kind::Folder => {
                         facts.rules.clear(&partitions_of(&project(), None, None));
                     }
                 }
             }
+            Act::Runs(is_there) => self.world.facts().is_tool_there = is_there,
             Act::EngineEnds => self.world.facts().end(),
             Act::EngineGone | Act::Clear => {
                 let next = {
@@ -610,7 +630,7 @@ impl Moment {
                     let mut facts = self.world.facts();
                     (facts.rules, facts.tool) = (CapabilityRulesDocument::default(), None);
                     facts.journal.clear();
-                    facts.is_by_hand = false;
+                    facts.by_hand = None;
                     facts.calls = [(); 2].map(|()| Call { is_over: true, ..Call::default() });
                     drop(facts);
                     self.service = PermissionsService::new(next);
@@ -635,12 +655,11 @@ impl Moment {
         is_cleared: bool,
     ) -> ((bool, Option<ToolPolicyRecord>), bool) {
         let facts = self.world.facts();
-        let is_carried_out = |call: &Call| matches!(call.took, Some(Answer::Once | Answer::Always));
-        let is_allowed = facts.calls.iter().any(|call| is_carried_out(call) && call.kept == Some(true));
-        let rule = match facts.kind {
-            Kind::Tool if is_allowed => (false, Some(rule_of(ToolPolicyState::Enabled))),
-            Kind::Tool if facts.is_by_hand => (false, Some(rule_of(ToolPolicyState::Disabled))),
-            Kind::Commands | Kind::Folder if is_allowed || facts.is_by_hand => (is_allowed, None),
+        let is_allowed = facts.calls.iter().any(|call| call.is_carried_out() && call.kept == Some(true));
+        let rule = match (facts.kind, &facts.by_hand) {
+            (Kind::Tool, _) if is_allowed => (false, Some(rule_of(ToolPolicyState::Enabled))),
+            (Kind::Commands | Kind::Folder, _) if is_allowed => (true, None),
+            (_, Some(made)) => made.clone(),
             _ if is_cleared => (false, None),
             _ => before.clone(),
         };
@@ -648,12 +667,13 @@ impl Moment {
         let is_open = facts.kind == Kind::Folder
             && facts.generation == 1
             && !facts.has_ended
-            && facts.calls.iter().any(|call| is_carried_out(call) && call.is_kept_open);
+            && facts.calls.iter().any(|call| call.is_carried_out() && call.is_kept_open);
         (rule, is_open)
     }
 
     /// Everybody stops waiting, what became of the calls is found out, and nothing goes wrong any more.
     fn rests(&mut self) {
+        self.does(Act::Runs(true));
         for at in [0, 1] {
             self.does(Act::TimeOut(at));
         }
@@ -678,7 +698,10 @@ impl Moment {
 fn acts(kind: Kind) -> Vec<Act> {
     use Trouble::*;
     let fence: &[Trouble] = if kind == Kind::Folder { &[FenceRefuses, FenceUnseen] } else { &[] };
-    let mut acts = vec![Act::LookUp, Act::ByHand, Act::EngineEnds, Act::EngineGone, Act::Clear];
+    let mut acts = vec![Act::LookUp, Act::ByHand(None), Act::EngineEnds, Act::EngineGone, Act::Clear];
+    if kind == Kind::Tool {
+        acts.extend([Act::ByHand(Some(ToolPolicyState::Disabled)), Act::Runs(false), Act::Runs(true)]);
+    }
     acts.extend([Nothing, WriteStuck].iter().chain(fence).map(|trouble| Act::Settle(*trouble)));
     for at in [0, 1] {
         acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at)]);
@@ -732,7 +755,10 @@ impl Moment {
         let (rule, ought_open) = self.ought(before, is_cleared);
         let mut facts = self.world.facts().clone();
         let is_known = facts.held.plan_close(&[], |_| true) == CloseFencePlan::AlreadyClosed;
-        self.in_force() == rule && (facts.is_open == ought_open || (ought_open && !is_known))
+        // The user had been asked about a tool whose rule nobody listed as an answer wrote over it: so they are again.
+        let asks_again = facts.calls.iter().any(|call| call.is_blind && !call.is_carried_out())
+            && self.in_force() == (false, Some(rule_of(ToolPolicyState::Ask)));
+        (self.in_force() == rule || asks_again) && (facts.is_open == ought_open || (ought_open && !is_known))
     }
 
     fn holds(&self, before: &(bool, Option<ToolPolicyRecord>), way: &[Act]) {
@@ -756,6 +782,7 @@ impl Moment {
         assert!(left.changes.is_empty() && left.pending.is_empty(), "{way:?}\n{left:?}");
         // Every card that is shown can be refused, unless an answer is on its way: then that can be given again.
         let mut user = self.clone();
+        user.does(Act::Runs(true));
         for at in [0, 1] {
             let is_shown = |user: &Self| user.service.snapshot().pending.contains_key(&card(at));
             let awaited = user.service.snapshot().awaiting.get(&card(at)).map(|made| made.scope.clone());
@@ -795,7 +822,7 @@ fn the_rule_of_a_tool_is_taken_back_only_where_it_was_written() {
         moment.press(0, Answer::Always, Trouble::ReplyLost).unwrap_err();
         let next = EpochFence { account_epoch: AccountEpoch::new(account), ..of_generation(2) };
         moment.service.handle(Command::FenceAdvanced(next), &moment.world, &clock()).unwrap();
-        assert_eq!(moment.service.has_leftovers(), account == 1);
+        assert_eq!(moment.service.snapshot().has_leftovers(), account == 1);
         moment.does(Act::Settle(Trouble::Nothing));
         assert_eq!(moment.in_force().1, Some(rule_of(left)), "{account}");
     }

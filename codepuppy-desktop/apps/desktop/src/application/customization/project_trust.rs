@@ -343,7 +343,7 @@ impl HostCore {
                 None
             })
         });
-        let keep = keep.asked_in(window).lost_untold().if_lost(move |own, _, effects| {
+        let keep = keep.asked_in(window).within(&[Scope::Window]).lost_untold().if_lost(move |own, _, effects| {
             project_answered(own, &lost, None);
             effects.look_again(ExtensionsEffect::LookAgain);
         });

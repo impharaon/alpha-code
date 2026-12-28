@@ -238,14 +238,20 @@ pub struct ToolRulePlace {
     pub is_everywhere: bool,
 }
 
+/// What whoever keeps the rules says of one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KnownRule {
+    Is(ToolPolicyRecord),
+    /// There is none, which is as much the user's choice as one.
+    Nothing,
+    /// There may be one, which nobody lists now: its tool is not there, or the document is damaged.
+    Unlisted,
+}
+
 /// The user's rules about tools, as whoever keeps them reads and writes one.
 pub trait ToolRules: Send + Sync {
-    /// The rule at `place` about exactly this. Of a tool that is not there now nobody can say it: that is `None` too.
-    fn rule(
-        &self,
-        place: &ToolRulePlace,
-        about: &ToolPolicySelector,
-    ) -> Result<Option<ToolPolicyRecord>, StorageFailure>;
+    /// The rule at `place` about exactly this. It fails when nobody can be asked.
+    fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure>;
     /// Writes `rule` at `place`, or takes the one about this away. The rule of an answer (`is_answer`) is written by
     /// whoever asked, and by nobody once they are gone; what stood there before is put back by whoever keeps the rules.
     fn set(
@@ -274,7 +280,12 @@ impl ToolRuleChange {
         place: ToolRulePlace,
         rule: ToolPolicyRecord,
     ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
-        let before = rules.rule(&place, rule.selector()).map_err(PersistPolicyFailure::Definite)?;
+        let before = match rules.rule(&place, rule.selector()).map_err(PersistPolicyFailure::Definite)? {
+            KnownRule::Is(before) => Some(before),
+            KnownRule::Nothing => None,
+            // It was asked about, whatever stands there; so it is again if this is taken back.
+            KnownRule::Unlisted => ToolPolicyRecord::new(rule.selector.clone(), ToolPolicyState::Ask, None).ok(),
+        };
         let written = rules.set(&place, rule.selector(), Some(&rule), true);
         let change = Self { place, before, written: rule, turn: 0 };
         let tool_rules = Needed { added: vec![change], ..Needed::default() };
@@ -286,13 +297,16 @@ impl ToolRuleChange {
         }
     }
 
-    /// Puts back what stood there, unless somebody wrote another rule since.
+    /// Puts back what stood there, unless the user made another choice since. That nobody can say of a tool that is not
+    /// there: it is asked again.
     fn take_back(&self, rules: &dyn ToolRules) -> Result<(), MutationFailure<StorageFailure>> {
-        let now = rules.rule(&self.place, self.written.selector()).map_err(MutationFailure::definite)?;
-        if now.is_some_and(|now| now != self.written) {
-            return Ok(());
+        match rules.rule(&self.place, self.written.selector()).map_err(MutationFailure::definite)? {
+            KnownRule::Is(now) if now == self.written => {
+                rules.set(&self.place, self.written.selector(), self.before.as_ref(), false)
+            }
+            KnownRule::Is(_) | KnownRule::Nothing => Ok(()),
+            KnownRule::Unlisted => Err(MutationFailure::definite(StorageFailure::Other)),
         }
-        rules.set(&self.place, self.written.selector(), self.before.as_ref(), false)
     }
 
     /// Whether this was written over `earlier`.

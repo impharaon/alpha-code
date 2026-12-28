@@ -9,6 +9,7 @@ import { connect } from "node:net"
 import { gzipSync } from "node:zlib"
 
 const [heard, unplugged, key, cert] = process.argv.slice(2)
+const addon = new URL("addon.js", import.meta.url)
 
 /** One file of a tar archive. */
 function entry(name, content, mode) {
@@ -28,7 +29,7 @@ function entry(name, content, mode) {
   return Buffer.concat([head, content, Buffer.alloc((512 - (content.length % 512)) % 512)])
 }
 
-/** `cp-<name>` brings one program of that name, which says which one it is. */
+/** `cp-<name>` brings one program of that name, which says which one it is. That of `cp-addon` does what an add-on does. */
 function described(name) {
   const own = { name, version: "1.0.0", description: "Made for a test", license: "MIT" }
   if (!name.includes("lib")) own.bin = { [name.replace(/^@.*\//, "")]: "run.js" }
@@ -43,7 +44,7 @@ function archive(name) {
   const file = (path, text, mode = 0o644) => entry(`package/${path}`, Buffer.from(text), mode)
   return gzipSync(Buffer.concat([
     file("package.json", JSON.stringify(described(name))),
-    file("run.js", `#!/usr/bin/env node\nconsole.log("${name} 1.0.0")\n`, 0o755),
+    file("run.js", name === "cp-addon" ? readFileSync(addon) : `#!/usr/bin/env node\nconsole.log("${name} 1.0.0")\n`, 0o755),
     file("tool.1", ".TH TOOL 1\n"),
     Buffer.alloc(1024),
   ]))

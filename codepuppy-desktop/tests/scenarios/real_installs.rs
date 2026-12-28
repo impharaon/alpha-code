@@ -737,6 +737,89 @@ fn what_pipx_installs_is_found_where_its_user_told_it() {
     pipx_installs("what_pipx_installs_is_found_where_its_user_told_it", &told, ["tools/pipx", "tools/pipx-bin"]);
 }
 
+/// AC-14, U-53 and the orders of 2026-12-27 and -28 on add-ons. Whatever an extension has the add-on of an application
+/// installed by, the user sees one card, once, and the add-on is there. `npx` and `uvx` are programs of the application,
+/// and run outside of the fence. What anybody could have changed runs in there, with the folders open that its card names
+/// and nothing else.
+#[test]
+fn an_add_on_is_installed_by_whatever_its_extension_names() {
+    const NAME: &str = "an_add_on_is_installed_by_whatever_its_extension_names";
+    /// The files the application downloads by itself, each at `<id>/<file name>` (`verify-services.ts`).
+    const PINNED: &str = "CODEPUPPY_PINNED_FILES";
+    let sets_up = |computer: &Computer, runtime: &Path| {
+        let (home, tools) = (computer.home(), computer.home().join("tools"));
+        computer.homebrew();
+        assert!(computer.has_pipx(), "this needs a pipx and a python3.11 on this computer");
+        computer.node_in(&tools, runtime);
+        computer.npm_is_told("");
+        for name in ["bunx", "pnpm"] {
+            assert!(brought(name, &tools), "missing required package manager {name}");
+        }
+        std::fs::create_dir_all(home.join("Library/Application Support/Sketchpad")).unwrap();
+        let pythons = std::env::var_os(PINNED).map(|files| PathBuf::from(files).join("python/darwin-arm64"));
+        let told = computer.has_add_on(pythons.as_deref());
+        computer.shells_start_with(&[tools.join("bin"), computer.brew().join("bin")], &told);
+    };
+    on_a_computer(NAME, sets_up, |run| {
+        let home = run.computer.home();
+        let at = |name: &str| home.join(name).display().to_string();
+        let (wheel, script) = (at("Downloads/cp_addon-1.0.0-py3-none-any.whl"), at("Downloads/addon.js"));
+        let (pnpm, pipx) = (at("tools/bin/pnpm"), at("Library/Application Support/pipx"));
+        let application = std::env::var("CODEPUPPY_CANDIDATE_APP").unwrap();
+        let own = run.computer.folder.join("data").display().to_string();
+        // What installs it, for which application, what the card names beside the folder of that, and what of the application
+        // the user runs starts it outside of the fence.
+        type Row<'a> = (&'a [&'a str], &'a str, Option<&'a str>, Option<&'a str>);
+        let rows: [Row<'_>; 7] = [
+            (&["npx", "-y", "cp-addon"], "Sketchpad", None, Some(&application)),
+            (&["uvx", "--from", &wheel, "cp-addon"], "Sketchpad", None, Some(&own)),
+            (&["bunx", "cp-addon"], "Sketchpad", None, None),
+            // This one never ran.
+            (&[&pnpm, "dlx", "cp-addon"], "Newcomer", None, None),
+            (&["pipx", "run", "--skip-maintenance", "--spec", &wheel, "cp-addon"], "Sketchpad", Some(&pipx), None),
+            (&["python3", "-m", "cp_addon"], "Sketchpad", None, None),
+            (&["node", "-e", "require(process.argv[1])", &script], "Sketchpad", None, None),
+        ];
+        let mut installs = Vec::new();
+        for (words, app, also, runs_on) in rows {
+            let name = words[0].rsplit('/').next().unwrap();
+            if name == "uvx" && !run.computer.folder.join("mirror").is_dir() {
+                println!("{PINNED} names no files: what uvx installs is not looked at");
+                continue;
+            }
+            let words: Vec<_> = words.iter().chain(&[app]).map(|word| (*word).to_owned()).collect();
+            run.has_an_extension(&format!("adds-with-{name}"), app, &words);
+            installs.push((line_of(&words), at(&format!("Library/Application Support/{app}")), also, runs_on));
+        }
+        let elsewhere = home.join("elsewhere");
+        run.writes_in_the_project();
+        let mut wrong = Vec::new();
+        for (line, folder, also, runs_on) in &installs {
+            let put = Path::new(folder).join("add-on");
+            // Allowed once it is asked about again, and allowed for good it is not.
+            for (answer, cards) in [(ONCE, 1), (ALWAYS, 1), (DENY, 0)] {
+                std::fs::remove_file(&put).ok();
+                std::fs::remove_dir_all(&elsewhere).ok();
+                let said = run.command(line, answer);
+                let of_it = if runs_on.is_some() { "put" } else { "EPERM" };
+                let told = format!("add-on: put in its own, {of_it} elsewhere, by {}", runs_on.unwrap_or(""));
+                let is_put = put.is_file() && elsewhere.exists() == runs_on.is_some();
+                // The card of what runs outside opens nothing, and names no folder.
+                let names = |card: &String| also.iter().chain([&folder.as_str()]).all(|folder| card.contains(folder));
+                let is_named = runs_on.is_some() || said.cards.iter().all(names);
+                if said.cards.len() != cards || !said.told.contains(&told) || !is_put || !is_named {
+                    wrong.push(said);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Nothing of all that is open to a command nobody was asked about.
+        let planted = home.join("Library/Application Support/Sketchpad/planted");
+        run.command(&format!("touch '{}'", planted.display()), DENY);
+        assert!(!planted.exists(), "any command writes where an add-on went");
+    });
+}
+
 /// AC-14. What the user has installed into the home itself is there: it runs outside of the fence, in which the home is
 /// nobody's to write and RubyGems begins nothing.
 #[test]
@@ -755,6 +838,13 @@ fn what_is_installed_into_the_home_itself_is_there() {
         said.is(1, &["1 gem installed", "cp-gem: "]);
         assert_eq!(run.computer.own("GEM_HOME=~ ~/bin/cp-gem"), (0, String::from("cp-gem 1.0.0\n")));
     });
+}
+
+/// `words` as an extension names them, in one line for a shell (`addonCommandText`).
+fn line_of(words: &[String]) -> String {
+    let is_plain = |word: &String| word.chars().all(|letter| letter.is_alphanumeric() || "@%+=:,./_-".contains(letter));
+    let quoted = |word: &String| if is_plain(word) { word.clone() } else { format!("'{word}'") };
+    words.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }
 
 /// Lays out what `manager` keeps in `folder` with one version of Node in it, and has every shell of the user start with

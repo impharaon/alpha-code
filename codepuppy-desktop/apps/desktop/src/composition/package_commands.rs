@@ -526,7 +526,8 @@ mod tests {
         );
     }
 
-    /// The shells of an engine around an empty data root, with a package manager whose `cargo` says nothing.
+    /// The shells of an engine around an empty data root, with a package manager whose `cargo` says nothing and a helper
+    /// that is signed as the one of the application is.
     struct Bench {
         base: PathBuf,
         packages: PackageCommands,
@@ -536,7 +537,8 @@ mod tests {
         /// `make` makes the folders of the case in its base; the engine was started for the one called `workspace`.
         fn with(make: &str, workspace: &str) -> Self {
             let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-            let own = "mkdir -p bin home data prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo";
+            let own = "mkdir -p bin home data prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo &&
+                cp /usr/bin/true helper && codesign --force --sign - --identifier app.codepuppy.package-manager --options runtime helper 2>/dev/null";
             let make = format!("cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-chat.XXXXXX)\" && {own} && {make} && pwd -P");
             let base = PathBuf::from(sh(&make, &beside).trim_end());
             assert!(base.is_absolute() && base != beside);
@@ -552,7 +554,7 @@ mod tests {
             let variables = [("HOME", &home), ("PATH", &bin)];
             let managers = PackageManagers::default()
                 .open(PackageManagerSetup {
-                    helper: PathBuf::from("/usr/bin/true"),
+                    helper: base.join("helper"),
                     port: 0,
                     installations: HomebrewInstallation::read(&base.join("brew")).into_iter().collect(),
                     variables: variables.map(|(name, folder)| (name.into(), folder.into())).into_iter().collect(),
@@ -665,17 +667,22 @@ mod tests {
             if self.asks(commands) { "asks".to_owned() } else { self.starts(kind, commands).0 }
         }
 
-        /// The same once the user allowed it, and the fence it runs in when that is another than the one of its engine.
+        /// The same once the user allowed it, and the fence it runs in when that is another than the one of its engine. What
+        /// this process takes on runs outside (`an_add_on_is_installed_by_whatever_its_extension_names` and
+        /// `what_pipx_installs_is_found_where_it_usually_goes` of `real_installs`); without a lease the engine runs all of it
+        /// in the fence.
         fn starts(&self, kind: &str, commands: &[&[&str]]) -> (String, String) {
             let singles: Vec<_> = commands.iter().map(|words| line_of(words)).collect();
             let line = singles.join(" && ");
             let words: Vec<_> = commands.last().unwrap().iter().map(|word| (*word).to_owned()).collect();
-            let last = (kind, words.as_slice(), line.len() - singles.last().unwrap().len());
-            let reply = self.authorizes(&self.packages, &["work"], &line, Some(last));
-            // The helper of this application is none that anything could be run with outside.
-            let Some(lease) = reply["result"].get("lease") else { return ("outside".to_owned(), String::new()) };
-            assert_eq!(lease["nodes"], json!([]));
+            let at = line.len() - singles.last().unwrap().len();
+            let reply = self.authorizes(&self.packages, &["work"], &line, Some((kind, words.as_slice(), at)));
+            let lease = reply["result"].get("lease").unwrap_or_else(|| panic!("nobody takes it on: {reply}"));
             let fence = lease.get("fence").map(|fence| fence.as_str().unwrap().to_owned());
+            if lease["nodes"] == json!([{ "nodeID": format!("node-{at}") }]) {
+                return ("outside".to_owned(), fence.unwrap_or_default());
+            }
+            assert_eq!(lease["nodes"], json!([]));
             // The engine takes no other fence for a command nobody waits for.
             assert!(fence.is_none() || lease["awaited"] == json!(true), "{lease}");
             let runs = if fence.is_some() { "in there, its folders open" } else { "in there" };

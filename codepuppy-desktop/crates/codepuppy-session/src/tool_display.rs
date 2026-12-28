@@ -258,7 +258,7 @@ pub struct CallFacts {
     /// Why it did not work, in the words of the tool, as [`crate::tool_result::error`] has them.
     pub error: Option<Excerpt<str>>,
     /// What it gave, as [`crate::tool_result`] makes it for the tools whose steps show it.
-    pub result: Option<StepResult>,
+    pub result: Option<Box<StepResult>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
 }

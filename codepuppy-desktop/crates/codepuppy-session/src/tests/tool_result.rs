@@ -1,12 +1,14 @@
 //! What a tool gave, as its step shows it.
 
-use codepuppy_contracts::session::{Excerpt, StepResult};
+use codepuppy_contracts::session::{
+    ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile, StepResult,
+};
 
 use crate::tool_display::REDACTED;
-use crate::tool_result::{error, wrote};
+use crate::tool_result::{changed, error, files_changed, files_found, lines_found, pages_found, written, wrote};
 
 fn output(text: &str) -> Excerpt<str> {
-    let StepResult::Wrote { text, .. } = wrote(text, None);
+    let StepResult::Wrote { text, .. } = wrote(text, None) else { panic!() };
     text
 }
 
@@ -48,4 +50,122 @@ fn an_error_keeps_its_lines_and_loses_its_secrets() {
     assert_eq!(&*said.all, format!("fatal: unable to access\n  https://{REDACTED}@host/x.git"));
     let long = error(&"Error: no such file\n".repeat(400));
     assert_eq!((long.first().chars().count(), long.all.chars().count() > 7_000), (4_000, true));
+}
+
+fn line(change: LineChange, number: u32, text: &str) -> ChangedRow {
+    let (old, new) = match change {
+        LineChange::Same => (Some(number), Some(number)),
+        LineChange::Added => (None, Some(number)),
+        LineChange::Removed => (Some(number), None),
+    };
+    ChangedRow::Line { change, old, new, text: text.into() }
+}
+
+#[test]
+fn a_change_is_shown_line_by_line_without_a_secret() {
+    use LineChange::{Added, Removed, Same};
+    let rows = || {
+        vec![
+            line(Same, 1, "const url = base"),
+            line(Removed, 2, "token = \"abc123\""),
+            line(Added, 2, "-----BEGIN PRIVATE KEY-----"),
+            line(Added, 3, "MIIEvQIBADAN"),
+            line(Added, 4, "-----END PRIVATE KEY-----"),
+            ChangedRow::Gap,
+            line(Same, 9, "\tdone()\r"),
+        ]
+    };
+    let StepResult::Changed { rows: Some(shown), added, removed } = changed(&["@@"], (3, 1), rows) else { panic!() };
+    let expected = [
+        line(Same, 1, "const url = base"),
+        line(Removed, 2, &format!("token = \"{REDACTED}\"")),
+        line(Added, 2, REDACTED),
+        line(Added, 3, REDACTED),
+        line(Added, 4, REDACTED),
+        ChangedRow::Gap,
+        line(Same, 9, "\tdone()"),
+    ];
+    assert_eq!((&*shown.all, shown.first, added, removed), (&expected[..], 7, 3, 1));
+
+    let many = || (1..=300).map(|number| line(Added, number, "x")).collect();
+    let StepResult::Changed { rows: Some(shown), .. } = changed(&["@@"], (300, 0), many) else { panic!() };
+    assert_eq!((shown.first().len(), shown.all.len()), (160, 300));
+    // `DIFF_PATCH_MAX_CHARS` and `DIFF_PATCH_MAX_LINES` of the released client.
+    for long in ["+\n".repeat(4_001), "x".repeat(200_001)] {
+        let result = changed(&[&long], (4_001, 0), || panic!("it is not taken apart"));
+        assert_eq!(result, StepResult::Changed { rows: None, added: 4_001, removed: 0 });
+    }
+}
+
+#[test]
+fn a_file_that_was_written_shows_where_it_is_how_it_begins_and_how_long_it_is() {
+    let StepResult::Written { path, text, lines } = written("/Users/ann/work/.env", "A=1\nAPI_KEY=abc\nB=2\n") else {
+        panic!()
+    };
+    assert_eq!((path.as_str(), lines), ("~/work/.env", 3));
+    assert_eq!(
+        (text.first(), &*text.all),
+        (&*format!("A=1\nAPI_KEY={REDACTED}"), &*format!("A=1\nAPI_KEY={REDACTED}\nB=2"))
+    );
+
+    let files = [("C:\\Users\\ann\\a.ts", FileFate::Added, 3, 0), ("src/b.ts", FileFate::Deleted, 0, 9)];
+    let StepResult::Files(shown) = files_changed(files) else { panic!() };
+    let file = |path: &str, fate| StepFile { path: path.to_owned(), fate: Some(fate) };
+    let expected = [file("~/a.ts", (FileFate::Added, 3, 0)), file("src/b.ts", (FileFate::Deleted, 0, 9))];
+    assert_eq!(&*shown.all, expected);
+}
+
+#[test]
+fn files_and_lines_that_were_found_show_the_first_of_them_and_where_the_word_stands() {
+    let paths: Vec<String> = (0..600).map(|number| format!("/home/ann/work/{number}.ts")).collect();
+    let found = |count: usize, is_short| {
+        let StepResult::Files(files) = files_found(paths[..count].iter().map(String::as_str), is_short) else {
+            panic!()
+        };
+        (files.first().len(), files.all.len(), files.is_cut)
+    };
+    assert_eq!([found(3, false), found(60, true), found(600, false)], [(3, 3, false), (50, 60, true), (50, 500, true)]);
+    let StepResult::Files(one) = files_found(["/home/ann/work/a.ts"], false) else { panic!() };
+    assert_eq!(&*one.all, [StepFile { path: String::from("~/work/a.ts"), fate: None }]);
+
+    let line = |text: &str, hits| FoundLine::Line { number: 7, text: text.into(), hits };
+    let rows = [FoundLine::File(String::from("/Users/ann/a.ts")), line("a.b(a.b) token=abc123", Vec::new())];
+    let StepResult::Lines(lines) = lines_found(rows, "a.b", false) else { panic!() };
+    let shown = line(&format!("a.b(a.b) token={REDACTED}"), vec![0..3, 4..7]);
+    assert_eq!(&*lines.all, [FoundLine::File(String::from("~/a.ts")), shown]);
+    let StepResult::Lines(lines) = lines_found([line("aXb", Vec::new())], "a.b", true) else { panic!() };
+    assert_eq!((&*lines.all, lines.is_cut), (&[line("aXb", Vec::new())][..], true), "the pattern is not run");
+}
+
+#[test]
+fn a_page_that_was_found_opens_where_it_is_and_shows_no_query() {
+    let found = [
+        ("https://www.example.com/item?id=1#top", Some("  A title\nof two lines ")),
+        ("https://www.example.com/item?id=1#top", Some("again")),
+        ("https://ann:pw@host.dev/", None),
+        ("https://api.dev/v1?api_key=abcdef", Some("https://api.dev/v1")),
+        ("javascript:alert(1)", Some("no page")),
+        ("file:///etc/passwd", None),
+    ];
+    let StepResult::Pages(pages) = pages_found(found) else { panic!() };
+    let page = |url: &str, title: Option<&str>, address: &str, host: &str| FoundPage {
+        url: url.to_owned(),
+        title: title.map(str::to_owned),
+        address: address.to_owned(),
+        host: host.to_owned(),
+    };
+    let expected = [
+        page(
+            "https://www.example.com/item?id=1#top",
+            Some("A title of two lines"),
+            "https://www.example.com/item",
+            "example.com",
+        ),
+        page("https://host.dev/", None, "https://host.dev", "host.dev"),
+        page("https://api.dev/v1", None, "https://api.dev/v1", "api.dev"),
+    ];
+    assert_eq!(&*pages.all, expected);
+    let many: Vec<String> = (0..12).map(|number| format!("https://example.com/{number}")).collect();
+    let StepResult::Pages(pages) = pages_found(many.iter().map(|url| (url.as_str(), None))) else { panic!() };
+    assert_eq!((pages.first().len(), pages.all.len()), (8, 12));
 }

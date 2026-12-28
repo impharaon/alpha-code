@@ -3,15 +3,17 @@
 
 use std::rc::Rc;
 
-use codepuppy_contracts::session::Excerpt;
+use codepuppy_contracts::session::{ChangedRow, Excerpt, FoundLine, FoundPage, StepFile};
 use rune::{ColorSpan, El, Icon, TxHandler, col, el, row};
 
+use super::super::changes::counts;
 use super::super::clock::running_time;
 use super::super::code::copy_button;
 use super::super::draw::{Draw, around, dot, pulse, rest};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
-use super::messages::way;
+use super::results::{change, files, found_lines, found_pages, text_of, written};
+use crate::diff::diff_count;
 use crate::i18n::Message;
 use crate::icons::stroked;
 use crate::theme::{Palette, Swatch};
@@ -78,7 +80,7 @@ static FAILED: Icon =
 static PAUSE: Icon = stroked!("step-pause", "2.2", r#"<path d="M9 5v14M15 5v14"/>"#);
 
 impl StepIcon {
-    fn drawn(self, ink: Swatch) -> El {
+    pub(super) fn drawn(self, ink: Swatch) -> El {
         let drawing = match self {
             Self::Read => &READ,
             Self::List => &LIST,
@@ -131,6 +133,16 @@ pub enum StepDetail {
     Command { line: String, wrote: Excerpt<str> },
     /// What a program was given or wrote, letter by letter.
     Output(String),
+    /// What was changed in a file, line by line.
+    Change(Excerpt<[ChangedRow]>),
+    /// The files it was about, with what became of them.
+    Files(Excerpt<[StepFile]>),
+    /// Lines that were found in files.
+    Lines(Excerpt<[FoundLine]>),
+    /// Pages of the web that were found. A press on one chooses it from `list`, the first of them as `from`.
+    Pages { pages: Excerpt<[FoundPage]>, list: &'static str, from: usize },
+    /// The file that was written: how it begins, and how many lines it has.
+    Written { path: String, text: Excerpt<str>, lines: usize },
     /// What the model thought.
     Thought(String),
     /// What went wrong, in the words of the tool. It can be copied.
@@ -155,6 +167,7 @@ pub struct TurnStep {
     pub is_code: bool,
     pub state: TurnStepState,
     pub since: Option<i64>,
+    pub changed: Option<(u32, u32)>,
     pub end: Vec<ChoiceLabel>,
     pub detail: Vec<StepDetail>,
     pub is_open: Option<bool>,
@@ -174,6 +187,7 @@ impl TurnStep {
             is_code: false,
             state: TurnStepState::default(),
             since: None,
+            changed: None,
             end: Vec::new(),
             detail: Vec::new(),
             is_open: None,
@@ -194,6 +208,8 @@ impl TurnStep {
         /// When it began, in milliseconds since the epoch. One that runs says after a while how long it does, in
         /// the place of the last words at its end.
         fn since(began: Option<i64>) => since = began;
+        /// How many lines came and went.
+        fn changed(lines: Option<(u32, u32)>) => changed = lines.filter(|lines| *lines != (0, 0));
         /// A few words each at its end: where it ran, how it ended.
         fn end(words: Vec<ChoiceLabel>) => end = words;
         /// What it shows when it is open.
@@ -241,6 +257,7 @@ impl TurnStep {
         });
         let object = self.object.as_ref().map(|object| object.split_whitespace().collect::<Vec<_>>().join(" "));
         let words = self.verb.as_ref().map(|words| draw.say(words)).into_iter().chain(object.clone());
+        let words = words.chain(self.changed.map(|(added, removed)| diff_count(added, removed)));
         let said = words.chain(self.end.iter().map(|words| draw.say(words))).collect::<Vec<_>>().join(" ");
         let object = object.map(|object| {
             let ink = if is_sub { palette.text_secondary } else { palette.text_muted };
@@ -265,6 +282,8 @@ impl TurnStep {
             line.font_features([(*b"tnum", 1)]).shrink_by(0.0).a11y_hidden()
         });
         let end = end.chain(clock);
+        let changed = self.changed.map(|(added, removed)| counts(draw, TextSize::Micro, added, removed));
+        let changed = changed.map(El::a11y_hidden);
         let ring = (self.state == TurnStepState::Running && !is_thought).then(|| draw.ring(true));
         let has_arrow = self.opens().then(|| {
             let arrow = arrow(is_open, 11.0, palette.text_muted);
@@ -286,7 +305,16 @@ impl TurnStep {
             .children(verb.map(El::a11y_hidden))
             .children(object.map(El::a11y_hidden))
             .child(rest(0.0))
-            .child(row().items_center().shrink_by(0.0).gap(6.0).children(ring).children(end).children(has_arrow));
+            .child(
+                row()
+                    .items_center()
+                    .shrink_by(0.0)
+                    .gap(6.0)
+                    .children(ring)
+                    .children(changed)
+                    .children(end)
+                    .children(has_arrow),
+            );
         if self.state == TurnStepState::Waiting {
             line = line.fill(palette.warning.surface.color());
         }
@@ -312,33 +340,34 @@ impl TurnStep {
                 let style = draw.theme.typography.as_code(draw.style(TextSize::Small, Weight::Regular));
                 style.lh(style.size * 1.6)
             };
-            let written = |text: &str, style| rune::text(text.to_owned()).font(style).selectable(true).wrap();
+            let words_of = |text: &str, style| rune::text(text.to_owned()).font(style).selectable(true).wrap();
             let place = format!("{}:detail-{index}", self.key);
-            let scrolls = |inside: El| {
-                col().key(place.clone()).w_full().max_h(240.0).scroll(rune::ScrollSpec::default()).child(inside)
+            let scrolls_from = |height: f32, inside: El| {
+                col().key(place.clone()).w_full().max_h(height).scroll(rune::ScrollSpec::default()).child(inside)
             };
+            let scrolls = |inside| scrolls_from(240.0, inside);
             match detail {
                 StepDetail::Command { line, wrote } => {
-                    let (wrote, more) = shown(draw, &place, wrote);
+                    let (wrote, more) = text_of(draw, &place, wrote, None);
                     let shown = format!("$ {line}\n{wrote}");
                     let sign = ColorSpan::new(0, 1, palette.accent.color());
-                    let words = written(shown.trim_end(), code()).color(palette.text_secondary.color());
+                    let words = words_of(shown.trim_end(), code()).color(palette.text_secondary.color());
                     let words = words.color_spans_shared(Rc::from([sign]));
                     scrolls(col().w_full().px(14.0).py(11.0).child(words).children(more))
                 }
                 StepDetail::Output(text) => {
-                    let words = written(text, code()).color(palette.text_secondary.color());
+                    let words = words_of(text, code()).color(palette.text_secondary.color());
                     scrolls(words.px(14.0).py(11.0))
                 }
                 StepDetail::Thought(text) => {
                     let style = draw.style(TextSize::Small, Weight::Regular);
-                    let words = written(text, style.lh(style.size * 1.6)).color(palette.text_secondary.color());
+                    let words = words_of(text, style.lh(style.size * 1.6)).color(palette.text_secondary.color());
                     scrolls(words.px(12.0).py(9.0))
                 }
                 StepDetail::Error(text) => {
                     let style = draw.theme.typography.as_code(draw.style(TextSize::Caption, Weight::Regular));
-                    let (said, more) = shown(draw, &place, text);
-                    let words = written(said, style.lh(style.size * 1.6)).color(palette.danger.foreground.color());
+                    let (said, more) = text_of(draw, &place, text, None);
+                    let words = words_of(said, style.lh(style.size * 1.6)).color(palette.danger.foreground.color());
                     let sign = rune::icon(&FAILED, 15.0).color(palette.danger.foreground.color()).shrink_by(0.0);
                     let failed = draw.word(Message::StepWentWrong);
                     let failed = draw.line(failed, TextSize::Small, Weight::Medium, palette.text_primary);
@@ -349,6 +378,11 @@ impl TurnStep {
                     let body = col().w_full().pt(4.0).pr(14.0).pb(10.0).pl(37.0).child(words).children(more);
                     col().w_full().child(head).child(scrolls(body))
                 }
+                StepDetail::Change(rows) => scrolls_from(280.0, change(draw, &place, rows)),
+                StepDetail::Files(all) => scrolls(files(draw, &place, all)),
+                StepDetail::Lines(all) => scrolls(found_lines(draw, &place, all)),
+                StepDetail::Pages { pages, list, from } => scrolls(found_pages(draw, &place, pages, (*list, *from))),
+                StepDetail::Written { path, text, lines } => scrolls(written(draw, &place, path, text, *lines)),
                 StepDetail::Note(words) => {
                     let ink = palette.text_secondary;
                     draw.words(draw.say(words), TextSize::Caption, Weight::Regular, ink).px(12.0).py(9.0)
@@ -368,28 +402,6 @@ impl TurnStep {
         let ground = ground.fill(palette.subtle_background.color());
         ground.border(1.0, palette.border_faint.color()).clip_rounded(radius::MD).children(detail)
     }
-}
-
-/// What of `long` stands at the place `key`, and what is said under it when that is not all: that it is not, and as
-/// long as there is more the way to it.
-fn shown<'a>(draw: &Draw<'_>, key: &str, long: &'a Excerpt<str>) -> (&'a str, Option<El>) {
-    let whole = format!("{key}:all");
-    let is_whole = draw.memory.is_unfolded(&whole, false) || long.first >= long.all.len();
-    let text = if is_whole { &*long.all } else { long.first() };
-    (text, rest_of(draw, &whole, is_whole, long.is_cut))
-}
-
-fn rest_of(draw: &Draw<'_>, whole: &str, is_whole: bool, is_cut: bool) -> Option<El> {
-    if is_whole && !is_cut {
-        return None;
-    }
-    let note = draw.word(Message::AnswerCut);
-    let note = draw.words(note, TextSize::Caption, Weight::Regular, draw.palette().text_muted);
-    let more = (!is_whole).then(|| {
-        let words = draw.word(Message::StepShowMore).to_owned();
-        around(whole, way(draw, whole, words, TextSize::Caption, fold(draw, whole, true)))
-    });
-    Some(row().items_center().gap(8.0).pt(6.0).child(note).children(more))
 }
 
 /// Folds or unfolds the group `key` of the window.

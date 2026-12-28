@@ -14,6 +14,7 @@ mod messages;
 mod offers;
 mod page;
 mod queue;
+mod results;
 mod steps;
 
 pub use attachments::{AttachmentChip, AttachmentState};

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use codepuppy_contracts::session::{Excerpt, SentComment};
+use codepuppy_contracts::session::{ChangedRow, Excerpt, FileFate, LineChange, SentComment, StepFile};
 use rune::clipboard;
 
 use super::*;
@@ -356,6 +356,42 @@ fn a_long_output_shows_the_rest_when_it_is_asked_for() {
     press_at(&mut rt, "test/run");
     assert!(has(&rt, "工具执行失败") && has(&rt, "File not found: a.ts"));
     assert_eq!(read(&rt, "test/run:detail-0:copy").label(), Some("复制错误信息"));
+}
+
+/// What was changed stands line by line with the numbers beside it. Of very many lines only those in view are made.
+#[test]
+fn a_change_shows_its_lines_and_files_what_became_of_them() {
+    let line = |number: u32| {
+        let change = if number == 2 { LineChange::Added } else { LineChange::Same };
+        let old = (number != 2).then_some(number);
+        ChangedRow::Line { change, old, new: Some(number), text: format!("line {number}").into() }
+    };
+    let rows = |count: u32, first| Excerpt { all: (1..=count).map(line).collect(), first, is_cut: false };
+    let words = |rt: &Runtime<Window>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<_>>();
+    let open = |details: Vec<StepDetail>| {
+        let step = step("test/run", "编辑", "a.ts").changed(Some((3, 1))).detail(details);
+        let mut rt = window(nodes![handled(nodes![step])]);
+        press_at(&mut rt, "test/steps");
+        assert_eq!(read(&rt, "test/run").label(), Some("编辑 a.ts +3 −1"));
+        press_at(&mut rt, "test/run");
+        rt
+    };
+    let mut rt = open(vec![StepDetail::Change(rows(1_000, 3))]);
+    let shown: Vec<_> = words(&rt).into_iter().filter(|words| words.starts_with("line ")).collect();
+    assert_eq!(shown, ["line 1", "line 2", "line 3"]);
+    assert!(words(&rt).iter().any(|words| words == "+"));
+    press_at(&mut rt, "test/run:detail-0:all");
+    let made = words(&rt).into_iter().filter(|words| words.starts_with("line ")).count();
+    assert!((10..200).contains(&made), "{made}");
+
+    let file = |path: &str, fate| StepFile { path: path.to_owned(), fate };
+    let files = [file("src/new.ts", Some((FileFate::Added, 5, 0))), file("old.ts", Some((FileFate::Deleted, 0, 2)))];
+    let written = StepDetail::Written { path: text("doc/a.md"), text: "# A".into(), lines: 1 };
+    let rt = open(vec![StepDetail::Files(Excerpt { all: files.into(), first: 2, is_cut: false }), written]);
+    for wanted in ["src/new.ts", "新增", "+5", "old.ts", "删除", "−2", "doc/a.md", "写入", "# A", "全文 1 行"]
+    {
+        assert!(words(&rt).iter().any(|words| words == wanted), "{wanted} in {:?}", words(&rt));
+    }
 }
 
 #[test]

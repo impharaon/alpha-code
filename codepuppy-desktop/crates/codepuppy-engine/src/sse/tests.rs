@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::StepResult;
+use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, StepResult};
 use codepuppy_session::timeline::{
     HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
 };
@@ -502,7 +502,7 @@ fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
     ];
     let result = |timeline: &SessionTimeline| {
         let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
-        call.display.facts.result.clone()
+        call.display.facts.result.as_deref().cloned()
     };
     let live = result(&timeline_of(&mut projector(), &events));
     let mut state = end;
@@ -512,7 +512,7 @@ fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
         json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [part] });
     let history = project_message(&stored, None, &ToolDisplays::default());
     let PartPayload::ToolCall(read) = &history[0].parts[0].payload else { panic!("{history:?}") };
-    assert_eq!(live, read.facts.result, "the same live and from the history");
+    assert_eq!(live.as_ref(), read.facts.result.as_deref(), "the same live and from the history");
     live
 }
 
@@ -539,6 +539,118 @@ fn a_command_gives_what_it_wrote_and_the_code_it_ended_with() {
     let mut foreign = ran;
     foreign["codepuppyDisplay"] = display("mcp", "shell")["codepuppyDisplay"].clone();
     assert_eq!(gave("shell", input, end(foreign)), None);
+}
+
+/// The shapes are those of `tool-edit.test.ts`, `tool-patch.test.ts` and `tool-write.test.ts` in `packages/core/test`.
+#[test]
+fn a_change_of_a_file_gives_its_lines_and_a_patch_the_files_it_changed() {
+    let patch = "Index: /work/hello.txt\n===================================================================\n\
+                 --- /work/hello.txt\n+++ /work/hello.txt\n@@ -1,2 +1,2 @@\n one\n-before\n+after\n\
+                 @@ -9,1 +9,2 @@\n nine\n+ten\n";
+    let told = |words: &str| json!([{ "type": "text", "text": words }]);
+    let file = json!({ "file": "hello.txt", "status": "modified", "additions": 2, "deletions": 1, "patch": patch });
+    let end = json!({ "content": told("Edited"), "metadata": of_the_engine("edit", json!({ "files": [file] })) });
+    let input = json!({ "path": "hello.txt", "oldString": "before", "newString": "after" });
+    let Some(StepResult::Changed { rows: Some(rows), added: 2, removed: 1 }) = gave("edit", input, end) else {
+        panic!()
+    };
+    let row = |row: &ChangedRow| match row {
+        ChangedRow::Line { change, old, new, text } => format!("{change:?} {old:?} {new:?} {text}"),
+        ChangedRow::Gap => String::from("Gap"),
+    };
+    let shown: Vec<String> = rows.all.iter().map(row).collect();
+    let expected = [
+        "Same Some(1) Some(1) one",
+        "Removed Some(2) None before",
+        "Added None Some(2) after",
+        "Gap",
+        "Same Some(9) Some(9) nine",
+        "Added None Some(10) ten",
+    ];
+    assert_eq!(shown, expected);
+
+    let files = json!([
+        { "file": "nested/new.txt", "status": "added", "additions": 1, "deletions": 0, "patch": "" },
+        { "file": "remove.txt", "status": "deleted", "additions": 0, "deletions": 4, "patch": "" },
+    ]);
+    let end = json!({ "content": told("Success."), "metadata": of_the_engine("patch", json!({ "files": files })) });
+    let Some(StepResult::Files(files)) = gave("patch", json!({ "patchText": "*** Begin Patch" }), end) else {
+        panic!()
+    };
+    let files: Vec<_> = files.all.iter().map(|file| (file.path.clone(), file.fate)).collect();
+    let expected = [("nested/new.txt", (FileFate::Added, 1, 0)), ("remove.txt", (FileFate::Deleted, 0, 4))];
+    assert_eq!(files, expected.map(|(path, fate)| (path.to_owned(), Some(fate))));
+
+    let end =
+        json!({ "content": told("Created file successfully: a.md"), "metadata": of_the_engine("write", json!({})) });
+    let written = gave("write", json!({ "path": "a.md", "content": "# A\n\nb\n" }), end);
+    let Some(StepResult::Written { path, text, lines: 3 }) = written else { panic!("{written:?}") };
+    assert_eq!((path.as_str(), &*text.all), ("a.md", "# A\n\nb"));
+}
+
+/// The answers are those `glob.ts`, `grep.ts`, `read.ts` and `websearch.ts` write in `packages/core/src/tool/plugin`.
+#[test]
+fn a_search_gives_what_it_found_and_a_folder_what_is_in_it() {
+    let end = |tool: &str, words: &str, metadata: Value| {
+        let content = json!([{ "type": "text", "text": words }]);
+        json!({ "content": content, "metadata": of_the_engine(tool, metadata) })
+    };
+    let files = |result: Option<StepResult>| {
+        let Some(StepResult::Files(files)) = result else { panic!("{result:?}") };
+        (files.all.iter().map(|file| file.path.clone()).collect::<Vec<_>>(), files.is_cut)
+    };
+    let own = str::to_owned;
+    let short = "(Results are truncated: showing first 2 results. Consider using a more specific path or pattern.)";
+    let input = json!({ "pattern": "*.ts" });
+    let found = format!("/work/a.ts\n/work/b.ts\n\n{short}");
+    let found = gave("glob", input.clone(), end("glob", &found, json!({ "count": 2, "truncated": true })));
+    assert_eq!(files(found), (["/work/a.ts", "/work/b.ts"].map(str::to_owned).to_vec(), true));
+    let nothing = gave("glob", input, end("glob", "No files found", json!({ "count": 0, "truncated": false })));
+    assert_eq!(files(nothing), (Vec::new(), false));
+
+    let folder =
+        "Read directory docs, entries 1-2\nguide/\nREADME.md\n[Output truncated. Continue reading with offset: 3]";
+    let read = gave("read", json!({ "path": "docs" }), end("read", folder, json!({ "truncated": true })));
+    assert_eq!(files(read), (["guide/", "README.md"].map(str::to_owned).to_vec(), true));
+    let file = end("read", "Read file a.ts, lines 1-1\n1: const a = 1", json!({ "truncated": false }));
+    assert_eq!(gave("read", json!({ "path": "a.ts" }), file), None);
+
+    let answer = "Found 3 matches\n/work/a.ts:\n  Line 3: const url = 1\n  Line 40 (2 matches, showing the first): url\n\n\
+                  /work/b.ts:\n  Line 1: // url:";
+    let found =
+        gave("grep", json!({ "pattern": "url" }), end("grep", answer, json!({ "matches": 3, "truncated": false })));
+    let Some(StepResult::Lines(lines)) = found else { panic!("{found:?}") };
+    let shown: Vec<String> = lines
+        .all
+        .iter()
+        .map(|line| match line {
+            FoundLine::File(path) => path.clone(),
+            FoundLine::Line { number, text, hits } => format!("{number} {text} {hits:?}"),
+        })
+        .collect();
+    assert_eq!(shown, ["/work/a.ts", "3 const url = 1 [6..9]", "40 url [0..3]", "/work/b.ts", "1 // url: [3..6]"]);
+
+    let pages = |result: Option<StepResult>| {
+        let Some(StepResult::Pages(pages)) = result else { panic!("{result:?}") };
+        pages.all.iter().map(|page| (page.url.clone(), page.title.clone())).collect::<Vec<_>>()
+    };
+    let expected = vec![(own("https://example.com/a?b=1"), Some(own("A [b] c"))), (own("https://example.com"), None)];
+    let answer = "## [A [b] c](https://example.com/a?b=1)\nPublished: 2026-01-01T00:00:00.000Z\n\nwords https://other.dev\n\n\
+                  ## [https://example.com](https://example.com)\n\nmore";
+    let found = gave("websearch", json!({ "query": "a" }), end("websearch", answer, json!({ "provider": "exa" })));
+    assert_eq!(pages(found), expected);
+
+    // The search of our cloud answers with data (`packages/ext/src/cloud-tools.ts`).
+    let results = json!([{ "url": "https://example.com/a?b=1", "title": "A [b] c" }, { "url": "https://example.com" }]);
+    let mut metadata = display("plugin", "cloud_web_search");
+    metadata["codepuppyDisplay"]["identity"]["origin"] = json!("codepuppy-cloud");
+    let content = json!([{ "type": "text", "text": json!({ "results": results }).to_string() }]);
+    let state = json!({ "status": "completed", "input": { "query": "a" }, "content": content, "metadata": metadata });
+    let part = json!({ "type": "tool", "id": "call_1", "name": "cloud_web_search", "state": state });
+    let stored = json!({ "id": "msg_b", "type": "assistant", "content": [part] });
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
+    assert_eq!(pages(call.facts.result.as_deref().cloned()), expected);
 }
 
 /// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).

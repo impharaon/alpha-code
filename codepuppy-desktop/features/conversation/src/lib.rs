@@ -1196,6 +1196,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
+                TimelineItemView::ToolCard(ToolCardView { result: Some(StepResult::Pages(pages)), .. }) => {
+                    return pages.all.get(number).map(|page| FeatureAction::OpenLink(page.url.clone()));
+                }
                 TimelineItemView::AssistantText { text, .. } => text,
                 TimelineItemView::CompactionSummary { summary } => summary,
                 _ => return None,

@@ -144,14 +144,26 @@ impl Log {
         run_tool("/bin/sh", &["-c", script, "sh", self.folder.to_str().unwrap()], &std::env::temp_dir())
     }
 
+    /// Does `steps` to the folder of the log while nothing is written there, as whoever else changes it. Every log of this
+    /// process hears of each test that fails, whenever that is, and makes its folder again for it unless it is held: here
+    /// one fails after every step.
+    fn change(&self, steps: [&str; 2]) {
+        assert!(self.files.hold_within(Duration::from_secs(20)));
+        for step in steps {
+            assert_eq!(self.sh(&format!("{step} && echo done")), "done\n", "{step}");
+            self.files.write("main", "another test fails");
+            self.files.settle(Duration::from_secs(20));
+        }
+        self.files.go_on();
+    }
+
     /// Nothing can be written where it belongs.
     fn lose_the_disk(&self) {
-        let lost = self.sh("mkdir -p \"$1\" && mv \"$1\" \"$1.aside\" && echo no folder > \"$1\" && echo lost");
-        assert_eq!(lost, "lost\n");
+        self.change(["mkdir -p \"$1\" && mv \"$1\" \"$1.aside\"", "echo no folder > \"$1\""]);
     }
 
     fn have_the_disk_back(&self) {
-        assert_eq!(self.sh("rm \"$1\" && mv \"$1.aside\" \"$1\" && echo back"), "back\n");
+        self.change(["rm \"$1\"", "[ ! -e \"$1\" ] && mv \"$1.aside\" \"$1\""]);
     }
 
     /// What it has of the failures of this test.

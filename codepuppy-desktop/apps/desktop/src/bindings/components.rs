@@ -20,7 +20,7 @@ pub const fn fetched(id: ComponentId) -> Option<RuntimeId> {
     }
 }
 
-const fn component_id(id: RuntimeId) -> ComponentId {
+pub(crate) const fn component_id(id: RuntimeId) -> ComponentId {
     match id {
         RuntimeId::Documents => ComponentId::Documents,
         RuntimeId::Speech => ComponentId::Speech,

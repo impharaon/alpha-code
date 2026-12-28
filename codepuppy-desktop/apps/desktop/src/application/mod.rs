@@ -129,6 +129,7 @@ use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 pub(crate) mod account;
+mod activity;
 pub mod approval_desk;
 pub(crate) mod approvals;
 pub(crate) mod automation;

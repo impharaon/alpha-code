@@ -38,7 +38,7 @@ pub mod tasks;
 pub mod tools;
 pub mod video_archive;
 
-pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
+pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Standing, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure, SavedImage};
 pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};

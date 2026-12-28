@@ -19,8 +19,12 @@ mod wave2;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use codepuppy_contracts::entities::{EngineGeneration, SessionId};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument};
+use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_ui::Message;
@@ -41,6 +45,7 @@ const CODE: &str = "cloud-task/field-01";
 const START: &str = "cloud-task/start#0";
 const START_DOCS: &str = "cloud-task/start#1";
 const CANCEL: &str = "cloud-task/cancel#0";
+const ACTIVITY: &str = "app/activity";
 const DISPATCH: &str = "POST /v1/cloud/jobs";
 const ADMISSION: &str = "GET /v1/cloud/account-status";
 const REPORT: &[u8] = "# 结论\n三件事".as_bytes();
@@ -289,6 +294,64 @@ fn a_task_is_stopped_when_the_cloud_says_so() {
     pass(&world, &mut rt, 3_100);
     assert!(!tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", drawn(&rt));
     assert!(tells(&rt, Message::CloudTaskRunFailed), "{:?}", drawn(&rt));
+}
+
+/// What goes on in the cloud is in the title bar, whatever page is open: how many tasks, which and for which project, with
+/// the way back to the chat that began one, and the way to stop it. What is over stays there for ten minutes.
+#[test]
+fn the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat() {
+    let world = World::new("cloud-activity");
+    let (host, mut rt) = opened_on(&world);
+    let count =
+        |rt: &Runtime<WindowShell>, count: &str| reads(rt, &said(rt, Message::ActivityGoesOn).replace("{}", count));
+    let row = |rt: &Runtime<WindowShell>, part: &str| {
+        let keys = rt.elements().into_iter().filter_map(|element| element.key.map(|key| key.to_string()));
+        keys.filter(|key| key.starts_with("app/activity-list/") && key.ends_with(part)).collect::<Vec<_>>()
+    };
+    assert!(element(&rt, ACTIVITY).is_none(), "nothing goes on");
+    fill(&mut rt, QUESTION, "What is new?");
+    start(&mut rt, START, Some(&world.folder.path));
+    assert!(count(&rt, "1"), "{:?}", drawn(&rt));
+
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let call = CloudCallContext {
+        directory: folder.display().to_string(),
+        session_id: String::from("ses_cloud"),
+        agent: String::from("build"),
+        call_id: String::from("call_1"),
+        message_id: String::from("msg_1"),
+    };
+    let input = JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap();
+    let asked = CloudCallRequest { call, tool: CloudCallTool::CloudDispatch, input };
+    let account_epoch = host.account_snapshot().unwrap().epoch;
+    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
+    let answered = host.sidecar_answers().answer(&engine, &SidecarInbound::CloudCall(asked));
+    assert!(matches!(answered, Some(HostReply::CloudCall(CloudCallReply::Succeeded { .. }))), "{answered:?}");
+    go(&mut rt, Surface::Automations);
+    settled(&mut rt);
+    assert!(count(&rt, "2"), "{:?}", drawn(&rt));
+
+    press(&mut rt, ACTIVITY);
+    assert!(tells(&rt, Message::CloudKindResearch) && tells(&rt, Message::CloudKindReview), "{:?}", drawn(&rt));
+    let [back] = <[String; 1]>::try_from(row(&rt, "-open")).expect("only the chat has a way back");
+    press(&mut rt, &back);
+    settled(&mut rt);
+    assert_eq!(host.window(rt.state.window()).unwrap().surface, Surface::Conversation);
+    assert_eq!(host.chat(rt.state.window()).unwrap().session, Some(SessionId::new("ses_cloud").unwrap()));
+
+    press(&mut rt, ACTIVITY);
+    let stops = row(&rt, "-stop");
+    assert_eq!(stops.len(), 2, "{:?}", drawn(&rt));
+    press(&mut rt, &stops[0]);
+    settled(&mut rt);
+    assert_eq!(world.platform.count("POST /v1/cloud/jobs/job_acct_a_1/cancel"), 1);
+    for job in ["job_acct_a_1", "job_acct_a_2"] {
+        world.platform.state().jobs.insert(String::from(job), json!("cancelled"));
+    }
+    pass(&world, &mut rt, 3_100);
+    assert!(tells(&rt, Message::ActivityEnded) && !count(&rt, "1"), "{:?}", drawn(&rt));
+    pass(&world, &mut rt, 10 * 60_000);
+    assert!(element(&rt, ACTIVITY).is_none(), "{:?}", drawn(&rt));
 }
 
 /// The wish to stop is kept, and told until the cloud has heard it. The page does not say before that the task is

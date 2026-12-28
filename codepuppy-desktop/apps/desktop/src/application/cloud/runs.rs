@@ -156,7 +156,11 @@ impl HostCore {
     }
 
     /// `job` is to end. That is on record before the cloud is told, and it is told until it has answered.
-    pub(super) fn stop_job(&mut self, window: Option<WindowId>, job: CloudJobId) -> Result<(), HostError> {
+    pub(in crate::application) fn stop_job(
+        &mut self,
+        window: Option<WindowId>,
+        job: CloudJobId,
+    ) -> Result<(), HostError> {
         self.record_stop(window, job, false)
     }
 

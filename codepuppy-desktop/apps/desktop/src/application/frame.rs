@@ -259,6 +259,7 @@ impl DesktopHost {
             draft,
             sidebar: places.sidebar,
             problems: places.problems,
+            activity: core.shell.goes_on().to_vec(),
             offers,
             palette,
             project,

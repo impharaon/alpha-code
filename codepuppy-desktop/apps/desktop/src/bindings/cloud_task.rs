@@ -226,7 +226,7 @@ fn verdict(said: &AdmissionSaid, catalog: &I18nCatalog) -> Option<CloudTaskVerdi
     })
 }
 
-const fn disk_words(failure: LocalIoFailure) -> Message {
+pub(crate) const fn disk_words(failure: LocalIoFailure) -> Message {
     match failure.disk() {
         DiskFailure::NoSpace => Message::WorkspaceDiskFull,
         DiskFailure::PermissionDenied => Message::WorkspaceFileNoPermission,

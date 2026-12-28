@@ -671,6 +671,25 @@ messages! {
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    ActivityTitle = "activity.title" { zh: "后台活动", en: "Background activity" }
+    ActivityGoesOn = "activity.goes-on" { zh: "{} 项进行中", en: "{} in progress" }
+    ActivityEnded = "activity.ended" { zh: "最近完成", en: "Recently finished" }
+    ActivityCloud = "activity.cloud" { zh: "云端", en: "Cloud" }
+    ActivityFor = "activity.for" { zh: "已用", en: "Running for" }
+    ActivityOpen = "activity.open" { zh: "回到对话", en: "Back to the conversation" }
+    ActivityStop = "activity.stop" { zh: "取消 {}", en: "Cancel {}" }
+    ActivityNotFetched = "activity.not-fetched" { zh: "结果没能取回本机", en: "The results couldn’t be brought to this computer" }
+    ActivityFetchAgain = "activity.fetch-again" {
+        zh: "取回结果没成功，正在重试",
+        en: "The results didn’t arrive. Trying again"
+    }
+    ActivityNotDone = "activity.not-done" { zh: "任务没有完成", en: "The task wasn’t finished" }
+    ActivityNotBegun = "activity.not-begun" { zh: "任务没能开始", en: "The task couldn’t be started" }
+    ActivitySignIn = "activity.sign-in" { zh: "需要重新登录", en: "Sign in again" }
+    ActivityAllowance = "activity.allowance" { zh: "会员额度已用完", en: "The plan allowance is used up" }
+    ActivityWallet = "activity.wallet" { zh: "钱包余额不够", en: "The wallet balance is too low" }
+    ActivitySuspended = "activity.suspended" { zh: "账户已被停用", en: "The account is suspended" }
+    ActivityRetired = "activity.retired" { zh: "这项云端功能已停用", en: "This cloud feature is no longer available" }
     ProblemsTitle = "problems.title" { zh: "未恢复问题", en: "Unresolved problems" }
     ProblemsNone = "problems.none" { zh: "当前没有未恢复的问题", en: "There are no unresolved problems" }
     ProblemsAllWell = "problems.all-well" { zh: "正常", en: "All well" }

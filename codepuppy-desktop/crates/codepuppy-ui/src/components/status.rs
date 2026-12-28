@@ -62,11 +62,12 @@ pub struct StatusMark {
     pub status: Status,
     pub label: Option<ChoiceLabel>,
     pub look: StatusLook,
+    pub since: Option<i64>,
 }
 
 impl StatusMark {
     pub fn new(key: impl Into<NodeKey>, status: Status) -> StatusMark {
-        StatusMark { key: key.into(), status, label: None, look: StatusLook::default() }
+        StatusMark { key: key.into(), status, label: None, look: StatusLook::default(), since: None }
     }
 
     with! {
@@ -76,6 +77,8 @@ impl StatusMark {
         fn pill() => look = StatusLook::Pill;
         /// The dot alone; the word is read.
         fn only() => look = StatusLook::Only;
+        /// Since when it is at that, in milliseconds since the epoch: it says how long, behind the word.
+        fn since(began: Option<i64>) => since = began;
     }
 }
 
@@ -141,7 +144,12 @@ impl Part for StatusMark {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let words = self.label.as_ref().map_or_else(|| self.status.word(draw), |label| draw.say(label));
-        drawn_status(draw, &self.status, words, self.look).key(&*self.key)
+        let clock = self.since.map(|since| {
+            let (key, catalog, ink) = (format!("{}:clock", self.key), *draw.catalog, draw.palette().text_secondary);
+            let says = move |millis| catalog.duration(millis);
+            draw.clock(key, since, says, TextSize::Small, Weight::Regular, ink)
+        });
+        drawn_status(draw, &self.status, words, self.look).key(&*self.key).children(clock)
     }
 }
 

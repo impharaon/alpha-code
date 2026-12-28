@@ -29,6 +29,7 @@ pub mod windows;
 pub mod bindings {
     pub mod about;
     pub mod account;
+    pub mod activity;
     pub(crate) mod allowed;
     pub mod automation;
     pub mod broken;

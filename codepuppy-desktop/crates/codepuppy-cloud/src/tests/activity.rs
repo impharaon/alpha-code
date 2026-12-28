@@ -7,7 +7,8 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 
 use super::{Harness, account, epoch, job};
-use crate::activity::{JobPhase, JobStatus, RunPhase, Stopping};
+use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, Standing, Stopping, listed};
+use crate::delivery::Delivery;
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, PendingState, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tools::{
@@ -226,4 +227,94 @@ fn an_ambiguous_dispatch_is_charged_once_however_often_it_is_looked_up() {
     }
     assert_eq!((h.transport.send_count(), h.transport.lookup_count()), (1, 3));
     assert_eq!(service.activity(&account(1))[0].phase, RunPhase::Unconfirmed);
+}
+
+/// What the title bar lists: tasks that go on, the first one first, and those that ended in the last ten minutes, the
+/// last one first. A finished task goes on until its files are here, and a call that is answered at once is none.
+#[test]
+fn a_task_is_listed_while_it_goes_on_and_ten_minutes_after() {
+    use codepuppy_contracts::entities::RequestId;
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    let at = UtcTimestamp::from_epoch_millis;
+    let run = |id: &str, tool, phase, delivery, began: i64, ended: Option<i64>| RunActivity {
+        request_id: RequestId::new(id).unwrap(),
+        tool,
+        job: (tool == FirstPartyCloudTool::Dispatch).then(|| job(id)),
+        created_at: at(began),
+        ended_at: ended.map(at),
+        delivery,
+        ..a_run(phase)
+    };
+    let task = |id: &str, phase, delivery, began, ended| {
+        run(id, FirstPartyCloudTool::Dispatch, RunPhase::Job(phase), delivery, began, ended)
+    };
+    let (now, minute) = (100 * 60_000, 60_000);
+    let runs = vec![
+        task("later", JobPhase::Running, None, now - minute, None),
+        task("done", JobPhase::Completed, Some(Delivery::Saved), 0, Some(now - 9 * minute)),
+        task("long-over", JobPhase::Failed, None, 0, Some(now - 10 * minute)),
+        run("search", FirstPartyCloudTool::WebSearch, RunPhase::Answered, None, now, None),
+        task("fetching", JobPhase::Completed, Some(Delivery::Fetching), 0, Some(now - 20 * minute)),
+        task("failed", JobPhase::Failed, None, 0, Some(now - minute)),
+    ];
+    let left: Vec<_> =
+        listed(runs, at(now)).into_iter().map(|(run, it)| (run.request_id.as_str().to_owned(), it)).collect();
+    let right = [
+        ("fetching", Standing::Running),
+        ("later", Standing::Running),
+        ("failed", Standing::Failed),
+        ("done", Standing::Done),
+    ];
+    assert_eq!(left, right.map(|(id, standing)| (id.to_owned(), standing)));
+}
+
+/// Each state of a job and of its files means one thing to the user (`cloudRunActivity`), and only what the cloud still
+/// works on can be stopped.
+#[test]
+fn how_a_run_stands_is_read_off_its_job_and_its_files() {
+    let stands = |phase, delivery, is_stopping| {
+        let run = RunActivity { delivery, is_stopping, ..a_run(phase) };
+        (run.standing(), run.may_be_stopped())
+    };
+    for (phase, delivery, is_stopping, right) in [
+        (RunPhase::Unconfirmed, None, false, (Standing::Waiting, false)),
+        (RunPhase::NotReceived, None, false, (Standing::Failed, false)),
+        (RunPhase::Accepted, None, false, (Standing::Waiting, true)),
+        (RunPhase::Job(JobPhase::Queued), None, false, (Standing::Waiting, true)),
+        (RunPhase::Job(JobPhase::Running), None, false, (Standing::Running, true)),
+        (RunPhase::Job(JobPhase::Running), None, true, (Standing::Waiting, false)),
+        (RunPhase::Job(JobPhase::Blocked), None, false, (Standing::Blocked, true)),
+        (RunPhase::Job(JobPhase::Cancelling), None, false, (Standing::Waiting, false)),
+        (RunPhase::Job(JobPhase::Cancelled), None, false, (Standing::Cancelled, false)),
+        (RunPhase::Job(JobPhase::Failed), Some(Delivery::Gone), false, (Standing::Failed, false)),
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Retrying), false, (Standing::Running, false)),
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed), false, (Standing::Failed, false)),
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Saved), false, (Standing::Done, false)),
+    ] {
+        assert_eq!(stands(phase, delivery, is_stopping), right, "{phase:?} {delivery:?}");
+    }
+}
+
+fn a_run(phase: RunPhase) -> RunActivity {
+    use codepuppy_contracts::entities::RequestId;
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    RunActivity {
+        request_id: RequestId::new("run").unwrap(),
+        account: account(1),
+        tool: FirstPartyCloudTool::Dispatch,
+        job: Some(job("job_1")),
+        phase,
+        kind: None,
+        created_at: UtcTimestamp::from_epoch_millis(0),
+        order: None,
+        request_body: None,
+        failure: None,
+        ended_at: None,
+        delivery: None,
+        answer: None,
+        saved_files: Vec::new(),
+        is_stopping: false,
+    }
 }

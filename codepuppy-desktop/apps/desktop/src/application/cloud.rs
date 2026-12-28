@@ -662,7 +662,8 @@ impl CloudHost {
     /// Runs the cloud tool that the call which is `under_way` asks for.
     pub(super) fn answer_call(&self, under_way: &CallUnderWay, request: &CloudCallRequest) -> EngineCloudCall {
         let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
-        self.call_tool(under_way, first_party(request.tool), &request.call.directory, &input, caller)
+        let chat = SessionId::new(&*request.call.session_id).ok();
+        self.call_tool(under_way, first_party(request.tool), &request.call.directory, chat, &input, caller)
     }
 
     /// Confirms that a paid synchronous answer reached a live engine frame, removing it from `PendingRuns`.
@@ -678,6 +679,7 @@ impl CloudHost {
         under_way: &CallUnderWay,
         tool: FirstPartyCloudTool,
         directory: &str,
+        chat: Option<SessionId>,
         input: &str,
         caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
@@ -694,6 +696,11 @@ impl CloudHost {
             Err(refusal) => return unusable(refusal),
         };
         call.caller = caller;
+        if tool == FirstPartyCloudTool::Dispatch {
+            // The assistant was told so: what it makes is saved in the project of the chat.
+            let folder = CanonicalDirectory::new(directory).ok();
+            call.order = folder.map(|folder| codepuppy_cloud::TaskOrder { kind: None, folder, session: chat });
+        }
         let mut desk = match self.desk(epoch) {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
@@ -915,6 +922,11 @@ impl CloudScope {
         if let Some(jobs) = self.host.read() {
             jobs.account_changed(epoch);
         }
+    }
+
+    /// Whether the user wants `job` to end, and that is not on record yet.
+    pub(super) fn is_stop_asked(&self, job: &CloudJobId) -> bool {
+        self.follower.is_stop_asked(job)
     }
 
     /// The domain over `state`, whose runs are read later ([`HostCore::read_cloud_runs`]) or by
@@ -2623,6 +2635,7 @@ pub(super) mod tests {
                 &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
+                None,
                 &input.to_string(),
                 None,
             )
@@ -2645,6 +2658,7 @@ pub(super) mod tests {
             &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
             FirstPartyCloudTool::Status,
             directory,
+            None,
             r#"{"job_id":"job_clip"}"#,
             None,
         );
@@ -2677,6 +2691,7 @@ pub(super) mod tests {
                 &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
+                None,
                 &input.to_string(),
                 None,
             );

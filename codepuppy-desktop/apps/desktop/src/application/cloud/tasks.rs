@@ -177,7 +177,7 @@ impl TaskPage {
 
 impl HostCore {
     /// What the account that is signed in runs or ran in the cloud.
-    fn runs_of_mine(&self) -> Vec<RunActivity> {
+    pub(in crate::application) fn runs_of_mine(&self) -> Vec<RunActivity> {
         let known = self.cloud.host.read().zip(self.cloud_account());
         known.map(|(jobs, account)| jobs.activity(&account)).unwrap_or_default()
     }

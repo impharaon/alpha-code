@@ -719,6 +719,7 @@ impl CloudHost {
             && let Ok(folder) = p.canonical_directory()
         {
             call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None });
+            call.save_over = p.over();
         }
         let called = desk.run(|jobs, planner, ctx| jobs.call(&call, under_way.hearer(), planner, ctx));
         let looked_up = desk.line.looks_up_requests();
@@ -729,7 +730,7 @@ impl CloudHost {
                 Some(place),
                 Ok(CallAnswer { outcome: DispatchOutcome::Answered { request_id, body }, claim, owed, .. }),
             ) => {
-                let delivered = deliver_image(&desk, &request_id, &body, false, claim, || Ok(place));
+                let delivered = deliver_image(&desk, &request_id, &body, false, claim, |_| Ok(place));
                 let reply = delivered.as_ref().map_or_else(
                     |failure| cloud_failure_reply(failure.clone()),
                     |image| document_reply(image.document().as_bytes(), &request_id),
@@ -856,7 +857,7 @@ fn cut_clip(media: &std::path::Path, path: &str, file: UploadIntent) -> Result<V
 fn save_failure(refusal: OutputRefusal) -> ImageSaveFailure {
     match refusal {
         OutputRefusal::Outside => ImageSaveFailure::outside(refusal.to_string()),
-        OutputRefusal::NotAFile => ImageSaveFailure::not_a_file(refusal.to_string()),
+        OutputRefusal::NotAFile | OutputRefusal::Changed => ImageSaveFailure::not_a_file(refusal.to_string()),
         OutputRefusal::Io(kind) => ImageSaveFailure::io(kind, refusal.to_string()),
     }
 }
@@ -1580,19 +1581,19 @@ fn deliver_image(
     body: &[u8],
     retire: bool,
     claim: Option<codepuppy_cloud::DeliveryClaim>,
-    open: impl FnOnce() -> Result<ImagePlace, OutputRefusal>,
+    open: impl FnOnce(&ArtifactRef) -> Result<ImagePlace, OutputRefusal>,
 ) -> Result<codepuppy_cloud::SavedImage, CloudCallFailure> {
     let save = |p: ImagePlace, art: &ArtifactRef, b: &[u8]| {
-        p.write(&GeneratedImage::default_relative_path(art), b).map_err(save_failure)
+        p.write(&*desk.file_store, &GeneratedImage::default_relative_path(art), b).map_err(save_failure)
     };
-    let open = || open().map_err(save_failure);
+    let open = |art: &ArtifactRef| open(art).map_err(save_failure);
     desk.jobs.deliver_generated_image(id, desk.line.epoch, body, retire, claim, &desk.ctx(), open, save)
 }
 
 pub(super) fn fetch_due_image(desk: &CloudDesk, run: &codepuppy_cloud::PendingRun) {
     if let (codepuppy_cloud::PendingState::Answered { body }, Some(order)) = (&run.state, &run.order) {
-        let _ = deliver_image(desk, &run.request_id, body, true, None, || {
-            ImagePlace::find(order.folder.as_str(), run.save_to.as_deref())
+        let _ = deliver_image(desk, &run.request_id, body, true, None, |art| {
+            ImagePlace::ordered(order.folder.as_str(), run.save_to.as_deref(), run.save_over, art.sha256())
         });
     }
 }
@@ -2238,6 +2239,75 @@ pub(super) mod tests {
             "output-path-outside-project",
             "a folder that became a link"
         );
+    }
+
+    #[test]
+    fn an_image_takes_the_place_of_what_stood_there_when_it_was_ordered_and_of_nothing_else() {
+        use crate::application::input::tests::run_tool;
+        // What stood there, what the user has there by the time the image comes, and whether it comes later.
+        for (case, stood, theirs, later) in [
+            ("replaced", Some("old"), None, false),
+            ("replaced-later", Some("old"), None, true),
+            ("appeared", None, Some("theirs"), false),
+            ("appeared-later", None, Some("theirs"), true),
+            ("changed", Some("old"), Some("theirs"), false),
+            ("changed-later", Some("old"), Some("theirs"), true),
+        ] {
+            let (project, store) = (Folder::new(case), Folder::new(&format!("{case}-store")));
+            let place = project.0.join("assets/cat.png");
+            if let Some(stood) = stood {
+                write(&place, stood.as_bytes());
+            }
+            let comes = Arc::new(AtomicBool::new(!later));
+            let (gate, taken, once) = (Arc::clone(&comes), place.clone(), AtomicBool::new(true));
+            let cloud = Cloud::start_exchange(move |line| {
+                if line == GENERATE {
+                    return Ok((200, Vec::new(), generated(&png_digest())));
+                }
+                if let Some(theirs) = theirs.filter(|_| once.swap(false, Ordering::SeqCst)) {
+                    write(&taken, theirs.as_bytes());
+                }
+                if gate.load(Ordering::SeqCst) {
+                    return Ok((200, Vec::new(), PNG.to_vec()));
+                }
+                Err(TransportFailure::Unreachable)
+            });
+            let clock = clock();
+            let input = r#"{"prompt":"a cat","output_path":"assets/cat.png"}"#;
+            let first = connected_store(&cloud, folder_store(&store.0), Arc::clone(&clock));
+            let reply = called(&first, &project.0, CloudCallTool::CloudImageGenerate, input);
+            drop(first);
+            let open = |run: &str| {
+                clock.advance_millis(60_000);
+                let connected = connected_store(&cloud, folder_store(&store.0), Arc::clone(&clock));
+                let (host, _) = application(&format!("{case}-{run}"), connected);
+                let mut page = host
+                    .open_window(Surface::Customization)
+                    .headless((1280.0, 2600.0), codepuppy_ui::host::Env::new(false, 2.0));
+                settle_window_bounded(&mut page, 12);
+                (host, page)
+            };
+            let there = || String::from_utf8(read(&place)).unwrap();
+            let fetched = || cloud.asked().iter().filter(|(line, _)| line != GENERATE).count();
+            let image = String::from_utf8(PNG.to_vec()).unwrap();
+            if theirs.is_none() && !later {
+                assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{case}: {reply:?}");
+                assert_eq!(there(), image, "{case}");
+                continue;
+            }
+            assert_eq!(failure(reply).code, if later { "network" } else { "disk" }, "{case}");
+            comes.store(true, Ordering::SeqCst);
+            let mut opened = open("again");
+            if let Some(theirs) = theirs {
+                assert_eq!(there(), theirs, "{case}: a later try takes nothing away either");
+                assert_eq!(fetched(), 1, "{case}: nothing is fetched while there is no place for it");
+                assert!(window_has_text(&opened.1, "数据文件的位置被别的文件或文件夹占用"), "{case}");
+                run_tool("/bin/mv", &["assets/cat.png", "theirs.png"], &project.0);
+                opened = open("moved");
+            }
+            assert_eq!((there(), opened.0.cloud_snapshot().unwrap().pending.len()), (image, 0), "{case}");
+            assert_eq!(is_generate(&cloud.asked()), 1, "{case}: paid once");
+        }
     }
 
     #[test]

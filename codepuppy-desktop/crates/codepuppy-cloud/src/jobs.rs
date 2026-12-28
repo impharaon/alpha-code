@@ -203,6 +203,9 @@ pub struct PendingRun {
     /// Caller-requested project-relative output path for `ImageGenerate`, persisted before send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_to: Option<String>,
+    /// Content of the file that stood at `save_to` when the image was ordered: the image replaces that one and no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_over: Option<Sha256Digest>,
     /// Project-relative path of a paid generated image once written to disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_file: Option<String>,
@@ -1033,7 +1036,7 @@ impl CloudJobService {
     }
 
     /// Opens the destination folder/place first (sending nothing to the cloud if the folder is
-    /// missing or the path leaves the project), then fetches, verifies, and writes the bytes of a
+    /// missing, the path leaves the project or something else took the place), then fetches, verifies, and writes the bytes of a
     /// paid generated image under an exclusive `busy` [`DeliveryClaim`] held for the whole delivery
     /// (including panic unwinds), recording local retry backoff (`Tries`) or terminal failure on
     /// the ledgered `PendingRun` (I-46).
@@ -1046,7 +1049,7 @@ impl CloudJobService {
         retire_when_saved: bool,
         claim: Option<DeliveryClaim>,
         ctx: &CloudContext<'_>,
-        open_place: impl FnOnce() -> Result<P, ImageSaveFailure>,
+        open_place: impl FnOnce(&ArtifactRef) -> Result<P, ImageSaveFailure>,
         write_file: impl FnOnce(P, &ArtifactRef, &[u8]) -> Result<(std::path::PathBuf, String), ImageSaveFailure>,
     ) -> Result<SavedImage, CloudCallFailure> {
         let Some(_claim) = claim.or_else(|| self.try_claim_delivery(request_id)) else {
@@ -1113,7 +1116,7 @@ impl CloudJobService {
         if ctx.account.current_epoch() != origin_epoch {
             return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
         }
-        let place = match open_place() {
+        let place = match open_place(&image.artifact) {
             Ok(place) => place,
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
@@ -1383,6 +1386,7 @@ impl CloudJobService {
                     awaiting_handover: false,
                     request_body: (call.tool == FirstPartyCloudTool::Dispatch).then(|| call.body.clone()),
                     save_to: (call.tool == FirstPartyCloudTool::ImageGenerate).then(|| call.save_to.clone()).flatten(),
+                    save_over: call.save_over,
                     saved_file: None,
                     local_failure: None,
                     delivery_failed: false,

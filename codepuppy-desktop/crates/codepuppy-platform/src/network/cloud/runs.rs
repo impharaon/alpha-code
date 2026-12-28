@@ -4,8 +4,8 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use serde_json::Value;
 use super::output::{OutputRefusal, ProjectFolder};
 use crate::PlatformWorkspaceFs;
 use crate::release_manifest::parse_rfc3339;
-use crate::system::new_file::{commit_save, io_file_failure};
+use crate::system::new_file::io_file_failure;
 
 const RUNS: &str = ".codepuppy/runs";
 const RECORD: &str = "artifacts.json";
@@ -152,7 +152,10 @@ fn disk_failure_of_io(error: &io::Error) -> DiskFailure {
 
 pub fn disk_failure(error: &OutputRefusal) -> Option<DiskFailure> {
     match error {
-        OutputRefusal::Io(ErrorKind::InvalidData) | OutputRefusal::Outside | OutputRefusal::NotAFile => None,
+        OutputRefusal::Io(ErrorKind::InvalidData)
+        | OutputRefusal::Outside
+        | OutputRefusal::NotAFile
+        | OutputRefusal::Changed => None,
         OutputRefusal::Io(kind) => Some(disk_failure_of_io(&io::Error::from(*kind))),
     }
 }
@@ -223,36 +226,17 @@ impl RunFolder {
         ok: &dyn Fn() -> bool,
     ) -> RawCommit {
         let map_refusal = |e: OutputRefusal| disk_failure(&e).map_or(RawCommit::OccupiedTarget, RawCommit::Disk);
-        let root = match (self.project.output(rel), self.project.canonical_directory()) {
-            (Ok(_), Ok(root)) => root,
-            (Err(e), _) | (_, Err(e)) => return map_refusal(e),
-        };
         let Some(store) = self.store.as_deref() else { return RawCommit::Disk(DiskFailure::Other) };
-        let (frozen, mut refusal) = (Cell::new(false), None);
-        let mut write_staged = |staged: &Path| -> Result<(), FileFailure> {
-            OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(staged)
-                .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-                .map_err(|e| io_file_failure(&e))?;
-            if let Err(err) = self.project.output(rel) {
-                refusal = Some(err);
-                return Err(FileFailure::Outside);
-            }
-            if !ok() {
-                frozen.set(true);
-                return Err(FileFailure::Device);
-            }
-            Ok(())
+        let frozen = Cell::new(false);
+        let may = || {
+            frozen.set(!ok());
+            !frozen.get()
         };
-        let outcome = commit_save(store, &root, rel, expected, &mut write_staged);
-        if frozen.get() {
-            return RawCommit::Frozen;
-        }
-        if let Some(e) = refusal {
-            return map_refusal(e);
-        }
+        let outcome = match self.project.commit(store, rel, expected, bytes, &may) {
+            _ if frozen.get() => return RawCommit::Frozen,
+            Err(refusal) => return map_refusal(refusal),
+            Ok(outcome) => outcome,
+        };
         match outcome {
             CommitOutcome::Saved { new_identity, .. } => RawCommit::Saved(new_identity),
             CommitOutcome::Changed { .. } => RawCommit::Changed,
@@ -469,7 +453,7 @@ impl RunFolderPort for RunFolder {
         loop {
             let occupied_on_disk = match self.project.output(&self.full_path(&path)) {
                 Ok(output) => fs::symlink_metadata(output.path()).is_ok(),
-                Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => true,
+                Err(OutputRefusal::Outside | OutputRefusal::NotAFile | OutputRefusal::Changed) => true,
                 Err(OutputRefusal::Io(kind)) => return Err(disk_failure_of_io(&io::Error::from(kind))),
             };
             if !taken.contains(&folded(&path)) && !occupied_on_disk {
@@ -700,7 +684,10 @@ fn saved_run(project: &ProjectFolder, run: String, folder: &Path) -> SavedRun {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
     use serde_json::json;
 
     use super::*;
@@ -713,7 +700,7 @@ mod tests {
     /// Unit-test `FileReplacePort` adapter executing `codepuppy_workspace::commit_target` over the
     /// directory slots so `codepuppy-platform` unit tests exercise `RunFolder`'s single `commit_file`
     /// path on both hard-link and non-hardlink/non-exchange filesystems without mounting disk images.
-    struct TestCommitStore {
+    pub(in crate::network::cloud) struct TestCommitStore {
         allow_hard_links: bool,
         allow_exchange: bool,
         after_rename_hook: Option<PostPlaceHook>,

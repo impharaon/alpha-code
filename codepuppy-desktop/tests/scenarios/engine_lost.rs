@@ -945,7 +945,7 @@ fn an_engine_that_does_not_get_ready_makes_room_for_another_with_a_press_in_the_
     talk.world.engine.state().stuck = false;
     press_only(&mut talk.rt, RESTART_ENGINE);
     talk.is_named();
-    assert_eq!((talk.world.engine.state().given_up, talk.world.engine.start_count()), (2, starts + 1));
+    assert_eq!((talk.world.engine.start_count(), talk.world.engine.state().given_up), (starts + 1, 2));
     assert!(element(&talk.rt, RESTART_ENGINE).is_none());
     talk.goes_on();
     talk.quits();

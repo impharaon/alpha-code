@@ -1,12 +1,11 @@
 //! What the user writes about the lines of a turn's changes, for the next message to take along.
 
-use std::sync::Arc;
-
+use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_ui::components::{Button, IconButton, LineComment, TextArea};
 use codepuppy_ui::{DiffRow, IconName, Message, Node, UiIntent, nodes};
 
-use crate::turn::TurnAction;
+use crate::turn::{TurnAction, TurnPlace};
 
 /// Key of the field a comment is written in.
 pub const TURN_COMMENT_KEY: &str = "workspace/turn-comment";
@@ -82,12 +81,13 @@ pub(crate) fn intent_action(notes: &[TurnNote], intent: UiIntent) -> Option<Turn
     }
 }
 
-/// A comment on `side` of the line in `row` of the file at `path`.
-pub(crate) fn comment_on(row: &DiffRow, path: Arc<str>, side: ChangeSide) -> Option<TurnAction> {
+/// A comment on `side` of the line in `row`, which is of the file `place` says as `turn` left it.
+pub(crate) fn comment_on(row: &DiffRow, turn: &MessageId, place: &TurnPlace, side: ChangeSide) -> Option<TurnAction> {
     let line = match (row, side) {
         (DiffRow::Line(line), _) | (DiffRow::Pair(Some(line), _), ChangeSide::Old) => line,
         (DiffRow::Pair(_, Some(line)), ChangeSide::New) => line,
         _ => return None,
     };
-    Some(TurnAction::Comment { path, side, line: line.number? })
+    let TurnPlace { path, patch, .. } = place.clone();
+    Some(TurnAction::Comment { turn: turn.clone(), path, patch, side, line: line.number? })
 }

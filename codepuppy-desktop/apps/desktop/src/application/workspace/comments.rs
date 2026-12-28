@@ -80,13 +80,12 @@ impl HostCore {
         session: &SessionId,
         review: &TurnReview,
         action: TurnAction,
-    ) {
+    ) -> Result<(), HostError> {
         match action {
-            // A line that is not there any more has none.
-            TurnAction::Comment { path, side, line } => {
-                if let Some(line) = review.commented(&path, side, line) {
-                    self.begin_comment(window, line, None);
-                }
+            TurnAction::Comment { turn, path, patch, side, line } => {
+                let line = review.commented(&turn, (&path, &patch), side, line);
+                let line = line.ok_or(HostError::OperationRefused(Message::AppItemChanged))?;
+                self.begin_comment(window, line, None);
             }
             TurnAction::EditComment(id) => {
                 let there = self.comments_in(window).iter().find(|comment| comment.id == id);
@@ -97,11 +96,11 @@ impl HostCore {
             TurnAction::RemoveComment(id) => self.remove_comment(window, id),
             TurnAction::SaveComment | TurnAction::CancelComment => {
                 self.hold_comment(window);
-                let Some(writing) = self.conversation.snapshot().writing_in(window) else { return };
+                let Some(writing) = self.conversation.snapshot().writing_in(window) else { return Ok(()) };
                 let (is_new, says_nothing) = (writing.of().is_none(), writing.text.trim().is_empty());
                 let line = match action {
                     // It is no comment yet, and stays open.
-                    TurnAction::SaveComment if says_nothing => return,
+                    TurnAction::SaveComment if says_nothing => return Ok(()),
                     TurnAction::SaveComment => self.conversation.put_comment_down(window),
                     _ => self.conversation.give_up_comment(window),
                 };
@@ -111,6 +110,7 @@ impl HostCore {
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The comment `window` writes has what the input method still holds of it, before it is put down.

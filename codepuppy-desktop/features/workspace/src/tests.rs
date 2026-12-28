@@ -3,8 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease, RevisionToken};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, WorkspaceId};
+use codepuppy_contracts::primitives::{
+    LeaseGeneration, LeaseId, LeaseOwner, ResourceLease, RevisionToken, Sha256Digest,
+};
 use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::components::{
@@ -1254,10 +1256,11 @@ fn changed(split: bool, can_split: bool) -> TurnState {
         (head("old.rs", false), None),
         (DiffRow::Note { message: Message::WorkspaceTurnNoText.key() }, None),
     ];
-    let path: Arc<str> = Arc::from("src/main.rs");
-    let (rows, places): (Vec<_>, Vec<_>) =
-        rows.into_iter().map(|(row, segment)| (row, TurnPlace { path: Arc::clone(&path), segment })).unzip();
+    let (path, patch): (Arc<str>, _) = (Arc::from("src/main.rs"), Sha256Digest::hash_bytes(b"patch"));
+    let place = |segment| TurnPlace { path: Arc::clone(&path), patch, segment };
+    let (rows, places): (Vec<_>, Vec<_>) = rows.into_iter().map(|(row, segment)| (row, place(segment))).unzip();
     TurnState::Changed(TurnChangesView {
+        turn: Some(MessageId::new("msg_1").unwrap()),
         files: 2,
         additions: 2,
         deletions: 2,
@@ -1300,7 +1303,8 @@ fn a_line_is_written_about_and_what_is_written_is_changed_and_taken_away() {
     };
     let path: Arc<str> = Arc::from("src/main.rs");
     let way = |row, side| diff_part_key(TURN_KEY, row, DiffPress::Comment(side));
-    let on = |side| Some(TurnAction::Comment { path: Arc::clone(&path), side, line: 7 });
+    let (of, patch) = (MessageId::new("msg_1").unwrap(), Sha256Digest::hash_bytes(b"patch"));
+    let on = |side| Some(TurnAction::Comment { turn: of.clone(), path: Arc::clone(&path), patch, side, line: 7 });
     assert_eq!(asked(changed(false, true), &way(3, ChangeSide::New)), on(ChangeSide::New));
     assert_eq!(asked(changed(false, true), &way(4, ChangeSide::Old)), on(ChangeSide::Old));
     let part = |part: &str| format!("{TURN_COMMENTS_KEY}-3:{part}");

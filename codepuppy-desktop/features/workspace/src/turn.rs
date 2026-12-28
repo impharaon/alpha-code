@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_ui::components::{Button, ChangesHead, InlineNotice, RailEmpty, RailPage, Skeleton};
 use codepuppy_ui::{DiffPress, DiffRow, Message, Node, Tone, UiIntent, nodes};
@@ -40,6 +42,8 @@ impl TurnState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnChangesView {
+    /// The message that opened the turn.
+    pub turn: Option<MessageId>,
     pub files: usize,
     /// How many lines came, and how many went.
     pub additions: u32,
@@ -61,6 +65,8 @@ pub struct TurnChangesView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnPlace {
     pub path: Arc<str>,
+    /// What became of the file, by its patch.
+    pub patch: Sha256Digest,
     pub segment: Option<usize>,
 }
 
@@ -86,9 +92,11 @@ pub enum TurnAction {
         path: Arc<str>,
         onwards: bool,
     },
-    /// Write about the line with this number.
+    /// Write about the line with this number of the file as this turn left it with this patch.
     Comment {
+        turn: MessageId,
         path: Arc<str>,
+        patch: Sha256Digest,
         side: ChangeSide,
         line: u32,
     },
@@ -148,19 +156,19 @@ pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<Featur
             TurnAction::Split(index == 1)
         }
         UiIntent::Diff { diff: TURN_KEY, row, press } => {
-            let (shown, TurnPlace { path, segment }) = (shown.rows.get(row)?, shown.places.get(row)?);
-            let path = Arc::clone(path);
+            let (turn, shown, place) = (&shown.turn, shown.rows.get(row)?, shown.places.get(row)?);
+            let path = Arc::clone(&place.path);
             match (shown, press) {
                 (DiffRow::File(_), DiffPress::Open) => TurnAction::ToggleFile { path },
                 (DiffRow::File(file), DiffPress::Whole) if file.whole => {
                     return Some(FeatureAction::OpenFile { path: path.to_string() });
                 }
                 (DiffRow::Fold { opens: true, .. }, DiffPress::Open) => {
-                    TurnAction::Unfold { path, segment: (*segment)? }
+                    TurnAction::Unfold { path, segment: place.segment? }
                 }
                 (DiffRow::Blocks { .. }, DiffPress::PreviousBlock) => TurnAction::GoOn { path, onwards: false },
                 (DiffRow::Blocks { .. }, DiffPress::NextBlock) => TurnAction::GoOn { path, onwards: true },
-                (row, DiffPress::Comment(side)) => comments::comment_on(row, path, side)?,
+                (row, DiffPress::Comment(side)) => comments::comment_on(row, turn.as_ref()?, place, side)?,
                 _ => return None,
             }
         }

@@ -104,7 +104,7 @@ impl ReviewPart {
         if let Some(known) = known {
             return known.shown.clone();
         }
-        let shown = review_binding::changes(&review.files, &view, &notes, has_room);
+        let shown = review_binding::changes(review, &view, &notes, has_room);
         *composed = Some(Composed { review: review.clone(), view, has_room, notes, shown: shown.clone() });
         shown
     }
@@ -202,7 +202,7 @@ impl HostCore {
                     self.windows.ask_system(window, SystemAsk::Reveal(way));
                 }
             }
-            action => self.act_on_comments(window, &session, &review, action),
+            action => return self.act_on_comments(window, &session, &review, action),
         }
         Ok(())
     }

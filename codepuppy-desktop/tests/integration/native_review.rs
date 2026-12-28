@@ -626,6 +626,52 @@ fn the_changes_of_a_turn_are_read_from_the_next_engine_when_the_first_one_ended_
     until(&mut rt, "what this turn changed", |rt| texts(rt) == ["▸ b.txt Added +1"]);
 }
 
+/// The turn goes on between the picture and the press: the comment is not begun on the line that stands there now.
+#[test]
+fn a_comment_is_begun_on_the_line_that_was_pressed_or_on_none() {
+    let world = World::new("review-comment-pressed");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (host, mut rt) = window(&world, Some("site"));
+    ready_to_chat(&world, &mut rt, "acct_review_pressed");
+    let session = send(&world, &mut rt, "change the site");
+    let changes = |line: &str| {
+        let patch = format!("@@ -1,1 +1,2 @@\n one\n+{line}\n");
+        world.engine.state().chats.get_mut(&session).unwrap().changed =
+            vec![file("site/src/main.rs", "modified", (1, 0), &patch)];
+        let read = world.engine.asked(&format!("GET /api/session/{session}/diff"));
+        world.engine.say(&session, line);
+        read
+    };
+    changes("eins");
+    look(&mut rt);
+    until(&mut rt, "the file", |rt| texts(rt) == ["▸ src/main.rs +1"]);
+    press(&mut rt, &part(0, DiffPress::Open));
+    assert_eq!(texts(&rt)[2], "2 + eins");
+
+    let before = changes("zwei");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while world.engine.asked(&format!("GET /api/session/{session}/diff")) == before {
+        assert!(std::time::Instant::now() < deadline, "nobody asked what changed");
+        host.poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    host.flush_background();
+    assert_eq!(texts(&rt)[2], "2 + eins", "it is not drawn yet");
+    let (x, y) = rt.find(&way(2, ChangeSide::New)).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    refresh(&mut rt);
+    assert_eq!((texts(&rt)[2].as_str(), value_of(&rt, TURN_COMMENT_KEY)), ("2 + zwei", None));
+    assert_eq!(
+        host.job_error(rt.state.window()),
+        Some(codepuppy_desktop::HostError::OperationRefused(Message::AppItemChanged)),
+    );
+    press(&mut rt, &way(2, ChangeSide::New));
+    fill(&mut rt, TURN_COMMENT_KEY, "warum?");
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"warum?\""), false)]);
+}
+
 /// A file of the open folder and one beside it have the same name below it and in the repository: each is opened and
 /// written about for itself, and the model hears which one is meant.
 #[test]
@@ -661,6 +707,11 @@ fn two_files_with_the_same_name_in_the_folder_and_above_it_stay_apart() {
         said.contains(&format!("- {path}:1 (new, add)\n  > {line}\n")) && said.contains(&format!("note: {note}\n"))
     };
     assert!(of("../README.md", "top", "of the top") && of("README.md", "site", "of the site"), "{said}");
+}
+
+/// What is typed in the field keyed `key`; `None` when there is none.
+fn value_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    element(rt, key).map(|_| value(rt, key))
 }
 
 /// A comment goes with a message while the user changes it: what they type stays to be saved, as a new one.

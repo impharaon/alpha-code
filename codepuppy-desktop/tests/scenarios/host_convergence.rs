@@ -559,7 +559,7 @@ fn a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits(
     assert_eq!(ends["drafts"], serde_json::json!(["first", "second"]), "and neither is gone");
 
     // The next start finds the one answer nobody heard of.
-    let unresolved = root.compose().approval_journal.load().unwrap();
+    let unresolved = root.compose().approval_journal.look().read;
     assert_eq!(unresolved.into_keys().collect::<Vec<_>>(), [request("apr_03")]);
 }
 

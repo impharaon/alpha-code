@@ -16,7 +16,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_permissions::egress_documents::{
     EgressLogRecord, EgressPassRecord, EgressSitesDocument, LogLines, log_lines, read_passes,
 };
-use codepuppy_permissions::partitions::{AddedCapabilityRules, PersistRulesFailure};
+use codepuppy_permissions::partitions::AddedCapabilityRules;
 use codepuppy_permissions::rules::{
     AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, SHELL_ACTION,
 };
@@ -44,39 +44,35 @@ impl PolicyJsonStores {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut document = self.rules().map_err(MutationFailure::definite)?;
         document.save(partitions, rules).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        match self.commit_rules(&document) {
-            Ok(()) => Ok(()),
-            Err(failure @ MutationFailure::Ambiguous { .. }) => match self.rules() {
-                Ok(kept) if kept == document => Ok(()),
-                _ => Err(failure),
-            },
-            Err(definite) => Err(definite),
-        }
+        self.commit_seen(&document)
     }
 
-    /// Saves `rules` across `partitions` without overwriting grants already present beforehand,
-    /// returning the exact newly added entries (even on an unconfirmed write) so a narrower choice
-    /// or rejection rolls back only what this decision added.
-    pub fn save_added_rules(
+    /// Commits `document`, and looks at it again when the write does not say whether it arrived.
+    fn commit_seen(&self, document: &CapabilityRulesDocument) -> Result<(), MutationFailure<StorageFailure>> {
+        let committed = self.commit_rules(document);
+        let is_unsure = matches!(committed, Err(MutationFailure::Ambiguous { .. }));
+        if is_unsure && self.rules().is_ok_and(|kept| kept == *document) { Ok(()) } else { committed }
+    }
+
+    /// What `rules` need across `partitions`: the grants to add, and those that are there, which stay as they are.
+    /// Nothing is written.
+    pub fn rules_needed(
         &self,
         partitions: &[PolicyPartition],
         rules: &[CapabilityRule],
-    ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
+    ) -> Result<AddedCapabilityRules, StorageFailure> {
+        self.rules()?.needs(partitions, rules).map_err(|_| StorageFailure::Other)
+    }
+
+    /// Adds what of `needed` was not there, so that a narrower choice or a rejection takes back only that.
+    pub fn add_rules(&self, needed: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
+        if needed.is_empty() {
+            return Ok(());
+        }
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut document = self.rules().map_err(PersistRulesFailure::Definite)?;
-        let added =
-            document.save_added(partitions, rules).map_err(|_| PersistRulesFailure::Definite(StorageFailure::Other))?;
-        if added.is_empty() {
-            return Ok(added);
-        }
-        match self.commit_rules(&document) {
-            Ok(()) => Ok(added),
-            Err(failure @ MutationFailure::Ambiguous { .. }) => match self.rules() {
-                Ok(kept) if kept == document => Ok(added),
-                _ => Err(PersistRulesFailure::Unconfirmed { failure, added }),
-            },
-            Err(MutationFailure::Definite { error }) => Err(PersistRulesFailure::Definite(error)),
-        }
+        let mut document = self.rules().map_err(MutationFailure::definite)?;
+        document.add(needed).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.commit_seen(&document)
     }
 
     /// Rolls back only the capability grants recorded in `added` from an earlier unsettled write,

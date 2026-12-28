@@ -103,7 +103,7 @@ enum Awaited {
     Other,
 }
 
-const fn later(now: MonotonicInstant, seconds: u32) -> MonotonicInstant {
+pub(super) const fn later(now: MonotonicInstant, seconds: u32) -> MonotonicInstant {
     MonotonicInstant::from_nanos(now.nanos().saturating_add(seconds as u64 * 1_000_000_000))
 }
 

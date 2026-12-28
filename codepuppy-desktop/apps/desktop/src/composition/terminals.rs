@@ -114,14 +114,15 @@ pub(super) mod tests {
     use codepuppy_contracts::entities::{ApprovalScope, ServerOwner};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
     use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease};
-    use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, folder_rule};
+    use codepuppy_permissions::directory_fence::folder_rule;
+    use codepuppy_permissions::partitions::partitions_of;
     use codepuppy_permissions::rules::{AccountPartition, SavedAt};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
     use codepuppy_workspace::{DirectoryRequest, IdentityOptions, resolve_location};
 
     use super::super::PlatformWriteHardening;
     use super::super::local::LexicalWorkspaces;
-    use super::super::local::{LocalDirectoryApprovals, data_root_fence_of};
+    use super::super::local::data_root_fence_of;
     use super::*;
 
     /// EP-13: only macOS has a fence that leaves no other way out, so only there is a terminal sent
@@ -265,17 +266,18 @@ pub(super) mod tests {
         let told = ask(&terminals, first, &line, "asked=1.");
         assert!(told.contains("listens=1."), "{told}");
 
-        let grant = LocalDirectoryApprovals { stores: &policy, account: None };
-        let rule = folder_rule(&real(&granted).unwrap(), SavedAt::parse("2026-12-24").unwrap());
-        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        let grant = |folder: &Path| {
+            let rule = folder_rule(&real(folder).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+            policy.save_rules(&partitions_of(&ApprovalScope::User, None, None), &[rule]).unwrap();
+        };
+        grant(&granted);
         let second = open(2);
         assert!(writes(second, &granted.join("late")), "a terminal opened after the grant writes there");
         assert!(!writes(first, &granted.join("late")), "a running one keeps the scope it started with");
         assert_eq!(process(first), runs_as, "and its process");
 
         // The whole home is granted, and what is protected in it stays as it is.
-        let rule = folder_rule(&real(&home).unwrap(), SavedAt::parse("2026-12-24").unwrap());
-        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        grant(&home);
         sh("mkdir -p \"$1/.local/bin\" && printf kept >\"$1/.local/bin/codepuppy\"", &home);
         let third = open(3);
         assert!(writes(third, &home.join(".local/bin/other")));
@@ -304,8 +306,7 @@ pub(super) mod tests {
         let jobs = home.join("Library/LaunchAgents");
         sh("mkdir -p \"$1\"", &jobs);
         let own = jobs.join("com.tide.codepuppy.wake.automations.plist");
-        let rule = folder_rule(&real(&jobs).unwrap(), SavedAt::parse("2026-12-24").unwrap());
-        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        grant(&jobs);
         let session = open(4);
         for another in ["com.example.sync.plist", "com.tide.codepuppy.plist", "com.tide.codepuppy.wake-me.plist"] {
             assert!(writes(session, &jobs.join(another)), "{another}");
@@ -364,15 +365,11 @@ pub(super) mod tests {
         .unwrap()
         .project_id()
         .unwrap();
-        let grant = LocalDirectoryApprovals { stores: &policy, account: None };
-        let at = SavedAt::parse("2026-12-25").unwrap();
-        grant
-            .persist_folder_rule(
-                &ApprovalScope::Project { project_id: project_a_id, workspace_key: String::from("wsp_a") },
-                &folder_rule(&real(&granted_a).unwrap(), at.clone()),
-            )
-            .unwrap();
-        grant.persist_folder_rule(&ApprovalScope::User, &folder_rule(&real(&granted_user).unwrap(), at)).unwrap();
+        let of_a = ApprovalScope::Project { project_id: project_a_id, workspace_key: String::from("wsp_a") };
+        for (scope, folder) in [(of_a, &granted_a), (ApprovalScope::User, &granted_user)] {
+            let rule = folder_rule(&real(folder).unwrap(), SavedAt::parse("2026-12-25").unwrap());
+            policy.save_rules(&partitions_of(&scope, None, None), &[rule]).unwrap();
+        }
 
         let supervisor = terminals(layout, policy, projects, account, egress);
         let open = |id: u64, dir: &Path| {

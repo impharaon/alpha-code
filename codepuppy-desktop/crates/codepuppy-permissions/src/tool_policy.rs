@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::press::Needed;
-use crate::{PersistPolicyFailure, PolicyWriteDelta};
+use crate::rules::AccountPartition;
 
 const VERSION: u32 = 1;
 
@@ -232,8 +232,11 @@ impl ToolPolicyRecord {
 }
 
 /// Where the user's rule about a tool is kept: with the project of a folder, or for every one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolRulePlace {
+    /// Whose it is. An engine that works for somebody else keeps none of theirs.
+    pub account: AccountPartition,
     pub directory: Option<CanonicalDirectory>,
     pub is_everywhere: bool,
 }
@@ -250,7 +253,7 @@ pub enum KnownRule {
 
 /// The user's rules about tools, as whoever keeps them reads and writes one.
 pub trait ToolRules: Send + Sync {
-    /// The rule at `place` about exactly this. It fails when nobody can be asked.
+    /// The rule at `place` about exactly this. It fails when nobody can be asked who keeps the rules of that account.
     fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure>;
     /// Writes `rule` at `place`, or takes the one about this away. The rule of an answer (`is_answer`) is written by
     /// whoever asked, and by nobody once they are gone; what stood there before is put back by whoever keeps the rules.
@@ -263,8 +266,9 @@ pub trait ToolRules: Send + Sync {
     ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
-/// A rule about a tool as an answer wrote it, and what stood in its place before.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A rule about a tool as an answer writes it, and what stood in its place before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ToolRuleChange {
     place: ToolRulePlace,
     before: Option<ToolPolicyRecord>,
@@ -274,27 +278,20 @@ pub struct ToolRuleChange {
 }
 
 impl ToolRuleChange {
-    /// Writes `rule` at `place` and says what that changed.
-    pub fn write(
-        rules: &dyn ToolRules,
-        place: ToolRulePlace,
-        rule: ToolPolicyRecord,
-    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
-        let before = match rules.rule(&place, rule.selector()).map_err(PersistPolicyFailure::Definite)? {
+    /// What writing `rule` at `place` changes. Nothing is written.
+    pub fn plan(rules: &dyn ToolRules, place: ToolRulePlace, rule: ToolPolicyRecord) -> Result<Self, StorageFailure> {
+        let before = match rules.rule(&place, rule.selector())? {
             KnownRule::Is(before) => Some(before),
             KnownRule::Nothing => None,
             // It was asked about, whatever stands there; so it is again if this is taken back.
             KnownRule::Unlisted => ToolPolicyRecord::new(rule.selector.clone(), ToolPolicyState::Ask, None).ok(),
         };
-        let written = rules.set(&place, rule.selector(), Some(&rule), true);
-        let change = Self { place, before, written: rule, turn: 0 };
-        let tool_rules = Needed { added: vec![change], ..Needed::default() };
-        let delta = PolicyWriteDelta { tool_rules, ..PolicyWriteDelta::default() };
-        match written {
-            Ok(()) => Ok(delta),
-            Err(MutationFailure::Definite { error }) => Err(PersistPolicyFailure::Definite(error)),
-            Err(failure) => Err(PersistPolicyFailure::Unconfirmed { failure, delta: Box::new(delta) }),
-        }
+        Ok(Self { place, before, written: rule, turn: 0 })
+    }
+
+    /// Writes it, for the engine that asked.
+    pub fn write(&self, rules: &dyn ToolRules) -> Result<(), MutationFailure<StorageFailure>> {
+        rules.set(&self.place, self.written.selector(), Some(&self.written), true)
     }
 
     /// Puts back what stood there, unless the user made another choice since. That nobody can say of a tool that is not
@@ -315,11 +312,13 @@ impl ToolRuleChange {
         self.turn > earlier.turn && about(self) == about(earlier)
     }
 
-    /// What the answer that made this change as the `turn`th needs: this, and of the `unsettled` ones about the same
-    /// tool all that it stood on.
-    pub(crate) fn among<'a>(mut self, unsettled: impl Iterator<Item = &'a Self>, turn: u64) -> Needed<Self> {
-        self.turn = turn;
-        let mut earlier: Vec<_> = unsettled.filter(|earlier| self.covers(earlier)).collect();
+    /// What the answer that makes this change needs: this, as the last of all that are `unsettled`, and of those about
+    /// the same tool all that it stands on.
+    pub(crate) fn among<'a>(mut self, unsettled: impl Iterator<Item = &'a Needed<Self>> + Clone) -> Needed<Self> {
+        let known = unsettled.clone().flat_map(|needed| needed.added.iter().chain(&needed.found));
+        self.turn = known.map(|known| known.turn).max().unwrap_or_default().saturating_add(1);
+        let mut earlier: Vec<_> =
+            unsettled.flat_map(|needed| &needed.added).filter(|earlier| self.covers(earlier)).collect();
         earlier.sort_by_key(|earlier| Reverse(earlier.turn));
         let mut there = self.before.as_ref();
         let stood_on = earlier.into_iter().take_while(|earlier| {

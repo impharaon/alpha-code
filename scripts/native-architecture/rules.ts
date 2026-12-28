@@ -467,7 +467,7 @@ export function checkNativeLayoutOwners(files: Map<string, string>, policy: Poli
     if (!file.startsWith("crates/codepuppy-storage/src/") || !file.endsWith(".rs") || /(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(file)) continue
     const toks = stripCfgTestTokens(lexRust(raw, file), file)
     const consts = strConsts(toks)
-    const hasWrite = toks.some((t, i) => t.value === "write_durable" || (t.value === "DocumentFile" && toks[i + 1]?.value === "::" && toks[i + 2]?.value === "new"))
+    const hasWrite = toks.some((t, i) => t.value === "write_durable" || (["DocumentFile", "WholeDocument"].includes(t.value) && toks[i + 1]?.value === "::" && toks[i + 2]?.value === "new"))
     if (!hasWrite) continue
     const record = (p: string | undefined) => { if (p) writersByPath.set(p, (writersByPath.get(p) ?? new Set()).add(file)) }
     for (let i = 0; i < toks.length - 4; i += 1) {

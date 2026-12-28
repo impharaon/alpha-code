@@ -14,9 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{
-    AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId,
-};
+use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
@@ -29,9 +27,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
-use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
-use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::{OfficeSockets, is_there, led_through, real_path};
 use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
@@ -42,9 +38,7 @@ use codepuppy_platform::{
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
 use codepuppy_storage::io::classify;
-use codepuppy_storage::{
-    ClearGate, PolicyJsonStores, RootWipeOutcome, RootWipePort, read_raw, relative_path, write_durable,
-};
+use codepuppy_storage::{ClearGate, RootWipeOutcome, RootWipePort, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
     MEMORY_CONTEXT_LIMIT_FILE, MemoryCommitError, MemoryContextKey, MemoryPorts, MemoryScope, MemoryService,
@@ -377,15 +371,11 @@ pub(super) fn data_root_fence_of(
     })
 }
 
-/// The directory-write ports of one decision: the real re-stat and the folder rule saved in the deciding
-/// account's partition, which every fence to come is made from. A fence that is in force is the engine's to
-/// open ([`ProjectDirectoryApprovals`]).
-pub struct LocalDirectoryApprovals<'a> {
-    pub stores: &'a PolicyJsonStores,
-    pub account: Option<AccountId>,
-}
+/// The directory-write ports of one decision where no engine runs: the real re-stat. A fence that is in force is the
+/// engine's to open ([`ProjectDirectoryApprovals`]), and those to come are made from the rules that are saved.
+pub struct LocalDirectoryApprovals;
 
-impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
+impl DirectoryApprovalPorts for LocalDirectoryApprovals {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
         plan_directory(requested_path)
     }
@@ -405,45 +395,22 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         Ok(())
     }
-
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<
-        codepuppy_permissions::partitions::AddedCapabilityRules,
-        codepuppy_permissions::partitions::PersistRulesFailure,
-    > {
-        let partition = partition_of(scope, self.account.as_ref())
-            .ok_or(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::Other))?;
-        self.stores.save_added_rules(std::slice::from_ref(&partition), rules)
-    }
-
-    fn rollback_folder_rules(
-        &self,
-        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.stores.rollback_added_rules(added)
-    }
 }
 
 /// How long a running engine may take to say what it made of a new fence. It starts what works on files
 /// anew under that fence first, and gives up on that within five seconds itself.
 pub(crate) const FENCE_REVISION: Duration = Duration::from_secs(6);
 
-/// [`LocalDirectoryApprovals`] for a request of an engine that runs, which calls the project it came from
-/// `engines`: the directories are opened in the fence of that engine too, and their rules are kept where
-/// its extension looks for them.
-pub struct ProjectDirectoryApprovals<'a> {
-    pub local: LocalDirectoryApprovals<'a>,
-    pub engines: Option<ProjectId>,
+/// [`LocalDirectoryApprovals`] for a request of an engine that runs: the directories are opened in the fence of that
+/// engine.
+pub struct ProjectDirectoryApprovals {
     /// `None` for a host without engines.
     pub engine: Option<Arc<LazyEngine>>,
 }
 
-impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
+impl DirectoryApprovalPorts for ProjectDirectoryApprovals {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-        self.local.restat(requested_path)
+        LocalDirectoryApprovals.restat(requested_path)
     }
 
     fn grant_fence_directories(
@@ -457,9 +424,7 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         match opened.unwrap_or(DirectoryOpened::NoFence) {
             // Nothing is written of it here: what is allowed once ends with this engine, and what is allowed
             // for good is the rule that is saved next.
-            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
-                self.local.grant_fence_directories(directories, fence)
-            }
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
                 correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
@@ -477,37 +442,13 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         let closed =
             running.map(|engine| engine.close_directories(fence.engine_generation, directories, FENCE_REVISION));
         match closed.unwrap_or(DirectoryOpened::NoFence) {
-            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
-                self.local.revoke_fence_directories(directories, fence)
-            }
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => Ok(()),
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
                 correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
                 cause: AmbiguousCause::Timeout,
             }),
         }
-    }
-
-    fn persist_folder_rules(
-        &self,
-        scope: &ApprovalScope,
-        rules: &[CapabilityRule],
-    ) -> Result<
-        codepuppy_permissions::partitions::AddedCapabilityRules,
-        codepuppy_permissions::partitions::PersistRulesFailure,
-    > {
-        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
-        if partitions.is_empty() {
-            return Err(codepuppy_permissions::partitions::PersistRulesFailure::Definite(StorageFailure::Other));
-        }
-        self.local.stores.save_added_rules(&partitions, rules)
-    }
-
-    fn rollback_folder_rules(
-        &self,
-        added: &codepuppy_permissions::partitions::AddedCapabilityRules,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        self.local.stores.rollback_added_rules(added)
     }
 }
 

@@ -47,6 +47,13 @@ const SAFE_PURE_MACROS = new Set([
 
 const FS_READ_ONLY = new Set(["read", "read_to_string", "metadata", "symlink_metadata", "exists", "canonicalize", "read_dir", "read_link"])
 const DIRECT_FILE_WRITE_FNS = new Set(["write_durable", "write_owner_only", "own_file"])
+
+/** Whether `expr` says a path by a field of the one it is in, also by way of a method that is handed it. */
+function isOfOwnField(expr: Expr): boolean {
+  if (expr.kind === "lend" || expr.kind === "try") return isOfOwnField(expr.value)
+  if (expr.kind === "method") return isOfOwnField(expr.receiver) || expr.args.some(isOfOwnField)
+  return expr.kind === "field" && expr.name === "path" && expr.receiver.kind === "path" && expr.receiver.segments.join() === "self"
+}
 const PURE_MACRO_CTORS = new Set(["from", "new", "as_str", "as_os_str", "to_string", "display", "len", "is_empty", "clone", "as_ref", "service", "account", "to_os_string"])
 
 const STD_SKIP_METHODS = new Set([
@@ -487,7 +494,9 @@ function traceImplMethod(
             const passedDoc = extractPolicyDocArg(expr.args) ?? docArg
             const recvTargets = resolvePathExprLayout(index, expr.receiver, fn.node, selfPath, layouts, passedDoc)
             addHop({ from: fn.path, to: targetFn.path, package: targetFn.package, kind: "call", at })
-            traceFn(targetFn, [...chain, shortName(recvType.path) + "::" + m], passedDoc, bindInlineClosureArgs(index, targetFn, expr.args), depth + 1, binding, recvTargets.length ? recvTargets : undefined)
+            // A file that is made on the spot out of the place this one was handed is in that place.
+            const place = expr.receiver.kind === "call" && expr.receiver.args.some(isOfOwnField) ? receiverLayouts : undefined
+            traceFn(targetFn, [...chain, shortName(recvType.path) + "::" + m], passedDoc, bindInlineClosureArgs(index, targetFn, expr.args), depth + 1, binding, recvTargets.length ? recvTargets : place)
             return
           }
           const traitDecl = index.decls.get(recvType.path)

@@ -51,6 +51,7 @@ use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::tool_inventory::ToolInventory;
 use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
 use codepuppy_platform::EndState;
@@ -2438,10 +2439,11 @@ impl ApprovalReplyPort for LazyEngine {
     }
 }
 
-/// The rules of the tools of the account under `fence`, as the extension of its engine keeps them.
+/// The rules of the tools of the `account` under `fence`, as the extension of its engine keeps them.
 pub struct EngineToolRules<'a> {
     pub engine: &'a LazyEngine,
     pub fence: &'a EpochFence,
+    pub account: AccountPartition,
 }
 
 const fn rules_of(place: &ToolRulePlace) -> ToolRulesOf {
@@ -2449,11 +2451,20 @@ const fn rules_of(place: &ToolRulePlace) -> ToolRulesOf {
 }
 
 impl EngineToolRules<'_> {
-    /// Runs `call` on the engine of the fence. Where that is gone it runs on the one that runs now for the same account,
-    /// unless it `is_answer` to what that engine asked: nobody else waits for one. None is started for it: whoever calls
-    /// this has the desk, and every start waits for that ([`LazyEngine::settle_first_with`]).
-    fn on_engine<T>(&self, is_answer: bool, call: impl FnOnce(&dyn EngineLivePort) -> T) -> Option<T> {
+    /// Runs `call` about the rules of `account` on the engine of the fence, if they are its. Where that is gone it runs on
+    /// the one that runs now for the same account, unless it `is_answer` to what that engine asked: nobody else waits for
+    /// one. None is started for it: whoever calls this has the desk, and every start waits for that
+    /// ([`LazyEngine::settle_first_with`]).
+    fn on_engine<T>(
+        &self,
+        account: &AccountPartition,
+        is_answer: bool,
+        call: impl FnOnce(&dyn EngineLivePort) -> T,
+    ) -> Option<T> {
         let engines = self.engine;
+        if *account != self.account {
+            return None;
+        }
         let joined =
             |engine| engines.join(engine, LeaseOwner::Application, EngineDemand::user("approvals.tool_policy"));
         let calls = || {
@@ -2470,7 +2481,7 @@ impl EngineToolRules<'_> {
 impl ToolRules for EngineToolRules<'_> {
     fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
         let (directory, of) = (place.directory.as_ref(), rules_of(place));
-        let read = self.on_engine(false, |engine| engine.tool_inventory(directory, of));
+        let read = self.on_engine(&place.account, false, |engine| engine.tool_inventory(directory, of));
         read.and_then(Result::ok).map(|rules| rules.known_rule(about)).ok_or(StorageFailure::Other)
     }
 
@@ -2482,7 +2493,7 @@ impl ToolRules for EngineToolRules<'_> {
         is_answer: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let (directory, of) = (place.directory.as_ref(), rules_of(place));
-        let done = self.on_engine(is_answer, |engine| match rule {
+        let done = self.on_engine(&place.account, is_answer, |engine| match rule {
             Some(rule) => engine.set_tool_rule(directory, of, rule),
             None => engine.connection().ok_or(ToolRulesError::Starting)?.remove_tool_rule(directory, of, about),
         });
@@ -2609,9 +2620,11 @@ impl AutomationEnginePort for LazyAutomation {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use codepuppy_contracts::entities::AccountId;
     use codepuppy_contracts::models::{ModelId, ProviderId};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_permissions::partitions::account_partition;
 
     use super::*;
 
@@ -2786,10 +2799,13 @@ mod tests {
         let fence = EpochFence { account_epoch: AccountEpoch::new(1), engine_generation: runs(), workspace_id: None };
         let request = ApprovalRequestId::new("per_1").unwrap();
         let answers = || [engine.reply_once(&request, &fence), engine.reply_reject(&request, &fence)];
-        let rules = EngineToolRules { engine: &engine, fence: &fence };
-        let reaches = |is_answer| rules.on_engine(is_answer, |_| ()).is_some();
+        let account = account_partition(Some(&AccountId::new("usr_1").unwrap()));
+        let rules = EngineToolRules { engine: &engine, fence: &fence, account: account.clone() };
+        let reaches = |is_answer| rules.on_engine(&account, is_answer, |_| ()).is_some();
         let starts = || activator.starts.load(Ordering::SeqCst);
         assert_eq!((engine.is_there(&fence), answers(), reaches(true), starts()), (true, [Ok(()), Ok(())], true, 1));
+        let of_nobody = |is_answer| rules.on_engine(&AccountPartition::Anonymous, is_answer, |_| ()).is_some();
+        assert_eq!([true, false].map(of_nobody), [false, false], "they are of another account");
 
         engine.end_running(demand);
         let nobody_waits = || Err(MutationFailure::definite(codepuppy_permissions::DomainError::StaleFence));
@@ -2816,8 +2832,9 @@ mod tests {
         let directory = Some(CanonicalDirectory::new("/work/repo").unwrap());
         let about = ToolPolicySelector::Tool { canonical: String::from("mcp:github:create_issue") };
         for is_everywhere in [false, true] {
-            let place = ToolRulePlace { directory: directory.clone(), is_everywhere };
-            let rules = EngineToolRules { engine: &engine, fence: &fence };
+            let account = AccountPartition::Anonymous;
+            let place = ToolRulePlace { account: account.clone(), directory: directory.clone(), is_everywhere };
+            let rules = EngineToolRules { engine: &engine, fence: &fence, account };
             assert_eq!(rules.rule(&place, &about), Err(StorageFailure::Other), "{is_everywhere}");
         }
     }

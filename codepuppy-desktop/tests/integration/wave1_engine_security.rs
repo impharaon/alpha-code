@@ -2616,9 +2616,8 @@ mod launch_inputs {
     #[test]
     fn a_rule_of_a_project_is_kept_where_the_engine_looks_for_it() {
         use codepuppy_contracts::entities::CanonicalDirectory;
-        use codepuppy_desktop::composition::local::{LocalDirectoryApprovals, ProjectDirectoryApprovals};
         use codepuppy_engine::project_of;
-        use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+        use codepuppy_permissions::partitions::partitions_of;
         use codepuppy_permissions::rules::{
             CapabilityGrant, CapabilityRule, CapabilityRulesDocument, PolicySelector, RuleEffect, SavedAt,
         };
@@ -2678,12 +2677,7 @@ mod launch_inputs {
         let grant = CapabilityGrant { action, resource, exact: true, saved_at };
         let selector = PolicySelector::Capability(grant);
         let rule = CapabilityRule { selector, effect: RuleEffect::Allow, binding_evidence_digest: None };
-        let approvals = ProjectDirectoryApprovals {
-            local: LocalDirectoryApprovals { stores: &stores, account: Some(one.clone()) },
-            engines: project_of(&repository),
-            engine: None,
-        };
-        approvals.persist_folder_rule(&scope, &rule).unwrap();
+        stores.save_rules(&partitions_of(&scope, Some(&one), project_of(&repository)), &[rule]).unwrap();
         let bytes = std::fs::read(stores.path(PolicyDocument::CapabilityRules)).unwrap();
         let document = CapabilityRulesDocument::decode(&bytes).unwrap();
         let kept = |account: Option<&AccountId>, project: &str| {
@@ -2713,7 +2707,7 @@ mod launch_inputs {
         use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
         use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
         use codepuppy_desktop::composition::engine::DirectoryOpened;
-        use codepuppy_desktop::composition::local::{LocalDirectoryApprovals, ProjectDirectoryApprovals};
+        use codepuppy_desktop::composition::local::ProjectDirectoryApprovals;
         use codepuppy_engine::managed::RevisionDelivery;
         use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
         use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, FenceGrantFailure};
@@ -3692,12 +3686,7 @@ mod launch_inputs {
             let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
             let first_profile = extension.hears("start", |_| true)["profile"].as_str().unwrap().to_owned();
             let generation = engine.running_generation().unwrap();
-            let stores = bench.root.compose().policy;
-            let approvals = ProjectDirectoryApprovals {
-                local: LocalDirectoryApprovals { stores: &stores, account: None },
-                engines: None,
-                engine: Some(Arc::clone(&engine)),
-            };
+            let approvals = ProjectDirectoryApprovals { engine: Some(Arc::clone(&engine)) };
             let fence_of =
                 |engine_generation| EpochFence { account_epoch: EPOCH, engine_generation, workspace_id: None };
             let grant = |folder| approvals.grant_fence_directory(folder, &fence_of(generation));
@@ -3762,12 +3751,7 @@ mod launch_inputs {
             let engine = Arc::new(engine);
             let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
             let gone = EngineGeneration::new(engine.running_generation().unwrap().get() + 7);
-            let stores = bench.root.compose().policy;
-            let approvals = ProjectDirectoryApprovals {
-                local: LocalDirectoryApprovals { stores: &stores, account: None },
-                engines: None,
-                engine: Some(Arc::clone(&engine)),
-            };
+            let approvals = ProjectDirectoryApprovals { engine: Some(Arc::clone(&engine)) };
             let fence = EpochFence { account_epoch: EPOCH, engine_generation: gone, workspace_id: None };
             let granted = approvals.grant_fence_directory(&folder, &fence);
             assert!(matches!(granted, Err(MutationFailure::Ambiguous { .. })), "{granted:?}");

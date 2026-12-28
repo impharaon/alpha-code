@@ -613,6 +613,10 @@ impl DesktopHost {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        // What of the approvals could not be settled so far is tried once more: the next run knows only what is on the disk.
+        if core.may_begin().is_ok() {
+            core.settle_leftovers();
+        }
         core.kernel.is_ending = true;
         // A launch from now on waits for the end of this process and runs after it.
         if let Some(instance) = &core.kernel.instance {

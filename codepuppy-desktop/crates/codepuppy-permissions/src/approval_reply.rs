@@ -6,6 +6,7 @@ use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, ProjectId}
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
 
 use crate::DomainError;
+use crate::directory_fence::folder_rule;
 use crate::egress_documents::EgressSite;
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 use crate::rules::{
@@ -126,10 +127,9 @@ pub struct RememberBasis {
 pub enum RememberPlan {
     /// Identity-axis tool policy: enable the exact canonical tool with its `bindingDigest`.
     ToolPolicy { directory: Option<String>, record: ToolPolicyRecord },
-    /// Capability-axis rules persisted in `capability-rules.json`.
+    /// Capability-axis rules persisted in `capability-rules.json`: those of a call, or for a directory write the
+    /// `external_directory` rule of each folder, which opens it in the fences to come.
     CapabilityRules(Vec<CapabilityRule>),
-    /// Directory write: fence grant + `external_directory` folder rules.
-    DirectoryWrite,
     /// Held network connection: remembered site in `egress-sites.json`.
     EgressSite,
 }
@@ -143,8 +143,9 @@ pub fn remember_plan(facts: &ApprovalFacts, basis: Option<&RememberBasis>, saved
     if matches!(facts.action, ApprovalAction::ComputerUse { .. } | ApprovalAction::PackageInstall) {
         return None;
     }
-    if facts.target_identity.is_some() {
-        return Some(RememberPlan::DirectoryWrite);
+    if let Some(targets) = &facts.target_identity {
+        let rules = targets.directories().into_iter().map(|directory| folder_rule(&directory, saved_at.clone()));
+        return Some(RememberPlan::CapabilityRules(rules.collect()));
     }
     if let Some(basis) = basis {
         if let Some(policy) = &basis.policy {

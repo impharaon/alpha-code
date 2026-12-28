@@ -10,7 +10,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest, UtcTimestamp
 
 use super::*;
 use crate::directory_fence::{DirectoryStat, DirectoryStatFailure, FenceGrantFailure};
-use crate::partitions::{AddedCapabilityRules, PersistRulesFailure, partitions_of};
+use crate::partitions::partitions_of;
 use crate::rules::{CapabilityGrant, CapabilityRule, CapabilityRulesDocument, SHELL_ACTION, SavedAt};
 
 pub(crate) mod support;
@@ -38,6 +38,10 @@ pub(crate) struct Recorder {
     pub(crate) calls: Mutex<Vec<String>>,
     pub(crate) fault: Mutex<Fault>,
     rules: Mutex<CapabilityRulesDocument>,
+    /// How far the answer reaches that is written down next.
+    planned: Mutex<Option<ApprovalScope>>,
+    /// The decisions that are on record.
+    journal: Mutex<UnconfirmedDecisions>,
 }
 
 impl Recorder {
@@ -64,35 +68,37 @@ impl Recorder {
 }
 
 impl Ports for Recorder {
-    fn persist_policy(
+    fn plan_policy(
         &self,
         scope: &ApprovalScope,
         fingerprint: &PermissionFingerprint,
-    ) -> Result<PolicyWriteDelta, PersistPolicyFailure> {
-        self.calls.lock().unwrap().push(format!("persist:{scope:?}"));
-        let fault = *self.fault.lock().unwrap();
-        if fault == Fault::PersistDefinite {
-            return Err(PersistPolicyFailure::Definite(StorageFailure::StorageFull));
-        }
+    ) -> Result<PolicyWriteDelta, StorageFailure> {
+        *self.planned.lock().unwrap() = Some(scope.clone());
         let rule = CapabilityRule::from(CapabilityGrant {
             action: SHELL_ACTION.to_owned(),
             resource: format!("run {fingerprint:?}"),
             exact: true,
             saved_at: SavedAt::from_utc(clock().now_utc()),
         });
-        let capability_rules =
-            self.rules.lock().unwrap().save_added(&partitions_of(scope, None, None), &[rule]).unwrap();
-        let delta = PolicyWriteDelta { capability_rules, ..PolicyWriteDelta::default() };
+        let capability_rules = self.rules.lock().unwrap().needs(&partitions_of(scope, None, None), &[rule]).unwrap();
+        Ok(PolicyWriteDelta { capability_rules, ..PolicyWriteDelta::default() })
+    }
+
+    fn persist_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
+        let scope = self.planned.lock().unwrap().clone().unwrap();
+        self.calls.lock().unwrap().push(format!("persist:{scope:?}"));
+        let fault = *self.fault.lock().unwrap();
+        if fault == Fault::PersistDefinite {
+            return Err(MutationFailure::definite(StorageFailure::StorageFull));
+        }
+        self.rules.lock().unwrap().add(&delta.capability_rules).unwrap();
         if matches!(fault, Fault::PersistAmbiguous | Fault::PersistAmbiguousAndStuck) {
-            return Err(PersistPolicyFailure::Unconfirmed {
-                failure: MutationFailure::Ambiguous {
-                    correlation_id: String::from("policy"),
-                    cause: AmbiguousCause::DurabilityUnconfirmed,
-                },
-                delta: Box::new(delta),
+            return Err(MutationFailure::Ambiguous {
+                correlation_id: String::from("policy"),
+                cause: AmbiguousCause::DurabilityUnconfirmed,
             });
         }
-        Ok(delta)
+        Ok(())
     }
 
     fn rollback_persisted_policy(&self, delta: &PolicyWriteDelta) -> Result<(), MutationFailure<StorageFailure>> {
@@ -133,21 +139,22 @@ impl Ports for Recorder {
         }
     }
 
-    fn record_decision_state(
-        &self,
-        request: &ApprovalRequestId,
-        state: &DecisionState,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let label = match state {
-            DecisionState::AwaitingReconciliation(_) => "awaiting",
-            DecisionState::RejectionAwaitingReconciliation(_) => "rejecting",
-            DecisionState::Settled(_) => "settled",
-            DecisionState::Cleared => "cleared",
-        };
-        self.calls.lock().unwrap().push(format!("{label}:{}", request.as_str()));
+    fn look(&self) -> DecisionsOnDisk {
+        DecisionsOnDisk { read: self.journal.lock().unwrap().clone(), is_closed: false }
+    }
+
+    fn record_decision_state(&self, decisions: &UnconfirmedDecisions) -> Result<(), MutationFailure<StorageFailure>> {
+        let mut known = self.journal.lock().unwrap();
+        let new = decisions.iter().filter(|(request, made)| known.get(request) != Some(made));
+        let new =
+            new.map(|(request, made)| (if made.decision.allows.is_some() { "awaiting" } else { "rejecting" }, request));
+        let gone = known.keys().filter(|request| !decisions.contains_key(request)).map(|request| ("cleared", request));
+        let changes = new.chain(gone).map(|(label, request)| format!("{label}:{}", request.as_str()));
+        self.calls.lock().unwrap().extend(changes);
         if *self.fault.lock().unwrap() == Fault::RecordFailed {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
+        known.clone_from(decisions);
         Ok(())
     }
 }
@@ -173,16 +180,6 @@ impl DirectoryApprovalPorts for NoFolders {
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         Err(MutationFailure::definite(FenceGrantFailure::NoFence))
     }
-    fn persist_folder_rules(
-        &self,
-        _: &ApprovalScope,
-        _: &[CapabilityRule],
-    ) -> Result<AddedCapabilityRules, PersistRulesFailure> {
-        Err(PersistRulesFailure::Definite(StorageFailure::Other))
-    }
-    fn rollback_folder_rules(&self, _: &AddedCapabilityRules) -> Result<(), MutationFailure<StorageFailure>> {
-        Err(MutationFailure::definite(StorageFailure::Other))
-    }
 }
 
 /// Port calls without the durable decision-state records.
@@ -190,9 +187,7 @@ pub(crate) fn engine_calls(ports: &Recorder) -> Vec<String> {
     ports
         .calls()
         .into_iter()
-        .filter(|call| {
-            !["awaiting:", "rejecting:", "settled:", "cleared:"].iter().any(|prefix| call.starts_with(prefix))
-        })
+        .filter(|call| !["awaiting:", "rejecting:", "cleared:"].iter().any(|prefix| call.starts_with(prefix)))
         .collect()
 }
 
@@ -210,6 +205,11 @@ pub(crate) fn request(id: &str) -> ApprovalRequestId {
 
 pub(crate) fn decision(id: &str) -> DecisionId {
     DecisionId::new(id).unwrap()
+}
+
+/// The user refuses `per_1`.
+pub(crate) fn refusal() -> Command {
+    Command::Reject { request: request("per_1"), decision: decision("dec_no"), fence: fence(1) }
 }
 
 pub(crate) fn fingerprint(byte: u8) -> PermissionFingerprint {
@@ -268,7 +268,7 @@ fn a_decision_is_on_record_then_saved_for_good_then_replied_once() {
     let mut full_service = shown(&full, &full_clock);
     decide(&mut full_service, &full, &full_clock, project(), "dec_0").unwrap();
     let labels: Vec<String> = full.calls().iter().map(|call| call.split(':').next().unwrap().to_owned()).collect();
-    assert_eq!(labels, ["awaiting", "persist", "once", "settled"]);
+    assert_eq!(labels, ["awaiting", "persist", "once", "cleared"]);
 
     for scope in [project(), ApprovalScope::User] {
         let (ports, clock) = (Recorder::default(), clock());
@@ -316,8 +316,8 @@ fn a_failed_save_never_releases_the_engine_leaves_nothing_in_force_and_a_retry_s
     // refusal or a narrower answer takes it back first; the same answer goes on from what is there.
     let answers: [(Option<ApprovalScope>, &[&str]); 3] = [
         (None, &["rollback", "rejecting:per_1", "reject:per_1", "cleared:per_1"]),
-        (Some(ApprovalScope::Once), &["rollback", "awaiting:per_1", "once:per_1", "settled:per_1"]),
-        (Some(project()), &["awaiting:per_1", "persist", "once:per_1", "settled:per_1"]),
+        (Some(ApprovalScope::Once), &["rollback", "awaiting:per_1", "once:per_1", "cleared:per_1"]),
+        (Some(project()), &["awaiting:per_1", "persist", "once:per_1", "cleared:per_1"]),
     ];
     for (answer, calls) in answers {
         let (ports, clock) = (Recorder::with(Fault::PersistAmbiguousAndStuck), clock());
@@ -325,13 +325,12 @@ fn a_failed_save_never_releases_the_engine_leaves_nothing_in_force_and_a_retry_s
         assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::SaveFailed));
         assert_eq!(ports.calls(), [String::from("awaiting:per_1"), persist.clone(), String::from("rollback")]);
         assert!(ports.remembers(&project()) && !service.snapshot().changes.is_empty());
-        let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
-        assert_eq!(service.handle(reject.clone(), &ports, &clock), Err(DomainError::SaveFailed), "it still stands");
+        assert_eq!(service.handle(refusal(), &ports, &clock), Err(DomainError::SaveFailed), "it still stands");
         ports.heal();
         let before = ports.calls().len();
         match answer.clone() {
             Some(scope) => decide(&mut service, &ports, &clock, scope, "dec_2").map(drop).unwrap(),
-            None => service.handle(reject, &ports, &clock).map(drop).unwrap(),
+            None => service.handle(refusal(), &ports, &clock).map(drop).unwrap(),
         }
         let made: Vec<_> = ports.calls().into_iter().skip(before).collect();
         let made: Vec<_> = made.iter().map(|call| if *call == persist { "persist" } else { call }).collect();
@@ -375,7 +374,7 @@ fn what_another_answer_confirmed_or_may_still_confirm_is_not_taken_back_with_thi
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::SaveFailed));
     ports.heal();
     service.handle(second("dec_2"), &ports, &clock).unwrap();
-    service.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &ports, &clock).unwrap();
+    service.handle(refusal(), &ports, &clock).unwrap();
     assert!(ports.remembers(&project()), "what the second card allowed for good stays: {:?}", ports.calls());
 
     // The replies to both are lost. The first is over, and the engine took none; of the second it is found out later.
@@ -451,16 +450,15 @@ fn an_unconfirmed_reply_quarantines_the_request_until_the_same_decision_settles(
     let mut service = shown(&ports, &clock);
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::ReplyUnconfirmed));
     assert!(service.snapshot().receipts.is_empty());
-    let awaiting = service.snapshot().awaiting.get(&request("per_1")).cloned().unwrap();
-    assert_eq!((awaiting.decision_id, awaiting.scope), (decision("dec_1"), project()));
+    let awaiting = service.snapshot().unconfirmed(&request("per_1")).unwrap().decision.clone();
+    assert_eq!((awaiting.id, awaiting.allows), (decision("dec_1"), Some(project())));
     // The decision was recorded before the reply could reach the engine.
     let calls = ports.calls();
     assert_eq!(calls, [String::from("awaiting:per_1"), format!("persist:{:?}", project()), String::from("once:per_1")]);
 
     // A conflicting decision, scope, fingerprint or a rejection is refused without a port call.
     let calls = ports.calls().len();
-    let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
-    assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::DecisionPendingReconciliation));
+    assert_eq!(service.handle(refusal(), &ports, &clock), Err(DomainError::DecisionPendingReconciliation));
     assert_eq!(
         decide(&mut service, &ports, &clock, project(), "dec_2"),
         Err(DomainError::DecisionPendingReconciliation)
@@ -483,8 +481,8 @@ fn an_unconfirmed_reply_quarantines_the_request_until_the_same_decision_settles(
     ports.heal();
     let receipt = decide(&mut service, &ports, &clock, project(), "dec_1").unwrap().unwrap();
     assert_eq!(receipt.decision_id, decision("dec_1"));
-    assert!(service.snapshot().awaiting.is_empty() && service.snapshot().pending.is_empty());
-    assert_eq!(&ports.calls()[calls..], ["once:per_1", "settled:per_1"]);
+    assert!(service.snapshot().changes.is_empty() && service.snapshot().pending.is_empty());
+    assert_eq!(&ports.calls()[calls..], ["once:per_1", "cleared:per_1"]);
     assert_eq!(engine_calls(&ports).iter().filter(|call| call.starts_with("persist:")).count(), 1);
     // Further replays return the receipt without any port call.
     let after = ports.calls().len();
@@ -496,12 +494,13 @@ fn an_unconfirmed_reply_quarantines_the_request_until_the_same_decision_settles(
 fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request() {
     let (ports, clock) = (Recorder::with(Fault::RejectAmbiguous), clock());
     let mut service = shown(&ports, &clock);
-    let reject = || Command::Reject { request: request("per_1"), fence: fence(1) };
+    let reject = refusal;
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyUnconfirmed));
     // The rejection is recorded before the reply can reach the engine: a restart still refuses an approval.
     assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1"]);
-    let awaiting = service.snapshot().awaiting_rejections.get(&request("per_1")).cloned().unwrap();
-    assert_eq!(awaiting, AwaitingRejection { fingerprint: fingerprint(1), fence: fence(1) });
+    let awaiting = service.snapshot().unconfirmed(&request("per_1")).unwrap().decision.clone();
+    let made = Decision { id: decision("dec_no"), allows: None, fingerprint: fingerprint(1), fence: fence(1) };
+    assert_eq!(awaiting, made);
 
     // The rejection may already have reached the engine: no approval is accepted meanwhile,
     // whatever its scope, and nothing reaches a port.
@@ -517,7 +516,7 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
     ports.heal();
     service.handle(reject(), &ports, &clock).unwrap();
     assert_eq!(&ports.calls()[2..], ["reject:per_1", "cleared:per_1"]);
-    assert!(service.snapshot().awaiting_rejections.is_empty() && service.snapshot().pending.is_empty());
+    assert!(service.snapshot().changes.is_empty() && service.snapshot().pending.is_empty());
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::UnknownRequest));
     assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_1"), Err(DomainError::UnknownRequest));
     assert_eq!(engine_calls(&ports), ["reject:per_1", "reject:per_1"], "no approval ever reached the engine");
@@ -529,7 +528,7 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
     *ports.fault.lock().unwrap() = Fault::RejectDefinite;
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyRefused));
     assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1", "reject:per_1", "cleared:per_1"]);
-    assert!(service.snapshot().awaiting_rejections.is_empty());
+    assert!(service.snapshot().changes.is_empty());
     let (ports, clock) = (Recorder::default(), self::clock());
     let mut service = shown(&ports, &clock);
     service.handle(reject(), &ports, &clock).unwrap();
@@ -540,7 +539,7 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
     let mut service = shown(&ports, &clock);
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyUnconfirmed));
     service.handle(Command::FenceAdvanced(fence(2)), &ports, &clock).unwrap();
-    assert!(service.snapshot().awaiting_rejections.is_empty());
+    assert!(service.snapshot().changes.is_empty());
     assert_eq!(ports.calls().last().map(String::as_str), Some("cleared:per_1"));
 }
 
@@ -553,7 +552,7 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
         let mut service = shown(&ports, &clock);
         let answered = match scope.clone() {
             Some(scope) => decide(&mut service, &ports, &clock, scope, "dec_1"),
-            None => service.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &ports, &clock),
+            None => service.handle(refusal(), &ports, &clock),
         };
         assert_eq!(answered, Err(DomainError::UnknownRequest), "{scope:?}");
         assert_eq!(service.snapshot(), &Snapshot::default(), "{scope:?}: nothing of it is left");
@@ -574,11 +573,9 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
         assert!(!service.settle_ended(&ports, &NoFolders), "it is in doubt: neither kept nor taken back");
         assert!(service.is_in_doubt(&request("per_1")) && ports.remembers(&project()));
         service.looked_up(&request("per_1"), was_taken);
-        assert_eq!(
-            (service.snapshot().has_leftovers(), service.settle_ended(&ports, &NoFolders)),
-            (!was_taken, !was_taken)
-        );
-        assert_eq!(ports.remembers(&project()), was_taken);
+        assert!(service.snapshot().has_leftovers(), "the disk has not heard it");
+        assert_eq!(service.settle_ended(&ports, &NoFolders), !was_taken);
+        assert_eq!((ports.remembers(&project()), ports.journal.lock().unwrap().len()), (was_taken, 0));
         assert_eq!(service.snapshot(), &Snapshot::default());
     }
 }
@@ -606,23 +603,49 @@ fn a_card_whose_rule_still_stands_goes_only_when_that_is_taken_back() {
 fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_until_it_settled() {
     const PENDING: Result<Option<DecisionId>, DomainError> = Err(DomainError::DecisionPendingReconciliation);
     let answers = [Some(ApprovalScope::Once), Some(project()), None];
-    let earlier =
-        |allows: &Option<ApprovalScope>| UnresolvedDecision { decision_id: decision("dec_0"), allows: allows.clone() };
-    let repeats =
-        |service: &PermissionsService, answer: &Option<ApprovalScope>, earlier: Option<UnresolvedDecision>| {
-            service.repeats(&request("per_1"), answer.as_ref(), earlier.as_ref())
-        };
+    let repeats = |service: &PermissionsService, answer: &Option<ApprovalScope>| {
+        service.repeats(&request("per_1"), answer.as_ref())
+    };
     let same = || Ok(Some(decision("dec_0")));
+    let clock = clock();
 
-    // An earlier run recorded one, or none did.
-    let (ports, clock) = (Recorder::default(), clock());
-    let service = shown(&ports, &clock);
+    // An earlier run recorded one, or none did, and the engine asks it again. What was to stand for good is taken back in
+    // any case, so that it can be answered anew.
     for made in &answers {
+        let ports = Recorder::default();
+        let earlier =
+            Decision { id: decision("dec_0"), allows: made.clone(), fingerprint: fingerprint(1), fence: fence(1) };
+        let left = UnconfirmedDecision { decision: earlier, written: PolicyWriteDelta::default() };
+        *ports.journal.lock().unwrap() = [(request("per_1"), left)].into();
+        let mut service = PermissionsService::resume(fence(1), &ports);
+        let asked = Command::Asked {
+            request: request("per_1"),
+            fingerprint: fingerprint(1),
+            fence: fence(1),
+            kind: RequestKind::Generic,
+        };
+        service.handle(asked, &ports, &clock).unwrap();
         for answer in &answers {
-            let expected = if answer == made { same() } else { PENDING };
-            assert_eq!(repeats(&service, answer, Some(earlier(made))), expected, "{made:?}, then {answer:?}");
+            let expected = match made {
+                _ if answer == made => same(),
+                Some(allowed) if is_persistent(allowed) => Ok(None),
+                // The decision itself says so, below.
+                Some(_) if answer.is_some() => same(),
+                _ => PENDING,
+            };
+            assert_eq!(repeats(&service, answer), expected, "{made:?}, then {answer:?}");
         }
-        assert_eq!(repeats(&service, made, None), Ok(None), "{made:?} is a decision of its own");
+        assert_eq!(repeats(&shown(&ports, &clock), made), Ok(None), "{made:?} is a decision of its own");
+        match made {
+            Some(allowed) if is_persistent(allowed) => {
+                decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_1").unwrap();
+            }
+            Some(_) => {
+                let wider = decide(&mut service, &ports, &clock, project(), "dec_0");
+                assert_eq!(wider, Err(DomainError::DecisionPendingReconciliation));
+            }
+            None => {}
+        }
     }
 
     // The rule was saved and could not be taken back before the engine was told.
@@ -630,7 +653,7 @@ fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_unti
     let mut service = shown(&ports, &clock);
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_0"), Err(DomainError::SaveFailed));
     for (answer, expected) in answers.iter().zip([Ok(None), same(), Ok(None)]) {
-        assert_eq!(repeats(&service, answer, Some(earlier(&Some(project())))), expected, "{answer:?}");
+        assert_eq!(repeats(&service, answer), expected, "{answer:?}");
     }
 
     // The engine may have it. What the user presses now is told so by the decision itself, a refusal at once.
@@ -638,7 +661,7 @@ fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_unti
     let mut service = shown(&ports, &clock);
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_0"), Err(DomainError::ReplyUnconfirmed));
     for (answer, expected) in answers.iter().zip([same(), same(), PENDING]) {
-        assert_eq!(repeats(&service, answer, Some(earlier(&Some(project())))), expected, "{answer:?}");
+        assert_eq!(repeats(&service, answer), expected, "{answer:?}");
     }
     let once = decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_0");
     assert_eq!(once, Err(DomainError::DecisionPendingReconciliation));
@@ -650,8 +673,7 @@ fn a_withdrawn_request_can_no_longer_be_decided_and_nothing_is_replied() {
     let mut service = shown(&ports, &clock);
     service.withdraw(&request("per_1"), None);
     assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::UnknownRequest));
-    let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
-    assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::UnknownRequest));
+    assert_eq!(service.handle(refusal(), &ports, &clock), Err(DomainError::UnknownRequest));
     assert!(ports.calls().is_empty(), "neither a rule nor a reply: {:?}", ports.calls());
 }
 
@@ -661,7 +683,7 @@ fn a_new_identity_clears_awaiting_decisions() {
     let mut service = shown(&ports, &clock);
     assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_1"), Err(DomainError::ReplyUnconfirmed));
     service.handle(Command::FenceAdvanced(fence(2)), &ports, &clock).unwrap();
-    assert!(service.snapshot().awaiting.is_empty());
+    assert!(service.snapshot().changes.is_empty());
     assert_eq!(ports.calls().last().map(String::as_str), Some("cleared:per_1"));
 }
 
@@ -671,8 +693,7 @@ fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses
     let (ports, clock) = (Recorder::default(), clock());
     let mut service = shown(&ports, &clock);
     let receipt = decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_w1").unwrap().unwrap();
-    let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
-    assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::UnknownRequest));
+    assert_eq!(service.handle(refusal(), &ports, &clock), Err(DomainError::UnknownRequest));
     assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_w2"), Err(DomainError::UnknownRequest));
     assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_w1"), Ok(Some(receipt.clone())));
     assert_eq!(engine_calls(&ports), ["once:per_1"], "one reply for the request");
@@ -680,7 +701,7 @@ fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses
     // The reverse order: the rejection wins and the late approval is refused.
     let (ports_b, clock_b) = (Recorder::default(), self::clock());
     let mut other = shown(&ports_b, &clock_b);
-    other.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &ports_b, &clock_b).unwrap();
+    other.handle(refusal(), &ports_b, &clock_b).unwrap();
     assert_eq!(decide(&mut other, &ports_b, &clock_b, ApprovalScope::Once, "dec_w1"), Err(DomainError::UnknownRequest));
     assert_eq!(engine_calls(&ports_b), ["reject:per_1"]);
 
@@ -737,11 +758,11 @@ fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses
     assert_eq!(pending.handle(crossing, &ports_c, &clock_c), Err(DomainError::DecisionReused));
 }
 
-/// Item 11: a rejection must record `RejectionAwaitingReconciliation` before calling `reply_reject`,
+/// Item 11: a rejection must be on record before calling `reply_reject`,
 /// clear on confirmed/definite outcome, and abort before calling `reply_reject` if the journal write fails.
 #[test]
 fn reject_records_decision_state_before_calling_reply_reject_and_blocks_on_journal_failure() {
-    let reject = || Command::Reject { request: request("per_1"), fence: fence(1) };
+    let reject = refusal;
 
     let (ports, clock) = (Recorder::default(), self::clock());
     let mut service = shown(&ports, &clock);

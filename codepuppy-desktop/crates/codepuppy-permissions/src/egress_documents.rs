@@ -156,14 +156,21 @@ impl EgressSitesDocument {
         self.sites.push(EgressGrantRecord { site, at });
     }
 
-    /// Remembers `site` unless it is, and says which entry an answer that allows it needs.
-    pub fn remember_added(&mut self, site: EgressSite, at: SavedAt) -> Needed<EgressGrantRecord> {
-        if let Some(there) = self.sites.iter().find(|record| record.site == site) {
-            return Needed { found: vec![there.clone()], ..Needed::default() };
+    /// Which entry an answer needs that allows `site`: the one there is, or one made `at` that time.
+    pub fn needs(&self, site: EgressSite, at: SavedAt) -> Needed<EgressGrantRecord> {
+        match self.sites.iter().find(|record| record.site == site) {
+            Some(there) => Needed { found: vec![there.clone()], ..Needed::default() },
+            None => Needed { added: vec![EgressGrantRecord { site, at }], ..Needed::default() },
         }
-        let added = EgressGrantRecord { site, at };
-        self.sites.push(added.clone());
-        Needed { added: vec![added], ..Needed::default() }
+    }
+
+    /// Adds what of `needed` was not there, unless its site came since.
+    pub fn add(&mut self, needed: &Needed<EgressGrantRecord>) {
+        for record in &needed.added {
+            if !self.sites.iter().any(|there| there.site == record.site) {
+                self.sites.push(record.clone());
+            }
+        }
     }
 
     /// Takes back what of `added` still stands as it was added.

@@ -2095,9 +2095,8 @@ impl ExtensionsHost {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
-        let options = entered.options.into_iter().map(|(option, value)| (option, value.to_string())).collect();
-        let config = PackageConfig { options, secrets: entered.secrets };
-        self.db(at)?.save_package_config(key, &config, at)?;
+        let (options, secrets) = entered.saved_over(&package.options);
+        self.db(at)?.save_package_config(key, &PackageConfig { options, secrets }, at)?;
         self.settle(at)
     }
 

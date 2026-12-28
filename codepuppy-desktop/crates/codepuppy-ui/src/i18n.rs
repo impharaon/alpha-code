@@ -2895,6 +2895,14 @@ messages! {
     StepCloudDecide = "step.cloud.decide" { zh: "云端判断", en: "Ask cloud to decide" }
     StepCloudAccount = "step.cloud.account" { zh: "查看云端账户", en: "Check cloud account" }
     StepCloudImage = "step.cloud.image" { zh: "云端生成图片", en: "Generate image in cloud" }
+    StepVideoPreparing = "step.video.preparing" { zh: "正在准备视频组件", en: "Preparing video components" }
+    StepVideoDecoding = "step.video.decoding" { zh: "正在读取音视频", en: "Decoding media" }
+    StepVideoTranscribing = "step.video.transcribing" { zh: "正在转写", en: "Transcribing" }
+    StepVideoDiarizing = "step.video.diarizing" { zh: "正在区分说话人", en: "Identifying speakers" }
+    StepVideoFrames = "step.video.frames" { zh: "正在取画面", en: "Extracting frames" }
+    StepVideoExporting = "step.video.exporting" { zh: "正在导出", en: "Exporting" }
+    StepVideoUploading = "step.video.uploading" { zh: "正在上传", en: "Uploading" }
+    StepVideoUnderstanding = "step.video.understanding" { zh: "正在理解视频", en: "Understanding video" }
     StepCloudVideo = "step.cloud.video" { zh: "云端理解视频", en: "Understand video in cloud" }
     StepCloudScheduleCreate = "step.cloud.schedule.create" { zh: "创建云端定时任务", en: "Create cloud schedule" }
     StepCloudScheduleList = "step.cloud.schedule.list" { zh: "查看云端定时任务", en: "List cloud schedules" }

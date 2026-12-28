@@ -32,6 +32,7 @@ use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::EngineControl;
+use codepuppy_session::tool_display::{OwnTools, TrustedBindingSet};
 use codepuppy_ui::components::{
     Component, TurnStep, TurnStepState, menu_item_key, offer_row_key, palette_row_key, queued_menu_key,
 };
@@ -2654,6 +2655,51 @@ fn a_subagent_card_shows_its_model_payer_and_instead_of() {
         !same.contains("Billed by Code Puppy") && !same.contains("Your own key"),
         "same-model subagent without insteadOf must not repeat chat model/payer: {same:?}"
     );
+    quit(host, vec![rt]);
+}
+
+/// A long video takes minutes: its step says that it is uploaded and how large it is, and then that it is looked at.
+#[test]
+fn the_step_of_a_video_says_what_it_is_at() {
+    let world = World::new("chat-video-progress");
+    let host = world.start();
+    let of_the_cloud = [String::from("cloud_video_understand")].into();
+    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "what is said in talk.mp4");
+    let tell = |kind: &str, more: Value| {
+        let mut data = json!({ "sessionID": session, "assistantMessageID": "msg_v", "id": "call_v" });
+        data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        world.engine.state().publish(kind, &data, &session);
+    };
+    tell("session.step.started", json!({}));
+    tell("session.tool.input.started", json!({ "name": "cloud_video_understand" }));
+    tell("session.tool.called", json!({ "input": { "question": "what is said" } }));
+    let display = json!({
+        "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": "cloud_video_understand" },
+        "technicalId": "cloud_video_understand",
+        "authority": {
+            "kind": "codepuppy-cloud", "bindingId": "native:codepuppy-cloud",
+            "evidenceDigest": format!("sha256:{}", "ab".repeat(32)),
+        },
+        "location": { "kind": "local" },
+    });
+    tell("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": display } }));
+    let is_at = |progress: Value| {
+        tell("session.tool.progress", json!({ "metadata": { "codepuppy.video.progress": progress } }));
+    };
+    let reads = |rt: &Runtime<WindowShell>, words: &str| {
+        let key = rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":steps"));
+        key.and_then(|key| label_of(rt, &key)).is_some_and(|label| label.contains(words))
+    };
+    is_at(json!({ "phase": "uploading", "completed": 0, "total": 3_670_016, "unit": "bytes" }));
+    until(&mut rt, "the upload", |rt| reads(rt, "Uploading") && reads(rt, "0 B / 3.5 MB"));
+    is_at(json!({ "phase": "understanding", "completed": 0, "total": 1, "unit": "items" }));
+    until(&mut rt, "the look at it", |rt| reads(rt, "Understanding video") && !reads(rt, "3.5 MB"));
+    let text = json!([{ "type": "text", "text": "a talk" }]);
+    tell("session.tool.success", json!({ "metadata": { "codepuppyDisplay": display }, "content": text }));
+    until(&mut rt, "its end", |rt| !reads(rt, "Understanding video"));
     quit(host, vec![rt]);
 }
 

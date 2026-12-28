@@ -64,6 +64,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         purpose: None,
         error: None,
         work_model: None,
+        progress: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -1995,6 +1996,33 @@ fn subagent_step_shows_work_model_payer_and_instead_of_without_collapsing_distin
     let second = label(&rt, "conversation/item-call_2");
     assert!(first.contains("Claude Sonnet 4 · 自带密钥"), "{first:?}");
     assert!(second.contains("DeepSeek V4 Flash · 平台计费 · 未用 Claude Opus 4"), "{second:?}");
+}
+
+/// A call that tells how far it is says so on its line and over the steps, in the place of what it does. Another tool of
+/// ours without words of its own does as well.
+#[test]
+fn a_step_says_how_far_it_is_with_a_video() {
+    let at = |name: &str, source: ToolSourceView, does: Message, amount: &str| ToolCardView {
+        progress: Some(Box::new(StepProgress { does, amount: text(amount) })),
+        ..card(name, source, Some("里面说了什么"), ToolStatusView::Running)
+    };
+    let shown = |call: ToolCardView| {
+        let rows = vec![asked("msg_1", "看看这个视频"), row("call_1", TimelineItemView::ToolCard(call))];
+        let props = ViewProps { execution: ExecutionView::Running, ..chat(rows) };
+        assert_eq!(view(&props).validate(), Ok(()));
+        let mut rt = runtime(&props);
+        let now = label(&rt, "conversation/turn-msg_1:steps");
+        press(&mut rt, "conversation/turn-msg_1:steps");
+        (now, label(&rt, "conversation/item-call_1"))
+    };
+    let (now, step) =
+        shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUploading, "0 B / 3.5 MB"));
+    assert!(now.contains("正在上传") && now.contains("0 B / 3.5 MB"), "{now:?}");
+    assert!(step.contains("正在上传") && step.contains("0 B / 3.5 MB") && !step.contains("里面说了什么"), "{step:?}");
+    let (now, step) = shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUnderstanding, ""));
+    assert!(now.contains("正在理解视频") && step.contains("正在理解视频"), "{now:?} {step:?}");
+    let (now, step) = shown(at("transcript", ToolSourceView::Bundled, Message::StepVideoTranscribing, "01:05 / 10:00"));
+    assert!(now.contains("正在转写") && step.contains("01:05 / 10:00"), "{now:?} {step:?}");
 }
 
 #[test]

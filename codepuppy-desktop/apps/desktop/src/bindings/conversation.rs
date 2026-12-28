@@ -28,7 +28,8 @@ use codepuppy_session::timeline::{
     ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
 };
 use codepuppy_session::tool_display::{
-    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
+    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, VideoPhase, VideoProgress, VideoUnit,
+    sanitize,
 };
 use codepuppy_session::{
     AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MadePicture, MovingChat, OnItsWay,
@@ -42,9 +43,9 @@ use feature_conversation::{
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
     ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    PictureView, ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView,
-    TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView,
-    TurnView, ViewProps, WaitsFor,
+    PictureView, ProviderView, QueuedPromptView, SendingView, StepProgress, SubagentModelView, SubmissionState,
+    TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView,
+    ToolStatusView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -321,6 +322,32 @@ const fn time(span: Span) -> TimeView {
     TimeView { began: span.began, took: span.millis() }
 }
 
+/// How far a call is with a video.
+fn video_progress(video: &VideoProgress) -> StepProgress {
+    let does = match video.phase {
+        VideoPhase::Preparing => Message::StepVideoPreparing,
+        VideoPhase::Decoding => Message::StepVideoDecoding,
+        VideoPhase::Transcribing => Message::StepVideoTranscribing,
+        VideoPhase::Diarizing => Message::StepVideoDiarizing,
+        VideoPhase::Frames => Message::StepVideoFrames,
+        VideoPhase::Exporting => Message::StepVideoExporting,
+        VideoPhase::Uploading => Message::StepVideoUploading,
+        VideoPhase::Understanding => Message::StepVideoUnderstanding,
+    };
+    let count = |count: u64| match video.unit {
+        VideoUnit::Bytes => super::dialog::size_text(count),
+        VideoUnit::Millis => super::automation::clock_text(i64::try_from(count).unwrap_or(i64::MAX)),
+        VideoUnit::Items => count.to_string(),
+    };
+    let amount = match (video.unit, video.total) {
+        // One thing that is not done yet is nothing to count.
+        (VideoUnit::Items, Some(1)) => String::new(),
+        (_, Some(total)) => format!("{} / {}", count(video.done), count(total)),
+        (_, None) => count(video.done),
+    };
+    StepProgress { does, amount }
+}
+
 fn tool_card(
     id: &PartId,
     tool: &ToolDisplaySnapshotV1,
@@ -353,6 +380,7 @@ fn tool_card(
         purpose: tool.facts.purpose.clone(),
         error: tool.facts.error.clone(),
         work_model,
+        progress: tool.facts.video.as_deref().map(|video| Box::new(video_progress(video))),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,

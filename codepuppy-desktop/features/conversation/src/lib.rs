@@ -269,6 +269,14 @@ pub struct SubagentModelView {
     pub instead_of: Option<String>,
 }
 
+/// What a call that goes on is at, and how far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepProgress {
+    pub does: Message,
+    /// `3.5 MB / 12 MB`; empty when there is nothing to count.
+    pub amount: String,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -286,6 +294,8 @@ pub struct ToolCardView {
     pub work_model: Option<Box<SubagentModelView>>,
     /// The picture it has the cloud make.
     pub picture: Option<Box<PictureView>>,
+    /// How far it is, for one that tells it.
+    pub progress: Option<Box<StepProgress>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,

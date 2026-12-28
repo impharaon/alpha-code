@@ -762,7 +762,7 @@ impl Shown<'_> {
 }
 
 /// `02:14`, or `1:02:14` from an hour on.
-fn clock_text(millis: i64) -> String {
+pub(super) fn clock_text(millis: i64) -> String {
     let seconds = (millis.max(0) + 500) / 1000;
     let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
     if hours > 0 { format!("{hours}:{minutes:02}:{rest:02}") } else { format!("{minutes:02}:{rest:02}") }

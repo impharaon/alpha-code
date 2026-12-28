@@ -13,11 +13,12 @@
 //!   records `(pid, birth_stamp, ppid, pgid)` descent whenever the bridge reports a child start or
 //!   exit and on every tree check. On macOS `PROC_PIDUNIQIDENTIFIERINFO` excludes any process
 //!   forked directly by `launchd` (`p_puniqueid == 1`, such as apps opened via `open --env`), while
-//!   children left behind by an exited launcher (`ppid == 1`, `p_puniqueid != 1`) stay ours. What can still escape on Unix without a subreaper/cgroup is an
-//!   intermediate native launcher that strips its environment (`env -i` — or on macOS spawns an
-//!   Apple SIP platform binary whose `KERN_PROCARGS2` environment XNU redacts), creates a new
-//!   process group, and exits before any observation: such a process leaves no kernel provenance
-//!   and is never guessed.
+//!   children left behind by an exited launcher (`ppid == 1`, `p_puniqueid != 1`) stay ours. macOS also keeps
+//!   on record who started a process (`p_orig_ppidversion`), so one that was started right before its parent
+//!   died is found although nobody had looked. What can still escape on Unix without a subreaper/cgroup is
+//!   what an intermediate native launcher started that strips its environment (`env -i` — or on macOS spawns
+//!   an Apple SIP platform binary whose `KERN_PROCARGS2` environment XNU redacts), creates a new process
+//!   group, and exits before any observation: nothing ties such a process to the tree, and it is never guessed.
 //!
 //! [`ManagedChild::stop`] closes stdin, asks every group of the tree to terminate first, begins
 //! each group's grace countdown only after its terminate request has been sent, and forces any
@@ -321,6 +322,9 @@ struct UnixDescent {
     members: BTreeMap<u32, unix_sys::UnixProcess>,
     /// Process groups created by a proven member (`pgid == member.pid`), with the creator's stamp.
     groups: BTreeMap<u32, ProcessStamp>,
+    /// The versions of everything that was ever proven to belong to this tree. What one of them started names it for good,
+    /// so it is found even if nobody looked while that one was there.
+    versions: BTreeMap<u32, ProcessStamp>,
 }
 
 #[cfg(unix)]
@@ -334,6 +338,7 @@ impl UnixDescent {
             mark_entry,
             members: BTreeMap::new(),
             groups: BTreeMap::new(),
+            versions: BTreeMap::new(),
         };
         if let Some(info) = unix_sys::process_of(leader_pid) {
             descent.is_led_by(info);
@@ -344,10 +349,24 @@ impl UnixDescent {
     fn is_led_by(&mut self, leader: unix_sys::UnixProcess) {
         self.leader_stamp = Some(leader.stamp);
         self.leader_started_key = leader.started_key;
-        self.members.insert(leader.pid, leader);
-        if leader.pgid == leader.pid && leader.pgid > 1 {
-            self.groups.insert(leader.pgid, leader.stamp);
+        self.has(leader, leader.pgid > 1);
+    }
+
+    /// `row` belongs to the tree, with its group if it leads one and that `may_be_ours`.
+    fn has(&mut self, row: unix_sys::UnixProcess, may_be_ours: bool) {
+        self.members.insert(row.pid, row);
+        self.versions.extend(row.version.map(|version| (version, row.stamp)));
+        if row.pgid == row.pid && may_be_ours {
+            self.groups.insert(row.pgid, row.stamp);
         }
+    }
+
+    /// Whether `row` was started by one of the tree, in its group, or by one that has gone since.
+    fn has_started(&self, row: &unix_sys::UnixProcess, may_be_ours: bool) -> bool {
+        let is_after = |origin: &ProcessStamp| row.stamp.not_before(*origin);
+        self.members.get(&row.ppid).is_some_and(|parent| is_after(&parent.stamp))
+            || (may_be_ours && self.groups.get(&row.pgid).is_some_and(is_after))
+            || row.started_by.and_then(|by| self.versions.get(&by)).is_some_and(is_after)
     }
 
     fn from_recorded(leader_pid: u32, stamp: ProcessStamp) -> Self {
@@ -362,6 +381,7 @@ impl UnixDescent {
             mark_entry: None,
             members: BTreeMap::new(),
             groups,
+            versions: BTreeMap::new(),
         }
     }
 
@@ -420,12 +440,13 @@ impl UnixDescent {
             && let Some(&live_leader) = by_pid.get(&self.leader_pid)
             && live_leader.stamp.matches(ls)
         {
-            self.members.insert(live_leader.pid, live_leader);
-            if live_leader.pgid == live_leader.pid && !forbidden_pgid(live_leader.pgid) {
-                self.groups.insert(live_leader.pgid, live_leader.stamp);
-            }
+            self.has(live_leader, !forbidden_pgid(live_leader.pgid));
         }
+        // One that has begun another program since is still the same one, with another version.
+        let begun = rows.iter().filter(|row| self.members.contains_key(&row.pid));
+        self.versions.extend(begun.filter_map(|row| Some((row.version?, row.stamp))));
 
+        let mut marked = Vec::new();
         if let Some(mark_entry) = &self.mark_entry {
             for &row in &rows {
                 if row.pid <= 1 || row.pid == host_pid || row.is_born_of_system || self.members.contains_key(&row.pid) {
@@ -438,12 +459,13 @@ impl UnixDescent {
                     continue;
                 }
                 if has_mark(row.pid, mark_entry) {
-                    self.members.insert(row.pid, row);
-                    if row.pgid == row.pid && !forbidden_pgid(row.pgid) {
-                        self.groups.insert(row.pgid, row.stamp);
-                    }
+                    marked.push(row);
                 }
             }
+        }
+
+        for row in marked {
+            self.has(row, !forbidden_pgid(row.pgid));
         }
 
         loop {
@@ -452,14 +474,9 @@ impl UnixDescent {
                 if row.pid <= 1 || row.pid == host_pid || row.is_born_of_system || self.members.contains_key(&row.pid) {
                     continue;
                 }
-                let by_parent = self.members.get(&row.ppid).is_some_and(|parent| row.stamp.not_before(parent.stamp));
-                let by_group = !forbidden_pgid(row.pgid)
-                    && self.groups.get(&row.pgid).is_some_and(|creator| row.stamp.not_before(*creator));
-                if by_parent || by_group {
-                    self.members.insert(row.pid, row);
-                    if row.pgid == row.pid && !forbidden_pgid(row.pgid) {
-                        self.groups.insert(row.pgid, row.stamp);
-                    }
+                let may_be_ours = !forbidden_pgid(row.pgid);
+                if self.has_started(&row, may_be_ours) {
+                    self.has(row, may_be_ours);
                 }
             }
             if (self.members.len(), self.groups.len()) == before {
@@ -541,6 +558,8 @@ impl ProcessGroupTracker {
             stamp,
             started_key: start_us / 1_000_000,
             is_born_of_system: false,
+            version: None,
+            started_by: None,
         };
         descent.members.insert(pid, synthetic);
         descent.groups.insert(pid, stamp);

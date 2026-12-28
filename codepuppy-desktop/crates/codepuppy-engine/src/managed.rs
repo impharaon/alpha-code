@@ -46,6 +46,7 @@ mod link;
 mod tool_policy;
 
 pub use self::environment::{OutsideVariables, outside_variables};
+pub(crate) use self::link::PipeTo;
 pub use self::link::{
     EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, ReplyWritten, RevisionDelivery,
     SidecarCall, SidecarReply, StreamEnded, UnattendedDelivery,
@@ -366,6 +367,7 @@ impl Running {
             return Err(StartError::OtherAddress);
         }
         let connection = self.connections.open(spec)?;
+        connection.is_asked_over(self.link.pipe());
         let connected = (|| {
             let info = connection.handshake()?;
             connection.look_for_left_work(self.clock.now_utc());

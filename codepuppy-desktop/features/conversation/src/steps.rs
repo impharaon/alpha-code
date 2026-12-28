@@ -302,7 +302,7 @@ fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
 }
 
 /// What a connector goes on with, keyed `key`: how it stands, what there is to know and, until it is over, what ends
-/// it by a press of `cancel`.
+/// it by a press of `cancel`. What is not over stands away from its call and names the tool.
 fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog: &I18nCatalog) -> Node {
     let state = match (task.state, task.percent) {
         (TaskStateView::Working, Some(percent)) => catalog.filled(Message::ConnectorTaskProgress, &percent.to_string()),
@@ -319,11 +319,12 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
             })
             .to_owned(),
     };
-    let words = [Some(state), task.detail.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let is_over = task.state.is_over();
+    let of = (!is_over).then(|| task.tool.clone());
+    let words = [of, Some(state), task.detail.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let line = |name: &str, words: &str| {
         Text::new(format!("{key}:{name}"), words.to_owned()).size(TextSize::Small).secondary()
     };
-    let is_over = task.state.is_over();
     let head: Node = match task.percent {
         None if !is_over => Loader::new(format!("{key}:words"), words.clone()).into(),
         _ => line("words", &words).into(),
@@ -347,11 +348,17 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
     Stack::column(key.to_owned()).gap(4).children(parts.collect()).into()
 }
 
-/// What stands under the line of a call: the tasks it goes on with, and what opens the views of connectors.
-fn under((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<Node> {
+/// The tasks of a call that are over, or those that are not.
+fn tasks((row, card): Call<'_>, are_over: bool, catalog: &I18nCatalog) -> impl Iterator<Item = Node> {
     let (key, mark) = (item_key(&row.part), mark(&row.part));
-    let tasks = card.tasks.iter().enumerate();
-    let tasks = tasks.map(|(at, task)| task_card(&format!("{key}:task-{at}"), task, (TASKS, mark + at), catalog));
+    let tasks = card.tasks.iter().enumerate().filter(move |(_, task)| task.state.is_over() == are_over);
+    tasks.map(move |(at, task)| task_card(&format!("{key}:task-{at}"), task, (TASKS, mark + at), catalog))
+}
+
+/// What stands under the line of a call: what came of the tasks it went on with, and what opens the views of connectors.
+fn under(one: Call<'_>, catalog: &I18nCatalog) -> Vec<Node> {
+    let (row, card) = one;
+    let (key, mark) = (item_key(&row.part), mark(&row.part));
     let views = card.connector_calls.iter().enumerate().filter(|(_, call)| call.view.is_some());
     let is_alone = views.clone().count() == 1;
     let views = views.map(|(at, call)| {
@@ -359,7 +366,7 @@ fn under((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<Node> {
         let words = if is_alone { words.to_owned() } else { format!("{words} · {}", call.tool) };
         Button::new(format!("{key}:view-{at}"), words).sm().press((VIEWS, mark + at)).into()
     });
-    tasks.chain(views).collect()
+    tasks(one, true, catalog).chain(views).collect()
 }
 
 /// How long the longest of `calls` took, if that is worth a word.
@@ -518,13 +525,13 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
     }
 }
 
-/// The line over the steps `rows` with the steps behind it, keyed `key`; `None` when a turn that is over took
-/// none.
-pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Option<Node> {
+/// The line over the steps `rows` with the steps behind it, keyed `key`, and what still goes on in the background after
+/// them, which nobody has to open anything for. Nothing when a turn that is over took none.
+pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Vec<Node> {
     let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time, .. } = course;
     let steps = together(rows);
     if steps.is_empty() && !goes_on {
-        return None;
+        return Vec::new();
     }
     let cards = rows.iter().filter_map(|row| match &row.item {
         TimelineItemView::ToolCard(card) => Some(card),
@@ -578,7 +585,11 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
             waiting(line, Message::ConversationWaitsAnswer, Message::ConversationWaitsAnswerHint, catalog)
         }
     };
-    Some(line.into())
+    let calls = rows.iter().filter_map(|row| match &row.item {
+        TimelineItemView::ToolCard(card) => Some((*row, card)),
+        _ => None,
+    });
+    [line.into()].into_iter().chain(calls.flat_map(|one| tasks(one, false, catalog))).collect()
 }
 
 fn waiting(line: TurnSteps, words: Message, hint: Message, catalog: &I18nCatalog) -> TurnSteps {

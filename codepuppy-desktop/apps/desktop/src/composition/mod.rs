@@ -56,6 +56,7 @@ use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountG
 pub mod account_link;
 pub mod chats;
 mod computer;
+mod connector_apps;
 pub mod connectors;
 mod containers;
 mod documents;

@@ -29,7 +29,7 @@ use feature_workspace::{
     ReviewShown, TextLaid, WorkspaceTab,
 };
 
-use super::connector_apps::ConnectorAppsPort;
+use super::connector_apps::{ConnectorAppsPort, has_view};
 use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
@@ -175,6 +175,8 @@ pub(crate) struct WorkspacePart {
     review: review::ReviewPart,
     /// It was brought into the default folder by itself and has been in none since.
     was_begun: bool,
+    /// The views of connectors that open by themselves.
+    new_views: codepuppy_preview::NewViews,
 }
 
 impl WindowPart for WorkspacePart {
@@ -1216,6 +1218,9 @@ impl HostCore {
         {
             *laid = TextLaid::Page(page.clone());
         }
+        if let Some(view) = self.connector_view(window) {
+            workspace_binding::show_connector_view(&mut props.preview, &view);
+        }
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);
@@ -1300,9 +1305,7 @@ impl HostCore {
         let is_covered = self.windows.get(&window).is_none_or(|state| state.parts.workspace().is_covered);
         let is_on_page = is_there && !is_covered;
         let file = self.file_shown_in(window).filter(|_| is_on_page);
-        let is_edited =
-            file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
-        let shown = is_on_page && !is_edited;
+        let shown = is_on_page && !file.is_some_and(|file| self.is_edited(window, &file));
         let previews = &self.workspace.previews.service;
         if previews.shows_region(window) != shown && previews.pane(window).is_some() {
             self.preview(codepuppy_preview::Command::ShowRegion { window, shown }).ok();
@@ -1315,6 +1318,38 @@ impl HostCore {
         {
             self.preview(codepuppy_preview::Command::PlaceNative { window, mode, bounds }).ok();
         }
+    }
+
+    fn is_edited(&self, window: WindowId, file: &DraftKey) -> bool {
+        self.workspace.service.with_work(window, |work| work.drafts.contains_key(file))
+    }
+
+    /// Whether the page beside the chat of `window` is on a file that is edited.
+    pub(super) fn is_edited_beside(&self, window: WindowId) -> bool {
+        let is_there = self.rail_page(window) == Some(WorkspaceTab::Preview);
+        self.file_shown_in(window).filter(|_| is_there).is_some_and(|file| self.is_edited(window, &file))
+    }
+
+    /// The views of connectors that open by themselves in `window`.
+    pub(super) fn with_new_views<T>(
+        &mut self,
+        window: WindowId,
+        act: impl FnOnce(&mut codepuppy_preview::NewViews) -> T,
+    ) -> Option<T> {
+        self.own::<WorkspaceScope>().window(window).map(|part| act(&mut part.new_views))
+    }
+
+    /// The view of a connector the preview of `window` is on, and the room it has there.
+    pub(super) fn connector_view_in(
+        &self,
+        window: WindowId,
+    ) -> Option<(McpAppViewId, Option<codepuppy_preview::NativeBounds>)> {
+        let pane = self.workspace.previews.service.pane(window)?;
+        let is_there = matches!(pane.status, codepuppy_preview::PreviewStatus::Ready(_));
+        let PreviewResourceRef::McpAppView { view_id } = &pane.current().filter(|_| is_there)?.resource else {
+            return None;
+        };
+        Some((view_id.clone(), pane.native.placement.map(|placed| placed.bounds)))
     }
 
     /// Brings the native view of every window to what its preview pane says now. A view that could not be
@@ -1769,6 +1804,7 @@ impl HostCore {
 
     /// Opens `resource` on the page of the rail that shows it, wherever the window is now.
     pub(super) fn show_preview(&mut self, window: WindowId, resource: PreviewResourceRef) -> Result<(), HostError> {
+        let resource = self.own_view(window, resource);
         self.preview(codepuppy_preview::Command::Open { window, resource })?;
         self.own::<WorkspaceScope>().view(window)?.tab = WorkspaceTab::Preview;
         self.follow_region(window);
@@ -1781,7 +1817,7 @@ impl HostCore {
     }
 
     /// Closes the file that is open; its tab goes with it.
-    fn close_preview(&mut self, window: WindowId) -> Result<(), HostError> {
+    pub(super) fn close_preview(&mut self, window: WindowId) -> Result<(), HostError> {
         let mut own = self.own::<WorkspaceScope>();
         // What was typed in it stays in its draft.
         own.type_for_page(window);
@@ -1983,6 +2019,11 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
         fence: &EpochFence,
     ) -> Result<codepuppy_preview::AuthorisedResource, codepuppy_preview::DomainError> {
         self.granted.authorise(resource, fence).or_else(|refused| {
+            if let PreviewResourceRef::McpAppView { view_id } = resource {
+                let plan = codepuppy_preview::ReadPlan::McpApp { view_id: view_id.clone() };
+                let granted = codepuppy_preview::AuthorisedResource { fence: fence.clone(), location: None, plan };
+                return has_view(self.session, view_id).then_some(granted).ok_or(refused);
+            }
             let markdown = || codepuppy_preview::ContentFacts {
                 claimed_media_type: Some(String::from("text/markdown")),
                 ..Default::default()
@@ -2206,6 +2247,7 @@ impl DesktopHost {
             // Its lane shows what became of it.
             WorkspaceAction::ActOnTerminal { lease, act } => return core.act_on_terminal(window, &lease, act),
             WorkspaceAction::ClosePreview => core.close_preview(window)?,
+            WorkspaceAction::KnowViewBlocked => core.know_view_blocked(window),
             WorkspaceAction::PreviewBack => {
                 core.preview(codepuppy_preview::Command::Back { window })?;
             }
@@ -2266,6 +2308,7 @@ mod tests {
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
     use super::*;
+    use crate::application::connector_apps::ShownView;
 
     /// Terminals that run nothing; `ends` is how each release goes and `left` what a shutdown leaves.
     struct Terminals {
@@ -5145,6 +5188,134 @@ mod tests {
         host.close_window(window);
         assert_eq!(host.follow_previews(&surfaces, binding), []);
         assert_eq!(carrier.close(last), Err(WebSurfaceError::AlreadyClosed));
+    }
+
+    /// The views the windows of a test are on. Nobody opens them.
+    #[derive(Default)]
+    struct AskedViews(Mutex<Vec<String>>);
+
+    impl ConnectorAppsPort for AskedViews {
+        fn wakes(&self, _: Box<dyn Fn() + Send + Sync>) {}
+        fn take_news(&self) -> bool {
+            false
+        }
+        fn told(&self, _: EngineGeneration, _: codepuppy_engine::connector_runtime::ConnectorNews) {}
+        fn tasks_of(&self, _: &SessionId) -> Vec<codepuppy_engine::connector_runtime::ConnectorTask> {
+            Vec::new()
+        }
+        fn end_task(&self, _: &str) {}
+        fn show_views(&self, shown: &[ShownView]) {
+            *self.0.lock().unwrap() = shown.iter().map(|shown| shown.view.as_str().to_owned()).collect();
+        }
+        fn view(&self, _: &McpAppViewId) -> Option<codepuppy_preview::ConnectorView> {
+            None
+        }
+        fn is_known_to_be_blocked(&self, _: &McpAppViewId) {}
+        fn open_again(&self, _: &McpAppViewId) {}
+    }
+
+    /// The view of a call that ended opens beside its chat by itself, once, and takes the place of nothing the user is
+    /// at: another page of the window and a file they edit there keep theirs, and it comes after them. It ends with its
+    /// chat, and a chat the user comes back to opens none.
+    #[test]
+    fn the_view_of_a_call_opens_once_when_there_is_room_for_it_and_ends_with_its_chat() {
+        use codepuppy_contracts::entities::{
+            CanonicalToolId, ConnectorCallRef, ConnectorViewRef, PartId, RiskClassification, ToolAuthority,
+            ToolLocation, ToolOrigin,
+        };
+        use codepuppy_session::timeline::{EventSeq, LiveEvent, MessageRole, PartPayload, Span, TimelineEvent};
+        use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
+
+        let folder = Folder::new("views", &[("notes.md", "one\n")]);
+        let asked = Arc::new(AskedViews::default());
+        let apps = Arc::clone(&asked);
+        let host = real_host(Some(&folder), |environment| {
+            environment.connector_apps = Some(apps);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let shell = host.open_window(Surface::Conversation);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
+        let chat = |id: &str| SessionId::new(id).unwrap();
+        host.open_chat_session(window, Some(chat("ses_1"))).unwrap();
+        draw(&mut rt);
+        let shown = || asked.0.lock().unwrap().clone();
+        let view_of = |call: &str| format!("{}|ses_1/{call}", window.get());
+
+        let (message_id, mut seq) = (MessageId::new("msg_1").unwrap(), 0);
+        let mut says = |event| {
+            seq += 1;
+            let generation = host.core.borrow().server.generation();
+            host.session_live_event(chat("ses_1"), LiveEvent { generation, seq: EventSeq::new(seq), event });
+        };
+        let message = message_id.clone();
+        says(TimelineEvent::MessageStarted { message_id: message, role: MessageRole::Assistant, turn_id: None });
+        let mut ends = |call: &str| {
+            let of_it = ConnectorCallRef {
+                call_id: call.to_owned(),
+                connector: String::from("standin"),
+                tool: String::from("chart"),
+                view: Some(ConnectorViewRef {
+                    server_key: String::from("key"),
+                    resource_uri: String::from("ui://stand-in/chart"),
+                }),
+            };
+            let now = Some(host.core.borrow().kernel.clock.now_utc());
+            let facts = CallFacts {
+                time: Span { began: now, ended: now },
+                connector_calls: vec![of_it],
+                ..CallFacts::default()
+            };
+            says(TimelineEvent::PartUpserted {
+                message_id: message_id.clone(),
+                part_id: PartId::new(format!("tool:{call}")).unwrap(),
+                part: PartPayload::ToolCall(ReportedToolCall {
+                    canonical_id: CanonicalToolId::new("mcp:standin:chart").unwrap(),
+                    origin: ToolOrigin::Mcp,
+                    claimed_authority: ToolAuthority::NotAsserted,
+                    location: ToolLocation::Local,
+                    risk: RiskClassification::Mid,
+                    status: ToolCallStatus::Completed,
+                    title: String::from("chart"),
+                    summary: String::new(),
+                    facts,
+                }),
+            });
+        };
+
+        host.set_surface(window, Surface::Settings);
+        ends("call_1");
+        draw(&mut rt);
+        assert_eq!(shown(), [] as [String; 0], "the user is on another page");
+        host.set_surface(window, Surface::Conversation);
+        draw(&mut rt);
+        assert_eq!(shown(), [view_of("call_1")]);
+        assert!(host.shows(window, Surface::Conversation) && host.shows(window, Surface::Workspace), "beside the chat");
+        host.workspace_action(window, WorkspaceAction::ClosePreview).unwrap();
+        draw(&mut rt);
+        assert_eq!(shown(), [] as [String; 0], "the user closed it");
+
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("notes.md") }).unwrap();
+        draw(&mut rt);
+        press_entry(&mut rt, feature_workspace::FILE_MENU_KEY, Message::WorkspaceFileEdit);
+        ends("call_2");
+        draw(&mut rt);
+        assert_eq!((shown(), props(&host, window).draft.is_some()), (Vec::new(), true), "the user edits there");
+        press(&mut rt, "workspace/file-discard");
+        draw(&mut rt);
+        assert_eq!(shown(), [view_of("call_2")]);
+
+        host.open_chat_session(window, Some(chat("ses_2"))).unwrap();
+        draw(&mut rt);
+        assert_eq!((shown(), page_state(&host, window)), (Vec::new(), PreviewPaneState::Empty));
+        host.open_chat_session(window, Some(chat("ses_1"))).unwrap();
+        draw(&mut rt);
+        assert_eq!(shown(), [] as [String; 0], "it is an old one now");
+        // What the user asks for is there.
+        let resource = PreviewResourceRef::McpAppView { view_id: McpAppViewId::new("ses_1/call_1").unwrap() };
+        host.open_preview(window, resource).unwrap();
+        draw(&mut rt);
+        assert_eq!(shown(), [view_of("call_1")]);
     }
 
     /// Views that show nothing. They lay out Word documents and say when a test wants them to.

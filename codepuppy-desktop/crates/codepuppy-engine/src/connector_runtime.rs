@@ -1,12 +1,17 @@
-//! What the engine's side of the connectors says beside the calls of the assistant (`McpLocationRuntime`,
-//! `packages/util/src/codepuppy-mcp-runtime.ts`): the tasks a call goes on with in the background, and the end of a
-//! connection. The engine keeps the tasks itself and takes them up again by their id after a restart; here is only
-//! what it told of them last.
+//! What the engine's side of the connectors says and does beside the calls of the assistant (`McpLocationRuntime`,
+//! `packages/util/src/codepuppy-mcp-runtime.ts`): the tasks a call goes on with in the background, the views a
+//! connector has for a result with what these ask for, and the end of a connection. The engine keeps the tasks itself
+//! and takes them up again by their id after a restart; here is only what it told of them last.
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::EngineGeneration;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::managed::PendingReply;
+use crate::multiplexer::RequestOutcome;
+use crate::sidecar_wire::JsonDocument;
 
 /// Whose a task is. The engine is told of it by all of this.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +127,134 @@ pub enum ConnectorNews {
     /// The engine closed the folder, and with it every connection it had there.
     #[serde(rename = "mcp.location.closed")]
     LocationClosed { directory: String },
+}
+
+/// Whose view it is that asks: of the call that brought it, at the connector it is of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewOwner {
+    pub server_key: String,
+    #[serde(rename = "sessionID")]
+    pub session: String,
+    #[serde(rename = "toolCallID")]
+    pub call: String,
+}
+
+/// What the engine is asked about its connectors. The `directory` is its own name of a folder it has open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op", rename_all_fields = "camelCase")]
+pub enum ConnectorQuestion {
+    /// The tasks of the chat, answered by a list of [`ConnectorTask`].
+    #[serde(rename = "tasks.list")]
+    Tasks {
+        #[serde(rename = "sessionID")]
+        session: String,
+    },
+    /// Has the connector end one. Done once the connector was told: the task says itself when it is over.
+    #[serde(rename = "tasks.cancel")]
+    CancelTask { owner: TaskOwner },
+    /// The document of a view, answered by [`ViewDocument`], or by nothing for one that is none.
+    #[serde(rename = "apps.resource")]
+    View { directory: String, server_key: String, uri: String },
+    /// Who may call a tool, answered by the names `model` and `app`, or by nothing where it is not known.
+    #[serde(rename = "apps.toolVisibility")]
+    WhoMayCall { directory: String, server_key: String, name: String },
+    /// Calls a tool for a view: the user is asked as for any other call.
+    #[serde(rename = "apps.callTool")]
+    Call { directory: String, owner: ViewOwner, name: String, args: JsonDocument },
+    #[serde(rename = "apps.readResource")]
+    Read { directory: String, server_key: String, uri: String },
+    /// What the view says of itself for the user's next message, instead of what it said before.
+    #[serde(rename = "apps.modelContext")]
+    TellAssistant {
+        directory: String,
+        #[serde(rename = "sessionID")]
+        session: String,
+        view_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<JsonDocument>,
+    },
+}
+
+/// The document of a view as its connector gives it.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewDocument {
+    pub html: String,
+    pub title: Option<String>,
+    pub server_name: String,
+    #[serde(default, rename = "csp")]
+    pub origins: ViewOrigins,
+}
+
+/// Where a view says it goes: to be looked at before it may.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ViewOrigins {
+    #[serde(rename = "connectDomains", deserialize_with = "addresses")]
+    pub connect: Vec<String>,
+    #[serde(rename = "resourceDomains", deserialize_with = "addresses")]
+    pub resource: Vec<String>,
+}
+
+impl std::fmt::Debug for ViewDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ViewDocument({} bytes of {})", self.html.len(), self.server_name)
+    }
+}
+
+/// A list of addresses. What is no text there stays as one nobody can go to, so that it counts as refused.
+fn addresses<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(from)? {
+        Value::Array(all) => all.iter().map(|one| one.as_str().unwrap_or_default().to_owned()).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Why the engine did not do what it was asked.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectorFault {
+    /// The user or a rule said no, the connector is gone, the folder is not open: `0` is for a log.
+    #[error("{0}")]
+    Refused(String),
+    /// Whether it did is not known.
+    #[error("the engine ended before it answered")]
+    EngineLost,
+}
+
+/// A question on its way.
+#[derive(Debug)]
+pub struct AskedConnector(PendingReply);
+
+impl AskedConnector {
+    pub(crate) const fn new(reply: PendingReply) -> Self {
+        Self(reply)
+    }
+
+    /// The answer, or `None` when `limit` passed first. Never on the thread that reads what the engine sends.
+    pub fn wait(&self, limit: std::time::Duration) -> Option<Result<JsonDocument, ConnectorFault>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+            #[serde(default)]
+            value: JsonDocument,
+            #[serde(default)]
+            detail: String,
+        }
+        Some(match self.0.wait(limit)? {
+            RequestOutcome::Ambiguous { .. } => Err(ConnectorFault::EngineLost),
+            RequestOutcome::Replied { payload } => match serde_json::from_slice::<Reply>(&payload) {
+                Ok(Reply { ok: true, value, .. }) => Ok(value),
+                Ok(Reply { detail, .. }) => Err(ConnectorFault::Refused(detail)),
+                Err(_) => Err(ConnectorFault::Refused(String::from("the answer was not understood"))),
+            },
+        })
+    }
+
+    /// Nobody waits any more: the engine stops what it does for it, and the question to the user with it.
+    pub fn give_up(&self) {
+        self.0.give_up();
+    }
 }
 
 struct KnownTask {

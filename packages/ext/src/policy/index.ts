@@ -33,6 +33,8 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
+import { attachConnectorCall } from "./connector-call"
+import { mcpRuntimes } from "../../../util/src/codepuppy-mcp-runtime"
 import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, backgroundShellEnd, displaySnapshot, groundRefusal, installNotes, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay, type RefusedWriteCall, type WriteDecision } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
@@ -845,6 +847,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           }
           attachDirectoryDisplay(event as never)
           attachTerminal(event as never, displays.get(event.id))
+          await attachConnectorCall(event as never, facts, mcpRuntimes().find((runtime) => runtime.directory === context.location.directory))
           if (event.status === "completed" && event.tool === "read" && externalRead.file(event)) event.result = await secrets.read({ call: event, file: externalRead.file(event)!, result: event.result })
           if (event.status === "completed") event.result = await secrets.result({ call: event, tool: event.tool, facts, result: event.result, notes })
           else event.error = await secrets.error({ call: event, tool: event.tool, error: event.error, notes })

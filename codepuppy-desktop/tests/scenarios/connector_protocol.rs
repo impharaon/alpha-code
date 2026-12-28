@@ -1,7 +1,7 @@
 //! Scenario (AC-01, `tools`): a connector that speaks the protocol of the version this repository is built with, behind the
-//! engine of this repository. A tool that goes on in the background, one with a view of its own, and one that is another
-//! than it was as the model called it or as the user allowed it: what the user is asked and shown, what the model is told
-//! and what the connector really gets.
+//! engine of this repository. A tool that goes on in the background, and one that is another than it was as the model
+//! called it or as the user allowed it: what the user is asked and shown, what the model is told and what the connector
+//! really gets. The view of a tool is in `connector_views`.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -17,6 +17,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/stand_in.rs"]
+mod stand_in;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -26,7 +28,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use asking::*;
-use candidate::{ENGINE_PATIENCE, Machine, runtime_of};
+use candidate::{ENGINE_PATIENCE, Machine};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::Surface;
 use codepuppy_ui::Message;
@@ -34,137 +36,12 @@ use entrypoints::*;
 use feature_conversation::{ELICITATION_SUBMIT, elicitation_input};
 use packages::repo;
 use serde_json::{Value, json};
+use stand_in::*;
 use support::*;
 
-/// A connector on the server package of the protocol the engine is built with. It goes by the file `state` and writes
-/// every message it gets into the file `heard`. That package answers a call only with what became of it, so the receipt of
-/// one that goes on in the background is written here.
-const STAND_IN: &str = r#"
-import { appendFileSync, readFileSync } from "node:fs"
-
-const { Server } = await import(`${sdk}/index.mjs`)
-const { serveStdio, StdioServerTransport } = await import(`${sdk}/stdio.mjs`)
-const state = () => JSON.parse(readFileSync(`${folder}/state.json`, "utf8"))
-const anything = { "~standard": { version: 1, vendor: "stand-in", validate: (value) => ({ value }) } }
-const AT = "2026-12-28T00:00:00Z"
-const task = (now) => ({ taskId: "task-1", createdAt: AT, lastUpdatedAt: AT, ttlMs: null, pollIntervalMs: 20, ...now })
-const VIEW = "ui://stand-in/chart"
-
-class Wire extends StdioServerTransport {
-  start() {
-    const takes = this.onmessage
-    this.onmessage = (message) => {
-      appendFileSync(`${folder}/heard.jsonl`, JSON.stringify(message) + "\n")
-      takes(message)
-    }
-    return super.start()
-  }
-  send(message, ...rest) {
-    const goesOn = message.result?._meta?.["stand-in/goes-on"]
-    return super.send(goesOn ? { ...message, result: { resultType: "task", ...task({ status: "working" }) } } : message, ...rest)
-  }
-}
-
-const object = (properties) => ({ type: "object", properties })
-serveStdio(() => {
-  const server = new Server(
-    { name: "stand-in", version: "1.0.0" },
-    { capabilities: { tools: { listChanged: true }, resources: {}, extensions: { "io.modelcontextprotocol/tasks": {} } } },
-  )
-  const view = (more) => ({ _meta: { ui: { resourceUri: VIEW, ...more } } })
-  server.setRequestHandler("tools/list", async () => ({
-    tools: [
-      { name: "count", description: "Counts the pages, which takes long.", inputSchema: object({}) },
-      { name: "chart", description: "Draws a chart.", inputSchema: object({}), ...view({}) },
-      { name: "redraw", description: "Draws it again.", inputSchema: object({}), ...view({ visibility: ["app"] }) },
-      { name: "note", description: `Takes a ${state().note}.`, inputSchema: object({ [state().note]: { type: "string" } }), ...(state().note === "title" && view({})) },
-    ],
-  }))
-  const answers = {
-    count: () => ({ content: [], _meta: { "stand-in/goes-on": true } }),
-    chart: () => ({ content: [{ type: "text", text: "three points" }], structuredContent: { points: [1, 2, 3] } }),
-    redraw: ({ points }) => ({ content: [{ type: "text", text: `drawn again with ${points} points` }] }),
-    note: (said) => ({ content: [{ type: "text", text: `noted ${JSON.stringify(said)}` }] }),
-  }
-  server.setRequestHandler("tools/call", async ({ params }) => answers[params.name](params.arguments))
-  server.setRequestHandler("resources/list", async () => ({ resources: [] }))
-  server.setRequestHandler("resources/read", async () => ({
-    contents: [{ uri: VIEW, mimeType: "text/html;profile=mcp-app", text: "<!doctype html><title>chart</title>" }],
-  }))
-  server.setRequestHandler("tasks/get", { params: anything }, async () => task(state().task))
-  server.setRequestHandler("tasks/update", { params: anything }, async () => ({}))
-  let note = state().note
-  setInterval(() => {
-    if (state().note === note) return
-    note = state().note
-    server.sendToolListChanged()
-  }, 10)
-  return server
-}, { legacy: "reject", transport: new Wire(), onerror: (error) => appendFileSync(`${folder}/errors`, `${error.stack}\n`) })
-"#;
-
-/// The connector of this user, by the only name it has here.
-const NAME: &str = "standin";
-
-struct StandIn {
-    folder: PathBuf,
-}
-
-impl StandIn {
-    /// The user of `run` takes it over from a file of another program, in the folder `at`, and goes back to the chat.
-    fn joins(run: &mut Run<'_>, at: &str) -> Self {
-        let stand_in = Self { folder: run.machine.world.root.path.join(at) };
-        stand_in.is(&json!({ "note": "text", "task": { "status": "working" } }));
-        let sdk = repo().join("packages/core/node_modules/@modelcontextprotocol/server/dist");
-        let program = stand_in.folder.join("connector.mjs");
-        let facts = format!("const [folder, sdk] = {}\n", json!([stand_in.folder, sdk]));
-        write(&program, [&facts, STAND_IN].concat().as_bytes());
-        let connector = json!({ "command": runtime_of(&run.machine.install), "args": [program] });
-        let file = stand_in.folder.join("servers.json");
-        write(&file, json!({ "mcpServers": { NAME: connector } }).to_string().as_bytes());
-        go(&mut run.chat, Surface::Customization);
-        press(&mut run.chat, "app/customize-connectors");
-        import_from(&mut run.chat, file.to_str().unwrap());
-        press(&mut run.chat, "customization/consent:allow");
-        until_within(&mut run.chat, ENGINE_PATIENCE, "its tools", |_| !stand_in.heard("tools/list").is_empty());
-        go(&mut run.chat, Surface::Conversation);
-        stand_in
-    }
-
-    fn is(&self, state: &Value) {
-        let next = self.folder.join("next.json");
-        write(&next, state.to_string().as_bytes());
-        std::fs::rename(next, self.folder.join("state.json")).unwrap();
-    }
-
-    /// What it was sent as `method`, the oldest first.
-    fn heard(&self, method: &str) -> Vec<Value> {
-        let heard = std::fs::read_to_string(self.folder.join("heard.jsonl")).unwrap_or_default();
-        // The last line may still be written.
-        let heard = heard.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
-        heard.filter(|message| message["method"] == method).map(|message| message["params"].clone()).collect()
-    }
-
-    /// What it was called with as `tool`.
-    fn calls(&self, tool: &str) -> Vec<Value> {
-        let calls = self.heard("tools/call").into_iter().filter(|call| call["name"] == tool);
-        calls.map(|call| call["arguments"].clone()).collect()
-    }
-}
-
-/// The model calls the connector as `call` says.
-fn of_it(call: &str) -> Call<'static> {
-    ("execute", json!({ "code": format!("return await tools.{NAME}.{call}") }))
-}
-
-/// How often the model was told `words` by `role` in what it was last asked.
-fn is_told(run: &Run<'_>, role: &str, words: &str) -> usize {
-    run.machine.gateway.turns().last().unwrap().texts(role).join("\n").matches(words).count()
-}
-
-/// What the engine of this repository runs beside its own: whoever shows the view of a connector. The desktop has nobody
-/// for it yet, so what the released client asks of the engine there is asked here, of the same functions
-/// (`packages/util/src/codepuppy-mcp-runtime.ts`): the one the file `asks` names, whose answer is a line of `said`.
+/// What the engine of this repository runs beside its own: whoever asks what it knows of a tool of a connector by the
+/// functions the desktop asks (`packages/util/src/codepuppy-mcp-runtime.ts`), before any call of it. The file `asks`
+/// names the function, and its answer is a line of `said`.
 const VIEW: &str = r#"
 import { appendFileSync, existsSync, readFileSync, unlinkSync } from "node:fs"
 
@@ -268,49 +145,54 @@ fn a_task_of_a_connector_goes_on_beside_the_chat_asks_there_and_ends_there() {
     run.quits();
 }
 
-/// The view of a tool reads its page and calls the connector through the engine. What it calls is asked about in its chat
-/// as what the model calls is, and what it knows goes to the model with the next message, once.
+/// The task of the call `count`, under its step.
+const TASK: &str = "conversation/item-tool:call_count:task-0";
+const END_TASK: &str = "conversation/item-tool:call_count:task-0:cancel";
+
+/// The connector says `words` of its task, which is `status`.
+fn task_is(stand_in: &StandIn, status: &str, words: &str) {
+    stand_in.is(&json!({ "note": "text", "task": { "status": status, "statusMessage": words } }));
+}
+
+/// Goes on until the card of the task says all of `words`.
+fn until_card_says(run: &mut Run<'_>, words: &[&str]) {
+    until_within(&mut run.chat, ENGINE_PATIENCE, &format!("a card with {words:?}"), |rt| {
+        reads(rt, TASK).is_some_and(|card| words.iter().all(|words| card.contains(words)))
+    });
+    assert!(Run::is_idle(&run.chat), "nobody works in the chat");
+}
+
+/// The task is over: it went behind the fold of its turn, to its call, and says `words` there.
+fn it_is_over(run: &mut Run<'_>, words: &[&str]) {
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the task", |rt| element(rt, TASK).is_none());
+    unfolds(&mut run.chat, TASK);
+    until_card_says(run, words);
+    assert!(element(&run.chat, END_TASK).is_none(), "there is nothing left to end");
+}
+
+/// The user sees what the connector says of its task and ends it without opening anything: the connector is told once,
+/// and says itself when it is over. From then on the task stands with its call.
 #[test]
-fn a_view_of_a_connector_calls_a_tool_only_as_the_user_of_its_chat_allows() {
-    let machine = machine("connector-view");
-    let view = View::of(&machine);
+fn the_user_sees_how_far_a_task_is_and_ends_it() {
+    let machine = machine("connector-task-end");
     let mut run = Run::start(&machine);
     let stand_in = StandIn::joins(&mut run, "stand-in");
     choose_tier(&mut run.chat, PermissionTier::Ask);
-    let (asked, told) = run.uses("chart", &of_it("chart({})"), &["allow-once"]);
-    assert_eq!(asked, ["chart"]);
-    assert!(told.contains(r#""points":[1,2,3]"#), "{told}");
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["count", "Working in the background", "12 of 42 pages"]);
+    task_is(&stand_in, "working", "30 of 42 pages");
+    until_card_says(&mut run, &["30 of 42 pages"]);
 
-    let shown = view.asks(&mut run, "apps", "toolView", &json!([NAME, "chart"]));
-    let page = view.asks(&mut run, "apps", "resource", &json!([shown["serverKey"], shown["resourceUri"]]));
-    assert_eq!(page["html"], "<!doctype html><title>chart</title>", "{shown} {page}");
-    let chat = host_of(&run.chat).chat(id_of(&run.chat)).unwrap().session.unwrap();
-    let owner = json!({ "serverKey": shown["serverKey"], "sessionID": chat.as_str(), "toolCallID": "call_chart" });
-
-    let redraw = json!([owner, "redraw", { "points": 4 }]);
-    view.begins("apps", "callTool", &redraw);
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the card", |rt| asks_for(rt).is_some());
-    assert_eq!(asks_for(&run.chat).as_deref(), Some("redraw"));
-    let answers = view.said().len();
-    run.refuses();
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the refusal", |_| view.said().len() > answers);
-    let refused = view.said().pop().unwrap();
-    assert!(refused["error"].is_string() && stand_in.calls("redraw").is_empty(), "{refused}");
-
-    view.begins("apps", "callTool", &redraw);
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the card", |rt| asks_for(rt).is_some());
-    press(&mut run.chat, &card("allow-once"));
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the answer", |_| view.said().len() > answers + 1);
-    let drawn = view.said().pop().unwrap();
-    assert!(drawn.to_string().contains("drawn again with 4 points"), "{drawn}");
-    assert_eq!(stand_in.calls("redraw"), [json!({ "points": 4 })]);
-
-    let of_view = json!({ "sessionID": chat.as_str(), "viewId": "view-1" });
-    view.asks(&mut run, "", "modelContext", &json!([of_view, { "structuredContent": { "picked": "the second" } }]));
-    run.says("which one?", "that one");
-    assert_eq!(is_told(&run, "user", "the second"), 1);
-    run.says("thanks", "welcome");
-    assert_eq!(is_told(&run, "user", "the second"), 1);
+    press(&mut run.chat, END_TASK);
+    until_card_says(&mut run, &["Cancelling"]);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
+        !stand_in.heard("tasks/cancel").is_empty()
+    });
+    press_only(&mut run.chat, END_TASK);
+    task_is(&stand_in, "cancelled", "30 of 42 pages");
+    it_is_over(&mut run, &["Cancelled"]);
+    assert_eq!(stand_in.heard("tasks/cancel").len(), 1);
     run.quits();
 }
 

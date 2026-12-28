@@ -769,7 +769,8 @@ fn connected(tasks: Vec<TaskView>, views: &[(&str, bool)]) -> ViewProps {
 }
 
 fn task(id: &str, state: TaskStateView) -> TaskView {
-    TaskView { id: text(id), state, percent: None, detail: None, result: None, made: Vec::new() }
+    let tool = text("draw-c1");
+    TaskView { id: text(id), tool, state, percent: None, detail: None, result: None, made: Vec::new() }
 }
 
 #[test]
@@ -783,7 +784,7 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     let cancel = "conversation/item-step:task-0:cancel";
     let (mut rt, props) =
         shown(TaskView { percent: Some(40), detail: Some(text("第 2 页")), ..task("k/t", TaskStateView::Working) });
-    assert!(shows(&rt, "进度 40% · 第 2 页"));
+    assert!(shows(&rt, "draw-c1 · 进度 40% · 第 2 页"));
     assert!(find(&rt, "conversation/item-step:task-0:progress").is_some());
     assert_eq!(does(&mut rt, &props, cancel), Some(FeatureAction::CancelTask(text("k/t"))));
     for (state, words) in [
@@ -793,7 +794,7 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
         (TaskStateView::NeedsSignIn, "需要重新登录该服务"),
     ] {
         let (mut rt, props) = shown(task("k/t", state));
-        assert_eq!(label(&rt, "conversation/item-step:task-0:words"), words);
+        assert_eq!(label(&rt, "conversation/item-step:task-0:words"), format!("draw-c1 · {words}"));
         assert!(does(&mut rt, &props, cancel).is_some(), "{state:?}");
     }
     let (mut rt, props) = shown(task("k/t", TaskStateView::Cancelling));
@@ -810,6 +811,37 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     assert!(shows(&rt, "未能完成 · 纸用完了") && find(&rt, cancel).is_none());
     let (rt, _) = shown(task("k/t", TaskStateView::Cancelled));
     assert!(shows(&rt, "已取消") && find(&rt, cancel).is_none());
+}
+
+/// The user sees what still goes on and ends it without opening anything, also where several calls stand in one line.
+/// Once it is over it stands with its call.
+#[test]
+fn what_still_goes_on_stands_under_the_steps_and_folds_with_its_call_when_it_is_over() {
+    let shown = |state: TaskStateView| {
+        let draw = |tasks| ToolCardView {
+            tasks,
+            ..card("draw", ToolSourceView::Connector(text("飞书")), None, ToolStatusView::Done)
+        };
+        let step = |part: &str, tasks| row(part, TimelineItemView::ToolCard(draw(tasks)));
+        let steps = [step("step_1", Vec::new()), step("step_2", vec![task("k/t", state)]), step("step_3", Vec::new())];
+        let props = chat([asked("msg_1", "画出来")].into_iter().chain(steps).chain([said("answer", "好了")]).collect());
+        (runtime(&props), props)
+    };
+    let [words, cancel] = ["words", "cancel"].map(|part| format!("conversation/item-step_2:task-0:{part}"));
+    let (mut rt, props) = shown(TaskStateView::Working);
+    assert!(find(&rt, "conversation/item-step_1:group").is_none(), "the steps are folded");
+    assert_eq!(label(&rt, &words), "draw-c1 · 正在后台处理…");
+    assert_eq!(does(&mut rt, &props, &cancel), Some(FeatureAction::CancelTask(text("k/t"))));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    press(&mut rt, "conversation/item-step_1:group");
+    let cards = rt.elements().into_iter().filter(|info| info.key.as_deref() == Some(cancel.as_str())).count();
+    assert_eq!(cards, 1, "it is there once");
+
+    let (mut rt, _) = shown(TaskStateView::Done);
+    assert!(find(&rt, &words).is_none() && !shows(&rt, "已完成"));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    press(&mut rt, "conversation/item-step_1:group");
+    assert!(find(&rt, &words).is_some() && shows(&rt, "已完成"));
 }
 
 #[test]

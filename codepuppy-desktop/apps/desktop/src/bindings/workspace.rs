@@ -7,6 +7,8 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
 use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_preview::{ConnectorView, ViewFailure, ViewStage};
+use codepuppy_session::tool_display::sanitize;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
     ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, FileVersion, GitChange,
@@ -15,7 +17,7 @@ use codepuppy_workspace::{
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, ChangesState, DiffLineKind, DiffLineView, DraftProblemView, DraftStep,
-    DraftView, FileNodeKind, FileTreeItemView, FilesState, UnifiedDiffHunkView,
+    DraftView, FileNodeKind, FileTreeItemView, FilesState, PreviewFormat, UnifiedDiffHunkView,
 };
 
 use crate::application::{FolderLook, WorkspaceFacts, WorkspaceWindow};
@@ -231,11 +233,32 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         can_forward: pane.can_go_forward(),
         file,
         answer,
+        view: None,
         zoom: zoom_view(pane),
         laying_out: pane.laying_out.is_some(),
         state,
     }
 }
+
+/// Puts how far the `view` of a connector is in its place.
+pub fn show_connector_view(pane: &mut feature_workspace::PreviewPaneView, view: &ConnectorView) {
+    use feature_workspace::{ConnectorViewFacts, PreviewPaneState, ViewProblem};
+    let title = view.title().map(|title| sanitize(title, MAX_VIEW_TITLE)).filter(|title| !title.is_empty());
+    pane.view = Some(ConnectorViewFacts { title, was_blocked: view.was_blocked() });
+    pane.state = match view.stage() {
+        ViewStage::Open => return,
+        ViewStage::Opening => PreviewPaneState::Loading { format: Some(PreviewFormat::McpApp), read: None },
+        ViewStage::Failed(why) => PreviewPaneState::NoView(match why {
+            ViewFailure::NoView => ViewProblem::Invalid,
+            ViewFailure::Disconnected => ViewProblem::Disconnected,
+            ViewFailure::NotOfTheChat => ViewProblem::Denied,
+            ViewFailure::NotDrawn => ViewProblem::NotDrawn,
+        }),
+    };
+}
+
+/// The most characters a tab has of what a connector calls its view.
+const MAX_VIEW_TITLE: usize = 80;
 
 /// The rows a look into the folders `asked` found, as the page holds them, with the paths of those that are
 /// `protected`, and what became of each folder.

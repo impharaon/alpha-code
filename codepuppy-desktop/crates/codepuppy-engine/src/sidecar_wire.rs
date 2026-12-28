@@ -199,6 +199,9 @@ pub mod kind {
     pub const DOCUMENT_CHECK_ADMISSION: &str = "codepuppy.document.check-admission";
     // The connectors of the running engine (`packages/ext/host/main/mcp-runtime-message.ts`).
     pub const CONNECTOR_EVENT: &str = "codepuppy.mcp-runtime.event";
+    pub const CONNECTOR_REQUEST: &str = "codepuppy.mcp-runtime.request";
+    pub const CONNECTOR_REPLY: &str = "codepuppy.mcp-runtime.reply";
+    pub const CONNECTOR_ABORT: &str = "codepuppy.mcp-runtime.abort";
 }
 
 /// Why a message could not be built, decoded or answered.
@@ -637,6 +640,10 @@ pub enum HostNotice {
     /// What became of a connection of a connector that starts.
     EgressEvidence(EgressEvidence),
     Document(DocumentNotice),
+    /// Nobody waits any more for the answer to the request of this id about a connector.
+    ConnectorGivenUp {
+        request: u64,
+    },
     /// Close the engine and exit.
     Stop,
 }
@@ -672,6 +679,15 @@ impl HostNotice {
             Self::Document(notice) => {
                 let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
                 mux.notify(notice.kind(), &notice.body(generation))?
+            }
+            Self::ConnectorGivenUp { request } => {
+                #[derive(Serialize)]
+                struct GivenUp {
+                    #[serde(rename = "type")]
+                    message_type: &'static str,
+                    id: u64,
+                }
+                mux.notify(kind::CONNECTOR_ABORT, &GivenUp { message_type: kind::CONNECTOR_ABORT, id: *request })?
             }
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
@@ -1649,7 +1665,7 @@ impl UnattendedLedger {
 
 /// A JSON document whose shape belongs to another owner (a tool's input or output). It is
 /// carried verbatim and only exposed as text.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JsonDocument(Value);
 
@@ -1660,6 +1676,15 @@ impl JsonDocument {
 
     pub fn to_json_text(&self) -> String {
         self.0.to_string()
+    }
+
+    /// Reads it as what its owner says it is.
+    pub fn read_as<T: DeserializeOwned>(&self) -> Option<T> {
+        T::deserialize(&self.0).ok()
+    }
+
+    pub(crate) fn of(value: &Value) -> Self {
+        Self(value.clone())
     }
 }
 

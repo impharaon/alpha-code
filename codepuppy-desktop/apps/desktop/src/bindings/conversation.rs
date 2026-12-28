@@ -388,9 +388,9 @@ fn connector_call(chat: &SessionId, call: &ConnectorCallRef) -> ConnectorCallVie
 /// The most characters a card has of what a connector says of a task.
 const MAX_TASK_WORDS: usize = 500;
 
-/// How `task` stands. What is over is over, whatever the connection is; of what goes on, the first that the user
+/// How `task` of a call of `tool` stands. What is over is over, whatever the connection is; of what goes on, the first that the user
 /// should know.
-fn task_view(task: &ConnectorTask) -> TaskView {
+fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
     let words = |words: &Option<String>| {
         let words = sanitize(words.as_deref()?, MAX_TASK_WORDS);
         (!words.is_empty()).then_some(words)
@@ -398,6 +398,7 @@ fn task_view(task: &ConnectorTask) -> TaskView {
     let (is_done, status_message) = (task.status == TaskStatus::Completed, words(&task.status_message));
     TaskView {
         id: task.owner.id(),
+        tool: tool.to_owned(),
         state: match (task.status, task.connection) {
             (TaskStatus::Completed, _) => TaskStateView::Done,
             (TaskStatus::Failed, _) => TaskStateView::Failed,
@@ -427,8 +428,11 @@ pub fn show_tasks(rows: &mut [TimelineRowView], tasks: &[ConnectorTask]) {
     for row in rows {
         let TimelineItemView::ToolCard(card) = &mut row.item else { continue };
         let calls = &card.connector_calls;
-        let of_it = tasks.iter().filter(|task| calls.iter().any(|call| call.call == task.owner.call));
-        card.tasks = of_it.map(task_view).collect();
+        let of_it = tasks.iter().filter_map(|task| {
+            let call = calls.iter().find(|call| call.call == task.owner.call)?;
+            Some(task_view(&call.tool, task))
+        });
+        card.tasks = of_it.collect();
     }
 }
 
@@ -1653,7 +1657,7 @@ mod tests {
                 },
             });
             told.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            task_view(&serde_json::from_value(told).unwrap())
+            task_view("count", &serde_json::from_value(told).unwrap())
         };
         let working = shown(json!({}));
         assert_eq!((working.id.as_str(), working.state, working.percent), ("k/t", TaskStateView::Working, Some(40)));

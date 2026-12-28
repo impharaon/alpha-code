@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    CanonicalToolId, InboxItemId, MessageId, PartId, RiskClassification, SessionId, ToolAuthority, ToolLocation,
-    ToolOrigin, TurnId,
+    CanonicalToolId, ConnectorCallRef, ConnectorViewRef, InboxItemId, MessageId, PartId, RiskClassification, SessionId,
+    ToolAuthority, ToolLocation, ToolOrigin, TurnId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -224,6 +224,11 @@ fn canonical_tool_id(origin: ToolOrigin, namespace: &str, name: &str) -> Option<
 }
 
 impl ToolDisplay {
+    /// Whether the engine brings the tool itself.
+    fn is_builtin(&self) -> bool {
+        matches!(self.identity.source, ToolOrigin::Builtin | ToolOrigin::BuiltinV2) && self.identity.origin.is_empty()
+    }
+
     pub fn of_metadata(metadata: Option<&Value>) -> Option<Self> {
         Self::deserialize(metadata?.get(DISPLAY_KEY)?).ok()
     }
@@ -278,6 +283,54 @@ fn work_model(metadata: Option<&Value>) -> Option<WorkModel> {
 /// The child session a subagent call started.
 fn child_session(metadata: Option<&Value>) -> Option<SessionId> {
     SessionId::new(text(metadata?, "sessionID")?).ok()
+}
+
+/// Where the policy names the call of a connector and keeps what its view is given
+/// (`packages/ext/src/policy/connector-call.ts`).
+const CONNECTOR_CALL_KEY: &str = "codepuppyCall";
+
+/// A call of a tool of a connector in a step, with what it was called with and what its view gets of the answer.
+pub(crate) struct CalledConnector<'a> {
+    pub call: ConnectorCallRef,
+    pub input: Option<&'a Value>,
+    pub result: Option<&'a Value>,
+}
+
+impl<'a> CalledConnector<'a> {
+    /// The call `metadata` is of. The policy takes the mark from every tool that is of no connector.
+    fn of(metadata: &'a Value, input: Option<&'a Value>) -> Option<Self> {
+        let named = metadata.get(CONNECTOR_CALL_KEY)?;
+        let view = named.get("view").and_then(|view| {
+            let (server_key, resource_uri) = (text(view, "serverKey")?, text(view, "resourceUri")?);
+            let is_view = resource_uri.starts_with("ui://");
+            is_view
+                .then(|| ConnectorViewRef { server_key: server_key.to_owned(), resource_uri: resource_uri.to_owned() })
+        });
+        let call = ConnectorCallRef {
+            call_id: text(named, "id")?.to_owned(),
+            connector: text(named, "connector")?.to_owned(),
+            tool: text(named, "tool")?.to_owned(),
+            view,
+        };
+        Some(Self { call, input, result: named.get("result") })
+    }
+}
+
+/// The calls of connectors in the step of `display`: the step itself, or those the script of an `execute` made, which
+/// the engine keeps as its rows.
+pub(crate) fn connector_calls<'a>(
+    display: Option<&ToolDisplay>,
+    metadata: Option<&'a Value>,
+    input: Option<&'a Value>,
+) -> Vec<CalledConnector<'a>> {
+    let (Some(display), Some(metadata)) = (display, metadata) else { return Vec::new() };
+    if display.identity.source == ToolOrigin::Mcp {
+        return CalledConnector::of(metadata, input).into_iter().collect();
+    }
+    let is_script = display.is_builtin() && display.identity.name == "execute";
+    let rows = metadata.get("toolCalls").and_then(Value::as_array).filter(|_| is_script);
+    let called = |row: &'a Value| CalledConnector::of(row.get("metadata")?, row.get("input"));
+    rows.into_iter().flatten().filter_map(called).collect()
 }
 
 /// One tool call, as an event or the history has it.
@@ -344,7 +397,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             cause: cause.map(Box::new),
             result,
             subagent,
-            connector_calls: Vec::new(),
+            connector_calls: connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect(),
         },
     }))
 }

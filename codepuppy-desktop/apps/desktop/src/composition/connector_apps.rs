@@ -1,0 +1,474 @@
+//! What the connectors do beside the calls of the assistant, asked of the engine: the views they have for the results
+//! of their tools, what these ask for, and the tasks they go on with.
+//!
+//! What a view may ask is for `codepuppy-permissions`, how far it is and what it hears for `codepuppy-preview`, and its
+//! sealed page for the platform. Here they meet. Every question to the engine waits on a thread of its own: one may be
+//! about a tool the user is asked about first.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use codepuppy_contracts::entities::{EngineGeneration, McpAppViewId, SessionId};
+use codepuppy_engine::connection::ViewedCall;
+use codepuppy_engine::connector_runtime::{
+    AskedConnector, ConnectorNews, ConnectorQuestion, ConnectorTask, TaskBook, ViewDocument, ViewOwner,
+};
+use codepuppy_engine::sidecar_wire::JsonDocument;
+use codepuppy_permissions::connector_view::{ViewAsk, ViewMessage, ViewRefusal, is_for_views};
+use codepuppy_platform::proxy::EgressDialer;
+use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
+use codepuppy_platform::{ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, WebSurfaceError, WebSurfaceHandle};
+use codepuppy_preview::{
+    ConnectorView, NativeBounds, NativeTarget, Snapshot, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage,
+    call_of_view,
+};
+
+use super::engine::{EngineDemand, LazyEngine};
+use crate::application::connector_apps::{ConnectorAppsPort, ShownView};
+use crate::runtime::lock;
+
+/// How often who waits for an answer looks whether it is still wanted.
+const LOOKS: Duration = Duration::from_millis(500);
+
+/// See the module documentation.
+pub(super) struct ConnectorApps {
+    engine: Arc<LazyEngine>,
+    carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+    surfaces: Arc<PreviewSurfaces<PlatformWebSurfaceBackend>>,
+    /// How the pages reach the addresses their connector declared.
+    dialer: Arc<dyn EgressDialer>,
+    state: Mutex<State>,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    has_news: AtomicBool,
+}
+
+#[derive(Default)]
+struct State {
+    tasks: TaskBook,
+    /// The engines that were asked for the tasks of a chat.
+    asked: BTreeSet<(EngineGeneration, SessionId)>,
+    views: BTreeMap<McpAppViewId, OpenView>,
+    /// Counts the views that were opened, so that what comes for one that is gone is known.
+    opened: u64,
+}
+
+struct OpenView {
+    number: u64,
+    view: ConnectorView,
+    is_dark: bool,
+    room: Option<NativeBounds>,
+    of: Option<Source>,
+    /// Its sealed page, until that is drawn.
+    page: Option<McpAppBinding>,
+    /// What is asked for it now.
+    asked: Vec<Arc<AskedConnector>>,
+}
+
+/// Where a view is from.
+#[derive(Clone)]
+struct Source {
+    generation: EngineGeneration,
+    /// The folder of its chat by the engine's name for it.
+    directory: String,
+    owner: ViewOwner,
+}
+
+impl ConnectorApps {
+    pub fn new(
+        engine: Arc<LazyEngine>,
+        carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+        surfaces: Arc<PreviewSurfaces<PlatformWebSurfaceBackend>>,
+        dialer: Arc<dyn EgressDialer>,
+    ) -> Arc<Self> {
+        let (state, wake) = (Mutex::default(), OnceLock::new());
+        Arc::new(Self { engine, carrier, surfaces, dialer, state, wake, has_news: AtomicBool::new(false) })
+    }
+
+    fn is_news(&self) {
+        self.has_news.store(true, Ordering::Release);
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
+    /// Does `work` beside whoever asked. Without a thread for it nothing is done, and the user can ask again.
+    fn beside(self: &Arc<Self>, name: &str, work: impl FnOnce(&Arc<Self>) + Send + 'static) -> bool {
+        let apps = Arc::clone(self);
+        thread::Builder::new().name(format!("codepuppy-connector-{name}")).spawn(move || work(&apps)).is_ok()
+    }
+
+    /// What the engine of `generation` answers, for as long as `is_wanted`. `None` where it did not do it, whyever.
+    fn ask(
+        &self,
+        generation: EngineGeneration,
+        question: &ConnectorQuestion,
+        is_wanted: impl Fn(&Arc<AskedConnector>) -> bool,
+    ) -> Option<JsonDocument> {
+        let demand = EngineDemand::user("conversation.connector");
+        let answer = self.engine.on_connection_of(generation, demand, |engine| {
+            let asked = Arc::new(engine.ask_connectors(question).ok()?);
+            while is_wanted(&asked) {
+                if let Some(answer) = asked.wait(LOOKS) {
+                    return answer.ok();
+                }
+            }
+            asked.give_up();
+            None
+        });
+        answer.flatten()
+    }
+
+    // ── the views ────────────────────────────────────────────────────────────────────────────
+
+    /// Changes the opening `number` of `view`. `None` once that is gone.
+    fn change<T>(&self, view: &McpAppViewId, number: u64, change: impl FnOnce(&mut OpenView) -> T) -> Option<T> {
+        lock(&self.state).views.get_mut(view).filter(|open| open.number == number).map(change)
+    }
+
+    /// [`Self::ask`] for the opening `number` of `view`, which takes its question back when it ends.
+    fn ask_for(&self, view: &McpAppViewId, number: u64, of: &Source, asks: &ConnectorQuestion) -> Option<JsonDocument> {
+        let keeps = |asked: &Arc<AskedConnector>| {
+            let keep = |open: &mut OpenView| {
+                if !open.asked.iter().any(|kept| Arc::ptr_eq(kept, asked)) {
+                    open.asked.push(Arc::clone(asked));
+                }
+                open.is_there()
+            };
+            self.change(view, number, keep) == Some(true)
+        };
+        let answer = self.ask(of.generation, asks, keeps);
+        // One at a time is asked for a view: its page has a single credit.
+        self.change(view, number, |open| open.asked.clear());
+        answer
+    }
+
+    /// Fetches the page of `view` from its connector, with what the chat keeps of its call. An engine is started for
+    /// it if none runs.
+    fn open(&self, view: &McpAppViewId, number: u64) {
+        let opened = self.fetch(view, number);
+        let change = |open: &mut OpenView| match opened {
+            Ok((contents, source, page)) => {
+                if open.view.opens(contents) {
+                    (open.of, open.page) = (Some(source), Some(page));
+                }
+            }
+            Err(why) => open.view.fails(why),
+        };
+        if self.change(view, number, change).is_some() {
+            self.is_news();
+        }
+    }
+
+    fn fetch(&self, view: &McpAppViewId, number: u64) -> Result<(ViewContents, Source, McpAppBinding), ViewFailure> {
+        let (session, call) = call_of_view(view).ok_or(ViewFailure::NotOfTheChat)?;
+        let demand = EngineDemand::user("conversation.connector");
+        let kept = self
+            .engine
+            .on_connection(demand, |engine| (engine.identity().key.generation, engine.viewed_call(&session, call)));
+        let Some((generation, Ok(kept))) = kept else { return Err(ViewFailure::Disconnected) };
+        let ViewedCall { directory, view: named, input, result } = kept.ok_or(ViewFailure::NotOfTheChat)?;
+        self.change(view, number, |open| open.view.is_called(&named.resource_uri));
+        self.is_news();
+        let owner = ViewOwner {
+            server_key: named.server_key.clone(),
+            session: session.as_str().to_owned(),
+            call: call.to_owned(),
+        };
+        let source = Source { generation, directory: directory.clone(), owner };
+        let asks = ConnectorQuestion::View { directory, server_key: named.server_key, uri: named.resource_uri.clone() };
+        let document = self.ask_for(view, number, &source, &asks).ok_or(ViewFailure::Disconnected)?;
+        // Nothing: it cannot be reached, or has no view by that name any more.
+        let document = document.read_as::<Option<ViewDocument>>().ok_or(ViewFailure::NoView)?;
+        let document = document.ok_or(ViewFailure::Disconnected)?;
+        let contents = ViewContents {
+            title: document.title.unwrap_or(named.resource_uri),
+            input: input.map(|input| input.to_json_text()),
+            result: result.map(|result| result.to_json_text()),
+        };
+        let page = Arc::from(document.html.into_bytes());
+        let (connect, resource) = (document.origins.connect, document.origins.resource);
+        let page = McpAppBinding::start(view.clone(), page, connect, resource, Arc::clone(&self.dialer));
+        Ok((contents, source, page.map_err(|_| ViewFailure::NoView)?))
+    }
+
+    /// `ended` hear that they do, and nothing they asked for goes on.
+    fn say_farewell(&self, ended: Vec<(McpAppViewId, Vec<Arc<AskedConnector>>)>) {
+        for (view, asked) in ended {
+            asked.iter().for_each(|asked| asked.give_up());
+            if let Some(surface) = self.surfaces.surface_of(&view) {
+                self.carrier.send_app_message(surface, VIEW_FAREWELL).ok();
+            }
+        }
+    }
+
+    /// The views `is_gone` says end, `why`.
+    fn end_views(&self, why: ViewFailure, is_gone: impl Fn(&Source) -> bool) {
+        let ended: Vec<_> = {
+            let mut state = lock(&self.state);
+            let gone =
+                state.views.iter_mut().filter(|(_, open)| open.is_there() && open.of.as_ref().is_some_and(&is_gone));
+            gone.map(|(view, open)| {
+                open.view.fails(why);
+                (view.clone(), std::mem::take(&mut open.asked))
+            })
+            .collect()
+        };
+        if !ended.is_empty() {
+            self.say_farewell(ended);
+            self.is_news();
+        }
+    }
+
+    /// Brings the views to `panes`: each in the room it takes there, and none that is not open.
+    pub fn follow_panes(&self, panes: &Snapshot) -> Vec<(codepuppy_contracts::entities::WindowId, WebSurfaceError)> {
+        let mut panes = panes.clone();
+        let mut shown = Vec::new();
+        for pane in &mut panes.panes {
+            let Some(placed) = &mut pane.native.placement else { continue };
+            let NativeTarget::McpApp { view_id } = &placed.target else { continue };
+            let state = lock(&self.state);
+            match state.views.get(view_id).filter(|open| open.view.stage() == ViewStage::Open) {
+                Some(open) => {
+                    placed.bounds = open.view.place(placed.bounds);
+                    shown.push((pane.window, view_id.clone()));
+                }
+                None => pane.native.placement = None,
+            }
+        }
+        let page = |view: &McpAppViewId| lock(&self.state).views.get_mut(view)?.page.take();
+        let failed = self.surfaces.follow_panes(&panes, page);
+        for (window, view) in shown {
+            let why = failed.iter().find(|(of, _)| *of == window).map(|(_, why)| match why {
+                // It was drawn and its account ended.
+                WebSurfaceError::InvalidMcpBinding => ViewFailure::Disconnected,
+                WebSurfaceError::Unavailable(_) => ViewFailure::NotDrawn,
+                _ => ViewFailure::NoView,
+            });
+            let surface = self.surfaces.surface_of(&view);
+            let refused =
+                surface.and_then(|surface| self.carrier.policy(surface)).map(|policy| policy.rejected_origins);
+            let mut state = lock(&self.state);
+            let Some(open) = state.views.get_mut(&view) else { continue };
+            if let Some(why) = why {
+                open.view.fails(why);
+                self.has_news.store(true, Ordering::Release);
+            }
+            if refused.is_some_and(|refused| refused > 0) {
+                open.view.is_blocked();
+            }
+        }
+        failed
+    }
+
+    /// The page in `surface` sent `message`. It sends the next one after this is done.
+    pub fn hears(self: &Arc<Self>, surface: WebSurfaceHandle, message: &str) {
+        let message = message.to_owned();
+        self.beside("view", move |apps| {
+            if apps.carrier.accept_app_message(surface).is_err() {
+                return;
+            }
+            if let Some(view) = apps.surfaces.app_in(surface)
+                && let Some(message) = ViewMessage::read(&message)
+            {
+                let answer = message.ask.clone().and_then(|ask| apps.does(&view, surface, ask));
+                if let Some(answer) = message.answer(answer.as_deref().map_err(|refusal| *refusal)) {
+                    apps.carrier.send_app_message(surface, &answer).ok();
+                }
+            }
+            apps.carrier.return_app_credit(surface).ok();
+        });
+    }
+
+    /// Does what the page of `view` asks for. The answer is JSON.
+    fn does(&self, view: &McpAppViewId, surface: WebSurfaceHandle, ask: ViewAsk) -> Result<String, ViewRefusal> {
+        let nothing = || Ok(String::from("{}"));
+        let open = lock(&self.state)
+            .views
+            .get(view)
+            .filter(|open| open.is_there())
+            .and_then(|open| Some((open.number, open.of.clone()?, open.is_dark, open.room)));
+        let (number, of, is_dark, room) = open.ok_or(ViewRefusal::Failed)?;
+        let asks = |question: &ConnectorQuestion| self.ask_for(view, number, &of, question).ok_or(ViewRefusal::Failed);
+        let Source { directory, owner, .. } = of.clone();
+        let server_key = owner.server_key.clone();
+        match ask {
+            ViewAsk::Greet => Ok(ConnectorView::greeting(is_dark, room)),
+            ViewAsk::Ping => nothing(),
+            ViewAsk::Ready => {
+                let told = self.change(view, number, |open| open.view.is_told()).unwrap_or_default();
+                told.iter().for_each(|told| drop(self.carrier.send_app_message(surface, told)));
+                nothing()
+            }
+            ViewAsk::Call { name, args } => {
+                let whom = asks(&ConnectorQuestion::WhoMayCall {
+                    directory: directory.clone(),
+                    server_key,
+                    name: name.clone(),
+                })?;
+                if !is_for_views(whom.read_as::<Option<Vec<String>>>().flatten().as_deref()) {
+                    return Err(ViewRefusal::NotForViews);
+                }
+                let args = JsonDocument::from_json_text(&args).map_err(|_| ViewRefusal::BadParams)?;
+                asks(&ConnectorQuestion::Call { directory, owner, name, args }).map(|said| said.to_json_text())
+            }
+            ViewAsk::Read { uri } => {
+                asks(&ConnectorQuestion::Read { directory, server_key, uri }).map(|read| read.to_json_text())
+            }
+            ViewAsk::Tell { context } => {
+                let context = context.map(|context| JsonDocument::from_json_text(&context)).transpose();
+                let context = context.map_err(|_| ViewRefusal::BadParams)?;
+                let (session, view_id) = (owner.session, view.as_str().to_owned());
+                asks(&ConnectorQuestion::TellAssistant { directory, session, view_id, context })?;
+                nothing()
+            }
+            ViewAsk::Shrink { width, height } => {
+                self.change(view, number, |open| open.view.takes(width, height));
+                self.is_news();
+                nothing()
+            }
+        }
+    }
+
+    // ── the tasks ────────────────────────────────────────────────────────────────────────────
+
+    /// Asks the engine of `generation` for the tasks of `chat`.
+    fn look_for_tasks(&self, generation: EngineGeneration, chat: &SessionId) {
+        let question = ConnectorQuestion::Tasks { session: chat.as_str().to_owned() };
+        let tasks = self.ask(generation, &question, |_| self.engine.running_generation() == Some(generation));
+        let Some(tasks) = tasks.and_then(|tasks| tasks.read_as::<Vec<ConnectorTask>>()) else { return };
+        let is_news = {
+            let mut state = lock(&self.state);
+            tasks.into_iter().fold(false, |news, task| state.tasks.put(generation, task) | news)
+        };
+        if is_news {
+            self.is_news();
+        }
+    }
+}
+
+impl OpenView {
+    /// Whether it opens or is open.
+    fn is_there(&self) -> bool {
+        !matches!(self.view.stage(), ViewStage::Failed(_))
+    }
+}
+
+/// [`ConnectorApps`] as the host has it.
+pub(super) struct SharedApps(pub Arc<ConnectorApps>);
+
+impl ConnectorAppsPort for SharedApps {
+    fn wakes(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        self.0.wake.set(wake).ok();
+    }
+
+    fn take_news(&self) -> bool {
+        self.0.has_news.swap(false, Ordering::AcqRel)
+    }
+
+    fn told(&self, generation: EngineGeneration, news: ConnectorNews) {
+        let is_of = |of: &Source, directory: &str| of.generation == generation && of.directory == directory;
+        match news {
+            ConnectorNews::TaskChanged { task, .. } => {
+                if lock(&self.0.state).tasks.put(generation, *task) {
+                    self.0.is_news();
+                }
+            }
+            ConnectorNews::ServerClosed { directory, server_key } => {
+                let is_gone = |of: &Source| is_of(of, &directory) && of.owner.server_key == server_key;
+                self.0.end_views(ViewFailure::Disconnected, is_gone);
+            }
+            ConnectorNews::LocationClosed { directory } => {
+                self.0.end_views(ViewFailure::Disconnected, |of| is_of(of, &directory));
+            }
+        }
+    }
+
+    fn tasks_of(&self, chat: &SessionId) -> Vec<ConnectorTask> {
+        let runs = self.0.engine.running_generation();
+        let mut state = lock(&self.0.state);
+        if let Some(generation) = runs
+            && state.asked.insert((generation, chat.clone()))
+        {
+            state.asked.retain(|(of, _)| *of == generation);
+            let chat = chat.clone();
+            self.0.beside("tasks", move |apps| apps.look_for_tasks(generation, &chat));
+        }
+        state.tasks.of(chat.as_str())
+    }
+
+    fn end_task(&self, id: &str) {
+        let Some(generation) = self.0.engine.running_generation() else { return };
+        let Some(owner) = lock(&self.0.state).tasks.end(id) else { return };
+        let task = id.to_owned();
+        let asks = move |apps: &Arc<ConnectorApps>| {
+            let question = ConnectorQuestion::CancelTask { owner };
+            apps.ask(generation, &question, |_| apps.engine.running_generation() == Some(generation));
+            lock(&apps.state).tasks.end_answered(&task);
+            apps.is_news();
+        };
+        if !self.0.beside("task", asks) {
+            lock(&self.0.state).tasks.end_answered(id);
+        }
+    }
+
+    fn show_views(&self, shown: &[ShownView]) {
+        let runs = self.0.engine.running_generation();
+        self.0.end_views(ViewFailure::Disconnected, |of| runs != Some(of.generation));
+        let (left, new) = {
+            let mut state = lock(&self.0.state);
+            let left: Vec<_> =
+                state.views.keys().filter(|view| !shown.iter().any(|shown| shown.view == **view)).cloned().collect();
+            let left: Vec<_> =
+                left.into_iter().filter_map(|view| state.views.remove(&view).map(|open| (view, open.asked))).collect();
+            let mut new = Vec::new();
+            for ShownView { view, is_dark, room } in shown {
+                if let Some(open) = state.views.get_mut(view) {
+                    (open.is_dark, open.room) = (*is_dark, *room);
+                    continue;
+                }
+                state.opened += 1;
+                let number = state.opened;
+                let open = OpenView {
+                    number,
+                    view: ConnectorView::default(),
+                    is_dark: *is_dark,
+                    room: *room,
+                    of: None,
+                    page: None,
+                    asked: Vec::new(),
+                };
+                state.views.insert(view.clone(), open);
+                new.push((view.clone(), number));
+            }
+            (left, new)
+        };
+        self.0.say_farewell(left);
+        for (view, number) in new {
+            let opens = view.clone();
+            if !self.0.beside("view", move |apps| apps.open(&opens, number)) {
+                self.0.change(&view, number, |open| open.view.fails(ViewFailure::Disconnected));
+            }
+        }
+    }
+
+    fn view(&self, view: &McpAppViewId) -> Option<ConnectorView> {
+        lock(&self.0.state).views.get(view).map(|open| open.view.clone())
+    }
+
+    fn is_known_to_be_blocked(&self, view: &McpAppViewId) {
+        if let Some(open) = lock(&self.0.state).views.get_mut(view) {
+            open.view.is_known_to_be_blocked();
+        }
+    }
+
+    fn open_again(&self, view: &McpAppViewId) {
+        let mut state = lock(&self.0.state);
+        if state.views.get(view).is_some_and(|open| !open.is_there()) {
+            // The host asks for it with the next look.
+            state.views.remove(view);
+        }
+    }
+}

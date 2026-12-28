@@ -8,7 +8,7 @@
 use std::any::type_name;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 use codepuppy_account::{EnvironmentKey, EnvironmentTier, GatewayError, ProcessEndpointOverrides};
@@ -49,6 +49,7 @@ use codepuppy_workspace::WorkspaceFsPorts;
 
 use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
 use super::chats::database_of;
+use super::connector_apps::{ConnectorApps, SharedApps};
 use super::connectors::{EngineConnectorLauncher, EngineConnectors};
 use super::egress::{EgressListener, EngineDestinations, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
@@ -61,6 +62,7 @@ use super::{
     WalletPagePort, boot_id_mint, compose_with_sealer,
 };
 use crate::application::approval_desk::EgressDesk;
+use crate::application::connector_apps::ConnectorAppsPort;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
@@ -398,11 +400,23 @@ impl HostEnvironment {
             .account_gateway
             .ok_or(CompositionError::MissingProvider { capability: "account.sign-in", port: "AccountGateway" })?;
         let laid_out = Arc::new(LaidOut::default());
-        let previews = PaneViews {
+        let mut previews = PaneViews {
             carrier: Arc::clone(&ports.web_surfaces),
-            surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
+            surfaces: Arc::new(PreviewSurfaces::new(Arc::clone(&ports.web_surfaces))),
             laid_out: laid_out.clone(),
+            apps: None,
         };
+        // The pages of its connectors go out as an engine does, and there is none without a way for it.
+        let dialer = ports.egress.desk().map(|desk| desk.dialer());
+        let apps = ports.engine.as_ref().zip(dialer).map(|(engine, dialer)| {
+            ConnectorApps::new(
+                Arc::clone(engine),
+                Arc::clone(&previews.carrier),
+                Arc::clone(&previews.surfaces),
+                dialer,
+            )
+        });
+        previews.apps.clone_from(&apps);
         let website = SignInEndpoints(Arc::clone(&ports.account_link));
         let pages = Arc::new(WalletPages {
             browser: ports.browser,
@@ -412,7 +426,8 @@ impl HostEnvironment {
             failed: Mutex::default(),
             titled: Mutex::default(),
         });
-        let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone() };
+        let heard_by = apps.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone(), apps: heard_by };
         ports.web_surfaces.backend().report_to(Arc::new(news));
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
@@ -451,7 +466,7 @@ impl HostEnvironment {
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
             preview_views: Some(Arc::new(previews)),
-            connector_apps: None,
+            connector_apps: apps.map(|apps| Arc::new(SharedApps(apps)) as Arc<dyn ConnectorAppsPort>),
             account_link: Some(ports.account_link),
             runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,
@@ -465,8 +480,10 @@ impl HostEnvironment {
 /// The web views of the preview panes, on the carrier the wallet is on: a new account ends them all.
 struct PaneViews {
     carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
-    surfaces: PreviewSurfaces<PlatformWebSurfaceBackend>,
+    surfaces: Arc<PreviewSurfaces<PlatformWebSurfaceBackend>>,
     laid_out: Arc<LaidOut>,
+    /// The views of connectors; `None` without an engine that has any.
+    apps: Option<Arc<ConnectorApps>>,
 }
 
 /// The views that finished a page, or gave up on its document, since the previews last asked.
@@ -487,6 +504,8 @@ impl LaidOut {
 struct PageNews {
     wallet: Arc<WalletPages>,
     laid_out: Arc<LaidOut>,
+    /// They have the carrier, and with it whoever tells of its pages.
+    apps: Weak<ConnectorApps>,
 }
 
 impl PageEvents for PageNews {
@@ -510,6 +529,12 @@ impl PageEvents for PageNews {
     fn leaves(&self, handle: WebSurfaceHandle, url: &str) {
         self.wallet.leaves(handle, url);
     }
+
+    fn app_message(&self, handle: WebSurfaceHandle, message: &str) {
+        if let Some(apps) = self.apps.upgrade() {
+            apps.hears(handle, message);
+        }
+    }
 }
 
 impl PreviewViewsPort for PaneViews {
@@ -527,9 +552,10 @@ impl PreviewViewsPort for PaneViews {
     }
 
     fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
-        // Nothing in this build reads the document of an MCP application from its server or answers what
-        // it asks, so none is bound and none opens.
-        self.surfaces.follow_panes(panes, |_| None)
+        match &self.apps {
+            Some(apps) => apps.follow_panes(panes),
+            None => self.surfaces.follow_panes(panes, |_| None),
+        }
     }
 
     fn draw_in(&self, window: WindowId, container: &dyn ViewContainer) {

@@ -39,6 +39,7 @@ pub use connection::{
     ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
     EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, Lineage,
     LocalConnector, OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
+    ViewedCall,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use managed::{

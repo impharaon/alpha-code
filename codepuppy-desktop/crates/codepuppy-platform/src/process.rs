@@ -23,6 +23,8 @@
 //! each group's grace countdown only after its terminate request has been sent, and forces any
 //! remaining members once that grace has elapsed.
 
+#[cfg(unix)]
+use std::cell::Cell;
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::collections::BTreeSet;
@@ -304,6 +306,10 @@ trait ProcessTree: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// `(snapshot, host_pgid, live_proven)`.
+#[cfg(unix)]
+type Looked = (Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>);
+
 #[cfg(unix)]
 #[derive(Debug, Default)]
 struct UnixDescent {
@@ -362,11 +368,34 @@ impl UnixDescent {
     /// Updates the recorded descent from a fresh kernel snapshot and returns `(snapshot, host_pgid, live_proven)`. `None`
     /// while the system does not say whether any of it still runs: it did not list what runs, or said nothing of the last
     /// that is known here.
-    fn refresh(&mut self) -> Option<(Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>)> {
-        let unix_sys::Listed { rows, unsaid } = unix_sys::processes()?;
-        let looked = self.refresh_from(rows, &unsaid, std::process::id(), unix_sys::has_tree_mark);
-        let is_ours = |(pid, group): (&u32, &u32)| self.members.contains_key(pid) || self.groups.contains_key(group);
-        (!looked.2.is_empty() || !unsaid.iter().any(is_ours)).then_some(looked)
+    fn refresh(&mut self) -> Option<Looked> {
+        self.refresh_by(unix_sys::processes, unix_sys::has_tree_mark)
+    }
+
+    /// Before nothing of it runs any more, whoever does not say whether it has the mark is asked again. While something is
+    /// known to run nobody is waited for: there is another look before that is over.
+    fn refresh_by(
+        &mut self,
+        list: impl Fn() -> Option<unix_sys::Listed>,
+        has_mark: impl Fn(u32, &[u8]) -> Option<bool>,
+    ) -> Option<Looked> {
+        let mut looked = None;
+        left_behind::until_told(|| {
+            let unix_sys::Listed { rows, unsaid } = list()?;
+            let is_told = Cell::new(true);
+            let has_mark = |pid, entry: &[u8]| {
+                let told = has_mark(pid, entry);
+                is_told.set(is_told.get() && told.is_some());
+                told == Some(true)
+            };
+            let found = self.refresh_from(rows, &unsaid, std::process::id(), has_mark);
+            let is_ours =
+                |(pid, group): (&u32, &u32)| self.members.contains_key(pid) || self.groups.contains_key(group);
+            let is_live = !found.2.is_empty();
+            looked = (is_live || !unsaid.iter().any(is_ours)).then_some(found);
+            Some(is_live || is_told.get())
+        })?;
+        looked
     }
 
     /// Pure descent step over a snapshot `rows`. Of those in `unsaid` the system said nothing, each with its group: what is
@@ -377,7 +406,7 @@ impl UnixDescent {
         unsaid: &BTreeMap<u32, u32>,
         host_pid: u32,
         has_mark: impl Fn(u32, &[u8]) -> bool,
-    ) -> (Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>) {
+    ) -> Looked {
         let host_pgid = rows.iter().find(|row| row.pid == host_pid).map(|row| row.pgid);
         let forbidden_pgid = |pgid: u32| pgid <= 1 || pgid == host_pid || host_pgid.is_some_and(|own| pgid == own);
 

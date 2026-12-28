@@ -364,6 +364,23 @@ mod tests {
         assert_eq!(bench.written(&bench.fence(&[]), &names), ["home/.npmrc", "home/.gitconfig"]);
     }
 
+    /// The disk was full as the place was first looked at. What ran in that fence says nothing of where it is.
+    #[test]
+    fn nothing_can_be_laid_on_the_way_to_a_place_that_could_not_be_put_on_record() {
+        if !has_sandboxes() {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        let bench = Bench::new();
+        let base = Path::new(&bench.base);
+        sh("mkdir \"$1/home/OtherRepo\" && chmod 500 \"$1/data\"", base);
+        let unkept = bench.fence(&[]);
+        sh("chmod 700 \"$1/data\"", base);
+        let laid = bench.run(&unkept, "ln -s OtherRepo home/go 2>/dev/null && echo laid", &[]);
+        let names = ["home/OtherRepo/bin/x", "home/go/bin/x"];
+        let written = bench.written(&bench.fence(&[]), &names);
+        assert_eq!((laid.as_str(), written), ("", vec![names[1].to_owned()]));
+    }
+
     /// Nobody is refused a place because its drive takes long, and none is open that nobody could tell again.
     #[test]
     fn a_place_that_does_not_answer_is_where_it_was() {

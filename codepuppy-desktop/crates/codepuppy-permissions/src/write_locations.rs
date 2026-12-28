@@ -62,19 +62,20 @@ pub struct WriteLocations {
 /// What a look at the places opens.
 #[derive(Debug, Default)]
 pub struct LookedAt {
-    open: FreePlaces,
-    /// Those of it that were seen for the first time.
-    new: Vec<OpenPlace>,
+    /// Of the places on record.
+    known: FreePlaces,
+    /// Of those that were seen for the first time.
+    new: FreePlaces,
 }
 
 impl LookedAt {
-    /// What is open now that all of it `is_kept` or not: of a place that is not, nobody would know the next time where
-    /// it was.
+    /// What is open now that all of it `is_kept` or not. Of a place that is not, nobody would know the next time where
+    /// it was: it stays closed with all that has to be made on the way there, where a link would say it.
     pub fn open(self, is_kept: bool) -> FreePlaces {
-        let Self { mut open, new } = self;
-        if !is_kept {
-            open.places.retain(|place| !new.contains(place));
-            open.caches.retain(|cache| !new.iter().any(|place| place.path() == cache.as_str()));
+        let Self { known: mut open, new } = self;
+        if is_kept {
+            open.places.extend(new.places);
+            open.caches.extend(new.caches);
         }
         open
     }
@@ -97,7 +98,7 @@ impl WriteLocations {
         let of_cargo: Vec<PathBuf> = in_cargo.map(|real| PathBuf::from(real.path())).collect();
         let leads_astray = |cache: &Path| of_cargo.iter().any(|own| own.starts_with(cache) || cache.starts_with(own));
 
-        let LookedAt { mut open, mut new } = LookedAt::default();
+        let mut looked = LookedAt::default();
         for place in found {
             let is_cache = cargo.caches.contains(&place.listed);
             let is_closed =
@@ -105,14 +106,17 @@ impl WriteLocations {
             if is_closed || !protected.may_be_free(&place.real, home) {
                 continue;
             }
-            match self.places.iter_mut().find(|known| known.listed == place.listed) {
+            let open = match self.places.iter_mut().find(|known| known.listed == place.listed) {
                 Some(known) if known.real != place.real => continue,
-                Some(known) => known.missing.clone_from(&place.missing),
-                None => {
-                    new.push(place.real.clone());
-                    self.places.push(place.clone());
+                Some(known) => {
+                    known.missing.clone_from(&place.missing);
+                    &mut looked.known
                 }
-            }
+                None => {
+                    self.places.push(place.clone());
+                    &mut looked.new
+                }
+            };
             open.places.extend(place.missing.into_iter().map(OpenPlace::File));
             if is_cache {
                 open.caches.extend(CanonicalDirectory::new(place.real.path().to_owned()));
@@ -120,7 +124,7 @@ impl WriteLocations {
                 open.places.push(place.real);
             }
         }
-        LookedAt { open, new }
+        looked
     }
 
     /// The places that were ever open to an installation.
@@ -259,6 +263,22 @@ mod tests {
         let both = Some(vec![npm(), found(git.clone(), git, &[])]);
         assert_eq!(open(&mut known.clone(), both.clone(), false), ["/u/.npmrc"]);
         assert_eq!(open(&mut known, both, true), ["/u/.npmrc", "/u/.gitconfig"]);
+    }
+
+    /// What runs in the fence would say where it is: a link laid on the way there is where it is first seen the next time.
+    #[test]
+    fn nothing_is_made_on_the_way_to_a_place_that_is_not_kept() {
+        let at = |path: &str, missing: &str| found(folder(path), folder(path), &[missing]);
+        let (bin, lib) = (|| at("/u/.local/bin", "/u/.local"), || at("/u/.local/lib", "/u/.local"));
+        let go = || at("/u/go/bin", "/u/go");
+        let mut known = WriteLocations::default();
+        assert!(open(&mut known.clone(), Some(vec![go()]), false).is_empty());
+        open(&mut known, Some(vec![bin()]), true);
+        // For one that is on record it is, also where one needs it that is not.
+        let more = Some(vec![bin(), lib(), go()]);
+        assert_eq!(open(&mut known.clone(), more.clone(), false), ["/u/.local", "/u/.local/bin"]);
+        let all = ["/u/.local", "/u/.local/bin", "/u/.local", "/u/.local/lib", "/u/go", "/u/go/bin"];
+        assert_eq!(open(&mut known, more, true), all);
     }
 
     /// The document as it lies in the data roots.

@@ -1255,7 +1255,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     *website.held_catalog.lock().unwrap() = None;
     gate.open();
     refresh(&mut rt);
-    assert_eq!(offered(host_of(&rt)), [flash, pro]);
+    assert_eq!(offered(host_of(&rt)), Vec::<String>::new(), "nor is what account a was offered before");
     assert_eq!(kept(), platform_catalog(&[flash, pro]), "nor is it kept");
     assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
 }

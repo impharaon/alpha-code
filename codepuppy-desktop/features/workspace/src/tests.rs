@@ -153,14 +153,15 @@ fn page() -> ViewProps {
             ChangedFileView {
                 path: String::from("src/main.rs"),
                 kind: ChangeKind::Modified,
-                additions: 3,
+                additions: Some(3),
                 deletions: 1,
                 seen: Some(RevisionToken::of_bytes(b"main")),
             },
             ChangedFileView {
                 path: String::from("README.md"),
                 kind: ChangeKind::Added,
-                additions: 12,
+                // One of many new files, which is not read for that.
+                additions: None,
                 deletions: 0,
                 seen: Some(RevisionToken::of_bytes(b"read me")),
             },
@@ -369,6 +370,7 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
     assert_eq!((list.role(), list.label()), (A11yRole::List, Some("改动")));
     let first = a11y(&rt, &codepuppy_ui::list_item_key(CHANGES_KEY, 0));
     assert_eq!((first.role(), first.label()), (A11yRole::ListItem, Some("M src/main.rs  +3 −1")));
+    assert_eq!(a11y(&rt, &codepuppy_ui::list_item_key(CHANGES_KEY, 1)).label(), Some("A README.md"));
     assert_eq!(a11y(&rt, &action_list_key(CHANGES_KEY, 1, "stage")).role(), A11yRole::Button);
 
     // The press says which file was seen, for the host to leave another one alone.
@@ -851,7 +853,7 @@ fn a_long_way_to_a_folder_stays_inside_the_rail() {
     let change = |path: &str| ChangedFileView {
         path: format!("{long}/{long}/{path}"),
         kind: ChangeKind::Modified,
-        additions: 1200,
+        additions: Some(1200),
         deletions: 3400,
         seen: None,
     };

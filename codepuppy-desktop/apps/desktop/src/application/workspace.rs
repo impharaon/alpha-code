@@ -5318,7 +5318,7 @@ mod tests {
         look_at_all(&host, window);
         draw(&mut rt);
         press(&mut rt, &change_button(0, "open"));
-        assert_eq!(props(&host, window).changes.as_ref().unwrap()[0].additions, 2100);
+        assert_eq!(props(&host, window).changes.as_ref().unwrap()[0].additions, Some(2100));
         // 1 context line ("start") + 2100 added lines = 2101 total; DIFF_LINES = 2000 -> 101 omitted.
         let omitted_notice = rt.elements().into_iter().filter_map(|info| info.text).any(|text| text.contains("… +101"));
         assert!(omitted_notice, "cut diff must tell the user how many lines are missing (… +101)");

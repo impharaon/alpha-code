@@ -1034,10 +1034,11 @@ impl ForeignImportSession {
 
 /// Read-only filesystem and environment queries supplied by the host for [`scan_places`].
 pub trait ForeignScanSource {
-    /// Reads one file up to `max_bytes`, returning `(canonical_path, content)`.
+    /// Reads one file up to `max_bytes`, returning `(canonical_path, content)`; `None` when there is none.
     fn read_file(&self, path: &Path, max_bytes: usize) -> Option<(PathBuf, FileContent)>;
     /// Lists every file under `dir` up to `max_depth` levels matching `extension`, returning
-    /// `(canonical_path, relative_path, content)`.
+    /// `(canonical_path, relative_path, content)`. `dir`, and a folder below it, that could not be listed is one
+    /// [`FileContent::Unread`].
     fn read_dir(
         &self,
         dir: &Path,

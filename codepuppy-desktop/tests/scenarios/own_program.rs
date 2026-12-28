@@ -207,7 +207,7 @@ fn the_command_for_a_terminal_is_installed_where_the_user_may_write() {
     let file = folder.join(COMMAND);
     let looks_in = format!("/usr/bin:{}", folder.display());
     let program = home.path.join("Code Puppy.app/Contents/MacOS/Code Puppy");
-    let tool = CommandLineTool::new(&program, folder.clone(), move || looks_in.clone());
+    let tool = CommandLineTool::new(&program, folder.clone(), move || Some(looks_in.clone()));
     let ports = SystemPorts { command_line: Some(Arc::new(tool)), ..SystemPorts::default() };
     let mut desktop = Desktop::new("command", ports);
     let entry = |desktop: &Desktop| desktop.host.command_line().unwrap();
@@ -222,7 +222,7 @@ fn the_command_for_a_terminal_is_installed_where_the_user_may_write() {
         desktop.settles();
         entry(desktop)
     };
-    let ready = CommandLineEntry::Found(Ok(CommandLineState::Ready { file: file.clone(), on_path: true }));
+    let ready = CommandLineEntry::Found(Ok(CommandLineState::Ready { file: file.clone(), on_path: Some(true) }));
     assert_eq!(installs(&mut desktop), ready);
     assert!(fs::read_to_string(&file).unwrap().contains("Code Puppy.app"));
 
@@ -245,7 +245,10 @@ fn the_command_for_a_terminal_is_installed_from_its_row() {
     let home = TempRoot::new("command-row", BuildChannel::Dev);
     let folder = home.path.join(".local/bin");
     let program = home.path.join("Code Puppy.app/Contents/MacOS/Code Puppy");
-    let tool = CommandLineTool::new(&program, folder.clone(), || String::from("/usr/bin"));
+    let is_silent = Arc::new(AtomicBool::new(false));
+    let shell = Arc::clone(&is_silent);
+    let said = move || (!shell.load(Ordering::SeqCst)).then(|| String::from("/usr/bin"));
+    let tool = CommandLineTool::new(&program, folder.clone(), said);
     let ports = SystemPorts { command_line: Some(Arc::new(tool)), ..SystemPorts::default() };
     let mut desktop = Desktop::new("command-row-root", ports);
     let shows = |desktop: &Desktop, words: &str| {
@@ -264,6 +267,13 @@ fn the_command_for_a_terminal_is_installed_from_its_row() {
         assert!(shows(&desktop, words), "{words}");
     }
     assert!(element(&desktop.rt, INSTALL).is_none());
+
+    // The shell does not say where it looks this time: the user is not told to change that.
+    is_silent.store(true, Ordering::SeqCst);
+    press_only(&mut desktop.rt, "settings/tab-general");
+    press_only(&mut desktop.rt, "settings/tab-runtimes");
+    desktop.settles();
+    assert_eq!((shows(&desktop, "就绪"), shows(&desktop, &not_on_path)), (true, false));
 
     // The file of somebody else is named, and there is nothing to press.
     std::fs::write(&file, "echo mine").unwrap();

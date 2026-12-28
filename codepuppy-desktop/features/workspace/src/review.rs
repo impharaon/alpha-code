@@ -51,7 +51,8 @@ pub(crate) fn change_at(props: &ViewProps, index: usize) -> Option<FeatureAction
 }
 
 fn change_entry(change: &ChangedFileView) -> String {
-    format!("{} {}  +{} −{}", change.kind.letter(), change.path, change.additions, change.deletions)
+    let counts = change.additions.map(|additions| format!("  +{additions} −{}", change.deletions)).unwrap_or_default();
+    format!("{} {}{counts}", change.kind.letter(), change.path)
 }
 
 /// The lines `hunks` begin with, before and after: what stands in `@@ -12,7 +12,9 @@`.

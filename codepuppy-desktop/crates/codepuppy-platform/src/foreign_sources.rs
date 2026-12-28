@@ -6,10 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_extensions::foreign::{ExistingEntry, FileContent};
+use codepuppy_extensions::foreign::{ExistingEntry, FileContent, Unread};
 use codepuppy_extensions::foreign_import::{ForeignScanSource, ScannedPlaces, scan_places};
 use codepuppy_preview::PreviewReadError;
 use codepuppy_workspace::TreeRowKind;
@@ -86,7 +87,13 @@ impl ForeignScanSource for ForeignSourceEnv {
             Err(PreviewReadError::TooLarge) => {
                 Some((path.to_path_buf(), FileContent::TooLarge { bytes: max_bytes.saturating_add(1) }))
             }
-            Err(_) => None,
+            Err(PreviewReadError::NoPermission | PreviewReadError::Io) => {
+                // What the system said last counts: a try that comes out well was only refused for a moment.
+                let why = unread(std::fs::File::open(path).err());
+                why.map(|why| (path.to_path_buf(), FileContent::Unread(why)))
+            }
+            // What is there is not a file this could be about.
+            Err(PreviewReadError::NotFound | PreviewReadError::NotAFile | PreviewReadError::NotContained) => None,
         }
     }
 
@@ -97,12 +104,19 @@ impl ForeignScanSource for ForeignSourceEnv {
         max_depth: usize,
         max_bytes: usize,
     ) -> Vec<(PathBuf, String, FileContent)> {
-        let Ok(identity) = directory_identity(root) else { return Vec::new() };
+        // One entry stands for the files of a folder that could not be listed.
+        let unlisted = |folder: &Path, relative: &str| {
+            let why = unread(std::fs::read_dir(folder).err())?;
+            Some((folder.to_path_buf(), relative.to_owned(), FileContent::Unread(why)))
+        };
+        let Ok(identity) = directory_identity(root) else { return unlisted(root, "").into_iter().collect() };
         let Ok(root_dir) = CanonicalDirectory::new(identity.canonical.to_string_lossy()) else { return Vec::new() };
         let mut expanded = BTreeSet::new();
         let mut limits = BTreeMap::from([(String::new(), usize::MAX)]);
         let rows = loop {
-            let Ok(rows) = list_tree_with_limits(&root_dir, &expanded, &limits, usize::MAX) else { return Vec::new() };
+            let Ok(rows) = list_tree_with_limits(&root_dir, &expanded, &limits, usize::MAX) else {
+                return unlisted(&identity.canonical, "").into_iter().collect();
+            };
             let mut more = false;
             for row in &rows {
                 if row.kind == TreeRowKind::Folder
@@ -118,9 +132,13 @@ impl ForeignScanSource for ForeignSourceEnv {
             }
         };
         rows.into_iter()
-            .filter(|row| row.kind == TreeRowKind::File)
             .filter_map(|row| {
                 let full = identity.canonical.join(&row.path);
+                match row.kind {
+                    TreeRowKind::File => {}
+                    TreeRowKind::Unreadable => return unlisted(&full, row.path.trim_end_matches('/')),
+                    TreeRowKind::Folder | TreeRowKind::Omitted { .. } => return None,
+                }
                 full.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case(extension))
@@ -136,6 +154,16 @@ impl ForeignScanSource for ForeignSourceEnv {
             ForeignSourceEnvKind::System => user_variable(name).is_some_and(|val| !val.is_empty()),
             ForeignSourceEnvKind::Isolated { vars, .. } => vars.get(name).is_some_and(|val| !val.is_empty()),
         }
+    }
+}
+
+/// Why something that is there was not read, by what the system said as it was tried once more. `None` when nothing is
+/// there.
+fn unread(refused: Option<std::io::Error>) -> Option<Unread> {
+    match refused.map(|error| error.kind()) {
+        Some(ErrorKind::NotFound | ErrorKind::NotADirectory) => None,
+        Some(ErrorKind::PermissionDenied) => Some(Unread::NoPermission),
+        Some(_) | None => Some(Unread::Device),
     }
 }
 
@@ -216,6 +244,42 @@ mod tests {
         assert_eq!(fs::read(&nested_target).unwrap(), b"Nested check.\n");
         assert_eq!(fs::metadata(&nested_target).unwrap().modified().unwrap(), mtime_before);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Somebody else's file or folder is not one that is not there: the list says so where it would have been.
+    #[cfg(unix)]
+    #[test]
+    fn what_could_not_be_read_is_listed_and_what_is_not_there_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use codepuppy_extensions::foreign::{EntryOutcome, UnimportableReason};
+
+        let root = temp_root("unread");
+        let locked = |path: &str, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        fs::create_dir_all(root.join(".claude/agents")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands/team")).unwrap();
+        for file in [".claude.json", ".claude/agents/a.md", ".claude/commands/b.md", ".claude/commands/team/c.md"] {
+            fs::write(root.join(file), b"Look at it.\n").unwrap();
+        }
+        // Nothing lies below a file.
+        fs::write(root.join(".codex"), b"").unwrap();
+        let closed = [".claude.json", ".claude/agents", ".claude/commands/team"];
+        closed.iter().for_each(|path| locked(path, 0o000));
+        let scanned = ForeignSourceEnv::isolated(root.clone(), BTreeMap::new()).scan(None, Vec::new());
+        closed.iter().for_each(|path| locked(path, 0o700));
+        let mut said: Vec<_> = scanned
+            .report
+            .entries
+            .iter()
+            .map(|entry| match &entry.outcome {
+                EntryOutcome::Unimportable(UnimportableReason::Unread(why)) => (entry.name.as_str(), Some(*why)),
+                _ => (entry.name.as_str(), None),
+            })
+            .collect();
+        said.sort_by_key(|(name, _)| *name);
+        let closed = Some(Unread::NoPermission);
+        assert_eq!(said, [(".claude.json", closed), ("agents", closed), ("b", None), ("team", closed)]);
         let _ = fs::remove_dir_all(&root);
     }
 

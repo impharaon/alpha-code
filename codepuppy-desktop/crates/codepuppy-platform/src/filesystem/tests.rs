@@ -509,7 +509,7 @@ fn act(
 
 fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
     let changes = git.changes().unwrap().into_iter();
-    changes.map(|change| (change.path, change.kind, change.additions, change.deletions)).collect()
+    changes.map(|change| (change.path, change.kind, change.additions.unwrap(), change.deletions)).collect()
 }
 
 #[test]
@@ -841,10 +841,10 @@ fn repro_20000_untracked_files_budget_caps_opens_and_does_not_block_other_action
         "20,000 untracked files must not open every file past budget: opens={opens}, other_file_action_waited_ms={}",
         waited.as_millis()
     );
-    // An unread file beyond the budget keeps its name, unread page mark (+0 -0), and drawn-list
-    // stat_revision stamp: untouched can be staged, externally modified after listing is rejected.
+    // An unread file beyond the budget keeps its name and its drawn-list stat_revision stamp: untouched can be staged,
+    // externally modified after listing is rejected. Its lines were not counted, which is not to have none.
     let beyond = listed.iter().find(|c| c.path == "u/f19999.txt").unwrap();
-    assert_eq!((beyond.kind, beyond.additions, beyond.deletions), (GitChangeKind::Added, 0, 0));
+    assert_eq!((beyond.kind, beyond.additions, beyond.deletions), (GitChangeKind::Added, None, 0));
     git.stage(&beyond.path, beyond.seen.as_ref()).unwrap();
     let changed_beyond = listed.iter().find(|c| c.path == "u/f19998.txt").unwrap();
     put(&scratch, &changed_beyond.path, "written-later\n");

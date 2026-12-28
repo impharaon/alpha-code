@@ -115,7 +115,8 @@ pub struct GitChange {
     /// Workspace-relative.
     pub path: String,
     pub kind: GitChangeKind,
-    pub additions: u32,
+    /// `None` when they were not counted: not every new file is read for that.
+    pub additions: Option<u32>,
     pub deletions: u32,
     /// What the file held when it was compared, `None` when there was none: what is done about the change goes
     /// by this.

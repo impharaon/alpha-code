@@ -395,7 +395,18 @@ impl ForeignIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileContent {
     Bytes(Vec<u8>),
-    TooLarge { bytes: usize },
+    TooLarge {
+        bytes: usize,
+    },
+    /// It is there, and what it says is not known. A folder that could not be listed is one of these too.
+    Unread(Unread),
+}
+
+/// Why something that is there could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    NoPermission,
+    Device,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -486,6 +497,7 @@ impl ImportableItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnimportableReason {
     FileTooLarge { bytes: usize, limit: usize },
+    Unread(Unread),
     InvalidUtf8,
     InvalidJson,
     InvalidToml,
@@ -958,6 +970,7 @@ fn read_text(file: &SourceFile) -> Result<&str, UnimportableReason> {
             return Err(UnimportableReason::FileTooLarge { bytes: b.len(), limit });
         }
         FileContent::Bytes(b) => b.as_slice(),
+        FileContent::Unread(why) => return Err(UnimportableReason::Unread(*why)),
     };
     std::str::from_utf8(bytes).map(|t| t.trim_start_matches('\u{feff}')).map_err(|_| UnimportableReason::InvalidUtf8)
 }

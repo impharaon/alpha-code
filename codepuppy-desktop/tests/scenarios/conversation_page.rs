@@ -1142,9 +1142,8 @@ fn a_turn_the_engine_does_not_let_go_on_is_offered_again_and_nothing_is_written_
         let button = go_on(&rt).unwrap();
         press(&mut rt, &button);
         until(&mut rt, "that it is refused", |_| !world.engine.state().refuses_next_message);
-        until(&mut rt, "that it is said", |rt| {
-            says(rt, "conversation/rejected").is_some_and(|said| said.contains("This turn didn’t continue"))
-        });
+        let stays = Some(Message::ConversationTurnStays.key());
+        until(&mut rt, "that it is said", |rt| says(rt, "conversation/rejected") == stays);
         assert_eq!((value(&rt, COMPOSER).as_str(), waiting(&rt)), (has, Vec::new()));
         assert!(go_on(&rt).is_some(), "{:?}", drawn(&rt));
     }

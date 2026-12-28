@@ -37,7 +37,7 @@ use crate::dock::{CancelQueuedRequest, SendNow};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
-use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
+use crate::on_its_way::{Repeated, Unclear, joined, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -457,6 +457,11 @@ impl SessionService {
         match command {
             Command::EditDraft { key, text } => self.edit_draft(key, |draft| draft.text = text),
             Command::AppendToDraft { key, typed } => self.edit_draft(key, |draft| draft.text.push_str(&typed)),
+            Command::AddToDraft { key, words } => self.edit_draft(key, |draft| {
+                if !draft.text.trim_end().ends_with(&words) {
+                    draft.text = joined(&draft.text, &words);
+                }
+            }),
             Command::DeleteBackward { key } => self.edit_draft(key, |draft| {
                 draft.text.pop();
             }),
@@ -2274,8 +2279,8 @@ impl SessionService {
 
 /// The attachment that sends the file `sent` once more. `address` is the address of a file by its path in the folder of
 /// the chat. `None` when nobody knows where it is.
-fn attached_again(sent: &AttachmentPart, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {
-    let AttachmentPart { mime, url, filename } = sent.clone();
+pub(crate) fn attached_again(sent: &AttachmentPart, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {
+    let AttachmentPart { mime, url, filename, .. } = sent.clone();
     // What went along as it was is in the address itself. Any other file is read again, which finds out what it is.
     let (mime, url) = match url.as_str() {
         "" => return None,

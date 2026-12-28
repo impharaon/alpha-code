@@ -27,8 +27,9 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
+use crate::service::attached_again;
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
-use crate::{LastAgent, LastModel};
+use crate::{AttachmentRef, LastAgent, LastModel};
 
 pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
 pub use rows::TimelineRow;
@@ -84,6 +85,12 @@ pub struct AttachmentPart {
 impl AttachmentPart {
     pub fn class(&self) -> AttachmentClass {
         classify_attachment(self.filename.as_deref().unwrap_or(&self.url), &self.mime)
+    }
+
+    /// The attachment that sends it once more. `address` is the address of a file by its path in the folder of the
+    /// chat. `None` when nobody knows where it is.
+    pub fn again(&self, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {
+        attached_again(self, address)
     }
 }
 

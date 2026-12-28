@@ -94,7 +94,7 @@ impl Snapshot {
         self.beside_as(key, item).is_some()
     }
 
-    fn beside_as(&self, key: &DraftKey, item: &InboxItemId) -> Option<DraftId> {
+    pub(super) fn beside_as(&self, key: &DraftKey, item: &InboxItemId) -> Option<DraftId> {
         let is_it = |kept: &KeptDraft| kept.waits.as_ref().is_some_and(|message| message.as_str() == item.as_str());
         self.beside(key).into_iter().find(|(_, kept)| is_it(kept)).map(|(id, _)| id)
     }

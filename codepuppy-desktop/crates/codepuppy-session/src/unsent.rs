@@ -14,6 +14,7 @@
 //! is a message that came back while something newer was written, the chat shows it [beside] the composer.
 
 pub mod beside;
+mod taken_back;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -353,6 +354,7 @@ impl PersistedOutgoing {
             failures: 0,
             retry_at_ms: None,
             chat_was: ChatWas::AtWork,
+            is_to_edit: false,
             has_begun: false,
             beside: BTreeSet::new(),
         }

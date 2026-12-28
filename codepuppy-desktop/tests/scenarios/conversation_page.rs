@@ -51,6 +51,10 @@ use production::poll_until;
 use serde_json::{Value, json};
 use support::*;
 
+/// Where the menu of a message that waits has it go on in the composer, and where it goes away.
+const BACK: usize = 1;
+const REMOVE: usize = 3;
+
 fn window(host: &DesktopHost) -> Runtime<WindowShell> {
     opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)))
 }
@@ -992,7 +996,7 @@ fn a_message_behind_a_command_goes_out_after_it() {
     assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (vec!["/deploy to staging".to_owned()], ""));
     let menu = queued_menu_key(QUEUE, 0);
     press(&mut rt, &menu);
-    press(&mut rt, &menu_item_key(&menu, 2));
+    press(&mut rt, &menu_item_key(&menu, REMOVE));
     until(&mut rt, "that it is gone", |rt| waiting(rt).is_empty());
     until(&mut rt, "that nothing is asked any more", |rt| element(rt, &card("allow-once")).is_none());
 
@@ -1215,6 +1219,44 @@ fn a_turn_the_engine_does_not_let_go_on_is_offered_again_and_nothing_is_written_
     quit(host, vec![rt]);
 }
 
+/// A message that waits goes on in the composer, behind what is written there by then, and the letters that are typed next
+/// go on with it. The engine has it no more. What is sent then is what the user made of it, once.
+#[test]
+fn a_waiting_message_is_written_on_in_the_composer_and_sent_as_it_is_then() {
+    let world = World::new("chat-written-on");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "hello");
+    for text in ["first", "second"] {
+        fill(&mut rt, COMPOSER, text);
+        key(&mut rt, Key::Enter, Mods::NONE);
+        until(&mut rt, "the queue", |rt| waiting(rt).last().is_some_and(|last| last == text));
+    }
+    let goes_back = |rt: &mut Runtime<WindowShell>| {
+        let menu = queued_menu_key(QUEUE, 0);
+        press(rt, &menu);
+        assert_eq!(label_of(rt, &menu_item_key(&menu, BACK)).as_deref(), Some("Back to composer"));
+        press(rt, &menu_item_key(&menu, BACK));
+    };
+    goes_back(&mut rt);
+    until(&mut rt, "the message", |rt| value(rt, COMPOSER) == "first");
+    assert_eq!((waiting(&rt), focused(&rt).as_deref()), (vec!["second".to_owned()], Some(COMPOSER)));
+    type_text(&mut rt, ", changed");
+    goes_back(&mut rt);
+    until(&mut rt, "the other one", |rt| value(rt, COMPOSER) == "first, changed\n\nsecond");
+    assert_eq!((waiting(&rt), world.engine.state().chats[&session].inbox.len()), (Vec::new(), 0));
+    assert!(is_at_work(&rt) && element(&rt, WINDOW_ERROR_KEY).is_none());
+
+    let whole = "first, changed\n\nsecond";
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "that it waits", |rt| waiting(rt) == [whole] && value(rt, COMPOSER).is_empty());
+    let inbox = world.engine.state().chats[&session].inbox.clone();
+    let texts: Vec<_> = inbox.iter().map(|item| item["payload"]["text"].as_str().unwrap()).collect();
+    assert_eq!((texts, world.engine.prompts_of(whole)), (vec![whole], 1));
+    quit(host, vec![rt]);
+}
+
 /// The answer that was on its way ends for the message. When the engine then does not let it go, it waits on and
 /// the next press sends it, as it sends one that a stop left waiting.
 #[test]
@@ -1320,7 +1362,7 @@ fn what_comes_back_while_the_next_message_is_written_waits_in_a_row_until_it_is_
     empty(&mut rt, COMPOSER);
     is_refused(&mut rt, "never mind", "what now");
     assert_eq!(waiting(&rt), ["never mind"]);
-    does(&mut rt, 2);
+    does(&mut rt, REMOVE);
     until(&mut rt, "that it is gone", |rt| waiting(rt).is_empty());
     assert_eq!((node(&rt, QUEUE).is_none(), value(&rt, COMPOSER).as_str()), (true, "what now"));
     press(&mut rt, "conversation/send");
@@ -1328,6 +1370,13 @@ fn what_comes_back_while_the_next_message_is_written_waits_in_a_row_until_it_is_
     assert_eq!((world.engine.prompts_of("never mind"), world.engine.prompts_of("tidy up")), (0, 1));
     world.engine.end_turn(&session);
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    // It goes on in the composer, behind what is written there.
+    is_refused(&mut rt, "never mind", "what now");
+    does(&mut rt, BACK);
+    assert_eq!((waiting(&rt), value(&rt, COMPOSER).as_str()), (Vec::new(), "what now\n\nnever mind"));
+    assert!(node(&rt, "conversation/rejected").is_none(), "{:?}", drawn(&rt));
+    empty(&mut rt, COMPOSER);
 
     // So are all of them at once.
     is_refused(&mut rt, "not this", "nor that");

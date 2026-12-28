@@ -12,7 +12,7 @@ use codepuppy_contracts::entities::{CloudJobId, MessageId, WorkspaceId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 
-use crate::{AttachmentRef, DraftKey};
+use crate::{AttachmentRef, DraftKey, FileVersion};
 
 /// Video file extensions recognised without a MIME type (`MEDIA_EXTENSIONS.video`).
 const VIDEO_EXTENSIONS: [&str; 14] =
@@ -370,6 +370,19 @@ impl MediaPrefetchCoordinator {
             TranscriptPrefetchState::Queued
             | TranscriptPrefetchState::Transcribing { .. }
             | TranscriptPrefetchState::Failed { .. } => None,
+        }
+    }
+
+    /// `draft` has `message` back, with its files as `revisions` says: it holds what they were transcribed to for that.
+    pub(crate) fn comes_back(
+        &mut self,
+        message: &MessageId,
+        draft: &DraftKey,
+        revisions: &BTreeMap<String, FileVersion>,
+    ) {
+        for (key, entry) in self.entries.iter_mut().filter(|(_, entry)| entry.sent_with.contains(message)) {
+            let its = revisions.iter().filter(|(_, file)| file.last_read() == Some(key.digest));
+            entry.holders.extend(its.map(|(url, _)| PrefetchHolder { draft: draft.clone(), url: url.clone() }));
         }
     }
 

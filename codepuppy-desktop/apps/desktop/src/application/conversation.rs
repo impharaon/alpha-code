@@ -32,7 +32,7 @@ use super::use_cases::HostEffect;
 use super::*;
 use crate::bindings::chat_installs;
 use crate::composition::engine::EngineDemand;
-use crate::shell::DropTarget;
+use crate::shell::{DropTarget, SystemAsk};
 use crate::windows::PageTextField;
 
 mod comments;
@@ -1590,6 +1590,16 @@ impl DesktopHost {
                 core.conversation.session.apply(codepuppy_session::Command::SendNow { key, directory, item })?;
                 core.follow_waiting_sends();
                 return core.drain_session_effects(Some(window));
+            }
+            ConversationAction::TakeBackQueued(item) => {
+                let mut core = self.core.borrow_mut();
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
+                let directory = core.chat_folder(window).cloned().ok_or(HostError::NoChatSession)?;
+                core.kernel.redraw();
+                core.conversation.session.take_back_waiting(&key, &item, directory);
+                core.follow_waiting_sends();
+                core.windows.ask_system(window, SystemAsk::Focus(feature_conversation::COMPOSER));
+                return Ok(());
             }
             ConversationAction::CancelQueued(item) => {
                 // The engine owns the queue; its inbox event takes the item off the timeline.

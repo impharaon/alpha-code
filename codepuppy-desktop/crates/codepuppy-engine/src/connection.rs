@@ -86,6 +86,17 @@ impl ConnectionSpec {
     }
 }
 
+/// What one turn of a chat left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnLeft {
+    /// What it answered last; empty when it answered nothing.
+    pub said: String,
+    /// What its tools and those of its subagents wrote.
+    pub writes: Vec<ToolWrite>,
+    /// How many of its subagents could not be read. What they wrote is missing.
+    pub unread: usize,
+}
+
 /// Why a connection was not opened. None of these sent anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
@@ -291,6 +302,11 @@ impl EngineConnectionHandle {
     /// What the tools of `session` and of the subagents it sent out wrote.
     pub fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
         history::tool_writes(self, session)
+    }
+
+    /// What the turn left that the prompt `opened` of `session` began; `None` when that prompt is not there any more.
+    pub fn turn_left(&self, session: &SessionId, opened: &MessageId) -> Result<Option<TurnLeft>, EngineReadError> {
+        history::turn_left(self, session, opened)
     }
 
     /// The approvals a session waits for, as after events were missed.

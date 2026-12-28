@@ -775,6 +775,14 @@ impl AutomationHost {
         self.tick(owner, ids, clock).map(|_| ())
     }
 
+    /// Looks up every unfinished run now, whenever the next look would be, and starts none.
+    pub(crate) fn look_up(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<(), AutomationError> {
+        self.with(true, ids, clock, |service, ctx| Ok(service.follow(&BTreeSet::new(), ctx)))?;
+        self.watch.watched().cadence.note_followed(clock.monotonic());
+        self.close_ended(ids, clock);
+        Ok(())
+    }
+
     /// Puts on record that what was due at `at` got no engine because of `reason`. It stays due.
     pub(crate) fn record_unstarted(
         &mut self,

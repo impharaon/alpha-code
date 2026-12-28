@@ -584,6 +584,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
     assert!(element(&rt, "automation/run-0-status").is_some(), "the run is in the history");
     let mutations = inbox.mutations();
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     assert!(previews.take_asked().contains(&report), "the report is re-authorised before it is read");
     assert!(
         host_of(&rt).take_preview_effects().iter().any(|effect| matches!(effect, Effect::Fetch { .. })),
@@ -593,6 +594,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
     assert!(host_of(&rt).shows(rt.state.window(), Surface::Workspace));
     press(&mut rt, Surface::Automations.tab_key());
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     press(&mut rt, Surface::Automations.tab_key());
     assert_eq!(inbox.mutations(), mutations, "reopening a report dispatches nothing");
     assert_eq!(inbox.execution_count(), 1);
@@ -646,6 +648,7 @@ fn of_two_consecutive_runs_the_automations_page_shows_the_latest() {
     let expected = [said(Message::AutomationRunSucceeded), said(Message::AutomationRunFailed), None];
     assert_eq!(statuses, expected, "both runs are in the history, the latest first");
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     assert_eq!(previews.take_asked(), vec![report], "the latest run's report is reopened");
 }
 

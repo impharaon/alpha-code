@@ -27,6 +27,7 @@ use self::changes::Changes;
 use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
+use self::run_sheet::RunSheet;
 use self::sidecar_answers::linked;
 use super::models::saved_default;
 use super::system::alerts::Alert;
@@ -39,6 +40,7 @@ mod in_cloud;
 mod login;
 mod model;
 pub(crate) mod page;
+pub(crate) mod run_sheet;
 
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);
@@ -108,6 +110,9 @@ pub(super) type LedgerChange =
 pub(super) type Settled = Box<
     dyn FnOnce(&mut Own<'_, AutomationScope>, &mut Effects, Result<(), AutomationError>) -> Option<HostError> + Send,
 >;
+
+/// Hears what was read from an engine; `None` where nobody answered.
+type Heard<T> = Box<dyn FnOnce(&mut Own<'_, AutomationScope>, &mut Effects, Option<T>) -> Option<HostError> + Send>;
 
 /// A change of the automations that is made in the background.
 pub(super) struct AutomationJob {
@@ -201,6 +206,8 @@ pub(crate) struct AutomationWindow {
     filter: TaskFilter,
     new: Option<NewTask>,
     page: TaskPage,
+    /// The run it looks at by itself.
+    sheet: Option<RunSheet>,
     tickets: u64,
     under_way: Vec<Press>,
     /// The user is to choose a folder for an automation, or for the new one (`None`).
@@ -378,45 +385,63 @@ impl AutomationScope {
         work.if_lost(move |own, _, _| own.end_press(window, press.as_ref()))
     }
 
-    /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
-    /// without an answer needs no engine to be started. A window that closed waits for no report.
-    fn report_step(asked: ReportAsked, step: Box<dyn FnOnce() -> Option<EngineStep> + Send>) -> Job<Self> {
-        let window = asked.window;
+    /// Takes `step` on the engine lane until the engine is there, then does `read` with it, which `settled` hears: `None`
+    /// where nobody answered. A step without an answer needs no engine to be started. A window that closed waits for
+    /// nothing.
+    fn read_step<T: Send + 'static>(
+        window: WindowId,
+        step: Box<dyn FnOnce() -> Option<EngineStep> + Send>,
+        read: Box<dyn FnOnce() -> Option<T> + Send>,
+        settled: Heard<T>,
+    ) -> Job<Self> {
         let work = move || -> Settle<Self> {
             let read = match step() {
                 Some(EngineStep::Waiting(wait)) => {
-                    return Box::new(move |_, standing, effects| {
-                        if standing.is_current() {
-                            effects.go_on(Self::report_step(asked, Box::new(|| Some(EngineStep::wait(wait)))));
+                    return Box::new(move |own, standing, effects| {
+                        if !standing.is_current() {
+                            settled(own, effects, None);
+                            return None;
                         }
+                        effects.go_on(Self::read_step(
+                            window,
+                            Box::new(|| Some(EngineStep::wait(wait))),
+                            read,
+                            settled,
+                        ));
                         None
                     });
                 }
                 Some(EngineStep::Offline) => None,
-                // The engine is held until the report is read.
+                // The engine is held until it is read.
                 held => {
-                    let read = asked.read();
+                    let read = read();
                     drop(held);
                     read
                 }
             };
             Box::new(move |own, standing, effects| {
-                let ReportAsked { window, automation, report, .. } = asked;
-                if !standing.is_current() {
-                    return None;
-                }
-                let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
-                // Without its text the pane says that the report cannot be shown.
-                if let Some(text) = text {
-                    own.keep_report(window, automation, report.clone(), text);
-                }
-                effects.raise(AutomationEffect::ShowReport { window, report });
-                None
+                let is_current = standing.is_current();
+                settled(own, effects, read.filter(|_| is_current)).filter(|_| is_current)
             })
         };
-        let work = Job::on(LaneName::Engine, work).asked_in(window).within(&[Scope::Account, Scope::Window]);
-        // The report asked for last is the one to show.
-        work.the_latest("automation.report")
+        Job::on(LaneName::Engine, work).asked_in(window).within(&[Scope::Account, Scope::Window])
+    }
+
+    /// Reads the report that was asked for last, which is the one to show.
+    fn report_step(asked: ReportAsked, step: Box<dyn FnOnce() -> Option<EngineStep> + Send>) -> Job<Self> {
+        let ReportAsked { window, automation, .. } = &asked;
+        let (window, automation, report) = (*window, automation.clone(), asked.report.clone());
+        let settled = move |own: &mut Own<'_, Self>, effects: &mut Effects, read: Option<Option<String>>| {
+            let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
+            // Without its text the pane says that the report cannot be shown.
+            if let Some(text) = text {
+                own.keep_report(window, automation, report.clone(), text);
+            }
+            effects.raise(AutomationEffect::ShowReport { window, report });
+            None
+        };
+        let read = Box::new(move || asked.read());
+        Self::read_step(window, step, read, Box::new(settled)).the_latest("automation.report")
     }
 }
 
@@ -963,7 +988,7 @@ impl DesktopHost {
                 begun = core.turn_automation(window, id, enabled);
             }
             AutomationAction::RunNow(id) => {
-                begun = core.run_automation(window, id);
+                begun = core.run_again(window, id);
             }
             AutomationAction::CancelRun(run) => {
                 let press = Press::Stop(run.clone());
@@ -971,7 +996,13 @@ impl DesktopHost {
                     host.stop(&run, ids, clock).map(|_| ())
                 }));
             }
-            AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
+            AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run(window, run),
+            AutomationAction::CloseRun => core.close_run(window),
+            AutomationAction::LookAtRun(run) => begun = core.look_at_run(window, run),
+            AutomationAction::ReadRun(run) => begun = core.read_run_again(window, &run),
+            AutomationAction::ShowReport(run) => begun = core.open_run_report(window, &run),
+            AutomationAction::OpenRunFile { run, path } => begun = core.open_run_file(window, &run, path),
+            AutomationAction::CopyRun(run) => core.copy_run(window, &run),
             AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
             AutomationAction::FetchFiles(job) => begun = core.fetch_cloud_files(&job),
             AutomationAction::OpenRunChat(run) => begun = core.open_run_chat(window, &run),
@@ -2503,6 +2534,12 @@ mod tests {
         press(rt, &codepuppy_ui::components::menu_item_key(key, index));
     }
 
+    /// Opens the report of the run at the top.
+    fn shows_report(rt: &mut Runtime<crate::WindowShell>) {
+        press(rt, "automation/result#0");
+        press(rt, "automation/run-report");
+    }
+
     /// Chooses the option at `index` of the list `key`.
     fn select(rt: &mut Runtime<crate::WindowShell>, key: &str, index: usize) {
         press(rt, key);
@@ -3983,6 +4020,53 @@ mod tests {
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
     }
 
+    /// Nobody said what became of the start of a run. The user looks at it again as often as they want: it stays that
+    /// run and begins once at most, and as soon as somebody answers for it the page says how it ended.
+    #[test]
+    fn a_run_nobody_answered_for_is_looked_at_again_and_is_never_run_a_second_time() {
+        let world = World::new("looked-at").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        world.inbox().lose(Loss::StageReceipt);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        rest(&host);
+        press(&mut rt, "automation/result#0");
+        assert!(reads(&mut rt, "停在「提交任务」，还没确认这次运行的结局，不会自动重新运行。"));
+        let look = |rt: &mut Runtime<crate::WindowShell>| {
+            press(rt, "automation/run-look");
+            rest(&host);
+            redraw(rt);
+        };
+        look(&mut rt);
+        assert_eq!((has_ended(&host), host.job_error(window)), (false, None));
+        assert!(reads(&mut rt, "已重新查看原运行，仍没读到最终结果，不会判定为失败，也没有发起新的运行。"));
+
+        // The engine answers again. It is asked at once, and not when its turn would come.
+        world.inbox().unreachable.store(0, Ordering::SeqCst);
+        look(&mut rt);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (1, (1, 1, 1)));
+        let run = only_run(&host);
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        redraw(&mut rt);
+        assert!(reads(&mut rt, "已重新查看原运行：成功，没有发起新的运行。"));
+        assert!(rt.find("automation/run-look").is_none(), "it is known now");
+        assert!(rt.find("automation/run-read").is_some(), "the chat of this stand-in cannot be read, and it says so");
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (1, (1, 1, 1)));
+
+        // Another run from here is another one, and this stays what it is.
+        press(&mut rt, "automation/run-more");
+        press(&mut rt, &codepuppy_ui::components::menu_item_key("automation/run-more", 0));
+        drive(&host, "another run", |host| runs(host).len() == 2);
+        redraw(&mut rt);
+        assert!(reads(&mut rt, "已发起新的运行，这条记录保持不变。"));
+        assert!(reads(&mut rt, "已重新查看原运行：成功，没有发起新的运行。"));
+    }
+
     /// A window shows the first task when the one it had is gone. What was pressed before it drew that is
     /// about the one that was there.
     #[test]
@@ -5330,7 +5414,7 @@ mod tests {
             let before = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
             for _ in 0..2 {
                 host.set_surface(window, Surface::Automations);
-                press(&mut rt, "automation/result#0");
+                shows_report(&mut rt);
                 assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
                 assert!(host.shows(window, Surface::Workspace), "the report is shown");
             }
@@ -5561,9 +5645,9 @@ mod tests {
             world.inbox().finish(&run, TurnOutcome::Completed { report: rich.clone() });
             world.pass(FOLLOW_EVERY);
             drive(&host, "end", has_ended);
-            press(&mut rt1, "automation/result#0");
+            shows_report(&mut rt1);
             drive(&host, "w1 report cached", |host| host.core.borrow().automation.report(&rich).is_some());
-            press(&mut rt2, "automation/result#0");
+            shows_report(&mut rt2);
             rest(&host);
             assert_eq!(host.core.borrow().automation.report(&rich), Some("report text window"));
 
@@ -5597,7 +5681,7 @@ mod tests {
             world.inbox().finish(&run, TurnOutcome::Completed { report: rich.clone() });
             world.pass(FOLLOW_EVERY);
             drive(&host, "end", has_ended);
-            press(&mut rt1, "automation/result#0");
+            shows_report(&mut rt1);
             drive(&host, "report cached", |host| host.core.borrow().automation.report(&rich).is_some());
 
             host.set_surface(w1, Surface::Automations);
@@ -5625,7 +5709,7 @@ mod tests {
             world.inbox().finish(&first, TurnOutcome::Completed { report: rich.clone() });
             world.pass(FOLLOW_EVERY);
             drive(&host, "first end", has_ended);
-            press(&mut rt1, "automation/result#0");
+            shows_report(&mut rt1);
             drive(&host, "first report cached", |host| host.core.borrow().automation.report(&rich).is_some());
 
             // Run MAX_HISTORY_PER_AUTOMATION more runs inline so the first run is pruned out of the ledger.

@@ -2395,6 +2395,7 @@ fn a_run_whose_receipt_was_lost_is_looked_up_and_runs_once_also_across_a_restart
     show_automation(&mut run.rt, "brief");
     assert_eq!(text_of(&run.rt, "automation/run-0-result").as_deref(), Some("a long day"));
     press(&mut run.rt, "automation/result#0");
+    press(&mut run.rt, "automation/run-report");
     run.wait("the result", |rt| rail::reads(rt).as_deref() == Some("a long day"));
     assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (2, 2));
 

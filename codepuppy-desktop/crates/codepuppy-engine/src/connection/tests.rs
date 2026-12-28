@@ -787,6 +787,65 @@ fn what_a_chat_and_its_subagents_wrote_is_read_from_the_calls_of_the_application
     assert_eq!(handle.tool_writes(&session("ses_3")), Err(EngineReadError::SessionNotFound));
 }
 
+/// What an automation run left is that of its own prompt: neither what the user had the same chat, or a subagent of it,
+/// do afterwards, nor something else in the place of a prompt that is gone.
+#[test]
+fn what_a_turn_left_ends_where_the_user_goes_on() {
+    let call = |name: &str, at: u32, input: Value, metadata: Value| {
+        let mut state = json!({ "status": "completed", "input": input, "metadata": metadata, "content": [] });
+        state["metadata"]["codepuppyDisplay"] = json!({
+            "identity": { "source": "builtin", "origin": "", "name": name }, "technicalId": name,
+            "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+        });
+        let time = json!({ "created": 1, "ran": 2, "completed": at });
+        json!({ "type": "tool", "id": format!("call_{at}"), "name": name, "time": time, "state": state })
+    };
+    let write = |path: &str, at: u32| call("write", at, json!({ "path": path }), json!({}));
+    let sent = |child: &str, at: u32| call("subagent", at, json!({}), json!({ "sessionID": child }));
+    let said = |words: &str| json!({ "type": "text", "text": words });
+    let answer = |id: &str, content: Value| json!({ "id": id, "type": "assistant", "content": content });
+    let user = |id: &str, at: u32| json!({ "id": id, "type": "user", "text": "do it", "time": { "created": at } });
+    let messages = json!({
+        "ses_1": [
+            user("msg_1", 1),
+            answer("msg_2", json!([
+                { "type": "reasoning", "text": "hm" }, said("on it"), write("plan.md", 10), sent("ses_2", 20),
+                sent("ses_gone", 21),
+            ])),
+            { "id": "msg_3", "type": "synthetic", "text": "the cloud task is back" },
+            answer("msg_4", json!([said("done:"), said("three things "), write("cloud.md", 30)])),
+            answer("msg_5", json!([{ "type": "reasoning", "text": "over" }])),
+            user("msg_6", 40),
+            answer("msg_7", json!([said("something else"), write("later.md", 50)])),
+        ],
+        "ses_2": [answer("msg_8", json!([write("child.md", 15), write("child-later.md", 45)]))],
+    });
+    let server = LoopbackServer::start(move |request| {
+        let path = request.target.split('?').next().unwrap_or_default().to_owned();
+        let session = path.strip_prefix("/api/session/").and_then(|rest| rest.strip_suffix("/message"));
+        // The engine gives the latest first.
+        match session.and_then(|session| messages.get(session)?.as_array().cloned()) {
+            Some(messages) => {
+                let latest_first: Vec<Value> = messages.into_iter().rev().collect();
+                Reply::Json(200, json!({ "data": latest_first, "cursor": {} }))
+            }
+            None => Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "message": "" })),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let left = |prompt: &str| handle.turn_left(&session("ses_1"), &MessageId::new(prompt).unwrap()).unwrap();
+    let files = |left: &TurnLeft| left.writes.iter().map(|write| write.path.clone()).collect::<Vec<_>>();
+    let run = left("msg_1").unwrap();
+    assert_eq!((run.said.as_str(), run.unread), ("done:\n\nthree things", 1));
+    assert_eq!(files(&run), ["plan.md", "cloud.md", "child.md"]);
+    let next = left("msg_6").unwrap();
+    assert_eq!((next.said.as_str(), files(&next)), ("something else", vec![String::from("later.md")]));
+    assert_eq!(left("msg_gone"), None);
+    let gone = handle.turn_left(&session("ses_9"), &MessageId::new("msg_1").unwrap());
+    assert_eq!(gone, Err(EngineReadError::SessionNotFound));
+}
+
 #[test]
 fn a_prompt_delivered_while_disconnected_appears_once_after_reconnecting() {
     let delivered = Arc::new(AtomicUsize::new(0));

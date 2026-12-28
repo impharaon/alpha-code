@@ -2294,6 +2294,87 @@ messages! {
     AutomationRunTimedOut = "automation.run.timed-out" { zh: "超时", en: "Timed out" }
     AutomationResultShow = "automation.result.show" { zh: "查看结果", en: "View result" }
     AutomationOpenChat = "automation.open-chat" { zh: "打开会话", en: "Open chat" }
+    AutomationRunLookAgain = "automation.run.look-again" { zh: "重新查看", en: "Check again" }
+    AutomationRunLooksAgain = "automation.run.looks-again" { zh: "正在重新查看", en: "Checking…" }
+    AutomationRunLooking = "automation.run.looking" {
+        zh: "正在重新查看原会话与已保存的文件，不会重新运行。",
+        en: "Checking the chat and the saved files of this run again. Nothing is run again."
+    }
+    AutomationRunLooked = "automation.run.looked" {
+        zh: "已重新查看原运行：{}，没有发起新的运行。",
+        en: "Checked this run again: {}. No new run was started."
+    }
+    AutomationRunLookedInVain = "automation.run.looked-in-vain" {
+        zh: "已重新查看原运行，仍没读到最终结果，不会判定为失败，也没有发起新的运行。",
+        en: "Checked this run again, and its result still can’t be read. It doesn’t count as failed, and no new run was started."
+    }
+    AutomationRunHalted = "automation.run.halted" {
+        zh: "停在「{}」，还没确认这次运行的结局，不会自动重新运行。",
+        en: "It got as far as “{}”. How it ended isn’t confirmed yet, and it isn’t run again by itself."
+    }
+    AutomationRunStops = "automation.run.stops" {
+        zh: "已发出停止请求，等待原运行确认结束，结果会更新在同一条记录。",
+        en: "Asked it to stop. Once the run confirms that it ended, the result shows in this same record."
+    }
+    AutomationRunGoesOn = "automation.run.goes-on" {
+        zh: "任务正在本机执行，结束后这里会显示本次的回复与文件。",
+        en: "The task is running on this Mac. When it ends, its reply and files show here."
+    }
+    AutomationRunWasStopped = "automation.run.was-stopped" {
+        zh: "这一轮已由你停止；已经产生的回复与文件仍列在下面。",
+        en: "You stopped this run. The reply and files it already made are still listed below."
+    }
+    AutomationRunBegunAgain = "automation.run.begun-again" {
+        zh: "已发起新的运行，这条记录保持不变。",
+        en: "A new run was started. This record stays as it is."
+    }
+    AutomationRunTook = "automation.run.took" { zh: "记录用时", en: "Recorded time" }
+    AutomationRunPlace = "automation.run.place" { zh: "执行位置", en: "Ran on" }
+    AutomationRunReply = "automation.run.reply" { zh: "本次回复", en: "Reply" }
+    AutomationRunNoReply = "automation.run.no-reply" { zh: "原回合里没有文字回复。", en: "The run gave no written reply." }
+    AutomationRunUnread = "automation.run.unread" {
+        zh: "暂时读不到原会话里的回复与文件。",
+        en: "The reply and files can’t be read from the chat right now."
+    }
+    AutomationRunUnreadSummary = "automation.run.unread-summary" {
+        zh: "暂时读不到原会话，下面是记录里保存的摘要：{}",
+        en: "The chat can’t be read right now. The summary saved in the record: {}"
+    }
+    AutomationRunGone = "automation.run.gone" {
+        zh: "原会话里已找不到这次运行的原输入（可能被编辑或删除），无法确认这次的回复与文件，也没有拿之后的内容代替。",
+        en: "What this run was asked is no longer in the chat (it may have been edited or deleted), so its reply and files can’t be confirmed. Nothing later is shown instead."
+    }
+    AutomationRunFiles = "automation.run.files" { zh: "已核实文件 {}", en: "Confirmed files {}" }
+    AutomationRunNoFiles = "automation.run.no-files" {
+        zh: "这次运行没有写成或修改文件。",
+        en: "This run wrote or changed no files."
+    }
+    AutomationRunHelpersUnread = "automation.run.helpers-unread" {
+        zh: "有 {} 个子任务的记录暂时读不到，下面只列出已核实的内容。",
+        en: "The records of {} subtasks can’t be read right now. Only what is confirmed is listed below."
+    }
+    AutomationRunDiagnosis = "automation.run.diagnosis" { zh: "执行记录与脱敏诊断", en: "Record and redacted diagnostics" }
+    AutomationRunDiagnosisCopy = "automation.run.diagnosis.copy" { zh: "复制脱敏诊断", en: "Copy redacted diagnostics" }
+    AutomationRunDiagnosisCopied = "automation.run.diagnosis.copied" {
+        zh: "已复制脱敏诊断",
+        en: "Redacted diagnostics copied"
+    }
+    AutomationRunKind = "automation.run.kind" { zh: "记录类别", en: "Kind of record" }
+    AutomationRunKindLocal = "automation.run.kind.local" { zh: "本机运行", en: "Run on this Mac" }
+    AutomationRunStage = "automation.run.stage" { zh: "所处环节", en: "Stage" }
+    AutomationRunOutcome = "automation.run.outcome" { zh: "结果归类", en: "Outcome" }
+    AutomationRunRecorded = "automation.run.recorded" { zh: "记录时刻", en: "Recorded at" }
+    AutomationRunReference = "automation.run.reference" { zh: "参考号", en: "Reference" }
+    AutomationRunTrace = "automation.run.trace" { zh: "关联线索", en: "Linked to" }
+    AutomationRunTraceChat = "automation.run.trace.chat" { zh: "已关联原会话", en: "The chat of the run" }
+    AutomationRunTraceNone = "automation.run.trace.none" { zh: "没有可打开的关联", en: "Nothing that can be opened" }
+    AutomationStagePrepares = "automation.stage.prepares" { zh: "准备会话", en: "Preparing the chat" }
+    AutomationStageSubmits = "automation.stage.submits" { zh: "提交任务", en: "Submitting the task" }
+    AutomationStageBegins = "automation.stage.begins" { zh: "开始执行", en: "Starting" }
+    AutomationStageWorks = "automation.stage.works" { zh: "等待执行完成", en: "Waiting for it to finish" }
+    AutomationStageCloud = "automation.stage.cloud" { zh: "等待后台作业", en: "Waiting for background jobs" }
+    AutomationStageStops = "automation.stage.stops" { zh: "停止收尾", en: "Stopping" }
+    AutomationStageOver = "automation.stage.over" { zh: "已结束", en: "Ended" }
     AutomationRunAgain = "automation.run-again" { zh: "重新运行", en: "Run again" }
     AutomationRunsNow = "automation.runs-now" { zh: "这条任务正在运行", en: "This automation is running" }
     AutomationName = "automation.name" { zh: "名称", en: "Name" }

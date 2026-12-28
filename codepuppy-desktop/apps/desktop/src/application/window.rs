@@ -27,6 +27,9 @@ impl HostCore {
         if before == Surface::Models {
             self.providers_left(window);
         }
+        if before != surface {
+            self.close_run(window);
+        }
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.own::<ApprovalHost>().unfold(window);

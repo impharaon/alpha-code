@@ -21,6 +21,15 @@ pub struct ToolWrite {
     pub kind: WriteKind,
 }
 
+impl ToolWrite {
+    fn told_whole(mut self) -> ToolWrite {
+        if self.kind == WriteKind::Changed {
+            self.kind = WriteKind::Whole;
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteKind {
     /// Lines of a file that was there.
@@ -64,6 +73,12 @@ impl FolderDisk {
             FinishedFile { is_checked: file.passed.is_some_and(holds), path: file.path }
         };
         produced_files(root, writes, is_document).into_iter().map(look).collect()
+    }
+
+    /// Every file `writes` made or changed in `root`, sources and settings as well, the latest first: of one run it is
+    /// told what it did to the folder.
+    pub fn written(&self, root: &CanonicalDirectory, writes: Vec<ToolWrite>) -> Vec<FinishedFile> {
+        self.finished(root, writes.into_iter().map(ToolWrite::told_whole).collect(), |_| true)
     }
 }
 
@@ -149,6 +164,11 @@ mod tests {
             write("./notes.md", 5, WriteKind::Whole),
         ]);
         assert_eq!(files, [(String::from("notes.md"), false), (String::from("out/plan.docx"), true)]);
+        // Of one run it is told as well what it changed, whatever that is.
+        let changed = [("readme.md", 1), ("src/main.rs", 2)].map(|(path, at)| write(path, at, WriteKind::Changed));
+        let folder = CanonicalDirectory::new("/Users/a/plan").unwrap();
+        let told = produced_files(&folder, changed.map(ToolWrite::told_whole).to_vec(), |_| true);
+        assert_eq!(told.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["src/main.rs", "readme.md"]);
     }
 
     #[test]

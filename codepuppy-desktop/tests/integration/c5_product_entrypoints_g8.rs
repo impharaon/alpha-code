@@ -1286,6 +1286,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     let served = || world.engine.state().served.clone();
     let before = served().len();
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     until(&mut rt, "the report", |rt| host_of(rt).preview_pane(id_of(rt)).is_some());
     go(&mut rt, Surface::Workspace);
     assert_eq!(rail::reads(&rt).as_deref(), Some("今天有三件事"));
@@ -1294,9 +1295,11 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     let before = served().len();
     go(&mut rt, Surface::Automations);
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     go(&mut rt, Surface::Workspace);
     assert_eq!(rail::reads(&rt).as_deref(), Some("今天有三件事"));
-    assert_eq!(served().split_off(before), Vec::<String>::new(), "opening it again asks the engine nothing");
+    let read = served().split_off(before);
+    assert!(read.iter().all(|line| line.starts_with("GET ")), "opening it again only reads: {read:?}");
 
     // The user runs it now, its engine starts a cloud task, and the window closes in the middle. The
     // run belongs to the application: it goes on and ends without a window, once its task has ended.

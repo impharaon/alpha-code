@@ -29,6 +29,10 @@ use crate::application::automation::page::{Change, NewTask, Page, Press, Saving,
 use crate::application::automation_host::{AutomationError, AutomationView};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 
+mod run;
+
+pub use run::copied;
+
 /// Translates a cloud schedule domain error into the user-facing `HostError` shown on the automations page.
 pub(crate) fn cloud_schedule_refusal(error: CloudError) -> HostError {
     let words = match &error {
@@ -532,6 +536,7 @@ impl Shown<'_> {
                 prompt: typed(page.and_then(|page| page.prompt.as_ref()), &task.prompt),
             },
             settings: settings.view(rows, self.account.is_some(), self.locale),
+            run: self.run_sheet(id, &task.name).map(Box::new),
         })
     }
 
@@ -654,7 +659,7 @@ impl Shown<'_> {
                     },
                     cloud_jobs: run.cloud_jobs.iter().rev().map(|job| self.cloud_job(job)).collect(),
                     is_running,
-                    has_result: matches!(run.phase, RunPhase::Succeeded { .. }),
+                    has_result: true,
                     has_chat: run.chat().is_some(),
                     fetches: None,
                 }

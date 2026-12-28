@@ -18,8 +18,8 @@ use codepuppy_session::{ChatListing, Helper, HistorySnapshot, LastAgent, LastMod
 use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
 use serde_json::Value;
 
-use super::EngineConnectionHandle;
 use super::left_work::is_awaited;
+use super::{EngineConnectionHandle, TurnLeft};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
@@ -626,6 +626,58 @@ pub(super) fn tool_writes(
         }
     }
     Ok(writes)
+}
+
+/// What the turn left that the prompt `opened` of `session` began. It goes as far as the next thing the user wrote
+/// there, which belongs to a turn of its own, also in the subagents that went on for that one. What the engine writes
+/// itself, as when a cloud task comes back, is still of this turn. `None` when the prompt is not there any more.
+pub(super) fn turn_left(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    opened: &MessageId,
+) -> Result<Option<TurnLeft>, EngineReadError> {
+    let messages = read_all_messages(connection, session)?;
+    let mut turn = messages.iter().skip_while(|message| text(message, "id") != Some(opened.as_str()));
+    if turn.next().is_none() {
+        return Ok(None);
+    }
+    let (mut left, mut known) = (TurnLeft::default(), BTreeSet::from([session.clone()]));
+    let (mut unread, mut until) = (VecDeque::new(), None);
+    for message in turn {
+        if text(message, "type") == Some("user") {
+            until = message.get("time").and_then(|time| time.get("created")?.as_i64());
+            break;
+        }
+        let said = said_in(message);
+        if !said.is_empty() {
+            left.said = said;
+        }
+        let found = writes_of(message);
+        left.writes.extend(found.writes);
+        unread.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
+    }
+    while let Some(child) = unread.pop_front() {
+        let Ok(messages) = read_all_messages(connection, &child) else {
+            left.unread += 1;
+            continue;
+        };
+        for message in &messages {
+            let found = writes_of(message);
+            left.writes.extend(found.writes.into_iter().filter(|write| until.is_none_or(|until| write.at < until)));
+            unread.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
+        }
+    }
+    Ok(Some(left))
+}
+
+/// The words of an answer, without what the model thought before it.
+fn said_in(message: &Value) -> String {
+    if text(message, "type") != Some("assistant") {
+        return String::new();
+    }
+    let parts = message.get("content").and_then(Value::as_array).into_iter().flatten();
+    let texts = parts.filter(|part| text(part, "type") == Some("text")).filter_map(|part| text(part, "text"));
+    texts.collect::<Vec<_>>().join("\n\n").trim().to_owned()
 }
 
 pub(super) fn fetch_approvals(

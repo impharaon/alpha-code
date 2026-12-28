@@ -45,7 +45,7 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
-    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, TurnLeft, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
@@ -145,6 +145,11 @@ pub trait EngineLivePort: Send + Sync {
     /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
     fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.tool_writes(session)
+    }
+    /// What the turn left that the prompt `opened` of `session` began; `None` when that prompt is gone. Waits for the
+    /// engine, so never on the UI thread.
+    fn turn_left(&self, session: &SessionId, opened: &MessageId) -> Result<Option<TurnLeft>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.turn_left(session, opened)
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -2164,6 +2169,13 @@ impl LazyEngine {
     pub fn run_history(&self, session: &SessionId) -> Option<HistorySnapshot> {
         let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
         self.with_engine_at_work(demand, |engine| engine.live.history(session)).ok()?.ok()
+    }
+
+    /// What an automation run left, which was the turn of the prompt `opened` in `session`: the outer `None` while
+    /// nobody answers, the inner one when that prompt is gone. Never on the UI thread.
+    pub fn run_left(&self, session: &SessionId, opened: &MessageId) -> Option<Option<TurnLeft>> {
+        let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        self.with_engine_at_work(demand, |engine| engine.live.turn_left(session, opened)).ok()?.ok()
     }
 
     /// Reads again what the engine of `generation` registered. Never on the UI thread.

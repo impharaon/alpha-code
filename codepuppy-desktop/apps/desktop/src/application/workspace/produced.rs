@@ -2,7 +2,7 @@
 //! them. A document that passed the check of its tool is marked for as long as it is still that file.
 
 use codepuppy_preview::is_document;
-use codepuppy_workspace::{ChatFound, ChatReads, FinishedFile};
+use codepuppy_workspace::{ChatFound, ChatReads, FinishedFile, ToolWrite};
 use feature_workspace::{ProducedFileView, ProducedState};
 
 use super::chat_reads::ChatReader;
@@ -38,6 +38,14 @@ impl HostCore {
                 Err(_) => ChatFound::Failed,
             })
         });
+    }
+
+    /// What names the files an automation run wrote or changed in the folder it worked in, off the UI thread.
+    pub(in crate::application) fn files_of_a_run(
+        &self,
+    ) -> impl FnOnce(&CanonicalDirectory, Vec<ToolWrite>) -> Vec<String> + Send + 'static {
+        let disk = self.workspace.disk.clone();
+        move |folder, writes| disk.written(folder, writes).into_iter().map(|file| file.path).collect()
     }
 
     /// The engine that was started to say what `session` wrote runs, or does not.

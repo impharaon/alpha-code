@@ -286,7 +286,8 @@ fn pausing_all_turns_every_schedule_or_none() {
     assert_eq!((on(), paused()), (vec![true, true, false], false), "whoever has to look at one does so");
 }
 
-/// Somebody else signed in beside it since the sidebar was drawn: what they have in the cloud goes on.
+/// Somebody else signed in beside it since the sidebar was drawn: what they have in the cloud goes on, nothing is
+/// written down for either of them, and the window shows who it is now.
 #[test]
 fn a_press_that_pauses_all_of_one_account_pauses_nothing_of_the_next_one() {
     let world = World::new("cloud-paused-drawn");
@@ -306,9 +307,15 @@ fn a_press_that_pauses_all_of_one_account_pauses_nothing_of_the_next_one() {
         let on = kept(&world).iter().map(|kept| kept["enabled"] == true).collect::<Vec<_>>();
         (on, host.automation_snapshot().unwrap().paused)
     };
+    let of_whom = |rt: &Runtime<WindowShell>| label_of(rt, "account/menu-button").unwrap();
+    assert_ne!(of_whom(&rt), of_whom(&other), "it is drawn as it was for the one before");
+    let ledger = written(&world);
+    changes(&world);
     press(&mut rt, PAUSE_KEY);
     settled(&mut rt);
-    assert_eq!(state(), (vec![true, true], false), "{:?}", changes(&world));
+    let is_as_it_was = written(&world) == ledger;
+    assert_eq!((state(), is_as_it_was, changes(&world)), ((vec![true, true], false), true, Vec::new()));
+    assert_eq!(of_whom(&rt), of_whom(&other), "it shows whose the automations are now");
     press(&mut rt, PAUSE_KEY);
     settled(&mut rt);
     assert_eq!(state(), (vec![true, false], true), "now it is theirs");

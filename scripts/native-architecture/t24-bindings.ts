@@ -1869,12 +1869,13 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "an_extension_is_installed_from_the_chat",
       says: [
         '("call_install", "codepuppy_hub_install", install)',
-        'press_only(&mut run.rt, "customization/request:allow");',
+        'press(&mut run.rt, &card("allow-once"));',
         "installed(machine) == with_the_kit",
+        'assert!(element(&run.rt, REQUEST_KEY).is_none(), "it was asked about twice");',
       ],
     },
     seen: ["customization/request"],
-    says: { closure: "安装请求", gap: "codepuppy.hub.request.request" },
+    says: { closure: "安装请求", gap: "在扩展页再确认一次" },
     crate: "codepuppy-desktop",
   },
   "sidecar-stop-drains": {

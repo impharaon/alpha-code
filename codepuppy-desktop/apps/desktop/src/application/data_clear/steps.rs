@@ -176,6 +176,7 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
                 crate::composition::local::clear_cached_shell_env();
                 root.app_state.forget_pending();
                 root.extensions().forget_skills();
+                root.diagnostics.forget_unmasked();
                 PassFact::Went(true)
             }
             PassStep::ReadAgain => {

@@ -425,4 +425,4 @@ const fn section_icon(section: SettingsSectionTab) -> IconName {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
+pub(super) mod tests;

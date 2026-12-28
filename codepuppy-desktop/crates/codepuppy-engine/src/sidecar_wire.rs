@@ -18,9 +18,9 @@
 //!   no `type` member (DESIGN-local-plugin-install §4.6); only its envelope kind names it.
 //! - A few TypeScript messages have members of their own named like the envelope's: host code
 //!   (`host-code.*`, `packages/schema/src/codepuppy-runtime-plugins.ts`) correlates by a string
-//!   `requestId`, an installation and a video name theirs so, and the network messages say the
-//!   `generation` they are about. Each of these travels whole, as the single body member
-//!   `message`, and the sidecar is handed exactly that. An integer `id` in it still is the
+//!   `requestId`, an installation, the question what became of one and a video name theirs so, and the
+//!   network messages say the `generation` they are about. Each of these travels whole, as the single
+//!   body member `message`, and the sidecar is handed exactly that. An integer `id` in it still is the
 //!   envelope's.
 //! - `codepuppy.execution.unfence` correlates by a string `id`. The envelope has an integer id of
 //!   its own beside it, and the reply repeats the string exactly.
@@ -54,6 +54,7 @@ use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagno
 mod connectors;
 mod documents;
 mod execution;
+mod hub;
 mod launch;
 mod packages;
 
@@ -76,6 +77,13 @@ pub use execution::{
     CredentialsPublished, CredentialsReply, EngineReload, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
     NetworkActivityReply, NetworkActivityReport, ReloadOutcome, ReloadReport, ToolPolicyWriteReply,
     ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest,
+};
+pub use hub::{
+    AuthorizationItem, Candidate, DiagnosticsReport, HubDiagnosticsReply, HubDiagnosticsRequest,
+    HubInstallSubjectReply, HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectShown, InstalledPart,
+    MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis, PackagePlace, PartDiagnosis,
+    PlaceAsked, PlaceFault, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest, UnmaskedSecret,
+    WantedBy,
 };
 pub use launch::{
     BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, DocumentBootstrap,
@@ -136,6 +144,14 @@ pub mod kind {
     pub const HUB_STATUS_REPLY: &str = "codepuppy.hub.status.reply";
     pub const HUB_INSTALL_SUBJECT_REQUEST: &str = "codepuppy.hub.install-subject.request";
     pub const HUB_INSTALL_SUBJECT_REPLY: &str = "codepuppy.hub.install-subject.reply";
+    pub const HUB_REQUEST_REQUEST: &str = "codepuppy.hub.request.request";
+    pub const HUB_REQUEST_REPLY: &str = "codepuppy.hub.request.reply";
+    pub const HUB_DIAGNOSTICS_REQUEST: &str = "codepuppy.hub.diagnostics.request";
+    pub const HUB_DIAGNOSTICS_REPLY: &str = "codepuppy.hub.diagnostics.reply";
+    pub const SOURCES_SEARCH_REQUEST: &str = "codepuppy.sources.search.request";
+    pub const SOURCES_SEARCH_REPLY: &str = "codepuppy.sources.search.reply";
+    pub const PACKAGE_AUTHORIZATION_REQUEST: &str = "codepuppy.package.authorization.request";
+    pub const PACKAGE_AUTHORIZATION_REPLY: &str = "codepuppy.package.authorization.reply";
     pub const WRITE_SCOPE_REQUEST: &str = "codepuppy.write-scope.request";
     pub const WRITE_SCOPE_REPLY: &str = "codepuppy.write-scope.reply";
     pub const PACKAGE_MANAGER_REQUEST: &str = "codepuppy.package-manager.request";
@@ -1169,28 +1185,18 @@ pub enum CreatedDraftRef {
     Created { draft: CreatedPluginDraft },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HubInstallSubjectRequest {
-    pub subject: InstallSubjectRef,
-    pub scope: Option<InstallSubjectScope>,
-    pub directory: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct HubInstallSubjectBody {
     #[serde(rename = "ref")]
-    subject: InstallSubjectRef,
+    pub subject: InstallSubjectRef,
     #[serde(default)]
-    scope: Option<InstallSubjectScope>,
+    pub scope: Option<InstallSubjectScope>,
     #[serde(default)]
-    directory: Option<String>,
+    pub directory: Option<String>,
+    /// What the assistant says of its connector. The catalog knows that of its packages itself.
     #[serde(default)]
-    connector: Option<IgnoredMember>,
+    pub connector: Option<ConnectorDeclaration>,
 }
-
-/// Presence marker for a member this codec does not model.
-#[derive(Deserialize)]
-struct IgnoredMember(serde::de::IgnoredAny);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum InstallSubjectFailure {
@@ -1198,20 +1204,6 @@ pub enum InstallSubjectFailure {
     UnknownEntry,
     #[serde(rename = "unavailable")]
     Unavailable,
-}
-
-/// Reply to an install-subject request. The success shape (`InstallSubjectV1`) belongs to the
-/// extensions domain and is not modelled here yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct HubInstallSubjectReply {
-    ok: bool,
-    code: InstallSubjectFailure,
-}
-
-impl HubInstallSubjectReply {
-    pub fn failed(code: InstallSubjectFailure) -> Self {
-        Self { ok: false, code }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1678,6 +1670,10 @@ pub enum RequestMethod {
     HubView,
     HubStatus,
     HubInstallSubject,
+    HubRequest,
+    HubDiagnostics,
+    SourcesSearch,
+    PackageAuthorization,
     WriteScope,
     PackageManager,
     CloudAccess,
@@ -1707,6 +1703,11 @@ pub enum SidecarInbound {
     HubView(HubViewRequest),
     HubStatus(HubStatusRequest),
     HubInstallSubject(HubInstallSubjectRequest),
+    /// What became of an install a tool asked for.
+    HubRequest(HubRequestQuery),
+    HubDiagnostics(HubDiagnosticsRequest),
+    SourcesSearch(SourcesSearchRequest),
+    PackageAuthorization(PackageAuthorizationRequest),
     WriteScope(WriteScopeRequest),
     PackageManager(PackageManagerControl),
     CloudAccess,
@@ -1769,6 +1770,10 @@ impl SidecarInbound {
             Self::HubView(_) => RequestMethod::HubView,
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
+            Self::HubRequest(_) => RequestMethod::HubRequest,
+            Self::HubDiagnostics(_) => RequestMethod::HubDiagnostics,
+            Self::SourcesSearch(_) => RequestMethod::SourcesSearch,
+            Self::PackageAuthorization(_) => RequestMethod::PackageAuthorization,
             Self::WriteScope(_) => RequestMethod::WriteScope,
             Self::PackageManager(_) => RequestMethod::PackageManager,
             Self::CloudAccess => RequestMethod::CloudAccess,
@@ -1905,17 +1910,11 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         }
         kind::HUB_VIEW_REQUEST => SidecarInbound::HubView(family2(control)?),
         kind::HUB_STATUS_REQUEST => SidecarInbound::HubStatus(family2(control)?),
-        kind::HUB_INSTALL_SUBJECT_REQUEST => {
-            let body: HubInstallSubjectBody = family2(control)?;
-            if body.connector.is_some() {
-                return Err(WireError::Unsupported("an install-subject connector declaration"));
-            }
-            SidecarInbound::HubInstallSubject(HubInstallSubjectRequest {
-                subject: body.subject,
-                scope: body.scope,
-                directory: body.directory,
-            })
-        }
+        kind::HUB_INSTALL_SUBJECT_REQUEST => SidecarInbound::HubInstallSubject(family2(control)?),
+        kind::HUB_REQUEST_REQUEST => SidecarInbound::HubRequest(whole(control)?),
+        kind::HUB_DIAGNOSTICS_REQUEST => SidecarInbound::HubDiagnostics(family2(control)?),
+        kind::SOURCES_SEARCH_REQUEST => SidecarInbound::SourcesSearch(family2(control)?),
+        kind::PACKAGE_AUTHORIZATION_REQUEST => SidecarInbound::PackageAuthorization(family2(control)?),
         kind::WRITE_SCOPE_REQUEST => SidecarInbound::WriteScope(family2(control)?),
         kind::PACKAGE_MANAGER_REQUEST => {
             SidecarInbound::PackageManager(family2::<PackageManagerBody>(control)?.check()?)
@@ -2222,6 +2221,10 @@ pub enum HostReply {
     HubView(HubViewReply),
     HubStatus(HubStatusReply),
     HubInstallSubject(HubInstallSubjectReply),
+    HubRequest(HubRequestReply),
+    HubDiagnostics(HubDiagnosticsReply),
+    SourcesSearch(SourcesSearchReply),
+    PackageAuthorization(PackageAuthorizationReply),
     WriteScope(WriteScopeReply),
     PackageManager(PackageManagerReply),
     CloudAccess(CloudAccessReply),
@@ -2248,6 +2251,10 @@ impl HostReply {
             Self::HubView(_) => RequestMethod::HubView,
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
+            Self::HubRequest(_) => RequestMethod::HubRequest,
+            Self::HubDiagnostics(_) => RequestMethod::HubDiagnostics,
+            Self::SourcesSearch(_) => RequestMethod::SourcesSearch,
+            Self::PackageAuthorization(_) => RequestMethod::PackageAuthorization,
             Self::WriteScope(_) => RequestMethod::WriteScope,
             Self::PackageManager(_) => RequestMethod::PackageManager,
             Self::CloudAccess(_) => RequestMethod::CloudAccess,
@@ -2358,6 +2365,10 @@ pub fn send_reply(
         HostReply::HubView(body) => family2_reply(mux, &ticket, kind::HUB_VIEW_REPLY, body),
         HostReply::HubStatus(body) => family2_reply(mux, &ticket, kind::HUB_STATUS_REPLY, body),
         HostReply::HubInstallSubject(body) => family2_reply(mux, &ticket, kind::HUB_INSTALL_SUBJECT_REPLY, body),
+        HostReply::HubRequest(body) => family2_reply(mux, &ticket, kind::HUB_REQUEST_REPLY, body),
+        HostReply::HubDiagnostics(body) => family2_reply(mux, &ticket, kind::HUB_DIAGNOSTICS_REPLY, body),
+        HostReply::SourcesSearch(body) => family2_reply(mux, &ticket, kind::SOURCES_SEARCH_REPLY, body),
+        HostReply::PackageAuthorization(body) => family2_reply(mux, &ticket, kind::PACKAGE_AUTHORIZATION_REPLY, body),
         HostReply::WriteScope(body) => family2_reply(mux, &ticket, kind::WRITE_SCOPE_REPLY, body),
         HostReply::PackageManager(body) => family2_reply(mux, &ticket, kind::PACKAGE_MANAGER_REPLY, body),
         HostReply::CloudAccess(body) => family2_reply(mux, &ticket, kind::CLOUD_ACCESS, body),

@@ -33,6 +33,7 @@ pub mod bindings {
     pub mod automation;
     pub mod broken;
     pub mod build_identity;
+    pub(crate) mod chat_installs;
     pub(crate) mod cloud_task;
     pub(crate) mod components;
     pub mod conversation;

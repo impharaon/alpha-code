@@ -412,6 +412,7 @@ const ANSWERS_THE_HOST = new Set(["write-probe-result"])
  */
 const WHOLE = new Set([
   "codepuppy.hub.install.request",
+  "codepuppy.hub.request.request",
   "codepuppy.network.attached",
   "codepuppy.network.snapshot",
   "codepuppy.reload.report",

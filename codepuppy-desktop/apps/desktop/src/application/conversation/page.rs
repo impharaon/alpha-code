@@ -4,9 +4,11 @@
 use codepuppy_session::composer::PLAN_AGENT;
 use codepuppy_ui::I18nCatalog;
 use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewProps};
+use feature_customization::ItemRef;
 
 use super::*;
 use crate::application::frame::WindowTitle;
+use crate::bindings::sidebar::package_key;
 use crate::shell::SystemAsk;
 
 impl ConversationScope {
@@ -163,6 +165,13 @@ impl DesktopHost {
             PageAction::OpenPlugins => {
                 self.set_surface(window, Surface::Customization);
                 Ok(())
+            }
+            PageAction::ShowPackage { package: id, scope } => {
+                self.show_package(window, ItemRef { id, scope });
+                Ok(())
+            }
+            PageAction::SolvePackage { package: id, scope } => {
+                self.solve_problem(window, &package_key(&ItemRef { id, scope }))
             }
             PageAction::ClearQueue => {
                 let key = self.draft_key(window).ok_or(HostError::NoChatSession)?;

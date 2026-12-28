@@ -12,7 +12,8 @@ use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, PromptDelivery,
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, InstallCall,
+    PromptDelivery,
 };
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
@@ -41,15 +42,15 @@ use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
-    ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
-    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
-    ViewProps, WaitsFor,
+    InstallView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView,
+    ParentView, ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView,
+    TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView,
+    TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
-use crate::bindings::models as models_binding;
+use crate::bindings::{chat_installs, models as models_binding};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -293,6 +294,8 @@ pub struct Calls<'a> {
     pub models: &'a ModelsSnapshot,
     /// Whether a child session of this chat currently waits for the user.
     pub child_waits: &'a dyn Fn(&SessionId) -> bool,
+    /// The card of a call that looks for an extension or installs one.
+    pub installs: &'a dyn Fn(&InstallCall) -> InstallView,
 }
 
 /// Display name of `model` from `models`, falling back to its raw id.
@@ -351,6 +354,7 @@ fn tool_card(
         purpose: tool.facts.purpose.clone(),
         error: tool.facts.error.clone(),
         work_model,
+        install: tool.facts.install.as_deref().map(|call| Box::new((calls.installs)(call))),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,
@@ -670,7 +674,8 @@ pub fn approval_view(
     };
     // "Always" is offered only where it can be remembered without widening it.
     let mut allow_always = can_remember_request(&asked.facts, asked.remember.as_ref());
-    let mut lines: Vec<String> = Vec::new();
+    let plan = asked.package.as_ref().map(|card| &card.plan);
+    let mut lines: Vec<String> = plan.map(|plan| chat_installs::lines(plan, catalog)).unwrap_or_default();
     if !asked.installs.is_empty() {
         // What is allowed: which folder is written, and by whom.
         for to in &asked.installs {
@@ -720,7 +725,12 @@ pub fn approval_view(
         risk: effective_risk(&asked.facts, asked.declared_risk),
         allow_always,
     };
-    (card, approval_subject(&asked.facts, own_part(asked.whose)))
+    let mut subject = approval_subject(&asked.facts, own_part(asked.whose));
+    if let Some(plan) = plan {
+        (subject.icon, subject.target) = chat_installs::subject(plan, catalog);
+        subject.does = Some(Message::ApprovalInstalls);
+    }
+    (card, subject)
 }
 
 /// The conversation page of the chat `key` composes in, without the rows of its history ([`show_rows`]).
@@ -1255,8 +1265,13 @@ mod tests {
         };
         let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
         let told = |rows: std::ops::Range<usize>| {
-            let calls =
-                Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
+            let calls = Calls {
+                opened: &BTreeSet::new(),
+                asked: &BTreeSet::new(),
+                models: &models,
+                child_waits: &|_| false,
+                installs: &|_| panic!("no call of it installs anything"),
+            };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))

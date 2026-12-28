@@ -23,6 +23,17 @@ pub const PROBLEMS_KEY: &str = "app/problems";
 const LIST_KEY: &str = "app/problems-list";
 const SOLVE: &str = "app/problems-solve";
 
+/// The word on the button that does something about `trouble`.
+pub(crate) const fn action(trouble: PackageTrouble) -> Message {
+    match trouble {
+        PackageTrouble::NeedsKey => Message::ProblemEnterKey,
+        PackageTrouble::NeedsSignIn => Message::ProblemSignIn,
+        PackageTrouble::Paused => Message::CommonRetry,
+        PackageTrouble::Disconnected => Message::ProblemReconnect,
+        PackageTrouble::Failed => Message::ProblemView,
+    }
+}
+
 /// Something that does not work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -47,14 +58,14 @@ impl Problem {
     pub fn view(&self, catalog: &I18nCatalog) -> ProblemView {
         let (title, detail, action) = match self {
             Self::Package { name, trouble, .. } => {
-                let (title, action) = match trouble {
-                    PackageTrouble::NeedsKey => (Message::ProblemNeedsKey, Message::ProblemEnterKey),
-                    PackageTrouble::NeedsSignIn => (Message::ProblemNeedsSignIn, Message::ProblemSignIn),
-                    PackageTrouble::Paused => (Message::ProblemPaused, Message::CommonRetry),
-                    PackageTrouble::Disconnected => (Message::ProblemDisconnected, Message::ProblemReconnect),
-                    PackageTrouble::Failed => (Message::ProblemNotEnabled, Message::ProblemView),
+                let title = match trouble {
+                    PackageTrouble::NeedsKey => Message::ProblemNeedsKey,
+                    PackageTrouble::NeedsSignIn => Message::ProblemNeedsSignIn,
+                    PackageTrouble::Paused => Message::ProblemPaused,
+                    PackageTrouble::Disconnected => Message::ProblemDisconnected,
+                    PackageTrouble::Failed => Message::ProblemNotEnabled,
                 };
-                (catalog.filled(title, name), None, action)
+                (catalog.filled(title, name), None, action(*trouble))
             }
             Self::Models(why) => {
                 let why = match why {

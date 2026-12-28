@@ -19,7 +19,7 @@ use codepuppy_contracts::runtime::{
     ActivationReason, ActivationRecord, RuntimeEvent, RuntimeState, StartupPhase, TransitionGuard,
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
-use codepuppy_engine::sidecar_wire::PermissionStep;
+use codepuppy_engine::sidecar_wire::{PermissionStep, UnmaskedSecret};
 use codepuppy_platform::system::log_files::{LogPort, Record};
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
@@ -160,6 +160,7 @@ struct Entries {
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
     lanes: BTreeMap<&'static str, Arc<LaneGauge>>,
     engine_permissions: VecDeque<EnginePermission>,
+    unmasked: VecDeque<UnmaskedSecret>,
 }
 
 /// One model step as the engine of `generation` told of it.
@@ -312,6 +313,21 @@ impl RuntimeDiagnostics {
     /// How many model steps were told of in two ways.
     pub fn contested_engine_permissions(&self) -> usize {
         self.lock().engine_permissions.iter().filter(|one| one.contested).count()
+    }
+
+    /// An engine says that it could not mask the secrets of something it was about to show.
+    pub fn record_unmasked(&self, told: UnmaskedSecret) {
+        keep(&mut self.lock().unmasked, told);
+    }
+
+    /// Each of those the engines told of, the oldest first.
+    pub fn unmasked(&self) -> Vec<UnmaskedSecret> {
+        self.lock().unmasked.iter().cloned().collect()
+    }
+
+    /// What they told of goes with the data it was about.
+    pub fn forget_unmasked(&self) {
+        self.lock().unmasked.clear();
     }
 
     /// Records one start of a registry resource.

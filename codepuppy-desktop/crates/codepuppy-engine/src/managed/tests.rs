@@ -34,10 +34,10 @@ use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
     EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply,
-    HubInstallReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply,
-    PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound,
-    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply,
-    kind,
+    HubInstallReply, HubRequestRecord, HubRequestReply, HubView, HubViewReply, NativeFileSyncFailure,
+    NativeFileSyncReply, NetworkActivityReply, PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome,
+    ReloadReport, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
+    UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -134,6 +134,10 @@ impl SidecarHost for Host {
                 HostReply::NetworkActivity(NetworkActivityReply { seq: report.seq, ok: true })
             }
             SidecarInbound::HubInstall(_) => HostReply::HubInstall(HubInstallReply::ACCEPTED),
+            SidecarInbound::HubRequest(asked) => {
+                let record = HubRequestRecord::submitted(asked.request_id.clone(), "Git".into());
+                HostReply::HubRequest(HubRequestReply::Known { record: Some(record) })
+            }
             SidecarInbound::SkillConsent(_) => {
                 HostReply::SkillConsent(SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable))
             }
@@ -805,7 +809,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
         &bench,
         &bench.supervisor,
         "port.on('message', ({ data }) => {
-           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'hub.request.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
            if (!kinds.some((kind) => data.type?.includes(kind))) return
            const bytes = data.result?.lease?.shellPrivateInput.data
            const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
@@ -827,6 +831,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
            unfence('question-b', 'call_2')
            port.postMessage({ type: 'codepuppy.network.snapshot', id: 1, generation: 1, seq: 4, activities: [] })
            port.postMessage({ type: 'codepuppy.hub.install.request', id: 1, requestId: 'install_0001', ...install })
+           port.postMessage({ type: 'codepuppy.hub.request.request', id: 2, requestId: 'install_0001' })
            port.postMessage({ type: 'codepuppy.skill-consent.request', id: 1, command: {
              action: 'observe', ref: skill, serverName: 'Docs', observation: { entry, skillMdBytes: new Uint8Array([0, 255, 65]) } } })
            port.postMessage({ type: 'codepuppy.video.understand', id: 1, call, action: 'query', requestId: 'vid_1' })
@@ -834,7 +839,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
          })",
     );
     tell(&process, "ask", None);
-    eventually("every answer", || said(&process).len() == 7);
+    eventually("every answer", || said(&process).len() == 8);
     assert_eq!(
         said(&process),
         [
@@ -842,6 +847,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
             json!({ "type": "codepuppy.execution.unfence.reply", "id": "question-b", "granted": false, "reason": "undeclared" }),
             json!({ "type": "codepuppy.network.activity.reply", "id": 1, "seq": 4, "ok": true }),
             json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
+            json!({ "type": "codepuppy.hub.request.reply", "id": 2,
+                "record": { "requestId": "install_0001", "stage": "submitted", "displayName": "Git" } }),
             json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
             json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
             json!(["codepuppy.package-manager.reply", 1, true, [0, 195, 191, 65]]),
@@ -860,8 +867,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
     process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
     process.notify(&HostNotice::EgressProxy(EgressProxyEnv::default())).unwrap();
-    eventually("every notice", || said(&process).len() == 11);
-    let notices = said(&process).split_off(7);
+    eventually("every notice", || said(&process).len() == 12);
+    let notices = said(&process).split_off(8);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
     assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!((1u64 << 32) + 4), &json!("ledger-commit")));

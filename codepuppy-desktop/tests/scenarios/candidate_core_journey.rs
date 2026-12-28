@@ -64,7 +64,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
-use codepuppy_ui::components::{ConsentDialog, Picture, PreviewPicture, Text, open_key};
+use codepuppy_ui::components::{ApprovalTarget, Picture, PreviewPicture, Text, open_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Message, list_item_key};
 use entrypoints::*;
@@ -688,9 +688,9 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
     run.follow("planted approvals", Some(&asked), "call_planted");
 }
 
-/// The model asks for an extension of the published catalog. The user lets it ask in the chat, agrees to
-/// the package on the page of the extensions, and the ledger has it. Where the application brought it along, the
-/// user removed it before.
+/// The model asks for an extension of the published catalog. Its card in the chat names it, and once the user allowed
+/// that the ledger has it, without another question, and the model hears how it stands. Where the application brought
+/// it along, the user removed it before.
 fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     go(&mut run.rt, Surface::Customization);
     let machine = run.machine;
@@ -709,18 +709,17 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     run.asks_for("install the kit", ("call_install", "codepuppy_hub_install", install), "answer to the install");
     let asked = run.card();
     assert_eq!(installed(machine), without);
+    let page = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
+    let named = page.component::<ApprovalTarget>(&card("target")).unwrap().target.clone();
+    assert_eq!(named.as_deref(), Some("开发工具包 扩展包"));
     press(&mut run.rt, &card("allow-once"));
-    go(&mut run.rt, Surface::Customization);
-    run.wait("the request", |rt| element(rt, "customization/request:allow").is_some());
-    let asked_for = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
-    let asked_for = asked_for.component::<ConsentDialog>(REQUEST_KEY).unwrap().items.clone();
-    assert_eq!(asked_for.first().map(|item| words_of(&item.label)).as_deref(), Some("package:dev-kit"));
-    press_only(&mut run.rt, "customization/request:allow");
-    run.wait("the package", |rt| element(rt, "customization/request").is_none() && installed(machine) == with_the_kit);
-    go(&mut run.rt, Surface::Conversation);
-    // The engine goes on to ask how it went (`codepuppy.hub.request.request`). The application does not
-    // know that question, so the model hears twenty seconds later that the install was submitted.
+    run.wait("the package", |_| installed(machine) == with_the_kit);
     run.answered("answer to the install");
+    let told = run.told();
+    assert!(!told.contains("not installed") && !told.contains("submitted; result pending"), "{told}");
+    go(&mut run.rt, Surface::Customization);
+    assert!(element(&run.rt, REQUEST_KEY).is_none(), "it was asked about twice");
+    go(&mut run.rt, Surface::Conversation);
     run.follow("an extension from the chat", Some(&asked), "call_install");
 }
 

@@ -31,6 +31,7 @@ use codepuppy_engine::sidecar_wire::{
     WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteApprovalKind, WriteProbeOutcome, WriteScopeOutcome,
     WriteScopeReply, WriteScopeRequest, WriteScopeResult, WriteScopeTarget,
 };
+use codepuppy_extensions::chat_install::InstallCard;
 use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots};
 use codepuppy_permissions::egress_cua::{
     ComputerUseError, ComputerUseGrants, EgressDestination, InteractiveConfirmation, ScreenSignal,
@@ -114,6 +115,8 @@ pub struct PendingApproval {
     pub whose: ToolProvenance,
     /// Where what it installs goes. Allowing it opens these folders for this one command.
     pub installs: Vec<Destination>,
+    /// The package of the catalog it installs. Allowing it agrees to exactly that.
+    pub package: Option<Box<InstallCard>>,
     pub asker: ApprovalAsker,
     /// What the request itself carries (`save` and `metadata.policy`) so "always" remembers only what it names.
     pub remember: Option<RememberBasis>,
@@ -266,6 +269,7 @@ impl ApprovalDesk {
             call: None,
             whose: ToolProvenance::ThirdParty,
             installs: Vec::new(),
+            package: None,
             asker: ApprovalAsker::Engine,
             remember: None,
             declared_risk: None,
@@ -321,6 +325,7 @@ impl ApprovalDesk {
                     call: None,
                     whose: ToolProvenance::ThirdParty,
                     installs: Vec::new(),
+                    package: None,
                     asker: ApprovalAsker::Egress,
                     remember: None,
                     declared_risk: None,

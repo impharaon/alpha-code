@@ -22,8 +22,9 @@
 //! - Whether a connector works is asked of whatever runs it, and of nothing else ([`connectors`]).
 //! - Whether an install goes on is [`decide_install`]'s answer, when it is asked for and when it is
 //!   committed. The page and a chat that ask for one package get one install.
-//! - What an engine asks for in a chat waits here for the user: an install ([`RequestedInstall`]) and the
-//!   consent to a skill of a connector ([`SkillConsents`]). Neither is written before they agree.
+//! - What an engine asks for in a chat waits for the user: an install they did not allow on its card in the chat
+//!   ([`RequestedInstall`], [`chat_installs`]) and the consent to a skill of a connector ([`SkillConsents`]). Neither is
+//!   written before they agree.
 //! - The credentials of the installed packages are read here and nowhere else, each only as its own
 //!   package names it and where that package keeps them ([`PackageCredentials`]).
 //! - Which packages may run is decided in one place, by the projection the pages show: the connectors an engine
@@ -33,8 +34,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId,
@@ -74,6 +75,7 @@ use codepuppy_extensions::catalog_trust::{
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
+use codepuppy_extensions::chat_install::{ChatInstalls, InChat};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
     ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, sign_in_of,
@@ -138,12 +140,14 @@ use codepuppy_storage::{
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
 use serde_json::{Map, Value, json};
 
+mod chat_installs;
 mod connectors;
 mod hub;
 mod plugin_code;
 mod project_plugins;
 mod project_trust;
 
+use self::chat_installs::ChatInstall;
 use self::connectors::LaunchedConnector;
 pub use self::connectors::{ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, TestOutcome};
 use crate::composition::PlatformWriteHardening;
@@ -339,6 +343,8 @@ pub struct ExtensionsView {
     pub consents: BTreeMap<WindowId, ConsentView>,
     /// What engines asked to install, the oldest first.
     pub requested: Vec<RequestedView>,
+    /// How the installs go that chats asked for in this run, by the name of each.
+    pub in_chats: BTreeMap<String, InChat>,
     /// The skills of connectors that wait for the user's consent.
     pub skills: Vec<AskedSkill>,
     /// From when the user's own configuration counts as it is stored.
@@ -769,7 +775,16 @@ pub struct CatalogFetch {
 }
 
 impl CatalogFetch {
-    fn document(&self, url: &str, signature: &str, cap: usize) -> Result<SignedDocument, CustomizationError> {
+    fn document(
+        &self,
+        url: &str,
+        signature: &str,
+        cap: usize,
+        goes_on: &dyn Fn() -> bool,
+    ) -> Result<SignedDocument, CustomizationError> {
+        if !goes_on() {
+            return Err(CustomizationError::Unreachable(TransportFailure::Timeout));
+        }
         let body = download(self.http.as_ref(), url, DOCUMENT_TIMEOUT, cap)?;
         let signature = download(self.http.as_ref(), signature, DOCUMENT_TIMEOUT, SIGNATURE_CAP)?;
         let signature = String::from_utf8(signature).unwrap_or_default();
@@ -777,12 +792,16 @@ impl CatalogFetch {
         SignedDocument::published(body, &signature).ok_or(CustomizationError::WrongContent)
     }
 
-    /// Fetches one coherent publication. The payload is asked for only at the address the verified
-    /// channel document names.
-    pub fn run(&self, clock: &dyn ClockPort) -> Result<CatalogCandidate, CustomizationError> {
+    /// Fetches one coherent publication, for as long as it `goes_on`. The payload is asked for only at the address the
+    /// verified channel document names.
+    pub fn run(
+        &self,
+        clock: &dyn ClockPort,
+        goes_on: impl Fn() -> bool,
+    ) -> Result<CatalogCandidate, CustomizationError> {
         let channel = |name: &str| {
             let url = format!("{}/channels/{name}.json", self.source.base);
-            self.document(&url, &format!("{url}.sig"), DOCUMENT_CAP)
+            self.document(&url, &format!("{url}.sig"), DOCUMENT_CAP, &goes_on)
         };
         let mut candidate = CatalogCandidate {
             channel: ReleaseChannel::Stable,
@@ -796,7 +815,7 @@ impl CatalogFetch {
             .trust
             .target(&candidate, clock, self.source.verifier.as_ref())
             .map_err(CustomizationError::CatalogUntrusted)?;
-        candidate.payload = self.document(&target.url, &target.sig_url, CATALOG_CAP)?;
+        candidate.payload = self.document(&target.url, &target.sig_url, CATALOG_CAP, &goes_on)?;
         Ok(candidate)
     }
 }
@@ -1003,15 +1022,11 @@ pub enum InstallEnd {
 
 /// The end of one install; `None` until it is there.
 #[derive(Debug, Default)]
-struct Settlement {
-    end: Mutex<Option<InstallEnd>>,
-    settled: Condvar,
-}
+struct Settlement(Mutex<Option<InstallEnd>>);
 
 impl Settlement {
     fn settle(&self, end: InstallEnd) {
-        lock(&self.end).get_or_insert(end);
-        self.settled.notify_all();
+        lock(&self.0).get_or_insert(end);
     }
 }
 
@@ -1046,30 +1061,9 @@ impl Drop for InstallAnswer {
 pub struct AwaitedInstall(Arc<Settlement>);
 
 impl AwaitedInstall {
-    /// One of what is installed already.
-    fn is_there() -> Self {
-        let answer = InstallAnswer::default();
-        let awaited = answer.awaited();
-        answer.installed();
-        awaited
-    }
-
     /// How it ended; `None` while it is on its way.
     pub fn end(&self) -> Option<InstallEnd> {
-        lock(&self.0.end).clone()
-    }
-
-    /// Whether it was installed, as soon as that is decided. `None` when it is not by the end of `within`,
-    /// or by the time `worth_it` says no.
-    pub fn wait(&self, within: Duration, worth_it: impl Fn() -> bool) -> Option<bool> {
-        const LOOK: Duration = Duration::from_millis(50);
-        let since = Instant::now();
-        let mut end = lock(&self.0.end);
-        while end.is_none() && since.elapsed() < within && worth_it() {
-            let left = within.saturating_sub(since.elapsed()).min(LOOK);
-            end = self.0.settled.wait_timeout(end, left).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        end.as_ref().map(|end| *end == InstallEnd::Installed)
+        lock(&self.0.0).clone()
     }
 }
 
@@ -1184,6 +1178,10 @@ pub struct ExtensionsHost {
     /// [`Self::running`], and only once.
     requested: Vec<RequestedInstall>,
     running: Vec<RunningInstall>,
+    /// Of those, the ones the user allowed in chats whose files nobody fetches yet.
+    agreed: Vec<PackageFetch>,
+    /// The installs chats asked for, for whoever asks what became of one.
+    chat_installs: ChatInstalls<ChatInstall>,
     /// How often the user removed each package since this host is here.
     removals: RemovalTracker,
     skills: SkillConsents,
@@ -1463,6 +1461,8 @@ impl ExtensionsHost {
             consents: BTreeMap::new(),
             requested: Vec::new(),
             running: Vec::new(),
+            agreed: Vec::new(),
+            chat_installs: ChatInstalls::default(),
             removals: RemovalTracker::default(),
             skills: SkillConsents::default(),
             usable: HashSet::new(),
@@ -1954,6 +1954,7 @@ impl ExtensionsHost {
                 .then(|| self.shelf.packages().iter().map(|offer| offer.definition.id.clone()).collect()),
             consents: consents.collect(),
             requested: requested.collect(),
+            in_chats: self.in_chats(),
             skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
             turned: self.turns.turned().to_vec(),
@@ -2343,6 +2344,9 @@ impl ExtensionsHost {
         self.requested.retain(|asked| accounts.standing(asked.account) == AccountStanding::Current);
         self.consents.retain(|_, waiting| accounts.standing(waiting.account) == AccountStanding::Current);
         self.running.retain(|run| accounts.standing(run.account) == AccountStanding::Current);
+        self.agreed.retain(|fetch| {
+            fetch.order.account.is_none_or(|account| accounts.standing(account) == AccountStanding::Current)
+        });
     }
 
     /// Consumes the ended-by-account-change notice for the active account so the page shows it once.
@@ -2479,66 +2483,6 @@ impl ExtensionsHost {
             runtime: roots.runtime.clone(),
             order: InstallOrder { scope, consent, removals, account: Some(account), answer },
         })))
-    }
-
-    /// Takes on the install an engine of `account` asks for in a chat. The card the engine showed is no
-    /// agreement this app knows of: nothing is fetched or written before the user confirms it on the page.
-    /// One that is on its way or that the user of the same account is asked about already is waited for,
-    /// and not asked about twice.
-    pub fn request_from_chat(
-        &mut self,
-        request: &HubInstallRequest,
-        account: AccountEpoch,
-    ) -> Result<AwaitedInstall, HubInstallRefusal> {
-        if self.install_account.standing(account) == AccountStanding::Gone {
-            return Err(HubInstallRefusal::Unavailable);
-        }
-        // A plugin made in a chat has to be packaged first, which only the kernel can.
-        let HubInstallRef::Id { id } = &request.subject else { return Err(HubInstallRefusal::Unavailable) };
-        if request.connector.is_some() || self.shelf.packages().is_empty() {
-            return Err(HubInstallRefusal::Unavailable);
-        }
-        let offer = self.shelf.offer(id).ok_or(HubInstallRefusal::Invalid)?;
-        let definition = &offer.package.definition;
-        if self.shelf.is_denied(definition) || definition.check_names().is_err() {
-            return Err(HubInstallRefusal::Unavailable);
-        }
-        let digest = definition.digest;
-        if request.shown.as_ref().is_some_and(|shown| *shown != digest.to_hex() && *shown != digest.to_prefixed()) {
-            return Err(HubInstallRefusal::Invalid);
-        }
-        let directory = match request.scope {
-            InstallSubjectScope::AllProjects => None,
-            InstallSubjectScope::ThisProject => {
-                let directory = CanonicalDirectory::new(request.directory.clone());
-                Some(directory.map_err(|_| HubInstallRefusal::Invalid)?)
-            }
-        };
-        self.settle(self.last_seen).ok();
-        match self.decide(definition, directory.as_ref(), InstallConsent::None, false) {
-            InstallDecision::IsThere => return Ok(AwaitedInstall::is_there()),
-            InstallDecision::Unpublished => return Err(HubInstallRefusal::Unavailable),
-            _ => {}
-        }
-        let subject = subject_of(definition, directory.as_ref());
-        if let Some(install) = self.on_its_way(&subject, account) {
-            return Ok(install);
-        }
-        let accounts = &self.install_account;
-        let same = |owner, held: &InstallSubject| {
-            accounts.relation(account, &subject, owner, held) == InstallRelation::SameInstall
-        };
-        let in_chat =
-            self.requested.iter().find(|asked| same(asked.account, &asked.subject)).map(|asked| &asked.answer);
-        let on_page =
-            || self.consents.values().find(|asked| same(asked.account, &asked.subject())).map(|asked| &asked.answer);
-        if let Some(answer) = in_chat.or_else(on_page) {
-            return Ok(answer.awaited());
-        }
-        let answer = InstallAnswer::default();
-        let awaited = answer.awaited();
-        self.requested.push(RequestedInstall { request: request.request_id.clone(), offer, subject, account, answer });
-        Ok(awaited)
     }
 
     /// The user confirmed what the engine asked for under `request`: for all projects or for the one that

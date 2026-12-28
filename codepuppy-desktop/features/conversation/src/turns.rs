@@ -11,6 +11,7 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::comments::cards;
 use crate::composer::{look, name};
+use crate::installs;
 use crate::steps::{self, Course};
 use crate::{
     AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
@@ -281,6 +282,7 @@ fn turn(
         TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
         _ => None,
     }));
+    nodes.extend(installs::nodes(&done));
     let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });
     if facts.is_whole && done.iter().any(is_work) && !course.goes_on && !has_failed {
         let texts = done.iter().filter_map(|row| match &row.item {

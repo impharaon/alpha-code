@@ -527,6 +527,7 @@ impl DesktopHost {
             system,
             runtimes: RuntimesScope::start(runtimes),
         };
+        core.settle_before_engines();
         if !is_staged {
             let protected = Arc::clone(core.approvals.protected());
             core.workspace.start_with_unsaved(&protected);

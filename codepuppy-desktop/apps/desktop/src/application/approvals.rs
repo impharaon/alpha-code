@@ -4,10 +4,11 @@
 //! folders, and the folders of an answered card are looked at before the desk decides it, so no decision
 //! waits for a disk that does not answer.
 
+use std::sync::TryLockError;
+
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, PartId};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_engine::{ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
@@ -15,7 +16,6 @@ use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::is_persistent;
 use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
 use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
-use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
 use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
 use codepuppy_session::timeline::PartContent;
@@ -30,55 +30,9 @@ use super::look_ups::LookUpOf;
 use super::tool_rules::ToolRulesEffect;
 use super::*;
 use crate::bindings::{allowed, status};
-use crate::composition::engine::{AllowedInstallGrant, EngineDemand, EngineLivePort};
+use crate::composition::engine::{AllowedInstallGrant, EngineToolRules};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 use crate::windows::ChatSlot;
-
-/// The rules of the tools of the account under `fence`, as the extension of its engine keeps them.
-struct EngineToolRules<'a> {
-    engine: Option<&'a LazyEngine>,
-    fence: &'a EpochFence,
-}
-
-const TOOL_RULES: EngineDemand = EngineDemand::user("approvals.tool_policy");
-
-const fn rules_of(place: &ToolRulePlace) -> ToolRulesOf {
-    if place.is_everywhere { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder }
-}
-
-impl EngineToolRules<'_> {
-    fn on_engine<T>(&self, is_answer: bool, call: impl FnOnce(&dyn EngineLivePort) -> T) -> Option<T> {
-        self.engine?.on_live_under(self.fence, is_answer, TOOL_RULES, call)
-    }
-}
-
-impl ToolRules for EngineToolRules<'_> {
-    fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
-        let read = self.on_engine(false, |engine| engine.tool_inventory(place.directory.as_ref(), rules_of(place)));
-        read.and_then(Result::ok).map(|rules| rules.known_rule(about)).ok_or(StorageFailure::Other)
-    }
-
-    fn set(
-        &self,
-        place: &ToolRulePlace,
-        about: &ToolPolicySelector,
-        rule: Option<&ToolPolicyRecord>,
-        is_answer: bool,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let (directory, of) = (place.directory.as_ref(), rules_of(place));
-        let done = self.on_engine(is_answer, |engine| match rule {
-            Some(rule) => engine.set_tool_rule(directory, of, rule),
-            None => engine.connection().ok_or(ToolRulesError::Starting)?.remove_tool_rule(directory, of, about),
-        });
-        done.unwrap_or(Err(ToolRulesError::Starting)).map_err(|error| match error {
-            // It may have been written all the same.
-            ToolRulesError::NotWritten | ToolRulesError::NoAnswer | ToolRulesError::Malformed => {
-                MutationFailure::Ambiguous { correlation_id: about.rule_id(), cause: AmbiguousCause::Timeout }
-            }
-            _ => MutationFailure::definite(StorageFailure::Other),
-        })
-    }
-}
 
 /// What the desk reads and writes, for a job of the decision lane.
 struct DeskStores {
@@ -103,9 +57,10 @@ impl DeskStores {
         let engines = target.and_then(|target| target.origin.as_ref()?.engines.clone());
         let project = ProjectDirectoryApprovals { local, engines, engine: self.engine.clone() };
         let fence = target.map_or(&self.fence, |target| &target.fence);
+        let tools = self.engine.as_deref().map(|engine| EngineToolRules { engine, fence });
         work(&DecisionStores {
             policy: &self.policy,
-            tools: Some(&EngineToolRules { engine: self.engine.as_deref(), fence }),
+            tools: tools.as_ref().map(|rules| rules as _),
             replies: self.replies.as_ref(),
             directory: &LookedAt { project, found },
             protected: &protected_for_user((self.protected)()),
@@ -249,6 +204,8 @@ pub(super) type LookAtFolder = Arc<dyn Fn(&str) -> Result<DirectoryStat, Directo
 pub(super) struct ApprovalHost {
     /// Its decisions run on the background lane.
     desk: Arc<Mutex<ApprovalDesk>>,
+    /// What the user allowed the driver, for whoever cannot wait for the desk.
+    computer_use: ComputerUse,
     /// What the desk held after its last change, for pages and readers.
     view: ApprovalsView,
     journal: ApprovalDecisionJournalStore,
@@ -387,6 +344,7 @@ impl ApprovalHost {
         let view = ApprovalsView::of(&desk);
         Self {
             view,
+            computer_use: desk.computer_use().clone(),
             desk: Arc::new(Mutex::new(desk)),
             journal,
             replies,
@@ -437,8 +395,9 @@ impl ApprovalHost {
     /// The data root was emptied: no pending request or receipt survives, and `desk` takes over.
     pub(super) fn cleared(&mut self, desk: ApprovalDesk) {
         self.view = ApprovalsView::of(&desk);
+        self.computer_use = desk.computer_use().clone();
         self.answered.clear();
-        self.desk = Arc::new(Mutex::new(desk));
+        *self.lock() = desk;
         self.fence_due = false;
     }
 
@@ -509,18 +468,18 @@ impl ApprovalHost {
     }
 
     /// The pending fence advance as work: the desk moves on to the current fence, settles what ended with the earlier
-    /// one and is read again. It says too whether anything was taken back.
+    /// one and is read again.
     fn fence_advance(
         &self,
         stores: DeskStores,
         clock: Arc<dyn ClockPort>,
-    ) -> impl FnOnce() -> (ApprovalsView, bool) + Send + use<> {
+    ) -> impl FnOnce() -> ApprovalsView + Send + use<> {
         let (desk, fence) = (Arc::clone(&self.desk), self.fence.clone());
         move || {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             desk.fence_advanced(fence, clock.as_ref());
-            let is_settled = stores.settle(&mut desk);
-            (ApprovalsView::of(&desk), is_settled)
+            stores.settle(&mut desk);
+            ApprovalsView::of(&desk)
         }
     }
 }
@@ -653,7 +612,23 @@ impl HostCore {
     /// Has the desk take back what is left of requests that are over, as it does after whatever it did. A lane that cannot
     /// take this now has something for it to do.
     pub(super) fn settle_leftovers(&mut self) {
-        self.submit_desk_work(Box::new(|_| Ok(()))).ok();
+        if self.approvals.view.snapshot.has_leftovers() {
+            self.submit_desk_work(Box::new(|_| Ok(()))).ok();
+        }
+    }
+
+    /// Has what hung on the engines that are gone settled before another one starts, whoever asks for that one.
+    pub(super) fn settle_before_engines(&self) {
+        let Some(engines) = self.server.engine() else { return };
+        let desk = Arc::clone(&self.approvals.desk);
+        // Without one: what was written about a tool is taken back once an engine runs that keeps it.
+        let stores = DeskStores { engine: None, replies: None, ..self.desk_stores() };
+        engines.settle_first_with(move |start| {
+            let (account_epoch, engine_generation) = (start.account_epoch, start.generation);
+            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            desk.engine_starts(&EpochFence { account_epoch, engine_generation, workspace_id: None });
+            stores.settle(&mut desk);
+        });
     }
 
     /// Advances the desk's fence on the decision lane, after every decision queued before it, and has the
@@ -661,11 +636,8 @@ impl HostCore {
     /// more, so the published requests go at once. A lane that cannot take the advance now gets it again on
     /// the next poll.
     pub(super) fn advance_approval_fence(&mut self, fence: EpochFence) {
-        // Computer use ends now, not after the decisions queued before. While one of them holds the
-        // desk, the advance that follows it ends what is left.
-        if let Ok(desk) = self.approvals.desk.try_lock() {
-            desk.computer_use().fence_changed(&fence);
-        }
+        // Computer use ends now, not after the decisions queued before.
+        self.approvals.computer_use.fence_changed(&fence);
         self.approvals.view.pending.clear();
         self.approvals.answered.clear();
         self.approvals.fence = fence;
@@ -679,7 +651,7 @@ impl HostCore {
         if self.approvals.fence_due {
             let writes = Arc::clone(&self.kernel.writes);
             let _writing = writes.enter(|_| {});
-            let (view, _) = self.approvals.fence_advance(self.desk_stores(), Arc::clone(&self.kernel.clock))();
+            let view = self.approvals.fence_advance(self.desk_stores(), Arc::clone(&self.kernel.clock))();
             self.approvals.fence_due = false;
             self.approvals.view = view;
         }
@@ -695,12 +667,10 @@ impl HostCore {
         }
         let advance = self.approvals.fence_advance(self.desk_stores(), Arc::clone(&self.kernel.clock));
         let work = move || -> Settle<ApprovalHost> {
-            let (view, is_settled) = advance();
-            let view = Box::new(view);
+            let view = Box::new(advance());
             Box::new(move |own, _, effects| {
-                if is_settled {
-                    effects.look_again(ApprovalsEffect::RulesChanged);
-                }
+                // Something may have been taken back here, or before the engine started.
+                effects.look_again(ApprovalsEffect::RulesChanged);
                 // Every decision queued before it has landed, so this holds what receipts of the
                 // earlier fence were not allowed to publish.
                 own.show(*view);
@@ -714,30 +684,35 @@ impl HostCore {
         }
     }
 
+    /// The desk, unless a decision is on its way or an engine is about to start: then it is theirs. No frame waits for what
+    /// they write, the next one looks again.
+    pub(super) fn desk_at_once(&self) -> Option<MutexGuard<'_, ApprovalDesk>> {
+        match self.approvals.desk.try_lock() {
+            _ if self.kernel.lanes.decision.pending() > 0 => None,
+            Ok(desk) => Some(desk),
+            Err(TryLockError::Poisoned(desk)) => Some(desk.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
     /// of those that no longer wait, finds out what became of the answers nobody confirmed, asks for none of them again
-    /// that has no card any more, and answers what the user allowed for longer already. While a decision is on its way
-    /// the desk is its own: the next poll looks again.
+    /// that has no card any more, and answers what the user allowed for longer already.
     fn follow_desk(&mut self) {
-        if self.kernel.lanes.decision.pending() > 0 {
-            return;
-        }
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
-        let (changed, is_due, answered) = {
-            let mut desk = self.approvals.lock();
+        let (view, answered) = {
+            let Some(mut desk) = self.desk_at_once() else { return };
             let changed = desk.follow_held(&shown, &fence, clock.as_ref());
             let is_known = desk.look_up_answers(|card| was_carried_out(self.conversation.snapshot(), card));
             let is_new = |(target, _): &(PresentedApproval, _)| !self.approvals.answered.contains(&target.request);
-            let is_due = (changed || is_known) && desk.service().snapshot().has_leftovers();
-            (changed, is_due, desk.answered_before(clock.as_ref()).find(is_new))
+            let view = (changed || is_known).then(|| ApprovalsView::of(&desk));
+            (view, desk.answered_before(clock.as_ref()).find(is_new))
         };
-        if is_due {
+        if let Some(view) = view {
+            self.approvals.show(view);
             self.settle_leftovers();
-        }
-        if changed {
-            self.approvals.publish();
             self.kernel.redraw();
         }
         if !self.approvals.view.snapshot.waits_for_the_same_answer() {
@@ -994,9 +969,7 @@ impl HostCore {
     /// chat stops the driver for all of them. An answer that is still on its way may allow it again,
     /// so the desk is told once more after that one.
     pub(super) fn stop_computer_use(&mut self) {
-        if let Ok(desk) = self.approvals.desk.try_lock() {
-            desk.computer_use().stop();
-        }
+        self.approvals.computer_use.stop();
         if self.kernel.lanes.decision.pending() > 0 {
             self.computer_stopped();
         }
@@ -1230,7 +1203,7 @@ impl DesktopHost {
     /// What the user allowed the computer-use driver. The driver asks it before every call, and
     /// stopping it takes effect at once. Take the handle once: it waits for no decision.
     pub fn computer_use(&self) -> ComputerUse {
-        self.core.borrow().approvals.lock().computer_use().clone()
+        self.core.borrow().approvals.computer_use.clone()
     }
 
     /// The engine asked for approval of a tool call in `session`. The card shows these facts, in a
@@ -1318,9 +1291,11 @@ impl ApprovalHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(super) mod tests {
     use std::path::Path;
+    use std::time::Duration;
 
     use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_permissions::fingerprint::ApprovalAction;
     use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, PolicyPartition, SavedAt};
@@ -1677,22 +1652,30 @@ pub(super) mod tests {
         }
     }
 
-    /// Nobody can say what the user chose about a tool while the engine that keeps it cannot be asked. "None" is a choice
-    /// as well, and nobody said that either.
+    /// Does `act` while somebody else is at the desk of `host`. Whether it waited for them.
+    pub(in crate::application) fn waits_at_a_taken_desk<T>(host: &DesktopHost, act: impl FnOnce() -> T) -> bool {
+        let desk = Arc::clone(&host.core.borrow().approvals.desk);
+        let ((taken, is_taken), (done, is_done)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let other = std::thread::spawn(move || {
+            let _desk = desk.lock().unwrap();
+            taken.send(()).unwrap();
+            is_done.recv_timeout(Duration::from_secs(10)).is_err()
+        });
+        is_taken.recv().unwrap();
+        act();
+        done.send(()).ok();
+        other.join().unwrap()
+    }
+
+    /// An engine is about to start, and the disk takes its time over what is taken back before that. No frame waits for it.
     #[test]
-    fn a_rule_the_engine_cannot_be_asked_for_is_not_known_to_be_none() {
-        let fence = EpochFence {
-            account_epoch: AccountEpoch::new(1),
-            engine_generation: EngineGeneration::new(1),
-            workspace_id: None,
-        };
-        let directory = Some(CanonicalDirectory::new("/work/repo").unwrap());
-        let about = ToolPolicySelector::Tool { canonical: String::from("mcp:github:create_issue") };
-        for is_everywhere in [false, true] {
-            let place = ToolRulePlace { directory: directory.clone(), is_everywhere };
-            let rules = EngineToolRules { engine: None, fence: &fence };
-            assert_eq!(rules.rule(&place, &about), Err(StorageFailure::Other), "{is_everywhere}");
-        }
+    fn no_frame_waits_for_whoever_is_at_the_desk() {
+        let root = std::env::temp_dir().join("cp-approval-desk-taken");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        ask(&host, &SessionId::new("ses_1").unwrap(), "apr_1");
+        assert!(!waits_at_a_taken_desk(&host, || host.poll_background()));
     }
 
     /// The name of a project is looked up on a disk that may not answer. Nobody else's answer waits for it.

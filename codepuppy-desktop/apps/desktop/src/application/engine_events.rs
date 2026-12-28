@@ -626,10 +626,8 @@ impl HostCore {
             EngineLiveNotification::ModelsChanged => self.server.news.models.want(()),
             EngineLiveNotification::ConnectorsChanged => {
                 self.connectors_changed();
-                // What is left of a rule about a tool that was not there can be taken back now.
-                if self.approvals.view().snapshot.has_leftovers() {
-                    self.settle_leftovers();
-                }
+                // Of a tool that is there now it can be said what the user chose about it.
+                self.settle_leftovers();
             }
             EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
             EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
@@ -1385,13 +1383,13 @@ mod tests {
     use feature_conversation::ApprovalAnswer;
 
     use super::*;
-    use crate::application::approvals::tests::SlowRepository;
+    use crate::application::approvals::tests::{SlowRepository, waits_at_a_taken_desk};
     use crate::application::input::tests::run_tool;
     use crate::application::kernel::LOOK_UPS;
     use crate::application::receipts::nothing;
     use crate::composition::engine::{
-        Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
-        EngineStart, LazyRegistration,
+        Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
+        EngineRuntimePorts, EngineSite, EngineStart, LazyRegistration,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1448,7 +1446,12 @@ mod tests {
         tool_rules: Mutex<Vec<u64>>,
         /// The connector of [`ISSUES`] runs.
         lists_issues: AtomicBool,
-        /// What happens while it is told what to do with a chat.
+        /// The folders each of its generations was given for its fence as it started, from these rules.
+        rules: Mutex<Option<codepuppy_storage::PolicyJsonStores>>,
+        given: Mutex<Vec<Vec<String>>>,
+        /// Hears that it ended by itself.
+        losses: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
+        /// What happens while it is told the next answer, or what to do with a chat.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -1481,10 +1484,18 @@ mod tests {
             ServerOwner::Managed
         }
 
+        fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+            *self.0.losses.lock().unwrap() = Some(watcher);
+        }
+
         fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
             if let Some(refused) = self.0.refuses.lock().unwrap().pop_front() {
                 return Err(refused);
             }
+            let rules = self.0.rules.lock().unwrap().clone();
+            let folders = rules.map(|rules| rules.folders_of(&AccountPartition::Anonymous)).unwrap_or_default();
+            let folders = folders.iter().map(|folder| folder.as_str().to_owned()).collect();
+            self.0.given.lock().unwrap().push(folders);
             *self.0.generation.lock().unwrap() = Some(start.generation);
             let started = {
                 let mut starts = self.0.starts.lock().unwrap();
@@ -1553,6 +1564,7 @@ mod tests {
 
     impl ApprovalReplyPort for Handle {
         fn reply_once(&self, request: &ApprovalRequestId, of: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.is_told();
             self.0.hears(request, of, true)?;
             if self.0.is_silent.load(Ordering::SeqCst) { Err(unanswered()) } else { Ok(()) }
         }
@@ -1563,6 +1575,12 @@ mod tests {
     }
 
     impl Engine {
+        /// It ends by itself.
+        fn breaks(&self) {
+            let gone = self.generation.lock().unwrap().unwrap();
+            self.losses.lock().unwrap().as_ref().unwrap().engine_lost(gone);
+        }
+
         fn is_told(&self) {
             let meanwhile = self.meanwhile.lock().unwrap().take();
             meanwhile.into_iter().for_each(|happens| happens());
@@ -1778,6 +1796,7 @@ mod tests {
                 .join("data/opencode")
                 .join(codepuppy_permissions::protected::TOOL_POLICY_FOLDER),
         );
+        *engine.rules.lock().unwrap() = Some(composition.policy.clone());
         let mut environment = crate::HostEnvironment::system(|_| None);
         let site = EngineSite {
             channel: BuildChannel::Dev,
@@ -2819,9 +2838,9 @@ mod tests {
         }
     }
 
-    /// The user allows for good while the desk is still at something else, and the engine that asked is gone before
-    /// their turn comes. Nobody waits for that answer: nothing is kept of it, no other engine hears of it and none is
-    /// started for it.
+    /// The user allows for good while the lane of the desk is still at something else, and the engine that asked is gone
+    /// before their turn comes. Nobody waits for that answer: nothing is kept of it, no other engine hears of it and none
+    /// is started for it.
     #[test]
     fn an_answer_for_good_that_comes_after_its_engine_is_gone_changes_nothing() {
         const KINDS: [&str; 3] = ["tool", "command", "folder"];
@@ -2845,12 +2864,7 @@ mod tests {
                     }
                 }
                 settle(&host);
-                let (go_on, waits_for_it) = std::sync::mpsc::channel::<()>();
-                let is_busy = move |_: &mut ApprovalDesk| {
-                    waits_for_it.recv().ok();
-                    Ok(())
-                };
-                host.core.borrow_mut().submit_desk_work(Box::new(is_busy)).unwrap();
+                let is_busy = host.core.borrow_mut().hold_lane(LaneName::Decision);
                 host.run_command(window, Command::ApprovalAllowAlways).unwrap();
 
                 let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
@@ -2863,7 +2877,7 @@ mod tests {
                     lazy.give_back(next);
                     host.poll_background();
                 }
-                go_on.send(()).unwrap();
+                drop(is_busy);
                 settle(&host);
                 let rules = host.core.borrow().approvals.policy().rules().unwrap();
                 seen.push((
@@ -2881,6 +2895,90 @@ mod tests {
             ((kind, next), (Vec::new(), Vec::new(), 1 + usize::from(is_followed)), (Vec::new(), true, said))
         };
         assert_eq!(seen, ways.map(nothing).collect::<Vec<_>>());
+    }
+
+    /// The engine asks to write in a folder beside the one of `window`, and will not say whether it takes the answer.
+    fn asks_to_write_beside(host: &DesktopHost, engine: &Engine, window: WindowId) -> CanonicalDirectory {
+        let here = host.chat(window).unwrap().directory;
+        let folder = CanonicalDirectory::new(folder_beside(host, "written")).unwrap();
+        ask_to_write_from(host, engine, ("ses_1", &here), "per_1", &folder);
+        settle(host);
+        engine.is_silent.store(true, Ordering::SeqCst);
+        folder
+    }
+
+    /// The user allows a folder for good, and the engine goes before anybody knows whether it took that: it is asked about
+    /// again. The next engine is given its folders only once that is settled, whoever asks for it and however soon, so
+    /// that none has a folder open which the settings do not list.
+    #[test]
+    fn the_next_engine_is_given_no_folder_that_was_in_doubt_with_the_last_one() {
+        const WAYS: [&str; 3] = ["it is brought back", "it is asked for", "it is asked for during the answer"];
+        let next = |lazy: Arc<LazyEngine>, engine: &Engine| {
+            engine.breaks();
+            std::thread::spawn(move || {
+                let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+                lazy.give_back(next);
+            });
+        };
+        let seen = WAYS.map(|way| {
+            let (host, engine, window) = chat(&format!("in-doubt-{}", way.replace(' ', "-")));
+            asks_to_write_beside(&host, &engine, window);
+            let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+            if way == WAYS[2] {
+                let (lazy, asked) = (Arc::clone(&lazy), Arc::clone(&engine));
+                *engine.meanwhile.lock().unwrap() = Some(Box::new(move || {
+                    next(lazy, &asked);
+                    // One that does not wait for the desk has them long before that.
+                    let since = Instant::now();
+                    while asked.given.lock().unwrap().len() < 2 && since.elapsed() < Duration::from_millis(500) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }));
+            }
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            if way != WAYS[2] {
+                settle(&host);
+                let is_allowed = host.core.borrow().approvals.policy().rules().unwrap() != Default::default();
+                assert!(is_allowed, "{way}: nobody knows yet that the engine did not take it");
+            }
+            match way {
+                "it is brought back" => engine.breaks(),
+                "it is asked for" => next(lazy, &engine),
+                _ => {}
+            }
+            until(&host, way, || engine.given.lock().unwrap().len() == 2);
+            settle(&host);
+            let rules = host.core.borrow().approvals.policy().rules().unwrap();
+            (way, engine.given.lock().unwrap().clone(), rules == Default::default(), waits(&host))
+        });
+        assert_eq!(seen, WAYS.map(|way| (way, vec![Vec::new(); 2], true, Vec::new())));
+    }
+
+    /// The disk does not let go of the rule before the next engine starts: that one has the folder, as the settings say.
+    /// Once the rule is gone that engine goes as well, as when the user takes one away, and the one after it has none.
+    #[test]
+    fn an_engine_that_was_given_what_could_not_be_taken_back_goes_once_that_is() {
+        let (host, engine, window) = chat("in-doubt-stuck");
+        let folder = asks_to_write_beside(&host, &engine, window);
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        let rules = host.core.borrow().approvals.policy().clone();
+        let kept = rules.path(codepuppy_storage::PolicyDocument::CapabilityRules).parent().unwrap().to_path_buf();
+        let may = |mode: &str| run_tool("/bin/chmod", &[mode, kept.to_str().unwrap()], &std::env::temp_dir());
+        let lists = || rules.rules().unwrap() != Default::default();
+        may("500");
+        engine.breaks();
+        until(&host, "it is brought back", || engine.given.lock().unwrap().len() == 2);
+        settle(&host);
+        let was_listed = lists();
+        may("700");
+        host.core.borrow_mut().settle_leftovers();
+        settle(&host);
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        lazy.give_back(lazy.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap());
+        let given = engine.given.lock().unwrap().clone();
+        let folders = [vec![], vec![folder.as_str().to_owned()], vec![]];
+        assert_eq!((was_listed, lists(), given), (true, false, folders.to_vec()));
     }
 
     /// An engine runs before its connectors do. What an answer wrote about a tool of one that the engine before did not
@@ -4237,6 +4335,14 @@ mod tests {
         assert_eq!(may_act(), Err(ComputerUseError::NoGrant), "before anything else happens");
         ask(&host, &engine, "per_3", "cua_click", None);
         assert_eq!((answered().len(), offers_always()), (2, Some((true, true))), "and the user is asked again");
+
+        // Nor does it wait for whoever is at the desk just now, as before an engine starts.
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        assert_eq!(may_act(), Ok(()));
+        let stops = || host.run_command(window, Command::ConversationStop);
+        assert_eq!((waits_at_a_taken_desk(&host, stops), may_act()), (false, Err(ComputerUseError::NoGrant)));
+        ask(&host, &engine, "per_5", "cua_click", None);
 
         // An answer that is still on its way when the user stops allows nothing afterwards either.
         host.run_command(window, Command::ApprovalAllowAlways).unwrap();

@@ -558,6 +558,12 @@ impl ApprovalDesk {
         Ok(result?)
     }
 
+    /// An engine is about to be started under `next`. What was asked by the ones before is over.
+    pub fn engine_starts(&mut self, next: &EpochFence) {
+        self.service.engine_starts(next);
+        self.drop_ended();
+    }
+
     /// The account, engine generation or workspace changed: nothing shown before can be decided, and
     /// no unresolved decision of the earlier identity is replayed.
     pub fn fence_advanced(&mut self, fence: EpochFence, clock: &dyn ClockPort) {

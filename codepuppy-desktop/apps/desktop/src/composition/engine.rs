@@ -35,6 +35,7 @@ use codepuppy_contracts::session::{
     ElicitationOwner, ElicitationPrompt, ElicitationRequestId, ElicitationResolution, PromptAdmission,
     PromptSubmissionSnapshot,
 };
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
 pub use codepuppy_engine::life::Aspect;
@@ -43,13 +44,15 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
-    LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_permissions::tool_inventory::ToolInventory;
+use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -194,18 +197,18 @@ pub trait EngineLivePort: Send + Sync {
     fn tool_inventory(
         &self,
         directory: Option<&CanonicalDirectory>,
-        of: codepuppy_engine::ToolRulesOf,
-    ) -> Result<codepuppy_permissions::tool_inventory::ToolInventory, codepuppy_engine::ToolRulesError> {
-        self.connection().ok_or(codepuppy_engine::ToolRulesError::Starting)?.tool_inventory(directory, of)
+        of: ToolRulesOf,
+    ) -> Result<ToolInventory, ToolRulesError> {
+        self.connection().ok_or(ToolRulesError::Starting)?.tool_inventory(directory, of)
     }
     /// Saves `rule` in the engine's tool policy store (`setRecord` RPC). Never on the UI thread.
     fn set_tool_rule(
         &self,
         directory: Option<&CanonicalDirectory>,
-        of: codepuppy_engine::ToolRulesOf,
-        rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
-    ) -> Result<(), codepuppy_engine::ToolRulesError> {
-        self.connection().ok_or(codepuppy_engine::ToolRulesError::Starting)?.set_tool_rule(directory, of, rule)
+        of: ToolRulesOf,
+        rule: &ToolPolicyRecord,
+    ) -> Result<(), ToolRulesError> {
+        self.connection().ok_or(ToolRulesError::Starting)?.set_tool_rule(directory, of, rule)
     }
     /// [`Self::open_directories`] for one directory.
     fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
@@ -401,6 +404,9 @@ pub trait EngineLossWatcher: Send + Sync {
     fn engine_lost(&self, generation: EngineGeneration);
 }
 
+/// Settles what hung on the engines before a start ([`LazyEngine::settle_first_with`]).
+type SettleFirst = dyn Fn(&EngineStart) + Send + Sync;
+
 /// How long an engine that was out of date before anybody got it has to end.
 const SUPERSEDED_GRACE_MS: u32 = 5_000;
 
@@ -445,6 +451,9 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 cancel: context.cancel.clone(),
             };
             self.generations.starting(start.generation, context);
+            if let Some(settle) = self.generations.settles_first.get() {
+                settle(&start);
+            }
             let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.not_started(&start))?;
             self.note_readiness(ports.live.as_ref());
             // What the account calls models with may have changed while the engine started. Nobody
@@ -512,6 +521,7 @@ struct Generations {
     lost: Mutex<Option<EngineGeneration>>,
     /// Hears how each engine ended: code of a package may be to blame for that.
     answers: OnceLock<SidecarAnswers>,
+    settles_first: OnceLock<Box<SettleFirst>>,
 }
 
 struct Instance {
@@ -1006,6 +1016,7 @@ impl LazyEngine {
             life: Mutex::default(),
             lost: Mutex::default(),
             answers: OnceLock::new(),
+            settles_first: OnceLock::new(),
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
@@ -1097,6 +1108,14 @@ impl LazyEngine {
         if let (Some(prepare), Some(folder)) = (self.folders.get(), folder.or_else(own)) {
             prepare(folder);
         }
+    }
+
+    /// Has `settle` called before each start. An engine is given what the user allowed as it starts, and keeps that: what
+    /// nobody knows the end of, because the engine it hung on is gone, is decided before the next one reads it. Every
+    /// start waits for this, so it waits for no engine.
+    pub(crate) fn settle_first_with(&self, settle: impl Fn(&EngineStart) + Send + Sync + 'static) {
+        // The host hands it over once.
+        self.generations.settles_first.set(Box::new(settle)).ok();
     }
 
     /// Hands `answers` to what starts the engines, before the first of them is started.
@@ -2037,27 +2056,14 @@ impl LazyEngine {
         directories: &[CanonicalDirectory],
         limit: Duration,
     ) -> DirectoryOpened {
-        // An engine generation that is already gone no longer holds any live fence.
-        self.on_live_of(generation, "permissions.directory", |live| live.close_directories(directories, limit))
-            .unwrap_or(DirectoryOpened::Opened)
-    }
-
-    /// Runs `call` on the engine of `fence`. Where that is gone it runs on another one of the same account, started for
-    /// `demand` if none does, unless it `is_answer` to what that engine asked: nobody else waits for one.
-    pub fn on_live_under<T>(
-        &self,
-        fence: &EpochFence,
-        is_answer: bool,
-        demand: EngineDemand,
-        call: impl FnOnce(&dyn EngineLivePort) -> T,
-    ) -> Option<T> {
-        let held = match self.join(fence.engine_generation, LeaseOwner::Application, demand) {
-            None if !is_answer => {
-                self.request_blocking_for(LeaseOwner::Application, demand, fence.account_epoch).ok()?
-            }
-            there => there?,
-        };
-        self.try_using(held, |engine| call(engine.live.as_ref())).ok()
+        let closed =
+            self.on_live_of(generation, "permissions.directory", |live| live.close_directories(directories, limit));
+        closed.unwrap_or_else(|| {
+            // An engine that is gone holds no fence any more. The one that runs may have been given them: their rules could
+            // not be taken back before it started.
+            self.folder_taken_back();
+            DirectoryOpened::Opened
+        })
     }
 
     /// [`Self::open_directories`] for one directory.
@@ -2411,6 +2417,64 @@ impl ApprovalReplyPort for LazyEngine {
     }
 }
 
+/// The rules of the tools of the account under `fence`, as the extension of its engine keeps them.
+pub struct EngineToolRules<'a> {
+    pub engine: &'a LazyEngine,
+    pub fence: &'a EpochFence,
+}
+
+const fn rules_of(place: &ToolRulePlace) -> ToolRulesOf {
+    if place.is_everywhere { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder }
+}
+
+impl EngineToolRules<'_> {
+    /// Runs `call` on the engine of the fence. Where that is gone it runs on the one that runs now for the same account,
+    /// unless it `is_answer` to what that engine asked: nobody else waits for one. None is started for it: whoever calls
+    /// this has the desk, and every start waits for that ([`LazyEngine::settle_first_with`]).
+    fn on_engine<T>(&self, is_answer: bool, call: impl FnOnce(&dyn EngineLivePort) -> T) -> Option<T> {
+        let engines = self.engine;
+        let joined =
+            |engine| engines.join(engine, LeaseOwner::Application, EngineDemand::user("approvals.tool_policy"));
+        let calls = || {
+            let held = joined(self.fence.engine_generation).or_else(|| {
+                let (_, (running, ..)) = engines.running().filter(|_| !is_answer)?;
+                joined(running)
+            })?;
+            engines.try_using(held, |engine| call(engine.live.as_ref())).ok()
+        };
+        AskedFor::new(self.fence.account_epoch, None).does(calls).flatten()
+    }
+}
+
+impl ToolRules for EngineToolRules<'_> {
+    fn rule(&self, place: &ToolRulePlace, about: &ToolPolicySelector) -> Result<KnownRule, StorageFailure> {
+        let (directory, of) = (place.directory.as_ref(), rules_of(place));
+        let read = self.on_engine(false, |engine| engine.tool_inventory(directory, of));
+        read.and_then(Result::ok).map(|rules| rules.known_rule(about)).ok_or(StorageFailure::Other)
+    }
+
+    fn set(
+        &self,
+        place: &ToolRulePlace,
+        about: &ToolPolicySelector,
+        rule: Option<&ToolPolicyRecord>,
+        is_answer: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let (directory, of) = (place.directory.as_ref(), rules_of(place));
+        let done = self.on_engine(is_answer, |engine| match rule {
+            Some(rule) => engine.set_tool_rule(directory, of, rule),
+            None => engine.connection().ok_or(ToolRulesError::Starting)?.remove_tool_rule(directory, of, about),
+        });
+        done.unwrap_or(Err(ToolRulesError::Starting)).map_err(|error| match error {
+            // It may have been written all the same.
+            ToolRulesError::NotWritten | ToolRulesError::NoAnswer | ToolRulesError::Malformed => {
+                MutationFailure::Ambiguous { correlation_id: about.rule_id(), cause: AmbiguousCause::Timeout }
+            }
+            _ => MutationFailure::definite(StorageFailure::Other),
+        })
+    }
+}
+
 /// The registrations of the engine that runs, else those of its last run as `at_rest` reads them.
 /// Reading them never starts an engine and never waits for one.
 pub struct LazyRegistration {
@@ -2679,20 +2743,24 @@ mod tests {
         LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock, ids, diagnostics)
     }
 
-    /// An answer and its rule are for the engine that asked: once that is gone nobody hears of them, and none is started
-    /// for them. What is left of an answer is taken back on the next engine, but on none of another account.
+    /// An answer and its rule are for the engine that asked: once that is gone nobody hears of them. What is left of an
+    /// answer is taken back on the engine that runs next, but on none of another account. None is started for either.
     #[test]
     fn an_answer_reaches_only_the_engine_that_asked_and_what_is_left_of_it_only_its_account() {
         let activator = Arc::new(StandInActivator::default());
         let engine = engines(&activator, "/test/answers");
         let demand = EngineDemand::user("test");
-        let asked = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
-        let engine_generation = asked.ports().generation;
-        engine.give_back(asked);
-        let fence = EpochFence { account_epoch: AccountEpoch::new(1), engine_generation, workspace_id: None };
+        let runs = || {
+            let held = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+            let generation = held.ports().generation;
+            engine.give_back(held);
+            generation
+        };
+        let fence = EpochFence { account_epoch: AccountEpoch::new(1), engine_generation: runs(), workspace_id: None };
         let request = ApprovalRequestId::new("per_1").unwrap();
         let answers = || [engine.reply_once(&request, &fence), engine.reply_reject(&request, &fence)];
-        let reaches = |is_answer| engine.on_live_under(&fence, is_answer, demand, |_| ()).is_some();
+        let rules = EngineToolRules { engine: &engine, fence: &fence };
+        let reaches = |is_answer| rules.on_engine(is_answer, |_| ()).is_some();
         let starts = || activator.starts.load(Ordering::SeqCst);
         assert_eq!((engine.is_there(&fence), answers(), reaches(true), starts()), (true, [Ok(()), Ok(())], true, 1));
 
@@ -2700,9 +2768,31 @@ mod tests {
         let nobody_waits = || Err(MutationFailure::definite(codepuppy_permissions::DomainError::StaleFence));
         let unheard = (false, [nobody_waits(), nobody_waits()], false);
         assert_eq!(((engine.is_there(&fence), answers(), reaches(true)), starts()), (unheard, 1));
-        assert_eq!((reaches(false), starts()), (true, 2));
+        assert_eq!((reaches(false), starts()), (false, 1), "nobody waits for an engine with the desk in his hands");
+        runs();
+        assert_eq!(([true, false].map(reaches), starts()), ([false, true], 2));
         engine.account_changed(AccountEpoch::new(2));
-        assert_eq!(([true, false].map(reaches), starts()), ([false, false], 2));
+        runs();
+        assert_eq!(([true, false].map(reaches), starts()), ([false, false], 3));
+    }
+
+    /// Nobody can say what the user chose about a tool while the engine that keeps it cannot be asked. "None" is a choice
+    /// as well, and nobody said that either.
+    #[test]
+    fn a_rule_the_engine_cannot_be_asked_for_is_not_known_to_be_none() {
+        let engine = engines(&Arc::default(), "/test/rules");
+        let fence = EpochFence {
+            account_epoch: AccountEpoch::new(1),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        let directory = Some(CanonicalDirectory::new("/work/repo").unwrap());
+        let about = ToolPolicySelector::Tool { canonical: String::from("mcp:github:create_issue") };
+        for is_everywhere in [false, true] {
+            let place = ToolRulePlace { directory: directory.clone(), is_everywhere };
+            let rules = EngineToolRules { engine: &engine, fence: &fence };
+            assert_eq!(rules.rule(&place, &about), Err(StorageFailure::Other), "{is_everywhere}");
+        }
     }
 
     /// The account changes while work is done for it: from then on that work gets no engine and starts none, and hears of

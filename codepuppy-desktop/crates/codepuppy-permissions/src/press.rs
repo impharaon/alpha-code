@@ -231,6 +231,16 @@ impl PermissionsService {
         self.snapshot.changes.values_mut().for_each(|change| change.standing = Standing::NotTaken);
     }
 
+    /// An engine is about to be started under `next`, and goes by the rules that stand then. The one that could have taken
+    /// an answer to what was asked so far is gone, so that is decided now. One that is started late, for an account that has
+    /// gone, changes nothing.
+    pub fn engine_starts(&mut self, next: &EpochFence) {
+        let last = &self.fence;
+        if next.engine_generation > last.engine_generation && next.account_epoch >= last.account_epoch {
+            self.nobody_answers_any_more(next.account_epoch != last.account_epoch);
+        }
+    }
+
     /// Takes back what was changed for requests nobody waits for any more. What cannot be is tried again the next time.
     /// Whether any was.
     pub fn settle_ended(&mut self, ports: &dyn Ports, folders: &dyn DirectoryApprovalPorts) -> bool {

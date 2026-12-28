@@ -1,8 +1,8 @@
 //! Every order of acts on two cards about one thing: allowed once, for good or refused, over and over and from another
 //! window, while the disk, the journal, the fence or the reply fails, the deadline passes, the call is stopped, the
-//! engine goes, the tool goes and comes back, or everything is cleared. Whatever the order: nothing is in force that the
-//! user did not allow and the engine did not take, nothing the user allowed before is lost, and no card stays that cannot
-//! be ended.
+//! engine goes, the next one starts, the tool goes and comes back, or everything is cleared. Whatever the order: nothing
+//! is in force that the user did not allow and the engine did not take, nothing the user allowed before is lost, no
+//! engine starts with what is to be taken back, and no card stays that cannot be ended.
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
@@ -82,6 +82,8 @@ enum Act {
     Runs(bool),
     /// The engine ended, and nobody has said so yet.
     EngineEnds,
+    /// It ended, and another is about to start, which goes by the rules that are left then.
+    NextStarts(Trouble),
     EngineGone,
     Clear,
 }
@@ -619,6 +621,15 @@ impl Moment {
             }
             Act::Runs(is_there) => self.world.facts().is_tool_there = is_there,
             Act::EngineEnds => self.world.facts().end(),
+            Act::NextStarts(trouble) => {
+                let next = {
+                    let mut facts = self.world.facts();
+                    facts.end();
+                    of_generation(facts.generation + 1)
+                };
+                self.service.engine_starts(&next);
+                self.does(Act::Settle(trouble));
+            }
             Act::EngineGone | Act::Clear => {
                 let next = {
                     let mut facts = self.world.facts();
@@ -702,6 +713,7 @@ fn acts(kind: Kind) -> Vec<Act> {
     if kind == Kind::Tool {
         acts.extend([Act::ByHand(Some(ToolPolicyState::Disabled)), Act::Runs(false), Act::Runs(true)]);
     }
+    acts.extend([Nothing, WriteStuck].map(Act::NextStarts));
     acts.extend([Nothing, WriteStuck].iter().chain(fence).map(|trouble| Act::Settle(*trouble)));
     for at in [0, 1] {
         acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at)]);
@@ -768,8 +780,11 @@ impl Moment {
         let is_recorded = self.service.snapshot().changes.values().any(PressChange::has_something);
         let is_right = is_recorded || self.is_as_it_ought(before, is_cleared);
         assert!(is_right, "{way:?}\n{:?}\n{facts:?}", self.service.snapshot());
+        // The rule of a tool is taken back once the tool is there, whose engine asks about it anew.
+        let starts = matches!(way.last(), Some(Act::NextStarts(Trouble::Nothing))) && facts.is_tool_there;
+        assert!(!(starts && is_recorded), "{way:?}\n{:?}", self.service.snapshot());
         // A card is gone only when nothing is left to take back, except with its engine.
-        let is_engine_gone = facts.generation > 1;
+        let is_engine_gone = facts.generation > 1 || way.iter().any(|act| matches!(act, Act::NextStarts(_)));
         for (request, change) in &self.service.snapshot().changes {
             let is_shown = self.service.snapshot().pending.contains_key(request);
             assert!(is_shown || change.sent.is_some() || is_engine_gone, "{way:?}");
@@ -811,6 +826,18 @@ fn whatever_the_order_only_what_the_user_allowed_and_the_engine_took_is_in_force
             }
         }
     });
+}
+
+/// What was asked is over once an engine starts in the place of the one that asked, for whichever account. It is not for
+/// one that starts late for an account that has gone, while the next one has its engine.
+#[test]
+fn only_an_engine_that_comes_after_the_one_that_asked_ends_what_was_asked() {
+    for (account, generation, is_over) in [(1, 1, false), (1, 2, true), (2, 2, true), (0, 2, false)] {
+        let mut moment = Moment::new(Kind::Commands, false);
+        let next = EpochFence { account_epoch: AccountEpoch::new(account), ..of_generation(generation) };
+        moment.service.engine_starts(&next);
+        assert_eq!(moment.service.snapshot().pending.is_empty(), is_over, "{account}, {generation}");
+    }
 }
 
 /// The next engine keeps the rules of another account: what an answer of the one before left is not undone there. Of

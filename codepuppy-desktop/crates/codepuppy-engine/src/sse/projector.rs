@@ -61,6 +61,8 @@ fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
 #[derive(Debug, Default)]
 struct SessionState {
     turns: TurnTracker,
+    /// The engine is at a turn.
+    is_running: bool,
     /// Queued items whose delivery will not repeat their content.
     inbox: BTreeMap<String, Value>,
     tools: BTreeMap<String, OpenTool>,
@@ -160,6 +162,7 @@ impl EventProjector {
                 state.inbox.entry(id.to_owned()).or_insert_with(|| item.clone());
             }
         }
+        state.is_running = turns.is_some();
         if state.turns.current().is_none()
             && let Some(turns) = turns
         {
@@ -460,13 +463,16 @@ impl SessionState {
 
             // ── the turn ──
             "execution.started" => {
+                self.is_running = true;
                 Some(vec![TimelineEvent::ExecutionStarted { turn_id: self.turns.current().cloned() }])
             }
             "execution.succeeded" => {
+                self.is_running = false;
                 self.turns.idle();
                 Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionIdle]).collect())
             }
             "execution.failed" => {
+                self.is_running = false;
                 let turn = self.turns.current().cloned();
                 let mut events: Vec<_> = self.settled(at).into_iter().collect();
                 if !self.turns.idle()
@@ -480,6 +486,7 @@ impl SessionState {
                 Some(events)
             }
             "execution.interrupted" => {
+                self.is_running = false;
                 // The turn is not over for an engine that is shut down: whoever goes on with it goes on with the same.
                 if text(data, "reason") == Some("shutdown") {
                     return Some(vec![TimelineEvent::ExecutionCutOff]);
@@ -616,7 +623,12 @@ impl SessionState {
                 message.insert(String::from("id"), Value::from(id.as_str()));
                 message.insert(String::from("type"), Value::from("synthetic"));
                 message.insert(String::from("time"), json!({ "created": event.get("created") }));
-                Some(self.prompt_message(&id, &Value::Object(message)))
+                let mut events = self.prompt_message(&id, &Value::Object(message));
+                if !self.is_running {
+                    // It is only written down, as is the end of what a connector did in the background.
+                    events.retain(|event| !matches!(event, TimelineEvent::ExecutionStarted { .. }));
+                }
+                Some(events)
             }
             "shell.started" | "shell.ended" => {
                 let shell = data.get("shell")?;

@@ -636,6 +636,35 @@ fn the_first_delivered_prompt_names_the_running_turn_and_a_steered_one_joins_it(
     );
 }
 
+/// The task of a connector that went on in the background is over (`finished`, `packages/core/src/mcp/index.ts`): the
+/// engine writes that into the chat and runs nothing for it.
+#[test]
+fn what_the_engine_writes_into_a_chat_that_rests_starts_no_turn() {
+    let note = |id: &str| {
+        let said = json!({ "text": "42 pages", "description": "MCP background task finished" });
+        event(id, "session.synthetic", said)
+    };
+    let item = json!({ "type": "user", "payload": { "text": "count" }, "delivery": "queue" });
+    let turn = [
+        event("evt_1", "session.inbox.enqueued", json!({ "inboxID": "msg_1", "item": item })),
+        event("evt_2", "session.execution.started", json!({})),
+        event("evt_3", "session.inbox.delivered", json!({ "inboxID": "msg_1" })),
+        note("evt_4"),
+        event("evt_5", "session.execution.succeeded", json!({})),
+        note("evt_6"),
+    ];
+    let after = |events: &[Value]| {
+        let timeline = timeline_of(&mut projector(), events);
+        (timeline.messages().len(), timeline.status().clone())
+    };
+    assert!(
+        matches!(after(&turn[..4]), (2, ExecutionStatus::Running { turn_id: Some(turn) }) if turn.as_str() == "msg_1")
+    );
+    assert_eq!(after(&turn), (3, ExecutionStatus::Idle), "it is there, and the chat rests");
+    let next = [&turn[..], &[event("evt_7", "session.execution.started", json!({}))]].concat();
+    assert!(matches!(after(&next), (3, ExecutionStatus::Running { .. })), "the next turn is one");
+}
+
 #[test]
 fn a_tool_call_is_shown_once_its_provenance_is_known() {
     let started = |call: &str| {

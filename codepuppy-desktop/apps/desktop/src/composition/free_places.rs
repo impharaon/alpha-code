@@ -222,20 +222,23 @@ mod tests {
         }
     }
 
-    /// Whether a fence can be entered here: only macOS has one, and not from within another.
-    fn has_sandboxes() -> bool {
+    /// Whether these cases apply: only macOS has the fence. Where it does and none can be entered, they fail, since they
+    /// would prove nothing.
+    fn has_a_fence() -> bool {
         if host_target() != HostTarget::MacOs {
             return false;
         }
         let line = "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/echo in 2>/dev/null";
-        sh(line, Path::new("/")).starts_with("in")
+        assert!(sh(line, Path::new("/")).starts_with("in"), "no fence can be entered here (inside another sandbox?)");
+        true
     }
 
     /// BR-07, BR-09 and BR-10, a case for each place, and beside each what is not part of it.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn the_tools_of_the_user_write_what_is_theirs_and_nothing_beside_it() {
-        assert!(has_sandboxes(), "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)");
+        if !has_a_fence() {
+            return;
+        }
         let bench = Bench::new();
         let open = [
             "data/package-managers/npm/cache/_cacache/x",
@@ -336,9 +339,10 @@ mod tests {
 
     /// Settings kept in a repository are often reached by a link that says which of them are in use (4-O5).
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn no_link_on_the_way_to_protected_settings_gives_way_to_another() {
-        assert!(has_sandboxes(), "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)");
+        if !has_a_fence() {
+            return;
+        }
         let bench = Bench::new();
         sh(
             r#"cd "$1/home" && mkdir -p dotfiles/v1/opencode dotfiles/other/opencode && ln -s v1 dotfiles/active &&
@@ -355,9 +359,10 @@ mod tests {
 
     /// Its command runs outside of every fence, and what it installed is run by everybody.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn homebrew_stays_as_it_is_also_in_a_prefix_the_user_opened() {
-        assert!(has_sandboxes(), "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)");
+        if !has_a_fence() {
+            return;
+        }
         let bench = Bench::new();
         for granted in [&[][..], &["brew"]] {
             let profile = bench.fence(granted);
@@ -374,9 +379,10 @@ mod tests {
 
     /// What runs in a fence can put a link where a free place was; the next fence does not follow it.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn a_place_that_leads_elsewhere_than_it_did_is_closed() {
-        assert!(has_sandboxes(), "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)");
+        if !has_a_fence() {
+            return;
+        }
         let bench = Bench::new();
         let first = bench.fence(&[]);
         let lay = "rm home/.npmrc && ln -s .ssh/config home/.npmrc && mkdir -p home/.yarn &&
@@ -393,9 +399,10 @@ mod tests {
 
     /// The disk was full as the place was first looked at. What ran in that fence says nothing of where it is.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "only macOS has this fence")]
     fn nothing_can_be_laid_on_the_way_to_a_place_that_could_not_be_put_on_record() {
-        assert!(has_sandboxes(), "this case did not run: sandbox-exec cannot be used here (inside another sandbox?)");
+        if !has_a_fence() {
+            return;
+        }
         let bench = Bench::new();
         let base = Path::new(&bench.base);
         sh("mkdir \"$1/home/OtherRepo\" && chmod 500 \"$1/data\"", base);

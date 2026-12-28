@@ -2224,6 +2224,11 @@ impl ExtensionsHost {
         }
     }
 
+    /// Drops the questions about skills with everything else the application kept: whatever is seen of one now is new.
+    pub(super) fn forget_skills(&mut self) {
+        self.skills = SkillConsents::default();
+    }
+
     /// What a refresh asks the published catalog for.
     pub fn catalog_fetch(&self) -> Result<CatalogFetch, CustomizationError> {
         match (&self.services.catalog, self.shelf.trust()) {

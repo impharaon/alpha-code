@@ -444,7 +444,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.session": {
     action: "chats_in",
-    unserved: 3,
     proof: {
       in: "the_next_start",
       says: [
@@ -453,9 +452,8 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
       ],
     },
-    seen: ["ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key"],
-    absent: ["UNUserNotificationCenter"],
-    says: { gap: "三个通道", justification: "Markdown" },
+    seen: ["ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key", "chat_waits"],
+    says: { gap: "扩展会听到", justification: "Markdown" },
     published: /^(session-.+|plugin-session-.+|show-notification|parse-markdown)$/,
   },
   "ipc.turn": {
@@ -683,7 +681,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.web-surface": {
     action: "ManagedWebSurfaceCarrier",
-    unserved: 7,
+    unserved: 4,
     proof: {
       says: [
         "(SurfaceSpec::HtmlPreviewSandbox, report.clone()),",
@@ -691,7 +689,7 @@ export const IPC: Record<string, Binding> = {
         "Err(WebSurfaceError::NavigationRefused(profile))",
       ],
     },
-    seen: ["PreviewSurfaces", "SurfacePlacement"],
+    seen: ["PreviewSurfaces", "SurfacePlacement", "McpAppSandbox", "ConnectorView", "McpAppView"],
     absent: ["WebView2"],
     says: { gap: "HtmlPreviewSandbox" },
     published: /^(native-view-|html-preview-|mcp-app-|mcp-view-)/,
@@ -748,7 +746,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.connectors": {
     action: "ConnectionState",
-    unserved: 8,
+    unserved: 3,
     proof: {
       in: "a_connector_asks_the_user",
       says: [
@@ -756,8 +754,17 @@ export const IPC: Record<string, Binding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["credentials_of", "EngineConnectors", "AuthorizationRequest", "mcpServers", "OWN_CONNECTOR_ADD"],
-    absent: ["McpTask", "mcp_task"],
+    seen: [
+      "credentials_of",
+      "EngineConnectors",
+      "AuthorizationRequest",
+      "mcpServers",
+      "OWN_CONNECTOR_ADD",
+      "tasks/get",
+      "tasks/cancel",
+      "connector_calls",
+    ],
+    absent: ["reset_oauth_client"],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:
       /^(extensions-(reconnect|track-oauth-attempt|report-oauth-failure|cancel-prerequisite|save-credentials|reset-oauth-client)|connector-launch-.+|ext-(persist|remove)-mcp|mcp-(tasks|task-.+|tool-.+))$/,
@@ -817,9 +824,16 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 4,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
-    seen: ["settings/tab-", "settings/repair", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
+    seen: [
+      "settings/tab-",
+      "settings/repair",
+      "codepuppy://settings",
+      "INSTALL_KEY",
+      "RecoveryAction",
+      "build_line",
+      "account/menu-version",
+    ],
     absent: ["pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:
@@ -842,7 +856,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.feedback": {
     action: "export_logs",
-    unserved: 1,
     proof: {
       says: [
         "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
@@ -852,7 +865,7 @@ export const IPC: Record<string, Binding> = {
     },
     seen: ["codepuppy.cn/feedback", "account/menu-help"],
     absent: ["submit_feedback"],
-    says: { gap: "反馈入口" },
+    says: { gap: "反馈入口", justification: "feedback-submit" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
   "ipc.cli": {
@@ -2041,6 +2054,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'assert_eq!(consent(&rt, read()), "approved");',
       ],
     },
+    seen: ["tasks/get", "tasks/cancel"],
     says: { closure: "连接器技能", gap: "MCP 任务" },
   },
   "mcp-local-first-use-start": {

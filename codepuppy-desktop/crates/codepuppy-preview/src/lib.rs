@@ -248,6 +248,12 @@ pub enum Command {
         window: WindowId,
         zoom: PageZoom,
     },
+    /// The recording or film `window` is on is to be played from there: as soon as its view has laid it out, unless
+    /// the window is on something else by then.
+    PlayFrom {
+        window: WindowId,
+        seconds: u32,
+    },
     /// The pixels of the image `request` was made for, decoded from `source_digest`; `None` when its
     /// bytes are no whole image.
     PictureDecoded {
@@ -328,6 +334,7 @@ impl Command {
             | Self::OfficeFailed { window, .. }
             | Self::LayoutEnded { window, .. }
             | Self::Zoom { window, .. }
+            | Self::PlayFrom { window, .. }
             | Self::PictureDecoded { window, .. }
             | Self::WorkspaceChanged { window, .. }
             | Self::PlaceNative { window, .. }
@@ -380,6 +387,11 @@ pub enum Effect {
     },
     HideNative {
         window: WindowId,
+    },
+    /// Play what the view of `window` has laid out from there.
+    PlayFrom {
+        window: WindowId,
+        seconds: u32,
     },
 }
 

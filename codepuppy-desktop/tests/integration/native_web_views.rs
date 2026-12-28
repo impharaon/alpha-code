@@ -1093,6 +1093,42 @@ mod macos {
         document.querySelector('.bar button').click();
     })()";
 
+    /// Says in the title at which second the recording is whenever that changes, and whether it goes on.
+    const SAYS_WHERE: &str = "(() => {
+        const media = document.querySelector('audio, video');
+        const say = () => { document.title = `${Math.floor(media.currentTime)} ${media.paused ? 'stands' : 'plays'}` };
+        for (const news of ['timeupdate', 'seeked', 'pause', 'ended']) media.addEventListener(news, say);
+        say();
+    })()";
+
+    /// A time an answer names is where the recording goes on from, without a touch on its page. One behind its end does
+    /// not begin it anew.
+    fn a_time_is_gone_to(host: &Arc<Host>) {
+        const RATE: usize = 8000;
+        const LENGTH: usize = 90;
+        let mut sound = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data".to_vec();
+        sound.extend(((RATE * LENGTH) as u32).to_le_bytes());
+        sound.resize(sound.len() + RATE * LENGTH, 128);
+        let size = (sound.len() - 8) as u32;
+        sound[4..8].copy_from_slice(&size.to_le_bytes());
+        let view = host.open_page(PageFormat::Media(MediaFormat::Wav), &sound);
+        host.show(view);
+        host.heard.is_loaded(view, 1);
+        host.container.runs(SAYS_WHERE);
+        let title = || host.container.title();
+        until(|| title() == "0 stands").unwrap_or_else(|| panic!("it began by itself: {}", title()));
+        for second in [75_usize, 5] {
+            host.carrier.play_from(view, second as u32).unwrap();
+            let goes_on = || [1, 2].iter().any(|later| title() == format!("{} plays", second + later));
+            until(goes_on).unwrap_or_else(|| panic!("{second}: {}", title()));
+        }
+        host.carrier.play_from(view, 4000).unwrap();
+        until(|| title() == "90 stands").unwrap_or_else(|| panic!("behind the end: {}", title()));
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(title(), "90 stands", "it does not begin anew");
+        host.carrier.close(view).unwrap();
+    }
+
     fn recordings(desk: &Desk) {
         let site = Site::start(|_| String::new());
         let host = Host::new(desk, "recordings", None);
@@ -1165,6 +1201,7 @@ mod macos {
             host.carrier.close(view).unwrap();
             host.is_closed(&processes);
         }
+        a_time_is_gone_to(&host);
         for (format, bytes) in [
             (MediaFormat::Mp4, &film[..64]),
             (MediaFormat::Mp3, b"no sound"),

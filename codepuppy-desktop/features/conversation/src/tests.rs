@@ -989,7 +989,23 @@ fn a_picture_is_saved_from_the_answer_it_is_in() {
     assert_eq!(wants(&chat(vec![asked("msg_9", "别的"), said("other", words)])), [None, None, None]);
     // The page says of all its pictures where a press on them goes.
     let row = &props.timeline[2];
-    assert_eq!(turns::written(row, words).pictures, Some(PICTURES));
+    assert_eq!(turns::written(row, words, false).pictures, Some(PICTURES));
+}
+
+/// A time in what was said is one to press while there is a recording that plays from there, and only then.
+#[test]
+fn a_time_leads_to_the_recording_in_the_preview() {
+    let words = "报价在 [12:30]。";
+    let mut props = chat(vec![asked("msg_1", "哪里说了价格"), said("answer", words)]);
+    let pressed = choose(TIMES, turns::mark(&PartId::new("answer").unwrap()) + 750);
+    let row = props.timeline[1].clone();
+    assert_eq!(intent_action(&props, pressed), None);
+    assert_eq!(turns::written(&row, words, props.has_recording).times, None);
+    props.has_recording = true;
+    assert_eq!(intent_action(&props, pressed), Some(FeatureAction::PlayFrom(750)));
+    assert_eq!(turns::written(&row, words, props.has_recording).times, Some(TIMES));
+    let of_another = choose(TIMES, turns::mark(&PartId::new("gone").unwrap()) + 750);
+    assert_eq!(intent_action(&props, of_another), None);
 }
 
 #[test]

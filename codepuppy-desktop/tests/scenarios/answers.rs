@@ -2,7 +2,7 @@
 //! the Production desktop over an engine that speaks its own HTTP protocol. The numbers of a chart and a table are in
 //! the file the user names. A formula and a diagram are drawn where their source stood, without anybody touching the
 //! window. A drawing is made larger, copied as it was written, and opened by itself. A picture is loaded from where the
-//! answer says it is, and copied and saved from the menu on it.
+//! answer says it is, and copied and saved from the menu on it. A time leads to the recording in the preview.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -24,14 +24,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{SessionId, WindowId};
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_desktop::application::PreviewViewsPort;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
-use codepuppy_platform::{DrawingDesk, DrawingPagePort, WebSurfaceHandle};
-use codepuppy_preview::{Drawing, DrawingFailure, DrawingKind, Drawn, Picture};
+use codepuppy_platform::web_surface::ViewContainer;
+use codepuppy_platform::{DrawingDesk, DrawingPagePort, PreviewDocumentSource, WebSurfaceError, WebSurfaceHandle};
+use codepuppy_preview::{
+    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, Snapshot,
+};
 use codepuppy_ui::Message;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
 use entrypoints::*;
-use feature_workspace::MARKDOWN_KEY;
+use feature_workspace::{FeatureAction as WorkspaceAction, MARKDOWN_KEY, PREVIEW_SURFACE_KEY};
 use support::*;
 
 const CHART: &str = r#"{"type":"bar","title":"Takings 2026/27","labels":["January","February"],"series":[{"name":"Shop","values":[1200,-400.5]},{"name":"Web","values":[80,90]}]}"#;
@@ -284,6 +289,86 @@ fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
     host.close_window(closed);
     assert_eq!(desk.news(closed, ""), 0);
     drop(dark);
+    world.nothing_left_this_computer();
+}
+
+/// Stands in for the views of the system: has laid out what it is to show at once, and notes from where it is played.
+#[derive(Default)]
+struct Player {
+    laid_out: Mutex<Vec<(WindowId, Sha256Digest, bool)>>,
+    shown: Mutex<Option<Sha256Digest>>,
+    played: Mutex<Vec<u32>>,
+}
+
+impl PreviewViewsPort for Player {
+    fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
+
+    fn laid_out_formats(&self) -> Vec<PageFormat> {
+        vec![PageFormat::Media(MediaFormat::Wav)]
+    }
+
+    fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
+        std::mem::take(&mut *self.laid_out.lock().unwrap())
+    }
+
+    fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
+        let wanted = panes.panes.iter().find_map(|pane| match &pane.native.placement.as_ref()?.target {
+            NativeTarget::Document { digest, .. } => Some((pane.window, *digest)),
+            NativeTarget::McpApp { .. } => None,
+        });
+        let mut shown = self.shown.lock().unwrap();
+        if *shown != wanted.map(|(_, digest)| digest) {
+            *shown = wanted.map(|(_, digest)| digest);
+            self.laid_out.lock().unwrap().extend(wanted.map(|(window, digest)| (window, digest, true)));
+        }
+        Vec::new()
+    }
+
+    fn draw_in(&self, _: WindowId, _: &dyn ViewContainer) {}
+
+    fn play_from(&self, _: WindowId, seconds: u32) {
+        assert!(self.shown.lock().unwrap().is_some(), "there is no view");
+        self.played.lock().unwrap().push(seconds);
+    }
+}
+
+/// A time is a word until there is a recording. A press on it goes to the recording, wherever the rail is.
+#[test]
+fn a_time_in_an_answer_plays_the_recording_in_the_preview_from_there() {
+    let world = World::new("answers-times");
+    fs::write(world.folder.path.join("call.wav"), b"RIFF\x24\0\0\0WAVEfmt ").unwrap();
+    let player = Arc::<Player>::default();
+    let mut composed = world.compose();
+    composed.environment.preview_views = Some(player.clone());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, false);
+    answered(&world, &mut rt, "The price comes at [12:30], the end at [1:02:03].");
+    let time = |rt: &Runtime<WindowShell>, label: &str| {
+        let is_it = |info: &ElementInfo| info.role == "link" && info.label.as_deref() == Some(label);
+        rt.elements().into_iter().find(is_it).and_then(|info| info.key)
+    };
+    assert_eq!(time(&rt, "Jump to 12:30"), None);
+
+    let page = |rt: &Runtime<WindowShell>| element(rt, PREVIEW_SURFACE_KEY).is_some();
+    host.workspace_action(id_of(&rt), WorkspaceAction::OpenFile { path: String::from("call.wav") }).unwrap();
+    until(&mut rt, "the times", |rt| time(rt, "Jump to 1:02:03").is_some());
+    let pressed = |rt: &mut Runtime<WindowShell>, label: &str, played: &[u32]| {
+        press(rt, &time(rt, label).unwrap());
+        until(rt, label, |_| *player.played.lock().unwrap() == *played);
+        assert!(page(rt), "{label}: {:?}", drawn(rt));
+    };
+    pressed(&mut rt, "Jump to 12:30", &[750]);
+    pressed(&mut rt, "Jump to 1:02:03", &[750, 3723]);
+    // A recording is over when its page is left. A press goes back to it from the files, and with the rail closed.
+    for (away, played) in [("workspace/tab-files", vec![750, 3723, 750]), ("nav/workspace", vec![750, 3723, 750, 750])]
+    {
+        press(&mut rt, away);
+        until(&mut rt, away, |rt| !page(rt) && player.shown.lock().unwrap().is_none());
+        pressed(&mut rt, "Jump to 12:30", &played);
+    }
+    host.workspace_action(id_of(&rt), WorkspaceAction::ClosePreview).unwrap();
+    until(&mut rt, "words again", |rt| time(rt, "Jump to 12:30").is_none());
+    assert_eq!(error(&rt), None);
     world.nothing_left_this_computer();
 }
 

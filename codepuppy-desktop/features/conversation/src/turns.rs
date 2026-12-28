@@ -14,7 +14,7 @@ use crate::composer::{look, name};
 use crate::steps::{self, Course};
 use crate::{
     AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, PICTURES, SendingView,
-    TABLES, TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
+    TABLES, TIMES, TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -146,7 +146,8 @@ fn goes_on(props: &ViewProps, rows: &[TimelineRowView]) -> bool {
 /// What a turn that goes on is at.
 fn at(props: &ViewProps) -> Course {
     let held_up_by = props.held_up_by.filter(|_| props.running());
-    Course { goes_on: true, waits_for: props.waits_for, held_up_by, ..Course::default() }
+    let has_recording = props.has_recording;
+    Course { goes_on: true, waits_for: props.waits_for, held_up_by, has_recording, ..Course::default() }
 }
 
 /// The turn of a message that is on its way: it looks like one that has just begun, or says that it waits.
@@ -261,7 +262,7 @@ fn turn(
     let course = Course { is_answering: !answered.is_empty(), has_failed, ..course };
 
     let compacted = done.iter().filter_map(|row| match &row.item {
-        TimelineItemView::CompactionSummary { summary } => Some(compacted(row, summary)),
+        TimelineItemView::CompactionSummary { summary } => Some(compacted(row, summary, course.has_recording)),
         _ => None,
     });
     let mut nodes: Vec<Node> = compacted.collect();
@@ -271,7 +272,7 @@ fn turn(
     nodes.extend(steps::node(format!("{key}:steps"), &steps, course, catalog));
     for row in answered.iter().map(|index| done[*index]) {
         if let TimelineItemView::AssistantText { text, is_streaming } = &row.item {
-            nodes.push(written(row, text).streaming(*is_streaming).into());
+            nodes.push(written(row, text, course.has_recording).streaming(*is_streaming).into());
         }
     }
     nodes.extend(done.iter().filter_map(|row| match &row.item {
@@ -297,14 +298,16 @@ fn turn(
 }
 
 /// `text` as it is written in `row`. Its links, the blocks that open by themselves, and the tables and pictures that
-/// are kept as a file arrive with the number of the part.
-pub(crate) fn written(row: &TimelineRowView, text: &str) -> Markdown {
+/// are kept as a file arrive with the number of the part. So do its times, with the second instead, while there is a
+/// recording that plays from there.
+pub(crate) fn written(row: &TimelineRowView, text: &str, has_recording: bool) -> Markdown {
     let written = Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part));
-    written.opens(FIGURES).export(TABLES).pictures(PICTURES)
+    let written = written.opens(FIGURES).export(TABLES).pictures(PICTURES);
+    if has_recording { written.times(TIMES) } else { written }
 }
 
-fn compacted(row: &TimelineRowView, summary: &str) -> Node {
-    let kept = (!summary.trim().is_empty()).then(|| written(row, summary));
+fn compacted(row: &TimelineRowView, summary: &str, has_recording: bool) -> Node {
+    let kept = (!summary.trim().is_empty()).then(|| written(row, summary, has_recording));
     let key = item_key(&row.part);
     CompactionNote::new(key, Message::ConversationCompacted, Message::ConversationCompactedKept, kept).into()
 }

@@ -542,6 +542,10 @@ impl PreviewViewsPort for PaneViews {
             self.carrier.host(view, container).ok();
         }
     }
+
+    fn play_from(&self, window: WindowId, seconds: u32) {
+        self.surfaces.play_from(window, seconds).ok();
+    }
 }
 
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A

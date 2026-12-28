@@ -68,6 +68,8 @@ const LINKS: &str = "conversation/links";
 const FIGURES: &str = "conversation/figures";
 const TABLES: &str = "conversation/tables";
 const PICTURES: &str = "conversation/pictures";
+/// The times in the texts, which a recording plays from.
+const TIMES: &str = "conversation/times";
 const FILES: &str = "conversation/files";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
@@ -679,6 +681,8 @@ pub struct ViewProps {
     pub parent: Option<ParentView>,
     /// What the user configured has no effect.
     pub is_unconfigured: bool,
+    /// Whether there is a recording in the preview of this window, which plays from a time an answer names.
+    pub has_recording: bool,
 }
 
 impl ViewProps {
@@ -729,6 +733,7 @@ impl ViewProps {
             helpers: Vec::new(),
             parent: None,
             is_unconfigured: false,
+            has_recording: false,
         }
     }
 
@@ -836,6 +841,8 @@ pub enum FeatureAction {
     },
     /// Keep the picture of an answer as a file: where the answer says it is.
     SavePicture(String),
+    /// Play the recording in the preview from this second on.
+    PlayFrom(u32),
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -914,6 +921,7 @@ impl FeatureAction {
             | Self::OpenBlock { .. }
             | Self::SaveTable { .. }
             | Self::SavePicture(_)
+            | Self::PlayFrom(_)
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
             | Self::ToggleContext
@@ -1202,7 +1210,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES), index } => {
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES | TIMES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
                 TimelineItemView::AssistantText { text, .. } => text,
@@ -1210,6 +1218,8 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 _ => return None,
             };
             match listbox {
+                TIMES if props.has_recording => u32::try_from(number).ok().map(FeatureAction::PlayFrom),
+                TIMES => None,
                 LINKS => markdown_link(text, number).map(FeatureAction::OpenLink),
                 TABLES => Some(FeatureAction::SaveTable { text: text.clone(), number }),
                 PICTURES => markdown_pictures(text).into_iter().nth(number).map(FeatureAction::SavePicture),

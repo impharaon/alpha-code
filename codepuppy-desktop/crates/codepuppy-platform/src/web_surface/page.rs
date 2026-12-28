@@ -70,6 +70,11 @@ pub(super) enum Order {
         handle: WebSurfaceHandle,
         zoom: PageZoom,
     },
+    /// Plays the recording of a preview from there.
+    PlayFrom {
+        handle: WebSurfaceHandle,
+        seconds: u32,
+    },
     /// Has the page of the application that draws formulas and diagrams draw one.
     Draw {
         handle: WebSurfaceHandle,

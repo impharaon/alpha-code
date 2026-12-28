@@ -337,6 +337,7 @@ fn execute(order: Order) {
             open(handle, |open| open.zoom = zoom);
             size(handle);
         }
+        Order::PlayFrom { handle, seconds } => play_from(handle, seconds),
         Order::Draw { handle, drawing, done } => draw(handle, drawing, done),
         Order::Tell { handle, message, credit } => tell(handle, message.as_deref(), credit),
         Order::Destroy { handle } => destroy(handle),
@@ -925,6 +926,13 @@ fn size(handle: WebSurfaceHandle) {
         .map_or(1.0, |percent| f64::from(percent) / 100.0);
     // SAFETY: takes a factor above zero.
     unsafe { msg_send![view.as_ptr(), setPageZoom: factor] }
+}
+
+/// Has the page in `handle` play what it has laid out from `seconds` on.
+fn play_from(handle: WebSurfaceHandle, seconds: u32) {
+    let Some(view) = open(handle, |open| open.view.clone()) else { return };
+    let body = "globalThis.__codepuppyPlayFrom?.(Number(seconds))";
+    ask_page(&view, body, Some(("seconds", &seconds.to_string())), |_| {});
 }
 
 /// Runs `body` in the page of `view`, with one named string if it needs one, and hands its answer to

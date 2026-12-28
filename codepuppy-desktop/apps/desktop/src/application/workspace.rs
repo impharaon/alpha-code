@@ -254,6 +254,8 @@ pub trait PreviewViewsPort: Send + Sync {
     fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
     /// Has the view of `window`, if it has one, drawn in `container`. Called on the thread that draws.
     fn draw_in(&self, window: WindowId, container: &dyn ViewContainer);
+    /// Plays the recording the view of `window` has laid out from `seconds` on.
+    fn play_from(&self, _window: WindowId, _seconds: u32) {}
 }
 
 /// The window shows no file that it could edit, or not any more.
@@ -423,6 +425,11 @@ impl WorkspaceScope {
     /// Who has the formulas and diagrams of answers drawn, and their pictures loaded.
     pub(super) const fn drawings(&self) -> Option<&Arc<DrawingDesk>> {
         self.previews.drawings.as_ref()
+    }
+
+    /// Whether `window` has a recording open that can be played from a time.
+    pub(super) fn has_recording(&self, window: WindowId) -> bool {
+        self.previews.service.has_recording(window)
     }
 
     /// What the preview pane of `window` shows.
@@ -1033,6 +1040,9 @@ impl HostCore {
                     if self.decode_picture(job.clone()).is_err() {
                         failed.push(picture_of(job, None));
                     }
+                }
+                (codepuppy_preview::Effect::PlayFrom { window, seconds }, _) => {
+                    self.workspace.previews.views.iter().for_each(|views| views.play_from(*window, *seconds));
                 }
                 (other, _) => self.workspace.previews.effects.push(other.clone()),
             }
@@ -1770,6 +1780,11 @@ impl HostCore {
     /// Opens `resource` on the page of the rail that shows it, wherever the window is now.
     pub(super) fn show_preview(&mut self, window: WindowId, resource: PreviewResourceRef) -> Result<(), HostError> {
         self.preview(codepuppy_preview::Command::Open { window, resource })?;
+        self.show_preview_page(window)
+    }
+
+    /// Goes to the page of the rail that shows what the preview of `window` is on.
+    fn show_preview_page(&mut self, window: WindowId) -> Result<(), HostError> {
         self.own::<WorkspaceScope>().view(window)?.tab = WorkspaceTab::Preview;
         self.follow_region(window);
         Ok(())

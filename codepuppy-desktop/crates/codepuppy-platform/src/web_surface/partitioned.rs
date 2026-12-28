@@ -592,6 +592,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         native::give(Order::Zoom { handle, zoom });
     }
 
+    fn play_from(&self, handle: WebSurfaceHandle, seconds: u32) {
+        native::give(Order::PlayFrom { handle, seconds });
+    }
+
     fn draw(&self, handle: WebSurfaceHandle, drawing: &Drawing, within: Duration) -> Result<Drawn, DrawingFailure> {
         let is_open =
             || self.open().surfaces.get(&handle).is_some_and(|state| own_page(&state.policy) == Some(DRAWING_PAGE));

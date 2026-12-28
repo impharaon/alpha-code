@@ -1570,6 +1570,7 @@ impl DesktopHost {
             ConversationAction::SavePicture(address) => {
                 return self.core.borrow_mut().save_answer_picture(window, address);
             }
+            ConversationAction::PlayFrom(seconds) => return self.core.borrow_mut().play_from(window, seconds),
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.

@@ -85,6 +85,13 @@ impl HostCore {
         self.switch_surface(window, Surface::Workspace);
         Ok(())
     }
+
+    /// Plays the recording in the preview of `window` from `seconds` on, where the user sees it.
+    pub(in crate::application) fn play_from(&mut self, window: WindowId, seconds: u32) -> Result<(), HostError> {
+        self.switch_surface(window, Surface::Workspace);
+        self.show_preview_page(window)?;
+        self.preview(codepuppy_preview::Command::PlayFrom { window, seconds }).map(drop)
+    }
 }
 
 impl DesktopHost {

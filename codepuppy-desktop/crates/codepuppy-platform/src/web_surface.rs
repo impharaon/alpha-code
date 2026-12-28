@@ -730,6 +730,8 @@ pub trait NativeWebViewBackend: Send + Sync {
     fn tell_app(&self, _handle: WebSurfaceHandle, _message: Option<&str>, _credit: bool) {}
     /// Shows the document of the preview `handle` at `zoom`, now or once it is loaded.
     fn zoom(&self, _handle: WebSurfaceHandle, _zoom: PageZoom) {}
+    /// Plays the recording the preview `handle` has laid out from `seconds` on.
+    fn play_from(&self, _handle: WebSurfaceHandle, _seconds: u32) {}
     /// Has the [`SurfaceSpec::DrawingPage`] in `handle` draw `drawing`, and waits for it no longer than
     /// `within`. A backend that draws nothing has no such page.
     fn draw(&self, _: WebSurfaceHandle, _: &Drawing, _within: Duration) -> Result<Drawn, DrawingFailure> {
@@ -1219,12 +1221,21 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
 
     /// Shows the document of a preview at `zoom`.
     pub fn zoom(&self, handle: WebSurfaceHandle, zoom: PageZoom) -> Result<(), WebSurfaceError> {
+        self.with_preview(handle, |backend| backend.zoom(handle, zoom))
+    }
+
+    /// Plays the recording or film a preview has laid out from `seconds` on.
+    pub fn play_from(&self, handle: WebSurfaceHandle, seconds: u32) -> Result<(), WebSurfaceError> {
+        self.with_preview(handle, |backend| backend.play_from(handle, seconds))
+    }
+
+    fn with_preview(&self, handle: WebSurfaceHandle, act: impl FnOnce(&B)) -> Result<(), WebSurfaceError> {
         let state = self.lock();
         let entry = state.surfaces.get(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
         if entry.policy.profile != WebSurfaceProfile::HtmlPreviewSandbox {
             return Err(WebSurfaceError::WrongProfile(entry.policy.profile));
         }
-        self.backend.zoom(handle, zoom);
+        act(&self.backend);
         Ok(())
     }
 
@@ -1414,6 +1425,11 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
         self.shown.lock().unwrap_or_else(PoisonError::into_inner).get(&window).map(|shown| shown.handle)
     }
 
+    /// Plays what the view of `window` has laid out from `seconds` on, if it has one.
+    pub fn play_from(&self, window: WindowId, seconds: u32) -> Result<(), WebSurfaceError> {
+        self.shown_in(window).map_or(Ok(()), |view| self.carrier.play_from(view, seconds))
+    }
+
     /// Brings the view of every window to what its pane in `panes` says, as [`Self::follow`] does. The
     /// views nobody wants any more go first, those of closed windows among them, so an application that
     /// moved to another window is free there. A view that cannot be shown is named with its window; the
@@ -1484,6 +1500,7 @@ mod tests {
         Place(WebSurfaceHandle, SurfacePlacement),
         Destroy(WebSurfaceHandle),
         Wipe(String),
+        PlayFrom(WebSurfaceHandle, u32),
     }
 
     #[derive(Debug, Default)]
@@ -1527,6 +1544,9 @@ mod tests {
         fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure> {
             self.push(Call::Wipe(partition.name.clone()));
             if *self.fail_wipe.lock().unwrap() { Err(BackendFailure) } else { Ok(()) }
+        }
+        fn play_from(&self, handle: WebSurfaceHandle, seconds: u32) {
+            self.push(Call::PlayFrom(handle, seconds));
         }
     }
 
@@ -1975,6 +1995,27 @@ mod tests {
             let back = SurfacePlacement::Attached { bounds: FULL, focused: true };
             assert_eq!(carrier.backend().take(), [Call::Place(first, back)]);
         }
+    }
+
+    /// A time that was pressed is for the view of that window, and for a preview: no other page is told of it.
+    #[test]
+    fn a_time_is_played_by_the_view_of_the_window_it_was_pressed_in() {
+        let carrier = Arc::new(carrier());
+        let surfaces = PreviewSurfaces::new(Arc::clone(&carrier));
+        let (one, two) = (WindowId::new(1), WindowId::new(2));
+        let shown = |bytes| placed(document(bytes), 1, OcclusionState::Visible);
+        surfaces.follow(one, &shown(b"one"), |_| None).unwrap();
+        let second = surfaces.follow(two, &shown(b"two"), |_| None).unwrap().unwrap();
+        carrier.backend().take();
+        assert_eq!(surfaces.play_from(two, 65), Ok(()));
+        assert_eq!(carrier.backend().take(), [Call::PlayFrom(second, 65)]);
+        assert_eq!(surfaces.play_from(WindowId::new(3), 65), Ok(()));
+        assert!(carrier.backend().take().is_empty(), "a window without a view has none played for it");
+        let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        carrier.backend().take();
+        let refused = Err(WebSurfaceError::WrongProfile(WebSurfaceProfile::WalletSession));
+        assert_eq!(carrier.play_from(wallet, 65), refused);
+        assert!(carrier.backend().take().is_empty());
     }
 
     #[test]

@@ -281,8 +281,9 @@ impl RootOwnership {
     /// Notes that this process started `pid` on the data root, as the leader of a tree of its own, so that
     /// the next process ends it should this one die before.
     pub fn child_started(&self, pid: u32) {
+        let Some(started) = StartedProcess::of(pid) else { return };
         let mut children = lock(&self.0.children);
-        children.own.push(StartedProcess::now(pid));
+        children.own.push(started);
         self.note(&children);
     }
 

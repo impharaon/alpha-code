@@ -684,7 +684,7 @@ fn the_grace_period_begins_after_each_terminate_request_is_sent_and_is_measured(
 #[cfg(unix)]
 #[test]
 fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned_children_stay() {
-    let stamp = |t: u64| unix_sys::ProcessStamp { abstime: Some(t), start_us: t };
+    let stamp = |t: u64| ProcessStamp { abstime: Some(t), start_us: t };
     let row = |pid: u32, ppid: u32, pgid: u32, t: u64, is_born_of_system: bool| unix_sys::UnixProcess {
         pid,
         ppid,
@@ -808,4 +808,40 @@ fn owner_presence_distinguishes_running_ended_and_could_not_be_asked() {
     let exited_pid = short.id();
     let _ = short.wait();
     assert_eq!(owner_presence(ContainerOwner { process: exited_pid, born: 5 }), OwnerPresence::Ended);
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
+    use std::os::unix::process::CommandExt;
+
+    let mut stranger = Command::new("/bin/sh").args(["-c", "trap '' TERM; sleep 60"]).process_group(0).spawn().unwrap();
+    let stranger_stamp = process_stamp(stranger.id()).expect("stranger stamp");
+    let stale_group = TrackedGroup::from_recorded(
+        stranger.id(),
+        ProcessStamp {
+            abstime: stranger_stamp.abstime.map(|t| t.saturating_sub(1)),
+            start_us: stranger_stamp.start_us.saturating_sub(1),
+        },
+    );
+    assert!(stale_group.end(Duration::from_millis(50)));
+    assert_eq!(stranger.try_wait().unwrap(), None, "reused group id with newer birth stamp must not be hit");
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+
+    let mut owned = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; sleep 60 & echo $!; wait"])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child_line = String::new();
+    BufReader::new(owned.stdout.take().unwrap()).read_line(&mut child_line).unwrap();
+    let child_pid: u32 = child_line.trim().parse().unwrap();
+    let _guard = KillGroup(owned.id());
+    let group = TrackedGroup::of(owned.id()).expect("owned group");
+    let reaped = thread::spawn(move || owned.wait().unwrap());
+    assert!(group.end(Duration::from_millis(80)));
+    let _ = reaped.join().unwrap();
+    assert_eq!(process_birth(child_pid), ProcessBirth::Ended);
 }

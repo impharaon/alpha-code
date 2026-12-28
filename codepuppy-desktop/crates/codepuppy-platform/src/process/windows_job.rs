@@ -18,7 +18,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{DRAIN_POLL, TreeSignal, left_behind};
+use super::{DRAIN_POLL, ProcessBirth, ProcessStamp, TreeSignal};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -40,9 +40,6 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-
-/// Difference between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01) in 100ns ticks.
-const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -444,9 +441,24 @@ pub(super) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
     if ticks > 0 { ProcessBirth::Running(ticks) } else { ProcessBirth::Unknown }
 }
 
-/// Terminates a leftover Windows process recorded by an earlier run, verifying its creation time
-/// on the open process handle immediately before `TerminateProcess` (never `taskkill` by bare id).
-pub(super) fn signal_verified_leftover(pid: u32, started_ms: u64, force: bool) -> TreeSignal {
+pub(super) fn process_stamp(pid: u32) -> Option<ProcessStamp> {
+    match process_birth(pid) {
+        ProcessBirth::Running(ticks) => Some(ProcessStamp { abstime: Some(ticks), start_us: ticks }),
+        ProcessBirth::Ended | ProcessBirth::Unknown => None,
+    }
+}
+
+pub(super) fn leftover_is_running(pid: u32, expected: ProcessStamp) -> Option<bool> {
+    match process_birth(pid) {
+        ProcessBirth::Ended => Some(false),
+        ProcessBirth::Running(ticks) => Some(expected.matches(ProcessStamp { abstime: Some(ticks), start_us: ticks })),
+        ProcessBirth::Unknown => None,
+    }
+}
+
+/// Terminates a leftover Windows process recorded by an earlier run, verifying its exact creation
+/// ticks on the open process handle immediately before `TerminateProcess` (never `taskkill` by bare id).
+pub(super) fn signal_verified_leftover(pid: u32, expected: ProcessStamp, force: bool) -> TreeSignal {
     if pid <= 4 || pid == std::process::id() {
         return TreeSignal::Gone;
     }
@@ -455,21 +467,31 @@ pub(super) fn signal_verified_leftover(pid: u32, started_ms: u64, force: bool) -
     // SAFETY: opens `pid` with requested rights; holding the returned handle prevents PID reuse.
     let raw = unsafe { OpenProcess(access, 0, pid) };
     if raw.is_null() {
-        return TreeSignal::Gone;
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            TreeSignal::Gone
+        } else {
+            TreeSignal::Failed
+        };
     }
     let handle = OwnedHandle(raw);
-    let Some(ticks) = creation_ticks(handle.0) else {
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: `handle.0` is a valid process handle and all four `FileTime` pointers are writable.
+    if unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return TreeSignal::Failed;
+    }
+    if exit.high_date_time != 0 || exit.low_date_time != 0 {
         return TreeSignal::Gone;
-    };
-    let created_ms = ticks.saturating_sub(WINDOWS_TO_UNIX_EPOCH_TICKS) / 10_000;
-    if created_ms.abs_diff(started_ms) > left_behind::SAME_START_MS {
+    }
+    let ticks = (u64::from(creation.high_date_time) << 32) | u64::from(creation.low_date_time);
+    if !expected.matches(ProcessStamp { abstime: Some(ticks), start_us: ticks }) {
         return TreeSignal::Gone;
     }
     if !force {
-        // SAFETY: `handle` is pinned open and creation time matched `started_ms` right above.
+        // SAFETY: `handle` is pinned open and exact creation ticks matched `expected` right above.
         let _ = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
         return TreeSignal::Delivered;
     }
-    // SAFETY: `handle.0` is verified to be the exact process started at `started_ms`.
+    // SAFETY: `handle.0` is verified to be the exact process started at `expected`.
     if unsafe { TerminateProcess(handle.0, 1) } != 0 { TreeSignal::Delivered } else { TreeSignal::Failed }
 }

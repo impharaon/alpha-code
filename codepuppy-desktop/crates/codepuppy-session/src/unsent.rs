@@ -502,6 +502,8 @@ pub struct UnsentTexts {
     /// the model each of these chats goes on with.
     last: BTreeMap<SessionId, LastPress>,
     models: BTreeMap<SessionId, (Press, LastModel)>,
+    /// What another account left in the queues of the engines, by its chat.
+    left: BTreeMap<SessionId, BTreeSet<MessageId>>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -525,16 +527,19 @@ struct Document {
     last: BTreeMap<SessionId, LastPress>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     models: BTreeMap<SessionId, (Press, LastModel)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    left: BTreeMap<SessionId, BTreeSet<MessageId>>,
 }
 
 impl UnsentTexts {
     /// What the document `bytes` keeps; `None` when they are no document of this build.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, .. } = read?;
+        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, left, .. } = read?;
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, deleted: BTreeSet::new() })
+        let deleted = BTreeSet::new();
+        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, deleted })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -548,8 +553,10 @@ impl UnsentTexts {
         models.retain(|chat, _| !self.deleted.contains(chat));
         commands.retain(|_, of| !self.deleted.contains(&of.chat));
         let (pressed, outgoing, goes_on) = (self.pressed, outgoing.cloned().collect(), self.goes_on.clone());
-        let writing = self.writing.clone();
-        let document = Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models };
+        let (writing, mut left) = (self.writing.clone(), self.left.clone());
+        left.retain(|chat, _| !self.deleted.contains(chat));
+        let document =
+            Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models, left };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
@@ -581,6 +588,19 @@ impl UnsentTexts {
         let of_chat = self.drafts.values().filter(|kept| kept.key.session.as_ref() == chat);
         let written = of_chat.filter(|kept| !kept.written.draft.text.is_empty());
         written.max_by_key(|kept| kept.typed).map(|kept| kept.written.draft.text.as_str())
+    }
+
+    /// The messages nobody knows the outcome of that came back into a draft, wherever that is.
+    pub(crate) fn unknown_in_drafts(&self) -> impl Iterator<Item = &PromptSubmissionSnapshot> {
+        let back = self.drafts.values().flat_map(|kept| &kept.written.unclear);
+        back.filter(|sent| sent.refused.is_none()).map(|sent| &sent.submission)
+    }
+
+    /// No engine has the messages `gone`: what came back of them into a draft is that of none any more.
+    pub(crate) fn are_known_to_be_nowhere(&mut self, gone: &[MessageId]) {
+        for kept in self.drafts.values_mut() {
+            kept.written.unclear.retain(|sent| !gone.contains(&sent.submission.message_id));
+        }
     }
 
     /// Whether the message `id` is among those on their way.
@@ -857,6 +877,8 @@ impl Snapshot {
             !kept.written.is_choice()
         });
         (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
+        let left = self.engines.left.iter().map(|(chat, left)| (chat.clone(), left.messages.clone()));
+        self.unsent.left = left.collect();
         // A command is known for as long as something of it is: it may still make something, or it did.
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
         let repeated = self.outgoing.values().flat_map(|rec| &rec.unclear);
@@ -1310,7 +1332,10 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, writing, outgoing, commands, goes_on, last, models, .. } = texts;
+        let UnsentTexts { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, .. } = texts;
+        for (chat, messages) in left {
+            self.snapshot.engines.left.entry(chat).or_default().messages.extend(messages);
+        }
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
         self.snapshot.commands.extend(commands);

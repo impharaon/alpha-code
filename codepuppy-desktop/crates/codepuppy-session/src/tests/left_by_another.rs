@@ -1,0 +1,155 @@
+//! What an account sent that is not here any more is in its chat to be sent, and out of the engine's queue before
+//! anything else goes there.
+
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::session::PromptDelivery;
+
+use super::*;
+use crate::outgoing::{LiveEngine, OutgoingWorld, StepOutcome, plan_outgoing_steps};
+use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
+use crate::{Command, EngineControl, OutgoingStep, QueuedPrompt, SessionService, TakenOut, UnsentTexts};
+
+/// The engine of the account before, and those that came after it.
+const A: EngineGeneration = EngineGeneration::new(1);
+const B: EngineGeneration = EngineGeneration::new(2);
+const C: EngineGeneration = EngineGeneration::new(3);
+
+/// `text` is sent in `chat`. It has not left yet.
+fn sends(sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey, text: &str) -> MessageId {
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+    let choice = (None, None, true);
+    sessions.prepare_outgoing_submission(chat, choice, dir(), PromptDelivery::Queue, ids, &[]).unwrap()
+}
+
+/// The first account sent `one` in one chat and `two` in another. Both wait in the queue of its engine.
+fn two_wait() -> (SessionService, SequentialIdMint, [DraftKey; 2], [MessageId; 2]) {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let chats = [key(1, Some("ses_1")), key(1, Some("ses_2"))];
+    let sent = [(&chats[0], "one"), (&chats[1], "two")].map(|(chat, text)| {
+        let id = sends(&mut sessions, &ids, chat, text);
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine: A });
+        sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+        id
+    });
+    assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), ["", ""]);
+    (sessions, ids, chats, sent)
+}
+
+/// What the composer of `chat` shows.
+fn shown(sessions: &SessionService, chat: &DraftKey) -> String {
+    sessions.snapshot().drafts.get(chat).map(|draft| draft.text.clone()).unwrap_or_default()
+}
+
+/// What is to be done next while `engine` runs.
+fn next(sessions: &SessionService, engine: EngineGeneration, now_ms: u64) -> Vec<OutgoingStep> {
+    let world = OutgoingWorld {
+        now_ms,
+        current_engine: Some(LiveEngine { generation: engine, fence_taken_back: false }),
+        engines: &sessions.snapshot().engines,
+        may_start: Some(true),
+        blocked_by_call: &|_, _| false,
+    };
+    plan_outgoing_steps(&sessions.snapshot().outgoing, &world)
+}
+
+fn take_out(chat: &DraftKey, engine: EngineGeneration) -> OutgoingStep {
+    OutgoingStep::TakeOut { chat: chat.session.clone().unwrap(), engine }
+}
+
+/// `engine` was asked for what is left in `chat`, and `taken` became of it.
+fn is_asked(sessions: &mut SessionService, chat: &DraftKey, engine: EngineGeneration, taken: Option<TakenOut>) {
+    let chat = chat.session.clone().unwrap();
+    sessions.begin_outgoing_step(&OutgoingStep::TakeOut { chat: chat.clone(), engine });
+    sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
+}
+
+fn gone(id: &MessageId) -> Option<TakenOut> {
+    Some(TakenOut { gone: vec![id.clone()], ..TakenOut::default() })
+}
+
+/// Everything is in its own chat again at once. What is pressed there then, a message or a summary, waits until the
+/// queue has the earlier message no more, and what is in another chat does not wait for that. The queue shows what is
+/// in the input no second time.
+#[test]
+fn nothing_goes_to_a_chat_before_what_another_account_left_there_is_out() {
+    let (mut sessions, ids, chats, sent) = two_wait();
+    sessions.apply(Command::AccountChanged).unwrap();
+    assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), ["one", "two"]);
+    assert_eq!(sessions.take_returned_queued(), chats);
+    assert_eq!(next(&sessions, B, 0), chats.each_ref().map(|chat| take_out(chat, B)));
+
+    let item = InboxItemId::new(sent[0].as_str()).unwrap();
+    let inbox = vec![QueuedPrompt { id: item, text: String::from("one"), delivery: PromptDelivery::Queue }];
+    let history = HistorySnapshot {
+        generation: B,
+        seq: EventSeq::new(1),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox,
+        checkpoint: None,
+        last_agent: None,
+        last_model: None,
+    };
+    sessions.apply_history(session("ses_1"), history).unwrap();
+    assert!(sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue().is_empty());
+
+    let mine = sends(&mut sessions, &ids, &chats[0], "mine");
+    let summary = EngineControl::Compact { session: session("ses_2"), directory: dir(), tier: None };
+    assert!(sessions.turn_asked(None, &summary));
+    is_asked(&mut sessions, &chats[1], B, None);
+    assert_eq!(next(&sessions, B, 0), [take_out(&chats[0], B)], "the other one is asked for later once more");
+    assert_eq!(sessions.next_turn(), None);
+    is_asked(&mut sessions, &chats[0], B, gone(&sent[0]));
+    let saved = OutgoingStep::Save { id: mine, for_engine: Some(B) };
+    assert_eq!(next(&sessions, B, u64::MAX), [take_out(&chats[1], B), saved]);
+    assert_eq!(sessions.next_turn(), None);
+    is_asked(&mut sessions, &chats[1], B, gone(&sent[1]));
+    assert_eq!(sessions.next_turn(), Some((None, summary)));
+    assert_eq!(shown(&sessions, &chats[1]), "two");
+}
+
+/// Only the engine that was asked last says what became of it: neither the answer of one that is gone with its account
+/// nor one that says nothing lets anything through, and what the engine carried out before is no draft.
+#[test]
+fn what_another_account_left_is_there_until_the_engine_that_runs_says_so() {
+    let (mut sessions, _, chats, sent) = two_wait();
+    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.begin_outgoing_step(&take_out(&chats[0], B));
+    assert_eq!(next(&sessions, B, 0), [take_out(&chats[1], B)], "it is asked once");
+    sessions.apply(Command::AccountChanged).unwrap();
+    let late = StepOutcome::TakenOut { chat: session("ses_1"), engine: B, taken: gone(&sent[0]) };
+    sessions.settle_step_outcome(late, 0);
+    assert_eq!(next(&sessions, C, 0), chats.each_ref().map(|chat| take_out(chat, C)));
+
+    // Nobody can say it: the user has it looked up, or the time for that comes.
+    is_asked(&mut sessions, &chats[0], C, None);
+    let unknown = sessions.settle_reconcile_probe(&sent[0], ReconcileOutcome::Absent);
+    assert_eq!(unknown, Ok(ReconcileOutcome::StillUnknown));
+    assert_eq!(next(&sessions, C, 0), [take_out(&chats[1], C)]);
+    assert!(next(&sessions, C, u64::MAX).contains(&take_out(&chats[0], C)));
+
+    is_asked(&mut sessions, &chats[0], C, Some(TakenOut { arrived: vec![sent[0].clone()], gone: Vec::new() }));
+    is_asked(&mut sessions, &chats[1], C, gone(&sent[1]));
+    assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), ["", "two"]);
+    assert!(!sessions.snapshot().has_a_next_step());
+}
+
+/// The application is quit before any engine was asked: the next run knows of both and asks its engine first. What is
+/// sent as it is goes out once, after that.
+#[test]
+fn what_another_account_left_is_taken_out_by_the_next_run() {
+    let (mut sessions, ids, chats, sent) = two_wait();
+    sessions.apply(Command::AccountChanged).unwrap();
+    let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::UnsentRead { texts }).unwrap();
+    for chat in &chats {
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+    }
+    assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), ["one", "two"]);
+    let again = sends(&mut sessions, &ids, &chats[0], "one");
+    assert_eq!(next(&sessions, A, 0), chats.each_ref().map(|chat| take_out(chat, A)));
+    is_asked(&mut sessions, &chats[0], A, gone(&sent[0]));
+    assert_eq!(next(&sessions, A, 0), [take_out(&chats[1], A), OutgoingStep::Save { id: again, for_engine: Some(A) }]);
+}

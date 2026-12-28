@@ -2903,3 +2903,55 @@ fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }
+
+/// What waits behind the answer to one account is in the input of its chat again as another one signs in, whole and with
+/// its files, and out of the queue of the engine before anything else goes to that chat. Whoever signed in sends it
+/// or something else, and pays for that alone.
+#[test]
+fn what_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other_one() {
+    let machine = machine("chat-other-account");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("ready", "ready too");
+    let first = run.session();
+    let held = run.is_answered("first of a", "begun");
+    let report = std::fs::canonicalize(&machine.world.root.path).unwrap().join("inbox/report.md");
+    write(&report, b"# Friday");
+    run.rt.drop_files(vec![report], None);
+    let (host, window) = (run.host.clone(), id_of(&run.rt));
+    let files = || {
+        let key = host.draft_key(window).unwrap();
+        host.session_snapshot().drafts.get(&key).map_or(0, |draft| draft.attachments.len())
+    };
+    run.wait("the file", |_| files() == 1);
+    run.queues("second of a", &[]);
+    host.open_chat_session(window, None).unwrap();
+    let beside = run.is_answered("third of a", "begun as well");
+    run.queues("fourth of a", &[]);
+
+    go(&mut run.rt, Surface::Account);
+    sign_in(&machine.world, &mut run.rt, OTHER_ACCOUNT, "acct_b");
+    go(&mut run.rt, Surface::Conversation);
+    drop((held, beside));
+    let is_back = |rt: &Runtime<WindowShell>, text: &str| value(rt, COMPOSER) == text && waiting(rt).is_empty();
+    run.wait("what waited there", |rt| is_back(rt, "fourth of a"));
+    empty(&mut run.rt, COMPOSER);
+    run.asks("mine, says b", "to b");
+    host.open_chat_session(window, Some(first)).unwrap();
+    run.wait("what waited here", |rt| is_back(rt, "second of a"));
+    assert_eq!(files(), 1);
+    machine.gateway.says_next("to b again");
+    press(&mut run.rt, SEND);
+    run.ends_with("to b again");
+
+    let paid = |call: &ModelCall| (call.bearer.as_deref().map(subject_of).unwrap(), call.turn_users().join("\n"));
+    let paid: Vec<_> = machine.gateway.turns().iter().map(paid).collect();
+    let (last, before) = paid.split_last().unwrap();
+    let [a, b] = ["acct_a", "acct_b"].map(String::from);
+    let of = |who: &String, what: &str| (who.clone(), what.to_owned());
+    let expected = [of(&a, "ready"), of(&a, "first of a"), of(&a, "third of a"), of(&b, "mine, says b")];
+    assert_eq!(before, expected);
+    assert!(last.0 == b && last.1.contains("second of a") && last.1.contains("report.md"), "{last:?}");
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}

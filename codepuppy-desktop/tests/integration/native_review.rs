@@ -597,6 +597,22 @@ fn what_is_typed_on_a_line_outlives_a_look_at_another_chat() {
     assert!(chips(&rt).is_empty() && element(&rt, TURN_COMMENT_KEY).is_none());
 }
 
+/// The engine ends before it was asked what the turn changed: what the turn before changed is not said of this one.
+#[test]
+fn the_changes_of_a_turn_are_read_from_the_next_engine_when_the_first_one_ended_before() {
+    let world = World::new("review-engine-ended");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    let session = reviewed(&world, &mut rt, "acct_review_ended");
+    send(&world, &mut rt, "another change");
+    let clean = Some(Message::WorkspaceTurnClean.key());
+    until(&mut rt, "that nothing changed yet", |rt| says(rt, "workspace/turn-state") == clean);
+    let patch = "--- /dev/null\n+++ b/site/b.txt\n@@ -0,0 +1 @@\n+b\n";
+    world.engine.state().chats.get_mut(&session).unwrap().changed = vec![file("site/b.txt", "added", (1, 0), patch)];
+    world.engine.crash();
+    until(&mut rt, "what this turn changed", |rt| texts(rt) == ["▸ b.txt Added +1"]);
+}
+
 /// A comment goes with a message while the user changes it: what they type stays to be saved, as a new one.
 #[test]
 fn what_is_typed_outlives_the_message_that_took_its_comment() {

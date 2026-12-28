@@ -2,12 +2,13 @@
 //! byte there, and unpacked. What runs in a fence may write some of these folders, so nothing here follows a link
 //! somebody put on the way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use codepuppy_contracts::primitives::Sha256Digest;
 
@@ -96,6 +97,33 @@ fn there(path: &Path) -> Result<bool, AssetFault> {
         Ok(_) => Err(AssetFault::Disk(String::from("something else is at the place of the file"))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Which files were found to be what they have to be. The largest are some hundred megabytes, so one is read as a whole
+/// only once while nobody writes it.
+#[derive(Default)]
+pub struct CheckedFiles(Mutex<HashMap<PathBuf, (ExpectedFile, SystemTime)>>);
+
+impl CheckedFiles {
+    /// Whether the file at `path` is there and is the `expected` one, byte for byte. Fails where nobody can tell.
+    pub fn is_whole(&self, path: &Path, expected: &ExpectedFile) -> Result<bool, AssetFault> {
+        if !there(path)? || fs::metadata(path)?.len() != expected.bytes {
+            return Ok(false);
+        }
+        // Opened each time: it may have been checked before, and whether it can still be read is another question.
+        let now = (*expected, fs::File::open(path)?.metadata()?.modified()?);
+        if self.0.lock().unwrap_or_else(PoisonError::into_inner).get(path) == Some(&now) {
+            return Ok(true);
+        }
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Ok(false) };
+        let read = digest_contained_file(folder, Path::new(name));
+        let is_whole =
+            read.map_err(|error| AssetFault::Disk(format!("{error:?}")))? == (expected.bytes, expected.sha256);
+        if is_whole {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf(), now);
+        }
+        Ok(is_whole)
     }
 }
 

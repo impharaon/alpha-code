@@ -35,12 +35,14 @@ fn what_cannot_be_read_of_a_project_is_not_that_it_brings_nothing() {
         Ok::<_, Unread>(found.map(|(_, found)| (found.connectors.len(), found.plugins.len())))
     };
     assert_eq!(brings(), Ok(Some((1, 1))));
-    for place in [&root.0, &project, &own, &settings, &plugins] {
+    let closed = [&root.0, &project, &own, &settings, &plugins].map(|place| (place, 0o000));
+    // Their names can be listed, and nothing more is known of them.
+    for (place, mode) in closed.into_iter().chain([(&plugins, 0o444)]) {
         let before = fs::metadata(place).unwrap().permissions();
-        fs::set_permissions(place, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(place, fs::Permissions::from_mode(mode)).unwrap();
         let seen = brings();
         fs::set_permissions(place, before).unwrap();
-        assert_eq!(seen, Err(Unread), "{}", place.display());
+        assert_eq!(seen, Err(Unread), "{} {mode:o}", place.display());
     }
     for more in 0..FOLDER_ENTRIES {
         fs::write(plugins.join(format!("{more}.js")), "").unwrap();

@@ -189,10 +189,15 @@ fn read_plugins(folder: &Path) -> Result<Vec<ProjectPlugin>, Unread> {
     }
     let files = rows.into_iter().filter(|row| row.kind == TreeRowKind::File).filter_map(|row| {
         let place = folder.join(&row.name);
-        let real = resolve_contained_file(folder, Path::new(&row.name)).ok()?;
-        (real.file == place).then(|| ProjectPlugin::new(row.name, place.to_str().unwrap_or_default()))
+        match resolve_contained_file(folder, Path::new(&row.name)) {
+            Ok(real) if real.file == place => {
+                Some(Ok(ProjectPlugin::new(row.name, place.to_str().unwrap_or_default())))
+            }
+            Ok(_) | Err(ContainmentError::Missing | ContainmentError::Outside | ContainmentError::NotAFile) => None,
+            Err(ContainmentError::Io(_)) => Some(Err(Unread)),
+        }
     });
-    Ok(files.collect())
+    files.collect()
 }
 
 /// The project a question is about.

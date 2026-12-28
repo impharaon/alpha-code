@@ -1337,7 +1337,10 @@ const TAKEN_267 = `^${PORT_267}t06-evidence\\.json#/(upstream/ancestryRecorded|t
 export type UpstreamBinding = Binding & {
   /** What its component is called. */
   component: string
-  /** What uses it, and by what: each is cited, and nothing else is. */
+  /**
+   * What uses it, and by what: each is cited, and nothing else is. An import, a dependency or a name says whose it is and uses
+   * nothing yet, so the call stands beside it.
+   */
   consumers: Source[]
   /** Where its probes and its recorded facts (`file#pointer`) are. */
   probes: RegExp
@@ -1359,6 +1362,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     consumers: [
       { file: "codepuppy-desktop/Cargo.toml", contains: ["https://github.com/anomalyco/rune"] },
       { file: "codepuppy-desktop/crates/codepuppy-ui/Cargo.toml", contains: ["rune = { workspace = true }"] },
+      {
+        file: "codepuppy-desktop/apps/desktop/src/shell.rs",
+        contains: ['open_window(WindowSpec::from_app(format!("window-{}", window.get())'],
+      },
     ],
     probes: /\/upstream-rust-inventory\.json$/,
     facts: /\/architecture\.json#\/pins\//,
@@ -1373,12 +1380,15 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'run.idle("the end of the turn");',
       ],
     },
-    seen: ["RuntimeState"],
+    seen: ["RuntimeState", "agent-turn-orchestration"],
     says: { hold: "回合编排" },
     component: "回合编排",
     consumers: [
-      { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream"] },
-      { file: "packages/ext/engine/engine-embed.ts", contains: ["@opencode/server/process"] },
+      { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream("] },
+      {
+        file: "packages/ext/engine/engine-embed.ts",
+        contains: ["@opencode/server/process", "start(options, undefined, (served) => {"],
+      },
     ],
     probes: new RegExp(`^${PORT_267}README\\.md$`),
     facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/engine$`),
@@ -1398,8 +1408,8 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     says: { hold: "TypeScript AI SDK", gap: "流式回答" },
     component: "模型协议",
     consumers: [
-      { file: "packages/core/src/session/model-request.ts", contains: ["@opencode/ai/effect"] },
-      { file: "packages/core/src/aisdk.ts", contains: ["@ai-sdk/provider"] },
+      { file: "packages/core/src/session/model-request.ts", contains: ["@opencode/ai/effect", "ai.request({"] },
+      { file: "packages/core/src/aisdk.ts", contains: ["@ai-sdk/provider", "language.doStream(options)"] },
     ],
     probes: /^packages\/core\/test\/session-runner-recorded\.test\.ts$/,
     facts: /\/t12-evidence\.json#\/ac03Status$|\/readiness-report\.json#\/candidate\/engine$/,
@@ -1434,7 +1444,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert_eq!(std::fs::read_to_string(&notes).unwrap(), "outside\\nrevised\\n");',
       ],
     },
-    seen: ["WriteProbe", "SANDBOX_EXEC", "conversation/approval"],
+    seen: ["WriteProbe", "SANDBOX_EXEC", "conversation/approval", "builtin-tool-execution"],
     says: { hold: "codepuppy-fence", gap: "在围栏里走过" },
     component: "工具执行",
     consumers: [
@@ -1444,9 +1454,16 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       { file: "packages/core/src/tool/plugin/write.ts", contains: ['export const name = "write"'] },
       { file: "packages/core/src/tool/plugin/glob.ts", contains: ['export const name = "glob"'] },
       { file: "packages/core/src/tool/plugin/grep.ts", contains: ['export const name = "grep"'] },
-      { file: "packages/ext/host/main/execution-file-worker.ts", contains: ["localFiles"] },
+      {
+        file: "packages/core/src/plugin/internal.ts",
+        contains: ["Shell", "Read", "Edit", "Write", "Glob", "Grep"].map((tool) => `${tool}Tool.Plugin,`),
+      },
+      {
+        file: "packages/ext/host/main/execution-file-worker.ts",
+        contains: ['request.port === "files" ? localFiles : fsUtil'],
+      },
       { file: "packages/ext/engine/execution-local-files.js", contains: ["localFiles"] },
-      { file: "packages/ext/host/main/execution-host.ts", contains: ["createExecutionFileClient"] },
+      { file: "packages/ext/host/main/execution-host.ts", contains: ["await createExecutionFileClient("] },
     ],
     probes: /\/process-fence-engine\.test\.ts$/,
     facts: new RegExp(of267("trialMerge/takeoverPathsConflicting|runtimeProbe/notCovered/1")),
@@ -1460,13 +1477,15 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers"],
+    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers", "generic-mcp-runtime"],
     says: { hold: "MCP 协议", gap: "MCP 任务" },
     component: "MCP",
     consumers: [
       { file: "packages/core/src/mcp/index.ts", contains: ["@opencode/MCP"] },
       { file: "packages/core/src/mcp/client.ts", contains: ["export const connect = "] },
+      { file: "packages/core/src/mcp/connection.ts", contains: ["McpClient.connect("] },
       { file: "packages/ui-mac/src/main/plugin-mcp-proxy.ts", contains: ["bindPluginMcpProxy"] },
+      { file: "packages/ui-mac/src/main/package-mcp-activation.ts", contains: ["await bindPluginMcpProxy(name, {"] },
     ],
     probes: /\/plugin-mcp-proxy\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/notCovered/[25]")),
@@ -1487,13 +1506,22 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       "SupervisorEvent",
       "hangs_and_is_ended",
       "heartbeats",
+      "plugin-api-execution",
     ],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [
-      { file: "packages/ext/src/plugin.ts", contains: ['import type { Plugin } from "@opencode/plugin"'] },
-      { file: "packages/core/src/plugin/supervisor.ts", contains: ["plugin-supervisor"] },
+      {
+        file: "packages/ext/src/plugin.ts",
+        contains: [
+          'import type { Plugin } from "@opencode/plugin"',
+          "export const CodePuppyExt: Plugin.Plugin = {",
+        ],
+      },
+      { file: "packages/core/src/plugin/supervisor.ts", contains: ["plugin-supervisor", "registry.activate("] },
+      { file: "packages/core/src/config/codepuppy-project-gate.ts", contains: ["runtimePluginTargets("] },
       { file: "packages/ui-mac/src/main/host-code-supervisor.ts", contains: ["createHostCodeSupervisor"] },
+      { file: "packages/ui-mac/src/main/index.ts", contains: ["createHostCodeSupervisor({ store: packagesStore()"] },
     ],
     probes: /\/host-code-supervisor\.scenario\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/(notCovered/5|observed/pluginCount)")),
@@ -1508,12 +1536,13 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert!(said.iter().any(|text| text.contains("the notes say friday")),',
       ],
     },
-    seen: ["opencode.db", "HistoryMessage", "ListedChat"],
+    seen: ["opencode.db", "HistoryMessage", "ListedChat", "session-history-persistence"],
     says: { hold: "opencode.db", gap: "迁移" },
     component: "会话历史",
     consumers: [
       { file: "packages/core/src/database/migration.ts", contains: ['CREATE TABLE ${sql.identifier("migration")}'] },
       { file: "packages/core/src/database/database.ts", contains: ["@opencode/storage/Database"] },
+      { file: "packages/ext/host/main/engine-server-options.ts", contains: ["path: input.databasePath"] },
       { file: "packages/core/src/permission/saved.ts", contains: ["@opencode/PermissionSaved"] },
     ],
     probes: /\/engine-db-records\.engine\.test\.ts$/,
@@ -1534,6 +1563,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     consumers: [
       { file: "packages/core/src/config.ts", contains: ["@opencode/Config"] },
       { file: "packages/ext/host/main/codepuppy-config-injection.ts", contains: ["CodePuppyConfigInjectionFailure"] },
+      { file: "packages/ext/host/main/engine-server-options.ts", contains: ["content: input.config.content"] },
     ],
     probes: /\/config-injection-throat\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/observed/injectionLine")),
@@ -1552,9 +1582,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     says: { hold: "断开事件流" },
     component: "事件流",
     consumers: [
-      { file: "packages/ext/host/main/sidecar.ts", contains: ["installExecutionHost"] },
+      { file: "packages/ext/host/main/sidecar.ts", contains: ["await installExecutionHost({"] },
       { file: "packages/server/src/process.ts", contains: ["ServerProcess.start"] },
       { file: "packages/server/src/event-feed.ts", contains: ["EventFeed"] },
+      { file: "packages/server/src/handlers/event.ts", contains: [".subscribe(ctx.query.types)"] },
     ],
     probes: new RegExp(`^${PORT_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
     facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/node$`),
@@ -1572,7 +1603,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     component: "Rust AI SDK",
     consumers: [
       { file: "scripts/native-sdk-probe/verify-t12.ts", contains: ["switchAxes"] },
-      { file: "packages/codepuppy-engine-native/src/call.rs", contains: ["opencode_ai"] },
+      {
+        file: "packages/codepuppy-engine-native/src/call.rs",
+        contains: ["opencode_ai", "Client::builder().transport(Arc::new(wire))"],
+      },
     ],
     probes: /^scripts\/native-sdk-probe\/|\/upstream-rust-inventory\.json$/,
     facts:

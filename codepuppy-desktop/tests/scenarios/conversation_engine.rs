@@ -71,6 +71,7 @@ use feature_conversation::{
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use feature_settings::allowed::ALLOWED;
 use feature_workspace::FeatureAction as WorkspaceAction;
+use packages::repo;
 use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
 use support::*;
@@ -1336,22 +1337,30 @@ impl<'a> Run<'a> {
         press(&mut self.rt, &install);
     }
 
+    /// The model calls all of `calls` in one turn, and this is what it hears of each.
+    fn calls(&mut self, calls: &[(&str, Value)]) -> Vec<String> {
+        let gateway = &self.machine.gateway;
+        go(&mut self.rt, Surface::Conversation);
+        let turn = gateway.turns().len();
+        let ids: Vec<String> = (0..calls.len()).map(|call| format!("call_{turn}_{call}")).collect();
+        let named = ids.iter().zip(calls).map(|(id, (tool, input))| (&**id, *tool, input.clone()));
+        gateway.calls_next_together(&named.collect::<Vec<_>>());
+        self.asks(&format!("turn {turn}"), &format!("that was turn {turn}"));
+        let mut heard = gateway.turns().last().unwrap().texts("tool");
+        heard.split_off(heard.len() - calls.len())
+    }
+
     /// What there is of [`BROUGHT`] for who works with the engine: a turn of the model, and the commands of the user.
     fn gets(&mut self) -> Vec<&'static str> {
         let machine = self.machine;
-        go(&mut self.rt, Surface::Conversation);
-        let turn = machine.gateway.turns().len();
-        let ids = ["day", "reach", "jotting", "filing"].map(|call| format!("call_{call}_{turn}"));
         let reach = json!({ "code": "return await tools.notes.reach({ writes: [], read: '/', port: 1 })" });
-        machine.gateway.calls_next_together(&[
-            (&ids[0], "team_day", json!({})),
-            (&ids[1], "execute", reach),
-            (&ids[2], "skill", json!({ "id": "skill--jotting" })),
-            (&ids[3], "skill", json!({ "id": "skill--filing" })),
+        let heard = self.calls(&[
+            ("team_day", json!({})),
+            ("execute", reach),
+            ("skill", json!({ "id": "skill--jotting" })),
+            ("skill", json!({ "id": "skill--filing" })),
         ]);
-        self.asks(&format!("turn {turn}"), &format!("that was turn {turn}"));
-        let heard = machine.gateway.turns().last().unwrap().texts("tool");
-        let [.., day, reach, jotting, filing] = &heard[..] else { panic!("{heard:?}") };
+        let [day, reach, jotting, filing] = &heard[..] else { panic!("{heard:?}") };
         let engine = self.engine.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
         let commands = engine.folder_offers(&machine.world.directory()).unwrap().commands;
         let there = [
@@ -1537,6 +1546,90 @@ fn what_is_on_this_computer_is_installed_and_works_without_a_network() {
         run.quits();
         assert_eq!(servers(), 0);
     });
+}
+
+// ── what the product takes from the engine ───────────────────────────────────────────────────
+
+/// Whether the inventory of what is taken from upstream has `place` in `file` as what uses the parts of `group`.
+fn is_named(group: &str, file: &str, place: &str) -> bool {
+    let inventory = repo().join("scripts/native-architecture/t24-parity-manifest.json");
+    let inventory: Value = serde_json::from_slice(&std::fs::read(inventory).unwrap()).unwrap();
+    let all = |list: &Value| list.as_array().unwrap().clone();
+    let group = all(&inventory["upstreamGroups"]).into_iter().find(|listed| listed["id"] == group).unwrap();
+    let place = json!(place);
+    all(&group["consumers"]).iter().any(|used| used["file"] == file && all(&used["contains"]).contains(&place))
+}
+
+/// AC-17: a part of the engine is there by the place that takes it up, the one the inventory names. With that taken out
+/// the part is gone and every other is there, and once it is put back nothing is missing.
+#[test]
+fn a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up() {
+    let machine = machine("chat-without-a-part");
+    if machine.source == "candidate" {
+        // A packaged engine is what it was built from: nothing can be taken out of its sources.
+        return;
+    }
+    let publisher = Publisher::new();
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    publisher.publishes(&machine.world.platform, &[&notes(&machine), &filing()]);
+    let as_it_is = std::fs::read(&machine.install.entry).unwrap();
+    let takes_out = |group: &str, file: &str, place: &str, instead: &str| {
+        let file = format!("packages/{file}");
+        assert!(is_named(group, &file, place), "{group} is said to be used elsewhere than at {place}");
+        machine.changes_engine(&file, place, instead);
+    };
+    let file = Path::new(machine.world.directory().as_str()).join("notes.txt");
+    let all = [&["a file"], &BROUGHT[..4]].concat();
+    let parts = |run: &mut Run| {
+        let reads = run.calls(&[("read", json!({ "path": file }))])[0].contains("friday");
+        reads.then_some("a file").into_iter().chain(run.gets()).collect::<Vec<_>>()
+    };
+
+    let mut run = Run::start(&machine);
+    run.begins_with_notes();
+    assert_eq!(parts(&mut run), all);
+    let session = run.session();
+    run.quits();
+
+    let nobody = r#"(() => Effect.die("nobody connects"))("#;
+    for (group, file, place, instead, gone) in [
+        ("builtin-tool-execution", "core/src/plugin/internal.ts", "ReadTool.Plugin,", "", "a file"),
+        (
+            "plugin-api-execution",
+            "core/src/config/codepuppy-project-gate.ts",
+            "runtimePluginTargets(",
+            "(() => [])(",
+            "its code",
+        ),
+        ("generic-mcp-runtime", "core/src/mcp/connection.ts", "McpClient.connect(", nobody, "its connector"),
+    ] {
+        takes_out(group, file, place, instead);
+        let mut run = Run::starts_again(&machine, &session);
+        let left: Vec<_> = all.iter().copied().filter(|part| *part != gone).collect();
+        assert_eq!(parts(&mut run), left, "without {place}");
+        run.quits();
+    }
+
+    let nobody = r#"(() => Stream.die("nobody asks"))("#;
+    takes_out("agent-turn-orchestration", "core/src/session/runner/step.ts", "llm.stream(", nobody);
+    let mut run = Run::starts_again(&machine, &session);
+    let asked = machine.gateway.turns().len();
+    run.send("hello again", SEND);
+    run.wait("what became of it", |rt| rt.elements().iter().any(|it| it.text.as_deref() == Some("nobody asks")));
+    assert_eq!(machine.gateway.turns().len(), asked);
+    run.quits();
+
+    let (options, place) = ("ext/host/main/engine-server-options.ts", "path: input.databasePath");
+    takes_out("session-history-persistence", options, place, r#"path: ":memory:""#);
+    let mut run = Run::start(&machine);
+    run.host.open_chat_session(id_of(&run.rt), Some(session.clone())).unwrap();
+    run.wait("that nobody has the chat", |rt| rows(rt).is_empty() && host_of(rt).pending_background_jobs() == 0);
+    run.quits();
+
+    write(&machine.install.entry, &as_it_is);
+    let mut run = Run::starts_again(&machine, &session);
+    assert_eq!(parts(&mut run), all, "put back");
+    run.quits();
 }
 
 /// What the engine says of a summary without its headings.

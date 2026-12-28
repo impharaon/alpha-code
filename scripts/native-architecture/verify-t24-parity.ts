@@ -41,7 +41,7 @@ import {
   UPSTREAM,
 } from "./t24-bindings"
 import manifestJson from "./t24-parity-manifest.json"
-import { functionBody, registeredTests } from "./ts-tests"
+import { functionBody, registeredTests, withoutScriptComments } from "./ts-tests"
 import { hasCommit as commitIn } from "./upstream-inventory"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
@@ -293,11 +293,10 @@ function filesBelow(directory: string, extension: string): string[] {
 }
 
 /**
- * `source` without comments, every other byte where it was. With `blankStrings` the contents of literals are
- * blanked too, which leaves only brackets that are code. Rust nests block comments and has lifetimes and raw
- * strings; TypeScript has two more kinds of quotes.
+ * `source` of Rust without comments, every other byte where it was. With `blankStrings` the contents of literals are
+ * blanked too, which leaves only brackets that are code. Rust nests block comments and has lifetimes and raw strings.
  */
-function withoutComments(source: string, language: "rust" | "ts", blankStrings = false): string {
+function withoutComments(source: string, blankStrings = false): string {
   const out: string[] = []
   const blank = (part: string) => part.replace(/[^\n]/g, " ")
   let at = 0
@@ -316,15 +315,14 @@ function withoutComments(source: string, language: "rust" | "ts", blankStrings =
       while (end < source.length && depth > 0) {
         const two = source.slice(end, end + 2)
         if (two === "*/") depth--
-        else if (two === "/*" && language === "rust") depth++
-        end += two === "*/" || (two === "/*" && language === "rust") ? 2 : 1
+        else if (two === "/*") depth++
+        end += two === "*/" || two === "/*" ? 2 : 1
       }
       out.push(blank(source.slice(at, end)))
       at = end
       continue
     }
-    const raw =
-      language === "rust" && !/\w/.test(source[at - 1] ?? "") ? /^b?r(#*)"/.exec(source.slice(at, at + 24)) : null
+    const raw = !/\w/.test(source[at - 1] ?? "") ? /^b?r(#*)"/.exec(source.slice(at, at + 24)) : null
     if (raw) {
       const close = source.indexOf(`"${raw[1]}`, at + raw[0].length)
       const end = close < 0 ? source.length : close + 1 + raw[1]!.length
@@ -335,8 +333,8 @@ function withoutComments(source: string, language: "rust" | "ts", blankStrings =
     }
     const char = source[at]!
     // A lifetime has no closing quote right behind its first character; a character literal has.
-    const lifetime = language === "rust" && char === "'" && !/^'(\\.[^']*|[^\\'])'/u.test(source.slice(at, at + 14))
-    if (char === '"' || ((char === "'" || (char === "`" && language === "ts")) && !lifetime)) {
+    const lifetime = char === "'" && !/^'(\\.[^']*|[^\\'])'/u.test(source.slice(at, at + 14))
+    if (char === '"' || (char === "'" && !lifetime)) {
       let end = at + 1
       while (end < source.length && source[end] !== char) end += source[end] === "\\" ? 2 : 1
       const part = source.slice(at, end + 1)
@@ -350,11 +348,11 @@ function withoutComments(source: string, language: "rust" | "ts", blankStrings =
   return out.join("")
 }
 
+const scriptCode = once((file: string) => withoutScriptComments(text(file), file))
 /** The product code of a Rust file: no comments, and no item that only a test build has. */
-const scriptCode = once((file: string) => withoutComments(text(file), "ts"))
 const productCode = once((file: string) => {
-  let code = withoutComments(text(file), "rust")
-  const shape = withoutComments(text(file), "rust", true)
+  let code = withoutComments(text(file))
+  const shape = withoutComments(text(file), true)
   for (const found of [...shape.matchAll(/#\[cfg\((?:test|all\(test\b[^\]]*)\)\]/g)]) {
     let end = found.index + found[0].length
     let depth = 0
@@ -370,6 +368,13 @@ const productCode = once((file: string) => {
   }
   return code
 })
+
+/** What `file` says, without what stands in it as a comment. */
+function codeOf(file: string): string {
+  if (file.endsWith(".rs")) return productCode(file)
+  if (/\.([cm]?js|tsx?)$/.test(file)) return scriptCode(file)
+  return file.endsWith(".toml") ? text(file).replace(/^\s*#.*$/gm, "") : text(file)
+}
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** An identifier counts as a whole word, everything else (a wire name, a path, a call) as it is written. */
@@ -439,8 +444,8 @@ function imported(tree: string): string[] {
 
 /** The functions of a Rust file that only tests run, each with its type and module, and what every module imports. */
 const testCode = once((file: string) => {
-  const code = withoutComments(text(file), "rust", true)
-  const says = withoutComments(text(file), "rust")
+  const code = withoutComments(text(file), true)
+  const says = withoutComments(text(file))
   const product = isTestSource(file) ? "" : productCode(file)
   const items = [...code.matchAll(/\b(mod|impl|fn)\b([^;{}]*)\{/g)].map((found) => {
     let end = found.index + found[0].length
@@ -575,7 +580,7 @@ const testProof = once((test: string): TestProof => {
   if (!isFile(file)) return { error: `test file ${file} does not exist` }
   if (/\.tsx?$/.test(file))
     return scriptBodies(test).length ? { ceiling: "②" } : { error: `test ${name} is not in ${file}` }
-  const code = withoutComments(text(file), "rust")
+  const code = withoutComments(text(file))
   const found = new RegExp(`((?:#\\[[^\\]]*\\]\\s*)+)(?:pub(?:\\([^)]*\\))?\\s+)?fn\\s+${name}\\s*\\(`).exec(code)
   if (!found || !/#\[test\]/.test(found[1]!)) return { error: `test ${name} is not in ${file}` }
   if (/#\[ignore/.test(found[1]!)) return { error: `test ${name} in ${file} is ignored` }
@@ -592,7 +597,7 @@ const testProof = once((test: string): TestProof => {
 const bodiesOf = once((test: string) =>
   once((inside: string | undefined): string[] => {
     const [file, name] = [test.slice(0, test.indexOf("::")), test.slice(test.indexOf("::") + 2)]
-    if (/\.tsx?$/.test(file)) return scriptBodies(test).map((body) => withoutComments(body, "ts"))
+    if (/\.tsx?$/.test(file)) return scriptBodies(test).map((body) => withoutScriptComments(body, file))
     return reachedBy(file, name)
       .filter((fn) => !inside || fn.name === inside)
       .map((fn) => fn.says)
@@ -821,7 +826,7 @@ export const legacyChannels = once((_: "live"): string[] => {
   const found = new Set<string>()
   for (const file of filesBelow("packages/ui-mac/src/preload", ".ts")) {
     if (isTestSource(file)) continue
-    const code = withoutComments(text(file), "ts")
+    const code = scriptCode(file)
     for (const call of code.matchAll(
       /\b(?:invoke|send|sendSync|on|subscribe|once)\(\s*["'`]([a-zA-Z0-9:._-]+)["'`]/g,
     )) {
@@ -845,7 +850,7 @@ export const legacyCommands = once((_: "live"): string[] => {
     }
   }
   for (const shortcut of SHORTCUTS) found.add(shortcut.id)
-  const added = withoutComments(text("packages/ui-mac/src/main/menu.ts"), "ts")
+  const added = scriptCode("packages/ui-mac/src/main/menu.ts")
   for (const label of added.matchAll(/label:\s*"([^"]+)"[^{}]*?click:/g)) found.add(`label:${label[1]}`)
   return [...found].sort()
 })
@@ -855,7 +860,7 @@ export const legacyEvents = once((_: "live"): string[] => {
   const found = new Set<string>()
   for (const file of filesBelow("packages/ui-mac/src/main", ".ts")) {
     if (isTestSource(file) || /\.harness\.ts$/.test(file)) continue
-    const code = withoutComments(text(file), "ts")
+    const code = scriptCode(file)
     for (const event of code.matchAll(/\bapp\.on\(\s*"([a-z-]+)"/g)) found.add(`app:${event[1]}`)
     for (const event of code.matchAll(/\bpowerMonitor\.on\(\s*"([a-z-]+)"/g)) found.add(`power:${event[1]}`)
     if (/\bsetAsDefaultProtocolClient\(/.test(code)) found.add("app:setAsDefaultProtocolClient")
@@ -869,7 +874,7 @@ export const legacyEvents = once((_: "live"): string[] => {
 
 /** What gets a user out of a failure in the published desktop: what its main process does, and what the page of the failure does itself. */
 export const legacyRecoveries = once((_: "live"): string[] => {
-  const page = withoutComments(text("packages/ui-mac/src/renderer/codepuppy-ui/RecoverySurface.tsx"), "ts")
+  const page = scriptCode("packages/ui-mac/src/renderer/codepuppy-ui/RecoverySurface.tsx")
   const own = [...page.matchAll(/\bt\("codepuppy\.error\.(\w+)"\)/g)].map((label) => label[1]!)
   return [...Object.values(RECOVERY_ACTIONS), ...new Set(own)]
 })
@@ -970,9 +975,8 @@ function checkCitation(citation: Citation, report: Report): void {
   const { file } = citation
   if (blank(file) || !isFile(file)) return report(`cites ${file}, which does not exist`)
   if (isOfReplaced(file)) return report(`cites ${file}, which another record replaced`)
-  const code = file.endsWith(".rs") ? productCode(file) : /\.tsx?$/.test(file) ? scriptCode(file) : text(file)
   for (const symbol of needed(citation, "contains", (message) => report(`cites ${file}, which ${message}`)))
-    if (!names(code, symbol)) report(`does not find \`${symbol}\` in ${file}`)
+    if (!names(codeOf(file), symbol)) report(`does not find \`${symbol}\` in ${file}`)
 }
 
 /** That every source `wanted` is cited with what it has to hold there. */
@@ -1072,7 +1076,7 @@ const ITEM = /\b(?:fn|struct|enum|trait|const(?!\s+fn\b)|static|type|mod)\s+(\w+
 const defined = once((file: string) => {
   const code = productCode(file)
   const [items, variants] = [new Set([...code.matchAll(ITEM)].map(([, name]) => name!)), new Set<string>()]
-  const shape = withoutComments(code, "rust", true)
+  const shape = withoutComments(code, true)
   for (const found of shape.matchAll(/\benum\s+\w+[^;{}]*\{/g)) {
     let depth = 0
     let head = true
@@ -1650,9 +1654,10 @@ type Mutation = {
 }
 
 /** `file` with every line that has `code` as a comment: the words are still there, and nothing does what they say. */
-const commentedOut = (file: string, code: string) => ({
-  [file]: text(file).replace(/^.*$/gm, (line) => (line.includes(code) ? `// ${line}` : line)),
-})
+const commentedOut = (file: string, code: string) => {
+  const comment = file.endsWith(".toml") ? "#" : "//"
+  return { [file]: text(file).replace(/^.*$/gm, (line) => (line.includes(code) ? `${comment} ${line}` : line)) }
+}
 
 const without = <T extends { id: string }>(entries: T[], id: string) =>
   entries.splice(
@@ -1981,10 +1986,20 @@ export const T24_MUTATIONS: Mutation[] = [
   {
     name: "a component is there and nothing depends on it",
     change: (manifest) => {
-      entryOf(manifest.upstreamGroups, "rune-ui-primitives").consumers.pop()
+      entryOf(manifest.upstreamGroups, "rune-ui-primitives").consumers.splice(1, 1)
     },
     expects: `upstream group rune-ui-primitives does not cite \`rune = { workspace = true }\` of ${NATIVE}/crates/codepuppy-ui/Cargo.toml, which it rests on`,
   },
+  // What is said of a component is as it was, and nothing in the product uses it at that place any more.
+  ...Object.entries(UPSTREAM).flatMap(([id, { consumers }]) =>
+    consumers.flatMap(({ file, contains }) =>
+      contains.map((code) => ({
+        name: `${id} is named and its use is gone from the product: ${code}`,
+        product: () => commentedOut(file, code),
+        expects: `upstream group ${id} does not find \`${code}\` in ${file}`,
+      })),
+    ),
+  ),
   {
     name: "a component is there without its own manifest",
     change: (manifest) => {

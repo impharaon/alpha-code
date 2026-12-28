@@ -870,6 +870,16 @@ impl Machine {
         self
     }
 
+    /// From its next start on the engine of this repository has `instead` at the one place where `file` says `place`. Its
+    /// files stay as they are.
+    pub fn changes_engine(&self, file: &str, place: &str, instead: &str) {
+        assert_eq!(self.source, "repository", "a packaged engine is what it was built from");
+        let sources = repo().canonicalize().unwrap();
+        let given = json!([sources.join(TREE_ENGINE), sources.join(file), place, instead]);
+        let entry = format!("const [engine, file, place, instead] = {given}\n{CHANGED_ENGINE}");
+        write(&self.install.entry, entry.as_bytes());
+    }
+
     /// The Production host as the application starts it, with the activator it starts engines with. No
     /// window is open yet, and no project chosen.
     pub fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
@@ -1117,6 +1127,24 @@ pub fn processes_with(text: &str) -> Vec<String> {
     listed.lines().filter(|line| line.contains(text)).map(str::to_owned).collect()
 }
 
+/// What runs the engine of this repository from its sources.
+const TREE_ENGINE: &str = "codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/tree-engine.ts";
+
+/// Runs `engine`, which reads `file` with `instead` at its one `place`.
+const CHANGED_ENGINE: &str = r#"
+Bun.plugin({
+  name: "changed-engine",
+  setup(build) {
+    build.onLoad({ filter: new RegExp(`^${RegExp.escape(file)}$`) }, async () => {
+      const parts = (await Bun.file(file).text()).split(place)
+      if (parts.length !== 2) throw new Error(`${file} says ${place} ${parts.length - 1} times`)
+      return { contents: parts.join(instead), loader: "ts" }
+    })
+  },
+})
+await import(engine)
+"#;
+
 /// The engine of this repository, started from its sources by `bun`. Its files are put into `app`.
 fn from_sources(app: &Path) -> EngineInstall {
     let sources = repo().canonicalize().unwrap();
@@ -1124,8 +1152,7 @@ fn from_sources(app: &Path) -> EngineInstall {
         write(&app.join(file), content.as_bytes());
         app.join(file)
     };
-    let engine = sources.join("codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/tree-engine.ts");
-    let entry = place("engine.ts", format!("import {}\n", json!(engine)));
+    let entry = place("engine.ts", format!("import {}\n", json!(sources.join(TREE_ENGINE))));
     let ext = sources.join("packages/ext/src/plugin.ts");
     place("ext/server.js", format!("export {{ default }} from {}\n", json!(ext)));
     let path = std::env::var_os("PATH").unwrap_or_default();

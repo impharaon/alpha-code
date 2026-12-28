@@ -2097,9 +2097,25 @@ fn doubt_86_unsettled_paid_run_survives_105_later_runs_and_lookback_window_and_d
             state.jobs.insert(jid, json!("completed"));
         }
     }
+    let delivered_once = vec![("art_1", "delivered_once.md", REPORT)];
+    world.platform.state().schedules.files.insert(String::from("job_1"), delivered_once);
     for _ in 0..8 {
         pass(&world, &mut rt, DAY + 61_000);
     }
+    // What was delivered stays so, although the cloud names it again for as long as J0 waits.
+    let third_drive = base.join("third-drive");
+    std::fs::create_dir_all(&third_drive).unwrap();
+    set_project(&mut rt, &third_drive);
+    for _ in 0..3 {
+        pass(&world, &mut rt, 61_000);
+    }
+    let delivered_to =
+        |drive: &std::path::Path| drive.join(".codepuppy/runs/job_1/artifacts/delivered_once.md").exists();
+    assert_eq!(
+        (delivered_to(&online_drive), delivered_to(&third_drive)),
+        (true, false),
+        "a job that was delivered is delivered again, to the project of now"
+    );
 
     let j0_kept = written(&world)["cloudRuns"]
         .as_array()

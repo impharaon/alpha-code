@@ -1139,7 +1139,8 @@ fn unsettled_paid_runs_survive_history_pruning_and_first_list_failure() {
         (false, true, false, 0),
     );
 
-    // Item 86: 105 later settled runs evict oldest settled runs down to 100 while preserving `job_unsettled_0`.
+    // Item 86: 105 later runs settle. As long as the cloud is asked from `job_unsettled_0` on, it names all of them
+    // again, so none is let go of: it would be delivered as a new one.
     let mut batch = vec![waiting];
     for idx in 1..=105_i64 {
         batch.push(run(&format!("job_settled_{idx}"), START + idx, CloudJobState::Completed));
@@ -1149,12 +1150,11 @@ fn unsettled_paid_runs_survive_history_pruning_and_first_list_failure() {
     assert_eq!(
         (
             service.cloud_run(&CloudJobId::new("job_unsettled_0").unwrap()).is_some(),
-            service.cloud_run(&CloudJobId::new("job_settled_5").unwrap()).is_none(),
-            service.cloud_run(&CloudJobId::new("job_settled_6").unwrap()).is_some(),
+            service.cloud_run(&CloudJobId::new("job_settled_1").unwrap()).is_some(),
             service.cloud_history(&id).count(),
             service.cloud_runs_since(&acct, later),
         ),
-        (true, true, true, crate::runner::MAX_HISTORY_PER_AUTOMATION + 1, at(START)),
+        (true, true, 106, at(START)),
     );
 
     // Once listed (`files_listed = true`) with 1 pending file, a later 404 settles the run with `missing = 1`.
@@ -1165,6 +1165,17 @@ fn unsettled_paid_runs_survive_history_pruning_and_first_list_failure() {
         .with_saved_files(1, Vec::new(), 0, true, true)
         .with_file_list_failure(true);
     assert_eq!((listed_then_gone.is_settled(), listed_then_gone.missing), (true, 1));
+    // With it settled the cloud is asked from the last one on, and the oldest go down to what a history holds.
+    service.record_cloud_runs(vec![listed_then_gone], &harness.ctx()).unwrap();
+    assert_eq!(
+        (
+            service.cloud_run(&CloudJobId::new("job_settled_5").unwrap()).is_none(),
+            service.cloud_run(&CloudJobId::new("job_settled_6").unwrap()).is_some(),
+            service.cloud_history(&id).count(),
+            service.cloud_runs_since(&acct, later),
+        ),
+        (true, true, crate::runner::MAX_HISTORY_PER_AUTOMATION, at(START + 105)),
+    );
 }
 
 /// The change that `press` waits for, taken on for `of` and in line.

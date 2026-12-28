@@ -1,7 +1,7 @@
 //! Tasks the cloud starts by itself: it keeps their schedule, and what it ran while this computer was off is
 //! read later. Here they are never due.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     AccountId, ArtifactId, AutomationId, CanonicalDirectory, CloudJobId, CloudScheduleId, PreviewResourceRef, RequestId,
@@ -1780,7 +1780,7 @@ impl AutomationService {
             return Ok(());
         }
         self.document.cloud_runs.sort_by_key(|run| run.at);
-        self.prune_cloud_runs();
+        self.prune_cloud_runs(ctx.clock.now_utc());
         self.persist(ctx)
     }
 
@@ -1812,13 +1812,25 @@ impl AutomationService {
         self.persist(ctx)
     }
 
-    fn prune_cloud_runs(&mut self) {
+    /// Lets go of the oldest runs of each task that are done with. One the cloud would name again as it is asked the
+    /// next time stays: without its record it would be a new one, and what it made would be delivered once more.
+    fn prune_cloud_runs(&mut self, now: UtcTimestamp) {
+        let accounts: BTreeSet<_> = self.document.cloud_runs.iter().map(|run| run.owner.account.clone()).collect();
+        let since: BTreeMap<_, _> = accounts
+            .into_iter()
+            .map(|account| {
+                let since = self.cloud_runs_since(&account, now);
+                (account, since)
+            })
+            .collect();
+        let is_done =
+            |run: &CloudRun| run.is_settled() && since.get(&run.owner.account).is_none_or(|since| run.at < *since);
         let ids: Vec<_> = self.document.tasks.iter().map(|entry| entry.task.id.clone()).collect();
         for id in ids {
             let settled = self.cloud_history(&id).filter(|run| run.is_settled()).count();
             let mut excess = settled.saturating_sub(MAX_HISTORY_PER_AUTOMATION);
             self.document.cloud_runs.retain(|run| {
-                let goes = excess > 0 && run.automation == id && run.is_settled();
+                let goes = excess > 0 && run.automation == id && is_done(run);
                 excess -= usize::from(goes);
                 !goes
             });

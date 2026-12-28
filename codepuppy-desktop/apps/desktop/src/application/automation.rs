@@ -570,8 +570,10 @@ impl HostCore {
                 !engine.is_outdated_at_work(demand)
             })
         };
+        let is_unread = self.is_sign_in_unreadable();
         let facts = StartFacts {
-            account_known: self.start.account_known(),
+            // Whoever could not be read just now may be there in a moment.
+            account_known: self.start.account_known() && !(is_unread && self.start.sign_in.may_sign_in_soon()),
             account: self.account.signed_in(),
             balance_known: self.account.service().is_none_or(|s| account_binding::facts(&s.snapshot()).verified),
             models_known: self.models.is_known(),
@@ -580,7 +582,7 @@ impl HostCore {
             engine_takes_runs,
             ..StartFacts::default()
         };
-        self.automation.view.sync_context(self.account.epoch(), self.account.is_sign_in_unreadable(), facts);
+        self.automation.view.sync_context(self.account.epoch(), is_unread, facts);
     }
 
     fn sync_automation_context(&self) {
@@ -782,7 +784,7 @@ impl HostCore {
     /// Queues the restore of the stored sign-in, which a start without a window leaves alone until
     /// something needs it. Returns whether it did.
     pub(super) fn look_who_is_signed_in(&mut self) -> bool {
-        self.start.account_is_due() && self.restore_account().is_ok()
+        self.start.sign_in.is_due(self.kernel.clock.monotonic()) && self.restore_account().is_ok()
     }
 
     /// Asks the cloud about the jobs unfinished runs wait for, away from the frame, so a run ends when

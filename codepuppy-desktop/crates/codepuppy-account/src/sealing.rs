@@ -7,6 +7,9 @@
 pub enum SealError {
     #[error("no operating-system key store is available")]
     Unavailable,
+    /// What asks it did not even start: nobody was asked to unlock anything, and the next try may do better.
+    #[error("the operating-system key store was not asked")]
+    NotAsked,
     #[error("the sealed bytes could not be opened")]
     Unreadable,
 }
@@ -17,14 +20,14 @@ pub trait CredentialSealer: Send + Sync {
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError>;
 
     /// Opens every sealed payload in `sealed` in a single pass so key-store backed sealers read
-    /// their master key at most once. Returns `Err(SealError::Unavailable)` when the key store
-    /// itself cannot be reached.
+    /// their master key at most once. Returns an error of its own when the key store itself cannot
+    /// be reached.
     fn open_many(&self, sealed: &[Vec<u8>]) -> Result<Vec<Result<Vec<u8>, SealError>>, SealError> {
         let mut opened = Vec::with_capacity(sealed.len());
         for bytes in sealed {
             match self.open(bytes) {
                 Ok(plain) => opened.push(Ok(plain)),
-                Err(SealError::Unavailable) => return Err(SealError::Unavailable),
+                Err(error @ (SealError::Unavailable | SealError::NotAsked)) => return Err(error),
                 Err(SealError::Unreadable) => opened.push(Err(SealError::Unreadable)),
             }
         }

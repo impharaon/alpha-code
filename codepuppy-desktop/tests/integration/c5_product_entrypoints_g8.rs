@@ -1206,6 +1206,41 @@ fn hourly(world: &World, id: &str, prompt: &str) -> AutomationTask {
     }
 }
 
+/// AC-06, AC-13: the disk does not give the stored sign-in back just as the system starts the application for a task
+/// that is due. The task waits for the next look at it: nobody signed out, and without the account there is no model to
+/// run it on.
+#[test]
+fn a_task_that_is_due_waits_for_a_sign_in_that_could_not_be_read_at_once() {
+    let world = World::new("g8-automation-unread");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_r");
+    host.upsert_automation(hourly(&world, "brief", "写一份晨报")).unwrap();
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let stored = world.root.compose().layout.path(LayoutKey::Auth).to_path_buf();
+    // Something else stands in its place, which nobody can read either.
+    let aside = stored.with_extension("aside");
+    std::fs::rename(&stored, &aside).unwrap();
+    std::fs::create_dir(&stored).unwrap();
+    world.clock.advance_millis(3_600_000);
+    let host = world.start();
+    let plan = BackgroundPlan { id: String::from("automations"), revision: 1 };
+    let (sent, is_given_back) = (|| world.engine.prompts_of("写一份晨报"), AtomicBool::new(false));
+    let goes_on = || {
+        if host.unreadable_credentials() == [LayoutKey::Auth] && !is_given_back.swap(true, SeqCst) {
+            std::fs::remove_dir(&stored).unwrap();
+            std::fs::rename(&aside, &stored).unwrap();
+            world.clock.advance_millis(5_000);
+        }
+        sent() > 0 || runs_of(&host).iter().any(|run| run.phase.is_terminal())
+    };
+    assert_eq!(host.run_background_schedule(&plan, goes_on), BackgroundResume::Resumed);
+    let phases: Vec<RunPhase> = runs_of(&host).into_iter().map(|run| run.phase).collect();
+    assert_eq!((account_of(&host).as_deref(), sent()), (Some("acct_r"), 1), "{phases:?}");
+}
+
 /// AC-06, AC-11: a task that is due runs without a window, once however often the system wakes the
 /// application; one started from a window goes on when the window closes; one whose start got no
 /// answer is found again after a restart; and its report and cloud task are looked at without

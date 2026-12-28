@@ -4171,6 +4171,8 @@ mod tests {
             page.host.shutdown(LONG);
             drop(page);
             allow("600");
+            let in_state = |script: &str| run_tool("/bin/sh", &["-c", script], &data.0.join("root/state"));
+            in_state("mkdir ../../aside && cp unsaved-files* ../../aside");
 
             for again in ["the next run", "the run after that"] {
                 let mut page = start();
@@ -4178,6 +4180,18 @@ mod tests {
                 assert_eq!(found, ["one mine", "b mine"], "{again}, read again before: {is_open_again}, {order:?}");
                 page.host.shutdown(LONG);
             }
+            // As if the next run had ended before it had removed what it made one document of. What is given up then is
+            // in no other one.
+            in_state("for file in ../../aside/*; do [ -e \"${file##*/}\" ] || cp \"$file\" .; done");
+            let mut page = start();
+            assert_eq!(typed(&mut page, "b.txt").as_deref(), Some("b mine"));
+            page.press("workspace/file-discard");
+            page.host.shutdown(LONG);
+            drop(page);
+            let mut page = start();
+            let found = ["a.txt", "b.txt"].map(|path| typed(&mut page, path).unwrap_or_default());
+            assert_eq!(found, ["one mine", ""], "given up once, read again before: {is_open_again}, {order:?}");
+            page.host.shutdown(LONG);
             assert_eq!((folder.read("a.txt").as_str(), folder.read("b.txt").as_str()), ("one\n", "b\n"));
         }
     }

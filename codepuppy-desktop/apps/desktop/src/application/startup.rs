@@ -22,7 +22,7 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
 use codepuppy_platform::system::scheduled_wake::wake_launch;
-use codepuppy_storage::CredentialFileStore;
+use codepuppy_storage::CredentialLook;
 
 use super::*;
 use crate::bootstrap::LaterLaunch;
@@ -82,8 +82,8 @@ pub(super) struct StagedStart {
     layout_due: bool,
     schedule_due: bool,
     extensions_due: bool,
-    /// Where the stored sign-in is read from, until it is.
-    account_due: Option<CredentialFileStore>,
+    /// The looks at the stored sign-in: the first one restores it, a later one what could not be read by then.
+    pub(super) sign_in: CredentialLook,
     /// The sign-in is restored; the cloud runs are read under its epoch.
     account_known: bool,
     cloud_due: bool,
@@ -96,7 +96,7 @@ pub(super) struct StagedStart {
 }
 
 impl StagedStart {
-    pub(super) fn new(order: StartOrder, credentials: CredentialFileStore) -> Self {
+    pub(super) fn new(order: StartOrder, sign_in: CredentialLook) -> Self {
         let staged = order == StartOrder::AfterFirstFrame;
         Self {
             order,
@@ -104,7 +104,7 @@ impl StagedStart {
             layout_due: staged,
             schedule_due: staged,
             extensions_due: staged,
-            account_due: staged.then_some(credentials),
+            sign_in,
             account_known: !staged,
             cloud_due: staged,
             warm_up: if staged { WarmUp::Due } else { WarmUp::Over },
@@ -130,25 +130,12 @@ impl StagedStart {
             || self.schedule_due
             || self.extensions_due
             || self.kept_due
-            || self.account_due.is_some()
+            || !self.account_known && !self.sign_in.is_under_way()
     }
 
     /// Whether it was read who is signed in.
     pub(super) const fn account_known(&self) -> bool {
         self.account_known
-    }
-
-    /// Whether that is still to be read, and no job was asked to yet.
-    pub(super) const fn account_is_due(&self) -> bool {
-        self.account_due.is_some()
-    }
-
-    pub(super) const fn take_account(&mut self) -> Option<CredentialFileStore> {
-        self.account_due.take()
-    }
-
-    pub(super) fn account_due(&mut self, credentials: CredentialFileStore) {
-        self.account_due = Some(credentials);
     }
 
     pub(super) const fn account_restored(&mut self) {
@@ -303,10 +290,10 @@ impl HostCore {
             self.restore_kept().ok();
             self.restore_models().ok();
             self.restore_layout().ok();
-            self.restore_account().ok();
             self.restore_schedule().ok();
             self.restore_extensions().ok();
         }
+        self.restore_account().ok();
         self.restore_cloud();
         self.start_warm_up();
     }

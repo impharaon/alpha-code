@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::test_support::{Counting, Root, root};
+use crate::test_support::{Counting, Root, next_list_breaks_off, root};
 
 /// 2026-12-24 04:05:06 UTC.
 const AT: i64 = 1_798_085_106_000;
@@ -100,7 +100,7 @@ fn a_copy_of_a_database_in_use_is_whole_and_the_newest_ones_stay() {
     let copies = names(database.backups());
     assert_eq!(copies.len(), KEEP);
     assert!(copies.iter().all(|name| name.len() == "opencode-backup-20261224-040506-7.db".len()), "{copies:?}");
-    assert_eq!(sessions(&database.newest_backup().unwrap()).len(), 8);
+    assert_eq!(sessions(&database.newest_backup().unwrap().unwrap()).len(), 8);
 }
 
 /// The clock was set back after the last copies, or the computer is in another time zone now.
@@ -118,12 +118,39 @@ fn a_new_copy_stays_and_is_the_newest_whatever_the_clock_says() {
         let copy = back_up(said, 600);
         assert!(copy.exists(), "it was the one that had to go");
         assert_eq!(sessions(&copy).last().unwrap(), said);
-        assert_eq!(database.newest_backup(), Some(copy));
+        assert_eq!(database.newest_backup(), Ok(Some(copy)));
         assert_eq!(names(database.backups()).len(), KEEP);
     }
     assert_eq!(earlier.iter().map(|copy| copy.exists()).collect::<Vec<_>>(), [false, false, true, true, true]);
     database.restore_newest(at(700)).unwrap();
     assert_eq!(sessions(&database.database).last().unwrap(), "ses_newer");
+}
+
+/// What a list of the copies does not name may be the newest one. By such a list a new copy would be called the first
+/// one of all and go as the oldest, and an older one would be put back as the newest.
+#[test]
+fn copies_that_were_not_all_told_are_neither_counted_removed_nor_put_back() {
+    for told in 0..KEEP {
+        let (_root, database, _) = chats("chats-half-a-list", &["1"]);
+        let engine = Connection::open(&database.database).unwrap();
+        let back_up = |said: &str, seconds: i64| {
+            engine.execute("INSERT INTO session VALUES (?1)", [said]).unwrap();
+            database.back_up(at(seconds))
+        };
+        let copies: Vec<_> =
+            (0..KEEP).map(|made| back_up(&format!("ses_{made}"), 1200 + made as i64 * 600).unwrap()).collect();
+        let half = Err(ChatsError::Storage(StorageFailure::Other));
+        // The clock was set back since.
+        next_list_breaks_off(told);
+        assert_eq!(back_up("ses_new", 600), half, "{told}");
+        assert!(copies.iter().all(|copy| copy.exists()), "{told}");
+        next_list_breaks_off(told);
+        assert_eq!(database.restore_newest(at(700)), half, "{told}");
+        assert_eq!(sessions(&database.database).last().unwrap(), "ses_new", "{told}");
+        let copy = back_up("ses_newer", 600).unwrap();
+        assert_eq!((database.newest_backup(), names(database.backups()).len()), (Ok(Some(copy)), KEEP), "{told}");
+        assert!(!copies[0].exists() && copies[1].exists(), "{told}");
+    }
 }
 
 #[test]

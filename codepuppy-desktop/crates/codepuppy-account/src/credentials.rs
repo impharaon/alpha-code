@@ -335,108 +335,204 @@ pub struct ServiceAt {
     pub address: String,
 }
 
+/// A key as its table has it. A store that cannot read all its tables has more than one of them, and of two keys of one
+/// service the one that was changed later is right, whichever table is read first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldKey {
+    /// `None` for one that was removed while some table was unread: it may be in there.
+    pub key: Option<Redacted<String>>,
+    /// The number of the table it was changed for; `None` for one that was changed for the table it is in now.
+    pub of: Option<u32>,
+}
+
+impl HeldKey {
+    /// The trimmed key, as it is changed now; an empty one is refused.
+    fn new(api_key: &Redacted<String>) -> Result<Self, CredentialError> {
+        let trimmed = api_key.expose_secret().trim();
+        if trimmed.is_empty() {
+            return Err(CredentialError::EmptyProviderKey);
+        }
+        Ok(Self { key: Some(Redacted::new(trimmed.to_owned())), of: None })
+    }
+
+    fn is_later_than(&self, other: &Self) -> bool {
+        other.of.is_some_and(|other| self.of.is_none_or(|of| of > other))
+    }
+}
+
 /// A service key staged before its endpoint entry is written to the custom-providers document.
 /// Invisible to active credential queries until committed by its operation or reconciled on restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedServiceKey {
     pub service: ServiceAt,
     pub fingerprint: Sha256Digest,
-    pub api_key: Redacted<String>,
+    pub held: HeldKey,
 }
 
 /// Bring-your-own keys. Only whom they are for leaves this table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ByokKeyTable {
     /// Of the providers the application knows, with their addresses.
-    providers: BTreeMap<ProviderId, Redacted<String>>,
+    providers: BTreeMap<ProviderId, HeldKey>,
     /// Of the services the user added and committed across both stores.
-    services: BTreeMap<ServiceAt, Redacted<String>>,
-    /// Staged service keys awaiting endpoint-document commit, keyed by operation id.
+    services: BTreeMap<ServiceAt, HeldKey>,
+    /// Staged service keys awaiting endpoint-document commit, keyed by operation id. Those of an earlier run have
+    /// numbers no operation of this one gets.
     staged: BTreeMap<u64, StagedServiceKey>,
-    /// Where the store has more keys, which it could not read. This table says nothing of those.
+    /// Which tables of the store could not be read. This one says nothing of those.
     unread: Unread,
 }
 
-/// The trimmed key; an empty one is refused.
-fn provider_key(api_key: &Redacted<String>) -> Result<Redacted<String>, CredentialError> {
-    let trimmed = api_key.expose_secret().trim();
-    if trimmed.is_empty() { Err(CredentialError::EmptyProviderKey) } else { Ok(Redacted::new(trimmed.to_owned())) }
+/// The keys of `held` that are there.
+fn there<Of>(held: &BTreeMap<Of, HeldKey>) -> impl Iterator<Item = (&Of, &Redacted<String>)> {
+    held.iter().filter_map(|(of, held)| Some((of, held.key.as_ref()?)))
+}
+
+/// Has `held` say that the key of `of` is gone, for as long as something is `unread`. Returns whether it was there.
+fn forget<Of: Clone + Ord>(held: &mut BTreeMap<Of, HeldKey>, of: &Of, unread: &Unread) -> bool {
+    let was = held.remove(of);
+    if !unread.is_none() {
+        held.insert(of.clone(), HeldKey::default());
+    }
+    was.is_some_and(|was| was.key.is_some())
+}
+
+/// Takes `other` into `held`: what was changed later is right.
+fn take_later<Of: Ord>(held: &mut BTreeMap<Of, HeldKey>, other: BTreeMap<Of, HeldKey>) {
+    for (of, other) in other {
+        if held.get(&of).is_none_or(|held| other.is_later_than(held)) {
+            held.insert(of, other);
+        }
+    }
 }
 
 impl ByokKeyTable {
+    /// A table read back from storage, as [`Self::held_providers`], [`Self::held_services`] and
+    /// [`Self::staged_services`] named what is in it. No key of it is empty.
+    pub fn from_stored(
+        providers: BTreeMap<ProviderId, HeldKey>,
+        services: BTreeMap<ServiceAt, HeldKey>,
+        staged: Vec<StagedServiceKey>,
+    ) -> Result<Self, CredentialError> {
+        let held = providers.values().chain(services.values()).chain(staged.iter().map(|staged| &staged.held));
+        held.filter_map(|held| held.key.as_ref()).try_for_each(|key| HeldKey::new(key).map(drop))?;
+        let mut table = Self { providers, services, ..Self::default() };
+        staged.into_iter().for_each(|staged| table.stage_of_an_earlier_run(staged));
+        Ok(table)
+    }
+
+    /// The keys of a store that has these `tables`, each with its number, and could not read what is `unread`.
+    pub fn of_store(tables: Vec<(u32, Self)>, unread: Unread) -> Self {
+        let mut all = Self::default();
+        for (number, mut table) in tables {
+            table.held_mut().for_each(|held| held.of = held.of.or(Some(number)));
+            all.takes(table);
+        }
+        Self { unread, ..all }
+    }
+
+    /// This table as it is stored: what counts of it, and as long as another one is unread since when.
+    #[must_use]
+    pub fn as_stored(&self) -> Self {
+        let mut stored = self.clone();
+        stored.staged.retain(|_, staged| !self.is_outdated(staged));
+        if self.unread.is_none() {
+            stored.providers.retain(|_, held| held.key.is_some());
+            stored.services.retain(|_, held| held.key.is_some());
+            stored.held_mut().for_each(|held| held.of = None);
+        }
+        stored
+    }
+
+    fn held_mut(&mut self) -> impl Iterator<Item = &mut HeldKey> {
+        let held = self.providers.values_mut().chain(self.services.values_mut());
+        held.chain(self.staged.values_mut().map(|staged| &mut staged.held))
+    }
+
+    /// Takes in what the store has now. What this run changed is later than all of it.
+    pub fn takes(&mut self, stored: Self) {
+        take_later(&mut self.providers, stored.providers);
+        take_later(&mut self.services, stored.services);
+        stored.staged.into_values().for_each(|staged| self.stage_of_an_earlier_run(staged));
+        self.unread = stored.unread;
+    }
+
     /// Stores the trimmed key; an empty key is refused.
     pub fn set(&mut self, provider: ProviderId, api_key: Redacted<String>) -> Result<(), CredentialError> {
-        self.providers.insert(provider, provider_key(&api_key)?);
+        self.providers.insert(provider, HeldKey::new(&api_key)?);
         Ok(())
     }
 
     pub fn remove(&mut self, provider: &ProviderId) -> bool {
-        self.providers.remove(provider).is_some()
+        forget(&mut self.providers, provider, &self.unread)
     }
 
     pub fn key(&self, provider: &ProviderId) -> Option<&Redacted<String>> {
-        self.providers.get(provider)
+        self.providers.get(provider)?.key.as_ref()
     }
 
     pub fn configured_providers(&self) -> Vec<ProviderId> {
-        self.providers.keys().cloned().collect()
+        there(&self.providers).map(|(provider, _)| provider.clone()).collect()
     }
 
     /// Stores the key of a service the user added, on the terms of [`Self::set`].
     pub fn set_service(&mut self, service: ServiceAt, api_key: Redacted<String>) -> Result<(), CredentialError> {
-        self.services.insert(service, provider_key(&api_key)?);
+        self.services.insert(service, HeldKey::new(&api_key)?);
         Ok(())
     }
 
     /// The key that was given for `service` at its address.
     pub fn service_key(&self, service: &ServiceAt) -> Option<&Redacted<String>> {
-        self.services.get(service)
+        self.services.get(service)?.key.as_ref()
     }
 
     /// The keys of the services the user added.
     pub fn services(&self) -> impl Iterator<Item = (&ServiceAt, &Redacted<String>)> {
-        self.services.iter()
+        there(&self.services)
+    }
+
+    /// Forgets the keys of the services of which `is_gone` says so.
+    fn forget_services(&mut self, is_gone: impl Fn(&ServiceAt) -> bool) {
+        let gone: Vec<ServiceAt> = self.services().map(|(at, _)| at).filter(|at| is_gone(at)).cloned().collect();
+        for service in &gone {
+            forget(&mut self.services, service, &self.unread);
+        }
     }
 
     /// Forgets the keys of all services but those of `kept`.
     pub fn keep_services(&mut self, kept: &BTreeSet<ServiceAt>) {
-        self.services.retain(|service, _| kept.contains(service));
+        self.forget_services(|service| !kept.contains(service));
     }
 
     /// Puts `before` back where `service` still has `stored`.
     pub fn undo_service(&mut self, service: ServiceAt, stored: &Redacted<String>, before: Option<Redacted<String>>) {
-        if self.services.get(&service) == Some(stored) {
+        if self.service_key(&service) == Some(stored) {
             match before {
-                Some(before) => drop(self.services.insert(service, before)),
+                Some(before) => drop(self.services.insert(service, HeldKey { key: Some(before), of: None })),
                 None => drop(self.services.remove(&service)),
             }
         }
     }
 
-    /// The same keys, of a store that could not read what is `unread`.
-    #[must_use]
-    pub const fn with_unread(mut self, unread: Unread) -> Self {
-        self.unread = unread;
-        self
+    /// Which tables hold keys that are not in this one, because nobody could read them. Whoever writes this one leaves
+    /// them where they are.
+    pub const fn unread(&self) -> &Unread {
+        &self.unread
     }
 
-    /// Where keys are stored that are not in this table, because nobody could read them. Whoever writes the table
-    /// leaves them there.
-    pub const fn unread(&self) -> Unread {
-        self.unread
+    /// What it says of the keys of the providers, for the store.
+    pub fn held_providers(&self) -> impl Iterator<Item = (&ProviderId, &HeldKey)> {
+        self.providers.iter()
     }
 
-    /// Takes the keys of `older` this table has none for, and what `older` says is unread: it was read later.
-    pub fn takes_beneath(&mut self, mut older: Self) {
-        older.providers.append(&mut self.providers);
-        older.services.append(&mut self.services);
-        older.staged.append(&mut self.staged);
-        *self = older;
+    /// What it says of the keys of the services, for the store.
+    pub fn held_services(&self) -> impl Iterator<Item = (&ServiceAt, &HeldKey)> {
+        self.services.iter()
     }
 
     /// Whether the active (committed) provider and service credentials equal `other`'s.
     pub fn active_eq(&self, other: &Self) -> bool {
-        self.providers == other.providers && self.services == other.services
+        there(&self.providers).eq(there(&other.providers)) && self.services().eq(other.services())
     }
 
     pub fn has_staged(&self) -> bool {
@@ -447,6 +543,22 @@ impl ByokKeyTable {
         self.staged.iter().map(|(op, entry)| (*op, entry))
     }
 
+    /// Whether the key of that service was changed since it was staged.
+    fn is_outdated(&self, staged: &StagedServiceKey) -> bool {
+        self.services.get(&staged.service).is_some_and(|held| held.is_later_than(&staged.held))
+    }
+
+    /// Stages what is staged in the store and nobody settled.
+    fn stage_of_an_earlier_run(&mut self, staged: StagedServiceKey) {
+        let is_same = |one: &StagedServiceKey| {
+            (&one.service, one.fingerprint, &one.held.key) == (&staged.service, staged.fingerprint, &staged.held.key)
+        };
+        if !self.staged.values().any(is_same) {
+            let free = (0..=u64::MAX).rev().find(|op| !self.staged.contains_key(op));
+            free.map(|op| self.staged.insert(op, staged));
+        }
+    }
+
     /// Stages `api_key` for `(service, fingerprint)` under operation `op` without publishing it to active `services`.
     pub fn stage_service(
         &mut self,
@@ -455,8 +567,8 @@ impl ByokKeyTable {
         fingerprint: Sha256Digest,
         api_key: Redacted<String>,
     ) -> Result<(), CredentialError> {
-        let api_key = provider_key(&api_key)?;
-        self.staged.insert(op, StagedServiceKey { service, fingerprint, api_key });
+        let held = HeldKey::new(&api_key)?;
+        self.staged.insert(op, StagedServiceKey { service, fingerprint, held });
         Ok(())
     }
 
@@ -465,8 +577,9 @@ impl ByokKeyTable {
         if from == &to {
             return false;
         }
-        let Some(api_key) = self.services.get(from).cloned() else { return false };
-        self.staged.insert(op, StagedServiceKey { service: to, fingerprint, api_key });
+        let Some(key) = self.service_key(from).cloned() else { return false };
+        let held = HeldKey { key: Some(key), of: None };
+        self.staged.insert(op, StagedServiceKey { service: to, fingerprint, held });
         true
     }
 
@@ -474,9 +587,9 @@ impl ByokKeyTable {
     pub fn commit_staged_service(&mut self, op: u64, replaced: Option<&ServiceAt>) -> bool {
         let Some(staged) = self.staged.remove(&op) else { return false };
         if let Some(old) = replaced.filter(|old| *old != &staged.service) {
-            self.services.remove(old);
+            forget(&mut self.services, old, &self.unread);
         }
-        self.services.insert(staged.service, staged.api_key);
+        self.services.insert(staged.service, staged.held);
         true
     }
 
@@ -487,12 +600,12 @@ impl ByokKeyTable {
 
     /// Reconciles staged and active service keys against the committed `(ServiceAt -> fingerprint)` map on disk.
     pub fn reconcile_services(&mut self, active: &BTreeMap<ServiceAt, Sha256Digest>) {
-        for (_, staged) in std::mem::take(&mut self.staged) {
-            if active.get(&staged.service) == Some(&staged.fingerprint) {
-                self.services.insert(staged.service, staged.api_key);
+        for staged in std::mem::take(&mut self.staged).into_values() {
+            if active.get(&staged.service) == Some(&staged.fingerprint) && !self.is_outdated(&staged) {
+                self.services.insert(staged.service, staged.held);
             }
         }
-        self.services.retain(|service, _| active.contains_key(service));
+        self.forget_services(|service| !active.contains_key(service));
     }
 }
 

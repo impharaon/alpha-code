@@ -114,6 +114,10 @@ fn without_a_key_store_or_entropy_nothing_is_sealed() {
     let unavailable = sealer(Arc::new(OsMasterKeyStore::unavailable()));
     assert_eq!(unavailable.seal(b"x"), Err(SealError::Unavailable));
     assert_eq!(unavailable.open(b"x"), Err(SealError::Unavailable));
+    // What asks it cannot be started: nobody was asked, and another try may do better.
+    let tool = std::env::temp_dir().join("cp-no-such-key-store");
+    let unasked = sealer(Arc::new(OsMasterKeyStore { backend: OsKeyBackend::MacKeychain { tool, keychain: None } }));
+    assert_eq!((unasked.seal(b"x"), unasked.open(b"x")), (Err(SealError::NotAsked), Err(SealError::NotAsked)));
     let no_entropy =
         PlatformCredentialSealer::new(Arc::new(InMemoryMasterKeyStore::new()), label(), Arc::new(BrokenSource));
     assert_eq!(no_entropy.seal(b"x"), Err(SealError::Unavailable));

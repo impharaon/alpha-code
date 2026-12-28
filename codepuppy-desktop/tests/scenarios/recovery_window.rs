@@ -182,7 +182,7 @@ fn each_trouble_says_what_the_released_client_says_and_offers_what_it_offers() {
 fn damaged_chats_come_back_from_the_newest_copy_and_the_application_opens() {
     let (root, chats) = root_with(&no_database(), true);
     assert_eq!(chats.standing(), ChatsStanding::Damaged);
-    let trouble = Trouble::of(chats.standing(), chats.newest_backup().is_some()).unwrap();
+    let trouble = Trouble::of(chats.standing(), chats.has_backup()).unwrap();
     let mut shown = Shown::of_chats(trouble, &chats);
     assert!(shown.shows(Message::RecoveryDamagedTitle) && shown.shows(Message::RecoveryDamagedBackup));
     let folder = root.chats();
@@ -193,6 +193,23 @@ fn damaged_chats_come_back_from_the_newest_copy_and_the_application_opens() {
     let kept = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path());
     let kept = kept.filter(|path| path.to_str().unwrap().contains("opencode.db.corrupt-")).collect::<Vec<_>>();
     assert_eq!(fs::read_to_string(&kept[0]).unwrap(), no_database(), "what was there is kept");
+}
+
+/// Whether there is a copy could not be told when the window opened. That is no "none": it is looked for as the user asks
+/// for it.
+#[test]
+fn a_copy_that_could_not_be_looked_for_is_offered_and_put_back() {
+    let (root, chats) = root_with(&no_database(), true);
+    let (backups, aside) = (root.0.join("state/backups"), root.0.join("state/aside"));
+    fs::rename(&backups, &aside).unwrap();
+    fs::write(&backups, "no folder for now").unwrap();
+    let mut shown = Shown::of_chats(Trouble::of(chats.standing(), chats.has_backup()).unwrap(), &chats);
+    assert_eq!(shown.offers(), [RecoveryAction::Restore, RecoveryAction::Continue, RecoveryAction::Quit]);
+    fs::remove_file(&backups).unwrap();
+    fs::rename(&aside, &backups).unwrap();
+    shown.press(RecoveryAction::Restore);
+    assert_eq!(*shown.opened.borrow(), 1);
+    assert_eq!(fs::read_to_string(root.chats().join("opencode.db")).unwrap(), "the copy");
 }
 
 /// What failed would fail again: it stays closed, and the other ways are open.

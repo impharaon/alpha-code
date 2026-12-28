@@ -29,6 +29,7 @@ use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::WalletOwner;
 use codepuppy_platform::web_surface::WebsiteSession;
+use codepuppy_storage::CredentialLook;
 use codepuppy_ui::Message;
 use feature_account::WebPage;
 
@@ -47,7 +48,6 @@ struct AccountHost {
     gateway: Arc<dyn AccountGateway>,
     secrets: Arc<dyn SecretSource>,
     process: codepuppy_account::ProcessEndpointOverrides,
-    unreadable: Vec<LayoutKey>,
 }
 
 /// The account scope (`LifecycleScope::Account`): the identity, the epoch every subscriber was last
@@ -78,7 +78,6 @@ pub(super) struct AccountStart {
     pub(super) tier: codepuppy_account::EnvironmentTier,
     pub(super) epoch: AccountEpoch,
     pub(super) restored: codepuppy_account::RestoredAccount,
-    pub(super) unreadable: Vec<LayoutKey>,
     pub(super) settings: Arc<DesktopSettings>,
     pub(super) process: codepuppy_account::ProcessEndpointOverrides,
     pub(super) link: Option<Arc<crate::composition::account_link::AccountLink>>,
@@ -107,7 +106,7 @@ impl AccountScope {
     /// The persisted identity is restored first: every other domain starts at the account epoch it settles
     /// on, so nothing is built for an account that is already gone.
     pub(super) fn start(parts: AccountStart) -> Self {
-        let AccountStart { restored, unreadable, settings, process, tier, link, gateway, secrets, .. } = parts;
+        let AccountStart { restored, settings, process, tier, link, gateway, secrets, .. } = parts;
         let mut published_epoch = parts.epoch;
         let mut published_account = None;
         let (credentials, clock) = (parts.credentials, parts.clock);
@@ -121,7 +120,7 @@ impl AccountScope {
                 let service = Arc::clone(&service);
                 link.bind(AccountFactsSource { service, settings, registry, tier, process: process.clone() });
             }
-            AccountHost { service, gateway, secrets, process, unreadable }
+            AccountHost { service, gateway, secrets, process }
         });
         Self {
             host,
@@ -184,12 +183,6 @@ impl AccountScope {
     /// Who is signed in.
     pub(super) fn signed_in(&self) -> Option<AccountId> {
         self.service().and_then(|service| service.snapshot().account.clone())
-    }
-
-    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
-    pub(super) fn is_sign_in_unreadable(&self) -> bool {
-        let is_unread = |account: &AccountHost| account.unreadable.contains(&LayoutKey::Auth);
-        self.host.as_ref().is_some_and(is_unread) && self.signed_in().is_none()
     }
 
     /// The region the next sign-in uses.
@@ -296,10 +289,15 @@ enum AccountChange {
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored { unreadable: Vec<LayoutKey> },
+    /// A look at what is stored, and whether it read what the one before could not.
+    Looked(Box<CredentialLook>, bool),
     Pending,
-    SignedOut { left: Option<SignInLeft> },
-    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
+    SignedOut {
+        left: Option<SignInLeft>,
+    },
+    SignedIn {
+        not_kept: Option<MutationFailure<StorageFailure>>,
+    },
 }
 
 impl HostCore {
@@ -322,9 +320,9 @@ impl HostCore {
                 self.look_up_registration();
             }
             AccountEffect::Lost => {
+                self.start.sign_in.not_begun();
                 self.start.account_restored();
                 self.publish_account();
-                self.look_up_registration();
             }
         }
         Ok(())
@@ -353,23 +351,30 @@ impl HostCore {
         }
     }
 
-    /// Queues the restore of the stored sign-in on the account lane, once.
+    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
+    pub(super) fn is_sign_in_unreadable(&self) -> bool {
+        self.start.sign_in.unreadable().contains(&LayoutKey::Auth) && !self.account.is_signed_in()
+    }
+
+    /// Queues the look at the stored sign-in that is due, on the account lane.
     pub(super) fn restore_account(&mut self) -> Result<(), TaskSubmitError> {
-        let Some(files) = self.start.take_account() else { return Ok(()) };
+        let now = self.kernel.clock.monotonic();
+        let Some(mut look) = self.start.sign_in.begins(now) else { return Ok(()) };
         let Some(service) = self.account.host.as_ref().map(|account| Arc::clone(&account.service)) else {
             self.start.account_restored();
             self.look_up_registration();
             return Ok(());
         };
-        self.note_restore("stored-sign-in");
-        let source = files.clone();
+        if !self.start.account_known() {
+            self.note_restore("stored-sign-in");
+        }
         let queued = self.queue(AccountScope::change_job(None, move || {
-            let report = source.read_restored();
-            service.restore_signed_in(report.restored);
-            Ok(AccountDone::Restored { unreadable: report.unreadable })
+            let read = look.run(now);
+            let is_more = read.map(|restored| service.restore_signed_in(restored)).is_some();
+            Ok(AccountDone::Looked(Box::new(look), is_more))
         }));
         if queued.is_err() {
-            self.start.account_due(files);
+            self.start.sign_in.not_begun();
         }
         queued
     }
@@ -377,16 +382,21 @@ impl HostCore {
     /// Takes over how a change of the sign-in ended and tells every subscriber.
     fn account_ended(&mut self, ended: Result<AccountDone, HostError>) -> Result<Option<LinkOutcome>, HostError> {
         self.kernel.redraw();
-        let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
+        let Some(account) = &self.account.host else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
-        let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
+        let restored = matches!(ended, Ok(AccountDone::Looked(..)));
         let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
             Ok(AccountDone::Pending) => return Ok(None),
-            Ok(AccountDone::Restored { unreadable }) => {
-                account.unreadable = unreadable;
-                // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
-                self.account.wipe.mark_due();
+            Ok(AccountDone::Looked(look, is_more)) => {
+                self.start.sign_in = *look;
+                if !is_more {
+                    return Ok(None);
+                }
+                if !self.start.sign_in.unreadable().contains(&LayoutKey::Auth) {
+                    // Now it is known whose the wallet sessions of earlier runs are, if anybody's.
+                    self.account.wipe.mark_due();
+                }
                 None
             }
             Ok(AccountDone::SignedIn { not_kept: failure }) => {
@@ -609,7 +619,7 @@ impl DesktopHost {
 
     /// Credential files that existed at start but could not be read; left as they are.
     pub fn unreadable_credentials(&self) -> Vec<LayoutKey> {
-        self.core.borrow().account.host.as_ref().map(|account| account.unreadable.clone()).unwrap_or_default()
+        self.core.borrow().start.sign_in.unreadable().to_vec()
     }
 
     /// Re-publishes the account domain's state after an adapter changed it (a renewal settled,
@@ -2010,7 +2020,7 @@ mod tests {
             (
                 run2.host.account_snapshot().unwrap().auth_state,
                 run2.host.unreadable_credentials(),
-                run2.host.core.borrow().account.is_sign_in_unreadable(),
+                run2.host.core.borrow().is_sign_in_unreadable(),
                 has_auth_file(),
             ),
             (AuthState::SignedOut, Vec::<LayoutKey>::new(), false, false),

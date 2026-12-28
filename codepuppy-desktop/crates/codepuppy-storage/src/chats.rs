@@ -14,7 +14,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::Deserialize;
 
-use crate::io::{WriteHardening, classify};
+use crate::io::{WriteHardening, classify, names_in};
 
 /// How many copies stay in the backups folder.
 const KEEP: usize = 5;
@@ -178,10 +178,13 @@ impl ChatsDatabase {
 
     /// Copies it into the backups folder, under the time `at`, and returns the copy. Only the newest ones stay.
     pub fn back_up(&self, at: UtcTimestamp) -> Result<PathBuf, ChatsError> {
-        let count = self.copies()?.last().map_or(0, |(count, _)| *count).saturating_add(1);
+        // One whole list decides both: which number the new copy gets and which copies go.
+        let mut copies = self.copies()?;
+        let count = copies.last().map_or(0, |(count, _)| *count).saturating_add(1);
         let copy = self.backups_folder()?.join(format!("{PREFIX}{}-{count}{SUFFIX}", stamp(at)?));
         self.copy_to(&copy, true, || Ok(true))?;
-        for (_, old) in self.copies()?.iter().rev().skip(KEEP) {
+        copies.push((count, copy.clone()));
+        for (_, old) in copies.iter().rev().skip(KEEP) {
             remove(old)?;
         }
         self.hardening.sync_directory(&self.backups).map_err(|error| io_error(&error))?;
@@ -251,27 +254,22 @@ impl ChatsDatabase {
 
     /// The copies in the backups folder, the oldest first, each with [which it is](count_of).
     fn copies(&self) -> Result<Vec<(u64, PathBuf)>, ChatsError> {
-        let entries = match fs::read_dir(&self.backups) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            entries => entries.map_err(|error| io_error(&error))?,
-        };
-        let mut copies: Vec<_> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| Some((entry.file_name().to_str().and_then(count_of)?, entry.path())))
-            .collect();
+        let names = names_in(&self.backups)?;
+        let copies = names.iter().filter_map(|name| Some((name.to_str().and_then(count_of)?, self.backups.join(name))));
+        let mut copies: Vec<_> = copies.collect();
         copies.sort();
         Ok(copies)
     }
 
-    /// The copy [`Self::restore_newest`] puts back, if there is one.
-    pub fn newest_backup(&self) -> Option<PathBuf> {
-        self.copies().ok()?.pop().map(|(_, copy)| copy)
+    /// The copy [`Self::restore_newest`] puts back, if there is one. It fails when nobody can tell for now.
+    pub fn newest_backup(&self) -> Result<Option<PathBuf>, ChatsError> {
+        Ok(self.copies()?.pop().map(|(_, copy)| copy))
     }
 
     /// Puts the newest copy in the place of the database, which is kept beside it, and returns where. No engine
     /// may have it open. One that was interrupted can be done again.
     pub fn restore_newest(&self, at: UtcTimestamp) -> Result<PathBuf, ChatsError> {
-        let copy = self.newest_backup().ok_or(ChatsError::Nothing)?;
+        let copy = self.newest_backup()?.ok_or(ChatsError::Nothing)?;
         let kept = beside(&self.database, &format!(".corrupt-{}", stamp(at)?));
         // What stands in its log would be written into the copy, so it goes along.
         for side in std::iter::once("").chain(SIDES) {

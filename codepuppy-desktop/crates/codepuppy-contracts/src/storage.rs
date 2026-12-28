@@ -1,5 +1,7 @@
 //! Storage port data shared by domains and the storage adapter (design §4.7, R4).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 /// Result of a side-effect-free read: the file is absent, or these are its exact bytes.
@@ -19,30 +21,31 @@ impl std::fmt::Debug for RawReadOutcome {
     }
 }
 
-/// The places of a document that is always written whole in which something lies that could not be read. The first
-/// place is the file it has. What could not be read is never written over: what is known goes to a later place.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Unread(u32);
+/// Which files of a document could not be read. One that is always written whole may lie in several, each with a number,
+/// and one with a higher number was written later. What could not be read is never written over: what is known goes to a
+/// later one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unread(BTreeSet<u32>);
 
 impl Unread {
-    /// Every place there is: nothing was looked at yet.
-    pub const ALL: Self = Self(u32::MAX);
-
-    pub const fn is_none(self) -> bool {
-        self.0 == 0
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
     }
 
-    pub const fn has(self, place: u32) -> bool {
-        self.0 & 1 << place != 0
+    pub fn has(&self, number: u32) -> bool {
+        self.0.contains(&number)
     }
 
-    /// The same with `place`, which is one of [`Self::ALL`].
-    pub const fn with(self, place: u32) -> Self {
-        Self(self.0 | 1 << place)
+    /// The same with the file `number`.
+    #[must_use]
+    pub fn with(mut self, number: u32) -> Self {
+        self.0.insert(number);
+        self
     }
 
-    pub fn places(self) -> impl DoubleEndedIterator<Item = u32> {
-        (0..u32::BITS).filter(move |place| self.has(*place))
+    /// Their numbers, the lowest first.
+    pub fn numbers(&self) -> impl DoubleEndedIterator<Item = u32> {
+        self.0.iter().copied()
     }
 }
 

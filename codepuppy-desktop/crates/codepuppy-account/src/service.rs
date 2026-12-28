@@ -325,10 +325,10 @@ impl State {
         }
     }
 
-    /// Takes in what is `stored` beneath the keys that are known: some of it could not be read before.
+    /// Takes in what is `stored` now: some of it could not be read before.
     fn take_more_keys(&mut self, stored: ByokKeyTable) {
         let before = self.byok.clone();
-        self.byok.takes_beneath(stored);
+        self.byok.takes(stored);
         if !self.byok.active_eq(&before) {
             self.revision = self.revision.next();
         }
@@ -638,15 +638,18 @@ impl AccountService {
         self.state().environment_keys = environment;
     }
 
-    /// Restores what a previous run stored, once at a cold start. Only state this process has not
-    /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
-    /// A restored identity continues under the newer of its stored epoch and the current one.
+    /// Restores what a previous run stored, once it is read at a cold start: what could not be read then
+    /// is taken from a later look. Only state this process has not produced itself is taken: a sign-in,
+    /// key or discovery of this run is never overwritten. A restored identity continues under the newer
+    /// of its stored epoch and the current one, and after a look that others heard of under a later one.
     pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
         let RestoredAccount { auth, over_before, auth_is_over, pending_sign_in, byok, env_secrets, discovery } =
             restored;
         let mut state = self.state();
         if !state.auth_known && state.identity.is_none() && state.auth == AuthState::SignedOut {
-            let settles_auth = auth.is_some() || over_before.is_some() || auth_is_over;
+            // Whoever could not be read may still be there.
+            let is_read = auth.is_some() || auth_is_over;
+            let (before, told) = (state.epoch, state.restored_epoch);
             if let Some(over) = over_before {
                 // Whoever signs in from here on is none the note is about, should it stay.
                 state.epoch = state.epoch.max(over);
@@ -661,7 +664,7 @@ impl AccountService {
                     state.left = Some(SignInLeft::Noted);
                 }
                 Some(stored) => {
-                    state.epoch = state.epoch.max(stored.epoch);
+                    state.epoch = state.epoch.max(stored.epoch).max(told.map_or(stored.epoch, |told| told.next()));
                     state.identity = Some(stored.identity);
                     state.edition = stored.edition;
                     if let Some(edition) = stored.edition {
@@ -677,8 +680,8 @@ impl AccountService {
                 }
                 None => {}
             }
-            if settles_auth {
-                state.auth_known = true;
+            state.auth_known = is_read;
+            if is_read || state.epoch != before {
                 state.restored_epoch = Some(state.epoch);
             }
         }

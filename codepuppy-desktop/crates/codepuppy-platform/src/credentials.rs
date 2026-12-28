@@ -242,6 +242,14 @@ impl MasterKeyStore for OsMasterKeyStore {
     }
 }
 
+/// What a key store is that gave no answer: where its tool did not start, nobody was asked.
+fn unanswered(error: RunError) -> SealError {
+    match error {
+        RunError::Spawn(_) => SealError::NotAsked,
+        RunError::TimedOut | RunError::Wait(_) => SealError::Unavailable,
+    }
+}
+
 fn keychain_find(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
     let mut args = vec![
         OsString::from("find-generic-password"),
@@ -255,7 +263,7 @@ fn keychain_find(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel) ->
         args.push(keychain.as_os_str().to_os_string());
     }
     let output = run(ToolRun { program: tool, args, stdin: Vec::new(), timeout: KEY_STORE_TIMEOUT, stdout_cap: 4096 })
-        .map_err(|_| SealError::Unavailable)?;
+        .map_err(unanswered)?;
     if output.status.code() == Some(SECURITY_ITEM_NOT_FOUND) {
         return Ok(None);
     }
@@ -291,7 +299,7 @@ fn keychain_add(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel, key
         timeout: KEY_STORE_TIMEOUT,
         stdout_cap: 4096,
     })
-    .map_err(|_| SealError::Unavailable)?;
+    .map_err(unanswered)?;
     if output.status.success() { Ok(()) } else { Err(SealError::Unavailable) }
 }
 
@@ -326,9 +334,7 @@ fn dpapi_run(tool: &Path, protect: bool, input: &[u8]) -> Result<Vec<u8>, SealEr
         timeout: KEY_STORE_TIMEOUT,
         stdout_cap: 64 * 1024,
     })
-    .map_err(|error| match error {
-        RunError::Spawn(_) | RunError::TimedOut | RunError::Wait(_) => SealError::Unavailable,
-    })?;
+    .map_err(unanswered)?;
     if !output.status.success() {
         return Err(if protect { SealError::Unavailable } else { SealError::Unreadable });
     }

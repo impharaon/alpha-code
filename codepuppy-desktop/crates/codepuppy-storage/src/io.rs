@@ -1,5 +1,6 @@
 //! Side-effect-free reads and atomic durable writes (R4).
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,18 @@ pub fn read_raw(path: &Path) -> Result<RawReadOutcome, StorageFailure> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|error| classify(&error))?;
     Ok(RawReadOutcome::Bytes(bytes))
+}
+
+/// The names of all that is in `folder`; one that is not there has nothing in it. A list that broke off is none:
+/// whoever went by it would take what it does not name for gone.
+pub(crate) fn names_in(folder: &Path) -> Result<Vec<OsString>, StorageFailure> {
+    let entries = match fs::read_dir(folder) {
+        Err(_) if is_gone(folder) => return Ok(Vec::new()),
+        entries => entries.map_err(|error| classify(&error))?.map(|entry| entry.map(|entry| entry.file_name())),
+    };
+    #[cfg(test)]
+    let entries = crate::test_support::breaking_off(entries);
+    entries.collect::<io::Result<_>>().map_err(|error| classify(&error))
 }
 
 /// Whether nothing is at `path` for certain. A look that is refused does not say that, nor does a link on the way that

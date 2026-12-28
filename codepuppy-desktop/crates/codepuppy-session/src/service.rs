@@ -102,7 +102,7 @@ pub struct PreparedPrompt {
 impl PreparedPrompt {
     /// `read` says what is in its files where a message it repeats may have arrived: what is the same is not sent again.
     /// And what is in a clip that may be another one than its transcript is of. Returns that ([`PromptReceipt::files`]).
-    pub fn compares_files(
+    pub(crate) fn compares_files(
         &mut self,
         read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
     ) -> BTreeMap<String, FileVersion> {
@@ -112,6 +112,16 @@ impl PreparedPrompt {
         let files = if asked.is_empty() { asked } else { read(&asked) };
         self.confirmed.files_read(&mut self.submission.parts, &files);
         files
+    }
+
+    /// The last look at its files: what is `read` in them ([`Self::compares_files`]), and whether one of them `holds_back` the
+    /// message. That is asked last: of one that was written once more since nobody knows what was said in it.
+    pub fn looks_last(
+        &mut self,
+        read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
+        holds_back: impl FnOnce() -> Option<HeldBack>,
+    ) -> (BTreeMap<String, FileVersion>, Option<HeldBack>) {
+        (self.compares_files(read), holds_back())
     }
 
     /// The draft it was made from.

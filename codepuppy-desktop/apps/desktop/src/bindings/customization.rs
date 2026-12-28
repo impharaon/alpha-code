@@ -5,10 +5,11 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::session::NetLayer;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
 use codepuppy_extensions::catalog::CatalogSummary;
-use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
+use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
@@ -231,8 +232,8 @@ pub const fn failure_words(failure: ConnectorFailure) -> Option<Message> {
         ConnectorFailure::Net(NetLayer::TlsSilent) => Message::CustomizationFailureTlsSilent,
         ConnectorFailure::Net(NetLayer::TlsFailed) => Message::CustomizationFailureTlsFailed,
         ConnectorFailure::Net(NetLayer::TlsCertificate) => Message::CustomizationFailureTlsCertificate,
-        ConnectorFailure::Net(NetLayer::Http) => Message::CustomizationFailureHttp,
         ConnectorFailure::Net(NetLayer::Timeout) => Message::CustomizationFailureTimeout,
+        ConnectorFailure::Http => Message::CustomizationFailureHttp,
         ConnectorFailure::NothingServes => Message::CustomizationFailureNothingServes,
         ConnectorFailure::FolderMissing => Message::CustomizationFailureFolder,
         ConnectorFailure::FolderNoRepository => Message::CustomizationFailureRepository,

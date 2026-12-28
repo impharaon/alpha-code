@@ -45,6 +45,8 @@ impl DesktopHost {
         match (press, one.chat, one.stop) {
             (ActivityPress::Open(_), Some((folder, session)), _) => {
                 let known = self.core.borrow().conversation.snapshot().chat_folder(&session).cloned();
+                // The button is on every page, and a chat of the folder the window is in changes none by itself.
+                self.set_surface(window, Surface::Conversation);
                 self.go_to_chat_in(window, Some(known.unwrap_or(folder)), Some(session))
             }
             (ActivityPress::Stop(_), _, Some(ActivityStop::Task(job))) => {

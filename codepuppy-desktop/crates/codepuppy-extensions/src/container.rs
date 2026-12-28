@@ -170,6 +170,17 @@ pub fn exit_code(body: &[u8]) -> Option<i64> {
     serde_json::from_slice::<Value>(body).ok()?.get("StatusCode")?.as_i64()
 }
 
+/// What the operating system knows of whether a [`ContainerOwner`] still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerPresence {
+    /// That process still runs.
+    Running,
+    /// Confirmed ended: no live process runs under its id, or a process born at another time has it now.
+    Ended,
+    /// Could not be asked; ends and removes nothing.
+    Unknown,
+}
+
 /// The process that owns containers. With when it was born it is told from a later one of the same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContainerOwner {
@@ -182,11 +193,15 @@ impl ContainerOwner {
         format!("{}.{}", self.process, self.born)
     }
 
-    /// Whether nobody owns what is labelled `label` any more. `born` says when a process that runs was born.
-    fn is_gone(label: Option<&str>, born: &dyn Fn(u32) -> Option<u64>) -> bool {
-        let owner = label.and_then(|label| label.split_once('.'));
-        let owner = owner.and_then(|(process, at)| Some((process.parse().ok()?, at.parse().ok()?)));
-        owner.is_none_or(|(process, at): (u32, u64)| born(process) != Some(at))
+    fn parse(label: &str) -> Option<Self> {
+        let (process, born) = label.split_once('.')?;
+        let (process, born): (u32, u64) = (process.parse().ok()?, born.parse().ok()?);
+        (process > 0 && born > 0).then_some(Self { process, born })
+    }
+
+    /// Whether what is labelled `label` belongs to a known owner that has certainly ended.
+    fn is_gone(label: Option<&str>, presence: &dyn Fn(Self) -> OwnerPresence) -> bool {
+        label.and_then(Self::parse).is_some_and(|owner| presence(owner) == OwnerPresence::Ended)
     }
 }
 
@@ -321,9 +336,9 @@ pub fn remove(mut made: Vec<Made>) -> Vec<DockerCall> {
     made.iter().map(DockerCall::remove).collect()
 }
 
-/// Those of `made` whose process is gone. `born` says when a process that runs was born.
-pub fn left_behind(made: Vec<Made>, born: &dyn Fn(u32) -> Option<u64>) -> Vec<Made> {
-    made.into_iter().filter(|made| ContainerOwner::is_gone(made.owner.as_deref(), born)).collect()
+/// Those of `made` whose known owner process has certainly ended.
+pub fn left_behind(made: Vec<Made>, presence: &dyn Fn(ContainerOwner) -> OwnerPresence) -> Vec<Made> {
+    made.into_iter().filter(|made| ContainerOwner::is_gone(made.owner.as_deref(), presence)).collect()
 }
 
 /// How it is with Docker on this computer.
@@ -460,6 +475,8 @@ mod tests {
             of("connector", "connector", Some("42.7")),
             of("later", "connector", Some("42.8")),
             of("gone", "connector", Some("43.7")),
+            of("unreadable", "connector", Some("44.7")),
+            of("zero", "connector", Some("42.0")),
             of("torn", "connector", Some("nobody")),
         ]);
         let networks = json!([of("network", "connector", Some("42.7")), of("nameless", "", None)]);
@@ -470,9 +487,13 @@ mod tests {
             paths(of_the_start),
             ["/containers/connector?force=1&v=1", "/containers/relay?force=1&v=1", "/networks/network"]
         );
-        let left = left_behind(all, &|process| (process == 42).then_some(7));
+        let left = left_behind(all, &|owner| match owner.process {
+            42 if owner.born == 7 => OwnerPresence::Running,
+            42 | 43 => OwnerPresence::Ended,
+            _ => OwnerPresence::Unknown,
+        });
         let left: Vec<_> = left.iter().map(|made| made.id.as_str()).collect();
-        assert_eq!(left, ["later", "gone", "torn", "nameless"]);
+        assert_eq!(left, ["later", "gone"]);
         assert_eq!(made(b"{}", b"[]"), None);
         let [containers, networks] = run().whats_left();
         let with = "%7B%22label%22%3A%5B%22codepuppy.connector.attempt%3Done%22%5D%7D";

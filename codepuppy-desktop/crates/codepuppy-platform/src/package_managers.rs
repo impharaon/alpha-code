@@ -44,7 +44,7 @@ use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
 use crate::fs_identity::canonical_path;
 use crate::network::UserProxy;
-use crate::process::end_group;
+use crate::process::TrackedGroup;
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
 pub use asked::ShellCommand;
 use claims::{ClaimService, Peer, ProcessIdentity};
@@ -285,7 +285,9 @@ impl EnginePackageManagers {
         let Some(execution) = ledger.executions.get_mut(execution).filter(|known| known.shell.is_none()) else {
             return false;
         };
-        execution.shell = ProcessIdentity::of(pid);
+        let identity = ProcessIdentity::of(pid);
+        let group = identity.and_then(|_| TrackedGroup::of(pid));
+        execution.shell = identity.zip(group);
         let is_bound = execution.shell.is_some();
         drop(ledger);
         self.0.changed.notify_all();
@@ -323,7 +325,14 @@ impl EnginePackageManagers {
             ledger.is_open = false;
             ledger.awaited.clear();
             let ended = std::mem::take(&mut ledger.executions);
-            let shells: Vec<_> = ended.values().filter_map(|execution| execution.shell?.running()).collect();
+            let shells: Vec<_> = ended
+                .values()
+                .filter_map(|execution| {
+                    let (id, group) = execution.shell.as_ref()?;
+                    id.running()?;
+                    Some(group.clone())
+                })
+                .collect();
             ledger.running += shells.len();
             (ended, shells, ledger.service.take())
         };
@@ -334,7 +343,7 @@ impl EnginePackageManagers {
             let engine = Arc::clone(&self.0);
             thread::spawn(move || {
                 let _running = Running(&engine);
-                end_group(shell, run::GRACE);
+                shell.end(run::GRACE);
             });
         }
     }
@@ -412,8 +421,8 @@ struct Granted {
 /// The shell of one command.
 struct Execution {
     nodes: BTreeMap<String, Node>,
-    /// The shell itself, once the engine has started it.
-    shell: Option<ProcessIdentity>,
+    /// The shell itself, once the engine has started it, with its verified group identity.
+    shell: Option<(ProcessIdentity, TrackedGroup)>,
 }
 
 impl Execution {
@@ -470,8 +479,8 @@ impl Engine {
             if !constant_time_eq(proof.expose_secret().as_bytes(), claim.proof.expose_secret().as_bytes()) {
                 return Grant::Refused(Refusal::Unauthorized);
             }
-            if let Some(shell) = execution.shell {
-                break shell;
+            if let Some((shell, _)) = execution.shell.as_ref() {
+                break *shell;
             }
             ledger = self.changed.wait(ledger).unwrap_or_else(PoisonError::into_inner);
         };

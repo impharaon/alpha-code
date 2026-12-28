@@ -29,8 +29,9 @@ use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::docker::{
     AttachedContainer, ContainerInput, ContainerOutput, DockerAnswer, DockerEngine, docker_places, socket_at,
 };
+use codepuppy_platform::process::owner_presence;
 use codepuppy_platform::proxy::proxy_address;
-use codepuppy_platform::running_programs::{born_at, this_process};
+use codepuppy_platform::running_programs::this_process;
 use serde::Serialize;
 
 /// A Docker that runs answers at once.
@@ -386,7 +387,8 @@ impl Containers {
         thread::spawn(move || {
             left.into_iter().for_each(|run| of.take_away(&docker, run));
             if !is_swept {
-                let is_done = clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &born_at));
+                let is_done =
+                    clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &owner_presence));
                 of.is_swept.store(is_done, Ordering::SeqCst);
             }
         });

@@ -36,8 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::ServerOwner;
-
-use crate::subprocess::{ToolRun, run};
+use serde::{Deserialize, Serialize};
 
 mod left_behind;
 #[cfg(unix)]
@@ -133,6 +132,109 @@ impl ProcessSpec {
     }
 }
 
+/// Exact kernel birth identity of one process incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProcessStamp {
+    /// Monotonic kernel start ticks (`ri_proc_start_abstime` on macOS, `starttime` ticks on Linux,
+    /// 100ns `FILETIME` creation ticks on Windows).
+    pub abstime: Option<u64>,
+    /// Start timestamp in microseconds (macOS `p_start`) or ticks (Linux/Windows).
+    pub start_us: u64,
+}
+
+impl ProcessStamp {
+    pub fn matches(self, other: Self) -> bool {
+        match (self.abstime, other.abstime) {
+            (Some(a), Some(b)) => a == b && self.start_us == other.start_us,
+            (None, None) => self.start_us != 0 && self.start_us == other.start_us,
+            _ => false,
+        }
+    }
+
+    /// True unless `self` demonstrably started before `parent` (allowing 1s granularity slack on
+    /// `start_us` only when monotonic `abstime` is absent).
+    pub fn not_before(self, parent: Self) -> bool {
+        if let (Some(own), Some(par)) = (self.abstime, parent.abstime) {
+            return own >= par;
+        }
+        self.start_us.saturating_add(1_000_000) >= parent.start_us
+    }
+}
+
+pub(crate) fn process_stamp(pid: u32) -> Option<ProcessStamp> {
+    #[cfg(unix)]
+    {
+        unix_sys::process_of(pid).map(|info| info.stamp)
+    }
+    #[cfg(windows)]
+    {
+        windows_job::process_stamp(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub(crate) fn current_boot_id() -> Option<String> {
+    #[cfg(unix)]
+    {
+        unix_sys::boot_id()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// What the process table of the operating system says of one process id's birth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessBirth {
+    /// A live (non-zombie) process runs under this id, born at this monotonic kernel stamp.
+    Running(u64),
+    /// Confirmed gone: no live process runs under this id.
+    Ended,
+    /// Could not be asked; nothing owned by it may be ended or removed.
+    Unknown,
+}
+
+/// Looks up whether `pid` runs and when it was born, keeping "could not be asked" distinct from
+/// "confirmed gone".
+pub fn process_birth(pid: u32) -> ProcessBirth {
+    #[cfg(unix)]
+    {
+        unix_sys::process_birth(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_job::process_birth(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        ProcessBirth::Unknown
+    }
+}
+
+/// The platform's one answer on whether a [`ContainerOwner`](codepuppy_extensions::container::ContainerOwner)
+/// still runs, has certainly ended, or could not be asked.
+pub fn owner_presence(
+    owner: codepuppy_extensions::container::ContainerOwner,
+) -> codepuppy_extensions::container::OwnerPresence {
+    use codepuppy_extensions::container::OwnerPresence;
+    if owner.process == 0 || owner.born == 0 {
+        return OwnerPresence::Unknown;
+    }
+    match process_birth(owner.process) {
+        ProcessBirth::Ended => OwnerPresence::Ended,
+        ProcessBirth::Running(born) if born == owner.born => OwnerPresence::Running,
+        ProcessBirth::Running(_) => OwnerPresence::Ended,
+        ProcessBirth::Unknown => OwnerPresence::Unknown,
+    }
+}
+
 /// How [`ManagedChild::stop`] ended the child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopOutcome {
@@ -180,13 +282,13 @@ trait ProcessTree: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Default)]
 struct UnixDescent {
     leader_pid: u32,
-    leader_stamp: Option<unix_sys::ProcessStamp>,
+    leader_stamp: Option<ProcessStamp>,
     leader_started_key: u64,
     mark_entry: Option<Vec<u8>>,
     /// Every process proven to belong to this tree, keyed by `pid` with its verified birth stamp.
     members: BTreeMap<u32, unix_sys::UnixProcess>,
     /// Process groups created by a proven member (`pgid == member.pid`), with the creator's stamp.
-    groups: BTreeMap<u32, unix_sys::ProcessStamp>,
+    groups: BTreeMap<u32, ProcessStamp>,
 }
 
 #[cfg(unix)]
@@ -210,6 +312,21 @@ impl UnixDescent {
             }
         }
         descent
+    }
+
+    fn from_recorded(leader_pid: u32, stamp: ProcessStamp) -> Self {
+        let mut groups = BTreeMap::new();
+        if leader_pid > 1 && leader_pid != std::process::id() {
+            groups.insert(leader_pid, stamp);
+        }
+        Self {
+            leader_pid,
+            leader_stamp: Some(stamp),
+            leader_started_key: 0,
+            mark_entry: None,
+            members: BTreeMap::new(),
+            groups,
+        }
     }
 
     /// Updates the recorded descent from a fresh kernel snapshot and returns `(snapshot, host_pgid, live_proven)`.
@@ -347,7 +464,7 @@ impl ProcessGroupTracker {
     #[cfg(all(test, unix))]
     fn insert_synthetic_historical(&self, pid: u32, start_us: u64) {
         let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
-        let stamp = unix_sys::ProcessStamp { abstime: Some(0), start_us };
+        let stamp = ProcessStamp { abstime: Some(0), start_us };
         let synthetic = unix_sys::UnixProcess {
             pid,
             ppid: 1,
@@ -372,20 +489,21 @@ struct SpawnedUnixTree {
 
 #[cfg(unix)]
 impl SpawnedUnixTree {
-    fn proven_stamps(descent: &UnixDescent) -> BTreeMap<u32, unix_sys::ProcessStamp> {
+    fn proven_stamps(descent: &UnixDescent) -> BTreeMap<u32, ProcessStamp> {
         descent.members.iter().map(|(&pid, proc_info)| (pid, proc_info.stamp)).collect()
     }
 
     /// Sends `SIGTERM` to every live group/member (or only unasked groups when `only_unasked`) and
     /// stamps `asked_groups` immediately AFTER each group's request has been sent.
     fn ask_groups(&mut self, only_unasked: bool) -> TreeSignal {
-        let (rows, host_pgid, live_proven, proven_stamps) = {
+        let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
             let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
             let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
                 return TreeSignal::Failed;
             };
             let stamps = Self::proven_stamps(&descent);
-            (rows, host_pgid, live_proven, stamps)
+            let groups = descent.groups.clone();
+            (rows, host_pgid, live_proven, stamps, groups)
         };
         if live_proven.is_empty() {
             return TreeSignal::Gone;
@@ -401,8 +519,9 @@ impl SpawnedUnixTree {
             if only_unasked && self.asked_groups.contains_key(&pgid) {
                 continue;
             }
-            if let Some(group_res) =
-                unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
+            if owned_groups.contains_key(&pgid)
+                && let Some(group_res) =
+                    unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
             {
                 match group_res {
                     TreeSignal::Delivered => delivered = true,
@@ -434,13 +553,14 @@ impl SpawnedUnixTree {
         let deadline = Instant::now() + timeout;
         let mut ever_delivered = false;
         loop {
-            let (rows, host_pgid, live_proven, proven_stamps) = {
+            let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
                 let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
                     return TreeSignal::Failed;
                 };
                 let stamps = Self::proven_stamps(&descent);
-                (rows, host_pgid, live_proven, stamps)
+                let groups = descent.groups.clone();
+                (rows, host_pgid, live_proven, stamps, groups)
             };
             if live_proven.is_empty() {
                 return if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone };
@@ -451,7 +571,9 @@ impl SpawnedUnixTree {
                 by_group.entry(member.pgid).or_default().push(*member);
             }
             for (pgid, members) in by_group {
-                if let Some(res) = unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
+                if owned_groups.contains_key(&pgid)
+                    && let Some(res) =
+                        unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
                 {
                     match res {
                         TreeSignal::Delivered => ever_delivered = true,
@@ -536,7 +658,7 @@ impl ProcessTree for SpawnedWindowsTree {
     }
 
     fn kill_leader(&mut self) -> io::Result<()> {
-        self.child.kill()
+        self.job.kill_leader_if_headless()
     }
 
     fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal {
@@ -857,70 +979,229 @@ impl Drop for ManagedChild {
     }
 }
 
-/// Runs one signalling tool; its exit code, or `None` when it did not run to its end.
-fn signal_tool(program: &Path, args: Vec<OsString>, timeout: Duration) -> Option<i32> {
-    run(ToolRun { program, args, stdin: Vec::new(), timeout, stdout_cap: 4096 }).ok()?.status.code()
-}
-
-/// Signals the Unix process group `leader` leads when only the group id is known (`package_managers`).
-fn signal_group_by_id(leader: u32, force: bool, timeout: Duration) -> TreeSignal {
-    let signal = if force { "KILL" } else { "TERM" };
-    let args = ["-s", signal, "--", &format!("-{leader}")].map(OsString::from).to_vec();
-    match signal_tool(Path::new("/bin/kill"), args, timeout) {
-        Some(0) => TreeSignal::Delivered,
-        Some(_) => TreeSignal::Gone,
-        None => TreeSignal::Failed,
-    }
-}
-
-/// Asks the Unix process group `leader` leads to end, and kills what is left of it after `grace`
-/// (counted after the terminate request has been sent).
-pub(crate) fn end_group(leader: u32, grace: Duration) {
-    signal_group_by_id(leader, false, SIGNAL_TIMEOUT);
-    let deadline = Instant::now() + grace;
-    while group_is_left(leader, SIGNAL_TIMEOUT) {
-        if Instant::now() >= deadline {
-            signal_group_by_id(leader, true, SIGNAL_TIMEOUT);
-            return;
-        }
-        thread::sleep(DRAIN_POLL);
-    }
-}
-
-/// Whether the Unix process group `leader` led still has a process.
-fn group_is_left(leader: u32, timeout: Duration) -> bool {
-    let args = ["-0", "--", &format!("-{leader}")].map(OsString::from).to_vec();
-    signal_tool(Path::new("/bin/kill"), args, timeout).is_none_or(|code| code == 0)
-}
-
-/// Signals a leftover process from an earlier run (`left_behind.rs`), verifying `(pid, started_ms)`
-/// right before sending any signal.
-fn signal_verified_leftover_group(pid: u32, started_ms: u64, force: bool, timeout: Duration) -> TreeSignal {
-    #[cfg(windows)]
-    {
-        let _ = timeout;
-        windows_job::signal_verified_leftover(pid, started_ms, force)
-    }
+/// A process group observed while its leader belonged to us, ended only after re-verifying exact
+/// kernel birth stamps right before every signal.
+#[derive(Clone, Debug)]
+pub(crate) struct TrackedGroup {
     #[cfg(unix)]
-    {
+    descent: Arc<Mutex<UnixDescent>>,
+    #[cfg(windows)]
+    leader: (u32, ProcessStamp),
+}
+
+impl TrackedGroup {
+    /// Captures `pid`'s exact kernel birth stamp while it runs.
+    pub(crate) fn of(pid: u32) -> Option<Self> {
         if pid <= 1 || pid == std::process::id() {
-            return TreeSignal::Gone;
+            return None;
         }
-        let _ = started_ms;
-        // On macOS `start_us` is Unix epoch microseconds; re-verify right before signalling.
-        #[cfg(target_os = "macos")]
-        if let Some(live) = unix_sys::process_of(pid) {
-            let live_ms = live.stamp.start_us / 1_000;
-            if live_ms > 0 && live_ms.abs_diff(started_ms) > left_behind::SAME_START_MS {
+        #[cfg(unix)]
+        {
+            let descent = UnixDescent::new(pid, None);
+            descent.leader_stamp.map(|_| Self { descent: Arc::new(Mutex::new(descent)) })
+        }
+        #[cfg(windows)]
+        {
+            windows_job::process_stamp(pid).map(|stamp| Self { leader: (pid, stamp) })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn from_recorded(pid: u32, stamp: ProcessStamp) -> Self {
+        #[cfg(unix)]
+        {
+            Self { descent: Arc::new(Mutex::new(UnixDescent::from_recorded(pid, stamp))) }
+        }
+        #[cfg(windows)]
+        {
+            Self { leader: (pid, stamp) }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (pid, stamp);
+            Self {}
+        }
+    }
+
+    /// `Some(true)` if any verified member runs, `Some(false)` if confirmed gone, `None` if the
+    /// system could not be asked.
+    pub(crate) fn is_running(&self) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_, _, live_proven) = descent.refresh()?;
+            Some(!live_proven.is_empty())
+        }
+        #[cfg(windows)]
+        {
+            windows_job::leftover_is_running(self.leader.0, self.leader.1)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.is_running() == Some(false)
+    }
+
+    fn ask(&self) -> TreeSignal {
+        #[cfg(unix)]
+        {
+            let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
+                let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
+                    return TreeSignal::Failed;
+                };
+                let stamps = SpawnedUnixTree::proven_stamps(&descent);
+                let groups = descent.groups.clone();
+                (rows, host_pgid, live_proven, stamps, groups)
+            };
+            if live_proven.is_empty() {
                 return TreeSignal::Gone;
             }
+            let mut by_group: BTreeMap<u32, Vec<unix_sys::UnixProcess>> = BTreeMap::new();
+            for member in live_proven {
+                by_group.entry(member.pgid).or_default().push(member);
+            }
+            let (mut delivered, mut failed) = (false, false);
+            for (pgid, members) in by_group {
+                if !owned_groups.contains_key(&pgid) {
+                    failed = true;
+                    continue;
+                }
+                if let Some(res) =
+                    unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
+                {
+                    match res {
+                        TreeSignal::Delivered => delivered = true,
+                        TreeSignal::Gone => {}
+                        TreeSignal::Failed => failed = true,
+                    }
+                }
+                for member in members {
+                    match unix_sys::signal_verified_process(member.pid, member.stamp, false) {
+                        TreeSignal::Delivered => delivered = true,
+                        TreeSignal::Gone => {}
+                        TreeSignal::Failed => failed = true,
+                    }
+                }
+            }
+            if failed {
+                TreeSignal::Failed
+            } else if delivered {
+                TreeSignal::Delivered
+            } else {
+                TreeSignal::Gone
+            }
         }
-        signal_group_by_id(pid, force, timeout)
+        #[cfg(windows)]
+        {
+            windows_job::signal_verified_leftover(self.leader.0, self.leader.1, false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            TreeSignal::Failed
+        }
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (pid, started_ms, force, timeout);
-        TreeSignal::Failed
+
+    fn force(&self, timeout: Duration) -> TreeSignal {
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + timeout;
+            let mut ever_delivered = false;
+            loop {
+                let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
+                    let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+                    let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
+                        return TreeSignal::Failed;
+                    };
+                    let stamps = SpawnedUnixTree::proven_stamps(&descent);
+                    let groups = descent.groups.clone();
+                    (rows, host_pgid, live_proven, stamps, groups)
+                };
+                if live_proven.is_empty() {
+                    return if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone };
+                }
+                let mut by_group: BTreeMap<u32, Vec<unix_sys::UnixProcess>> = BTreeMap::new();
+                for member in &live_proven {
+                    by_group.entry(member.pgid).or_default().push(*member);
+                }
+                for (pgid, members) in by_group {
+                    if !owned_groups.contains_key(&pgid) {
+                        return TreeSignal::Failed;
+                    }
+                    if let Some(res) =
+                        unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
+                    {
+                        match res {
+                            TreeSignal::Delivered => ever_delivered = true,
+                            TreeSignal::Gone => {}
+                            TreeSignal::Failed => return TreeSignal::Failed,
+                        }
+                    }
+                    for member in members {
+                        match unix_sys::signal_verified_process(member.pid, member.stamp, true) {
+                            TreeSignal::Delivered => ever_delivered = true,
+                            TreeSignal::Gone => {}
+                            TreeSignal::Failed => return TreeSignal::Failed,
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return if self.is_gone() {
+                        if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone }
+                    } else {
+                        TreeSignal::Failed
+                    };
+                }
+                thread::sleep(DRAIN_POLL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = timeout;
+            windows_job::signal_verified_leftover(self.leader.0, self.leader.1, true)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = timeout;
+            TreeSignal::Failed
+        }
+    }
+
+    /// Asks the verified group to end, waits up to `grace` counted after the request was sent, and
+    /// forces any remaining verified members.
+    pub(crate) fn end(&self, grace: Duration) -> bool {
+        if self.is_gone() {
+            return true;
+        }
+        self.ask();
+        let deadline = Instant::now() + grace;
+        loop {
+            if self.is_gone() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(DRAIN_POLL);
+        }
+        self.force(SIGNAL_TIMEOUT);
+        let reap_deadline = Instant::now() + REAP_TIMEOUT;
+        loop {
+            if self.is_gone() {
+                return true;
+            }
+            if Instant::now() >= reap_deadline {
+                return false;
+            }
+            thread::sleep(DRAIN_POLL);
+        }
     }
 }
 

@@ -679,3 +679,42 @@ fn what_nobody_noted_ends_though_the_system_does_not_say_at_first_what_runs() {
     assert!(have_gone && ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
     assert!(ownership.end_those_of(Duration::ZERO, || panic!("it was said")), "there is nothing left");
 }
+
+/// Without a held lock or an open listening door (for example when the instance folder is unwritable
+/// while the data root itself is writable), no launch may become first or receive [`RootOwnership`].
+#[cfg(unix)]
+#[test]
+fn nobody_is_first_without_holding_a_lock_or_the_listening_door() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let scratch = Scratch::new("unwritable-doors");
+    let root = directory_identity(&scratch.root()).unwrap();
+    let doors = scratch.0.join("doors");
+    std::fs::create_dir_all(&doors).unwrap();
+    let _restore = RestoreMode(doors.clone());
+    std::fs::set_permissions(&doors, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let attempt = || {
+        let brought = serde_json::to_vec(&Brought { id: launch_id(), launch: HandedLaunch::default() }).unwrap();
+        let door = Arc::new(LoopbackDoor::within(&doors, "test"));
+        Bringing { door, root: root.clone(), brought, stream: None, pause: LOOK_AGAIN }.go_on(SHORT)
+    };
+    let one = attempt();
+    let two = attempt();
+    let root_claim = own(&Arc::new(LoopbackDoor::within(&doors, "test")), &root);
+
+    let firsts = [&one, &two].into_iter().filter(|res| matches!(res, Ok(InstanceClaim::First(_)))).count();
+    assert_eq!(
+        (firsts, one.is_err(), two.is_err(), root_claim.is_err()),
+        (0, true, true, true),
+        "one={one:?}, two={two:?}, root_claim={root_claim:?}"
+    );
+    assert_eq!(std::fs::read_dir(scratch.root()).unwrap().count(), 0, "unclaimed root must remain untouched");
+}

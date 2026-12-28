@@ -61,14 +61,21 @@ impl Door for LoopbackDoor {
 
     fn open(&self) -> io::Result<(TcpListener, Vec<u8>)> {
         self.ready()?;
-        self.remove();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let secret = mint_token(&OsSecretSource)?.into_secret();
         let note = self.note();
-        // Nobody else can read it before the secret is in it.
-        File::create(&note)?;
-        restrict_file_to_owner(&note)?;
-        std::fs::write(&note, format!("{} {secret}", listener.local_addr()?.port()))?;
+        let staging = self.folder.join(format!("{}.{}.door.next", self.name, std::process::id()));
+        // Nobody else can read it before the secret is in it, and knockers never see a half-written note.
+        let wrote = (|| -> io::Result<()> {
+            File::create(&staging)?;
+            restrict_file_to_owner(&staging)?;
+            std::fs::write(&staging, format!("{} {secret}", listener.local_addr()?.port()))?;
+            std::fs::rename(&staging, &note)
+        })();
+        if let Err(error) = wrote {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error);
+        }
         Ok((listener, secret.into_bytes()))
     }
 

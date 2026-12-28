@@ -555,6 +555,7 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
         has_image(state);
         for (id, owner) in [
             ("of-a-process-that-runs", Some(format!("{own}.{born}"))),
+            ("of-an-unreadable-running-process", Some("1.5".to_owned())),
             ("of-an-earlier-one-of-its-number", Some(format!("{own}.{}", born - 1))),
             ("of-one-that-is-gone", Some("999999.5".to_owned())),
             ("of-nobody-we-know", Some("somebody".to_owned())),
@@ -568,12 +569,20 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
     let launches = bench.launches(bench.reach(|| false));
     // Nothing has to be started for that.
     launches.clean_up(&|_| false);
-    docker.until("swept", |state| (state.containers.len(), state.networks.len()) == (2, 2));
+    docker.until("swept", |state| {
+        !state.containers.contains_key("of-one-that-is-gone")
+            && !state.containers.contains_key("of-an-earlier-one-of-its-number")
+            && !state.networks.contains_key("of-one-that-is-gone-network")
+            && !state.networks.contains_key("of-an-earlier-one-of-its-number-network")
+    });
     launches.close();
     let state = docker.state();
     let left: Vec<_> = state.containers.keys().map(String::as_str).collect();
-    assert_eq!(left, ["of-a-process-that-runs", "of-the-user"]);
-    assert_eq!(state.networks.len(), 2);
+    assert_eq!(
+        left,
+        ["of-a-process-that-runs", "of-an-unreadable-running-process", "of-nobody-we-know", "of-the-user"]
+    );
+    assert_eq!(state.networks.len(), 4);
 }
 
 #[test]

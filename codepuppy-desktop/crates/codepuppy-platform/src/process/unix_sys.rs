@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::io;
 
-use super::TreeSignal;
+use super::{ProcessStamp, TreeSignal};
 
 pub(super) const TREE_MARK_ENV: &str = "CODEPUPPY_PROCESS_TREE";
 
@@ -18,36 +18,8 @@ const SIGKILL: c_int = 9;
 const ESRCH: i32 = 3;
 
 unsafe extern "C" {
+    fn getpgrp() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
-}
-
-/// Kernel birth identity of one Unix process incarnation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ProcessStamp {
-    /// Monotonic kernel start ticks (`ri_proc_start_abstime` on macOS, `starttime` ticks on Linux).
-    pub abstime: Option<u64>,
-    /// Start timestamp in microseconds (macOS `p_start`) or clock ticks (Linux).
-    pub start_us: u64,
-}
-
-impl ProcessStamp {
-    pub fn matches(self, other: Self) -> bool {
-        if self.start_us != other.start_us {
-            return false;
-        }
-        match (self.abstime, other.abstime) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
-    }
-
-    /// True unless `self` demonstrably started before `parent` (allowing 1s granularity slack on `start_us`).
-    pub fn not_before(self, parent: Self) -> bool {
-        if let (Some(own), Some(par)) = (self.abstime, parent.abstime) {
-            return own >= par;
-        }
-        self.start_us.saturating_add(1_000_000) >= parent.start_us
-    }
 }
 
 /// One live (non-zombie) Unix process observed in the kernel process table.
@@ -122,6 +94,10 @@ pub(super) fn signal_verified_group_if_pure(
         return Some(TreeSignal::Gone);
     }
     let pgid_i32 = i32::try_from(pgid).ok()?;
+    // SAFETY: `getpgrp()` takes no arguments and returns this process's own process group id.
+    if pgid_i32 <= 1 || pgid_i32 == unsafe { getpgrp() } {
+        return None;
+    }
     let sig = if force { SIGKILL } else { SIGTERM };
     // SAFETY: `pgid_i32 > 1`, is neither this process nor its group, every member in `snapshot`
     // is proven ours, and `anchor` was re-verified in `pgid` immediately above.
@@ -213,6 +189,40 @@ mod imp {
         }
         let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(UNIQIDENTIFIERINFO_BYTES).collect();
         u64_at(&raw, OFFSET_P_PUNIQUEID).is_none_or(|parent_uid| parent_uid == LAUNCHD_UNIQUEID)
+    }
+
+    pub(in crate::process) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
+        use std::io;
+
+        use super::{ESRCH, kill};
+        use crate::process::ProcessBirth;
+
+        let Ok(id) = c_int::try_from(pid).map_err(|_| ()).and_then(|id| (id > 0).then_some(id).ok_or(())) else {
+            return ProcessBirth::Unknown;
+        };
+        let mut aligned = [0u64; BSDINFO_BYTES.div_ceil(8)];
+        let Ok(len) = c_int::try_from(BSDINFO_BYTES) else {
+            return ProcessBirth::Unknown;
+        };
+        // SAFETY: `aligned` is 8-byte aligned and holds at least `BSDINFO_BYTES` writable bytes.
+        let written = unsafe { proc_pidinfo(id, PROC_PIDTBSDINFO, 0, aligned.as_mut_ptr().cast(), len) };
+        if usize::try_from(written).ok() == Some(BSDINFO_BYTES) {
+            let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(BSDINFO_BYTES).collect();
+            if u32_at(&raw, OFFSET_STATUS) == Some(SZOMB) {
+                return ProcessBirth::Ended;
+            }
+            if u32_at(&raw, OFFSET_PID) != Some(pid) {
+                return ProcessBirth::Unknown;
+            }
+            return born_abstime(id).map_or(ProcessBirth::Unknown, ProcessBirth::Running);
+        }
+        // SAFETY: signal 0 sends nothing and reports `ESRCH` only when no process with `id` exists.
+        let rc = unsafe { kill(id, 0) };
+        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+            ProcessBirth::Ended
+        } else {
+            ProcessBirth::Unknown
+        }
     }
 
     pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
@@ -307,6 +317,68 @@ mod imp {
         };
         env_region.split(|&b| b == 0).any(|entry| entry == expected_entry)
     }
+
+    pub(in crate::process) fn command_contains(pid: u32, needle: &str) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let Ok(id) = c_int::try_from(pid) else {
+            return false;
+        };
+        let mib = [CTL_KERN, KERN_PROCARGS2, id];
+        let mut size: usize = 0;
+        // SAFETY: queries required buffer length for `KERN_PROCARGS2`.
+        if unsafe { sysctl(mib.as_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null(), 0) } != 0 || size < 5 {
+            return false;
+        }
+        let alloc = size.saturating_add(4096).min(MAX_PROCARGS_BYTES);
+        let mut buf = vec![0u8; alloc];
+        let mut actual = buf.len();
+        // SAFETY: `buf` is valid for `actual` writable bytes.
+        if unsafe { sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut actual, std::ptr::null(), 0) } != 0 {
+            return false;
+        }
+        let Some(data) = buf.get(..actual).filter(|d| d.len() >= 5) else {
+            return false;
+        };
+        let Some(argc_bytes) = data.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+            return false;
+        };
+        let Ok(argc) = usize::try_from(i32::from_ne_bytes(argc_bytes)) else {
+            return false;
+        };
+        let Some(exec_end) = data.get(4..).and_then(|rest| rest.iter().position(|&b| b == 0)).map(|p| 4 + p) else {
+            return false;
+        };
+        let mut pos = exec_end + 1;
+        while data.get(pos) == Some(&0) {
+            pos += 1;
+        }
+        let want = needle.as_bytes();
+        for _ in 0..argc {
+            let Some(rel_end) = data.get(pos..).and_then(|rest| rest.iter().position(|&b| b == 0)) else {
+                return false;
+            };
+            if data.get(pos..pos + rel_end).is_some_and(|arg| arg.windows(want.len()).any(|w| w == want)) {
+                return true;
+            }
+            pos = pos + rel_end + 1;
+        }
+        false
+    }
+
+    pub(in crate::process) fn boot_id() -> Option<String> {
+        const KERN_BOOTTIME: c_int = 21;
+        let mib = [CTL_KERN, KERN_BOOTTIME];
+        let mut buf = [0u64; 2];
+        let mut size = size_of_val(&buf);
+        // SAFETY: `buf` is 8-byte aligned and holds 16 writable bytes (`struct timeval` on 64-bit macOS).
+        if unsafe { sysctl(mib.as_ptr(), 2, buf.as_mut_ptr().cast(), &mut size, std::ptr::null(), 0) } != 0 || size == 0
+        {
+            return None;
+        }
+        Some(format!("{:016x}:{:016x}", buf[0], buf[1]))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -314,6 +386,45 @@ mod imp {
     use std::fs;
 
     use super::{ProcessStamp, UnixProcess};
+
+    pub(in crate::process) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
+        use std::ffi::c_int;
+        use std::io;
+
+        use super::{ESRCH, kill};
+        use crate::process::ProcessBirth;
+
+        let Ok(id) = c_int::try_from(pid).map_err(|_| ()).and_then(|id| (id > 0).then_some(id).ok_or(())) else {
+            return ProcessBirth::Unknown;
+        };
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let Some(close) = stat.rfind(')') else { return ProcessBirth::Unknown };
+                let Some(mut fields) = stat.get(close + 1..).map(str::split_whitespace) else {
+                    return ProcessBirth::Unknown;
+                };
+                let Some(state) = fields.next() else { return ProcessBirth::Unknown };
+                if state.starts_with('Z') {
+                    return ProcessBirth::Ended;
+                }
+                fields
+                    .nth(18)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&t| t > 0)
+                    .map_or(ProcessBirth::Unknown, ProcessBirth::Running)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // SAFETY: signal 0 sends nothing; under `hidepid=2` another user's live process is `EPERM`, not `ESRCH`.
+                let rc = unsafe { kill(id, 0) };
+                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+                    ProcessBirth::Ended
+                } else {
+                    ProcessBirth::Unknown
+                }
+            }
+            Err(_) => ProcessBirth::Unknown,
+        }
+    }
 
     pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
         if pid == 0 {
@@ -352,11 +463,32 @@ mod imp {
             .ok()
             .is_some_and(|bytes| bytes.split(|&b| b == 0).any(|entry| entry == expected_entry))
     }
+
+    pub(in crate::process) fn command_contains(pid: u32, needle: &str) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let want = needle.as_bytes();
+        fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .is_some_and(|bytes| bytes.split(|&b| b == 0).any(|arg| arg.windows(want.len()).any(|w| w == want)))
+    }
+
+    pub(in crate::process) fn boot_id() -> Option<String> {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     use super::{ProcessStamp, UnixProcess};
+
+    pub(in crate::process) fn process_birth(_pid: u32) -> crate::process::ProcessBirth {
+        crate::process::ProcessBirth::Unknown
+    }
 
     pub(in crate::process) fn process_of(_pid: u32) -> Option<UnixProcess> {
         let _ = ProcessStamp { abstime: None, start_us: 0 };
@@ -370,6 +502,14 @@ mod imp {
     pub(in crate::process) fn has_tree_mark(_pid: u32, _expected_entry: &[u8]) -> bool {
         false
     }
+
+    pub(in crate::process) fn command_contains(_pid: u32, _needle: &str) -> bool {
+        false
+    }
+
+    pub(in crate::process) fn boot_id() -> Option<String> {
+        None
+    }
 }
 
-pub(super) use imp::{has_tree_mark, process_of, processes};
+pub(super) use imp::{boot_id, command_contains, has_tree_mark, process_birth, process_of, processes};

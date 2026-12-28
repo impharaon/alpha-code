@@ -179,13 +179,15 @@ enum Place {
     Held,
 }
 
-/// What tells every other process that a place is taken.
+/// What tells every other process that a place is taken: always either a held lock or an open
+/// listening door, never neither.
 enum Hold {
     #[allow(dead_code)]
     Lock(Locked),
-    /// The file system of the root knows no locks. Without a lock and a door here the application runs all
-    /// the same.
-    Beside { door: Option<Arc<OpenDoor>>, _lock: Option<Locked> },
+    /// The file system of the root knows no locks, so the stand-in lock beside the door holds it.
+    Beside { door: Option<Arc<OpenDoor>>, _lock: Locked },
+    /// Neither lock can be kept; the open listening door itself holds the place.
+    Door(Arc<OpenDoor>),
 }
 
 /// A lock this process has. The system lets go of it with the process, and it goes with this: a program that
@@ -211,16 +213,28 @@ fn place<D: Door>(door: &Arc<D>) -> io::Result<Place> {
     if let Some(Ok(lock)) = door.lock_target()?.map(locked) {
         return Ok(lock.map_or(Place::Held, |lock| Place::Free(Hold::Lock(lock))));
     }
-    let lock = match door.stand_in().map(locked) {
+    let stand_in = match door.stand_in().map(locked) {
         Some(Ok(None)) => return Ok(Place::Held),
-        Some(Ok(lock)) => lock,
+        Some(Ok(Some(lock))) => Some(lock),
         Some(Err(_)) | None => None,
     };
     if door.knock().is_ok() {
         return Ok(Place::Held);
     }
-    let door = OpenDoor::new(door).ok().map(Arc::new);
-    Ok(Place::Free(Hold::Beside { door, _lock: lock }))
+    if let Some(lock) = stand_in {
+        let door = OpenDoor::new(door).ok().map(Arc::new);
+        return Ok(Place::Free(Hold::Beside { door, _lock: lock }));
+    }
+    match OpenDoor::new(door) {
+        Ok(open) => Ok(Place::Free(Hold::Door(Arc::new(open)))),
+        Err(error) => {
+            if door.knock().is_ok() {
+                Ok(Place::Held)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 // ── what only the first process has ─────────────────────────────────────────────────────────────
@@ -281,8 +295,9 @@ impl RootOwnership {
     /// Notes that this process started `pid` on the data root, as the leader of a tree of its own, so that
     /// the next process ends it should this one die before.
     pub fn child_started(&self, pid: u32) {
+        let Some(started) = StartedProcess::of(pid) else { return };
         let mut children = lock(&self.0.children);
-        children.own.push(StartedProcess::now(pid));
+        children.own.push(started);
         self.note(&children);
     }
 
@@ -479,6 +494,7 @@ impl RunningInstance {
         let open = match &hold {
             Hold::Lock(_) => OpenDoor::new(door).ok().map(Arc::new),
             Hold::Beside { door, .. } => door.clone(),
+            Hold::Door(door) => Some(Arc::clone(door)),
         };
         let inbox = open.as_ref().map_or_else(Arc::default, |open| Arc::clone(&open.inbox));
         Self { ownership: RootOwnership::new(door.as_ref(), root, hold), inbox, door: Mutex::new(open) }

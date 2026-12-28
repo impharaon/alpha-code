@@ -18,7 +18,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{DRAIN_POLL, TreeSignal, left_behind};
+use super::{DRAIN_POLL, ProcessBirth, ProcessStamp, TreeSignal};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -32,16 +32,15 @@ const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_MORE_DATA: i32 = 234;
+const ERROR_INVALID_WINDOW_HANDLE: i32 = 1400;
 
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-
-/// Difference between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01) in 100ns ticks.
-const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -151,23 +150,29 @@ unsafe extern "system" {
 }
 
 unsafe extern "system" fn collect_visible_window_pid(hwnd: isize, lparam: isize) -> Bool {
-    let mut pid = 0u32;
-    // SAFETY: `hwnd` comes from `EnumWindows`, `pid` is writable, and `lparam` is `visible_window_pids`'s set.
-    if unsafe { IsWindowVisible(hwnd) } != 0 && {
-        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
-        pid != 0
-    } {
-        // SAFETY: `EnumWindows` invokes this callback synchronously on the current thread.
-        unsafe { (&mut *(lparam as *mut BTreeSet<u32>)).insert(pid) };
+    // SAFETY: `hwnd` comes from `EnumWindows`.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return 1;
     }
+    let mut pid = 0u32;
+    // SAFETY: `pid` is writable.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+    if tid == 0 || pid == 0 {
+        // A window that closed concurrently (`ERROR_INVALID_WINDOW_HANDLE`) is gone; any other
+        // error aborts `EnumWindows` so `visible_window_pids` reports `None` (unknown).
+        return Bool::from(io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_WINDOW_HANDLE));
+    }
+    // SAFETY: `EnumWindows` invokes this callback synchronously on the current thread.
+    unsafe { (&mut *(lparam as *mut BTreeSet<u32>)).insert(pid) };
     1
 }
 
-fn visible_window_pids() -> BTreeSet<u32> {
+/// Processes owning a visible top-level window, or `None` when enumeration failed (never an empty set).
+fn visible_window_pids() -> Option<BTreeSet<u32>> {
     let mut pids = BTreeSet::new();
     // SAFETY: `collect_visible_window_pid` only accesses `pids` during this synchronous call.
-    unsafe { EnumWindows(collect_visible_window_pid, (&raw mut pids) as isize) };
-    pids
+    let ok = unsafe { EnumWindows(collect_visible_window_pid, (&raw mut pids) as isize) };
+    (ok != 0).then_some(pids)
 }
 
 fn set_job_limit_flags(job: Handle, limit_flags: u32) -> io::Result<()> {
@@ -349,20 +354,25 @@ impl WindowsJob {
         None
     }
 
-    /// Live headless members of this job; takes `KILL_ON_JOB_CLOSE` off when only windowed ones remain.
+    /// Live headless members of this job, or `None` when the job or window list could not be read.
+    /// Clears `KILL_ON_JOB_CLOSE` whenever any live member owns a visible window or the window list
+    /// could not be read so closing the job handle never kills an unverified user window.
     fn headless_members(&self) -> Option<Vec<u32>> {
         if self.active_processes()? == 0 {
             return Some(Vec::new());
         }
-        let visible = visible_window_pids();
+        let Some(visible) = visible_window_pids() else {
+            let _ = set_job_limit_flags(self.job.0, 0);
+            return None;
+        };
         let live: Vec<u32> = self
             .job_pids()?
             .into_iter()
             .filter(|&p| self.open_in_job(p, PROCESS_QUERY_LIMITED_INFORMATION).is_some())
             .collect();
         let (headless, windowed): (Vec<u32>, Vec<u32>) = live.into_iter().partition(|p| !visible.contains(p));
-        if headless.is_empty() && !windowed.is_empty() {
-            let _ = set_job_limit_flags(self.job.0, 0);
+        if !windowed.is_empty() {
+            set_job_limit_flags(self.job.0, 0).ok()?;
         }
         Some(headless)
     }
@@ -371,14 +381,38 @@ impl WindowsJob {
         self.headless_members().is_none_or(|headless| !headless.is_empty())
     }
 
+    pub(super) fn kill_leader_if_headless(&self) -> io::Result<()> {
+        let Some(visible) = visible_window_pids() else {
+            let _ = set_job_limit_flags(self.job.0, 0);
+            return Err(io::Error::other("visible window list could not be read"));
+        };
+        if visible.contains(&self.leader_pid) {
+            let _ = set_job_limit_flags(self.job.0, 0);
+            return Ok(());
+        }
+        if let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+            && creation_ticks(h.0) == Some(self.leader_creation)
+        {
+            // SAFETY: `h.0` is verified in this job with matching creation ticks and confirmed headless.
+            if unsafe { TerminateProcess(h.0, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn signal(&self, force: bool, timeout: Duration) -> TreeSignal {
         match self.headless_members() {
             Some(headless) if headless.is_empty() => return TreeSignal::Gone,
-            None if force => return TreeSignal::Failed,
-            _ => {}
+            None => return TreeSignal::Failed,
+            Some(_) => {}
         }
         if !force {
-            if !visible_window_pids().contains(&self.leader_pid)
+            let Some(visible) = visible_window_pids() else {
+                let _ = set_job_limit_flags(self.job.0, 0);
+                return TreeSignal::Failed;
+            };
+            if !visible.contains(&self.leader_pid)
                 && let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION)
                 && creation_ticks(h.0) == Some(self.leader_creation)
             {
@@ -411,9 +445,56 @@ impl WindowsJob {
     }
 }
 
-/// Terminates a leftover Windows process recorded by an earlier run, verifying its creation time
-/// on the open process handle immediately before `TerminateProcess` (never `taskkill` by bare id).
-pub(super) fn signal_verified_leftover(pid: u32, started_ms: u64, force: bool) -> TreeSignal {
+pub(super) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
+    use crate::process::ProcessBirth;
+
+    if pid == 0 {
+        return ProcessBirth::Unknown;
+    }
+    if pid <= 4 {
+        return ProcessBirth::Unknown;
+    }
+    // SAFETY: queries limited info on `pid`; null with `ERROR_INVALID_PARAMETER` means no process has `pid`.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            ProcessBirth::Ended
+        } else {
+            ProcessBirth::Unknown
+        };
+    }
+    let handle = OwnedHandle(raw);
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: `handle.0` is a valid process handle and all four `FileTime` pointers are writable.
+    if unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return ProcessBirth::Unknown;
+    }
+    if exit.high_date_time != 0 || exit.low_date_time != 0 {
+        return ProcessBirth::Ended;
+    }
+    let ticks = (u64::from(creation.high_date_time) << 32) | u64::from(creation.low_date_time);
+    if ticks > 0 { ProcessBirth::Running(ticks) } else { ProcessBirth::Unknown }
+}
+
+pub(super) fn process_stamp(pid: u32) -> Option<ProcessStamp> {
+    match process_birth(pid) {
+        ProcessBirth::Running(ticks) => Some(ProcessStamp { abstime: Some(ticks), start_us: ticks }),
+        ProcessBirth::Ended | ProcessBirth::Unknown => None,
+    }
+}
+
+pub(super) fn leftover_is_running(pid: u32, expected: ProcessStamp) -> Option<bool> {
+    match process_birth(pid) {
+        ProcessBirth::Ended => Some(false),
+        ProcessBirth::Running(ticks) => Some(expected.matches(ProcessStamp { abstime: Some(ticks), start_us: ticks })),
+        ProcessBirth::Unknown => None,
+    }
+}
+
+/// Terminates a leftover Windows process recorded by an earlier run, verifying its exact creation
+/// ticks on the open process handle immediately before `TerminateProcess` (never `taskkill` by bare id).
+pub(super) fn signal_verified_leftover(pid: u32, expected: ProcessStamp, force: bool) -> TreeSignal {
     if pid <= 4 || pid == std::process::id() {
         return TreeSignal::Gone;
     }
@@ -422,21 +503,31 @@ pub(super) fn signal_verified_leftover(pid: u32, started_ms: u64, force: bool) -
     // SAFETY: opens `pid` with requested rights; holding the returned handle prevents PID reuse.
     let raw = unsafe { OpenProcess(access, 0, pid) };
     if raw.is_null() {
-        return TreeSignal::Gone;
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            TreeSignal::Gone
+        } else {
+            TreeSignal::Failed
+        };
     }
     let handle = OwnedHandle(raw);
-    let Some(ticks) = creation_ticks(handle.0) else {
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: `handle.0` is a valid process handle and all four `FileTime` pointers are writable.
+    if unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return TreeSignal::Failed;
+    }
+    if exit.high_date_time != 0 || exit.low_date_time != 0 {
         return TreeSignal::Gone;
-    };
-    let created_ms = ticks.saturating_sub(WINDOWS_TO_UNIX_EPOCH_TICKS) / 10_000;
-    if created_ms.abs_diff(started_ms) > left_behind::SAME_START_MS {
+    }
+    let ticks = (u64::from(creation.high_date_time) << 32) | u64::from(creation.low_date_time);
+    if !expected.matches(ProcessStamp { abstime: Some(ticks), start_us: ticks }) {
         return TreeSignal::Gone;
     }
     if !force {
-        // SAFETY: `handle` is pinned open and creation time matched `started_ms` right above.
+        // SAFETY: `handle` is pinned open and exact creation ticks matched `expected` right above.
         let _ = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
         return TreeSignal::Delivered;
     }
-    // SAFETY: `handle.0` is verified to be the exact process started at `started_ms`.
+    // SAFETY: `handle.0` is verified to be the exact process started at `expected`.
     if unsafe { TerminateProcess(handle.0, 1) } != 0 { TreeSignal::Delivered } else { TreeSignal::Failed }
 }

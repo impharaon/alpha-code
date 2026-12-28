@@ -1105,7 +1105,7 @@ impl LazyEngine {
     }
 
     /// Work is about to begin in `folder`, or in the engine's own.
-    pub(crate) fn prepare(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) {
+    fn prepare(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) {
         // First: what is started for the folder next keeps the fence it starts in.
         if let Some(folder) = folder {
             self.open_project(engine.live.as_ref(), folder);
@@ -1739,12 +1739,17 @@ impl LazyEngine {
         folder: &CanonicalDirectory,
         begins: impl FnOnce(&EngineRuntimePorts) -> T,
     ) -> Result<Option<T>, AcquireError> {
-        self.try_using(held, |engine| {
-            self.prepare(engine, Some(folder));
-            let follows = self.follows_for(engine.generation, engine.instance, Need::Turn);
-            let takes_nothing_new = matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }));
-            (!takes_nothing_new && !self.keeps_out_of_the_fence_of(engine.generation)).then(|| begins(engine))
-        })
+        self.try_using(held, |engine| self.gets_ready(engine, Some(folder)).then(|| begins(engine)))
+    }
+
+    /// Makes `folder`, or the engine's own, ready for a turn on `engine`, and looks for the last time: whether the turn may
+    /// begin there by what the user changed until now. The turn of a user asks this in [`Self::begin_turn`], and that of an
+    /// automation where it holds the engine that confirmed it.
+    pub(crate) fn gets_ready(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) -> bool {
+        self.prepare(engine, folder);
+        let follows = self.follows_for(engine.generation, engine.instance, Need::Turn);
+        let takes_nothing_new = matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }));
+        !takes_nothing_new && !self.keeps_out_of_the_fence_of(engine.generation)
     }
 
     /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now. The next
@@ -2553,16 +2558,9 @@ impl LazyAutomation {
 }
 
 impl AutomationEnginePort for LazyAutomation {
-    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
-        self.call(|engine| {
-            self.engine.prepare(engine, request.workspace_directory.as_ref());
-            let staged = engine.automation.stage(request);
-            if !matches!(staged, Err(MutationFailure::Definite { .. })) {
-                self.engine.turn_started_in(&request.staged.session_id, engine.generation);
-            }
-            staged
-        })
-        .unwrap_or_else(|_| Err(unanswered()))
+    /// A run begins nowhere but on an engine that has confirmed it as one nobody attends, which this one was not asked.
+    fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(MutationFailure::definite(EngineRefusal::InvalidRequest))
     }
 
     fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {

@@ -284,7 +284,14 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
         }
         let Some(engine) = self.list.on_demand else { return self.list.engine.stage(request) };
         let staged = self.list.on_confirmed(engine, &self.runs, |ports| {
-            engine.prepare(ports, request.workspace_directory.as_ref());
+            let is_ready = engine.gets_ready(ports, request.workspace_directory.as_ref());
+            // That may have taken long, and the run is of its account as before.
+            if self.list.account_changed() {
+                return Err(MutationFailure::definite(EngineRefusal::AccountChanged));
+            }
+            if !is_ready {
+                return Err(MutationFailure::definite(EngineRefusal::TakesNothingNew));
+            }
             let staged = ports.automation.stage(request);
             if !matches!(staged, Err(MutationFailure::Definite { .. })) {
                 // The run keeps the engine until it is settled.

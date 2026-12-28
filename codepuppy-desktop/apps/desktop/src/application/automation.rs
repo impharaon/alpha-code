@@ -1260,6 +1260,8 @@ mod tests {
         fail_report_reads: AtomicUsize,
         stages: AtomicUsize,
         steers: AtomicUsize,
+        /// The engine each run was handed to, and the one it was then told to begin on.
+        went_to: Mutex<Vec<u64>>,
         probes: AtomicUsize,
         /// What the desktop itself asked, and what of that was stopped.
         asked: Mutex<Vec<StagedPromptRef>>,
@@ -1460,11 +1462,15 @@ mod tests {
 
     impl AutomationEnginePort for Running {
         fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
-            self.inbox(None)?.stage(request)
+            let inbox = self.inbox(None)?;
+            inbox.went_to.lock().unwrap().push(self.generation.get());
+            inbox.stage(request)
         }
 
         fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-            self.inbox(Some(Loss::EngineAtSteer))?.steer(staged)
+            let inbox = self.inbox(Some(Loss::EngineAtSteer))?;
+            inbox.went_to.lock().unwrap().push(self.generation.get());
+            inbox.steer(staged)
         }
 
         fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -4008,6 +4014,92 @@ mod tests {
             assert_eq!((world.engines.starts().len(), world.engines.stops()), (2, 1), "{name}");
             assert_eq!(world.inbox().counts(), (1, 1, 1), "{name}");
         }
+    }
+
+    /// Gives the hourly task a project, and does `once` as that is made ready for its first run.
+    fn while_it_is_made_ready(host: &DesktopHost, once: impl FnOnce() + Send + 'static) {
+        let project = CanonicalDirectory::new(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let edit = TaskEdit { project: Some(project), ..TaskEdit::default() };
+        let mut core = host.core.borrow_mut();
+        core.automation_inline(|host, ids, clock| host.update(&hourly(), edit, ids, clock)).unwrap();
+        let once = Mutex::new(Some(once));
+        let engine = core.server.engine().cloned().unwrap();
+        engine.prepare_folders_with(move |_| {
+            let once = once.lock().unwrap().take();
+            once.into_iter().for_each(|once| once());
+        });
+    }
+
+    /// Making the project of a run ready takes a while, and the user saves another key meanwhile. The engine without it is
+    /// handed nothing any more: the run waits, for as long as that one works for a chat, and goes to the next one, once.
+    #[test]
+    fn a_run_goes_to_no_engine_that_lacks_the_key_saved_while_it_was_made_ready() {
+        let ways = || [false, true].into_iter().flat_map(|by_hand| [false, true].map(|chats| (by_hand, chats)));
+        let seen = ways().map(|(by_hand, chats)| {
+            let world = World::new(&format!("key-while-ready-{by_hand}-{chats}")).with_hourly();
+            let host = world.start();
+            let (window, _rt) = open(&host);
+            let (engine, generation) = chat_turn(&host, "ses_chat");
+            let (engines, lacks_it) = (Arc::clone(&world.engines), Arc::new(AtomicU64::new(0)));
+            let last = Arc::clone(&lacks_it);
+            while_it_is_made_ready(&host, move || {
+                engines.keys_changed();
+                last.store(engines.inbox.running.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+            let chat_ends = || engine.turn_ended_in(&session("ses_chat"), generation);
+            if !chats {
+                chat_ends();
+            }
+            if by_hand {
+                host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+            } else {
+                world.clock.advance_millis(HOUR);
+            }
+            drive(&host, "the other key", |_| lacks_it.load(Ordering::SeqCst) > 0);
+            // Whether it had the key, of every engine the run was handed to or told to begin on until now.
+            let had_it = || {
+                for _ in 0..3 {
+                    world.pass(FOLLOW_EVERY);
+                    rest(&host);
+                }
+                let went_to = world.inbox().went_to.lock().unwrap();
+                went_to.iter().map(|engine| *engine > lacks_it.load(Ordering::SeqCst)).collect::<Vec<_>>()
+            };
+            let beside = chats.then(|| (had_it(), only_run(&host).phase.is_waiting()));
+            chat_ends();
+            ((by_hand, chats), beside, had_it(), (runs_now(&host), world.inbox().counts(), host.job_error(window)))
+        });
+        let ought = |way: (bool, bool)| {
+            let beside = way.1.then_some((Vec::new(), true));
+            (way, beside, vec![true, true], (true, (1, 1, 1), None))
+        };
+        assert_eq!(seen.collect::<Vec<_>>(), ways().map(ought).collect::<Vec<_>>());
+    }
+
+    /// The account goes while the project of its run is made ready. The run is still of that account: nothing goes out for
+    /// the next one, and it begins once its own is back.
+    #[test]
+    fn a_run_whose_account_goes_while_it_is_made_ready_waits_for_that_account() {
+        let world = World::new("account-while-ready").with_hourly();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+        let (begun, begins) = std::sync::mpsc::channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        while_it_is_made_ready(&host, move || {
+            begun.send(()).unwrap();
+            goes_on.recv_timeout(PATIENCE).unwrap();
+        });
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "the project", |_| begins.try_recv().is_ok());
+        switch_account_now(&host, Some("acct_b"));
+        go_on.send(()).unwrap();
+        rest(&host);
+        assert_eq!((world.inbox().counts(), only_run(&host).phase), ((0, 0, 0), RunPhase::Queued));
+        switch_account_now(&host, Some("acct_a"));
+        drive(&host, "the run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
     fn waits_for_the_engine_that_has_it(name: &str, change: Change, by_hand: bool) {

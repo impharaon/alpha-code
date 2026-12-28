@@ -215,13 +215,22 @@ impl<'a> Run<'a> {
         self.gets_another_than(process);
     }
 
+    /// `seconds` go by in an instant. The application goes on by itself and waits for no answer of its engine.
+    fn waits(&self, seconds: u32) {
+        for _ in 0..seconds / 5 {
+            self.machine.world.clock.advance_millis(5_000);
+            self.host.poll_background();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
-    /// runs. Returns how many milliseconds went by.
+    /// runs. The clock goes as fast as the one of the machine meanwhile. Returns how many milliseconds went by.
     fn gets_another_than(&mut self, process: u32) -> u32 {
-        let (clock, passed) = (Arc::clone(&self.machine.world.clock), std::cell::Cell::new(0));
+        let (clock, began, passed) = (Arc::clone(&self.machine.world.clock), Instant::now(), std::cell::Cell::new(0));
         self.wait("what became of the turn", |rt| {
-            clock.advance_millis(10);
-            passed.set(passed.get() + 10);
+            let now = u32::try_from(began.elapsed().as_millis()).unwrap();
+            clock.advance_millis(now - passed.replace(now));
             node(rt, CUT_OFF).is_some()
         });
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
@@ -1332,12 +1341,10 @@ fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
     run.begins();
     let held = run.is_answered("a long story", "once upon");
     let process = run.signals_its_engine("-STOP");
-    // The clock runs ahead of the machine only while nothing is due yet. What follows takes the time it takes: no engine
-    // comes up in the moment in which a minute goes by here.
-    for _ in 0..115 {
-        machine.world.clock.advance_millis(1_000);
-        refresh(&mut run.rt);
-    }
+    // The clock runs ahead of the machine only while nothing is due yet, and nobody waits meanwhile for what this engine
+    // owes an answer to: by the clock of the machine its stream is given up after 45 seconds. What follows takes the time
+    // it takes: no engine comes up in the moment in which a minute goes by here.
+    run.waits(115);
     assert_eq!(run.engine.process(EnginePurpose::Interactive).map(|engine| engine.pid()), Some(process));
     assert!(node(&run.rt, STOP).is_some());
     let passed = 115_000 + run.gets_another_than(process);

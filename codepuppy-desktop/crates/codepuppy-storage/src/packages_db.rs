@@ -36,6 +36,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::receiver::goes_to_the_same;
 use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, StoredQuarantine, decide_left_over_tx};
 use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
 use codepuppy_extensions::supervisor::Trip;
@@ -546,18 +547,17 @@ fn declared_secret_ids(manifest_json: &str) -> Result<Option<HashSet<String>>, P
     Ok(Some(ids))
 }
 
-fn prune_undeclared_secrets(
+/// Removes the credentials of the package `pkg` that the version it has from now on does not `keep`.
+fn prune_secrets(
     transaction: &Transaction<'_>,
     pkg: i64,
-    declared: &HashSet<String>,
+    keep: impl Fn(&String) -> bool,
 ) -> Result<(), PackagesDbError> {
     let mut statement = transaction.prepare("SELECT DISTINCT secret_id FROM package_secrets WHERE pkg = ?1")?;
     let stored: Vec<String> = statement.query_map(params![pkg], |row| row.get(0))?.collect::<Result<_, _>>()?;
     drop(statement);
-    for id in stored {
-        if !declared.contains(&id) {
-            transaction.execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
-        }
+    for id in stored.iter().filter(|id| !keep(id)) {
+        transaction.execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
     }
     Ok(())
 }
@@ -917,15 +917,18 @@ impl PackagesDb {
             if install.preinstalled && tombstoned(transaction, &install.package_id)? {
                 return Err(PackagesDbError::Tombstoned);
             }
+            let before = definition_of(transaction, install)?;
             let pkg = write_package(transaction, install, &now)?;
             write_components(transaction, pkg, install, &now)?;
             check_component_conflicts(transaction)?;
             sweep_package_files(transaction)?;
+            if let Some(declared) = &declared_secrets {
+                // What the user typed was for who got it then. What comes with this change is for who gets it now.
+                let is_now = serde_json::from_str(&install.manifest_json).map_err(|_| PackagesDbError::InvalidInput)?;
+                prune_secrets(transaction, pkg, |id| declared.contains(id) && goes_to_the_same(id, &before, &is_now))?;
+            }
             if let Some(cfg) = config {
                 write_config(transaction, pkg, cfg, &written, tx)?;
-            }
-            if let Some(declared) = &declared_secrets {
-                prune_undeclared_secrets(transaction, pkg, declared)?;
             }
             let changed = transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
@@ -1983,6 +1986,21 @@ impl codepuppy_extensions::Ports for PackagesDb {
 fn now() -> UtcTimestamp {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     UtcTimestamp::from_epoch_millis(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The definition the package `install` is of has until now; null for one that is not there, or not to be read.
+fn definition_of(
+    transaction: &Transaction<'_>,
+    install: &PackageInstall,
+) -> Result<serde_json::Value, PackagesDbError> {
+    let written: Option<String> = transaction
+        .query_row(
+            "SELECT manifest_json FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
+            params![install.package_id.as_str(), install.scope.kind(), install.scope.key()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(written.and_then(|written| serde_json::from_str(&written).ok()).unwrap_or_default())
 }
 
 fn write_package(transaction: &Transaction<'_>, install: &PackageInstall, now: &str) -> Result<i64, PackagesDbError> {

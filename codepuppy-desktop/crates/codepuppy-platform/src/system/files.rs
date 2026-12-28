@@ -4,6 +4,7 @@
 //!
 //! A file of a workspace goes through the guard of the released client: anybody may have written it.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -73,7 +74,7 @@ impl CopyPlace {
 
     /// Whether something is replaced there now, which is what the user was asked about. `Taken`: something else is
     /// there by now, or the way there leads elsewhere.
-    pub fn replaces(&self) -> Result<bool, SystemFailure> {
+    fn replaces(&self) -> Result<bool, SystemFailure> {
         match Found::at(&self.path) {
             None => Ok(false),
             now if now == self.was_there => Ok(true),
@@ -245,6 +246,23 @@ pub fn save_bytes_with(bytes: &[u8], to: &CopyPlace, store: Option<&dyn FileRepl
         Some(mut f) => f.set_len(0).and_then(|()| f.write_all(bytes)),
         None => fs::write(path, bytes),
     })
+}
+
+/// Has `write` write the file itself, under the same terms: it gets one that is still empty. What it says against it is
+/// said as it is.
+pub fn save_by<E: From<SystemFailure>>(
+    to: &CopyPlace,
+    store: Option<&dyn FileReplacePort>,
+    write: impl Fn(&Path) -> Result<(), E>,
+) -> Result<(), E> {
+    let said = Cell::new(None);
+    let written = write_place(to, store, |path, _| {
+        write(path).map_err(|why| {
+            said.set(Some(why));
+            io::Error::from(ErrorKind::Other)
+        })
+    });
+    written.map_err(|failure| said.take().unwrap_or_else(|| E::from(failure)))
 }
 
 /// Makes the folder at `path`, with those above it. One that is there stays as it is; anything else in its

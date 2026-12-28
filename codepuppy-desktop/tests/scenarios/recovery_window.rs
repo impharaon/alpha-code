@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,7 +175,9 @@ fn each_trouble_says_what_the_released_client_says_and_offers_what_it_offers() {
     assert_eq!(Trouble::ChatsDamaged { has_backup: true }.offers(), [Restore, Quit, Continue]);
     assert_eq!(Trouble::ChatsDamaged { has_backup: false }.offers(), [Quit, Continue]);
     assert_eq!(Trouble::ChatsNewer.offers(), [Quit, BackUpAndContinue, Continue]);
-    assert_eq!(Trouble::of(ChatsStanding::Older, true), None);
+    for standing in [ChatsStanding::Usable, ChatsStanding::Older, ChatsStanding::Unknown] {
+        assert_eq!(Trouble::of(standing, true), None, "{standing:?}");
+    }
 }
 
 #[test]
@@ -264,13 +266,28 @@ fn a_start_on_chats_it_cannot_use_opens_this_window_and_nothing_else() {
     assert_eq!(*window.trouble(), Trouble::ChatsDamaged { has_backup: true });
     assert!(damaged.log().contains("asks before it opens the chats: ChatsDamaged"), "{}", damaged.log());
 
+    let sql = |database: &Path, says: &str| {
+        let ran = std::process::Command::new("/usr/bin/sqlite3").arg(database).arg(says).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let later = "CREATE TABLE migration (id TEXT PRIMARY KEY); INSERT INTO migration VALUES ('20990101_later');";
+
+    // The file still begins like a database, and SQLite says of what is in it that it is damaged.
+    let (corrupt, _) = Root::new("", true);
+    let database = corrupt.chats().join("opencode.db");
+    let pages = sql(&database, &format!("{later} SELECT rootpage FROM sqlite_master; PRAGMA page_size;"));
+    let mut pages: Vec<usize> = pages.lines().map(|number| number.parse().unwrap()).collect();
+    let size = pages.pop().unwrap();
+    let mut bytes = fs::read(&database).unwrap();
+    pages.iter().for_each(|page| bytes[(page - 1) * size..page * size].fill(0xAB));
+    fs::write(&database, bytes).unwrap();
+    let Err(window) = corrupt.opens() else { panic!("it opened damaged chats") };
+    assert_eq!(*window.trouble(), Trouble::ChatsDamaged { has_backup: true });
+
     let (newer, _) = Root::new("", false);
     let database = newer.chats().join("opencode.db");
-    let written = std::process::Command::new("/usr/bin/sqlite3")
-        .arg(&database)
-        .arg("CREATE TABLE migration (id TEXT PRIMARY KEY); INSERT INTO migration VALUES ('20990101_later');")
-        .status();
-    assert!(written.unwrap().success());
+    sql(&database, later);
     let engine = newer.0.join("runtimes/engine");
     fs::create_dir_all(&engine).unwrap();
     let known = r#"{"ids":["20260101_first"]}"#;

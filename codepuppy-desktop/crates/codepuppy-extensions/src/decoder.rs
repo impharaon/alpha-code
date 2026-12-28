@@ -461,7 +461,7 @@ struct Executable {
 }
 
 /// Every text of an entry with its place, never free-form JSON a text only happens to resemble.
-fn entry_texts(entry: &Value) -> Vec<(String, &Value)> {
+pub(crate) fn entry_texts(entry: &Value) -> Vec<(String, &Value)> {
     let mut texts = Vec::new();
     let mut add = |at: &str| {
         if let Some(text) = entry.pointer(at) {
@@ -499,7 +499,7 @@ fn entry_texts(entry: &Value) -> Vec<(String, &Value)> {
 }
 
 /// Calls `visit` with every part of `text`, the defaults of environment variables included.
-fn text_parts<'a>(text: &'a Value, path: &str, visit: &mut impl FnMut(&'a Object, String)) {
+pub(crate) fn text_parts<'a>(text: &'a Value, path: &str, visit: &mut impl FnMut(&'a Object, String)) {
     for (index, part) in text.as_array().into_iter().flatten().enumerate() {
         let Some(part) = part.as_object() else { continue };
         let at = format!("{path}/{index}");

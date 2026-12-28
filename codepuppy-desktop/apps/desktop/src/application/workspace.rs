@@ -2425,9 +2425,21 @@ mod tests {
 
     /// [`real_host`] with its data root in `data`, where an earlier one may have had it.
     fn host_over(data: &Arc<Folder>, folder: Option<&Folder>, adapt: impl FnOnce(&mut HostEnvironment)) -> DesktopHost {
+        host_of(composed(data), data, folder, adapt)
+    }
+
+    fn composed(data: &Folder) -> crate::Composition {
         let root = DataRoot::new(data.0.join("root")).unwrap();
         let layout = DataRootLayout { channel: BuildChannel::Dev, root };
-        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap()
+    }
+
+    fn host_of(
+        composition: crate::Composition,
+        data: &Arc<Folder>,
+        folder: Option<&Folder>,
+        adapt: impl FnOnce(&mut HostEnvironment),
+    ) -> DesktopHost {
         let mut environment = HostEnvironment::system(|_| None);
         environment.workspace_fs = Some(Arc::new(RealFs { _data: Arc::clone(data) }));
         adapt(&mut environment);
@@ -3459,16 +3471,11 @@ mod tests {
         }
 
         let data = Arc::new(Folder::new("off-frame-write", &[]));
-        let root = DataRoot::new(data.0.join("root")).unwrap();
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
-        let mut composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let mut composition = composed(&data);
         let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
         composition.app_state =
             AppStateFileStore::new(&composition.layout, Arc::new(RecordingHardening { threads: Arc::clone(&threads) }));
-        let mut environment = HostEnvironment::system(|_| None);
-        environment.workspace_fs = Some(Arc::new(RealFs { _data: Arc::clone(&data) }));
-        let config = crate::bootstrap::launch_config(None).unwrap();
-        let host = composition.desktop_host(config, environment);
+        let host = host_of(composition, &data, None, |_| {});
         let window = host.open_window(Surface::Workspace).window();
         settle(&host);
 
@@ -4236,6 +4243,62 @@ mod tests {
             page.host.shutdown(LONG);
             assert_eq!((folder.read("a.txt").as_str(), folder.read("b.txt").as_str()), ("one\n", "b\n"));
         }
+    }
+
+    /// The disk has no room for the last write, whose answer is still on its way as the user quits, and has some again by
+    /// then. What was typed is written once more behind that answer.
+    #[test]
+    fn what_the_disk_had_no_room_for_a_moment_ago_is_written_as_the_user_quits() {
+        /// The disk, which is full for so many more files, and the documents it was to take.
+        #[derive(Default)]
+        struct Full(AtomicUsize, Mutex<Vec<String>>);
+
+        impl codepuppy_storage::WriteHardening for Full {
+            fn restrict_to_owner(&self, path: &Path) -> std::io::Result<()> {
+                let is_full = self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |files| files.checked_sub(1));
+                let name = path.file_name().unwrap().to_string_lossy();
+                self.1.lock().unwrap().push(name.split(".json").next().unwrap().to_owned());
+                match is_full {
+                    Ok(_) => Err(std::io::ErrorKind::StorageFull.into()),
+                    Err(_) => codepuppy_platform::restrict_file_to_owner(path),
+                }
+            }
+
+            fn sync_directory(&self, directory: &Path) -> std::io::Result<()> {
+                codepuppy_platform::sync_directory(directory)
+            }
+        }
+
+        let data = Arc::new(Folder::new("full-data", &[]));
+        let folder = Folder::new("full", &[("a.txt", "one\n")]);
+        let disk = Arc::new(Full::default());
+        let start = || {
+            let mut composition = composed(&data);
+            composition.unsent_texts = codepuppy_storage::UnsentTextsFileStore::new(&composition.layout, disk.clone());
+            composition.unsaved_files = codepuppy_storage::UnsavedFilesStore::new(&composition.layout, disk.clone());
+            let mut page = Editing::in_a_window(3200.0, &folder, host_of(composition, &data, Some(&folder), |_| {}));
+            draw(&mut page.rt);
+            page
+        };
+        let mut page = start();
+        page.edit("a.txt");
+        // That is on the disk before it is full: no write is on its way that the next one would wait for.
+        draw(&mut page.rt);
+        disk.1.lock().unwrap().clear();
+        disk.0.store(2, Ordering::SeqCst);
+        assert!(page.host.handle_ime(page.window, &Ime::Commit(String::from(" too")), Some(FOLDER_INPUT_KEY)));
+        let typed = feature_conversation::FeatureAction::EditDraft(String::from("not sent yet"));
+        page.host.conversation_action(page.window, typed).unwrap();
+        page.host.poll_background();
+        page.host.shutdown(LONG);
+        assert_eq!(disk.1.lock().unwrap()[..2], [".drafts", ".unsaved-files"], "it had no room for either of them");
+        drop(page);
+
+        let mut page = start();
+        page.open("a.txt");
+        let line = props(&page.host, page.window).draft.map(|draft| draft.lines[0].1.clone());
+        let found = (line.as_deref(), page.host.draft(page.window));
+        assert_eq!(found, (Some("one mine too"), String::from("not sent yet")));
     }
 
     #[test]

@@ -637,7 +637,9 @@ impl DesktopHost {
         end_terminals();
         core.finish_lanes(deadline);
         // What was changed last is told to the system as well: nobody is here when it is due. So is the user of
-        // what ended last, and what the end of that work left unsent is written, too.
+        // what ended last, and what the end of that work left unsent is written, too. So is what a write that was on its
+        // way did not get onto the disk.
+        core.kept_is_due();
         if core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
             core.finish_lanes(deadline);
         }

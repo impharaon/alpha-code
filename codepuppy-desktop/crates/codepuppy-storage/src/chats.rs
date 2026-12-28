@@ -3,18 +3,19 @@
 //! those of the released client (`packages/ui-mac/src/main/db-safety.ts`).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_contracts::system::SystemFailure;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::Deserialize;
 
-use crate::io::{WriteHardening, classify, names_in};
+use crate::io::{WriteHardening, classify, is_gone, names_in, read_raw};
 
 /// How many copies stay in the backups folder.
 const KEEP: usize = 5;
@@ -24,23 +25,35 @@ const SUFFIX: &str = ".db";
 const SIDES: [&str; 2] = ["-wal", "-shm"];
 
 /// The migrations an engine runs, from the list that is packaged beside it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub struct EngineMigrations {
-    ids: BTreeSet<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineMigrations {
+    Listed(BTreeSet<String>),
+    /// It has no usable list, and nothing is concluded from the migrations.
+    Unlisted,
+    /// The list cannot be read for now.
+    Unread,
 }
 
 impl EngineMigrations {
-    /// The list at `path`; `None` without a usable one, and then nothing is concluded from the migrations.
-    pub fn read(path: &Path) -> Option<Self> {
-        let list: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-        (!list.ids.is_empty()).then_some(list)
+    /// The list at `path`.
+    pub fn read(path: &Path) -> Self {
+        #[derive(Deserialize)]
+        struct List {
+            ids: BTreeSet<String>,
+        }
+        let list = match read_raw(path) {
+            Ok(RawReadOutcome::Bytes(list)) => serde_json::from_slice::<List>(&list).ok(),
+            Ok(RawReadOutcome::Missing) => None,
+            Err(_) => return Self::Unread,
+        };
+        list.filter(|list| !list.ids.is_empty()).map_or(Self::Unlisted, |list| Self::Listed(list.ids))
     }
 }
 
 /// How the database of the chats stands to the engine of this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatsStanding {
-    /// There is none yet, it is this engine's, or nobody can tell. An engine opens it.
+    /// There is none yet, or it is this engine's as far as can be told. An engine opens it.
     Usable,
     /// The engine will change it as it starts, so a copy is made before.
     Older,
@@ -48,6 +61,8 @@ pub enum ChatsStanding {
     Newer,
     /// It is no database any more.
     Damaged,
+    /// Nobody can tell for now: it is in use, or closed, or the list of the engine is.
+    Unknown,
 }
 
 /// Why a copy was not made or not put back.
@@ -63,6 +78,12 @@ pub enum ChatsError {
     Taken,
     #[error(transparent)]
     Storage(#[from] StorageFailure),
+}
+
+impl From<SystemFailure> for ChatsError {
+    fn from(failure: SystemFailure) -> Self {
+        if failure == SystemFailure::Taken { Self::Taken } else { Self::NotWhole }
+    }
 }
 
 fn io_error(error: &std::io::Error) -> ChatsError {
@@ -91,12 +112,15 @@ fn remove(path: &Path) -> Result<(), ChatsError> {
     }
 }
 
+/// How long whoever has the database is waited for, once an engine is about to open it or a copy is made.
+const WAITS: Duration = Duration::from_secs(5);
+
 /// Opens `path`, which is there. A database with a write-ahead log cannot be read without writing beside it,
-/// so this is no read-only connection; nobody is waited for.
-fn open(path: &Path) -> rusqlite::Result<Connection> {
+/// so this is no read-only connection. Whoever has it is waited for as long as `waits` says.
+fn open(path: &Path, waits: Duration) -> rusqlite::Result<Connection> {
     let connection =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    connection.busy_timeout(Duration::ZERO)?;
+    connection.busy_timeout(waits)?;
     Ok(connection)
 }
 
@@ -107,8 +131,8 @@ fn parts(connection: &Connection) -> rusqlite::Result<i64> {
 
 /// The migrations that ran on the database at `path`; `None` for one nothing was ever written to. One from
 /// before the engine kept a table of them has none.
-fn ran_on(path: &Path) -> rusqlite::Result<Option<BTreeSet<String>>> {
-    let connection = open(path)?;
+fn ran_on(path: &Path, waits: Duration) -> rusqlite::Result<Option<BTreeSet<String>>> {
+    let connection = open(path, waits)?;
     connection.pragma_update(None, "query_only", true)?;
     if parts(&connection)? == 0 {
         return Ok(None);
@@ -151,28 +175,49 @@ impl ChatsDatabase {
         Ok(&self.backups)
     }
 
+    /// Whether there is one, or something nobody may look at.
     pub fn exists(&self) -> bool {
-        self.database.is_file()
+        !is_gone(&self.database)
     }
 
-    /// How it stands to an engine that knows the migrations `known`. What cannot be read for another reason
-    /// than damage is left to the engine.
-    pub fn standing(&self, known: Option<&EngineMigrations>) -> ChatsStanding {
+    /// How it stands to an engine that knows the migrations `known`. Nobody is waited for.
+    pub fn standing(&self, known: &EngineMigrations) -> ChatsStanding {
+        self.stands(known, Duration::ZERO)
+    }
+
+    fn stands(&self, known: &EngineMigrations, waits: Duration) -> ChatsStanding {
         if !self.exists() {
             return ChatsStanding::Usable;
         }
-        let ran = match ran_on(&self.database) {
+        let ran = match ran_on(&self.database, waits) {
             Ok(Some(ran)) => ran,
-            Err(error) if error.sqlite_error_code() == Some(ErrorCode::NotADatabase) => return ChatsStanding::Damaged,
-            Ok(None) | Err(_) => return ChatsStanding::Usable,
+            Ok(None) => return ChatsStanding::Usable,
+            Err(error) => {
+                let is_damaged =
+                    matches!(error.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt));
+                return if is_damaged { ChatsStanding::Damaged } else { ChatsStanding::Unknown };
+            }
         };
-        let Some(known) = known else { return ChatsStanding::Usable };
-        if ran.iter().any(|id| !known.ids.contains(id)) {
+        let known = match known {
+            EngineMigrations::Listed(known) => known,
+            EngineMigrations::Unlisted => return ChatsStanding::Usable,
+            EngineMigrations::Unread => return ChatsStanding::Unknown,
+        };
+        if ran.iter().any(|id| !known.contains(id)) {
             ChatsStanding::Newer
-        } else if known.ids.is_subset(&ran) {
+        } else if known.is_subset(&ran) {
             ChatsStanding::Usable
         } else {
             ChatsStanding::Older
+        }
+    }
+
+    /// Copies it before an engine that knows the migrations `known` opens it, which changes those of an older one as it
+    /// starts. Where nobody can tell, it may.
+    pub fn back_up_before_change(&self, known: &EngineMigrations, at: UtcTimestamp) -> Result<(), ChatsError> {
+        match self.stands(known, WAITS) {
+            ChatsStanding::Older | ChatsStanding::Unknown => self.back_up(at).map(|_| ()),
+            ChatsStanding::Usable | ChatsStanding::Newer | ChatsStanding::Damaged => Ok(()),
         }
     }
 
@@ -181,8 +226,19 @@ impl ChatsDatabase {
         // One whole list decides both: which number the new copy gets and which copies go.
         let mut copies = self.copies()?;
         let count = copies.last().map_or(0, |(count, _)| *count).saturating_add(1);
-        let copy = self.backups_folder()?.join(format!("{PREFIX}{}-{count}{SUFFIX}", stamp(at)?));
-        self.copy_to(&copy, true, || Ok(true))?;
+        let name = format!("{PREFIX}{}-{count}{SUFFIX}", stamp(at)?);
+        // It is named as a copy only when it passed its check.
+        let unfinished = self.backups_folder()?.join(format!(".codepuppy-{}-{name}.tmp", std::process::id()));
+        let copy = self.backups.join(name);
+        remove(&unfinished)?;
+        let named = self.copy_into(&unfinished).and_then(|()| {
+            let restricted = self.hardening.restrict_to_owner(&unfinished);
+            restricted.and_then(|()| fs::rename(&unfinished, &copy)).map_err(|error| io_error(&error))
+        });
+        if let Err(why) = named {
+            remove(&unfinished).ok();
+            return Err(why);
+        }
         copies.push((count, copy.clone()));
         for (_, old) in copies.iter().rev().skip(KEEP) {
             remove(old)?;
@@ -191,54 +247,14 @@ impl ChatsDatabase {
         Ok(copy)
     }
 
-    /// Copies it to `target`, which the user chose. Whether the copy `replaces` what is there is asked once it is whole,
-    /// which may take a while.
-    pub fn export(&self, target: &Path, replaces: impl FnOnce() -> Result<bool, ChatsError>) -> Result<(), ChatsError> {
-        self.copy_to(target, false, replaces)
-    }
-
-    /// Writes a whole copy to `target`: SQLite writes it beside, under a name nobody else uses, and it takes the
-    /// place only when it passes its check.
-    fn copy_to(
-        &self,
-        target: &Path,
-        is_own: bool,
-        replaces: impl FnOnce() -> Result<bool, ChatsError>,
-    ) -> Result<(), ChatsError> {
+    /// Writes a whole copy into `target`, where no file is yet or an empty one. What is there after an error is no copy,
+    /// and whoever chose the place takes it away.
+    pub fn copy_into(&self, target: &Path) -> Result<(), ChatsError> {
         if !self.exists() {
             return Err(ChatsError::Nothing);
         }
-        let name = target.file_name().unwrap_or_default().to_string_lossy();
-        let unfinished = target.with_file_name(format!(".codepuppy-{}-{name}.tmp", std::process::id()));
-        remove(&unfinished)?;
-        let copied = self.copy_whole(&unfinished).and_then(|()| {
-            if is_own {
-                self.hardening.restrict_to_owner(&unfinished).map_err(|error| io_error(&error))?;
-            }
-            let may_replace = replaces()?;
-            if !may_replace {
-                // A rename asks nobody, so the name is taken first.
-                File::create_new(target).map_err(|error| match error.kind() {
-                    ErrorKind::AlreadyExists => ChatsError::Taken,
-                    _ => io_error(&error),
-                })?;
-            }
-            let named = fs::rename(&unfinished, target).map_err(|error| io_error(&error));
-            if named.is_err() && !may_replace {
-                remove(target).ok();
-            }
-            named
-        });
-        if copied.is_err() {
-            remove(&unfinished).ok();
-        }
-        copied
-    }
-
-    fn copy_whole(&self, target: &Path) -> Result<(), ChatsError> {
         let path = target.to_str().ok_or(StorageFailure::Other)?;
-        let source = open(&self.database).map_err(|_| ChatsError::NotWhole)?;
-        source.busy_timeout(Duration::from_secs(5)).map_err(|_| ChatsError::NotWhole)?;
+        let source = open(&self.database, WAITS).map_err(|_| ChatsError::NotWhole)?;
         source.execute("VACUUM INTO ?1", params![path]).map_err(|error| match error.sqlite_error_code() {
             Some(ErrorCode::DiskFull) => ChatsError::Storage(StorageFailure::StorageFull),
             _ => ChatsError::NotWhole,

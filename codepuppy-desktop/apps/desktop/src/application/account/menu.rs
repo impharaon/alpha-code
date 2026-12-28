@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
 use codepuppy_ui::I18nCatalog;
+use feature_account::AccountViewState;
 use feature_account::menu::{MenuAction, MenuProps};
-use feature_account::{AccountViewState, Loaded};
 use feature_settings::FeatureAction as SettingsAction;
 
 use super::*;
@@ -74,15 +74,16 @@ impl HostCore {
         }
     }
 
-    /// Has the system ask where the bills `window` shows go as a table.
+    /// Has the system ask where the bills of the account `window` shows go as a table: all that were said, however
+    /// many of them the page has.
     pub(super) fn export_bills(&mut self, window: WindowId) -> Result<(), HostError> {
         let props = self.pressed_account_page(window)?;
         let locale = self.windows.get(&window).map(|state| state.summary.locale).unwrap_or_default();
         let AccountViewState::SignedIn(view) = props.state else { return Ok(()) };
-        let Loaded::Ready(bills) = view.bills else { return Ok(()) };
+        let Some(said) = &self.account.reads.shown(Some(view.epoch)).ledger.said else { return Ok(()) };
         let catalog = I18nCatalog::new(locale);
         let name = format!("{}.csv", catalog.text(Message::AccountBills));
-        let text = feature_account::bills_file(&bills, &catalog);
+        let text = feature_account::bills_file(&account_binding::bills(said, locale, usize::MAX), &catalog);
         self.windows.ask_system(window, SystemAsk::SaveText { name, text });
         Ok(())
     }

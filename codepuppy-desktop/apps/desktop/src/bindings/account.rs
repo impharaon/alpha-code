@@ -132,7 +132,7 @@ pub(crate) fn state(
             overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
             overview_old: not_refreshed(&reads.overview, locale),
             spend: loaded(&reads.ledger, locale, spend),
-            bills: loaded(&reads.ledger, locale, |said| bills(said, locale)),
+            bills: loaded(&reads.ledger, locale, |said| bills(said, locale, BILL_LINES)),
             ledger_old: not_refreshed(&reads.ledger, locale),
         })),
         Some(snapshot) if snapshot.sign_in_pending => AccountViewState::SigningInPkce {
@@ -185,11 +185,6 @@ fn resets_at(plan: &ActivePlan, at: UtcTimestamp) -> UtcTimestamp {
 /// The moments the page tells of what an account has, which was said at `at`.
 pub(crate) fn moments_of_overview(overview: &AccountOverview, at: UtcTimestamp) -> Vec<UtcTimestamp> {
     overview.plan.iter().map(|plan| resets_at(plan, at)).collect()
-}
-
-/// Those it tells of the bills.
-pub(crate) fn moments_of_bills(ledger: &[LedgerTransaction]) -> Vec<UtcTimestamp> {
-    ledger.iter().take(BILL_LINES).map(|entry| entry.created_at).collect()
 }
 
 fn plan_view(plan: &ActivePlan, said: &Said<AccountOverview>, locale: Locale) -> PlanView {
@@ -255,8 +250,9 @@ const fn kind_name(kind: LedgerKind) -> Message {
     }
 }
 
-fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale) -> Vec<BillView> {
-    let lines = said.what.iter().zip(spend_sources(&said.what)).take(BILL_LINES);
+/// The first `lines` of what was said of the bills.
+pub(crate) fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale, lines: usize) -> Vec<BillView> {
+    let lines = said.what.iter().zip(spend_sources(&said.what)).take(lines);
     let bill = |(entry, source): (&LedgerTransaction, Option<SpendSource>)| {
         let WallTime { year, month, day, hour, minute, second } = said.clock.at(entry.created_at);
         let kind = kind_name(entry.kind);

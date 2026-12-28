@@ -175,6 +175,27 @@ fn a_held_amount_is_not_in_the_summed_column_of_the_bills_file() {
     assert_eq!(cny_sum, 187.2, "only settled/credited CNY rows sum up, never the held amount");
 }
 
+/// The page has room for some of them, the file for all that were said.
+#[test]
+fn every_bill_that_was_said_is_in_the_saved_file() {
+    let world = world("account-many-bills");
+    let used = |seq| line(seq, "usage_settled", ("wallet", -100), 0, Some("model.invoke.chat"));
+    world.platform.state().ledger["transactions"] = (1..=61).rev().map(used).collect();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    let shown = drawn(&rt).iter().filter(|(key, _)| key.ends_with("-amount")).count();
+
+    let place = world.folder.path.join("many.csv");
+    press(&mut rt, "account/bills-export");
+    refresh(&mut rt);
+    rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    refresh(&mut rt);
+    until(&mut rt, "the file", |_| place.exists());
+    let saved = std::fs::read_to_string(&place).unwrap();
+    assert_eq!((shown, saved.lines().count()), (50, 1 + 61));
+}
+
 /// More lines than one page of the ledger holds: the costs of the seven days are the sum of all of them, however many
 /// pages they are on, and what lies before those days is not read. When the third (last) page is refused, no partial
 /// sum is shown on initial load, and a later refresh keeps the complete sum with an incomplete notice.

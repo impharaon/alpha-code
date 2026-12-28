@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use crate::entrypoints::{Asked, NOW, Platform, PlatformState, Reply, World, exchange, serve};
 use crate::fixtures::CountingSecrets;
 use crate::packages::{bare, dev_kit, file_node, install, repo, reseal, unprefixed};
-use crate::support::write;
+use crate::support::{command_lines, write};
 
 /// Names the application whose packaged engine a run uses.
 pub const CANDIDATE_APP: &str = "CODEPUPPY_CANDIDATE_APP";
@@ -872,12 +872,8 @@ impl Machine {
 
     /// Ends the engine of this data root from outside, as a crash does.
     pub fn engine_crashes(&self) {
-        let mark = self.mark.get().expect("the application was started");
-        let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
-        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-        let entry = self.install.entry.to_str().unwrap();
-        let own = listed.lines().filter(|line| line.contains(mark) && line.contains(entry));
-        let pids: Vec<_> = own.filter_map(|line| line.split_whitespace().next()).collect();
+        let own = self.engine_processes();
+        let pids: Vec<_> = own.iter().filter_map(|line| line.split_whitespace().next()).collect();
         assert!(!pids.is_empty(), "no engine runs");
         assert!(Command::new("/bin/kill").arg("-9").args(&pids).status().unwrap().success());
     }
@@ -1015,10 +1011,8 @@ pub fn engine_of(folder: &Path) -> (EngineInstall, &'static str) {
 /// The processes of this computer that run the engine of `install`, each by its number and its command line: one that
 /// took the place of another is told from it.
 pub fn processes_of(install: &EngineInstall) -> Vec<String> {
-    let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
-    let entry = install.entry.to_str().unwrap().to_owned();
-    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    listed.lines().filter(|line| line.contains(&entry)).map(str::to_owned).collect()
+    let entry = install.entry.to_str().unwrap();
+    command_lines().into_iter().filter(|line| line.contains(entry)).collect()
 }
 
 /// The engine of this repository, started from its sources by `bun`. Its files are put into `app`.

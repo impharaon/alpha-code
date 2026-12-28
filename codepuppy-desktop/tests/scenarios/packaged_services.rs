@@ -727,12 +727,11 @@ fn the_connectors_of_the_application_run_once_they_are_used() {
     let bench = Bench::new("first-use");
     let programs = bench.machine.install.entry.parent().unwrap().to_owned();
     let running = || {
-        let listed = String::from_utf8(done(Command::new("/bin/ps").args(["-axww", "-o", "command="]))).unwrap();
         let is_one = |line: &str| {
             let of = |service: &str| line.contains(programs.join(service).to_str().unwrap());
             of("office-mcp/server.py") || of("video-mcp/server.js") || of("cua-mcp/server.js")
         };
-        listed.lines().filter(|line| is_one(line)).map(str::to_owned).collect::<Vec<_>>()
+        support::command_lines().into_iter().filter(|line| is_one(line)).collect::<Vec<_>>()
     };
     let mut run = Run::start(&bench.machine);
     run.sends("hi", "hello");
@@ -953,7 +952,6 @@ fn the_computer_driver_says_what_it_lacks_and_asks_nobody() {
     run.wait("the end of the turn", |rt| node(rt, "conversation/stop").is_none());
     assert_eq!(std::fs::read(&started).unwrap(), uses, "it did not click");
     run.quits();
-    let left = done(Command::new("/bin/ps").args(["-Awwo", "command="]));
-    let left = String::from_utf8_lossy(&left).into_owned();
-    assert!(!left.lines().any(|line| line.contains(driver.to_str().unwrap())), "the driver is left");
+    let is_it = |line: &String| line.contains(driver.to_str().unwrap());
+    assert!(!support::command_lines().iter().any(is_it), "the driver is left");
 }

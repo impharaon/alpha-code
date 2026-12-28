@@ -7,9 +7,9 @@ use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::ports::TimestampedIdMint;
 use serde::{Deserialize, Serialize};
 
-use crate::Snapshot;
 use crate::composer::{MadeKind, slash_call};
 use crate::timeline::{PartContent, SaidAs, TimelineMessage};
+use crate::{CommandSent, Snapshot};
 
 /// How many calls are kept of one chat and of all of them, as the released client does. The oldest go first.
 const IN_A_CHAT: usize = 16;
@@ -102,8 +102,16 @@ impl Snapshot {
     pub(crate) fn finds_what_was_called(&mut self, session: &SessionId) {
         let calls = &self.unsent.called;
         let went = self.commands.iter().filter(|(_, of)| &of.chat == session && of.may_run);
-        let is_looked_for = |id: &MessageId| !calls.iter().any(|call| call.sent == *id);
-        let has_open = went.clone().any(|(id, of)| of.said.is_some() && is_looked_for(id));
+        let of_chat = || calls.iter().filter(|call| &call.chat == session);
+        let is_full = of_chat().count() >= IN_A_CHAT;
+        // One there was no room for is not looked for again.
+        let is_let_go = |of: &CommandSent| {
+            let mut kept = of_chat().filter_map(|call| self.commands.get(&call.sent));
+            is_full && kept.any(|later| later.pressed > of.pressed)
+        };
+        let is_looked_for =
+            |id: &MessageId, of: &CommandSent| !calls.iter().any(|call| call.sent == *id) && !is_let_go(of);
+        let has_open = went.clone().any(|(id, of)| of.said.is_some() && is_looked_for(id, of));
         let Some(chat) = self.timelines.get(session).filter(|_| has_open) else { return };
         let came = went.map(|(id, of)| (id, of, of.sent.came_since(MadeKind::Said, chat.said_from_the_last()).ids));
         let came: Vec<_> = came.collect();
@@ -114,7 +122,7 @@ impl Snapshot {
                 && chat.message(message).is_some_and(|message| message.facts.said_as == SaidAs::Words)
         };
         let mut found = Vec::new();
-        for (id, of, ids) in came.iter().filter(|(id, ..)| is_looked_for(id)) {
+        for (id, of, ids) in came.iter().filter(|(id, of, _)| is_looked_for(id, of)) {
             let Some(said) = of.said.as_ref().map(|said| &said.submission.text) else { continue };
             let is_of_a_later = |message: &str| {
                 let mut later = came.iter().filter(|(_, other, _)| other.pressed > of.pressed);

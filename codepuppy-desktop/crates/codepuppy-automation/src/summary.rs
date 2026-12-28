@@ -374,14 +374,11 @@ pub struct AccountSummaries {
 
 impl AccountSummaries {
     pub fn of(service: &AutomationService) -> Self {
-        let wishes = service.pause_wishes();
+        let is_wanted = |paused: bool| service.pause_wishes().any(|wish| wish == paused);
         Self {
             plain: Arc::new(service.summary_with_local_pause_wish(None)),
-            pausing: wishes.values().any(|w| *w).then(|| Arc::new(service.summary_with_local_pause_wish(Some(true)))),
-            resuming: wishes
-                .values()
-                .any(|w| !*w)
-                .then(|| Arc::new(service.summary_with_local_pause_wish(Some(false)))),
+            pausing: is_wanted(true).then(|| Arc::new(service.summary_with_local_pause_wish(Some(true)))),
+            resuming: is_wanted(false).then(|| Arc::new(service.summary_with_local_pause_wish(Some(false)))),
         }
     }
 

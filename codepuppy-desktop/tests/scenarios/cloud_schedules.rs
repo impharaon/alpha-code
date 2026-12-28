@@ -21,7 +21,7 @@ mod wave2;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codepuppy_automation::AutomationTask;
+use codepuppy_automation::{AutomationTask, ScheduleSpec};
 use codepuppy_desktop::bindings::sidebar::{NEW_KEY, PAUSE_KEY, task_key};
 use codepuppy_desktop::{DesktopHost, PlatformWriteHardening, Surface, WindowShell};
 use codepuppy_storage::{AutomationsFileStore, resolve_data_layout};
@@ -1723,6 +1723,11 @@ fn p0_1_remove_stops_active_jobs_keeps_finished_files_and_bring_home_follows_run
     assert_eq!(std::fs::read(folder.join(".codepuppy/runs/job_home/artifacts/home.md")).unwrap(), ANOTHER);
 }
 
+/// The ledger of somebody whose cloud was asked for that, with nothing heard of it.
+fn asked_to_pause(paused: bool) -> Value {
+    json!([{ "id": "request_pause", "account": "acct_a", "wish": { "pauseAll": paused }, "isSent": true }])
+}
+
 #[test]
 fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
     let world = World::new("p0-5-pause-wish-restart");
@@ -1732,12 +1737,12 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
     make(&mut rt, "每小时看一次邮件", false);
     let local_id = tasks(&host)[1].id.clone();
 
-    // Crash right after begin_pause_wish(true) persisted pauseWish: true while paused is still false.
+    // Crash right after the cloud was asked for the pause, which is on disk while paused is still false.
     drop(guard.0.take());
     host.shutdown(PATIENCE);
     drop((rt, host));
     let mut on_disk = written(&world);
-    on_disk["pauseWishes"] = json!({ "acct_a": true });
+    on_disk["accepted"] = asked_to_pause(true);
     std::fs::write(ledger(&world), on_disk.to_string()).unwrap();
 
     let gate = holds_changes(&world);
@@ -1746,14 +1751,14 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
     assert_eq!(
         text_of(&rt, "automation/state").as_deref(),
         Some("Paused"),
-        "open pauseWishes on startup must show Paused on the cloud task page right away"
+        "an open pause on startup must show Paused on the cloud task page right away"
     );
     assert_eq!(label_of(&rt, PAUSE_KEY).as_deref(), Some("Resume all"));
     press_only(&mut rt, &task_key(&local_id));
     assert_eq!(
         text_of(&rt, "automation/state").as_deref(),
         Some("Paused"),
-        "open pauseWishes on startup must show Paused on the local task page instead of silently holding automations still"
+        "an open pause on startup must show Paused on the local task page instead of silently holding automations still"
     );
     wait_cloud(&mut rt, &gate);
     world.platform.state().schedules.gate = None;
@@ -1763,17 +1768,17 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
         (
             kept(&world)[0]["enabled"].as_bool(),
             host.automation_snapshot().unwrap().paused,
-            written(&world).get("pauseWishes")
+            written(&world).get("accepted")
         ),
         (Some(false), true, None)
     );
 
-    // Undoing pause (paused: true, pauseWishes[acct_a]: false) found at startup shows resuming until cloud refuses and settles back.
+    // Undoing pause (paused: true, and acct_a wants to go on) found at startup shows resuming until cloud refuses and settles back.
     drop(guard.0.take());
     host.shutdown(PATIENCE);
     drop((rt, host));
     let mut on_disk = written(&world);
-    on_disk["pauseWishes"] = json!({ "acct_a": false });
+    on_disk["accepted"] = asked_to_pause(false);
     std::fs::write(ledger(&world), on_disk.to_string()).unwrap();
     fates(&world, &[Fate::Refused(429, "rate_limited")]);
     let gate = holds_changes(&world);
@@ -1792,7 +1797,7 @@ fn p0_5_open_pause_wish_on_startup_shows_paused_and_settles_with_cloud() {
         (
             kept(&world)[0]["enabled"].as_bool(),
             host.automation_snapshot().unwrap().paused,
-            written(&world).get("pauseWishes")
+            written(&world).get("accepted")
         ),
         (Some(false), true, None)
     );
@@ -1932,6 +1937,83 @@ fn doubt_2_10_pause_and_queued_wishes_belong_to_originating_account_across_switc
     assert_eq!(
         (b_enabled_after_restart, a_enabled_on_return, b_untouched_while_a_inflight, a_settled_after_inflight_ok),
         (Some(true), Some(false), (Some(true), false), (Some(false), true)),
+    );
+}
+
+/// What is accepted is owed to its account, also when the application dies before its turn came, and when somebody
+/// else is signed in as its turn comes.
+#[test]
+fn what_waited_for_its_turn_is_done_for_its_account_after_a_crash_and_after_another_account() {
+    let world = World::new("cloud-owed-after-a-crash");
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, true);
+    press(&mut rt, "automation/tab#2");
+    let mut other = another_window(&host);
+    let stands = |world: &World, host: &DesktopHost| {
+        let there = kept(world).remove(0);
+        let task = tasks(host).remove(0);
+        let ScheduleSpec::Cron { expr } = &task.schedule else { panic!("{task:?}") };
+        let (cron, here) = (there["cron"].as_str().unwrap().to_owned(), expr.expression().to_owned());
+        (cron, here, there["enabled"] == true, task.enabled, host.automation_snapshot().unwrap().paused)
+    };
+
+    // Its account leaves while a switch-off waits behind an edit the cloud has not answered yet.
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/repeat");
+    press_only(&mut rt, "automation/repeat#1");
+    wait_cloud(&mut rt, &gate);
+    press_only(&mut other, "automation/enabled");
+    account_becomes(&world, &mut rt, "acct_b");
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    assert_eq!(gate.overstayed(), 0);
+    let asked_by_b = asked_by(&world, "PATCH /v1/cloud/schedules").iter().filter(|by| *by == "acct_b").count();
+    assert_eq!((asked_by_b, stands(&world, &host).2), (0, true), "nobody else asks for it");
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    pass(&world, &mut rt, 61_000);
+    let after_another_account = stands(&world, &host);
+
+    // The next ones the application dies upon: the pause waits, the edit is on its way, somebody else signed in.
+    settled(&mut other);
+    if !after_another_account.3 {
+        press(&mut other, "automation/enabled");
+        settled(&mut other);
+    }
+    go(&mut rt, Surface::Automations);
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/repeat");
+    press_only(&mut rt, "automation/repeat#0");
+    wait_cloud(&mut rt, &gate);
+    press_only(&mut other, PAUSE_KEY);
+    account_becomes(&world, &mut rt, "acct_b");
+    let as_it_died = std::fs::read(ledger(&world)).unwrap();
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    drop(guard.0.take());
+    drop(other);
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    std::fs::write(ledger(&world), as_it_died).unwrap();
+
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    pass(&world, &mut rt, 61_000);
+    let under_another = stands(&world, &host).2;
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    pass(&world, &mut rt, 61_000);
+    let after_the_crash = stands(&world, &host);
+
+    let (workdays, daily) = (String::from("0 9 * * 1-5"), String::from("0 9 * * *"));
+    assert_eq!(
+        (after_another_account, under_another, after_the_crash, written(&world).get("accepted")),
+        ((workdays.clone(), workdays, false, false, false), true, (daily.clone(), daily, false, true, true), None,),
+        "{:?}",
+        changes(&world)
     );
 }
 

@@ -2408,3 +2408,29 @@ fn guard_2_staged_waiting_and_followed_run_executes_and_bills_only_owning_accoun
         (RunPhase::Staged, RunPhase::Staged, 0, true, true, true),
     );
 }
+
+/// Settling a pause of one account once ended a run another one had started by hand.
+#[test]
+fn the_pause_of_one_account_ends_no_run_of_another() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let (acct_a, acct_b) = (AccountId::new("acct_a").unwrap(), AccountId::new("acct_b").unwrap());
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_b.clone()));
+    let mut service = service_with(&harness, hourly("auto_at_work", CatchUpPolicy::SkipMissed));
+    for id in ["auto_b", "auto_a"] {
+        service.upsert_task(hourly(id, CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    }
+    service.run_now(&automation("auto_at_work"), &harness.ctx()).unwrap();
+    let of_b = started(&service.run_now(&automation("auto_b"), &harness.ctx()).unwrap()).0.clone();
+    harness.engine.set_account(Some(acct_a.clone()));
+    let of_a = started(&service.run_now(&automation("auto_a"), &harness.ctx()).unwrap()).0.clone();
+    let phases = |service: &AutomationService| [&of_a, &of_b].map(|run| service.run(run).unwrap().phase.clone());
+    assert_eq!(phases(&service), [RunPhase::Queued, RunPhase::Queued]);
+
+    service.set_paused_for(Some(&acct_a), true, &harness.ctx()).unwrap();
+    assert_eq!(
+        (phases(&service), phases(&AutomationService::load(&harness.storage).unwrap())),
+        ([RunPhase::Cancelled, RunPhase::Queued], [RunPhase::Cancelled, RunPhase::Queued]),
+    );
+}

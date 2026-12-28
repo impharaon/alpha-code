@@ -6735,14 +6735,14 @@ mod tests {
         let pausing =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 
-        // Force paused: true + open resume wish `pause_wishes[acct_a]: false` with unknown cloud answer.
+        // Force paused: true + an accepted resume of acct_a with unknown cloud answer.
         let acct = AccountId::new("acct_a").unwrap();
         host.core
             .borrow_mut()
             .automation_inline(|h, ids, clock| {
                 h.in_ledger(ids, clock, |s, c| {
                     s.set_paused(true, c)?;
-                    s.begin_pause_wish_for(&acct, false, true, c)
+                    s.accept_change(codepuppy_automation::CloudWish::PauseAll(false), Some(acct), c)
                 })
             })
             .unwrap();
@@ -6916,7 +6916,7 @@ mod tests {
         let wish_on_disk_while_unconfirmed =
             codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish_of(&acct);
 
-        // 3. Network recovers and background `look()` runs: `pause_wishes[acct]` switches server back to
+        // 3. Network recovers and background `look()` runs: the resume that is still owed switches server back to
         // `enabled = true` and settles cleanly.
         world.cloud.schedule_change_ambiguous.store(false, Ordering::SeqCst);
         {

@@ -1030,13 +1030,7 @@ impl HostCore {
 
     /// The desk for what is only asked and not ledgered: it is there even when the runs are not.
     pub(super) fn free_cloud_desk(&self) -> Result<CloudDesk, HostError> {
-        self.free_cloud_desk_of(self.account.epoch())
-    }
-
-    /// The same for what was asked for under `epoch`. An account that has left has nothing sent any more.
-    pub(super) fn free_cloud_desk_of(&self, epoch: AccountEpoch) -> Result<CloudDesk, HostError> {
-        let epoch = if self.account.is_still(epoch) { self.account.epoch() } else { epoch };
-        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)
+        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
     }
 
     /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.

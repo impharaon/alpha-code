@@ -4,16 +4,15 @@
 use std::path::PathBuf;
 
 use codepuppy_automation::{
-    ChangeOrigin, CloudWish, NewTaskDraft, PendingScheduleQuestion, RowEditState, SavingState, Summary, TaskOptions,
-    TaskPageEdits, TaskSettingChange, TaskSummary,
+    CloudWish, NewTaskDraft, PendingScheduleQuestion, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
+    TaskSettingChange, TaskSummary,
 };
-use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, Row, Setting, TaskFilter, TextInput};
 
-use super::changes::{Making, Wish, change_origin, is_origin_current};
+use super::in_cloud::in_ledger_change;
 use super::*;
 use crate::windows::PageTextField;
 
@@ -245,8 +244,6 @@ impl Own<'_, AutomationScope> {
     /// `press` of `window` came to its end, however it ended.
     pub(super) fn end_press(&mut self, window: Option<WindowId>, press: Option<&Press>) {
         let (Some(window), Some(press)) = (window, press) else { return };
-        // The window may be gone, and what it asked for has ended all the same.
-        self.changes.ended(window, press);
         if let Some(part) = self.window(window) {
             part.end(press);
         }
@@ -508,29 +505,8 @@ impl HostCore {
             return Ok(());
         }
         self.own::<AutomationScope>().on_page(window, |part| part.new_task().id = Some(id.clone()));
-        self.in_turn(window, Wish::Make(Box::new(Making { task, project, options, in_cloud: new.in_cloud })))
-    }
-
-    pub(super) fn make_where_it_starts(
-        &mut self,
-        window: WindowId,
-        origin: ChangeOrigin,
-        making: Making,
-    ) -> Result<(), HostError> {
-        let Making { task, project, options, in_cloud } = making;
-        let id = task.id.clone();
-        let begun = if in_cloud {
-            self.make_in_cloud(window, origin, task, project, options)
-        } else if !is_origin_current(&self.account, &origin) {
-            Err(CloudError::StaleEpoch.into())
-        } else {
-            self.automation_job(AutomationJob {
-                window: Some(window),
-                press: Some(Press::Make),
-                change: Box::new(move |host, ids, clock| host.create(task, project, options, ids, clock)),
-                settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
-            })
-        };
+        let wish = CloudWish::Make { task: Box::new(task), project, options, in_cloud: new.in_cloud };
+        let begun = self.in_turn(window, Press::Make, wish);
         self.own::<AutomationScope>().has_begun(window, &Press::Make, begun).or_else(|error| {
             self.own::<AutomationScope>().on_page(window, |part| part.new_task().failure = Some(words(&error)));
             Ok(())
@@ -630,24 +606,17 @@ impl HostCore {
         let ticket = part.save(&id, change.clone(), Saving::UnderWay);
         // Every change has a ticket of its own, so the control that made one never waits.
         part.begin(Press::Save(ticket));
-        if change.is_told_to_the_cloud() {
-            return self.in_turn(window, Wish::Save { id, change, ticket });
-        }
-        self.save(window, change_origin(&self.account), id, change, ticket)
-    }
-
-    /// Saves the change `ticket` where the automation is kept now.
-    pub(super) fn save(
-        &mut self,
-        window: WindowId,
-        origin: ChangeOrigin,
-        id: AutomationId,
-        change: Change,
-        ticket: u64,
-    ) -> Result<(), HostError> {
         let press = Press::Save(ticket);
-        let settled = Arc::new(move |own: &mut Own<'_, AutomationScope>, res| own.saved(window, ticket, res));
-        let begun = self.run_cloud_wish(window, origin, press.clone(), CloudWish::Save { id, change }, settled);
+        let begun = if change.is_told_to_the_cloud() {
+            self.in_turn(window, press.clone(), CloudWish::Save { id, change })
+        } else {
+            self.automation_job(AutomationJob {
+                window: Some(window),
+                press: Some(press.clone()),
+                change: in_ledger_change(move |service, ctx| service.update_task(&id, change.edit(), ctx)),
+                settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
+            })
+        };
         let mut own = self.own::<AutomationScope>();
         let told = own.has_begun(window, &press, begun).err().and_then(|error| own.saved(window, ticket, Err(error)));
         told.map_or(Ok(()), Err)

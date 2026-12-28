@@ -1,16 +1,18 @@
 //! Tasks the cloud starts by itself.
 
-use codepuppy_contracts::entities::{AccountId, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, AutomationId, CloudJobId, CloudScheduleId, RequestId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
 
 use super::{Harness, at, automation};
 use crate::runner::{
-    AutomationTask, CloudJobState, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, GONE, TaskEdit,
+    AutomationTask, BeginCloudWish, ChangeHeard, ChangeQueue, CloudJobState, CloudOwner, CloudPass, CloudPlace,
+    CloudRun, CloudTurn, CloudWish, CloudWishAnswer, CreatedOrphan, DueWork, GONE, RunPhase, SettledCloudWish,
+    TaskEdit,
 };
 use crate::schedule::{CatchUpPolicy, ScheduleSpec};
-use crate::{AutomationService, DomainError};
+use crate::{AutomationService, DomainError, TaskSettingChange};
 
 const HOUR: u32 = 3_600_000;
 const START: i64 = 1_797_814_800_000;
@@ -199,6 +201,31 @@ fn what_the_cloud_passed_over_is_asked_for_once_it_was_due_and_kept_once() {
     assert_eq!((service.cloud_passes(&id).len(), service.cloud_passes(&id)[99].at), (100, at(START + 100_149)));
 }
 
+/// What `acct_a` changes, as far as this computer carries it out.
+fn begin(service: &mut AutomationService, wish: CloudWish, harness: &Harness) -> BeginCloudWish {
+    let acct = account("acct_a");
+    harness.engine.set_account(Some(acct.clone()));
+    let id = service.accept_change(wish, Some(acct), &harness.ctx()).unwrap();
+    service.begin_change(&id, Some(owner()), true, &harness.ctx()).unwrap()
+}
+
+fn moves(id: &AutomationId) -> CloudWish {
+    CloudWish::Save { id: id.clone(), change: TaskSettingChange::InCloud(true) }
+}
+
+/// The cloud answers to the change that was made last, and whoever made it is there to hear of it.
+fn settle(
+    service: &mut AutomationService,
+    answer: CloudWishAnswer,
+    is_current: bool,
+    harness: &Harness,
+) -> (Result<SettledCloudWish, DomainError>, Option<CreatedOrphan>) {
+    let last = service.accepted_changes().last().map(|change| change.id.clone());
+    let id = last.unwrap_or_else(|| RequestId::new("request_over").unwrap());
+    let heard = ChangeHeard { is_current, is_told: true, is_refused: false };
+    service.settle_change(&id, Some(answer), heard, &harness.ctx())
+}
+
 #[test]
 fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     let harness = Harness::at(START);
@@ -255,9 +282,7 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
 
 #[test]
 fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and_queries_runs() {
-    use crate::runner::{
-        BeginCloudWish, CloudCreateReply, CloudWish, CloudWishAnswer, CreatedOrphan, OpenCloudWishAction, TaskOptions,
-    };
+    use crate::runner::{CloudCreateReply, OpenCloudWishAction, TaskOptions};
 
     let harness = Harness::at(START);
     let mut service = AutomationService::load(&harness.storage).unwrap();
@@ -272,12 +297,10 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         anchor: at(START),
         next_due: None,
     };
-    let wish = CloudWish::Make { task: Box::new(task), project: None, options: TaskOptions::default() };
+    let wish = CloudWish::Make { task: Box::new(task), project: None, options: TaskOptions::default(), in_cloud: true };
 
     // 1. begin_cloud_wish persists PendingCloudSchedule BEFORE POST leaves; Unclear keeps it, CertainlyNotMade clears it.
-    let BeginCloudWish::Open(open) =
-        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), true, &harness.ctx()).unwrap()
-    else {
+    let BeginCloudWish::Open(open) = begin(&mut service, wish.clone(), &harness) else {
         panic!("expected Open");
     };
     assert_eq!(AutomationService::load(&harness.storage).unwrap().pending_cloud_schedules().len(), 1);
@@ -286,7 +309,8 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     };
     assert!(on);
 
-    let (res, orphan) = service.settle_cloud_wish(
+    let (res, orphan) = settle(
+        &mut service,
         CloudWishAnswer::Created {
             attempt: attempt_1.clone(),
             account: account("acct_a"),
@@ -295,7 +319,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
             reply: CloudCreateReply::Unclear,
         },
         true,
-        &harness.ctx(),
+        &harness,
     );
     assert!(res.is_ok() && orphan.is_none());
     assert_eq!(
@@ -304,7 +328,8 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
         "Unclear reply keeps pending entry on disk"
     );
 
-    let (res, _) = service.settle_cloud_wish(
+    let (res, _) = settle(
+        &mut service,
         CloudWishAnswer::Created {
             attempt: attempt_1,
             account: account("acct_a"),
@@ -313,7 +338,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
             reply: CloudCreateReply::CertainlyNotMade,
         },
         true,
-        &harness.ctx(),
+        &harness,
     );
     assert!(res.is_ok());
     assert_eq!(
@@ -323,15 +348,14 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
     );
 
     // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
-    let BeginCloudWish::Open(open_2) =
-        service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), true, &harness.ctx()).unwrap()
-    else {
+    let BeginCloudWish::Open(open_2) = begin(&mut service, wish, &harness) else {
         panic!("expected Open");
     };
     let OpenCloudWishAction::CreateSchedule { attempt: attempt_2, .. } = open_2.action else {
         panic!("expected CreateSchedule");
     };
-    let (res, orphan) = service.settle_cloud_wish(
+    let (res, orphan) = settle(
+        &mut service,
         CloudWishAnswer::Created {
             attempt: attempt_2.clone(),
             account: account("acct_a"),
@@ -340,7 +364,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
             reply: CloudCreateReply::Made(Box::new(place("sch_9"))),
         },
         false,
-        &harness.ctx(),
+        &harness,
     );
     assert!(res.unwrap().stale_epoch && orphan.is_none() && service.task(&id).is_none());
     assert_eq!(
@@ -350,7 +374,8 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
     // 3. Made arriving under current epoch when storage fails returns CreatedOrphan for immediate teardown.
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
-    let (res, orphan) = service.settle_cloud_wish(
+    let (res, orphan) = settle(
+        &mut service,
         CloudWishAnswer::Created {
             attempt: attempt_2.clone(),
             account: account("acct_a"),
@@ -359,7 +384,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
             reply: CloudCreateReply::Made(Box::new(place("sch_10"))),
         },
         true,
-        &harness.ctx(),
+        &harness,
     );
     assert!(res.is_err());
     assert_eq!(
@@ -382,7 +407,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
 #[test]
 fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
-    use crate::runner::{BeginCloudWish, CloudTaskWish, CloudWish, CloudWishAnswer, OpenCloudWishAction};
+    use crate::runner::{CloudTaskWish, OpenCloudWishAction};
 
     let harness = Harness::at(START);
     let acct = account("acct_a");
@@ -420,14 +445,13 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
 
     // PauseAll must exclude tasks with open Remove/BringHome wishes from `turns`, and settling PauseAll
     // (or updating a place via `move_task`) must never wipe an open wish on that schedule.
-    let BeginCloudWish::Open(open) =
-        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap()
-    else {
+    let BeginCloudWish::Open(open) = begin(&mut service, CloudWish::PauseAll(true), &harness) else {
         panic!("expected Open PauseAll");
     };
     let OpenCloudWishAction::PauseAll { turns, .. } = open.action else { panic!("expected PauseAll") };
     let turned_ids: Vec<_> = turns.iter().map(|t| t.id.clone()).collect();
-    let (res, _) = service.settle_cloud_wish(
+    let (res, _) = settle(
+        &mut service,
         CloudWishAnswer::PauseAll {
             account: acct.clone(),
             paused: true,
@@ -440,7 +464,7 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
             elsewhere: None,
         },
         true,
-        &harness.ctx(),
+        &harness,
     );
     res.unwrap();
 
@@ -456,7 +480,7 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
 
 #[test]
 fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_missed_policy_on_refusal() {
-    use crate::runner::{CloudCreateReply, CloudWish, CloudWishAnswer, CreatedSchedulePurpose};
+    use crate::runner::{CloudCreateReply, CreatedSchedulePurpose};
 
     // 2026-12-28 08:59:55 UTC+8 -> due at 09:00:00 UTC+8 (+5_000 ms).
     const T_0859_55: i64 = 1_798_419_595_000;
@@ -492,10 +516,7 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
     // Begin moving all three to the cloud at 08:59:55 (before 09:00:00).
     let mut attempts = Vec::new();
     for id in [&moved_id, &skip_refused_id, &catch_refused_id] {
-        let crate::BeginCloudWish::Open(open) = service
-            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), true, &harness.ctx())
-            .unwrap()
-        else {
+        let crate::BeginCloudWish::Open(open) = begin(&mut service, moves(id), &harness) else {
             panic!("expected Open");
         };
         let crate::OpenCloudWishAction::CreateSchedule { attempt, .. } = open.action else {
@@ -516,7 +537,8 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
     );
 
     // `moved_id` succeeds in cloud -> attached in cloud, 0 local runs.
-    let (res, _) = reloaded.settle_cloud_wish(
+    let (res, _) = settle(
+        &mut reloaded,
         CloudWishAnswer::Created {
             attempt: attempts[0].clone(),
             account: acct.clone(),
@@ -525,14 +547,15 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
             reply: CloudCreateReply::Made(Box::new(place("sch_moved"))),
         },
         true,
-        &harness.ctx(),
+        &harness,
     );
     res.unwrap();
 
     // `skip_refused_id` and `catch_refused_id` are definitely refused -> local execution resumes and
     // applies each plan's missed-time CatchUpPolicy (`SkipMissed` skips 09:00; `RunOnceOnWake` catches up once).
     for (id, attempt) in [(&skip_refused_id, &attempts[1]), (&catch_refused_id, &attempts[2])] {
-        let (res, _) = reloaded.settle_cloud_wish(
+        let (res, _) = settle(
+            &mut reloaded,
             CloudWishAnswer::Created {
                 attempt: attempt.clone(),
                 account: acct.clone(),
@@ -541,7 +564,7 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
                 reply: CloudCreateReply::CertainlyNotMade,
             },
             true,
-            &harness.ctx(),
+            &harness,
         );
         res.unwrap();
     }
@@ -560,9 +583,8 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
 
 #[test]
 fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_served() {
-    use crate::{BeginCloudWish, CloudWish, Ran, RunState};
+    use crate::{Ran, RunState};
 
-    let acct = account("acct_a");
     let harness = Harness::at(START);
     let served_id = automation("auto_served_domain");
     let unknown_id = automation("auto_unknown_domain");
@@ -584,10 +606,7 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
                 &harness.ctx(),
             )
             .unwrap();
-        let BeginCloudWish::Open(open) = service
-            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), true, &harness.ctx())
-            .unwrap()
-        else {
+        let BeginCloudWish::Open(open) = begin(&mut service, moves(id), &harness) else {
             panic!("expected Open");
         };
         let crate::OpenCloudWishAction::CreateSchedule { attempt, .. } = open.action else {
@@ -626,7 +645,7 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
 
 #[test]
 fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
-    use crate::{BeginCloudWish, CloudWish, OpenCloudWishAction, TaskOptions};
+    use crate::{OpenCloudWishAction, TaskOptions};
 
     let acct = account("acct_a");
     let harness = Harness::at(START);
@@ -651,15 +670,13 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
         )
         .unwrap();
 
-    // 1. PauseAll(true) opens `pause_wishes[acct] = true` while local `place.enabled` is still `true` (answer lost).
-    let begun_pause =
-        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap();
+    // 1. PauseAll(true) is owed to the account while local `place.enabled` is still `true` (answer lost).
+    let begun_pause = begin(&mut service, CloudWish::PauseAll(true), &harness);
     assert!(matches!(begun_pause, BeginCloudWish::Open(_)));
     assert_eq!(service.pause_wish_of(&acct), Some(true));
 
-    // 2. Reversing with PauseAll(false) while `pause_wishes[acct]` is open MUST still send `on: true` and persist `Some(false)`.
-    let begun_resume =
-        service.begin_cloud_wish(CloudWish::PauseAll(false), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap();
+    // 2. Reversing with PauseAll(false) while that is owed MUST still send `on: true` and persist the resume.
+    let begun_resume = begin(&mut service, CloudWish::PauseAll(false), &harness);
     let turns = match begun_resume {
         BeginCloudWish::Open(open) => match open.action {
             OpenCloudWishAction::PauseAll { paused: false, turns } => turns,
@@ -673,10 +690,7 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
 
 #[test]
 fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
-    use crate::{
-        BeginCloudWish, CloudCreateReply, CloudLookUpdate, CloudWish, CloudWishAnswer, InFlightCloudWishes,
-        OpenCloudWishAction, TaskOptions,
-    };
+    use crate::{CloudCreateReply, CloudLookUpdate, InFlightCloudWishes, OpenCloudWishAction, TaskOptions};
 
     #[derive(Clone, Copy, Debug)]
     enum Act {
@@ -847,16 +861,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
         match act {
             Act::Move => {
                 if st.service.cloud_place(&plan_id).is_none()
-                    && let BeginCloudWish::Open(open) = st
-                        .service
-                        .begin_cloud_wish(
-                            CloudWish::MoveToCloud(plan_id.clone()),
-                            Some(cloud_owner.clone()),
-                            Some(&acct),
-                            true,
-                            &harness.ctx(),
-                        )
-                        .unwrap()
+                    && let BeginCloudWish::Open(open) = begin(&mut st.service, moves(&plan_id), &harness)
                 {
                     let OpenCloudWishAction::CreateSchedule { attempt, on, purpose, .. } = open.action else {
                         unreachable!()
@@ -864,7 +869,8 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                     st.cloud.delayed_commit = None;
                     st.cloud.set_schedule(on, st.cloud.cloud_now_ms);
                     st.cloud.maybe_fire();
-                    let (res, _) = st.service.settle_cloud_wish(
+                    let (res, _) = settle(
+                        &mut st.service,
                         CloudWishAnswer::Created {
                             attempt,
                             account: acct.clone(),
@@ -873,23 +879,14 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             reply: CloudCreateReply::Made(Box::new(make_place(on, st.cloud.cloud_now_ms))),
                         },
                         true,
-                        &harness.ctx(),
+                        &harness,
                     );
                     res.unwrap();
                 }
             }
             Act::LoseAnswer => {
                 if st.service.cloud_place(&plan_id).is_none()
-                    && let BeginCloudWish::Open(open) = st
-                        .service
-                        .begin_cloud_wish(
-                            CloudWish::MoveToCloud(plan_id.clone()),
-                            Some(cloud_owner.clone()),
-                            Some(&acct),
-                            true,
-                            &harness.ctx(),
-                        )
-                        .unwrap()
+                    && let BeginCloudWish::Open(open) = begin(&mut st.service, moves(&plan_id), &harness)
                 {
                     let OpenCloudWishAction::CreateSchedule { attempt, on, purpose, .. } = open.action else {
                         unreachable!()
@@ -897,7 +894,8 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                     if st.cloud.schedule_enabled.is_none() && st.cloud.delayed_commit.is_none() {
                         st.cloud.delayed_commit = Some((on, st.cloud.cloud_now_ms));
                     }
-                    let (res, _) = st.service.settle_cloud_wish(
+                    let (res, _) = settle(
+                        &mut st.service,
                         CloudWishAnswer::Created {
                             attempt,
                             account: acct.clone(),
@@ -906,23 +904,14 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             reply: CloudCreateReply::Unclear,
                         },
                         true,
-                        &harness.ctx(),
+                        &harness,
                     );
                     res.unwrap();
                 }
             }
             Act::Retry => {
                 if st.service.cloud_place(&plan_id).is_none()
-                    && let BeginCloudWish::Open(open) = st
-                        .service
-                        .begin_cloud_wish(
-                            CloudWish::MoveToCloud(plan_id.clone()),
-                            Some(cloud_owner.clone()),
-                            Some(&acct),
-                            true,
-                            &harness.ctx(),
-                        )
-                        .unwrap()
+                    && let BeginCloudWish::Open(open) = begin(&mut st.service, moves(&plan_id), &harness)
                 {
                     let OpenCloudWishAction::CreateSchedule { attempt, on, purpose, .. } = open.action else {
                         unreachable!()
@@ -937,7 +926,8 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                         CloudCreateReply::Made(Box::new(make_place(on, st.cloud.cloud_now_ms)))
                     };
                     st.cloud.maybe_fire();
-                    let (res, _) = st.service.settle_cloud_wish(
+                    let (res, _) = settle(
+                        &mut st.service,
                         CloudWishAnswer::Created {
                             attempt,
                             account: acct.clone(),
@@ -946,47 +936,31 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             reply,
                         },
                         true,
-                        &harness.ctx(),
+                        &harness,
                     );
                     res.unwrap();
                 }
             }
             Act::Disable => {
                 let want = !st.service.task(&plan_id).unwrap().enabled;
-                if let BeginCloudWish::Open(open) = st
-                    .service
-                    .begin_cloud_wish(
-                        CloudWish::Turn { id: plan_id.clone(), enabled: want },
-                        Some(cloud_owner.clone()),
-                        Some(&acct),
-                        true,
-                        &harness.ctx(),
-                    )
-                    .unwrap()
+                if let BeginCloudWish::Open(open) =
+                    begin(&mut st.service, CloudWish::Turn { id: plan_id.clone(), enabled: want }, &harness)
                     && let OpenCloudWishAction::TurnSchedule { id, on, enabled, .. } = open.action
                 {
                     st.cloud.set_schedule(on, st.cloud.cloud_now_ms);
                     st.cloud.maybe_fire();
-                    let (res, _) = st.service.settle_cloud_wish(
+                    let (res, _) = settle(
+                        &mut st.service,
                         CloudWishAnswer::Turned { id, enabled, place: Box::new(make_place(on, st.cloud.cloud_now_ms)) },
                         true,
-                        &harness.ctx(),
+                        &harness,
                     );
                     res.unwrap();
                 }
             }
             Act::Pause => {
                 let want = !st.service.shown_paused_for(Some(&acct));
-                if let BeginCloudWish::Open(open) = st
-                    .service
-                    .begin_cloud_wish(
-                        CloudWish::PauseAll(want),
-                        Some(cloud_owner.clone()),
-                        Some(&acct),
-                        true,
-                        &harness.ctx(),
-                    )
-                    .unwrap()
+                if let BeginCloudWish::Open(open) = begin(&mut st.service, CloudWish::PauseAll(want), &harness)
                     && let OpenCloudWishAction::PauseAll { paused, turns } = open.action
                 {
                     let mut places = Vec::new();
@@ -1005,7 +979,8 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             .push((t.id, CloudPlace::of_remote(t.schedule, cloud_owner.clone(), t.on, next_due, None)));
                     }
                     st.cloud.maybe_fire();
-                    let (res, _) = st.service.settle_cloud_wish(
+                    let (res, _) = settle(
+                        &mut st.service,
                         CloudWishAnswer::PauseAll {
                             account: acct.clone(),
                             paused,
@@ -1014,7 +989,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             elsewhere: None,
                         },
                         true,
-                        &harness.ctx(),
+                        &harness,
                     );
                     res.unwrap();
                 }
@@ -1190,4 +1165,138 @@ fn unsettled_paid_runs_survive_history_pruning_and_first_list_failure() {
         .with_saved_files(1, Vec::new(), 0, true, true)
         .with_file_list_failure(true);
     assert_eq!((listed_then_gone.is_settled(), listed_then_gone.missing), (true, 1));
+}
+
+/// The change that `press` waits for, taken on for `of` and in line.
+fn accepts(
+    service: &mut AutomationService,
+    queue: &mut ChangeQueue<&'static str>,
+    wish: CloudWish,
+    of: &AccountId,
+    press: Option<&'static str>,
+    harness: &Harness,
+) -> RequestId {
+    let id = service.accept_change(wish, Some(of.clone()), &harness.ctx()).unwrap();
+    if let Some(press) = press {
+        queue.waits_for(id.clone(), press);
+    }
+    id
+}
+
+#[test]
+fn a_change_is_owed_to_its_account_until_it_took_effect() {
+    let harness = Harness::at(START);
+    let (a, b) = (account("acct_a"), account("acct_b"));
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    let here = AutomationTask { id: automation("auto_here"), ..service.task(&id).unwrap().clone() };
+    service.upsert_task(here.clone(), &harness.ctx()).unwrap();
+    let mut queue = ChangeQueue::default();
+    let (first, second) = (AccountEpoch::new(1), AccountEpoch::new(2));
+    let off = CloudWish::Turn { id: id.clone(), enabled: false };
+    let owed = accepts(&mut service, &mut queue, off, &a, None, &harness);
+
+    // Under another account it waits, over a restart as well, and holds nothing of that one up.
+    harness.engine.set_account(Some(b.clone()));
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(queue.take_next(&service, Some(&b), first), None);
+    let there = CloudWish::Turn { id: here.id.clone(), enabled: false };
+    let of_b = accepts(&mut service, &mut queue, there, &b, Some("off"), &harness);
+    assert_eq!(queue.take_next(&service, Some(&b), first), Some(of_b.clone()));
+    assert_eq!(service.begin_change(&of_b, None, true, &harness.ctx()), Ok(BeginCloudWish::default()));
+    assert_eq!((queue.end(&of_b), service.task(&here.id).unwrap().enabled), (Some("off"), false));
+
+    // Nobody is told that the cloud gave no answer, so it stays owed and is tried again once that answers.
+    harness.engine.set_account(Some(a.clone()));
+    let nobody = ChangeHeard { is_current: true, ..ChangeHeard::default() };
+    for _ in 0..2 {
+        assert_eq!(queue.take_next(&service, Some(&a), second), Some(owed.clone()));
+        let begun = service.begin_change(&owed, Some(owner()), false, &harness.ctx()).unwrap();
+        assert!(matches!(begun, BeginCloudWish::Open(_)), "{begun:?}");
+        assert!(service.settle_change(&owed, None, nobody, &harness.ctx()).0.is_ok());
+        assert_eq!((queue.rest(&owed, |_| false), service.is_owed(&owed)), (None, true));
+        assert_eq!(queue.take_next(&service, Some(&a), second), None, "not again before something is different");
+        queue.try_again();
+    }
+
+    // It is let go of in the write that carries what it did.
+    let stopped = CloudPlace { enabled: false, next_due: None, ..place("sch_1") };
+    let done = CloudWishAnswer::Turned { id: id.clone(), enabled: false, place: Box::new(stopped) };
+    assert!(service.settle_change(&owed, Some(done), nobody, &harness.ctx()).0.is_ok());
+    let stored = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!((stored.task(&id).unwrap().enabled, stored.accepted_changes()), (false, &[][..]));
+
+    // What the cloud does not do ends, and so does what somebody is told of.
+    for heard in [ChangeHeard { is_refused: true, ..nobody }, ChangeHeard { is_told: true, ..nobody }] {
+        let on = CloudWish::Turn { id: id.clone(), enabled: true };
+        let refused = accepts(&mut service, &mut queue, on, &a, None, &harness);
+        service.begin_change(&refused, Some(owner()), heard.is_told, &harness.ctx()).unwrap();
+        assert!(service.settle_change(&refused, None, heard, &harness.ctx()).0.is_ok());
+        assert_eq!(AutomationService::load(&harness.storage).unwrap().accepted_changes(), []);
+    }
+}
+
+#[test]
+fn changes_of_one_automation_go_one_after_the_other_and_the_last_word_counts() {
+    let harness = Harness::at(START);
+    let a = account("acct_a");
+    harness.engine.set_account(Some(a.clone()));
+    let mut service = hourly_in_the_cloud(&harness);
+    let (one, other) = (automation("auto_1"), automation("auto_here"));
+    let here = AutomationTask { id: other.clone(), ..service.task(&one).unwrap().clone() };
+    service.upsert_task(here, &harness.ctx()).unwrap();
+    let mut queue = ChangeQueue::default();
+    let epoch = AccountEpoch::new(1);
+    let name = |name: &str| CloudWish::Save { id: one.clone(), change: TaskSettingChange::Name(name.to_owned()) };
+    let turn = |id: &AutomationId, enabled| CloudWish::Turn { id: id.clone(), enabled };
+    let mut takes = |service: &mut _, wish, press| accepts(service, &mut queue, wish, &a, Some(press), &harness);
+    let named = takes(&mut service, name("one"), "name");
+    let off = takes(&mut service, turn(&one, false), "off");
+    let elsewhere = takes(&mut service, turn(&other, false), "elsewhere");
+    let pause = takes(&mut service, CloudWish::PauseAll(true), "pause");
+    let next = |queue: &mut ChangeQueue<_>, service: &AutomationService| queue.take_next(service, Some(&a), epoch);
+    assert_eq!(
+        [next(&mut queue, &service), next(&mut queue, &service)],
+        [Some(named.clone()), Some(elsewhere.clone())]
+    );
+    assert_eq!(next(&mut queue, &service), None, "one of the same automation waits, and all of them for each");
+
+    // Switched on again before that had its turn: only the last word is carried out, and nobody waits for the first.
+    let on = accepts(&mut service, &mut queue, turn(&one, true), &a, Some("on"), &harness);
+    assert_eq!(queue.take_replaced(&service), ["off"]);
+    assert!(!service.is_owed(&off));
+    for id in [&named, &elsewhere] {
+        service.begin_change(id, Some(owner()), true, &harness.ctx()).unwrap();
+        let heard = ChangeHeard { is_current: true, is_told: true, is_refused: false };
+        service.settle_change(id, None, heard, &harness.ctx()).0.unwrap();
+        queue.end(id);
+    }
+    assert_eq!(next(&mut queue, &service), Some(pause.clone()), "it was wanted before that");
+    assert_eq!(next(&mut queue, &service), None);
+    queue.end(&pause);
+    service.begin_change(&pause, Some(owner()), true, &harness.ctx()).unwrap();
+    assert_eq!((next(&mut queue, &service), service.pause_wish_of(&a)), (Some(on), Some(true)));
+}
+
+/// A switch-off that waited long ends what waited as it was pressed, and not what the user started since.
+#[test]
+fn a_switch_off_ends_no_run_that_was_started_after_it() {
+    let harness = Harness::at(START);
+    let a = account("acct_a");
+    harness.engine.set_account(Some(a.clone()));
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    let here = AutomationTask { id: automation("auto_here"), ..service.task(&id).unwrap().clone() };
+    service.upsert_task(here.clone(), &harness.ctx()).unwrap();
+    service.run_now(&here.id, &harness.ctx()).unwrap();
+    let owed =
+        service.accept_change(CloudWish::Turn { id: id.clone(), enabled: false }, Some(a), &harness.ctx()).unwrap();
+    service.run_now(&id, &harness.ctx()).unwrap();
+    service.begin_change(&owed, Some(owner()), true, &harness.ctx()).unwrap();
+    let place = Box::new(CloudPlace { enabled: false, ..place("sch_1") });
+    let turned = CloudWishAnswer::Turned { id: id.clone(), enabled: false, place };
+    let heard = ChangeHeard { is_current: true, is_told: true, is_refused: false };
+    service.settle_change(&owed, Some(turned), heard, &harness.ctx()).0.unwrap();
+    let phases: Vec<_> = service.history(&id).into_iter().map(|run| run.phase.clone()).collect();
+    assert_eq!((service.task(&id).unwrap().enabled, phases), (false, vec![RunPhase::Queued]));
 }

@@ -37,12 +37,12 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
+pub use self::accepted::{AcceptedChange, ChangeHeard, ChangeQueue, CloudWish};
 pub use self::cloud::{
     BeginCloudWish, CloudAnswer, CloudCreateReply, CloudLedgerRecord, CloudLookUpdate, CloudOwner, CloudPass,
-    CloudPlace, CloudRun, CloudRunTarget, CloudScheduleSpec, CloudTaskWish, CloudTurn, CloudWish, CloudWishAnswer,
-    CreatedOrphan, CreatedSchedulePurpose, GONE, InFlightCloudWishSet, InFlightCloudWishes, InFlightWishTag,
-    OpenCloudWish, OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, SettledCloudWish,
-    TaskWishSnapshot,
+    CloudPlace, CloudRun, CloudRunTarget, CloudScheduleSpec, CloudTaskWish, CloudTurn, CloudWishAnswer, CreatedOrphan,
+    CreatedSchedulePurpose, GONE, InFlightCloudWishSet, InFlightCloudWishes, InFlightWishTag, OpenCloudWish,
+    OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, SettledCloudWish, TaskWishSnapshot,
 };
 use crate::local_time::LocalZone;
 use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};
@@ -52,6 +52,7 @@ use crate::{
     StartVerdict, TurnOutcome, UnattendedRun,
 };
 
+mod accepted;
 mod cloud;
 
 /// Version of the automation state document.
@@ -665,9 +666,9 @@ pub struct AutomationsDocument {
     /// The user paused all tasks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
-    /// Per-account in-flight pause/unpause wishes written to disk before asking the cloud, settled under that account.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pause_wishes: BTreeMap<AccountId, bool>,
+    /// What the user changed that has not taken effect, in the order it was made.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<AcceptedChange>,
     pub tasks: Vec<TaskEntry>,
     pub runs: Vec<RunRecord>,
     /// The runs the cloud made by itself, oldest first.
@@ -676,9 +677,6 @@ pub struct AutomationsDocument {
     /// Cloud schedule creations started by this machine whose outcome or orphan teardown is not yet settled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_cloud_schedules: Vec<PendingCloudSchedule>,
-    /// Manual `run_now` runs started under an account after an open `pause_wishes[account] == true` was recorded.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub runs_after_pause_wish: BTreeMap<AccountId, BTreeSet<AutomationRunId>>,
     /// Earliest unpolled `next_due` of each cloud schedule, kept across local disable/pause until `look()` queries `fired_jobs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unasked_cloud_since: BTreeMap<CloudScheduleId, UtcTimestamp>,
@@ -689,12 +687,11 @@ impl Default for AutomationsDocument {
         Self {
             schema_version: AUTOMATIONS_SCHEMA_VERSION,
             paused: false,
-            pause_wishes: BTreeMap::new(),
+            accepted: Vec::new(),
             tasks: Vec::new(),
             runs: Vec::new(),
             cloud_runs: Vec::new(),
             pending_cloud_schedules: Vec::new(),
-            runs_after_pause_wish: BTreeMap::new(),
             unasked_cloud_since: BTreeMap::new(),
         }
     }
@@ -838,14 +835,17 @@ impl AutomationService {
         self.document.paused
     }
 
-    /// All open per-account pause/unpause wishes persisted on disk and not yet confirmed by the cloud.
-    pub const fn pause_wishes(&self) -> &BTreeMap<AccountId, bool> {
-        &self.document.pause_wishes
+    /// What the accounts want whose pause of all tasks, or whose end of it, has not taken effect.
+    pub fn pause_wishes(&self) -> impl Iterator<Item = bool> {
+        self.document.accepted.iter().filter(|change| change.account.is_some()).filter_map(|change| match change.wish {
+            CloudWish::PauseAll(paused) => Some(paused),
+            _ => None,
+        })
     }
 
-    /// Open pause/unpause wish persisted for `account`, if any.
+    /// Whether `account` wants all tasks paused, or to go on, and that has not taken effect.
     pub fn pause_wish_of(&self, account: &AccountId) -> Option<bool> {
-        self.document.pause_wishes.get(account).copied()
+        self.open_pause(Some(account)).map(|(_, paused)| paused)
     }
 
     /// Open pause/unpause wish persisted for `account` (`None` when signed out).
@@ -946,8 +946,8 @@ impl AutomationService {
         tracked.is_none_or(|known| known.iter().any(|(k, acc)| k == job && Some(acc) == signed_in))
     }
 
-    /// Whether a waiting run is held by an open wish (`pause_wishes[account] == true` from before the run was requested,
-    /// or `is_moving_to_cloud` on a scheduled run). Manual `run_now` runs requested after the wish are never held.
+    /// Whether a waiting run is held by an open wish: a pause of its account it was there before, or
+    /// `is_moving_to_cloud` on a scheduled run. Manual `run_now` runs requested after the wish are never held.
     fn is_held_by_open_wish(&self, run: &RunRecord) -> bool {
         self.is_held_by_pause_wish(run.account.as_ref(), Some(&run.run_id), run.by_hand)
             || (!run.by_hand && self.is_moving_to_cloud(&run.automation))
@@ -959,11 +959,8 @@ impl AutomationService {
         run_id: Option<&AutomationRunId>,
         by_hand: bool,
     ) -> bool {
-        let Some(acc) = account.filter(|acc| self.pause_wish_of(acc) == Some(true)) else {
-            return false;
-        };
-        !by_hand
-            || run_id.is_none_or(|id| !self.document.runs_after_pause_wish.get(acc).is_some_and(|set| set.contains(id)))
+        let pause = account.and_then(|_| self.open_pause(account)).filter(|(_, paused)| *paused);
+        pause.is_some_and(|(pause, _)| !by_hand || run_id.is_none_or(|id| pause.runs.contains(id)))
     }
 
     /// Single domain rule deciding whether a run of `automation` (claimed by `claimant` if already on record,
@@ -1497,6 +1494,7 @@ impl AutomationService {
         self.document.tasks.retain(|entry| &entry.task.id != id);
         self.document.runs.retain(|run| &run.automation != id || run.phase.is_sent());
         self.document.cloud_runs.retain(|run| &run.automation != id);
+        self.document.accepted.retain(|change| change.wish.target() != Some(id));
         self.persist_or_restore(before, ctx)
     }
 
@@ -1520,6 +1518,17 @@ impl AutomationService {
         enabled: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
+        self.turn_task(id, enabled, &self.waiting_runs(|run| &run.automation == id), ctx)
+    }
+
+    /// [`Self::set_enabled`], which `ends` these runs when it was wanted while they waited.
+    fn turn_task(
+        &mut self,
+        id: &AutomationId,
+        enabled: bool,
+        ends: &BTreeSet<AutomationRunId>,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
         let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let before = self.document.clone();
         self.note_pending_attempt_clock(now);
@@ -1529,14 +1538,14 @@ impl AutomationService {
         entry.task.enabled = enabled;
         entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
         if !enabled {
-            self.cancel_waiting(now, |automation| automation == id);
+            self.cancel_waiting(now, |run| ends.contains(&run.run_id));
         }
         self.persist_or_restore(before, ctx)
     }
 
-    /// The runs of the tasks `of` that wait for their turn do not begin, whatever account claimed them.
-    fn cancel_waiting(&mut self, now: UtcTimestamp, of: impl Fn(&AutomationId) -> bool) {
-        let runs = self.document.runs.iter_mut().filter(|run| of(&run.automation) && run.phase.is_waiting());
+    /// The runs `of` that wait for their turn do not begin.
+    fn cancel_waiting(&mut self, now: UtcTimestamp, of: impl Fn(&RunRecord) -> bool) {
+        let runs = self.document.runs.iter_mut().filter(|run| run.phase.is_waiting() && of(run));
         for run in runs {
             (run.phase, run.updated_at) = (RunPhase::Cancelled, now);
         }
@@ -1550,92 +1559,68 @@ impl AutomationService {
         self.set_paused_for(current.as_ref(), paused, ctx)
     }
 
-    /// Commits `paused` and clears any open pause wish owned by `account`.
+    /// `paused` takes effect for `account`, with what it wanted of that before. It ends the runs of that account that
+    /// waited as it was wanted, and no other.
     pub fn set_paused_for(
         &mut self,
         account: Option<&AccountId>,
         paused: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let has_account_wish = account.is_some_and(|acc| {
-            self.document.pause_wishes.contains_key(acc) || self.document.runs_after_pause_wish.contains_key(acc)
-        });
-        if self.document.paused == paused && !has_account_wish {
+        let wanted = self.open_pause(account).map(|(change, paused)| (paused, change.runs.clone()));
+        if self.document.paused == paused && wanted.is_none() {
             return Ok(());
         }
-        let from_pause_wish = account.is_some_and(|acc| self.document.pause_wishes.get(acc) == Some(&true));
+        let ends = match wanted {
+            Some((true, runs)) => runs,
+            _ => self.runs_a_pause_ends(account),
+        };
         let before = self.document.clone();
         let now = ctx.clock.now_utc();
         self.note_pending_attempt_clock(now);
-        let after_wish = account.and_then(|acc| self.document.runs_after_pause_wish.remove(acc)).unwrap_or_default();
-        if let Some(acc) = account {
-            self.document.pause_wishes.remove(acc);
-        }
+        self.forget_pause(account);
         self.document.paused = paused;
         let cloud_runs = &self.document.cloud_runs;
         for entry in &mut self.document.tasks {
             entry.task.next_due = entry.next_from(now, ctx.zone, paused, cloud_runs);
         }
         if paused {
-            for run in &mut self.document.runs {
-                if run.phase.is_waiting() && (!from_pause_wish || !run.by_hand || !after_wish.contains(&run.run_id)) {
-                    (run.phase, run.updated_at) = (RunPhase::Cancelled, now);
-                }
-            }
+            self.cancel_waiting(now, |run| ends.contains(&run.run_id));
         }
         self.persist_or_restore(before, ctx)
     }
 
-    /// Records `account`'s pause-all wish on disk before telling `account`'s cloud, holding runs that were
-    /// already waiting under `account` before the press without touching other accounts' plans or runs.
-    pub fn begin_pause_wish_for(
-        &mut self,
-        account: &AccountId,
-        paused: bool,
-        force_persist: bool,
-        ctx: &AutomationContext<'_>,
-    ) -> Result<(), DomainError> {
-        let wish =
-            (force_persist || self.document.pause_wishes.contains_key(account) || self.document.paused != paused)
-                .then_some(paused);
-        if self.document.pause_wishes.get(account).copied() == wish {
-            return Ok(());
-        }
+    fn forget_pause(&mut self, account: Option<&AccountId>) {
+        self.document
+            .accepted
+            .retain(|change| !matches!(change.wish, CloudWish::PauseAll(_)) || change.account.as_ref() != account);
+    }
+
+    /// The cloud of `account` is asked to do as it wants now, which is on disk first.
+    fn pause_is_sent(&mut self, account: Option<&AccountId>, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
         let before = self.document.clone();
-        match wish {
-            Some(want) => {
-                self.document.pause_wishes.insert(account.clone(), want);
-            }
-            None => {
-                self.document.pause_wishes.remove(account);
-            }
+        for change in &mut self.document.accepted {
+            change.is_sent |= matches!(change.wish, CloudWish::PauseAll(_)) && change.account.as_ref() == account;
         }
-        self.document.runs_after_pause_wish.remove(account);
         self.persist_or_restore(before, ctx)
     }
 
-    /// Commits or rolls back `account`'s persisted pause wish once `account`'s cloud answers.
-    pub fn finish_pause_wish_for(
+    /// The cloud of `account` answered to its wish for `paused`, unless it wants something else by now.
+    fn finish_pause(
         &mut self,
         account: &AccountId,
         paused: bool,
         succeeded: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        if self.document.pause_wishes.get(account).is_some_and(|open| *open != paused) {
+        if self.pause_wish_of(account) != Some(paused) {
             return Ok(());
         }
         if succeeded {
             return self.set_paused_for(Some(account), paused, ctx);
         }
-        if !self.document.pause_wishes.contains_key(account)
-            && !self.document.runs_after_pause_wish.contains_key(account)
-        {
-            return Ok(());
-        }
         let before = self.document.clone();
-        self.document.pause_wishes.remove(account);
-        self.document.runs_after_pause_wish.remove(account);
+        self.forget_pause(Some(account));
         self.persist_or_restore(before, ctx)
     }
 
@@ -1849,11 +1834,6 @@ impl AutomationService {
                 | StartVerdict::Refused => RunPhase::Queued,
             }
         };
-        let marked_after_pause =
-            current.as_ref().filter(|acc| by_hand && !refused && self.pause_wish_of(acc) == Some(true)).cloned();
-        if let Some(acc) = &marked_after_pause {
-            self.document.runs_after_pause_wish.entry(acc.clone()).or_default().insert(run_id.clone());
-        }
         let run = RunRecord {
             run_id: run_id.clone(),
             automation: slot.automation.clone(),
@@ -1874,8 +1854,8 @@ impl AutomationService {
             from_other_clock: false,
             by_hand,
         };
-        let phase = match if run.phase == RunPhase::PendingStage {
-            self.start(run, ctx)
+        let phase = if run.phase == RunPhase::PendingStage {
+            self.start(run, ctx)?
         } else {
             let phase = run.phase.clone();
             self.record(run, ctx).map(|()| {
@@ -1885,20 +1865,7 @@ impl AutomationService {
                     self.prune_history(&slot.automation);
                 }
                 phase
-            })
-        } {
-            Ok(phase) => phase,
-            Err(err) => {
-                if let Some(acc) = &marked_after_pause
-                    && let Some(set) = self.document.runs_after_pause_wish.get_mut(acc)
-                {
-                    set.remove(&run_id);
-                    if set.is_empty() {
-                        self.document.runs_after_pause_wish.remove(acc);
-                    }
-                }
-                return Err(err);
-            }
+            })?
         };
         Ok(BeginOutcome::Started { run_id, phase })
     }

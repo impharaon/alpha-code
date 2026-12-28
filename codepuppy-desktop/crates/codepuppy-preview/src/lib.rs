@@ -16,7 +16,8 @@
 //!
 //! An Office document or PDF is laid out in the native view where the host has one that does
 //! ([`PreviewService::lay_out_documents`]), and shown as pages of its text everywhere else, after a
-//! layout that failed too. Recordings, films and pictures that move are shown there likewise; nothing else shows
+//! layout that failed too. A presentation is shown as an office program draws it, once one did ([`SlidesPort`]).
+//! Recordings, films and pictures that move are shown there likewise; nothing else shows
 //! a recording.
 #![forbid(unsafe_code)]
 
@@ -33,6 +34,7 @@ mod placement;
 mod read;
 mod service;
 mod sheet;
+mod slides;
 
 pub use answer::{answer_block, answer_language};
 pub use connector_icon::{ConnectorIcon, GivenIcons};
@@ -61,6 +63,7 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+pub use slides::{DrawnSlides, SlidesJob, SlidesPort};
 
 use std::sync::Arc;
 
@@ -246,6 +249,12 @@ pub enum Command {
         source_digest: Sha256Digest,
         is_drawn: bool,
     },
+    /// What an office program made of the slides `request` was for; `None` when there is nothing of it.
+    SlidesDrawn {
+        window: WindowId,
+        request: PreviewRequestId,
+        pages: Option<DrawnSlides>,
+    },
     /// The document in the view of `window` is shown at `zoom`, until another one is opened there.
     Zoom {
         window: WindowId,
@@ -330,6 +339,7 @@ impl Command {
             | Self::OfficePagesArrived { window, .. }
             | Self::OfficeFailed { window, .. }
             | Self::LayoutEnded { window, .. }
+            | Self::SlidesDrawn { window, .. }
             | Self::Zoom { window, .. }
             | Self::PictureDecoded { window, .. }
             | Self::WorkspaceChanged { window, .. }
@@ -370,6 +380,9 @@ pub enum Effect {
         request: PreviewRequestId,
     },
     ConvertOffice(OfficeConversionJob),
+    /// Have an office program draw the slides that are shown already, as [`SlidesPort`] does. It is answered with
+    /// [`Command::SlidesDrawn`] also where nothing does that.
+    DrawSlides(SlidesJob),
     CancelConversion {
         window: WindowId,
         request: PreviewRequestId,

@@ -30,7 +30,7 @@ use codepuppy_platform::web_surface::{
 use codepuppy_platform::{
     OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, RootOwnership, SecretSource, SystemClock,
 };
-use codepuppy_preview::PreviewReadPort;
+use codepuppy_preview::{PreviewReadPort, SlidesPort};
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
@@ -420,6 +420,7 @@ impl Composition {
             customization,
             preview_reader,
             preview_views,
+            slides,
             connector_apps,
             account_link,
             runtimes,
@@ -467,6 +468,7 @@ impl Composition {
             packages_source,
             preview_reader,
             preview_views,
+            slides,
             connector_apps,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
@@ -650,6 +652,8 @@ pub struct HostEnvironment {
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     /// The native views of the preview panes; `None` opens none.
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Has an office program draw the slides they show; `None` leaves them as the views lay them out.
+    pub slides: Option<Arc<dyn SlidesPort>>,
     /// The tasks of connectors, and the views they have for results; `None` shows neither.
     pub connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
@@ -696,6 +700,7 @@ impl HostEnvironment {
             customization: None,
             preview_reader: None,
             preview_views: None,
+            slides: None,
             connector_apps: None,
             account_link: None,
             runtimes: None,
@@ -759,6 +764,7 @@ pub(crate) struct HostParts {
     /// Reads the bytes of an authorised workspace file; `None` leaves them to the authority's adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
+    pub slides: Option<Arc<dyn SlidesPort>>,
     pub connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,

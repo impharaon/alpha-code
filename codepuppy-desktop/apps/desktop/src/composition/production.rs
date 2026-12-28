@@ -39,7 +39,7 @@ use codepuppy_platform::{
     SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier,
     WebSurfaceError, WebSurfaceHandle, own_executable, packaged_resources,
 };
-use codepuppy_preview::{PageFormat, PreviewReadPort, Snapshot};
+use codepuppy_preview::{PageFormat, PreviewReadPort, SlidesPort, Snapshot};
 use codepuppy_session::EngineControlPort;
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
@@ -51,6 +51,7 @@ use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEn
 use super::chats::database_of;
 use super::connector_apps::{ConnectorApps, SharedApps};
 use super::connectors::{EngineConnectorLauncher, EngineConnectors};
+use super::documents::EngineSlides;
 use super::egress::{EgressListener, EngineDestinations, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
 use super::local::{SharedRegistration, workspace_file_reader};
@@ -454,6 +455,11 @@ impl HostEnvironment {
             cloud_transport: ports.cloud_transport.map(Wired::into_port),
             // The host's own authority: only files below the real directory of an open workspace.
             preview_authority: None,
+            slides: ports
+                .engine
+                .as_ref()
+                .and_then(EngineSlides::of)
+                .map(|slides| Arc::new(slides) as Arc<dyn SlidesPort>),
             engine: ports.engine,
             workspace_fs: ports.workspace_fs.map(|folders| {
                 let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };

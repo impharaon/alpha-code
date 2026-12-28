@@ -46,6 +46,7 @@ pub(crate) mod left_work;
 mod offers;
 mod origin;
 mod records;
+mod slides;
 mod tool_rules;
 mod user_files;
 
@@ -57,6 +58,7 @@ pub use self::connectors::{
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::{EngineReadError, Lineage, SessionLine};
+pub use self::slides::{SlidesMade, SlidesToDraw};
 pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).

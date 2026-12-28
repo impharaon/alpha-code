@@ -174,6 +174,7 @@ impl HostCore {
             | LaneName::Renewal
             | LaneName::Cloud
             | LaneName::Files
+            | LaneName::Slides
             | LaneName::Folder
             | LaneName::Terminal
             | LaneName::Engine

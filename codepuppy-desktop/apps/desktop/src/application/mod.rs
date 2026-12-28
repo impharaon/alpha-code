@@ -384,6 +384,7 @@ impl DesktopHost {
             cloud_transport,
             preview_authority,
             preview_views,
+            slides,
             connector_apps,
             packages,
             packages_source,
@@ -504,6 +505,7 @@ impl DesktopHost {
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
+            slides,
             apps: connector_apps,
         };
         let mut core = HostCore {

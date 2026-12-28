@@ -58,6 +58,11 @@ pub fn convert_office(job: &OfficeConversionJob, source: &[u8]) -> Result<Conver
     Ok(ConvertedDocument { pages: output.pages, advisories: output.advisories })
 }
 
+/// How many slides the presentation in `source` has. None for bytes that are no presentation.
+pub(crate) fn count_slides(source: &[u8]) -> usize {
+    zip::Archive::open(source).map_or(0, |archive| archive.slides())
+}
+
 /// The pages so far and the room that is left.
 struct Output<'a> {
     pages: Vec<RenderedPage>,

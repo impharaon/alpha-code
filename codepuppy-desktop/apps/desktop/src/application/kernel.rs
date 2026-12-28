@@ -59,6 +59,8 @@ pub(super) enum LaneName {
     Cloud,
     /// Files are read and converted for the preview here, however large they are.
     Files,
+    /// Slides are drawn for the preview here, which takes an office program minutes.
+    Slides,
     /// Folders are looked up here: a volume that does not answer holds up nothing else.
     Folder,
     /// The screens of the terminals: what their programs write is drawn here, however much that is.
@@ -81,7 +83,7 @@ pub(super) enum LaneName {
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 16 + COMMANDS + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 17 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -95,6 +97,7 @@ impl LaneName {
         Self::Renewal,
         Self::Cloud,
         Self::Files,
+        Self::Slides,
         Self::Folder,
         Self::Terminal,
         Self::Engine,
@@ -126,6 +129,7 @@ impl LaneName {
             | Self::Account
             | Self::Renewal
             | Self::Cloud
+            | Self::Slides
             | Self::ConnectorSignIn
             | Self::ExtensionIo => InAClear::Writes,
             Self::Files | Self::Folder => InAClear::Reads,
@@ -154,6 +158,7 @@ impl LaneName {
             Self::Renewal => "renewal",
             Self::Cloud => "cloud",
             Self::Files => "files",
+            Self::Slides => "slides",
             Self::Folder => "folder",
             Self::Terminal => "terminal",
             Self::Engine => "engine",
@@ -207,6 +212,8 @@ pub(super) struct Lanes {
     pub(super) cloud: HostLane,
     /// Files are read and converted for the preview on this lane.
     pub(super) files: HostLane,
+    /// An office program draws slides on this lane.
+    pub(super) slides: HostLane,
     /// The folders windows open are looked up on this lane.
     pub(super) folder: HostLane,
     /// What the terminals write is drawn on their screens on this lane.
@@ -241,6 +248,7 @@ impl Lanes {
             renewal: LaneName::Renewal.start(diagnostics, writes, waker),
             cloud: LaneName::Cloud.start(diagnostics, writes, waker),
             files: LaneName::Files.start(diagnostics, writes, waker),
+            slides: LaneName::Slides.start(diagnostics, writes, waker),
             folder: LaneName::Folder.start(diagnostics, writes, waker),
             terminal: LaneName::Terminal.start(diagnostics, writes, waker),
             engine: LaneName::Engine.start(diagnostics, writes, waker),
@@ -341,6 +349,7 @@ impl Kernel {
             LaneName::Renewal => &mut self.lanes.renewal,
             LaneName::Cloud => &mut self.lanes.cloud,
             LaneName::Files => &mut self.lanes.files,
+            LaneName::Slides => &mut self.lanes.slides,
             LaneName::Folder => &mut self.lanes.folder,
             LaneName::Terminal => &mut self.lanes.terminal,
             LaneName::Engine => &mut self.lanes.engine,

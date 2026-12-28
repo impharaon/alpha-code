@@ -418,6 +418,7 @@ impl Written {
             self.comments.retain(|comment| !sent.taken().iter().any(|taken| taken.is_same_revision(comment)));
         }
         self.draft.prune_revisions();
+        self.draft.loses_agent_of(is_gone);
         self.back.retain(|repeated| !is_gone(&repeated.message));
         self.unclear.retain(|sent| !is_gone(&sent.submission.message_id));
         if self.back.is_empty() {
@@ -1126,8 +1127,10 @@ impl SessionService {
             (kept.key, kept.waits, kept.is_left, kept.is_beneath) = (to.clone(), None, false, false);
         }
         let mut now = written.clone();
-        let Draft { agent, model, variant, .. } = self.snapshot.drafts.get(to).cloned().unwrap_or_default();
-        now.draft.agent = agent.or(now.draft.agent);
+        let Draft { agent, agent_of, model, variant, .. } = self.snapshot.drafts.get(to).cloned().unwrap_or_default();
+        if agent.is_some() {
+            (now.draft.agent, now.draft.agent_of) = (agent, agent_of);
+        }
         if model.is_some() {
             (now.draft.model, now.draft.variant) = (model, variant);
         }
@@ -1247,7 +1250,11 @@ impl SessionService {
             back: back.iter().map(PersistedRepeated::from).collect(),
             unclear: self.snapshot.unclear_of(&back),
             before_edit: None,
-            draft: Draft { made_of: Some(sent.message_id.clone()), ..draft },
+            draft: Draft {
+                made_of: Some(sent.message_id.clone()),
+                agent_of: draft.agent.as_ref().map(|_| sent.message_id.clone()),
+                ..draft
+            },
         };
         self.typed.last += 1;
         let (id, after, waits) = (DraftId(self.typed.last), Some(pressed), Some(sent.message_id.clone()));

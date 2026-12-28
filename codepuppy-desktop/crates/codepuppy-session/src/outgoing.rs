@@ -1686,6 +1686,7 @@ impl SessionService {
         for key in keys_to_clean {
             let back = self.back_in(&key);
             if is_removed && back.last().is_some_and(|own| own.message != *message) {
+                self.snapshot.drafts.entry(key).and_modify(|draft| draft.loses_agent_of(is_gone));
                 continue;
             }
             let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
@@ -1710,15 +1711,11 @@ impl SessionService {
                 } else if draft.text.is_empty() {
                     draft.attachments.clear();
                     draft.revisions.clear();
-                    (draft.model, draft.variant, draft.agent) = (None, None, None);
+                    (draft.model, draft.variant) = (None, None);
                     self.snapshot.clear_comments(&key);
                 }
             }
-            if let Some(rec) = rec
-                && key == rec.key
-            {
-                draft.agent = draft.agent.filter(|agent| Some(agent) != rec.confirmed.agent.as_ref());
-            }
+            draft.loses_agent_of(is_gone);
             if !draft.is_blank() {
                 self.snapshot.drafts.insert(key.clone(), draft);
             }

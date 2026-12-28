@@ -15,7 +15,7 @@ use codepuppy_contracts::session::{
 
 use super::timeline::live;
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
-use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
+use crate::composer::{ENGINE_AGENT, Mention, Mentioned, PLAN_AGENT, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::OutgoingStep;
 use crate::prompt::PromptOrigin;
@@ -786,6 +786,123 @@ fn what_arrived_takes_along_only_what_it_carried() {
         wrong.extend((left != right).then(|| format!("{heard}: left {left:?} right {right:?}")));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The assistant chosen for a message is that of the message: removed it goes with that one, and stays where it was chosen
+/// anew since or where a later one that still waits was written with it.
+#[test]
+fn a_message_that_is_removed_leaves_the_assistant_of_what_was_written_since() {
+    let (chat, engine) = (key(1, Some("ses_1")), EngineGeneration::new(1));
+    let chooses = |sessions: &mut SessionService, on: bool| {
+        let offer = crate::composer::Offer::Plan { on, enabled: true };
+        let picked = crate::composer::pick("@", &offer, str::to_owned).unwrap();
+        sessions.apply(Command::PickOffer { key: chat.clone(), picked }).unwrap();
+    };
+    let mut wrong = Vec::new();
+    for place in ["here", "in the queue of the engine", "here in the next run", "here after the chats were put aside"] {
+        for (since, right) in [
+            ("nothing", ENGINE_AGENT),
+            ("chosen again", PLAN_AGENT),
+            ("another waits with it", PLAN_AGENT),
+            ("one sent before it comes back", ENGINE_AGENT),
+        ] {
+            let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+            sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Auto }).unwrap();
+            let before = (since == "one sent before it comes back").then(|| {
+                says(&mut sessions, &chat, "zero");
+                let before = press(&mut sessions, &chat, &ids);
+                let id = before.submission().message_id.clone();
+                sessions.begin_prompt_submission(before);
+                id
+            });
+            chooses(&mut sessions, false);
+            says(&mut sessions, &chat, "one");
+            let first = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+            let item = InboxItemId::new(first.as_str()).unwrap();
+            if place == "in the queue of the engine" {
+                sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine });
+                let queued =
+                    QueuedPrompt { id: item.clone(), text: String::from("one"), delivery: PromptDelivery::Queue };
+                let enqueued = TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued });
+                sessions.apply_live_event(session("ses_1"), live(1, 1, enqueued));
+            }
+            match since {
+                "chosen again" => [true, false].into_iter().for_each(|on| chooses(&mut sessions, on)),
+                "another waits with it" => {
+                    types(&mut sessions, &chat, "two");
+                    press(&mut sessions, &chat, &ids);
+                }
+                _ => {}
+            }
+            for before in &before {
+                let refused = definite(DefiniteSendError::Conflict).into();
+                sessions.settle_prompt_submission(before, refused).unwrap();
+                assert_eq!(shown(&sessions, &chat), "zero");
+            }
+            says(&mut sessions, &chat, "next");
+            if place == "here after the chats were put aside" {
+                let mut before = SessionService::new();
+                before.go_on_after(sessions);
+                sessions = before;
+            }
+            if place == "here in the next run" {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            sessions.delete_waiting(&chat, &item).unwrap();
+            if sessions.snapshot().outgoing.contains_key(&first) {
+                sessions.finish_outgoing_drop(&first);
+            }
+            // The engine had the chat go on with it as it got the message.
+            let right = if place == "in the queue of the engine" { PLAN_AGENT } else { right };
+            let shows = sessions.works_as(&chat);
+            let sent = press(&mut sessions, &chat, &ids).submission().clone();
+            let left = (shows.as_str(), sent.agent.as_deref().unwrap_or(ENGINE_AGENT), sent.text.as_str());
+            let right = (right, right, "next");
+            wrong.extend((left != right).then(|| format!("{place}, {since}: left {left:?} right {right:?}")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What came back goes with its assistant once it is known to have arrived, out of the composer and out of a draft that no
+/// window has.
+#[test]
+fn what_arrives_after_all_leaves_no_assistant_behind() {
+    let (chat, next) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    for closes in ["never", "as it is on its way", "as it is back"] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let closed = |sessions: &mut SessionService, at: &str| {
+            if closes == at {
+                sessions.apply(Command::WindowClosed { window: chat.window }).unwrap();
+            }
+        };
+        sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+        sessions.apply(Command::SetDraftAgent { key: chat.clone(), agent: Some(PLAN_AGENT.to_owned()) }).unwrap();
+        types(&mut sessions, &chat, "one");
+        let sent = press(&mut sessions, &chat, &ids);
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        closed(&mut sessions, "as it is on its way");
+        sessions.settle_prompt_submission(&id, ambiguous(AmbiguousCause::Transport).into()).unwrap();
+        let writes = if closes == "as it is on its way" { &next } else { &chat };
+        sessions.apply(Command::ChatShown { key: writes.clone() }).unwrap();
+        types(&mut sessions, writes, "\n\ntwo");
+        let shows = |sessions: &SessionService, key: &DraftKey| {
+            let draft = &sessions.snapshot().drafts[key];
+            (draft.text.clone(), draft.agent.clone())
+        };
+        assert_eq!(shows(&sessions, writes), (String::from("one\n\ntwo"), Some(PLAN_AGENT.to_owned())));
+        closed(&mut sessions, "as it is back");
+        let admission = PromptAdmission::Admitted;
+        sessions.apply(Command::AdmissionSettled { message_id: id, admission }).unwrap();
+        let writes = if closes == "as it is back" { &next } else { writes };
+        sessions.apply(Command::ChatShown { key: writes.clone() }).unwrap();
+        assert_eq!(shows(&sessions, writes), (String::from("two"), None), "closed: {closes}");
+    }
 }
 
 /// Another engine is to get the first message while a later one that was made of it is a draft again. The user removes

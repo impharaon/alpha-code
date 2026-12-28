@@ -447,7 +447,7 @@ impl SessionService {
                 draft.model = model;
                 draft.variant = variant;
             }),
-            Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.agent = agent),
+            Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.works_as(agent)),
             Command::PickOffer { key, picked } => self.offer_picked(key, picked),
             Command::SelectTier { key, tier } => {
                 self.snapshot.chosen_tiers.insert(key.clone(), tier);
@@ -1703,7 +1703,9 @@ impl SessionService {
                 had.revisions.extend(draft.revisions);
                 had.prune_revisions();
                 draft.mentions.into_iter().for_each(|mention| had.mention(mention));
-                had.agent = draft.agent.or(had.agent.take());
+                if draft.agent.is_some() {
+                    (had.agent, had.agent_of) = (draft.agent, draft.agent_of);
+                }
                 if draft.model.is_some() {
                     (had.model, had.variant) = (draft.model, draft.variant);
                 }
@@ -1751,7 +1753,7 @@ impl SessionService {
                 draft.mention(mention);
             }
             if let Then::WorkAs(agent) = then {
-                draft.agent = Some(agent);
+                draft.works_as(Some(agent));
             }
         });
     }

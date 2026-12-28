@@ -401,7 +401,8 @@ impl SessionService {
         self.snapshot.drafts.remove(key);
         self.back.remove(key);
         if confirmed.agent.is_some() {
-            let next = Draft { agent: confirmed.agent.clone(), ..Draft::default() };
+            let agent_of = Some(submission.message_id.clone());
+            let next = Draft { agent: confirmed.agent.clone(), agent_of, ..Draft::default() };
             self.snapshot.drafts.insert(key.clone(), next);
         }
         if comments.is_sure {

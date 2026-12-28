@@ -10,7 +10,9 @@ use rune::{
 };
 use rune_markdown::Alignment;
 
+use super::chart::Chart;
 use super::data::Data;
+use super::frame::Frame;
 use super::measures::{Heading, Measures, Room};
 use super::parse::{Block, Callout, Link, Look, Words};
 use super::pictures::{Drawn, Pictures};
@@ -21,7 +23,7 @@ use crate::components::draw::{Draw, empty_cell, outlined, ringed};
 use crate::components::notice::tone_icon;
 use crate::components::{InlineNotice, Part};
 use crate::i18n::Message;
-use crate::icons::icon;
+use crate::icons::{IconName, icon};
 use crate::render::UiIntent;
 use crate::theme::{Swatch, Tone};
 use crate::tokens::{focus, radius};
@@ -201,6 +203,18 @@ impl<'a> Page<'a> {
         match Data::read(source) {
             Ok(data) => data.table(key, open, export(self.draw.memory.sorted(key))).draw(self.draw),
             Err(reason) => self.broken(key, source, Message::AnswerTableBroken, &reason),
+        }
+    }
+
+    /// The chart written as `source`, with a button that sends `open` and one that sends `save`.
+    pub fn chart(&self, key: &str, source: &str, open: Option<UiIntent>, save: Option<UiIntent>) -> El {
+        match Chart::read(source) {
+            Ok(chart) => {
+                let title = self.draw.say(&chart.name());
+                let frame = Frame { key, icon: IconName::Chart, title, source, save, open };
+                frame.drawn(self.draw, |width, zoom| chart.drawn(self.draw, key, width, zoom))
+            }
+            Err(reason) => self.broken(key, source, Message::AnswerChartBroken, &reason),
         }
     }
 

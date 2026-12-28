@@ -421,25 +421,25 @@ impl Asker<'_> {
                 _ => targets = self.manager.otherwise,
             }
         }
-        // What it has in the first of its folders.
-        let mut first = Vec::new();
+        let mut first = None;
         let mut places = Places::default();
         for target in targets {
             let folder = target.told.iter().find_map(|told| self.told(*told, &program, variables, ask))?;
-            let holds: Vec<_> = target.holds.iter().flat_map(|held| held.of(&folder)).collect();
-            if places.folders.is_empty() {
-                first = holds.iter().map(|place| place.path().to_owned()).collect();
-            }
+            first.get_or_insert_with(|| folder.clone());
+            let holds: Vec<_> = target.holds.iter().map(|held| held.of(&folder)).collect();
             places.first.extend(holds.first().map(|place| PathBuf::from(place.path())));
             places.writes.extend(holds);
-            places.also.extend(target.also.iter().flat_map(|held| held.of(&folder)));
+            places.also.extend(target.also.iter().map(|held| held.of(&folder)));
             places.programs.extend(target.programs.iter().map(|name| PathBuf::from(within(&folder, name))));
             if !target.holds.is_empty() {
                 places.folders.push(PathBuf::from(folder));
             }
         }
         places.loads = match self.manager.loads {
-            Some(told) => self.loads(first, told, &program, variables, ask),
+            Some((names, told)) => {
+                let own = first.iter().flat_map(|folder| names.split(' ').map(|name| within(folder, name))).collect();
+                self.loads(own, told, &program, variables, ask)
+            }
             None => Some(Vec::new()),
         };
         // A version manager writes programs of its own for what was installed, and only those are found.

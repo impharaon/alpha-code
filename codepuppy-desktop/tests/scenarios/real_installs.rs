@@ -530,6 +530,8 @@ fn every_manager_installs_where_its_user_told_it() {
         write(&computer.folder.join("there"), there.join(" ").as_bytes());
         let own = |name: &str| tools.join(name).display().to_string();
         write(&computer.home().join(".yarnrc"), format!("{YARN}prefix \"{}\"\n", own("yarn")).as_bytes());
+        // They had gems before, and RubyGems asks whether it may write a folder that is there.
+        std::fs::create_dir_all(tools.join("gems")).unwrap();
         let told = [
             ("PNPM_HOME", "pnpm"),
             ("BUN_INSTALL", "bun"),
@@ -733,6 +735,26 @@ fn what_pipx_installs_is_found_where_it_usually_goes() {
 fn what_pipx_installs_is_found_where_its_user_told_it() {
     let told = [("PIPX_HOME", "tools/pipx"), ("PIPX_BIN_DIR", "tools/pipx-bin")];
     pipx_installs("what_pipx_installs_is_found_where_its_user_told_it", &told, ["tools/pipx", "tools/pipx-bin"]);
+}
+
+/// AC-14. What the user has installed into the home itself is there: it runs outside of the fence, in which the home is
+/// nobody's to write and RubyGems begins nothing.
+#[test]
+fn what_is_installed_into_the_home_itself_is_there() {
+    const NAME: &str = "what_is_installed_into_the_home_itself_is_there";
+    let sets_up = |computer: &Computer, _: &Path| {
+        computer.has_sources(&[]);
+        copied(&computer.project().join("cp-gem-1.0.0.gem"), &computer.home().join("Downloads/cp-gem-1.0.0.gem"));
+    };
+    on_a_computer(NAME, sets_up, |run| {
+        let home = run.computer.home();
+        run.writes_in_the_project();
+        let gem = home.join("Downloads/cp-gem-1.0.0.gem").display().to_string();
+        let said = run.command(&format!("gem install -i {} --no-document --local {gem}", home.display()), ONCE);
+        said.named("gem", &gem, &home);
+        said.is(1, &["1 gem installed", "cp-gem: "]);
+        assert_eq!(run.computer.own("GEM_HOME=~ ~/bin/cp-gem"), (0, String::from("cp-gem 1.0.0\n")));
+    });
 }
 
 /// Lays out what `manager` keeps in `folder` with one version of Node in it, and has every shell of the user start with

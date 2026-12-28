@@ -812,7 +812,7 @@ mod tests {
                     was_open(bench, "home/gems");
                     bench.runs("install", &[&["gem", "install", "-i", &bench.at("home"), "black"]])
                 },
-                "in there, its folders open",
+                "in there",
             ),
             (
                 "nobody can tell where it goes",

@@ -449,14 +449,20 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
   }
 
   // B2 real workspace: mutating reviewed `runtimes_effect` (enforced) voids its digest and fails G5;
-  // mutating `shows_account` (unlisted) via `(self).cloud` voids its digest in the report while gate stays scoped to enforced files.
+  // so does `shows_account`, whose file is enforced as well, via `(self).cloud`. `open_uninstall_help` is in a file that is only observed:
+  // its answer is void in the report, and the gate stays scoped to enforced files.
   const voidedRuntime = edit("runtimes.rs", "match effect {}", "let _ = &self.runtimes;\n        match effect {}")(real)
   expect(found(voidedRuntime)).toEqual([expect.stringContaining('runtimes_effect')])
   expect(found(voidedRuntime)[0]).toContain("void")
   const parenVoid = edit("account/overview.rs", "!self.windows.on_page(Surface::Account).is_empty()", "let _ = &(self).cloud;\n        !self.windows.on_page(Surface::Account).is_empty()")(real)
-  const parenRep = analyzeHostMethods(parenVoid, { name: "codepuppy-desktop", dir: APP })
-  expect(parenRep.voidAnswers).toContainEqual(expect.objectContaining({ file: "account/overview.rs", method: "shows_account" }))
-  expect(found(parenVoid)).toEqual([])
+  expect(LOOKED_THROUGH).toContain("account/overview.rs")
+  expect(found(parenVoid)).toEqual([expect.stringMatching(/^host-core-method account\/overview\.rs:\d+: shows_account .*reviewed answer "window" is void/)])
+  const observedVoid = edit("system/papers.rs", "self.windows.ask_system(window, SystemAsk::OpenLink(UNINSTALL_URL", "let _ = &(self).cloud;\n        self.windows.ask_system(window, SystemAsk::OpenLink(UNINSTALL_URL")(real)
+  expect(LOOKED_THROUGH).not.toContain("system/papers.rs")
+  expect(found(observedVoid)).toEqual([])
+  for (const [changed, file, method] of [[parenVoid, "account/overview.rs", "shows_account"], [observedVoid, "system/papers.rs", "open_uninstall_help"]] as const) {
+    expect(analyzeHostMethods(changed, { name: "codepuppy-desktop", dir: APP }).voidAnswers, file).toEqual([expect.objectContaining({ file, method })])
+  }
   // C real workspace: `(self).models` in enforced `startup.rs` is caught identically to `self.models`.
   const parenStartup = add("startup.rs", "impl HostCore {\n    fn paren_models(&self) -> bool {\n        (self).models.is_known()\n    }\n}")(real)
   expect(found(parenStartup)).toEqual([expect.stringContaining("paren_models")])

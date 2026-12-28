@@ -3,7 +3,7 @@
 // detects second final writers, separates production/journal-only/no-op/dev/test wiring, and flags unfollowable
 // paths (boxed closures, macros, unresolved receivers, unreadable bodies) as `unknown` with file:line.
 import type { RustToken } from "./rules"
-import type { Expr } from "./rust-expr"
+import type { Expr, Pattern, Statement } from "./rust-expr"
 import { parseItems, type Reference, walkModules } from "./rust-items"
 import type { PackageModel, WorkspaceModel } from "./impact"
 import {
@@ -122,6 +122,46 @@ function buildEnv(index: PortWorkspaceIndex, fn: CallableDecl, selfPath: string 
   return { sig, env }
 }
 
+/** `else { return Ok(()) }` */
+function leavesWithOk(otherwise: Expr | undefined): boolean {
+  const last = otherwise?.kind === "block" ? otherwise.tail ?? otherwise.statements.flatMap(st => (st.kind === "expr" ? [st.value] : [])).at(-1) : otherwise
+  return last?.kind === "return" && last.value?.kind === "call" && last.value.callee.kind === "path" && last.value.callee.segments.at(-1) === "Ok"
+}
+/** The names a pattern gives. */
+function namesOf(pattern: Pattern): string[] {
+  if (pattern.kind === "bind") return [pattern.name, ...(pattern.inner ? namesOf(pattern.inner) : [])]
+  if (pattern.kind === "struct") return pattern.fields.flatMap(field => namesOf(field.pattern))
+  return pattern.kind === "tuple" || pattern.kind === "or" || pattern.kind === "variant" ? pattern.items.flatMap(namesOf) : []
+}
+/** Whether all that `closure` does is to be read in its body: not if it calls what it is handed, or gives a name of `scope`
+ *  another meaning. */
+function isPlainClosure(closure: Expr & { kind: "closure" }, scope: Map<string, SimpleType>): boolean {
+  const names = new Set(closure.params.flatMap(namesOf))
+  const callsParam = (expr: Expr): boolean => {
+    if (expr.kind === "call" && expr.callee.kind === "path" && expr.callee.segments.length === 1 && names.has(expr.callee.segments[0]!)) return true
+    let found = false
+    forEachChildExpr(expr, child => { found ||= callsParam(child) })
+    return found
+  }
+  return ![...names].some(name => scope.has(name)) && !callsParam(closure.body)
+}
+/** Gives the names of `pattern` their types. A name given anew is no longer the closure it was before. */
+function bindNames(index: PortWorkspaceIndex, node: CallableDecl["node"], selfPath: string | undefined, pattern: Pattern, type: SimpleType | undefined, scope: Map<string, SimpleType>) {
+  for (const name of namesOf(pattern)) {
+    const before = scope.get(name)
+    if (before?.kind === "fn" && before.isRead) scope.set(name, { ...before, isRead: false })
+  }
+  bindPatternTypes(index, node, selfPath, pattern, type, scope)
+}
+/** Binds what a `let` gives. `let of = |rules| Delta { rules }` can be followed: its body is read right there, so a call of
+ *  `of` hides nothing. */
+function bindLet(index: PortWorkspaceIndex, node: CallableDecl["node"], selfPath: string | undefined, st: Statement & { kind: "let" }, type: SimpleType | undefined, scope: Map<string, SimpleType>) {
+  const isRead = st.pattern.kind === "bind" && !st.type && st.value?.kind === "closure" && isPlainClosure(st.value, scope)
+  bindNames(index, node, selfPath, st.pattern, type, scope)
+  if (isRead && type?.kind === "fn" && st.pattern.kind === "bind") scope.set(st.pattern.name, { ...type, isRead })
+}
+const isHiddenFn = (type: SimpleType | undefined) => isFnLike(type) && !(type?.kind === "fn" && type.isRead)
+
 function walkSubExprs(expr: Expr, visit: (child: Expr, scope: Map<string, SimpleType>) => void, index: PortWorkspaceIndex, fn: CallableDecl, selfPath: string | undefined, scope: Map<string, SimpleType>, generics: Map<string, SimpleType>) {
   switch (expr.kind) {
     case "block": {
@@ -131,18 +171,18 @@ function walkSubExprs(expr: Expr, visit: (child: Expr, scope: Map<string, Simple
           const written = st.type ? parseTypeRange(index, fn.node, st.type[0], st.type[1], selfPath, generics) : undefined
           if (st.value) visit(st.value, inner)
           if (st.otherwise) visit(st.otherwise, inner)
-          bindPatternTypes(index, fn.node, selfPath, st.pattern, (st.value ? inferExprType(index, fn.node, selfPath, st.value, inner, generics) : undefined) ?? written, inner)
+          bindLet(index, fn.node, selfPath, st, (st.value ? inferExprType(index, fn.node, selfPath, st.value, inner, generics) : undefined) ?? written, inner)
         } else if (st.kind === "expr") visit(st.value, inner)
       }
       if (expr.tail) visit(expr.tail, inner)
       return
     }
     case "if": { const inner = new Map(scope); visit(expr.condition, inner); visit(expr.then, inner); if (expr.otherwise) visit(expr.otherwise, scope); return }
-    case "test": visit(expr.value, scope); bindPatternTypes(index, fn.node, selfPath, expr.pattern, inferExprType(index, fn.node, selfPath, expr.value, scope, generics), scope); return
+    case "test": visit(expr.value, scope); bindNames(index, fn.node, selfPath, expr.pattern, inferExprType(index, fn.node, selfPath, expr.value, scope, generics), scope); return
     case "match": {
       visit(expr.scrutinee, scope)
       const valType = inferExprType(index, fn.node, selfPath, expr.scrutinee, scope, generics)
-      for (const arm of expr.arms) { const inner = new Map(scope); bindPatternTypes(index, fn.node, selfPath, arm.pattern, valType, inner); if (arm.guard) visit(arm.guard, inner); visit(arm.body, inner) }
+      for (const arm of expr.arms) { const inner = new Map(scope); bindNames(index, fn.node, selfPath, arm.pattern, valType, inner); if (arm.guard) visit(arm.guard, inner); visit(arm.body, inner) }
       return
     }
     case "closure": visit(expr.body, new Map(scope)); return
@@ -172,7 +212,9 @@ function classifyMethodBody(index: PortWorkspaceIndex, callable: CallableDecl, t
       const last = expr.callee.segments.at(-1)!
       if (last === "Err") { sawErr = true; return }
       if (last === "Ok" && expr.args.length === 1 && expr.args[0]!.kind === "tuple" && expr.args[0]!.items.length === 0) { sawOkEmpty = true; return }
-      if (expr.callee.segments.length === 1 && isFnLike(scope.get(expr.callee.segments[0]!))) { sawUnknown = true; return }
+      const local = expr.callee.segments.length === 1 ? scope.get(expr.callee.segments[0]!) : undefined
+      if (isHiddenFn(local)) { sawUnknown = true; return }
+      if (local?.kind === "fn") { expr.args.forEach(a => visit(a, scope)); return }
       const resolved = resolveInNode(index, callable.node, expr.callee.offset, expr.callee.segments, selfPath)
       if (resolved === traitPath + "::" + methodName) { sawForward = true; return }
       if (index.callableByPath.has(resolved) || index.methodsByType.has(resolveAlias(index, resolved.split("::").slice(0, -1).join("::")))) sawDelegate = true
@@ -206,6 +248,18 @@ function classifyImplMode(index: PortWorkspaceIndex, impl: ImplRecord, traitPath
     return { mode: "journal-only" as ImplMode, methodBehaviors }
   }
   return { mode: "real" as ImplMode, methodBehaviors }
+}
+
+/** Ports of the machine and its surroundings, which keep nothing of ours. */
+const AMBIENT_PORTS = new Set(["ClockPort", "IdMintPort", "SecretSource", "WriteHardening", "KnownDestinations", "EgressDialer", "HttpExchangePort", "BrowserOpener"])
+/** The port `fn` of a domain is handed and somebody else implements: the domain writes nothing itself, but it may through that. */
+function handedPort(index: PortWorkspaceIndex, fn: CallableDecl): string | undefined {
+  const layer = index.model.packages.get(fn.package)?.layer
+  if (layer !== "contract" && layer !== "domain") return undefined
+  return getSignature(index, fn).params.flatMap(({ type }) => {
+    const held = bareType(type)
+    return held?.kind === "named" && index.decls.get(held.path)?.item.kind === "trait" ? [held.path] : []
+  }).find(path => !AMBIENT_PORTS.has(shortName(path)) && (index.traitImplsByTrait.get(path) ?? []).some(impl => impl.package !== fn.package))
 }
 
 function isNonDelegatingHelper(index: PortWorkspaceIndex, fn: CallableDecl): boolean {
@@ -296,6 +350,19 @@ function traceImplMethod(
       })
     }
 
+    /** A store that may be missing: without it nothing is written, and nobody is told. */
+    const noteFallback = (tested: Expr, scope: Map<string, SimpleType>, offset = tested.offset) => {
+      const type = inferExprType(index, fn.node, selfPath, tested, scope, sig.generics)
+      if (type?.kind !== "maybe" || type.of.kind !== "named" || !/Store|Journal/.test(shortName(type.of.path))) return
+      result.guards.push({
+        outcome: "in-memory-fallback", at: locateOffset(index.model, fn.node.file, offset),
+        detail: `writes to ${shortName(type.of.path)} only when present (None stays in memory)`,
+      })
+    }
+    const notePort = (called: CallableDecl, at: Location) => {
+      const port = handedPort(index, called)
+      if (port && port !== traitPath) result.unknowns.push({ kind: "opaque-delegation", scope: "delegation", package: fn.package, at, detail: `what ${called.path} does through the ${shortName(port)} it is handed in ${fn.path} is not followed` })
+    }
     const visit = (expr: Expr, scope: Map<string, SimpleType>, layouts: Map<string, LayoutTarget[]>): void => {
       if (expr.kind === "block") {
         const inner = new Map(scope)
@@ -309,8 +376,9 @@ function traceImplMethod(
               if (foundL.length && st.pattern.kind === "bind") innerLayouts.set(st.pattern.name, foundL)
             }
             if (st.otherwise) visit(st.otherwise, inner, innerLayouts)
+            if (st.value && st.pattern.kind === "variant" && st.pattern.segments.at(-1) === "Some" && leavesWithOk(st.otherwise)) noteFallback(st.value, inner)
             const valType = st.value ? inferExprType(index, fn.node, selfPath, st.value, inner, sig.generics) : undefined
-            bindPatternTypes(index, fn.node, selfPath, st.pattern, valType ?? written, inner)
+            bindLet(index, fn.node, selfPath, st, valType ?? written, inner)
           } else if (st.kind === "expr") visit(st.value, inner, innerLayouts)
         }
         if (expr.tail) visit(expr.tail, inner, innerLayouts)
@@ -332,13 +400,7 @@ function traceImplMethod(
         }
         const elseIsNoopOk = !expr.otherwise || (expr.otherwise.kind === "block" && expr.otherwise.statements.length === 0 && expr.otherwise.tail?.kind === "call" && expr.otherwise.tail.callee.kind === "path" && expr.otherwise.tail.callee.segments.at(-1) === "Ok")
         if (expr.condition.kind === "test" && expr.condition.pattern.kind === "variant" && expr.condition.pattern.segments.at(-1) === "Some" && elseIsNoopOk) {
-          const testedType = inferExprType(index, fn.node, selfPath, expr.condition.value, scope, sig.generics)
-          if (testedType?.kind === "maybe" && testedType.of.kind === "named" && /Store|Journal/.test(shortName(testedType.of.path))) {
-            result.guards.push({
-              outcome: "in-memory-fallback", at: locateOffset(index.model, fn.node.file, expr.offset),
-              detail: `writes to ${shortName(testedType.of.path)} only when present (None stays in memory)`,
-            })
-          }
+          noteFallback(expr.condition.value, scope, expr.offset)
         }
         visit(expr.then, inner, layouts)
         if (expr.otherwise) visit(expr.otherwise, scope, layouts)
@@ -369,10 +431,11 @@ function traceImplMethod(
             }
             return
           }
-          if (isFnLike(scope.get(name))) {
+          if (isHiddenFn(scope.get(name))) {
             result.unknowns.push({ kind: "boxed-closure", scope: "delegation", package: fn.package, at, detail: `cannot follow call through closure/function parameter \`${name}\` in ${fn.path}` })
             return
           }
+          if (scope.get(name)?.kind === "fn") return
         }
         const segs = expr.callee.segments
         const last = segs.at(-1)!
@@ -397,7 +460,7 @@ function traceImplMethod(
         if (calleeFn && calleeFn.path !== fn.path && !isNonDelegatingHelper(index, calleeFn)) {
           addHop({ from: fn.path, to: calleeFn.path, package: calleeFn.package, kind: "call", at })
           traceFn(calleeFn, [...chain, shortName(calleeFn.selfType?.kind === "named" ? calleeFn.selfType.path : calleeFn.package) + "::" + calleeFn.name], extractPolicyDocArg(expr.args) ?? docArg, bindInlineClosureArgs(index, calleeFn, expr.args), depth + 1, binding)
-        }
+        } else if (calleeFn && calleeFn.path !== fn.path) notePort(calleeFn, at)
         return
       }
       if (expr.kind === "method") {
@@ -420,7 +483,7 @@ function traceImplMethod(
           if (recvType.path === traitPath && m === methodDecl.name) { addHop({ from: fn.path, to: traitPath + "::" + m, package: fn.package, kind: "forwards-trait", at }); return }
           const targetFn = index.methodsByType.get(recvType.path)?.get(m)?.[0] ?? (derefPath ? index.methodsByType.get(derefPath)?.get(m)?.[0] : undefined)
           if (targetFn) {
-            if (isNonDelegatingHelper(index, targetFn)) { visitClosures(); return }
+            if (isNonDelegatingHelper(index, targetFn)) { notePort(targetFn, at); visitClosures(); return }
             const passedDoc = extractPolicyDocArg(expr.args) ?? docArg
             const recvTargets = resolvePathExprLayout(index, expr.receiver, fn.node, selfPath, layouts, passedDoc)
             addHop({ from: fn.path, to: targetFn.path, package: targetFn.package, kind: "call", at })
@@ -432,7 +495,7 @@ function traceImplMethod(
             const implsOfTrait = index.traitImplsByTrait.get(recvType.path) ?? []
             addHop({ from: fn.path, to: recvType.path + "::" + m, package: traitDecl.package, kind: "trait-dispatch", at })
             if (implsOfTrait.length === 0) { result.unknowns.push({ kind: "opaque-delegation", scope: "delegation", package: fn.package, at, detail: `trait dispatch ${shortName(recvType.path)}::${m} has no production implementation` }); return }
-            if (["ClockPort", "IdMintPort", "SecretSource", "WriteHardening", "KnownDestinations", "EgressDialer", "HttpExchangePort", "BrowserOpener"].includes(shortName(recvType.path))) return
+            if (AMBIENT_PORTS.has(shortName(recvType.path))) return
             if (implsOfTrait.length > 1) result.unknowns.push({ kind: "runtime-dispatch", scope: "delegation", package: fn.package, at, detail: `which ${shortName(recvType.path)} impl is handed in at run time is not statically read (declared: ${implsOfTrait.map(i => i.typeName).sort().join(", ")})` })
             for (const subImpl of implsOfTrait) {
               const subMethod = subImpl.methods.get(m)

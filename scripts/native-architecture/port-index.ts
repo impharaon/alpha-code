@@ -22,7 +22,8 @@ export type SimpleType =
   | { kind: "many"; of: SimpleType }
   | { kind: "map"; key: SimpleType; of: SimpleType }
   | { kind: "tuple"; items: SimpleType[] }
-  | { kind: "fn"; params: SimpleType[]; ret?: SimpleType; dynamic?: boolean }
+  /** `isRead`: a closure written in this very function, whose body is read where it is written. */
+  | { kind: "fn"; params: SimpleType[]; ret?: SimpleType; dynamic?: boolean; isRead?: boolean }
   | { kind: "open"; name?: string; bound?: SimpleType }
   | { kind: "never" }
 
@@ -1050,6 +1051,10 @@ export function inferExprType(
           : recv
       }
       if (recv.kind === "map" && (m === "get" || m === "get_mut" || m === "remove")) return { kind: "maybe", of: recv.of }
+      if (recv.kind === "maybe" && m === "zip") {
+        const other = expr.args[0] ? inferExprType(index, node, selfPath, expr.args[0], env, generics) : undefined
+        return { kind: "maybe", of: { kind: "tuple", items: [recv.of, (other?.kind === "maybe" ? other.of : other) ?? { kind: "open" }] } }
+      }
       if (recv.kind === "maybe" && (m === "map" || m === "and_then")) {
         const arg = expr.args[0]
         if (arg?.kind === "closure") {

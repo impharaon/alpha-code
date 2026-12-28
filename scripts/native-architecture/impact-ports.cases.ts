@@ -890,12 +890,10 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
     callPlace(tree, { file: "crates/codepuppy-permissions/src/lib.rs", callee: "persist_policy" }),
   ])
 
-  // Two host impls (`DeskPorts` [real], `JournalOnly` [journal-only]; `JournalOnly(None)` covers no-op wiring).
-  expect(impact.implementers.map(i => `${i.type}:${i.mode}`).sort()).toEqual([
-    "DeskPorts:real",
-    "JournalOnly:journal-only",
-  ])
-  expect(new Set(impact.wiring.map(w => w.mode))).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
+  // One host impl (`DeskPorts`), also where the desk only asks. Implementations that keep a journal alone or nothing at all
+  // are told apart in the self-contained workspace (counterexample 6e).
+  expect(impact.implementers.map(i => `${i.type}:${i.mode}`)).toEqual(["DeskPorts:real"])
+  expect(new Set(impact.wiring.map(w => w.mode))).toEqual(new Set(["real", "test-only"]))
 
   const desk = impact.delegation.find(d => d.type === "DeskPorts")!
   expect(desk.forMethod).toBe("delegates")
@@ -907,7 +905,6 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
     "codepuppy_storage::domain_stores::PolicyJsonStores::commit",
   ]))
   expect(desk.guards.map(g => g.outcome).sort()).toEqual(["no-write", "refuses"])
-  expect(impact.delegation.find(d => d.type === "JournalOnly")?.forMethod).toBe("refuses")
 
   const commitWriteAt = callPlace(tree, {
     file: "crates/codepuppy-storage/src/domain_stores.rs",
@@ -945,9 +942,11 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
       kind: "boxed-closure",
       at: callPlace(tree, { file: "apps/desktop/src/application/approval_desk.rs", selfType: "DeskEgress", fnName: "deliver", callee: "tell" }),
     }),
+    // The rule of a tool is written by the permissions domain through the `ToolRules` of the engine.
     expect.objectContaining({
       kind: "opaque-delegation",
-      at: callPlace(tree, { file: "apps/desktop/src/application/approvals.rs", selfType: "EngineToolPolicySave", fnName: "save_tool_policy", callee: "save_tool_rule" }),
+      at: callPlace(tree, { file: "apps/desktop/src/application/approval_desk.rs", selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "ToolRuleChange::write" }),
+      detail: expect.stringContaining("through the ToolRules it is handed"),
     }),
   ])
   expect(impact.verdict.provenWrong).toEqual([])
@@ -959,38 +958,30 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
   expect(formatCompactJson({ cargoMetadata: "verified", ...impact }).length).toBeGreaterThan(6000)
 })
 
-test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state truth (host -> JournalState -> ApprovalDecisionJournalStore, no double count)", () => {
+test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state truth (host -> ApprovalDecisionJournalStore, no double count)", () => {
   const tree = realTree()
   const impact = analyzePort(baseRealModel(), "codepuppy-permissions::Ports::record_decision_state")
 
   expect(impact.usage).toBe("real")
   expect(impact.allowed.registeredImplementedBy).toBe("codepuppy-desktop")
   expect(impact.consumer.observed.map(c => c.package)).toEqual(["codepuppy-permissions"])
-  const libCalls = findCalls(tree, { file: "crates/codepuppy-permissions/src/lib.rs", callee: "record_decision_state" })
-  const fenceCalls = findCalls(tree, { file: "crates/codepuppy-permissions/src/directory_fence.rs", callee: "record_decision_state" })
-  expect(libCalls).toHaveLength(7)
-  expect(fenceCalls.length).toBeGreaterThan(0)
-  expect(impact.consumer.observed[0]!.at).toEqual([
-    ...fenceCalls.map(hit => hit.at),
-    ...libCalls.map(hit => hit.at),
-  ])
+  // Every call in the crate, whichever file it is in: a press is followed in `press.rs`, for folders as for all else.
+  const calls = [...tree.keys()].filter(file => /^crates\/codepuppy-permissions\/src\/(?!.*\btests\b)/.test(file)).sort()
+    .flatMap(file => findCalls(tree, { file, callee: "record_decision_state" }).map(hit => hit.at))
+  expect(Object.fromEntries(Map.groupBy(calls, at => at.file.split("/").at(-1)!).entries().map(([file, at]) => [file, at.length]))).toEqual({ "lib.rs": 3, "press.rs": 4 })
+  expect(impact.consumer.observed[0]!.at).toEqual(calls)
 
-  // Real, journal-only (`JournalOnly(Some(..))`), no-op (`JournalOnly(None)`), and test-only wiring are all told apart.
-  const wiringModes = new Set(impact.wiring.map(w => w.mode))
-  expect(wiringModes).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
+  expect(new Set(impact.wiring.map(w => w.mode))).toEqual(new Set(["real", "test-only"]))
 
-  // DeskPorts and JournalOnly both delegate through JournalState::record -> ApprovalDecisionJournalStore (record & clear).
-  for (const name of ["DeskPorts", "JournalOnly"]) {
-    const entry = impact.delegation.find(d => d.type === name)!
-    expect(entry.forMethod).toBe("delegates")
-    expect(entry.hops.map(h => h.to)).toEqual(expect.arrayContaining([
-      "codepuppy_desktop::application::approval_desk::JournalState::record",
-      "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::record",
-      "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::clear",
-      "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::change",
-    ]))
-    expect(entry.guards.some(g => g.outcome === "in-memory-fallback")).toBe(true)
-  }
+  // DeskPorts delegates to ApprovalDecisionJournalStore (record & clear), where there is one.
+  expect(impact.delegation.map(d => `${d.type}:${d.forMethod}`)).toEqual(["DeskPorts:delegates"])
+  expect(impact.delegation[0]!.hops.map(h => h.to)).toEqual(expect.arrayContaining([
+    "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::record_decision_state",
+    "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::record",
+    "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::clear",
+    "codepuppy_storage::approval_journal::ApprovalDecisionJournalStore::change",
+  ]))
+  expect(impact.delegation[0]!.guards.map(g => g.outcome)).toEqual(["in-memory-fallback"])
   expect(impact.provider.delegated.map(p => `${p.package}::${p.type}`)).toEqual(["codepuppy-storage::ApprovalDecisionJournalStore"])
 
   // Final writer is deduplicated to ONE storage writer while keeping EVERY source branch (both record -> change AND clear -> change).
@@ -1005,10 +996,8 @@ test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state 
     path: "state/fence/decisions.json",
   })
   expect(impact.finalWriters.targets[0]!.via.sort()).toEqual([
-    "DeskPorts::record_decision_state -> JournalState::record -> ApprovalDecisionJournalStore::clear -> ApprovalDecisionJournalStore::change",
-    "DeskPorts::record_decision_state -> JournalState::record -> ApprovalDecisionJournalStore::record -> ApprovalDecisionJournalStore::change",
-    "JournalOnly::record_decision_state -> JournalState::record -> ApprovalDecisionJournalStore::clear -> ApprovalDecisionJournalStore::change",
-    "JournalOnly::record_decision_state -> JournalState::record -> ApprovalDecisionJournalStore::record -> ApprovalDecisionJournalStore::change",
+    "DeskPorts::record_decision_state -> ApprovalDecisionJournalStore::record_decision_state -> ApprovalDecisionJournalStore::clear -> ApprovalDecisionJournalStore::change",
+    "DeskPorts::record_decision_state -> ApprovalDecisionJournalStore::record_decision_state -> ApprovalDecisionJournalStore::record -> ApprovalDecisionJournalStore::change",
   ])
   expect(impact.verdict.status).toBe("known")
   expect(impact.verdict.unknown).toEqual([])
@@ -1465,24 +1454,78 @@ test("impact --port counterexample 6d: built-not-handed-on and test-only-wired p
   expect(testWiredOnly.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "wired-in-tests-only" }))
 })
 
+test("impact --port counterexample 6e: implementations and wiring that keep a journal alone or nothing are told apart from the real one", () => {
+  const model = buildWorkspaceModel(shapeWorkspace(), baseInputs)
+  for (const [method, journal] of [["persist_policy", "refuses"], ["record_decision_state", "delegates"]] as const) {
+    const impact = analyzePort(model, "codepuppy-permissions::Ports::" + method)
+    expect(impact.implementers.map(i => `${i.type}:${i.mode}`).sort(), method).toEqual(["DeskPorts:real", "JournalOnly:journal-only"])
+    expect(new Set(impact.wiring.map(w => w.mode)), method).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
+    expect(impact.delegation.map(d => `${d.type}:${d.forMethod}`).sort(), method).toEqual(["DeskPorts:delegates", "JournalOnly:" + journal])
+  }
+})
+
+test("impact --port counterexample 6f: a closure is followed only where all it does is read, and a port handed to a domain is named", () => {
+  const file = "apps/desktop/src/lib.rs"
+  const writer = { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" }
+  const portOf = (tree: Tree) => analyzePort(buildWorkspaceModel(tree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
+  const persist = (text: string) => {
+    const tree = replaceCall(shapeWorkspace(), writer, text)
+    const impact = portOf(tree)
+    return { tree, impact, mode: impact.implementers.find(i => i.type === "DeskPorts")!.mode, paths: impact.finalWriters.targets.map(t => t.path).sort() }
+  }
+  const [sites, rules] = ["state/egress/sites.json", "state/policy/capability-rules.json"]
+
+  // What is written in the closure, beside it or behind a pair of options is reached.
+  for (const text of [
+    "{ let save = |bytes: &[u8]| self.stores.save_added_rules(bytes); save(b\"{}\") }",
+    "{ let of = |done| Some(done); of(1); self.stores.save_added_rules(b\"{}\") }",
+    "{ let Some((stores, _)) = Some(self.stores).zip(Some(self.journal)) else { return Err(StorageFailure::Other) }; stores.save_added_rules(b\"{}\") }",
+  ]) {
+    const { impact, mode, paths } = persist(text)
+    expect([mode, paths, impact.finalWriters.kind, impact.verdict.unknown], text).toEqual(["real", [sites, rules], "writes", []])
+  }
+  // What it calls may be anything, or its name means something else by then.
+  for (const [text, callee] of [
+    ["{ let run = |write: fn()| write(); run(elsewhere) }", "run"],
+    ["{ let save = || {}; let save = self.writer(); save() }", "save"],
+    ["{ let kept = self.stores; let run = |kept: &Other| kept.save_sites(b\"{}\"); run(other) }", "run"],
+    ["{ let save: fn() = || {}; save() }", "save"],
+  ] as const) {
+    const { tree, impact, mode, paths } = persist(text)
+    expect(paths, text).toEqual([sites])
+    expect([mode, impact.verdict.status], text).toEqual(["unknown", "unknown"])
+    expect(impact.verdict.unknown, text).toContainEqual(expect.objectContaining({ kind: "boxed-closure", at: callPlace(tree, { ...writer, callee }) }))
+  }
+
+  // The domain writes through what the host hands it: that is said, and never "no other writer".
+  const handed = appendFile(appendFile(
+    replaceCall(shapeWorkspace(), writer, "codepuppy_permissions::write_rule(&EngineRules)"),
+    "crates/codepuppy-permissions/src/lib.rs",
+    "pub trait ToolRules { fn set(&self) -> Result<(), StorageFailure>; }\npub fn write_rule(rules: &dyn ToolRules) -> Result<(), StorageFailure> { rules.set() }",
+  ), file, "struct EngineRules;\nimpl codepuppy_permissions::ToolRules for EngineRules { fn set(&self) -> Result<(), StorageFailure> { std::fs::write(\"rules\", b\"{}\").map_err(|_| StorageFailure::Other) } }")
+  expect(portOf(handed).verdict.unknown).toEqual([expect.objectContaining({
+    kind: "opaque-delegation", at: callPlace(handed, { ...writer, callee: "write_rule" }), detail: expect.stringContaining("through the ToolRules it is handed"),
+  })])
+})
+
 test.if(hasRealWorkspace)("impact --port proof on real approval_desk.rs: local rename + line break + arg reorder stays green; removing real writer turns red", () => {
   const file = "apps/desktop/src/application/approval_desk.rs"
 
-  // Proof 1: rename locals (`partitions` -> `target_partitions`, `rules` -> `added_rules`, `fence` -> `next_fence`),
+  // Proof 1: rename locals (`partitions` -> `target_partitions`, `of` -> `delta_of`, `ports` -> `desk_ports` and others),
   // break calls across multiple lines, and reorder independent expressions in real `approval_desk.rs` -> ALL GREEN,
   // and syntax-tree mutations still locate `save_added_rules` without depending on text layout.
   let reshaped = renameLocalsInFn(
     realTree(),
     { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy" },
-    { partitions: "target_partitions", rules: "added_rules" },
+    { partitions: "target_partitions", rules: "added_rules", of: "delta_of" },
   )
   reshaped = replaceCall(
     reshaped,
     { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
     `{
                         let _reordered = (&added_rules, &target_partitions);
-                        self
-                            .stores
+                        stores
+                            .policy
                             .save_added_rules(
                                 &target_partitions,
                                 &added_rules,
@@ -1492,22 +1535,28 @@ test.if(hasRealWorkspace)("impact --port proof on real approval_desk.rs: local r
   reshaped = renameLocalsInFn(
     reshaped,
     { file, selfType: "ApprovalDesk", fnName: "fence_advanced" },
-    { fence: "next_fence" },
+    { fence: "next_fence", ports: "desk_ports" },
   )
   reshaped = replaceCall(
     reshaped,
-    { file, selfType: "ApprovalDesk", fnName: "fence_advanced", callee: "JournalOnly" },
-    `JournalOnly(
-                    Some(
-                        &self.journal,
-                    ),
-                )`,
+    { file, selfType: "ApprovalDesk", fnName: "fence_advanced", callee: "DeskPorts" },
+    `DeskPorts {
+                    journal: self
+                        .journal
+                        .as_ref(),
+                    ..DeskPorts::default()
+                }`,
+  )
+  reshaped = replaceCall(
+    reshaped,
+    { file, selfType: "ApprovalDesk", fnName: "decide", callee: "DeskPorts" },
+    "DeskPorts { decided: Some(decided), stores: Some(stores), egress, journal }",
   )
 
   const reshapedModel = buildWorkspaceModel(reshaped, baseInputs, "reshaped-head")
   const persistGreen = analyzePort(reshapedModel, "codepuppy-permissions::Ports::persist_policy")
   expect(persistGreen.usage).toBe("real")
-  expect(persistGreen.implementers.map(i => `${i.type}:${i.mode}`).sort()).toEqual(["DeskPorts:real", "JournalOnly:journal-only"])
+  expect(persistGreen.implementers.map(i => `${i.type}:${i.mode}`).sort()).toEqual(["DeskPorts:real"])
   expect(persistGreen.finalWriters.targets.map(t => t.path).sort()).toEqual([
     "state/egress/sites.json",
     "state/policy/capability-rules.json",
@@ -1516,7 +1565,7 @@ test.if(hasRealWorkspace)("impact --port proof on real approval_desk.rs: local r
 
   const journalGreen = analyzePort(reshapedModel, "codepuppy-permissions::Ports::record_decision_state")
   expect(journalGreen.usage).toBe("real")
-  expect(new Set(journalGreen.wiring.map(w => w.mode))).toEqual(new Set(["real", "journal-only", "no-op", "test-only"]))
+  expect(new Set(journalGreen.wiring.map(w => w.mode))).toEqual(new Set(["real", "test-only"]))
   expect(journalGreen.finalWriters.targets.map(t => t.path)).toEqual(["state/fence/decisions.json"])
   expect(journalGreen.verdict.status).toBe("known")
   expect(journalGreen.verdict.provenWrong).toEqual([])
@@ -1526,7 +1575,7 @@ test.if(hasRealWorkspace)("impact --port proof on real approval_desk.rs: local r
   let stripped = replaceCall(
     reshaped,
     { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_added_rules" },
-    "Ok(Vec::new())",
+    "Ok(Needed::default())",
   )
   stripped = replaceCall(
     stripped,
@@ -1540,11 +1589,14 @@ test.if(hasRealWorkspace)("impact --port proof on real approval_desk.rs: local r
 
   stripped = replaceCall(
     stripped,
-    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "save_tool_policy" },
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "persist_policy", callee: "ToolRuleChange::write" },
+    "Ok(PolicyWriteDelta::default())",
+  )
+  stripped = replaceCall(
+    stripped,
+    { file, selfType: "DeskPorts", implTrait: "Ports", fnName: "record_decision_state", callee: "record_decision_state" },
     "Ok(())",
   )
-  stripped = replaceCall(stripped, { file, selfType: "JournalState", fnName: "record", callee: "record" }, "Ok(())")
-  stripped = replaceCall(stripped, { file, selfType: "JournalState", fnName: "record", callee: "clear" }, "Ok(())")
 
   const strippedModel = buildWorkspaceModel(stripped, baseInputs, "stripped-head")
   const persistRed = analyzePort(strippedModel, "codepuppy-permissions::Ports::persist_policy")

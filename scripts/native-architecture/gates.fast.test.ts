@@ -2203,6 +2203,8 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
     ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::READ_OVERVIEW_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
     ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /press\(TURN_READ_COMMAND\)/, 'press("workspace.turn.other")'),
       /turn\.rs:\d+: feature-action: the page of feature-workspace draws a control for workspace\.turn\.other, which its intent_action answers with nothing/],
+    ["the presses of the account page go nowhere", rewrite(HOST_USE_CASES + "/account.rs", /action\.map_or\(Ok\(\(\)\), \|action\| self\.account_action\(window, action\)\)/, "action.map_or(Ok(()), |_| Ok(()))"),
+      /application\/account\.rs:\d+: feature-action: account_intent does not hand what intent_action of feature-account answers to the use case that acts on it/],
     ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
       /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],
     ["nobody takes the presses of the menu", rewrite(HOST_USE_CASES + "/account/menu.rs", /feature_account::menu::intent_action\(/, "nothing("), /the application has no use case that takes the presses of menu of feature-account/],
@@ -2217,7 +2219,7 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
     expect(g8Failures(apply(realSources())), name).toContainEqual(expect.stringMatching(expected))
   }
   // Turning away what is no press of the page is not an action without effect.
-  const foreign = rewrite(HOST_USE_CASES + "/account.rs", /(Some\(action\) => self\.account_action\(window, action\),\s*None => )Ok\(\(\)\)/, "$1Err(HostError::NotConnected(window))")
+  const foreign = rewrite(HOST_USE_CASES + "/account.rs", /action\.map_or\(Ok\(\(\)\), (?=\|action\| self\.account_action\(window, action\)\))/, "action.map_or(Err(HostError::NotConnected(window)), ")
   expect(g8Failures(foreign(realSources()))).toEqual([])
 })
 

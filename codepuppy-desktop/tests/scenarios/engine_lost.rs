@@ -21,25 +21,31 @@ mod told;
 mod wave2;
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::SessionId;
-use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::entities::{EnginePurpose, SessionId};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{DesktopHost, NoticeClicks, Notices, Surface, WindowShell};
+use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP, elicitation_page};
+use feature_conversation::{
+    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, REJECTED, SEND, STOP, elicitation_page,
+};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
 use serde_json::{Value, json};
@@ -950,81 +956,183 @@ fn a_message_on_its_way_as_the_engine_ends_goes_out_once() {
     talk.quits();
 }
 
+// ── engines that are processes of their own ───────────────────────────────────────────────────
+
+/// The engine of an installation, played by the server `managed.rs` is tested with. What a case changes about it writes
+/// `engine` and `child`, the ids of what it started, into a `.json` of `records`.
+struct Program {
+    _ends: CleanProcesses,
+    records: PathBuf,
+    app: TempRoot,
+}
+
+impl Program {
+    fn new(name: &str) -> Self {
+        let app = TempRoot::new(name, BuildChannel::Dev);
+        std::fs::create_dir_all(app.path.join("home")).unwrap();
+        std::fs::create_dir_all(app.path.join("records")).unwrap();
+        let records = std::fs::canonicalize(app.path.join("records")).unwrap();
+        Self { _ends: CleanProcesses(records.clone()), records, app }
+    }
+
+    fn source() -> String {
+        let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap()
+    }
+
+    /// The application on `world`, whose engines run `source`.
+    fn runs(&self, world: &World, source: &str, limits: ManagedLimits) -> (Arc<ManagedEngineActivator>, DesktopHost) {
+        let entry = self.app.path.join("engine.mjs");
+        std::fs::write(&entry, source).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let node = std::env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file()).unwrap();
+        let install = EngineInstall {
+            runtime: ManagedNodeRuntime::Node(node),
+            fence_addon: entry.clone(),
+            office_manifest: entry.with_file_name("office-tools.json"),
+            ext_plugin: None,
+            entry,
+        };
+        let home = Some(self.app.path.join("home"));
+        let config = ManagedEngineConfig { install, home, limits, memory_inject_disabled: false };
+        let (roots, instance) = (EngineStorageRoots::IsolatedUnderDataRoot, world.root.claim());
+        let activator = ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership());
+        let activator = Arc::new(activator.unwrap());
+        let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
+        (activator, host)
+    }
+}
+
+/// The processes a [`Program`] wrote down end with their test.
+struct CleanProcesses(PathBuf);
+impl Drop for CleanProcesses {
+    fn drop(&mut self) {
+        let Ok(entries) = std::fs::read_dir(&self.0) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            for field in ["engine", "child"] {
+                if let Some(pid) = value[field].as_u64() {
+                    #[cfg(unix)]
+                    {
+                        let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{pid}")]).output();
+                        let _ = Command::new("/bin/kill").args(["-KILL", "--", &pid.to_string()]).output();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let state = String::from_utf8_lossy(&output.stdout);
+        output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let output = Command::new("tasklist").args(["/FI", &filter, "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+    }
+}
+
+fn kill_signal(pid: u32) {
+    #[cfg(unix)]
+    assert!(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
+    #[cfg(windows)]
+    assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap().success());
+}
+
+/// An engine is killed in the middle of a turn, and what it started does not end when it is asked to, so it takes a while
+/// until all of it is gone. The page says at once that the turn is over. What the user sends from then on goes out with
+/// the next engine, once, and without a second press.
+#[cfg(unix)]
+#[test]
+fn a_message_sent_while_a_killed_engine_is_still_put_away_goes_out_with_the_next() {
+    const STAYS: &str = "process.on('SIGTERM', () => {}); setInterval(() => {}, 600000); console.log('stays')";
+    let world = World::new("lost-put-away");
+    std::fs::create_dir_all(&world.root.path).unwrap();
+    let program = Program::new("lost-put-away-app");
+    let [chats, sent, runs] = ["chats", "sent", "runs.json"].map(|name| program.records.join(name));
+    let source = Program::source()
+        .replacen(
+            "const sessions = new Map()",
+            &format!(
+                "import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs'\n\
+                 const sessions = new Map(existsSync({chats:?}) ? JSON.parse(readFileSync({chats:?}, 'utf8')) : [])\n\
+                 const keep = () => writeFileSync({chats:?}, JSON.stringify([...sessions]))"
+            ),
+            1,
+        )
+        .replacen(
+            "  const answer = `msg_answer_${session.messages.length}`",
+            &format!(
+                "  appendFileSync({sent:?}, `${{item.payload.text}}\\n`)\n\
+                 keep()\n\
+                 if (item.payload.text === {ASKED:?}) return publish('session.execution.started', {{ sessionID: session.id }}, session)\n\
+                 const answer = `msg_answer_${{session.messages.length}}`"
+            ),
+            1,
+        )
+        .replacen("data([{ id: \"deepseek-chat\"", "data([{ id: 'deepseek-v4-flash', providerID: 'codepuppy' }, { id: \"deepseek-chat\"", 1)
+        .replacen(
+            "spawn(process.execPath, [\"--eval\", \"setTimeout(() => {}, 600000)\"], { stdio: \"ignore\" })",
+            &format!(
+                "const child = spawn(process.execPath, ['--eval', {STAYS:?}], {{ stdio: ['ignore', 'pipe', 'ignore'] }})\n\
+                 child.stdout.once('data', () => writeFileSync({runs:?}, JSON.stringify({{ engine: process.pid, child: child.pid }})))"
+            ),
+            1,
+        );
+    let (activator, host) = program.runs(&world, &source, ManagedLimits::DEFAULT);
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    fill(&mut rt, COMPOSER, ASKED);
+    press(&mut rt, SEND);
+    let process = || activator.process(EnginePurpose::Interactive);
+    let ids = || -> Option<Value> { serde_json::from_slice(&std::fs::read(&runs).ok()?).ok() };
+    let is_up = || process().zip(ids()).is_some_and(|(engine, ids)| ids["engine"] == engine.pid());
+    until(&mut rt, "the turn", |rt| node(rt, STOP).is_some() && is_up());
+
+    let (gone, ids) = (process().unwrap().pid(), ids().unwrap());
+    fill(&mut rt, COMPOSER, "go on");
+    kill_signal(gone);
+    until(&mut rt, "that the turn is over", |rt| element(rt, SEND).is_some());
+    assert!(pid_alive(ids["child"].as_u64().unwrap() as u32), "the engine is still put away");
+    press(&mut rt, SEND);
+    let sent = || std::fs::read_to_string(&sent).unwrap().lines().filter(|line| *line == "go on").count();
+    until(&mut rt, "what becomes of it", |rt| node(rt, REJECTED).is_some() || node(rt, HELD).is_some() || sent() > 0);
+    refresh(&mut rt);
+    assert_eq!((sent(), node(&rt, REJECTED), value(&rt, COMPOSER)), (1, None, String::new()));
+    until(&mut rt, "the end of its turn", |rt| node(rt, STOP).is_none() && shows(rt, "go on"));
+    assert_eq!((sent(), process().is_some_and(|engine| engine.pid() != gone)), (1, true));
+
+    let report = host.shutdown(PATIENCE);
+    drop((rt, host));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+    world.nothing_left_this_computer();
+}
+
 /// Every brought-back engine dies during its start (by a signal, by an error, by a lost pipe, both
 /// before `ready` and during initial registration), with the clock set by hand: each such end counts
 /// once, the pauses are those of `PAUSES` (`[1, 2, 4, 8, 16]` s), after the last one nothing starts
 /// by itself and the page offers the way by hand, and no engine or child process is left behind.
 #[test]
 fn every_engine_that_ends_during_its_start_counts_once_and_leaves_no_process_behind() {
-    use std::path::Path;
-    use std::process::Command;
-
-    use codepuppy_contracts::entities::EnginePurpose;
-    use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
-    use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
-    use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
-
-    struct CleanProcesses(std::path::PathBuf);
-    impl Drop for CleanProcesses {
-        fn drop(&mut self) {
-            let Ok(entries) = std::fs::read_dir(&self.0) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&path) else { continue };
-                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
-                for field in ["engine", "child"] {
-                    if let Some(pid) = value[field].as_u64() {
-                        #[cfg(unix)]
-                        {
-                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{pid}")]).output();
-                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &pid.to_string()]).output();
-                        }
-                        #[cfg(windows)]
-                        {
-                            let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn pid_alive(pid: u32) -> bool {
-        #[cfg(unix)]
-        {
-            let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
-            let state = String::from_utf8_lossy(&output.stdout);
-            output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
-        }
-        #[cfg(windows)]
-        {
-            let filter = format!("PID eq {pid}");
-            let output = Command::new("tasklist").args(["/FI", &filter, "/NH"]).output().unwrap();
-            String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
-        }
-    }
-
-    fn kill_signal(pid: u32) {
-        #[cfg(unix)]
-        assert!(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
-        #[cfg(windows)]
-        assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap().success());
-    }
-
     let world = World::new("dies-starting");
     std::fs::create_dir_all(&world.root.path).unwrap();
-    let app_dir = TempRoot::new("dies-starting-app", BuildChannel::Dev);
-    std::fs::create_dir_all(app_dir.path.join("home")).unwrap();
-    let records = app_dir.path.join("records");
-    std::fs::create_dir_all(&records).unwrap();
-    let records = std::fs::canonicalize(&records).unwrap();
-    let _cleanup = CleanProcesses(records.clone());
-
-    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
-    let base = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let program = Program::new("dies-starting-app");
+    let records = &program.records;
     let sessions_file = records.join("sessions.json");
     let modes_file = records.join("fail-modes.json");
     let header = format!(
@@ -1053,7 +1161,7 @@ fn every_engine_that_ends_during_its_start_counts_once_and_leaves_no_process_beh
            return next\n\
          }}\n"
     );
-    let patched = base
+    let patched = Program::source()
         .replacen(
             "const sessions = new Map()",
             &format!("const sessions = new Map()\n{header}\nloadSessions()"),
@@ -1100,25 +1208,8 @@ fn every_engine_that_ends_during_its_start_counts_once_and_leaves_no_process_beh
             1,
         );
 
-    let entry = app_dir.path.join("engine.mjs");
-    std::fs::write(&entry, patched).unwrap();
-    let path = std::env::var_os("PATH").unwrap();
-    let node_bin = std::env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file()).unwrap();
-    let install = EngineInstall {
-        runtime: ManagedNodeRuntime::Node(node_bin),
-        fence_addon: entry.clone(),
-        office_manifest: entry.with_file_name("office-tools.json"),
-        ext_plugin: None,
-        entry,
-    };
     let limits = ManagedLimits { drain: Duration::from_millis(300), ..ManagedLimits::DEFAULT };
-    let config =
-        ManagedEngineConfig { install, home: Some(app_dir.path.join("home")), limits, memory_inject_disabled: false };
-    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let instance = world.root.claim();
-    let activator =
-        Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
-    let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
+    let (activator, host) = program.runs(&world, &patched, limits);
     let mut rt = window(&host);
 
     let read_gen = |gen_num: u64| -> Option<(u32, u32)> {
@@ -1378,75 +1469,10 @@ fn a_quarantined_engine_whose_stop_leaves_something_behind_counts_each_refusal_o
 /// nor hang `bring_up` for the full `limits.start` inside `wait_connected`.
 #[test]
 fn an_idle_engine_killed_once_its_connection_appears_or_dying_on_events_recovers_without_hanging() {
-    use std::path::Path;
-    use std::process::Command;
-
-    use codepuppy_contracts::entities::EnginePurpose;
-    use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
-    use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
-    use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
-
-    struct CleanProcesses(std::path::PathBuf);
-    impl Drop for CleanProcesses {
-        fn drop(&mut self) {
-            let Ok(entries) = std::fs::read_dir(&self.0) else { return };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&path) else { continue };
-                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
-                for field in ["engine", "child"] {
-                    if let Some(pid) = value[field].as_u64() {
-                        #[cfg(unix)]
-                        {
-                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{pid}")]).output();
-                            let _ = Command::new("/bin/kill").args(["-KILL", "--", &pid.to_string()]).output();
-                        }
-                        #[cfg(windows)]
-                        {
-                            let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn pid_alive(pid: u32) -> bool {
-        #[cfg(unix)]
-        {
-            let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
-            let state = String::from_utf8_lossy(&output.stdout);
-            output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
-        }
-        #[cfg(windows)]
-        {
-            let filter = format!("PID eq {pid}");
-            let output = Command::new("tasklist").args(["/FI", &filter, "/NH"]).output().unwrap();
-            String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
-        }
-    }
-
-    fn kill_signal(pid: u32) {
-        #[cfg(unix)]
-        assert!(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
-        #[cfg(windows)]
-        assert!(Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap().success());
-    }
-
     let world = World::new("idle-bring-up-loss");
     std::fs::create_dir_all(&world.root.path).unwrap();
-    let app_dir = TempRoot::new("idle-bring-up-loss-app", BuildChannel::Dev);
-    std::fs::create_dir_all(app_dir.path.join("home")).unwrap();
-    let records = app_dir.path.join("records");
-    std::fs::create_dir_all(&records).unwrap();
-    let records = std::fs::canonicalize(&records).unwrap();
-    let _cleanup = CleanProcesses(records.clone());
-
-    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
-    let base = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let program = Program::new("idle-bring-up-loss-app");
+    let records = &program.records;
     let modes_file = records.join("fail-modes.json");
     let header = format!(
         "import {{ existsSync, readFileSync, renameSync, writeFileSync }} from 'node:fs'\n\
@@ -1464,7 +1490,7 @@ fn an_idle_engine_killed_once_its_connection_appears_or_dying_on_events_recovers
            return next\n\
          }}\n"
     );
-    let patched = base
+    let patched = Program::source()
         .replacen("const sessions = new Map()", &format!("const sessions = new Map()\n{header}"), 1)
         .replacen(
             "if (path[1] === \"event\") {",
@@ -1494,25 +1520,8 @@ fn an_idle_engine_killed_once_its_connection_appears_or_dying_on_events_recovers
             1,
         );
 
-    let entry = app_dir.path.join("engine.mjs");
-    std::fs::write(&entry, patched).unwrap();
-    let path = std::env::var_os("PATH").unwrap();
-    let node_bin = std::env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file()).unwrap();
-    let install = EngineInstall {
-        runtime: ManagedNodeRuntime::Node(node_bin),
-        fence_addon: entry.clone(),
-        office_manifest: entry.with_file_name("office-tools.json"),
-        ext_plugin: None,
-        entry,
-    };
     let limits = ManagedLimits { start: Duration::from_secs(3), drain: Duration::from_millis(300) };
-    let config =
-        ManagedEngineConfig { install, home: Some(app_dir.path.join("home")), limits, memory_inject_disabled: false };
-    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let instance = world.root.claim();
-    let activator =
-        Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
-    let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
+    let (activator, host) = program.runs(&world, &patched, limits);
     let mut rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
 
     let connected_pid = || {

@@ -1245,7 +1245,7 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
     assert!(Command::new("/bin/kill").args(["-9", &process.pid().to_string()]).status().unwrap().success());
     until("the loss", || engine.running_generation().is_none());
     assert_eq!(engine.control(&EngineControl::Interrupt { session, turn: None }), Err(ControlFailure::EngineOffline));
-    assert!(activator.process(EnginePurpose::Interactive).is_none(), "nothing replaces it by itself");
+    until("that it is put away, and nothing replaces it", || activator.process(EnginePurpose::Interactive).is_none());
 
     let second = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
     assert!(second.ports().generation > first.ports().generation, "{second:?}");

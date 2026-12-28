@@ -439,15 +439,16 @@ fn plugin_code_in_an_engine_that_keeps_breaking_is_held_back_the_second_time() {
         desk.loads();
         let starts = desk.world.engine.start_count();
         desk.world.engine.crash();
-        assert_eq!(standing(&desk.world), "failed", "it is recorded before another one can start");
-        desk.host.poll_background();
-        desk.host.flush_background();
-        assert_eq!(desk.is_held_back(), is_held_back);
         let Desk { world, rt, .. } = &mut desk;
+        until(rt, "that it is on record", |_| standing(world) == "failed");
+        assert_eq!(world.engine.start_count(), starts, "it is recorded before another one can start");
         until(rt, "the next engine", |_| {
             world.clock.advance_millis(1_000);
             world.engine.start_count() > starts
         });
+        desk.host.poll_background();
+        desk.host.flush_background();
+        assert_eq!(desk.is_held_back(), is_held_back);
     }
     assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
     desk.quits();

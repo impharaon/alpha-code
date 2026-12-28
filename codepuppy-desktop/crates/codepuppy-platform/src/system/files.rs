@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_workspace::{CommitOutcome, ExpectedTarget, FileFailure, FileReplacePort};
 
 use super::SystemFailure;
 use super::editors::{InstalledEditor, installed};
 use super::new_file::{commit_save, io_file_failure, put_in_place, put_where_free};
-use crate::fs_identity::{canonical_path, identity_of};
+use crate::fs_identity::{canonical_path, file_revision, identity_of};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
 
@@ -226,7 +227,7 @@ impl SystemFilesPort for SystemFiles {
     }
 
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
-        copy_to_with(&from.path()?, to, self.store.as_deref())
+        copy_to(&from.path()?, to, self.store.as_deref())
     }
 
     fn editors(&self) -> Vec<InstalledEditor> {
@@ -252,11 +253,7 @@ pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
     Ok(fs::create_dir_all(path)?)
 }
 
-pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> Result<(), SystemFailure> {
-    copy_to_with(from, to, None)
-}
-
-fn copy_to_with(from: &Path, to: &CopyPlace, store: Option<&dyn FileReplacePort>) -> Result<(), SystemFailure> {
+pub(super) fn copy_to(from: &Path, to: &CopyPlace, store: Option<&dyn FileReplacePort>) -> Result<(), SystemFailure> {
     let source = fs::canonicalize(from)?;
     if to.was_there.as_ref().is_some_and(|there| there.real == source) {
         return Ok(());
@@ -276,30 +273,66 @@ fn write_place(
     store: Option<&dyn FileReplacePort>,
     write: impl Fn(&Path, Option<File>) -> io::Result<()>,
 ) -> Result<(), SystemFailure> {
+    // Looked at before it is said whose file it is: another one that comes now does not count for the one that was
+    // there. What cannot be read, as a link that leads nowhere, has none.
+    let content = |there: &Found| file_revision(&there.real, u64::MAX).ok().map(RevisionToken::from_digest);
+    let was = to.was_there.as_ref().and_then(content);
     let replaces = to.replaces()?;
-    let Some(there) = to.was_there.as_ref().filter(|_| replaces) else {
-        let Some(store) = store else { return Ok(put_where_free(&to.path, |p, f| write(p, Some(f)))?) };
-        let parent = canonical_path(to.path.parent().ok_or(SystemFailure::Gone)?)?;
-        let name = to.path.file_name().and_then(|n| n.to_str()).ok_or(SystemFailure::NotPermitted)?;
-        let root = CanonicalDirectory::new(parent.to_str().ok_or(SystemFailure::Unknown)?.replace('\\', "/"))
-            .map_err(|_| SystemFailure::NotPermitted)?;
-        let mut fill = |staged: &Path| write(staged, None).map_err(|e| io_file_failure(&e));
-        return match commit_save(store, &root, name, ExpectedTarget::Absent, &mut fill) {
-            CommitOutcome::Saved { .. } => Ok(()),
-            CommitOutcome::Changed { .. } => Err(SystemFailure::Taken),
-            CommitOutcome::Failed(FileFailure::NoPermission) => Err(SystemFailure::NotPermitted),
-            CommitOutcome::Failed(FileFailure::Missing) => Err(SystemFailure::Gone),
-            CommitOutcome::Failed(_) | CommitOutcome::Unknown(_) => Err(SystemFailure::Unknown),
-        };
+    let there = to.was_there.as_ref().filter(|_| replaces);
+    let expected = match there {
+        None => Some(ExpectedTarget::Absent),
+        Some(_) => was.clone().map(|was| ExpectedTarget::present_digest(was, None)),
     };
+    if let (Some(store), Some(expected)) = (store, expected) {
+        let place = there.map_or(&to.path, |there| &there.real);
+        match commit_to(store, place, expected, &write) {
+            // The user chose this one place, and beside it the system may let us write nothing.
+            Err(SystemFailure::NotPermitted) if there.is_some() => {}
+            done => return done,
+        }
+    }
+    let Some(there) = there else { return Ok(put_where_free(&to.path, |p, f| write(p, Some(f)))?) };
     // To write it may take a while.
-    let is_still_there = || to.replaces().map(drop).map_err(|_| io::Error::from(ErrorKind::AlreadyExists));
+    let is_still_there = || {
+        let is_as_it_was = to.replaces().is_ok() && content(there) == was;
+        is_as_it_was.then_some(()).ok_or(io::Error::from(ErrorKind::AlreadyExists))
+    };
     match put_in_place(&there.real, |p, f| write(p, Some(f)).and_then(|()| is_still_there())) {
-        // The user chose this one place, and beside it the system may let us write nothing.
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            // One after the other: nothing but this tells what another one writes into the same file.
+            static STRAIGHT: Mutex<()> = Mutex::new(());
+            let _alone = STRAIGHT.lock().unwrap_or_else(PoisonError::into_inner);
             Ok(put_straight_to(&there.real, true, |p, f| is_still_there().and_then(|()| write(p, Some(f))))?)
         }
         written => Ok(written?),
+    }
+}
+
+/// Has the one executor of file commits put what `write` writes to `place`, where it finds what is `expected`: it
+/// compares what it really took the place of, and gives anything else back.
+fn commit_to(
+    store: &dyn FileReplacePort,
+    place: &Path,
+    expected: ExpectedTarget,
+    write: &impl Fn(&Path, Option<File>) -> io::Result<()>,
+) -> Result<(), SystemFailure> {
+    let parent = canonical_path(place.parent().ok_or(SystemFailure::Gone)?)?;
+    let name = place.file_name().and_then(|n| n.to_str()).ok_or(SystemFailure::NotPermitted)?;
+    let root = CanonicalDirectory::new(parent.to_str().ok_or(SystemFailure::Unknown)?.replace('\\', "/"))
+        .map_err(|_| SystemFailure::NotPermitted)?;
+    let mut refused = None;
+    let mut fill = |staged: &Path| {
+        write(staged, None).map_err(|error| {
+            refused = Some(SystemFailure::from(&error));
+            io_file_failure(&error)
+        })
+    };
+    match commit_save(store, &root, name, expected, &mut fill) {
+        CommitOutcome::Saved { .. } => Ok(()),
+        CommitOutcome::Changed { .. } => Err(SystemFailure::Taken),
+        CommitOutcome::Failed(FileFailure::NoPermission) => Err(SystemFailure::NotPermitted),
+        CommitOutcome::Failed(FileFailure::Missing) => Err(SystemFailure::Gone),
+        CommitOutcome::Failed(_) | CommitOutcome::Unknown(_) => Err(refused.unwrap_or(SystemFailure::Unknown)),
     }
 }
 

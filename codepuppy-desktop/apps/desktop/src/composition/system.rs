@@ -95,7 +95,9 @@ fn logs(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Option<Logs>
     let scratch = layout.path(LayoutKey::Cache).join("log-export");
     Some(Logs {
         log: Arc::new(log),
-        archive: Arc::new(SystemLogArchive::new(scratch, Arc::clone(clock))),
+        archive: Arc::new(
+            SystemLogArchive::new(scratch, Arc::clone(clock)).with_store(super::system_disk(layout).store),
+        ),
         downloads: downloads().unwrap_or_else(|| folder.clone()),
         folders: vec![("desktop", folder)],
     })

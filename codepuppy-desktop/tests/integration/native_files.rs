@@ -497,6 +497,56 @@ fn a_copy_replaces_what_the_user_agreed_to_and_nothing_that_came_there_since() {
     fs::remove_dir_all(&place).unwrap();
 }
 
+/// Two windows export at the same time to one place, and both users agreed to lose the file that was there. The one that
+/// comes second finds another file and leaves it.
+#[test]
+fn of_two_exports_to_one_place_the_second_one_leaves_what_the_first_one_wrote() {
+    use codepuppy_platform::system::files::save_bytes_with;
+    use codepuppy_storage::WorkspaceFileStore;
+    let place = std::env::temp_dir().join(format!("cp-two-exports-{}", std::process::id()));
+    fs::create_dir_all(&place).unwrap();
+    let place = fs::canonicalize(&place).unwrap();
+    let store = Arc::new(WorkspaceFileStore::in_record_file(
+        place.join("commits.json"),
+        Arc::new(codepuppy_desktop::composition::PlatformWriteHardening),
+        codepuppy_platform::pty::keep_permissions,
+    ));
+    let (from, folder) = (place.join("from.md"), place.join("to"));
+    let to = folder.join("bills.csv");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&from, "a copy").unwrap();
+    let files = SystemFiles::with_store(store.clone());
+    // Also a folder that takes no other file, so that each writes into the one that is there.
+    let takes_more = |takes: bool| {
+        #[cfg(unix)]
+        fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(if takes { 0o700 } else { 0o500 }))
+            .unwrap();
+        takes || cfg!(unix)
+    };
+    for round in 0..80 {
+        fs::write(&to, "older").unwrap();
+        if !takes_more(round % 2 == 0) {
+            continue;
+        }
+        let (one, other) = (CopyPlace::chosen_now(to.clone()), CopyPlace::chosen_now(to.clone()));
+        let both = std::sync::Barrier::new(2);
+        let done = std::thread::scope(|scope| {
+            let words = scope.spawn(|| {
+                both.wait();
+                save_bytes_with(b"words", &one, Some(store.as_ref()))
+            });
+            both.wait();
+            [files.save_copy(Handed::Own(&from), &other), words.join().unwrap()]
+        });
+        let (first, wrote) = if done[0].is_ok() { (done, "a copy") } else { ([done[1], done[0]], "words") };
+        assert_eq!(first, [Ok(()), Err(SystemFailure::Taken)], "round {round}");
+        assert_eq!(fs::read_to_string(&to).unwrap(), wrote, "round {round}");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "nothing it began is left");
+    }
+    takes_more(true);
+    fs::remove_dir_all(&place).unwrap();
+}
+
 /// The largest file the released client shows is checked and put together away from the window: none of its
 /// turns takes a good part of what that takes.
 #[test]

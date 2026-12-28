@@ -466,17 +466,20 @@ pub struct CloudScheduleSpec {
     pub name: String,
     pub cron: String,
     pub prompt: String,
-    pub timed_anew: bool,
+    /// Where the clock is that its times are of. `None` leaves that as it is.
+    pub zone: Option<String>,
 }
 
 impl CloudScheduleSpec {
-    pub fn of_task(task: &AutomationTask, edit: Option<&TaskEdit>) -> Option<Self> {
+    /// The one of `task`, as `edit` changes it when it is there already. Its times are those of the clock on the wall
+    /// in `zone`; an edit that says nothing of them does not move them there.
+    pub fn of_task(task: &AutomationTask, edit: Option<&TaskEdit>, zone: Option<&str>) -> Option<Self> {
         let name = edit.and_then(|e| e.name.as_deref()).unwrap_or(&task.name).to_owned();
         let schedule = edit.and_then(|e| e.schedule.as_ref()).unwrap_or(&task.schedule);
         let prompt = edit.and_then(|e| e.prompt.as_deref()).unwrap_or(&task.prompt).to_owned();
         let cron = crate::cloud_cron(schedule)?;
-        let timed_anew = edit.is_some_and(|e| e.schedule.is_some());
-        Some(Self { name, cron, prompt, timed_anew })
+        let zone = zone.filter(|_| edit.is_none_or(|e| e.schedule.is_some())).map(str::to_owned);
+        Some(Self { name, cron, prompt, zone })
     }
 }
 
@@ -537,6 +540,8 @@ pub enum OpenCloudWishAction {
         purpose: CreatedSchedulePurpose,
     },
     ChangeSchedule {
+        /// The change it is, however often it is told.
+        change: RequestId,
         id: AutomationId,
         schedule: CloudScheduleId,
         spec: CloudScheduleSpec,
@@ -863,9 +868,10 @@ impl AutomationService {
         &self,
         id: &AutomationId,
         edit: Option<&TaskEdit>,
+        zone: Option<&str>,
     ) -> Result<Option<CloudScheduleSpec>, DomainError> {
         let task = self.task(id).ok_or(DomainError::UnknownAutomation)?;
-        Ok(CloudScheduleSpec::of_task(task, edit))
+        Ok(CloudScheduleSpec::of_task(task, edit, zone))
     }
 
     /// [`Self::cloud_place`] for `asker`, who wants to change it there. Only the account that made it can: to any
@@ -1152,7 +1158,7 @@ impl AutomationService {
         owner: Option<CloudOwner>,
         ctx: &AutomationContext<'_>,
     ) -> Result<BeginCloudWish, DomainError> {
-        let asker = change.account.as_ref();
+        let (asker, zone) = (change.account.as_ref(), change.zone.as_deref());
         let owner = owner.filter(|owner| Some(&owner.account) == asker).ok_or(DomainError::InvalidState);
         match &change.wish {
             CloudWish::Make { task, .. } if self.task(&task.id).is_some() => {}
@@ -1160,7 +1166,7 @@ impl AutomationService {
                 self.upsert_task_in(AutomationTask::clone(task), project.clone(), options.clone(), ctx)?;
             }
             CloudWish::Make { task, project, options, .. } => {
-                let Some(spec) = CloudScheduleSpec::of_task(task, None) else {
+                let Some(spec) = CloudScheduleSpec::of_task(task, None, zone) else {
                     return Ok(BeginCloudWish::UnsupportedCloudInterval);
                 };
                 let owner = owner?;
@@ -1171,12 +1177,12 @@ impl AutomationService {
                 let purpose = CreatedSchedulePurpose::Make { task, project, options };
                 return Ok(owner.asks_for(OpenCloudWishAction::CreateSchedule { attempt, id, spec, on, purpose }));
             }
-            CloudWish::Save { id, change } => {
-                let is_told = change.is_told_to_the_cloud();
+            CloudWish::Save { id, change: setting } => {
+                let is_told = setting.is_told_to_the_cloud();
                 let place = if is_told { self.cloud_place_for(id, asker)?.cloned() } else { None };
-                match (change, place) {
+                match (setting, place) {
                     (TaskSettingChange::InCloud(true), place) if place.as_ref().is_none_or(CloudPlace::is_gone) => {
-                        return self.move_to_cloud(id, owner, ctx);
+                        return self.move_to_cloud(id, owner, zone, ctx);
                     }
                     (TaskSettingChange::InCloud(true), place) => self.move_task(id, place, ctx)?,
                     (TaskSettingChange::InCloud(false), Some(_)) => {
@@ -1188,14 +1194,15 @@ impl AutomationService {
                         }
                     }
                     (_, Some(place)) => {
-                        let edit = Box::new(change.edit());
-                        let Some(spec) = self.cloud_schedule_spec(id, Some(&edit))? else {
+                        let edit = Box::new(setting.edit());
+                        let Some(spec) = self.cloud_schedule_spec(id, Some(&edit), zone)? else {
                             return Ok(BeginCloudWish::UnsupportedCloudInterval);
                         };
-                        let (id, schedule) = (id.clone(), place.schedule);
-                        return Ok(owner?.asks_for(OpenCloudWishAction::ChangeSchedule { id, schedule, spec, edit }));
+                        let (change, id, schedule) = (change.id.clone(), id.clone(), place.schedule);
+                        let told = OpenCloudWishAction::ChangeSchedule { change, id, schedule, spec, edit };
+                        return Ok(owner?.asks_for(told));
                     }
-                    (_, None) => self.update_task(id, change.edit(), ctx)?,
+                    (_, None) => self.update_task(id, setting.edit(), ctx)?,
                 }
             }
             CloudWish::Turn { id, enabled } => {
@@ -1209,7 +1216,7 @@ impl AutomationService {
                     let schedule = place.schedule;
                     return Ok(owner?.asks_for(OpenCloudWishAction::TurnSchedule { id, schedule, on, enabled }));
                 }
-                let Some(spec) = self.cloud_schedule_spec(&id, None)? else {
+                let Some(spec) = self.cloud_schedule_spec(&id, None, zone)? else {
                     return Ok(BeginCloudWish::UnsupportedCloudInterval);
                 };
                 let owner = owner?;
@@ -1247,11 +1254,12 @@ impl AutomationService {
         &mut self,
         id: &AutomationId,
         owner: Result<CloudOwner, DomainError>,
+        zone: Option<&str>,
         ctx: &AutomationContext<'_>,
     ) -> Result<BeginCloudWish, DomainError> {
         let task = self.task(id).ok_or(DomainError::UnknownAutomation)?;
         let (task_enabled, due) = (task.enabled, task.next_due);
-        let Some(spec) = self.cloud_schedule_spec(id, None)? else {
+        let Some(spec) = self.cloud_schedule_spec(id, None, zone)? else {
             return Ok(BeginCloudWish::UnsupportedCloudInterval);
         };
         let owner = owner?;

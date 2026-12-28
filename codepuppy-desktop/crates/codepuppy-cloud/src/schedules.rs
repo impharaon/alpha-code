@@ -6,8 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId};
-use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::entities::{AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId, RequestId};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,31 +52,19 @@ pub enum OrphanProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleForm {
     pub name: String,
-    /// A cron expression of five fields, for the clock on the wall of whoever made it.
+    /// A cron expression of five fields, for the clock on the wall in `zone`.
     pub cron: String,
     pub question: String,
+    /// Where that clock is. Without it a schedule goes on in the zone it has: whoever is on a journey moves nothing
+    /// with another name.
+    pub zone: Option<String>,
 }
 
 impl ScheduleForm {
     /// Builds the cloud schedule form for a task, trimming and bounding `name` to cloud limits.
-    pub fn for_task(name: &str, cron: String, prompt: &str) -> Self {
-        Self { name: name.trim().chars().take(SCHEDULE_NAME_CHARS).collect(), cron, question: prompt.to_owned() }
+    pub fn for_task(name: &str, cron: String, prompt: &str, zone: Option<String>) -> Self {
+        Self { name: name.trim().chars().take(SCHEDULE_NAME_CHARS).collect(), cron, question: prompt.to_owned(), zone }
     }
-}
-
-/// The zone of the clock on the wall here, as the cloud takes it: by its IANA name, or else as far ahead of UTC as
-/// it is now.
-fn zone_here(clock: &dyn ClockPort) -> String {
-    clock.local_zone_name().unwrap_or_else(|| {
-        let minutes = clock.local_offset_seconds(clock.now_utc()) / 60;
-        match (minutes / 60, minutes % 60) {
-            // Those names count to the west.
-            (hours, 0) => format!("Etc/GMT{:+}", -hours),
-            (hours, rest) => {
-                format!("{}{:02}:{:02}", if minutes < 0 { '-' } else { '+' }, hours.abs(), rest.abs())
-            }
-        }
-    })
 }
 
 /// A schedule as the cloud has it.
@@ -90,8 +77,8 @@ pub struct KeptSchedule {
     pub stopped_by: Option<String>,
     /// What it was made with.
     key: Option<String>,
-    /// What it does, and the zone it counts in. The cloud may write it otherwise than it was told.
-    does: Option<(ScheduleForm, String)>,
+    /// What it does. The cloud may write it otherwise than it was told.
+    does: Option<ScheduleForm>,
 }
 
 impl KeptSchedule {
@@ -100,9 +87,8 @@ impl KeptSchedule {
         self.key.as_deref() == Some(IdempotencyKey::for_automation(automation).as_str())
     }
 
-    fn is_as(&self, form: &ScheduleForm, zone: &str, enabled: bool) -> bool {
-        let is_so = self.does.as_ref().is_some_and(|(does, counts_in)| does == form && counts_in == zone);
-        is_so && self.enabled == enabled
+    fn is_as(&self, form: &ScheduleForm, enabled: bool) -> bool {
+        self.does.as_ref() == Some(form) && self.enabled == enabled
     }
 }
 
@@ -149,7 +135,7 @@ impl ScheduleWire {
             next_fire_at: self.next_fire_at.map(UtcTimestamp::from_epoch_millis),
             stopped_by: self.disabled_reason,
             key,
-            does: does.map(|((name, cron), (zone, question))| (ScheduleForm { name, cron, question }, zone)),
+            does: does.map(|((name, cron), (zone, question))| ScheduleForm { name, cron, question, zone: Some(zone) }),
         })
     }
 }
@@ -186,9 +172,8 @@ pub(crate) fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, DomainEr
     serde_json::from_slice(body).map_err(|_| DomainError::ContractIncompatible)
 }
 
-/// The document the cloud takes: the task it dispatches each time, under `key`. Without a `zone` a schedule goes on
-/// in the one it has.
-fn document(form: &ScheduleForm, zone: Option<&str>, key: &IdempotencyKey) -> Value {
+/// The document the cloud takes: the task it dispatches each time, under `key`.
+fn document(form: &ScheduleForm, key: &IdempotencyKey) -> Value {
     let envelope = json!({
         "schema_version": 1,
         "idempotency_key": key.as_str(),
@@ -197,7 +182,7 @@ fn document(form: &ScheduleForm, zone: Option<&str>, key: &IdempotencyKey) -> Va
         "input": { "question": form.question },
     });
     let mut document = json!({ "name": form.name, "cron": form.cron, "envelope": envelope });
-    if let Some(zone) = zone {
+    if let Some(zone) = &form.zone {
         document["tz"] = json!(zone);
     }
     document
@@ -210,6 +195,8 @@ pub(crate) struct About<'a> {
     pub(crate) job: Option<&'a CloudJobId>,
     pub(crate) query: Vec<(&'static str, String)>,
     pub(crate) body: Option<Value>,
+    /// The request this is, when it may have been sent before.
+    pub(crate) request: Option<RequestId>,
 }
 
 impl CloudJobService {
@@ -225,7 +212,7 @@ impl CloudJobService {
         let body = about.body.map(|body| serde_json::to_vec(&body)).transpose();
         let mut request = planner.plan(RequestSpec {
             epoch,
-            request_id: ctx.ids.mint_request_id()?,
+            request_id: about.request.map_or_else(|| ctx.ids.mint_request_id(), Ok)?,
             route,
             auth: CloudAuthMode::PlatformAccess,
             tool: None,
@@ -249,7 +236,7 @@ impl CloudJobService {
         }
     }
 
-    /// Has the cloud start `automation`, as `form` says, from now on, at the times of the clock on the wall here.
+    /// Has the cloud start `automation`, as `form` says, from now on.
     /// If the account changes while in flight, the operation freezes with [`DomainError::StaleEpoch`] and sends
     /// no stale-credential follow-up or DELETE (I-46).
     pub fn make_schedule(
@@ -277,8 +264,7 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> ScheduleCreation {
-        let zone = zone_here(ctx.clock);
-        let mut body = document(form, Some(&zone), &IdempotencyKey::for_automation(automation));
+        let mut body = document(form, &IdempotencyKey::for_automation(automation));
         body["enabled"] = json!(enabled);
         let listed = match self.schedules(planner, ctx) {
             Ok(listed) => listed,
@@ -305,11 +291,11 @@ impl CloudJobService {
                 Err(definite) => ScheduleCreation::CertainlyNotMade(definite),
             };
         };
-        if there.is_as(form, &zone, enabled) {
+        if there.is_as(form, enabled) {
             return ScheduleCreation::Made(there);
         }
         let about = About { schedule: Some(&there.id), body: Some(body), ..About::default() };
-        let is_it = |kept: &KeptSchedule| kept.id == there.id && kept.is_as(form, &zone, enabled);
+        let is_it = |kept: &KeptSchedule| kept.id == there.id && kept.is_as(form, enabled);
         match self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx) {
             Ok(kept) => ScheduleCreation::Made(kept),
             Err(error) => ScheduleCreation::Unclear(error),
@@ -336,19 +322,19 @@ impl CloudJobService {
         }
     }
 
-    /// Has the schedule `id` do what `form` says. One the cloud switched off stays off. Only one that is `timed_anew`
-    /// goes by the clock on the wall here from now on: whoever is on a journey moves nothing with another name.
+    /// Has the schedule `id` do what `form` says. One the cloud switched off stays off. The `change` is the same one
+    /// however often it is told.
     pub fn change_schedule(
         &self,
         id: &CloudScheduleId,
         form: &ScheduleForm,
-        timed_anew: bool,
+        change: &RequestId,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<KeptSchedule, DomainError> {
-        let key = IdempotencyKey::for_request(&ctx.ids.mint_request_id()?);
-        let zone = timed_anew.then(|| zone_here(ctx.clock));
-        let about = About { schedule: Some(id), body: Some(document(form, zone.as_deref(), &key)), ..About::default() };
+        let key = IdempotencyKey::for_request(change);
+        let (body, request) = (Some(document(form, &key)), Some(change.clone()));
+        let about = About { schedule: Some(id), body, request, ..About::default() };
         let is_it = |kept: &KeptSchedule| kept.id == *id && kept.key.as_deref() == Some(key.as_str());
         self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx)
     }

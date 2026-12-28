@@ -2052,6 +2052,47 @@ fn what_waited_for_its_turn_is_done_for_its_account_after_a_crash_and_after_anot
     );
 }
 
+/// The cloud did it, and the application died before it heard so. What it is told again is what was asked for then, also
+/// when the computer is somewhere else by now.
+#[test]
+fn an_edit_is_told_again_as_it_was_asked_for() {
+    let world = World::new("cloud-edit-again");
+    world.clock.move_to_zone("Asia/Shanghai", 480);
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, true);
+    press(&mut rt, "automation/tab#2");
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/repeat");
+    press_only(&mut rt, "automation/repeat#1");
+    wait_cloud(&mut rt, &gate);
+    let as_it_died = std::fs::read(ledger(&world)).unwrap();
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    std::fs::write(ledger(&world), as_it_died).unwrap();
+
+    world.clock.move_to_zone("America/New_York", -300);
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    settled(&mut rt);
+    pass(&world, &mut rt, 61_000);
+    let told: Vec<_> = {
+        let changes = world.platform.state().schedules.changes.clone();
+        changes.into_iter().filter(|(line, _)| line.starts_with("PATCH ")).map(|(_, body)| body).collect()
+    };
+    assert_eq!((told.len(), &told[0], &told[0]["tz"]), (2, &told[1], &json!("Asia/Shanghai")));
+    let there = kept(&world).remove(0);
+    assert_eq!((&there["cron"], &there["tz"]), (&json!("0 9 * * 1-5"), &json!("Asia/Shanghai")));
+    assert_eq!(
+        (tasks(&host)[0].schedule.clone(), written(&world).get("accepted")),
+        (ScheduleSpec::cron("0 9 * * 1-5").unwrap(), None,)
+    );
+}
+
 /// The platform only drops a job that ended, days after that. Whether it was done nobody can say then, so it is not told
 /// as one that failed.
 #[test]

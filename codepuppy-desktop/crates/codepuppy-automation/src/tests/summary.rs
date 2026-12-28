@@ -290,6 +290,7 @@ fn a_run_was_accepted_when_an_engine_said_so() {
 
 fn pause_wanted(account: &AccountId, paused: bool) -> AcceptedChange {
     AcceptedChange {
+        zone: None,
         id: RequestId::new("request_pause").unwrap(),
         account: Some(account.clone()),
         wish: CloudWish::PauseAll(paused),

@@ -77,6 +77,10 @@ pub struct AcceptedChange {
     /// Whose it is; `None` when nobody was signed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountId>,
+    /// Where the clock on the wall was as it was made. The cloud is told its times as those of that clock, however late
+    /// and however often it is told them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
     pub wish: CloudWish,
     /// The runs that waited for their turn as it was made. A pause or a switch-off ends these and no other.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -133,7 +137,8 @@ impl AutomationService {
             is_sent |= is_replaced && earlier.is_sent;
             !is_replaced
         });
-        self.document.accepted.push(AcceptedChange { id: id.clone(), account, wish, runs, is_sent });
+        let zone = account.is_some().then(|| ctx.clock.local_zone());
+        self.document.accepted.push(AcceptedChange { id: id.clone(), account, zone, wish, runs, is_sent });
         self.persist_or_restore(before, ctx)?;
         Ok(id)
     }

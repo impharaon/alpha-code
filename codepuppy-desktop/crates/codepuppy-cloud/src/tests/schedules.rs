@@ -1,7 +1,7 @@
 //! The schedules the cloud keeps. The documents are those of the platform
 //! (`packages/gateway/src/routes/cloud-schedules.ts`, `toView` of `src/lib/schedules.ts`).
 
-use codepuppy_contracts::entities::{AutomationId, CloudScheduleId};
+use codepuppy_contracts::entities::{AutomationId, CloudScheduleId, RequestId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use serde_json::{Value, json};
 
@@ -17,7 +17,12 @@ fn schedule(id: &str) -> CloudScheduleId {
 }
 
 fn form() -> ScheduleForm {
-    ScheduleForm { name: String::from("周报"), cron: String::from("0 9 * * 1"), question: String::from("写周报") }
+    ScheduleForm::for_task("周报", String::from("0 9 * * 1"), "写周报", Some(String::from("Asia/Shanghai")))
+}
+
+/// The change of a schedule the cases tell the cloud of.
+fn change() -> RequestId {
+    RequestId::new("req_change").unwrap()
 }
 
 fn weekly() -> AutomationId {
@@ -63,7 +68,6 @@ fn ask<T>(
 #[test]
 fn a_schedule_is_made_changed_switched_and_ended() {
     let harness = Harness::new(1);
-    harness.clock.move_to_zone("Asia/Shanghai", 480);
     has(&harness, json!([view("sch_other", "cp-other")]));
     harness.transport.answer(body(&view("sch_1", &key())));
     let kept = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), &form(), true, planner, ctx)).unwrap();
@@ -82,7 +86,8 @@ fn a_schedule_is_made_changed_switched_and_ended() {
     (stopped["enabled"], stopped["disabled_reason"]) = (json!(false), json!("consecutive_failures"));
     harness.transport.answer(body(&stopped));
     let id = schedule("sch_1");
-    let kept = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), false, planner, ctx)).unwrap();
+    let there = ScheduleForm { zone: None, ..form() };
+    let kept = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &there, &change(), planner, ctx)).unwrap();
     assert_eq!((kept.enabled, kept.stopped_by.as_deref()), (false, Some("consecutive_failures")));
     let changed = harness.transport.sent(2);
     assert_eq!((changed.method(), changed.schedule()), (HttpMethod::Patch, Some(&id)));
@@ -105,33 +110,27 @@ fn a_schedule_is_made_changed_switched_and_ended() {
     assert_eq!(ended, Err(DomainError::Unreachable));
 }
 
-/// Nine o'clock is nine on the wall of whoever chose it, also where the system does not name the zone.
+/// Nobody may have heard what came of the first time: it is the same request then, wherever this computer is by now.
 #[test]
-fn a_time_is_told_to_the_cloud_with_the_zone_of_the_wall_it_was_chosen_at() {
+fn a_change_told_again_is_the_same_request() {
     let harness = Harness::new(1);
     let id = schedule("sch_1");
-    let told = || {
+    for zone in ["Asia/Shanghai", "America/New_York"] {
+        harness.clock.move_to_zone(zone, 0);
         harness.transport.answer(body(&view("sch_1", "key")));
-        ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), true, planner, ctx)).unwrap();
-        let sent: Value =
-            serde_json::from_slice(harness.transport.sent(harness.transport.send_count() - 1).body()).unwrap();
-        sent["tz"].as_str().unwrap().to_owned()
-    };
-    for (minutes, zone) in
-        [(480, "Etc/GMT-8"), (-300, "Etc/GMT+5"), (0, "Etc/GMT+0"), (330, "+05:30"), (-210, "-03:30")]
-    {
-        harness.clock.move_to_offset(minutes);
-        assert_eq!(told(), zone);
+        ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), &change(), planner, ctx)).unwrap();
     }
-    harness.clock.move_to_zone("America/New_York", -300);
-    assert_eq!(told(), "America/New_York");
+    let (first, again) = (harness.transport.sent(0), harness.transport.sent(1));
+    assert_eq!((first.request_id(), first.body()), (again.request_id(), again.body()));
+    assert_eq!((first.request_id(), first.idempotency_key()), (&change(), again.idempotency_key()));
+    let sent: Value = serde_json::from_slice(first.body()).unwrap();
+    assert_eq!(sent["tz"], json!("Asia/Shanghai"));
 }
 
 /// It would start again and again, and nobody would know where it comes from.
 #[test]
 fn a_schedule_whose_answer_was_lost_is_found_and_not_made_twice() {
     let harness = Harness::new(1);
-    harness.clock.move_to_zone("Asia/Shanghai", 480);
     let make = |form: &ScheduleForm| {
         ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), form, true, planner, ctx))
     };
@@ -170,18 +169,16 @@ fn a_schedule_whose_answer_was_lost_is_found_and_not_made_twice() {
 #[test]
 fn a_change_whose_answer_was_lost_counts_when_the_cloud_has_it() {
     let harness = Harness::new(1);
-    let key = IdempotencyKey::for_request(
-        &codepuppy_contracts::ports::IdMintPort::mint_request_id(&Harness::new(1).ids).unwrap(),
-    );
+    let key = IdempotencyKey::for_request(&change());
     let has = |schedules| has(&harness, schedules);
     let id = schedule("sch_1");
     harness.transport.answer(lost());
     has(json!([view("sch_1", key.as_str())]));
-    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), false, planner, ctx));
+    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), &change(), planner, ctx));
     assert_eq!(changed.unwrap().id, id);
     harness.transport.answer(lost());
     has(json!([view("sch_1", "cp-before")]));
-    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), false, planner, ctx));
+    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), &change(), planner, ctx));
     assert_eq!(changed, Err(DomainError::Unreachable), "it still does what it did");
 
     for (on, has_it) in [(true, true), (false, false)] {

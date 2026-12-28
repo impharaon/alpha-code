@@ -262,6 +262,11 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     world.nothing_left_this_computer();
 }
 
+/// Whether `words` stand anywhere in the window.
+fn reads(rt: &Runtime<WindowShell>, words: &str) -> bool {
+    rt.elements().iter().any(|info| info.text.as_deref() == Some(words))
+}
+
 /// What the open list of the composer offers: the words of each row.
 fn listed(rt: &Runtime<WindowShell>) -> Vec<String> {
     let row = |index: usize| element(rt, &format!("{MODELS}#{index}")).and_then(|info| info.label);
@@ -286,11 +291,11 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
         (known["name"].as_str().unwrap(), known["models"][0]["id"].as_str().unwrap())
     });
     let without_key = names.map(|(name, _)| format!("{name},{needs_key}"));
-    assert!(names.iter().all(|(name, first)| shows(&rt, &format!("{first} · {name}"))), "{names:?}");
+    assert!(names.iter().all(|(name, first)| reads(&rt, &format!("{first} · {name}"))), "{names:?}");
     // What each of the platform's costs is there to compare, and by which one that is counted.
     assert!(all[0].starts_with(FLASH_NAME) && all[0].ends_with(",In 1.0× · Out 1.0×"), "{all:?}");
     assert!(all[1].starts_with(PRO_NAME) && all[1].ends_with(",In 4.4× · Out 3.3×"), "{all:?}");
-    assert!(shows(&rt, &format!("Price multiples relative to {FLASH_NAME}")));
+    assert!(reads(&rt, &format!("Price multiples relative to {FLASH_NAME}")));
     assert_eq!(all[2..], without_key);
     // The list is searched as soon as it is open.
     type_text(&mut rt, "v4 pro");
@@ -429,7 +434,7 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     save_default(&mut rt, FLASH_NAME);
     show_providers(&mut rt);
     let refused = I18nCatalog::new(Locale::EnUs).text(Message::AppDataNoPermission);
-    until(&mut rt, "the refusal", |rt| rt.elements().iter().any(|info| info.text.as_deref() == Some(refused)));
+    until(&mut rt, "the refusal", |rt| reads(rt, refused));
     allow(0o700);
     go(&mut rt, Surface::Conversation);
     press(&mut rt, NEW_CHAT_KEY);

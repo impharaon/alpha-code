@@ -1650,7 +1650,8 @@ fn the_model_of_the_next_message_is_chosen_in_the_composer() {
     let names = ["模型 flash", "模型 max", "模型 own", "商家 zhipuai", "商家 moonshot"];
     assert!(said.iter().zip(names).all(|(said, name)| said.starts_with(name)), "{said:?}");
     // What a model costs stands there to compare, also where it cannot be chosen now; the user's own have no price here.
-    let ends = ["推理,flash 的价格", "推理,余额不足 · max 的价格", "推理,当前不可用", "填写 API 密钥后可用"];
+    let ends =
+        ["支持推理,flash 的价格", "支持推理,余额不足 · max 的价格", "支持推理,当前不可用", "填写 API 密钥后可用"];
     assert!(said.iter().zip(ends).all(|(said, end)| said.ends_with(&format!(",{end}"))), "{said:?}");
     assert!(shows(&rt, "以 flash 为基准") && shows(&rt, "flash"));
     assert!(shows(&rt, "own · 我的商家") && shows(&rt, "glm-5.3 · 商家 zhipuai"));

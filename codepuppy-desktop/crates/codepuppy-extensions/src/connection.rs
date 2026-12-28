@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed};
 use crate::encoding::{format_iso_utc, parse_iso_utc};
 use crate::settings::name_of;
+use crate::sign_in::{SignInFailure, SignInFault};
 
 const SCHEMA: &str = "codepuppy.connection-record.v1";
 const MAX_LABEL: usize = 120;
@@ -79,17 +80,19 @@ pub struct AuthorizationRequest {
 }
 
 /// Why nothing was authorized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AuthorizationFailure {
+    /// The user gave it up, or nothing can come of it any more.
     #[error("the user did not finish the authorization")]
     Cancelled,
-    /// The user never saw the page to sign in on.
-    #[error("the browser did not open")]
-    BrowserFailed,
-    #[error("the service refused the authorization")]
-    Refused,
-    #[error("the service could not be reached")]
-    Unreachable,
+    #[error(transparent)]
+    Failed(#[from] SignInFailure),
+}
+
+impl From<SignInFault> for AuthorizationFailure {
+    fn from(fault: SignInFault) -> Self {
+        Self::Failed(SignInFailure::new(fault))
+    }
 }
 
 /// Asks the user to sign in with a connector's service and keeps the credential it gets.

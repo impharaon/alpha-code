@@ -35,7 +35,7 @@ impl DesktopHost {
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             state.pressed(|drawn| drawn.problems.get(index)).map(|problem| problem.key.clone())
         };
-        key.map_or(Ok(()), |key| self.solve_problem(window, &key))
+        key.map_or(Ok(()), |key| self.solve_problem(window, &key, false))
     }
 
     /// Shows the page of the installed extension `item` in `window`.
@@ -44,8 +44,9 @@ impl DesktopHost {
         self.core.borrow_mut().own::<ExtensionsScope>().open_package(window, item);
     }
 
-    /// Does what the button beside the problem `key` in `window` says. One that is gone by now needs nothing.
-    pub(super) fn solve_problem(&self, window: WindowId, key: &str) -> Result<(), HostError> {
+    /// Does what the button beside the problem `key` in `window` says. One that is gone by now needs nothing. Where the
+    /// window `stays` the user signs in without leaving what they are at.
+    pub(super) fn solve_problem(&self, window: WindowId, key: &str, stays: bool) -> Result<(), HostError> {
         let problem = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
@@ -62,8 +63,10 @@ impl DesktopHost {
         if trouble == PackageTrouble::Paused {
             return self.customization_action(window, CustomizationAction::ResetQuarantine(item));
         }
-        // Its page has the fields of its keys, and says how a sign-in or a connection goes.
-        self.show_package(window, item.clone());
+        // Its page has the fields of its keys, and says how a connection goes.
+        if !(stays && trouble == PackageTrouble::NeedsSignIn) {
+            self.show_package(window, item.clone());
+        }
         match trouble {
             PackageTrouble::NeedsSignIn => {
                 self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: None })

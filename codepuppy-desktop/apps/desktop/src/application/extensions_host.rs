@@ -152,7 +152,9 @@ mod project_plugins;
 mod project_trust;
 
 use self::connectors::LaunchedConnector;
-pub use self::connectors::{ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, TestOutcome};
+pub use self::connectors::{
+    ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, SignInCourse, TestOutcome,
+};
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -597,10 +599,12 @@ pub trait ConnectorSignIns: ConnectorAuthorizerPort {
         0
     }
 
+    /// The sign-in of this turn. It says in `course` how it goes, and does what the user wants of it there.
     fn authorize_in_turn(
         &self,
         _turn: u64,
         request: &AuthorizationRequest,
+        _course: &SignInCourse,
     ) -> Result<AuthorizedAccount, AuthorizationFailure> {
         self.authorize(request)
     }

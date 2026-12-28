@@ -6,7 +6,13 @@
 //! A start, a test and a sign-in take their time, so what they were begun of is asked for again before anything comes
 //! of them ([`InUse::holds`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, PoisonError};
+
+use codepuppy_extensions::sign_in::{SignIn, SignInFault, SignInWish};
+
 use super::*;
+use crate::runtime::task_supervisor::Waker;
 
 /// A connector of an installed package.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,10 +40,75 @@ pub struct GrantedAuthorization {
 }
 
 impl PendingAuthorization {
-    /// Waits for the user.
-    pub fn run(self) -> Result<GrantedAuthorization, CustomizationError> {
-        let account = self.authorizer.authorize_in_turn(self.turn, &self.request)?;
+    /// The entry of the connector it is for.
+    pub fn entry_id(&self) -> &str {
+        &self.request.entry_id
+    }
+
+    /// Waits for the user, who hears in `course` how it goes.
+    pub fn run(self, course: &SignInCourse) -> Result<GrantedAuthorization, AuthorizationFailure> {
+        let account = self.authorizer.authorize_in_turn(self.turn, &self.request, course)?;
         Ok(GrantedAuthorization { begun: self.begun, request: self.request, account })
+    }
+}
+
+/// A sign-in that goes on, as the one who carries it out and the window that shows it have it together.
+#[derive(Clone, Debug, Default)]
+pub struct SignInCourse(Arc<SharedSignIn>);
+
+#[derive(Debug, Default)]
+struct SharedSignIn {
+    sign_in: Mutex<SignIn>,
+    /// Rings once the user wants something of it.
+    wanted: Condvar,
+    /// It is not any more as the window drew it.
+    is_news: AtomicBool,
+    waker: Waker,
+}
+
+impl PartialEq for SignInCourse {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SignInCourse {}
+
+impl SignInCourse {
+    /// `waker` has its news shown.
+    pub fn new(sign_in: SignIn, waker: Waker) -> Self {
+        Self(Arc::new(SharedSignIn { sign_in: Mutex::new(sign_in), waker, ..SharedSignIn::default() }))
+    }
+
+    /// How it is now.
+    pub fn now(&self) -> SignIn {
+        lock(&self.0.sign_in).clone()
+    }
+
+    /// Whoever carries it out says how it goes.
+    pub fn tell(&self, how: impl FnOnce(&mut SignIn)) {
+        how(&mut lock(&self.0.sign_in));
+        self.0.is_news.store(true, Ordering::SeqCst);
+        self.0.waker.wake();
+    }
+
+    /// The user wants `wish` of it. Whether that can be.
+    pub fn ask(&self, wish: SignInWish) -> bool {
+        let is_possible = lock(&self.0.sign_in).wants(wish);
+        self.0.wanted.notify_all();
+        is_possible
+    }
+
+    /// What the user wants of it next, which is waited for `at_most` so long.
+    pub fn wait(&self, at_most: Duration) -> Option<SignInWish> {
+        let idle = |sign_in: &mut SignIn| !sign_in.has_wish();
+        let waited = self.0.wanted.wait_timeout_while(lock(&self.0.sign_in), at_most, idle);
+        waited.unwrap_or_else(PoisonError::into_inner).0.next_wish()
+    }
+
+    /// Whether it went on since this was asked last.
+    pub(in crate::application) fn take_news(&self) -> bool {
+        self.0.is_news.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -216,7 +287,7 @@ impl ExtensionsHost {
         let record = ConnectionRecordV1::ready(account, (&key.id, &key.scope), &request.entry_id, at)?;
         if !record.authorizes(&request.entry_id, &request.login, at) {
             // An account of another service, or one that is over already, connects nothing.
-            return Err(AuthorizationFailure::Refused.into());
+            return Err(AuthorizationFailure::from(SignInFault::StillWanted).into());
         }
         let previous = self.committed.connections.iter().find(|(_, held)| held.id() == record.id());
         let record = match previous {

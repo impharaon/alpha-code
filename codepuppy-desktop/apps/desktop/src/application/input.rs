@@ -380,6 +380,7 @@ impl DesktopHost {
                 core.own::<ExtensionsScope>().type_own_connector(window, field, text);
             }
             PageTextField::Builtin => core.own::<ExtensionsScope>().type_builtin(window, text),
+            PageTextField::SignInAddress => core.own::<ExtensionsScope>().type_sign_in_address(window, text),
             PageTextField::PackageSearch => core.own::<ExtensionsScope>().type_search(window, text),
             PageTextField::Option { field, .. } => core.own::<ExtensionsScope>().type_option(window, field, text),
             PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),

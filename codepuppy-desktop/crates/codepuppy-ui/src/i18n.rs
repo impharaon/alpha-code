@@ -1629,6 +1629,53 @@ messages! {
     CustomizationNeedsAuth = "customization.needs-auth" { zh: "需要授权后才能使用", en: "Needs authorization before use" }
     CustomizationNeedsConsent = "customization.needs-consent" { zh: "需要确认权限后才能使用", en: "Needs permission confirmation before use" }
     CustomizationAuthorize = "customization.authorize" { zh: "登录", en: "Sign in" }
+    // The sign-in with the service of a connector.
+    SignInTitle = "sign-in.title" { zh: "连接 {} 账户", en: "Connect your {} account" }
+    SignInWaits = "sign-in.waits" { zh: "等待浏览器完成登录", en: "Finish signing in in your browser" }
+    SignInOpenAgain = "sign-in.open-again" { zh: "重新打开浏览器", en: "Open the browser again" }
+    SignInNotBack = "sign-in.not-back" {
+        zh: "浏览器已完成登录但没跳回？",
+        en: "Signed in, but nothing happened here?"
+    }
+    SignInAddress = "sign-in.address" {
+        zh: "粘贴浏览器地址栏里的地址",
+        en: "Paste the address from your browser’s address bar"
+    }
+    SignInAddressNotWhole = "sign-in.address.not-whole" {
+        zh: "请粘贴浏览器地址栏里的完整地址",
+        en: "Paste the whole address from your browser’s address bar"
+    }
+    SignInAddressOfAnother = "sign-in.address.of-another" {
+        zh: "这个地址属于另一次登录",
+        en: "This address belongs to a different sign-in"
+    }
+    SignInAddressWithoutCode = "sign-in.address.without-code" {
+        zh: "这个地址里没有授权码",
+        en: "This address contains no authorization code"
+    }
+    SignInAddressNotTaken = "sign-in.address.not-taken" { zh: "没有保存成功，请重试。", en: "That didn’t work. Try again." }
+    SignInNotDone = "sign-in.not-done" { zh: "{} 登录没有完成", en: "You aren’t signed in to {} yet" }
+    SignInClientInvalid = "sign-in.failed.client-invalid" {
+        zh: "服务方不认这个连接器的授权客户端",
+        en: "The service doesn’t accept the client this connector signs in with"
+    }
+    SignInClientUnknown = "sign-in.failed.client-unknown" {
+        zh: "服务方未识别此连接器的授权客户端",
+        en: "The service doesn’t recognize the client this connector signs in with"
+    }
+    SignInDenied = "sign-in.failed.denied" { zh: "登录被拒绝", en: "The sign-in was denied" }
+    SignInExpired = "sign-in.failed.expired" { zh: "登录已过期，请重新登录", en: "The sign-in expired. Sign in again." }
+    SignInOutOfReach = "sign-in.failed.out-of-reach" {
+        zh: "连不上登录服务，请检查网络后重试",
+        en: "The sign-in service can’t be reached. Check your network and try again."
+    }
+    SignInStillWanted = "sign-in.failed.still-wanted" {
+        zh: "登录没有生效，连接器仍要求登录",
+        en: "The sign-in didn’t take effect. The connector still asks for one."
+    }
+    SignInCopy = "sign-in.copy" { zh: "复制诊断码", en: "Copy diagnostic code" }
+    SignInCopied = "sign-in.copied" { zh: "诊断码已复制", en: "Diagnostic code copied" }
+    SignInAnew = "sign-in.anew" { zh: "重置登录配置并重试", en: "Reset the sign-in setup and try again" }
     CustomizationProjectTrust = "customization.project-trust" {
         zh: "这个项目自带扩展，你允许后才会加载",
         en: "This project includes its own extensions. They load only after you allow them."

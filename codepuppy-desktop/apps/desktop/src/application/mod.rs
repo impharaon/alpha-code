@@ -107,7 +107,7 @@ use self::cloud::tasks::CloudWindow;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
 use self::customization::{ExtensionsEffect, ExtensionsScope};
-pub(crate) use self::customization::{ProjectAnswer, ProjectQuestion};
+pub(crate) use self::customization::{ProjectAnswer, ProjectQuestion, ShownSignIn};
 use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};

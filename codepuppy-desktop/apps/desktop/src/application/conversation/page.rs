@@ -217,7 +217,7 @@ impl DesktopHost {
                 Ok(())
             }
             PageAction::SolvePackage { package: id, scope } => {
-                self.solve_problem(window, &package_key(&ItemRef { id, scope }))
+                self.solve_problem(window, &package_key(&ItemRef { id, scope }), true)
             }
             PageAction::ClearQueue => {
                 let key = self.draft_key(window).ok_or(HostError::NoChatSession)?;

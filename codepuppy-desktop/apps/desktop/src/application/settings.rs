@@ -1000,7 +1000,7 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().restart_engine(window);
             }
-            SettingsAction::SolveProblem(problem) => return self.solve_problem(window, &problem),
+            SettingsAction::SolveProblem(problem) => return self.solve_problem(window, &problem, false),
             SettingsAction::CheckForUpdates => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().ask_for_updates(window);

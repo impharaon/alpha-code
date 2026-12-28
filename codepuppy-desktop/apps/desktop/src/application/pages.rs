@@ -9,7 +9,9 @@ use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::problems as problems_binding;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
-use crate::bindings::{about as about_binding, broken, gone, project_trust as project_trust_binding};
+use crate::bindings::{
+    about as about_binding, broken, connector_sign_in, gone, project_trust as project_trust_binding,
+};
 use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
@@ -140,7 +142,11 @@ impl HostCore {
                 let chat = parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog));
                 let about = || parts.system().reads_about().then(|| about_binding::view(self.system.news().version()));
                 let guide = || self.guide(drawing, &catalog);
-                chat.or_else(clear).or_else(news).or_else(about).or_else(guide).or_else(project)
+                let sign_in = || {
+                    let shown = parts.extensions().sign_in()?;
+                    Some(connector_sign_in::view(shown, self.extensions.view(), &catalog))
+                };
+                chat.or_else(clear).or_else(news).or_else(about).or_else(sign_in).or_else(guide).or_else(project)
             }
             Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => {
@@ -251,6 +257,9 @@ impl DesktopHost {
             },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
+            Place::Dialog if let Some(press) = feature_customization::sign_in::press(intent) => {
+                self.core.borrow_mut().press_in_sign_in(window, press)
+            }
             Place::Dialog if let Some(answer) = project_trust_binding::press(intent) => {
                 let is_as_drawn = self.accepts(window, answer.depends_on());
                 if is_as_drawn { self.core.borrow_mut().answer_project_question(window, answer) } else { Ok(()) }

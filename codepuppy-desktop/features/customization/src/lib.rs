@@ -20,6 +20,7 @@ mod list;
 mod options;
 mod own_connector;
 mod prompt;
+pub mod sign_in;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use card::{installed_key, offer_key, part_key};

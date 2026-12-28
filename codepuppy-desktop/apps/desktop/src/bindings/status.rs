@@ -34,6 +34,7 @@ use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
 use crate::application::extensions_host::CustomizationError;
 use crate::application::{ClearPart, ClearWriterKind, HostError};
+use crate::bindings::connector_sign_in::fault_words;
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 
@@ -394,16 +395,13 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::WrongSize | CustomizationError::WrongContent | CustomizationError::Archive(_) => {
             Message::CustomizationNotVerified
         }
-        CustomizationError::AddressRefused
-        | CustomizationError::Unreachable(_)
-        | CustomizationError::Answered(_)
-        | CustomizationError::Authorization(AuthorizationFailure::Unreachable) => Message::CustomizationConnectorFailed,
-        CustomizationError::Authorization(AuthorizationFailure::BrowserFailed) => Message::AccountBrowserFailed,
+        CustomizationError::AddressRefused | CustomizationError::Unreachable(_) | CustomizationError::Answered(_) => {
+            Message::CustomizationConnectorFailed
+        }
+        CustomizationError::Authorization(AuthorizationFailure::Failed(failure)) => fault_words(failure.fault),
         CustomizationError::SecretsMissing
         | CustomizationError::AwaitsAuthorization
-        | CustomizationError::Authorization(AuthorizationFailure::Cancelled | AuthorizationFailure::Refused) => {
-            Message::CustomizationNeedsAuth
-        }
+        | CustomizationError::Authorization(AuthorizationFailure::Cancelled) => Message::CustomizationNeedsAuth,
         CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
         CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
             Message::WorkspaceFileGone
@@ -575,6 +573,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
 mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_extensions::sign_in::SignInFault;
     use codepuppy_session::RefusedFile;
     use codepuppy_settings::DomainError as SettingsError;
 
@@ -704,8 +703,8 @@ mod tests {
                 CustomizationError::Archive(ArchiveRefusal::Unsupported).into(),
                 CustomizationError::WrongContent.into(),
                 CustomizationError::AddressRefused.into(),
-                CustomizationError::Authorization(AuthorizationFailure::BrowserFailed).into(),
-                CustomizationError::Authorization(AuthorizationFailure::Refused).into(),
+                CustomizationError::Authorization(AuthorizationFailure::Cancelled).into(),
+                CustomizationError::Authorization(SignInFault::StillWanted.into()).into(),
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),

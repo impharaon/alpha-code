@@ -55,6 +55,8 @@ pub(crate) enum SystemAsk {
     Copy { text: String, is_chat: bool },
     /// The version of this build goes to the clipboard; the menu of the account says so.
     CopyVersion(String),
+    /// Why a sign-in failed goes to the clipboard; its dialog says so.
+    CopyDiagnosis(String),
     /// The browser opens this address.
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
@@ -959,6 +961,9 @@ impl WindowShell {
             }
             SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
                 shell.host.version_copied(shell.window, copied.is_ok());
+            }),
+            SystemAsk::CopyDiagnosis(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.diagnosis_copied(shell.window, copied.is_ok());
             }),
             SystemAsk::OpenLink(link) => {
                 open_page(tx, &link);

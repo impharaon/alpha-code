@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
 use super::history::{EngineReadError, at, find_in_folder, read, read_list};
-use crate::client::EngineRequest;
+use crate::client::{EngineRequest, EngineResponse};
 use crate::session_shapes::text;
 
 /// Where one connector of an engine stands.
@@ -105,14 +105,14 @@ pub enum SignInState {
     Expired,
 }
 
-/// Why a sign-in did not begin.
+/// Why a sign-in did not begin, or did not take what was handed in.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SignInRefusal {
     #[error(transparent)]
     Read(#[from] EngineReadError),
-    /// The service wanted none, with what the engine says about that.
-    #[error("the service did not begin the sign-in")]
-    NotBegun(String),
+    /// What the engine says about that.
+    #[error("the engine refused it")]
+    Said(String),
 }
 
 impl EngineConnector {
@@ -126,6 +126,12 @@ impl EngineConnector {
     pub fn why(&self) -> Option<&str> {
         self.why.as_deref()
     }
+}
+
+/// What the engine says to what it was asked about a sign-in and did not do.
+fn refused(answer: &EngineResponse) -> SignInRefusal {
+    let said = answer.json::<Value>();
+    SignInRefusal::Said(said.as_ref().and_then(|said| text(said, "message")).unwrap_or_default().to_owned())
 }
 
 fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<EngineConnector>, EngineReadError> {
@@ -194,6 +200,13 @@ impl EngineConnectionHandle {
             }
         }
         placeholder
+    }
+
+    /// `connector` as the engine lists it by now, in the folder it was found in.
+    pub fn look_again(&self, connector: &EngineConnector) -> Result<Option<EngineConnector>, EngineReadError> {
+        let folder = connector.folder.as_deref();
+        let connectors = EngineRequest::get(&["api", "mcp"]);
+        find_in_folder(self, connectors, folder, |answer| listed(&connector.name, folder, &answer))
     }
 
     /// The connectors the engine lists in `directory` now, by name. One it is still opening may not list them yet.
@@ -326,10 +339,10 @@ impl EngineConnectionHandle {
         let path = ["api", "integration", &id, "connect", "oauth"];
         let request = at(EngineRequest::post(&path, &json!({ "methodID": method })), folder);
         let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
-        let started = answer.json::<Value>().ok_or(EngineReadError::Malformed)?;
         if !answer.is_success() {
-            return Err(SignInRefusal::NotBegun(text(&started, "message").unwrap_or_default().to_owned()));
+            return Err(refused(&answer));
         }
+        let started = answer.json::<Value>().ok_or(EngineReadError::Malformed)?;
         let started = started.get("data").ok_or(EngineReadError::Malformed)?;
         let told = |field: &str| text(started, field).map(str::to_owned);
         let (Some(attempt), Some(page)) = (told("attemptID"), told("url")) else {
@@ -340,11 +353,12 @@ impl EngineConnectionHandle {
     }
 
     /// Hands in the address the browser ended `sign_in` at, for one that did not find its way back. How the
-    /// sign-in ends is in its [state](Self::sign_in_state).
-    pub fn hand_in_page(&self, sign_in: &ConnectorSignIn, address: &str) -> Result<(), EngineReadError> {
+    /// sign-in ends is in its [state](Self::sign_in_state): one it does not take leaves that as it is.
+    pub fn hand_in_page(&self, sign_in: &ConnectorSignIn, address: &str) -> Result<(), SignInRefusal> {
         let path = ["api", "integration", &sign_in.integration, "connect", "oauth", &sign_in.attempt, "complete"];
-        let request = EngineRequest::post(&path, &json!({ "code": address }));
-        self.done(&at(request, sign_in.folder.as_deref()))
+        let request = at(EngineRequest::post(&path, &json!({ "code": address })), sign_in.folder.as_deref());
+        let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
+        if answer.is_success() { Ok(()) } else { Err(refused(&answer)) }
     }
 
     pub fn sign_in_state(&self, sign_in: &ConnectorSignIn) -> Result<SignInState, EngineReadError> {

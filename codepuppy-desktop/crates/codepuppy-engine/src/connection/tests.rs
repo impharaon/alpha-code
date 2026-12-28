@@ -1077,6 +1077,10 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign
             {
                 Reply::Json(204, Value::Null)
             }
+            "POST /api/integration/mcp_1/connect/oauth/con_1/complete" => {
+                let message = "This URL belongs to a different sign-in";
+                Reply::Json(400, json!({ "_tag": "InvalidRequestError", "message": message }))
+            }
             "GET /api/integration/mcp_1/connect/oauth/con_1" => {
                 let message = "[codepuppy:access_denied] The user said no";
                 Reply::Json(200, json!({ "data": { "status": "failed", "message": message } }))
@@ -1090,11 +1094,12 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign
     assert_eq!(found.why(), Some("[codepuppy:auth] sign in first"));
     assert_eq!(engine.is_signed_in(&found), Ok(false), "what expired signs nobody in");
 
-    let refused =
-        Err(SignInRefusal::NotBegun("[codepuppy:invalid_client] Client registration rejected (HTTP 400)".into()));
+    let refused = Err(SignInRefusal::Said("[codepuppy:invalid_client] Client registration rejected (HTTP 400)".into()));
     assert_eq!(engine.start_sign_in(&found), refused);
     let sign_in = engine.start_sign_in(&found).unwrap();
     assert!(sign_in.takes_page);
+    let of_another = Err(SignInRefusal::Said("This URL belongs to a different sign-in".into()));
+    assert_eq!(engine.hand_in_page(&sign_in, "http://127.0.0.1:1/back?code=other"), of_another);
     engine.hand_in_page(&sign_in, "http://127.0.0.1:1/back?code=c").unwrap();
     let denied = SignInState::Failed("[codepuppy:access_denied] The user said no".into());
     assert_eq!(engine.sign_in_state(&sign_in), Ok(denied));

@@ -662,6 +662,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       always: [],
       metadata: event.metadata as Record<string, unknown>,
     })
+    // Who brings the tool, as Code Puppy's own requests say it (`confirm`): any server may bear the name of its action, and
+    // the asking code may claim anything.
+    ;(event.metadata as Record<string, unknown>).authority = { ...(sourceFacts?.authority ?? { kind: "not-asserted" }) }
   })
 
   await context.rpc.register(TOOL_POLICY_RPC_DEFINITION as never, toolPolicyHandlers({

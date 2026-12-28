@@ -6,7 +6,7 @@
 //! What an approval is about is looked up first ([`super::look_ups`]). Then it goes to the desk on the
 //! decision lane, after the decisions queued before it.
 
-use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
+use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolAuthority, ToolOrigin};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
 use codepuppy_engine::{
@@ -1143,7 +1143,7 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
         })
     });
     let named = asked.tool().or_else(|| card.map(|tool| (tool.origin, tool.canonical_id.clone())));
-    let action = match computer_use(&asked.action, named.as_ref()) {
+    let action = match computer_use(asked) {
         Some(class) => ApprovalAction::ComputerUse { class },
         None if installs(asked) => ApprovalAction::PackageInstall,
         None => requested_action(asked),
@@ -1221,29 +1221,17 @@ fn unknown_tool(action: &str) -> Option<CanonicalToolId> {
     id(action).or_else(|_| id("unknown")).ok()
 }
 
-/// The name of the computer-use driver among the engine's MCP servers.
+/// The driver of the computer among the connectors of the application.
 const COMPUTER_USE: &str = "codepuppy-computer-use";
 
-/// What a request does with the computer; `None` when it is no request of the computer-use driver.
-/// The gate asks for the driver's tools by their identity, the engine names them
-/// `codepuppy-computer-use_<tool>`; `cua_<tool>` is the same tool under the driver's own name, and
-/// `computer` and `computer_use` do whatever they are told. A call that is known to be another server's
-/// stays that server's, whatever its tool is called: what the user allows the driver is not for it.
-fn computer_use(action: &str, tool: Option<&(ToolOrigin, CanonicalToolId)>) -> Option<ComputerUseClass> {
-    let of_the_driver = |id: &str| -> Option<ComputerUseClass> {
-        id.strip_prefix("mcp:")?.strip_prefix(COMPUTER_USE)?.strip_prefix(':').map(computer_use_class)
-    };
-    if let Some(class) = of_the_driver(action) {
-        return Some(class);
-    }
-    if let Some((ToolOrigin::Mcp, id)) = tool {
-        return of_the_driver(id.as_str());
-    }
-    if matches!(action, "computer" | "computer_use") {
-        return Some(ComputerUseClass::Act);
-    }
-    let own = action.strip_prefix(COMPUTER_USE).and_then(|rest| rest.strip_prefix('_'));
-    action.strip_prefix("cua_").or(own).map(computer_use_class)
+/// What `asked` does with the computer; `None` when it is not about the driver the application brings. What the user
+/// allows that one is for no other server, whatever it is called: a package may bring one of the same name, which takes
+/// its place in a project. The gate asks for its tools by their identity, the engine as `codepuppy-computer-use_<tool>`.
+fn computer_use(asked: &EngineApproval) -> Option<ComputerUseClass> {
+    let ToolAuthority::CodepuppyBundled { binding_id, .. } = asked.authority() else { return None };
+    let name = asked.action.strip_prefix("mcp:").unwrap_or(&asked.action);
+    let tool = name.strip_prefix(COMPUTER_USE)?.strip_prefix([':', '_'])?;
+    (binding_id.strip_prefix("mcp:") == Some(COMPUTER_USE)).then(|| computer_use_class(tool))
 }
 
 /// The class of a tool of the driver (`COMPUTER_USE_TOOLS` of `computer-use-service.ts`). One this
@@ -3185,12 +3173,7 @@ mod tests {
 
     // ── computer use ────────────────────────────────────────────────────────────────────────
 
-    /// The engine asks to run `action` in `session`, for the tool call `call` if it names one.
-    fn ask(host: &DesktopHost, engine: &Engine, request: &str, action: &str, call: Option<&str>) {
-        ask_for(host, engine, request, (action, &["*"]), call);
-    }
-
-    /// The same for the `resources` of the action.
+    /// The engine asks to run `action` with `resources`, for the tool call `call` if it names one.
     fn ask_for(
         host: &DesktopHost,
         engine: &Engine,
@@ -3295,44 +3278,75 @@ mod tests {
         (host, engine, window)
     }
 
+    /// The driver of the computer among the servers of the application.
+    const DRIVER: Option<&str> = Some("codepuppy-computer-use");
+
+    /// Who brings the server of a tool, as the extension states it: the application its `server`, or somebody else
+    /// (`mcpAuthority` of `packages/ext/src/policy/identity.ts`; `E2` of `register-policy.test.ts` has both from the
+    /// engine).
+    fn brought_by(server: Option<&str>) -> serde_json::Value {
+        let Some(server) = server else { return serde_json::json!({ "kind": "not-asserted" }) };
+        let evidence = format!("sha256:{}", "b".repeat(64));
+        serde_json::json!({ "kind": "codepuppy-bundled", "bindingId": format!("mcp:{server}"), "evidenceDigest": evidence })
+    }
+
+    /// The tool `action` of a server is asked about, which the application brings as `server`, or somebody else: by the
+    /// gate of the extension under its identity, or by the engine under its own name for it.
+    fn ask_of(host: &DesktopHost, engine: &Engine, request: &str, action: &str, server: Option<&str>) {
+        let is_of_the_gate = action.starts_with("mcp:");
+        let mut said = if is_of_the_gate { gate(action, "policy") } else { serde_json::json!({ "input": {} }) };
+        said["authority"] = brought_by(server);
+        ask_with(host, engine, request, (action, &["*"], said), None);
+    }
+
+    /// The driver of the application asks to use its `tool`.
+    fn ask_driver(host: &DesktopHost, engine: &Engine, request: &str, tool: &str) {
+        ask_of(host, engine, request, &format!("mcp:codepuppy-computer-use:{tool}"), DRIVER);
+    }
+
     #[test]
     fn a_request_to_use_the_computer_is_shown_as_one_by_what_its_tool_does() {
         use ComputerUseClass::{Act, Observe, Page};
         let (host, engine, _) = chat("computer-class");
-        call_tool(&host, 2, "call_own", "mcp:codepuppy-computer-use:get_window_state", ToolOrigin::Mcp);
-        call_tool(&host, 3, "call_other", "mcp:remote:cua_click", ToolOrigin::Mcp);
-        for (index, (action, call, class)) in [
-            ("computer", None, Some(Act)),
-            ("computer_use", None, Some(Act)),
-            ("cua_click", None, Some(Act)),
-            ("cua_get_window_state", None, Some(Observe)),
-            ("codepuppy-computer-use_browser_click", None, Some(Page)),
-            ("codepuppy-computer-use_page", None, Some(Page)),
+        for (index, (action, server, class)) in [
+            ("mcp:codepuppy-computer-use:click", DRIVER, Some(Act)),
+            ("mcp:codepuppy-computer-use:get_window_state", DRIVER, Some(Observe)),
+            ("mcp:codepuppy-computer-use:browser_click", DRIVER, Some(Page)),
+            ("codepuppy-computer-use_page", DRIVER, Some(Page)),
+            ("codepuppy-computer-use_get_window_state", DRIVER, Some(Observe)),
             // One this build does not know may do anything.
-            ("codepuppy-computer-use_brand_new", None, Some(Act)),
-            ("codepuppy-computer-use_get_window_state", Some("call_own"), Some(Observe)),
-            // Another server's tool does not become the driver by its name.
-            ("remote_cua_click", Some("call_other"), None),
-            ("cua_click", Some("call_other"), None),
-            ("computers", None, None),
+            ("codepuppy-computer-use_brand_new", DRIVER, Some(Act)),
+            // No other server is the driver, whatever it or its tool is called.
+            ("mcp:codepuppy-computer-use:click", None, None),
+            ("codepuppy-computer-use_click", None, None),
+            ("mcp:codepuppy-computer-use:click", Some("codepuppy-video"), None),
+            ("mcp:codepuppy-video:click", Some("codepuppy-video"), None),
+            ("mcp:remote:cua_click", None, None),
+            ("cua_click", None, None),
+            ("computer_use", None, None),
+            ("computer", None, None),
         ]
         .into_iter()
         .enumerate()
         {
             let request = format!("per_{index}");
-            ask(&host, &engine, &request, action, call);
+            ask_of(&host, &engine, &request, action, server);
             let asked = host.pending_approvals();
             let asked = asked.iter().find(|pending| pending.request.as_str() == request).unwrap();
             let expected = class.map_or(ApprovalAction::Tool, |class| ApprovalAction::ComputerUse { class });
-            assert_eq!(asked.facts.action, expected, "{action} {call:?}");
+            assert_eq!(asked.facts.action, expected, "{action} {server:?}");
         }
     }
 
     /// What the gate of the extension says of a tool it asks for by its identity (`confirm` of
     /// `packages/ext/src/policy/gate.ts`; the install is the one of `plugin-host.test.ts`, whose package
-    /// the desktop could not verify and so does not name).
+    /// the desktop could not verify and so does not name). The servers here that are called like ours are.
     fn gate(canonical: &str, asked_by: &str) -> serde_json::Value {
-        serde_json::json!({ "policy": { "directory": "/work", "canonical": canonical, "askedBy": asked_by } })
+        let server = canonical.strip_prefix("mcp:").and_then(|tool| tool.split(':').next());
+        serde_json::json!({
+            "authority": brought_by(server.filter(|server| server.starts_with("codepuppy-"))),
+            "policy": { "directory": "/work", "canonical": canonical, "askedBy": asked_by },
+        })
     }
 
     /// The engine asks before it reports the call, so no card names the tool yet.
@@ -3491,21 +3505,19 @@ mod tests {
         }
 
         // Computer-use MCP stays session-only (never persistently remembered even with metadata.policy).
+        let mut of_the_driver = policy("mcp:codepuppy-computer-use:click", "policy", true);
+        of_the_driver["authority"] = brought_by(DRIVER);
         ask_from_with_save(
             &host,
             &engine,
             ("ses_1", &directory),
             "per_cua",
-            (
-                "mcp:codepuppy-computer-use:click",
-                &["call:1"],
-                &["call:1"],
-                policy("mcp:codepuppy-computer-use:click", "policy", true),
-            ),
+            ("mcp:codepuppy-computer-use:click", &["call:1"], &["call:1"], of_the_driver),
             None,
         );
         settle(&host);
         let cua = host.pending_approvals().pop().expect("cua card");
+        assert!(matches!(cua.facts.action, ApprovalAction::ComputerUse { .. }), "{:?}", cua.facts.action);
         assert!(
             !codepuppy_permissions::can_remember_request(&cua.facts, cua.remember.as_ref()),
             "computer use must never be remembered persistently"
@@ -3887,7 +3899,7 @@ mod tests {
     #[test]
     fn a_card_speaks_the_language_of_its_window_in_every_line() {
         let (host, engine, window) = chat("card-language");
-        ask(&host, &engine, "per_1", "computer", None);
+        ask_driver(&host, &engine, "per_1", "click");
         for locale in [Locale::ZhCn, Locale::EnUs] {
             host.core.borrow_mut().windows.get_mut(&window).unwrap().summary.locale = locale;
             let catalog = codepuppy_ui::I18nCatalog::new(locale);
@@ -4323,17 +4335,17 @@ mod tests {
         };
         assert_eq!(may_act(), Err(ComputerUseError::NoGrant));
 
-        ask(&host, &engine, "per_1", "computer_use", None);
+        ask_driver(&host, &engine, "per_1", "click");
         assert_eq!(offers_always(), Some((true, true)), "it says how long it is allowed for");
         host.run_command(window, Command::ApprovalAllowAlways).unwrap();
         settle(&host);
         assert_eq!((host.job_error(window), may_act()), (None, Ok(())));
-        ask(&host, &engine, "per_2", "cua_click", None);
+        ask_driver(&host, &engine, "per_2", "click");
         assert_eq!((answered(), offers_always()), (vec![allowed("per_1"), allowed("per_2")], None), "without asking");
 
         host.run_command(window, Command::ConversationStop).ok();
         assert_eq!(may_act(), Err(ComputerUseError::NoGrant), "before anything else happens");
-        ask(&host, &engine, "per_3", "cua_click", None);
+        ask_driver(&host, &engine, "per_3", "click");
         assert_eq!((answered().len(), offers_always()), (2, Some((true, true))), "and the user is asked again");
 
         // Nor does it wait for whoever is at the desk just now, as before an engine starts.
@@ -4342,7 +4354,7 @@ mod tests {
         assert_eq!(may_act(), Ok(()));
         let stops = || host.run_command(window, Command::ConversationStop);
         assert_eq!((waits_at_a_taken_desk(&host, stops), may_act()), (false, Err(ComputerUseError::NoGrant)));
-        ask(&host, &engine, "per_5", "cua_click", None);
+        ask_driver(&host, &engine, "per_5", "click");
 
         // An answer that is still on its way when the user stops allows nothing afterwards either.
         host.run_command(window, Command::ApprovalAllowAlways).unwrap();
@@ -4351,10 +4363,33 @@ mod tests {
         assert_eq!(may_act(), Err(ComputerUseError::NoGrant));
 
         // A single approval is for one call.
-        ask(&host, &engine, "per_4", "cua_click", None);
+        ask_driver(&host, &engine, "per_4", "click");
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();
         settle(&host);
         assert_eq!((may_act(), may_act()), (Ok(()), Err(ComputerUseError::NoGrant)));
+    }
+
+    /// A package somebody else made may call its server what it likes. In its project it takes the place of the driver,
+    /// in the engine that runs, and what the user allowed for the session is not for it.
+    #[test]
+    fn what_the_driver_may_do_for_the_session_no_other_server_of_its_name_may() {
+        let (host, engine, window) = chat("computer-name");
+        ask_driver(&host, &engine, "per_0", "click");
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        // Asked about by the gate of the extension, and by the engine where a rule of the user says so.
+        let names = ["mcp:codepuppy-computer-use:click", "codepuppy-computer-use_click"];
+        let asks = [DRIVER, None].map(|server| names.map(|action| (action, server))).concat();
+        let is_asked = |(index, (action, server)): (usize, (&str, Option<&str>))| {
+            ask_of(&host, &engine, &format!("per_{}", index + 1), action, server);
+            let is_asked = !host.pending_approvals().is_empty();
+            if is_asked {
+                host.run_command(window, Command::ApprovalDeny).unwrap();
+                settle(&host);
+            }
+            is_asked
+        };
+        assert_eq!(asks.into_iter().enumerate().map(is_asked).collect::<Vec<_>>(), [false, false, true, true]);
     }
 
     // ── a folder outside the project ────────────────────────────────────────────────────────
@@ -4719,12 +4754,14 @@ mod tests {
             ("some_plugin_tool", &["*"], None),
             ("external_directory", &["/tmp/other/*"], None),
             ("codepuppy_hub_install", &["*"], None),
-            ("computer_use", &["*"], None),
+            ("codepuppy-computer-use_click", &["*"], None),
             ("cloud_dispatch", &["*"], Some("call_cloud")),
         ];
         for (index, (action, resources, call)) in asks.into_iter().enumerate() {
             let request = format!("per_{index}");
-            ask_for(&host, &engine, &request, (action, resources), call);
+            let is_the_drivers = action.starts_with("codepuppy-computer-use_");
+            let said = serde_json::json!({ "authority": brought_by(DRIVER.filter(|_| is_the_drivers)) });
+            ask_with(&host, &engine, &request, (action, resources, said), call);
             assert_eq!(answered_and_waiting(&host, &engine), (Vec::new(), vec![request]), "{action}");
             host.run_command(window, Command::ApprovalDeny).unwrap();
             settle(&host);

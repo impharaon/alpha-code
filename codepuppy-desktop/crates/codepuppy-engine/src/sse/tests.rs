@@ -860,6 +860,7 @@ fn permission_asked_preserves_save_and_policy_metadata() {
             "resources": [format!("{digest}@1")],
             "save": [format!("{digest}@1")],
             "metadata": {
+                "authority": { "kind": "codepuppy-bundled", "bindingId": "mcp:github", "evidenceDigest": digest },
                 "policy": {
                     "directory": "/work/repo",
                     "canonical": "mcp:github:create_issue",
@@ -878,6 +879,9 @@ fn permission_asked_preserves_save_and_policy_metadata() {
     assert_eq!(mcp.policy_canonical(), Some("mcp:github:create_issue"));
     assert_eq!(mcp.binding_digest(), Some(digest.as_str()));
     assert_eq!(mcp.policy_directory(), Some("/work/repo"));
+    assert!(
+        matches!(mcp.authority(), ToolAuthority::CodepuppyBundled { binding_id, .. } if binding_id == "mcp:github")
+    );
     assert_eq!(mcp.save, [format!("{digest}@1")]);
 
     let fetch_event = json!({
@@ -897,6 +901,6 @@ fn permission_asked_preserves_save_and_policy_metadata() {
         panic!("expected ApprovalAsked for webfetch");
     };
     assert!(!fetch.has_policy());
-    assert_eq!(fetch.asked_by(), None);
+    assert_eq!((fetch.asked_by(), fetch.authority()), (None, ToolAuthority::NotAsserted));
     assert_eq!(fetch.save, ["https://example.com/*"]);
 }

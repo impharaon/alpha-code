@@ -40,10 +40,13 @@ use std::time::Duration;
 use candidate::*;
 use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, PackageId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::ConnectorState;
+use codepuppy_permissions::egress_cua::ComputerUseClass;
+use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
@@ -887,8 +890,9 @@ const LOOKS_UP: &str = "import ctypes, sys\n\
     for name in sys.argv[1:]:\n    \
         print(system.bootstrap_look_up(port, name.encode(), ctypes.byref(ctypes.c_uint32())))\n";
 
-/// The driver of the application says what it lacks, and that is all it does here. It runs where it cannot reach
-/// what asks the user, which is shown before it is started: without that this ends.
+/// The driver of the application says what it lacks, and that is all it does here: a click is asked about as one of
+/// the driver, for which the extension vouches, and nobody allows it. It runs where it cannot reach what asks the user,
+/// which is shown before it is started: without that this ends.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]
 fn the_computer_driver_says_what_it_lacks_and_asks_nobody() {
@@ -924,6 +928,19 @@ fn the_computer_driver_says_what_it_lacks_and_asks_nobody() {
     println!("driver: {told}\nshown: {:?}", shown.lock().unwrap());
     assert!(started.exists(), "{told}");
     assert!(told.contains("accessibility") && !told.contains("\"accessibility\":true"), "{told}");
+
+    let uses = std::fs::read(&started).unwrap();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let click = "return await tools[\"codepuppy-computer-use\"].click({ pid: 1, x: 1, y: 1 })";
+    run.machine.gateway.calls_next("call_click", "execute", &json!({ "code": click }));
+    fill(&mut run.rt, COMPOSER, "click there");
+    press_only(&mut run.rt, "conversation/send");
+    run.wait("the card", |rt| element(rt, &card("deny")).is_some());
+    let asked: Vec<_> = run.host.pending_approvals().into_iter().map(|asked| asked.facts.action).collect();
+    assert_eq!(asked, [ApprovalAction::ComputerUse { class: ComputerUseClass::Act }]);
+    press(&mut run.rt, &card("deny"));
+    run.wait("the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+    assert_eq!(std::fs::read(&started).unwrap(), uses, "it did not click");
     run.quits();
     let left = done(Command::new("/bin/ps").args(["-Awwo", "command="]));
     let left = String::from_utf8_lossy(&left).into_owned();

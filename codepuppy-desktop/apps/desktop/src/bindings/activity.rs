@@ -209,6 +209,7 @@ mod tests {
     use codepuppy_contracts::entities::{AccountId, RequestId};
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_ui::Locale;
+    use codepuppy_ui::components::Trigger;
 
     use super::*;
 
@@ -283,9 +284,14 @@ mod tests {
         let bar = title_bar(&activity, &[None, Some(String::from("alpha")), None], &catalog).unwrap();
         bar.validate().unwrap();
         assert_eq!(catalog.missing_keys(&bar), Vec::<&str>::new());
-        assert_eq!(bar.component::<Badge>("app/activity-count").unwrap().label, "2 项进行中".to_owned().into());
-        let ring = bar.component::<Meter>("app/activity-ring").unwrap();
-        assert_eq!((ring.used, ring.total), (3 << 20, 12 << 20));
+        let button = |bar: &Node| {
+            let popover = <&Popover>::try_from(bar).unwrap();
+            let Trigger::Pressable(button) = &popover.trigger else { panic!("{popover:?}") };
+            let count = button.children.iter().find_map(|node| node.component::<Badge>("app/activity-count")).unwrap();
+            let ring = button.children.iter().find_map(|node| node.component::<Meter>("app/activity-ring"));
+            (count.label.clone(), ring.map(|ring| (ring.used, ring.total)))
+        };
+        assert_eq!(button(&bar), ("2 项进行中".to_owned().into(), Some((3 << 20, 12 << 20))));
         let presses =
             |key: &str| bar.component::<IconButton>(&format!("{LIST_KEY}/{key}")).and_then(|button| button.press);
         assert_eq!(presses("b-open").and_then(press), Some(ActivityPress::Open(1)));
@@ -294,6 +300,6 @@ mod tests {
         assert!(presses("component-Speech-open").is_none() && presses("c-stop").is_none());
         assert_eq!(press(UiIntent::Command("app.update.install")), None);
         let over = title_bar(&activity[2..], &[None], &catalog).unwrap();
-        assert_eq!(over.component::<Badge>("app/activity-count").unwrap().label, "最近完成".to_owned().into());
+        assert_eq!(button(&over), ("最近完成".to_owned().into(), None));
     }
 }

@@ -3,6 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// Between two times something is told by itself.
+const TOLD_EVERY: Duration = Duration::from_secs(1);
 
 /// Whether something that ran, or worked in the background, is over. It is handed on as it is to whoever decides what
 /// may follow: what is not [`Ended`](Self::Ended) stays with the one that keeps it, and is looked at again.
@@ -61,6 +65,20 @@ impl LetGo {
         state
     }
 
+    /// Tells it now, and where it has not ended then again and again for `within`, on a thread of its own. After that it is
+    /// told with everything else.
+    pub fn tell_for(self: &Arc<Self>, ends: Ends, within: Duration) {
+        if self.tell(&ends) == EndState::Ended {
+            return;
+        }
+        let (kept, until) = (Arc::clone(self), Instant::now() + within);
+        thread::spawn(move || {
+            while kept.tell(&ends) != EndState::Ended && Instant::now() < until {
+                thread::sleep(TOLD_EVERY);
+            }
+        });
+    }
+
     /// Tells everything that is kept, also what was told before.
     pub fn tell_all(&self) -> EndState {
         let _turn = self.turn();
@@ -107,5 +125,18 @@ mod tests {
         goes_on.send(()).unwrap();
         assert_eq!((telling.join().unwrap(), kept.is_empty()), (EndState::Ended, true));
         assert_eq!(kept.tell_all(), EndState::Ended);
+
+        // Nobody asks for it any more, and it is told again all the same.
+        let (tells, told) = mpsc::channel();
+        let says = Mutex::new([EndState::StillThere, EndState::Unknown, EndState::Ended].into_iter());
+        let late = kept.add(move || {
+            tells.send(()).unwrap();
+            says.lock().unwrap().next().unwrap()
+        });
+        kept.tell_for(late, Duration::from_secs(60));
+        (0..3).for_each(|_| told.recv_timeout(Duration::from_secs(20)).unwrap());
+        while !kept.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

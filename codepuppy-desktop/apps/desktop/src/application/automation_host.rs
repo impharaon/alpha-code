@@ -277,59 +277,58 @@ struct ConfirmedEngine<'a> {
     runs: Vec<UnattendedRun>,
 }
 
-impl AutomationEnginePort for ConfirmedEngine<'_> {
-    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+impl ConfirmedEngine<'_> {
+    /// The one place where a run or a question goes to its engine: as it is handed over, and each time its turn is told to
+    /// begin. `is_ready` looks for the last time whether the engine takes it by what the user changed until then, which may
+    /// take long. What is not begun is owed to the next one, and what may have begun keeps the engine until it is settled.
+    fn hands_over(
+        &self,
+        staged: &StagedPromptRef,
+        is_ready: impl FnOnce(&LazyEngine, &EngineRuntimePorts) -> bool,
+        goes: impl FnOnce(&dyn AutomationEnginePort) -> Result<(), MutationFailure<EngineRefusal>>,
+    ) -> Result<(), MutationFailure<EngineRefusal>> {
+        let refused = |why| Err(MutationFailure::definite(why));
         if self.list.account_changed() {
-            return Err(MutationFailure::definite(EngineRefusal::AccountChanged));
+            return refused(EngineRefusal::AccountChanged);
         }
-        let Some(engine) = self.list.on_demand else { return self.list.engine.stage(request) };
-        let staged = self.list.on_confirmed(engine, &self.runs, |ports| {
-            let is_ready = engine.gets_ready(ports, request.workspace_directory.as_ref());
-            // That may have taken long, and the run is of its account as before.
+        let Some(engine) = self.list.on_demand else { return goes(self.list.engine) };
+        let went = self.list.on_confirmed(engine, &self.runs, |ports| {
+            let is_ready = is_ready(engine, ports);
             if self.list.account_changed() {
-                return Err(MutationFailure::definite(EngineRefusal::AccountChanged));
+                return refused(EngineRefusal::AccountChanged);
             }
             if !is_ready {
-                return Err(MutationFailure::definite(EngineRefusal::TakesNothingNew));
+                return refused(EngineRefusal::TakesNothingNew);
             }
-            let staged = ports.automation.stage(request);
-            if !matches!(staged, Err(MutationFailure::Definite { .. })) {
-                // The run keeps the engine until it is settled.
-                engine.turn_started_in(&request.staged.session_id, ports.generation);
-            }
-            staged
-        });
-        staged.unwrap_or_else(|| {
-            if self.list.account_changed() {
-                Err(MutationFailure::definite(EngineRefusal::AccountChanged))
-            } else {
-                Err(DisconnectedEngine::unanswered())
-            }
-        })
-    }
-
-    fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
-        let Some(engine) = self.list.on_demand else { return self.list.engine.ask(question) };
-        let asked = self.list.on_confirmed(engine, &self.runs, |ports| {
-            let asked = ports.automation.ask(question);
-            if !matches!(asked, Err(MutationFailure::Definite { .. })) {
-                engine.turn_started_in(&question.staged.session_id, ports.generation);
-            }
-            asked
-        });
-        asked.unwrap_or_else(|| Err(DisconnectedEngine::unanswered()))
-    }
-
-    fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-        let Some(engine) = self.list.on_demand else { return self.list.engine.steer(staged) };
-        let steered = self.list.on_confirmed(engine, &self.runs, |ports| {
-            let steered = ports.automation.steer(staged);
-            if steered.is_ok() {
+            let went = goes(ports.automation.as_ref());
+            if !matches!(went, Err(MutationFailure::Definite { .. })) {
                 engine.turn_started_in(&staged.session_id, ports.generation);
             }
-            steered
+            went
         });
-        steered.unwrap_or_else(|| Err(DisconnectedEngine::unanswered()))
+        let has_changed = went.is_none() && self.list.account_changed();
+        let unheard =
+            if has_changed { refused(EngineRefusal::AccountChanged) } else { Err(DisconnectedEngine::unanswered()) };
+        went.unwrap_or(unheard)
+    }
+}
+
+impl AutomationEnginePort for ConfirmedEngine<'_> {
+    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        let folder = request.workspace_directory.as_ref();
+        self.hands_over(&request.staged, |engine, ports| engine.gets_ready(ports, folder), |to| to.stage(request))
+    }
+
+    /// It uses no tool, so nothing is made ready for it.
+    fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.hands_over(&question.staged, LazyEngine::takes_turns, |to| to.ask(question))
+    }
+
+    /// The engine may be another one than the one it was handed to, where its project is still to be made ready.
+    fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        let folder =
+            self.runs.iter().find(|run| run.staged == *staged).and_then(|run| run.workspace_directory.as_ref());
+        self.hands_over(staged, |engine, ports| engine.gets_ready(ports, folder), |to| to.steer(staged))
     }
 
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {

@@ -49,6 +49,10 @@ pub use end_state::{EndState, Ends, LetGo};
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
+#[cfg(unix)]
+pub(crate) use unix_sys::listener_of;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use unix_sys::unsaid;
 
 /// Interval between exit checks while draining.
 const DRAIN_POLL: Duration = Duration::from_millis(10);
@@ -355,16 +359,22 @@ impl UnixDescent {
         }
     }
 
-    /// Updates the recorded descent from a fresh kernel snapshot and returns `(snapshot, host_pgid, live_proven)`.
+    /// Updates the recorded descent from a fresh kernel snapshot and returns `(snapshot, host_pgid, live_proven)`. `None`
+    /// while the system does not say whether any of it still runs: it did not list what runs, or said nothing of the last
+    /// that is known here.
     fn refresh(&mut self) -> Option<(Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>)> {
-        let rows = unix_sys::processes()?;
-        Some(self.refresh_from(rows, std::process::id(), unix_sys::has_tree_mark))
+        let unix_sys::Listed { rows, unsaid } = unix_sys::processes()?;
+        let looked = self.refresh_from(rows, &unsaid, std::process::id(), unix_sys::has_tree_mark);
+        let is_ours = |(pid, group): (&u32, &u32)| self.members.contains_key(pid) || self.groups.contains_key(group);
+        (!looked.2.is_empty() || !unsaid.iter().any(is_ours)).then_some(looked)
     }
 
-    /// Pure descent step over a snapshot `rows`.
+    /// Pure descent step over a snapshot `rows`. Of those in `unsaid` the system said nothing, each with its group: what is
+    /// on record of them stays.
     fn refresh_from(
         &mut self,
         rows: Vec<unix_sys::UnixProcess>,
+        unsaid: &BTreeMap<u32, u32>,
         host_pid: u32,
         has_mark: impl Fn(u32, &[u8]) -> bool,
     ) -> (Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>) {
@@ -434,8 +444,12 @@ impl UnixDescent {
             .filter(|row| self.members.get(&row.pid).is_some_and(|recorded| row.stamp.matches(recorded.stamp)))
             .collect();
         // Ended processes and empty groups leave the record.
-        self.members.retain(|pid, recorded| by_pid.get(pid).is_some_and(|live| live.stamp.matches(recorded.stamp)));
-        self.groups.retain(|&pgid, _| live_proven.iter().any(|member| member.pgid == pgid));
+        self.members.retain(|pid, recorded| {
+            by_pid.get(pid).map_or(unsaid.contains_key(pid), |live| live.stamp.matches(recorded.stamp))
+        });
+        self.groups.retain(|&pgid, _| {
+            live_proven.iter().any(|member| member.pgid == pgid) || unsaid.values().any(|group| *group == pgid)
+        });
         (rows, host_pgid, live_proven)
     }
 }

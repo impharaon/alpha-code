@@ -90,6 +90,89 @@ fn an_answer_in_parts_is_whole_and_one_nobody_waits_for_ends() {
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
 }
 
+/// Docker takes in what it is asked and says nothing: that ends after a while, though whoever asked would wait. An image
+/// is on its way for as long as it takes.
+#[test]
+fn a_request_docker_does_not_answer_ends_and_an_image_takes_its_time() {
+    let folder = Folder::new("silent");
+    let docker = PlayedDocker::at(&folder.socket(), calendar);
+    let patience = Duration::from_millis(200);
+    let engine = DockerEngine { patience, ..DockerEngine::at(docker.socket.clone()) };
+    docker.change(|state| state.holds = Some("create"));
+    let made = engine.ask(&run().make_network(), ON).unwrap_err();
+    assert_eq!(made.kind(), io::ErrorKind::TimedOut);
+    std::thread::scope(|scope| {
+        let fetched = scope.spawn(|| engine.ask(&image().fetch(), ON).unwrap().status);
+        std::thread::sleep(patience * 4);
+        assert!(!fetched.is_finished());
+        // Nothing of the start is there, and something may still come.
+        assert_eq!(engine.take_away(&run().whats_left(), |made| made), (true, EndState::Unknown));
+        docker.change(|state| state.holds = None);
+        assert_eq!(fetched.join().unwrap(), 200);
+    });
+    docker.until("it is made after all", |state| state.networks.len() == 1);
+    assert_eq!(engine.take_away(&run().whats_left(), |made| made), (true, EndState::Unknown));
+    assert!(docker.is_empty());
+    // By then nothing comes any more.
+    *engine.owes_since.lock().unwrap() = Instant::now().checked_sub(DockerEngine::LATE_WITHIN);
+    assert_eq!(engine.take_away(&run().whats_left(), |made| made), (true, EndState::Ended));
+}
+
+/// Nobody listens where Docker did. It has quit when it hung up before that, and what ran in it has ended; otherwise it is
+/// out of reach, and nobody knows.
+#[test]
+fn docker_that_is_out_of_reach_has_not_quit() {
+    let folder = Folder::new("away");
+    let docker = PlayedDocker::at(&folder.socket(), calendar);
+    let engine = DockerEngine::at(docker.socket.clone());
+    let attached = |engine: &DockerEngine| {
+        let connector = run().make_connector(&image(), &ContainerWords::default(), None);
+        let id = made_id(&engine.ask(&connector, ON).unwrap().body).unwrap();
+        let attached = engine.attach(&id, ON).unwrap();
+        assert_eq!(engine.ask(&DockerCall::start(&id), ON).unwrap().status, 204);
+        attached
+    };
+    let mut cut = attached(&engine);
+    cut.input().unwrap().cut();
+    assert_eq!((cut.read().unwrap(), engine.state()), (None, EndState::StillThere));
+    let aside = folder.0.join("aside.sock");
+    fs::rename(&docker.socket, &aside).unwrap();
+    let away = (engine.state(), engine.take_away(&run().whats_left(), |made| made));
+    fs::rename(&aside, &docker.socket).unwrap();
+    assert_eq!(away, (EndState::Unknown, (false, EndState::StillThere)));
+
+    let mut runs = attached(&engine);
+    docker.quits();
+    assert_eq!(runs.read().unwrap(), None);
+    assert_eq!((engine.state(), engine.take_away(&run().whats_left(), |made| made).0), (EndState::Ended, true));
+}
+
+/// It quit while nothing was asked of it, so nobody heard it hang up. Its process is gone all the same.
+#[test]
+fn docker_whose_process_is_gone_has_quit() {
+    let folder = Folder::new("gone");
+    let mut listens = std::process::Command::new("/usr/bin/nc")
+        .arg("-lkU")
+        .arg(folder.socket())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let engine = DockerEngine::at(folder.socket());
+    let until = Instant::now() + Duration::from_secs(20);
+    while engine.state() != EndState::StillThere {
+        assert!(Instant::now() < until, "nobody listens");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let aside = folder.0.join("aside.sock");
+    fs::rename(folder.socket(), &aside).unwrap();
+    let away = engine.state();
+    fs::rename(&aside, folder.socket()).unwrap();
+    listens.kill().unwrap();
+    listens.wait().unwrap();
+    assert_eq!((away, engine.state()), (EndState::Unknown, EndState::Ended));
+}
+
 #[test]
 fn what_a_container_writes_is_told_from_what_it_complains_of_and_its_end_says_how() {
     let folder = Folder::new("talks");

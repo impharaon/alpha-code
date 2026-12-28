@@ -1743,14 +1743,17 @@ impl LazyEngine {
         self.try_using(held, |engine| self.gets_ready(engine, Some(folder)).then(|| begins(engine)))
     }
 
-    /// Makes `folder`, or the engine's own, ready for a turn on `engine`, and looks for the last time: whether the turn may
-    /// begin there by what the user changed until now. The turn of a user asks this in [`Self::begin_turn`], and that of an
-    /// automation where it holds the engine that confirmed it.
+    /// Makes `folder`, or the engine's own, ready for a turn on `engine`, and [looks for the last time](Self::takes_turns).
     pub(crate) fn gets_ready(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) -> bool {
         self.prepare(engine, folder);
+        self.takes_turns(engine)
+    }
+
+    /// Whether a turn may begin on `engine` by what the user changed until now. An automation asks where it holds that engine.
+    pub(crate) fn takes_turns(&self, engine: &EngineRuntimePorts) -> bool {
         let follows = self.follows_for(engine.generation, engine.instance, Need::Turn);
-        let takes_nothing_new = matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }));
-        !takes_nothing_new && !self.keeps_out_of_the_fence_of(engine.generation)
+        !matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }))
+            && !self.keeps_out_of_the_fence_of(engine.generation)
     }
 
     /// Has the turn `request` asks for begin, on the next engine where the one that runs takes nothing new by now. The next

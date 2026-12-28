@@ -50,7 +50,8 @@ pub struct State {
     /// It starts and does not serve yet.
     pub is_starting: bool,
     ended: bool,
-    count: u32,
+    /// How much was made so far.
+    pub count: u32,
     /// Where the containers that run are attached to.
     attached: Vec<UnixStream>,
 }

@@ -30,6 +30,7 @@ pub const RELAY_PORT: u16 = 3128;
 /// This computer, as a container calls it.
 const THIS_COMPUTER: &str = "host.docker.internal";
 
+const FETCH: &str = "/images/create";
 const OWNER: &str = "codepuppy.connector.owner";
 const ATTEMPT: &str = "codepuppy.connector.attempt";
 const ROLE: &str = "codepuppy.connector.role";
@@ -67,7 +68,7 @@ impl PinnedImage {
     /// The answer goes on for as long as the image is on its way, one JSON value a line.
     pub fn fetch(&self) -> DockerCall {
         let (from, tag) = (in_path(&self.repository), in_path(&self.digest));
-        DockerCall::post(format!("/images/create?fromImage={from}&tag={tag}"), None)
+        DockerCall::post(format!("{FETCH}?fromImage={from}&tag={tag}"), None)
     }
 
     /// What the last answer to [`Self::fetch`] says went wrong. Docker says that it begins before it knows.
@@ -133,6 +134,11 @@ impl DockerCall {
     /// Everything it writes and is told from then on, on the same connection.
     pub fn attach(container: &str) -> Self {
         Self::post(format!("/containers/{}/attach?stream=1&stdin=1&stdout=1&stderr=1", in_path(container)), None)
+    }
+
+    /// Whether it fetches an image, which takes as long as the image does.
+    pub fn is_fetch(&self) -> bool {
+        self.path.starts_with(FETCH)
     }
 
     fn remove(made: &Made) -> Self {

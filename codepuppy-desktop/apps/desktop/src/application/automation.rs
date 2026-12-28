@@ -1240,6 +1240,8 @@ mod tests {
         }
     }
 
+    type Meanwhile = Box<dyn FnOnce() + Send>;
+
     /// The inbox of the engine. It outlives the desktop, as the engine's own store does.
     #[derive(Default)]
     struct Inbox {
@@ -1248,6 +1250,10 @@ mod tests {
         running: AtomicU64,
         /// The user takes a folder back, which [`Engines`] has not heard yet.
         takes_back: AtomicBool,
+        /// What the user does as the first run is told to begin, which then arrives nowhere.
+        as_it_begins: Mutex<Option<Meanwhile>>,
+        /// What they do as a project is opened for a run or a question, after so many more of them.
+        as_it_opens: Mutex<Option<(usize, Meanwhile)>>,
         /// It has confirmed which runs nobody attends, and the desktop has not counted that yet.
         hold_told: HeldStage,
         /// Prompts that were staged on an engine that did not know them as unattended.
@@ -1394,6 +1400,10 @@ mod tests {
 
         fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
             self.steers.fetch_add(1, Ordering::SeqCst);
+            if let Some(meanwhile) = self.as_it_begins.lock().unwrap().take() {
+                meanwhile();
+                return Err(unanswered());
+            }
             let mut items = self.items.lock().unwrap();
             let item = items.get_mut(&staged.message_id).expect("only a staged prompt is steered");
             if matches!(item, Item::Waiting) {
@@ -1491,7 +1501,9 @@ mod tests {
         }
 
         fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
-            AutomationEnginePort::ask(self.inbox(None)?, question)
+            let inbox = self.inbox(None)?;
+            inbox.went_to.lock().unwrap().push(self.generation.get());
+            AutomationEnginePort::ask(inbox, question)
         }
 
         fn remove(&self, staged: &StagedPromptRef) -> bool {
@@ -1599,6 +1611,13 @@ mod tests {
             let staged = self.0.inbox.stages.load(Ordering::SeqCst);
             let opened = directories.iter().map(|directory| (directory.as_str().to_owned(), staged));
             self.0.inbox.opened.lock().unwrap().extend(opened);
+            let mut later = self.0.inbox.as_it_opens.lock().unwrap();
+            match later.take() {
+                Some((0, meanwhile)) => meanwhile(),
+                Some((more, meanwhile)) => *later = Some((more - 1, meanwhile)),
+                None => {}
+            }
+            drop(later);
             self.0.inbox.fence.lock().unwrap().pop_front().unwrap_or(DirectoryOpened::Opened)
         }
 
@@ -4086,6 +4105,76 @@ mod tests {
             (way, beside, vec![true, true], (true, (1, 1, 1), None))
         };
         assert_eq!(seen.collect::<Vec<_>>(), ways().map(ought).collect::<Vec<_>>());
+    }
+
+    /// Whatever the user changes counts for every start of the model that comes after it: the first time a run is told to
+    /// begin, and once more where the first time did not arrive. The run is owed then, for as long as the engine
+    /// without the change works for a chat, and begins on the next one, once.
+    #[test]
+    fn a_run_is_told_to_begin_on_no_engine_that_lacks_what_the_user_changed_before_that() {
+        // It is staged with the first project that is opened, the next is asked for and the last told to begin.
+        let gaps = || [Some(1), Some(2), Some(3), None];
+        for (name, change) in CHANGES {
+            let seen = gaps().map(|opens| {
+                let world = World::new(&format!("{name}-begins-{opens:?}")).with_hourly();
+                let host = world.start();
+                let (window, _rt) = open(&host);
+                let (engine, generation) = chat_turn(&host, "ses_chat");
+                while_it_is_made_ready(&host, || ());
+                let (engines, went_before) = (Arc::clone(&world.engines), Arc::new(Mutex::new(None)));
+                let before = Arc::clone(&went_before);
+                let meanwhile: Meanwhile = Box::new(move || {
+                    change(&engines);
+                    *before.lock().unwrap() = Some(engines.inbox.went_to.lock().unwrap().len());
+                });
+                match opens {
+                    Some(more) => *world.inbox().as_it_opens.lock().unwrap() = Some((more, meanwhile)),
+                    None => *world.inbox().as_it_begins.lock().unwrap() = Some(meanwhile),
+                }
+                host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+                let went_after = || {
+                    for _ in 0..3 {
+                        rest(&host);
+                        world.pass(FOLLOW_EVERY);
+                    }
+                    rest(&host);
+                    let before = went_before.lock().unwrap().expect("nothing was changed");
+                    world.inbox().went_to.lock().unwrap().split_off(before)
+                };
+                drive(&host, "the change", |_| went_before.lock().unwrap().is_some());
+                let beside = went_after();
+                engine.turn_ended_in(&session("ses_chat"), generation);
+                let next = went_after().iter().all(|engine| *engine > generation.get());
+                let (_, _, begun) = world.inbox().counts();
+                (opens, beside, next, begun, runs_now(&host), host.job_error(window))
+            });
+            assert_eq!(seen, gaps().map(|opens| (opens, vec![], true, 1, true, None)), "{name}");
+        }
+    }
+
+    /// The same of a question, which is asked again once the engine without the change has ended.
+    #[test]
+    fn a_question_goes_to_no_engine_that_lacks_what_the_user_changed_before_that() {
+        for (name, change) in CHANGES {
+            let world = World::new(&format!("{name}-question"));
+            let host = world.start();
+            let (window, mut rt) = unclear(&host);
+            open_folder(&host, window, &format!("cp-automation-question-{name}"));
+            let (engine, generation) = chat_turn(&host, "ses_chat");
+            let engines = Arc::clone(&world.engines);
+            let meanwhile: Meanwhile = Box::new(move || change(&engines));
+            *world.inbox().as_it_opens.lock().unwrap() = Some((1, meanwhile));
+            press(&mut rt, ASK);
+            rest(&host);
+            assert!(world.inbox().as_it_opens.lock().unwrap().is_none(), "nothing was changed");
+            assert_eq!(asked(&world), [], "{name}");
+            assert!(reads(&mut rt, &said(Message::AutomationModelUnavailable)), "{name}");
+            engine.turn_ended_in(&session("ses_chat"), generation);
+            press(&mut rt, ASK);
+            rest(&host);
+            let went_to = world.inbox().went_to.lock().unwrap().clone();
+            assert!(went_to.len() == 1 && went_to[0] > generation.get(), "{name}: {went_to:?}");
+        }
     }
 
     /// The account goes while the project of its run is made ready. The run is still of that account: nothing goes out for

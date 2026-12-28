@@ -352,7 +352,8 @@ pub fn goes_on(waits: bool, chosen: usize) -> Node {
     steps.push(last.state(state).since(*BEGAN).end(vec![say(end).into()]).into());
     let now = if waits {
         StepsNow::Waiting {
-            words: say("等待你的决定").into(), hint: say("生成已暂停，到审批窗口里选择").into()
+            words: say("等待你的决定").into(),
+            hint: say("生成已暂停，到输入框上方的审批卡选择").into(),
         }
     } else {
         StepsNow::Doing { words: say("正在运行命令").into(), object: None, step: Some(say("第 7 步").into()) }

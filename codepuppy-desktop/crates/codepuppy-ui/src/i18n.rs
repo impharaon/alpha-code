@@ -2832,8 +2832,8 @@ messages! {
     ConversationKeptLittle = "conversation.kept.little" { zh: "低", en: "Low" }
     ConversationWaitsDecision = "conversation.waits.decision" { zh: "等待你的决定", en: "Waiting for your decision" }
     ConversationWaitsDecisionHint = "conversation.waits.decision.hint" {
-        zh: "生成已暂停，到审批窗口里选择",
-        en: "Generation is paused — choose in the approval window"
+        zh: "生成已暂停，到输入框上方的审批卡选择",
+        en: "Generation is paused — choose in the approval card above the composer"
     }
     ConversationWaitsAnswer = "conversation.waits.answer" { zh: "等你回答", en: "Waiting for your answer" }
     ConversationWaitsAnswerHint = "conversation.waits.answer.hint" {

@@ -37,6 +37,8 @@ const LOOKS: Duration = Duration::from_millis(500);
 const PATIENCE: [u32; 5] = [0, 1, 2, 4, 8];
 /// For how long an engine is a new one.
 const NEW: Duration = Duration::from_secs(15);
+/// What a connector is asked for when it only has to run. It has nothing by this name, and says so.
+const NOTHING_OF_IT: &str = "codepuppy://nothing";
 
 /// See the module documentation.
 pub(super) struct ConnectorApps {
@@ -57,6 +59,8 @@ struct State {
     tasks: TaskBook,
     /// The engines that were asked for the tasks of a chat.
     asked: BTreeSet<(EngineGeneration, SessionId)>,
+    /// The connectors that were to run for a task of theirs, by the engine and the engine's name for them.
+    reached: BTreeSet<(EngineGeneration, String)>,
     views: BTreeMap<McpAppViewId, OpenView>,
     /// Counts the views that were opened, so that what comes for one that is gone is known.
     opened: u64,
@@ -382,6 +386,30 @@ impl ConnectorApps {
             self.is_news();
         }
     }
+
+    /// The engine has `task` and no connection to its connector. A new engine starts one only when it is used, and does
+    /// not take the task for a use: without this the user would hear nothing of it before the assistant calls that
+    /// connector again. One the user turned off stays off.
+    fn reach(self: &Arc<Self>, generation: EngineGeneration, directory: String, task: &ConnectorTask) {
+        let (server_key, id) = (task.owner.server_key.clone(), task.owner.id());
+        {
+            let reached = &mut lock(&self.state).reached;
+            reached.retain(|(of, _)| *of == generation);
+            if !reached.insert((generation, server_key.clone())) {
+                return;
+            }
+        }
+        self.beside("task", move |apps| {
+            let question = ConnectorQuestion::Read { directory, server_key, uri: String::from(NOTHING_OF_IT) };
+            let waits =
+                || apps.engine.running_generation() == Some(generation) && lock(&apps.state).tasks.is_out_of_reach(&id);
+            let is_reached = || (!waits()).then_some(());
+            apps.patiently(generation, waits, || {
+                apps.ask(generation, &question, |_| waits());
+                is_reached()
+            });
+        });
+    }
 }
 
 impl OpenView {
@@ -406,9 +434,12 @@ impl ConnectorAppsPort for SharedApps {
     fn told(&self, generation: EngineGeneration, news: ConnectorNews) {
         let is_of = |of: &Source, directory: &str| of.generation == generation && of.directory == directory;
         match news {
-            ConnectorNews::TaskChanged { task, .. } => {
-                if lock(&self.0.state).tasks.put(generation, *task) {
+            ConnectorNews::TaskChanged { directory, task } => {
+                if lock(&self.0.state).tasks.put(generation, (*task).clone()) {
                     self.0.is_news();
+                }
+                if task.is_out_of_reach() {
+                    self.0.reach(generation, directory, &task);
                 }
             }
             ConnectorNews::ServerClosed { directory, server_key } => {

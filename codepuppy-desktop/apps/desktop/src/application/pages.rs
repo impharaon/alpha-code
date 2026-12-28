@@ -92,6 +92,13 @@ impl HostCore {
         }
     }
 
+    /// Whose a press in `window` is: of whoever was signed in as the page was drawn that it was made on, which
+    /// [`Self::is_as_drawn`] compared. What it asks for is written down for them, whoever is there by then.
+    pub(super) fn pressed_by(&self, window: WindowId) -> Option<AccountId> {
+        let drawn = self.windows.get(&window).and_then(|state| state.pressed(|drawn| Some(drawn)));
+        drawn.map_or_else(|| self.account.signed_in(), |drawn| drawn.account.clone())
+    }
+
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {

@@ -602,9 +602,10 @@ impl HostCore {
         self.automation.view.readable()?;
         // Neither is a run that is refused anyway.
         let refused = self.automation.view.service().is_some_and(|service| service.refuses_to_run(&id));
-        let press = Press::Run(id.clone());
-        let job =
-            AutomationJob::pressed(window, press, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
+        let (press, by) = (Press::Run(id.clone()), self.pressed_by(window));
+        let job = AutomationJob::pressed(window, press, move |host, ids, clock| {
+            host.run_now(&id, by.as_ref(), ids, clock).map(|_| ())
+        });
         if refused {
             return self.automation_job(job);
         }
@@ -3447,6 +3448,9 @@ mod tests {
             if is_silent {
                 world.engines.inbox.unreachable.store(1, Ordering::SeqCst);
                 world.clock.advance_millis(31_000);
+                rest(&host);
+                assert!(reads(&mut rt, &said(Message::AutomationAskingModel)), "one look says nothing yet");
+                world.clock.advance_millis(31_000);
             }
             answers(&world, &host, outcome);
             world.engines.inbox.unreachable.store(0, Ordering::SeqCst);
@@ -5538,8 +5542,11 @@ mod tests {
             // Run MAX_HISTORY_PER_AUTOMATION more runs inline so the first run is pruned out of the ledger.
             for idx in 1..=codepuppy_automation::runner::MAX_HISTORY_PER_AUTOMATION {
                 world.clock.advance_millis(1_000);
-                let begun =
-                    host.core.borrow_mut().automation_inline(|h, ids, clock| h.run_now(&hourly(), ids, clock)).unwrap();
+                let begun = host
+                    .core
+                    .borrow_mut()
+                    .automation_inline(|h, ids, clock| h.run_now(&hourly(), None, ids, clock))
+                    .unwrap();
                 let BeginOutcome::Started { run_id, .. } = begun else { panic!("expected start {idx}") };
                 host.settle_automation(&run_id, completed()).unwrap();
             }
@@ -5881,7 +5888,18 @@ mod tests {
         assert_eq!(host.view().zone().unwrap().offset_minutes(clock.now_utc()), 480);
     }
 
+    /// Somebody else is signed in, and the windows have drawn that.
     fn switch_account_now(host: &DesktopHost, who: Option<&str>) {
+        switch_account_unseen(host, who);
+        let mut core = host.core.borrow_mut();
+        for window in core.windows.ids() {
+            let state = core.windows.get_mut(&window).unwrap();
+            state.presented = None;
+            state.frame_begins();
+        }
+    }
+
+    fn switch_account_unseen(host: &DesktopHost, who: Option<&str>) {
         let account = host.account_service().unwrap();
         if account.snapshot().account.is_some() {
             account.apply(codepuppy_account::Command::SignOut).unwrap();
@@ -6894,18 +6912,12 @@ mod tests {
         let pausing =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 
-        // Force paused: true + an accepted resume of acct_a with unknown cloud answer.
-        let acct = AccountId::new("acct_a").unwrap();
-        host.core
-            .borrow_mut()
-            .automation_inline(|h, ids, clock| {
-                h.in_ledger(ids, clock, |s, c| {
-                    s.set_paused(true, c)?;
-                    s.accept_change(codepuppy_automation::CloudWish::PauseAll(false), Some(acct), c)
-                })
-            })
-            .unwrap();
-        rest(&host);
+        // Paused, and then resumed with an unknown cloud answer.
+        for is_paused in [true, false] {
+            world.cloud.schedule_change_ambiguous.store(!is_paused, Ordering::SeqCst);
+            host.core.borrow_mut().pause_automations(window, is_paused).unwrap();
+            rest(&host);
+        }
         let resuming =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 
@@ -7519,5 +7531,53 @@ mod tests {
             assert_eq!((host.job_error(w1), runs(&host).len()), (Some(gone.into()), 0), "drawn: {is_drawn}");
         }
         host.shutdown(PATIENCE);
+    }
+
+    /// Somebody else's sign-in came through after it was looked at what a press was made on, and before anything was done
+    /// about it. It is still what the one before wanted, and nothing of the other one's changes or is paid by them.
+    #[test]
+    fn a_press_is_of_the_account_it_was_made_under() {
+        let (here, there) = (hourly(), AutomationId::new("auto_of_b").unwrap());
+        let moves = feature_automation::Setting::InCloud(true);
+        let presses = [
+            None,
+            Some(AutomationAction::SetEnabled { id: there.clone(), enabled: false }),
+            Some(AutomationAction::Delete(there.clone())),
+            Some(AutomationAction::Set { id: Some(here.clone()), setting: moves }),
+            Some(AutomationAction::RunNow(here)),
+        ];
+        let mut wrong = Vec::new();
+        for (at, press) in presses.into_iter().enumerate() {
+            let (world, name) = (World::new(&format!("press-between-{at}")), format!("{press:?}"));
+            let host = world.start();
+            *world.cloud.schedules_override.lock().unwrap() = Some(Err(false));
+            let (window, mut rt) = open(&host);
+            switch_account_now(&host, Some("acct_a"));
+            host.upsert_automation(world.hourly()).unwrap();
+            seed_cloud_task(&host, &there, "sch_b", "acct_b", true);
+            rest(&host);
+            redraw(&mut rt);
+
+            let pauses = crate::bindings::sidebar::SidebarTarget::PauseAutomations(true);
+            assert!(host.accepts(window, press.as_ref().map_or(pauses.depends_on(), AutomationAction::depends_on)));
+            switch_account_unseen(&host, Some("acct_b"));
+            match press {
+                Some(press) => host.automation_action(window, press).unwrap(),
+                None => host.core.borrow_mut().pause_automations(window, true).unwrap(),
+            }
+            rest(&host);
+            let runs: Vec<_> = runs(&host).into_iter().map(|run| (run.account.unwrap(), run.phase)).collect();
+            let core = host.core.borrow();
+            let service = core.automation.view.service().unwrap();
+            let of_b = service.cloud_place(&there).map(|place| (place.enabled, place.wish.clone()));
+            let of_a = (AccountId::new("acct_a").unwrap(), RunPhase::Queued);
+            let became = (of_b, service.paused(), service.pending_cloud_schedules().len(), runs);
+            if became != (Some((true, None)), false, 0, if at == 4 { vec![of_a] } else { Vec::new() }) {
+                wrong.push((name, became));
+            }
+            drop(core);
+            host.shutdown(PATIENCE);
+        }
+        assert_eq!(wrong, []);
     }
 }

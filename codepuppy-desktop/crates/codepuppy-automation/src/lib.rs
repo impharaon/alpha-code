@@ -44,8 +44,8 @@ pub use runner::{
     CreatedSchedulePurpose, DueWork, EndedRun, GONE, InFlightCloudWishSet, InFlightCloudWishes, InFlightWishTag,
     LinkedCloudJob, MAX_LIMIT_MINUTES, OpenCloudWish, OpenCloudWishAction, OrphanRemaining, PendingCloudSchedule,
     RecordedCloudTask, RecoveredRun, RunFailureReason, RunPhase, RunRecord, SCHEDULE_FOLLOW_EVERY,
-    SCHEDULE_RETRY_AFTER, ScheduleCadence, SchedulePollStep, SettledCloudWish, TaskEdit, TaskOptions, TaskWishSnapshot,
-    TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY, run_id_for,
+    SCHEDULE_RETRY_AFTER, ScheduleCadence, SchedulePollStep, SettledCloudWish, StartedBy, TaskEdit, TaskOptions,
+    TaskWishSnapshot, TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use summary::{

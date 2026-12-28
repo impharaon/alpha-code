@@ -2052,6 +2052,163 @@ fn what_waited_for_its_turn_is_done_for_its_account_after_a_crash_and_after_anot
     );
 }
 
+/// The cloud of one account may have it, and nobody heard. What another account wants of it then is kept and done by
+/// itself once that is known: until then no other cloud starts it, and neither does this computer.
+#[test]
+fn while_one_cloud_may_have_an_automation_nobody_else_starts_it() {
+    let world = World::new("cloud-maybe-there");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    unheard(&world);
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    let whose = || kept(&world).iter().map(|kept| kept[OWNER].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!((whose(), place(&world)), (vec![String::from("acct_a")], None), "{:?}", page(&rt));
+
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, AGAIN_PLACE);
+    settled(&mut rt);
+    let refused = element(&rt, AGAIN_PLACE).is_some() || reads(&rt, &said(&rt, Message::AccountChanged));
+    pass(&world, &mut rt, DAY);
+    assert_eq!(
+        (whose(), runs_of(&host), refused),
+        (vec![String::from("acct_a")], Vec::new(), false),
+        "{:?}",
+        page(&rt)
+    );
+
+    // Its account takes away what nobody there wants any more, and the wish of the other one has its turn.
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    assert_eq!((whose(), place(&world)), (Vec::new(), None), "{:?}", changes(&world));
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    let there: Vec<_> = kept(&world).iter().map(|kept| kept["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!((whose(), place(&world)), (vec![String::from("acct_b")], there.first().cloned()), "{:?}", page(&rt));
+    assert_eq!((runs_of(&host), written(&world).get("accepted")), (Vec::new(), None));
+}
+
+/// What nobody but this computer has to do about a change needs no account and no cloud. The application ended before it
+/// was done, and at the next start the disk takes nothing for a while.
+#[test]
+fn what_was_changed_here_is_done_once_the_disk_takes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new("cloud-none-signed-in");
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    for sentence in [DAILY, "每周一 10 点整理周报", "每天 20 点检查备份"] {
+        make(&mut rt, sentence, false);
+    }
+    let ids: Vec<_> = tasks(&host).into_iter().map(|task| task.id).collect();
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let mut left = written(&world);
+    left["accepted"] = json!([
+        { "id": "req_off", "wish": { "turn": { "id": ids[0], "enabled": false } } },
+        { "id": "req_named", "wish": { "save": { "id": ids[1], "change": { "name": "周报" } } } },
+        { "id": "req_gone", "wish": { "remove": ids[2] } },
+        { "id": "req_paused", "wish": { "pauseAll": true } },
+    ]);
+    std::fs::write(ledger(&world), serde_json::to_vec(&left).unwrap()).unwrap();
+    let folder = ledger(&world).parent().unwrap().to_owned();
+    let takes = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    takes(0o500);
+    let (host, mut rt) = reopen_on_automations(&world);
+    let _guard = ShutdownOnDrop(Some(host.clone()));
+    settled(&mut rt);
+    let stand = || {
+        let known = host.automation_snapshot().unwrap();
+        let of = |id| known.tasks.iter().find(|task| &task.id == id).map(|task| (task.name.clone(), task.enabled));
+        (of(&ids[0]).map(|(_, on)| on), of(&ids[1]).map(|(name, _)| name), of(&ids[2]).is_some(), known.paused)
+    };
+    let before = stand();
+    takes(0o700);
+    assert_eq!((before.0, before.2, before.3), (Some(true), true, false), "nothing of it could be written");
+    for _ in 0..2 {
+        pass(&world, &mut rt, 31_000);
+    }
+    let owed = written(&world).get("accepted").cloned();
+    assert_eq!((stand(), owed), ((Some(false), Some(String::from("周报")), false, true), None));
+}
+
+/// Whoever switches an automation off stops what waits of it for themselves, as whoever pauses all of them does.
+#[test]
+fn switching_one_off_ends_no_waiting_run_of_another_account() {
+    let world = World::new("cloud-off-for-one");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host.clone()));
+    for sentence in [DAILY, "每周一 10 点整理周报"] {
+        make(&mut rt, sentence, false);
+    }
+    let ids: Vec<_> = tasks(&host).into_iter().map(|task| task.id).collect();
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    for id in &ids {
+        press(&mut rt, &task_key(id));
+        press(&mut rt, "automation/run-now");
+        settled(&mut rt);
+    }
+    let waits = || runs_of(&host).iter().map(|run| run.phase.is_waiting()).collect::<Vec<_>>();
+    assert_eq!(waits(), [false, true], "{:?}", runs_of(&host));
+
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    press(&mut rt, &task_key(&ids[1]));
+    press(&mut rt, "automation/enabled");
+    settled(&mut rt);
+    let phase = written(&world)["runs"][1]["phase"].clone();
+    assert_eq!((tasks(&host)[1].enabled, waits()[1]), (false, true), "{phase}");
+}
+
+/// The cloud did it, and the application died before it heard so. What it is told again is what was asked for then, also
+/// when the computer is somewhere else by now.
+#[test]
+fn an_edit_is_told_again_as_it_was_asked_for() {
+    let world = World::new("cloud-edit-again");
+    world.clock.move_to_zone("Asia/Shanghai", 480);
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+    make(&mut rt, DAILY, true);
+    press(&mut rt, "automation/tab#2");
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/repeat");
+    press_only(&mut rt, "automation/repeat#1");
+    wait_cloud(&mut rt, &gate);
+    let as_it_died = std::fs::read(ledger(&world)).unwrap();
+    world.platform.state().schedules.gate = None;
+    gate.open();
+    settled(&mut rt);
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    std::fs::write(ledger(&world), as_it_died).unwrap();
+
+    world.clock.move_to_zone("America/New_York", -300);
+    let (host, mut rt) = reopen_on_automations(&world);
+    guard.0 = Some(host.clone());
+    settled(&mut rt);
+    pass(&world, &mut rt, 61_000);
+    let told: Vec<_> = {
+        let changes = world.platform.state().schedules.changes.clone();
+        changes.into_iter().filter(|(line, _)| line.starts_with("PATCH ")).map(|(_, body)| body).collect()
+    };
+    assert_eq!((told.len(), &told[0], &told[0]["tz"]), (2, &told[1], &json!("Asia/Shanghai")));
+    let there = kept(&world).remove(0);
+    assert_eq!((&there["cron"], &there["tz"]), (&json!("0 9 * * 1-5"), &json!("Asia/Shanghai")));
+    assert_eq!(
+        (tasks(&host)[0].schedule.clone(), written(&world).get("accepted")),
+        (ScheduleSpec::cron("0 9 * * 1-5").unwrap(), None,)
+    );
+}
+
 /// The platform only drops a job that ended, days after that. Whether it was done nobody can say then, so it is not told
 /// as one that failed.
 #[test]

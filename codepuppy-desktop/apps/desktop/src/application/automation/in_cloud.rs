@@ -43,7 +43,7 @@ fn place_of(kept: &KeptSchedule, owner: &CloudOwner) -> CloudPlace {
 }
 
 fn schedule_form(spec: &CloudScheduleSpec) -> ScheduleForm {
-    ScheduleForm::for_task(&spec.name, spec.cron.clone(), &spec.prompt)
+    ScheduleForm::for_task(&spec.name, spec.cron.clone(), &spec.prompt, spec.zone.clone())
 }
 
 fn orphan_remaining(progress: OrphanProgress) -> OrphanRemaining {
@@ -205,10 +205,9 @@ fn execute_open_wish(desk: &CloudDesk, wish: OpenCloudWish) -> Said<(CloudWishAn
             };
             Ok((CloudWishAnswer::Created { attempt, account: owner.account, id, purpose, reply }, err))
         }
-        OpenCloudWishAction::ChangeSchedule { id, schedule, spec, edit } => {
+        OpenCloudWishAction::ChangeSchedule { change, id, schedule, spec, edit } => {
             let form = schedule_form(&spec);
-            let kept =
-                desk.run(|jobs, plan, ctx| jobs.change_schedule(&schedule, &form, spec.timed_anew, plan, ctx))?;
+            let kept = desk.run(|jobs, plan, ctx| jobs.change_schedule(&schedule, &form, &change, plan, ctx))?;
             Ok((CloudWishAnswer::Changed { id, edit, place: Box::new(place_of(&kept, &owner)) }, None))
         }
         OpenCloudWishAction::TurnSchedule { id, schedule, on, enabled } => {

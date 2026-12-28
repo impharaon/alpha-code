@@ -1211,10 +1211,10 @@ fn a_change_is_owed_to_its_account_until_it_took_effect() {
     // Under another account it waits, over a restart as well, and holds nothing of that one up.
     harness.engine.set_account(Some(b.clone()));
     let mut service = AutomationService::load(&harness.storage).unwrap();
-    assert_eq!(queue.take_next(&service, Some(&b), first), None);
+    assert_eq!(queue.take_next(&service, Some(&b), first, harness.clock.monotonic()), None);
     let there = CloudWish::Turn { id: here.id.clone(), enabled: false };
     let of_b = accepts(&mut service, &mut queue, there, &b, Some("off"), &harness);
-    assert_eq!(queue.take_next(&service, Some(&b), first), Some(of_b.clone()));
+    assert_eq!(queue.take_next(&service, Some(&b), first, harness.clock.monotonic()), Some(of_b.clone()));
     assert_eq!(service.begin_change(&of_b, None, true, &harness.ctx()), Ok(BeginCloudWish::default()));
     assert_eq!((queue.end(&of_b), service.task(&here.id).unwrap().enabled), (Some("off"), false));
 
@@ -1222,12 +1222,16 @@ fn a_change_is_owed_to_its_account_until_it_took_effect() {
     harness.engine.set_account(Some(a.clone()));
     let nobody = ChangeHeard { is_current: true, ..ChangeHeard::default() };
     for _ in 0..2 {
-        assert_eq!(queue.take_next(&service, Some(&a), second), Some(owed.clone()));
+        assert_eq!(queue.take_next(&service, Some(&a), second, harness.clock.monotonic()), Some(owed.clone()));
         let begun = service.begin_change(&owed, Some(owner()), false, &harness.ctx()).unwrap();
         assert!(matches!(begun, BeginCloudWish::Open(_)), "{begun:?}");
         assert!(service.settle_change(&owed, None, nobody, &harness.ctx()).0.is_ok());
         assert_eq!((queue.rest(&owed, |_| false), service.is_owed(&owed)), (None, true));
-        assert_eq!(queue.take_next(&service, Some(&a), second), None, "not again before something is different");
+        assert_eq!(
+            queue.take_next(&service, Some(&a), second, harness.clock.monotonic()),
+            None,
+            "not again before something is different"
+        );
         queue.try_again();
     }
 
@@ -1306,7 +1310,9 @@ fn changes_of_one_automation_go_one_after_the_other_and_the_last_word_counts() {
     let off = takes(&mut service, turn(&one, false), "off");
     let elsewhere = takes(&mut service, turn(&other, false), "elsewhere");
     let pause = takes(&mut service, CloudWish::PauseAll(true), "pause");
-    let next = |queue: &mut ChangeQueue<_>, service: &AutomationService| queue.take_next(service, Some(&a), epoch);
+    let next = |queue: &mut ChangeQueue<_>, service: &AutomationService| {
+        queue.take_next(service, Some(&a), epoch, harness.clock.monotonic())
+    };
     assert_eq!(
         [next(&mut queue, &service), next(&mut queue, &service)],
         [Some(named.clone()), Some(elsewhere.clone())]
@@ -1315,7 +1321,7 @@ fn changes_of_one_automation_go_one_after_the_other_and_the_last_word_counts() {
 
     // Switched on again before that had its turn: only the last word is carried out, and nobody waits for the first.
     let on = accepts(&mut service, &mut queue, turn(&one, true), &a, Some("on"), &harness);
-    assert_eq!(queue.take_replaced(&service), ["off"]);
+    assert_eq!(queue.take_quiet(&service), ["off"]);
     assert!(!service.is_owed(&off));
     for id in [&named, &elsewhere] {
         service.begin_change(id, Some(owner()), true, &harness.ctx()).unwrap();
@@ -1351,4 +1357,175 @@ fn a_switch_off_ends_no_run_that_was_started_after_it() {
     service.settle_change(&owed, Some(turned), heard, &harness.ctx()).0.unwrap();
     let phases: Vec<_> = service.history(&id).into_iter().map(|run| run.phase.clone()).collect();
     assert_eq!((service.task(&id).unwrap().enabled, phases), (false, vec![RunPhase::Queued]));
+}
+
+/// Whichever way the cloud of one account was asked for it, and whichever way somebody else wants it: it has one place
+/// it is started from at any time, and none before it is known what that cloud has.
+#[test]
+fn an_automation_one_cloud_may_have_is_started_by_nobody_else() {
+    use crate::StartedBy;
+    use crate::runner::{CloudCreateReply, OpenCloudWishAction, TaskOptions};
+
+    let (a, b, id) = (account("acct_a"), account("acct_b"), automation("auto_1"));
+    let of_b = CloudOwner { account: b.clone(), name: String::from("b@example.test") };
+    let is_told = ChangeHeard { is_current: true, is_told: true, is_refused: false };
+    for (is_there, gone) in [(true, false), (true, true), (false, false)] {
+        let on = CloudWish::Turn { id: id.clone(), enabled: true };
+        let moves = |to| CloudWish::Save { id: id.clone(), change: TaskSettingChange::InCloud(to) };
+        let harness = Harness::at(START);
+        let task = hourly_in_the_cloud(&harness).task(&id).unwrap().clone();
+        let make = |in_cloud| {
+            let (task, options) = (Box::new(task.clone()), TaskOptions::default());
+            CloudWish::Make { task, project: None, options, in_cloud }
+        };
+        let (asks, comes_here) = match (is_there, gone) {
+            (false, _) => (vec![make(true)], make(false)),
+            (true, false) => (vec![moves(true)], moves(false)),
+            (true, true) => (vec![moves(true), on.clone()], moves(false)),
+        };
+        for (first, second) in asks.iter().flat_map(|first| asks.iter().map(move |second| (first, second))) {
+            let harness = Harness::at(START);
+            harness.engine.set_account(Some(a.clone()));
+            let mut service = hourly_in_the_cloud(&harness);
+            if !is_there {
+                service.delete_task(&id, &harness.ctx()).unwrap();
+            } else if gone {
+                assert!(service.cloud_has(&a, &[], &harness.ctx()));
+            } else {
+                service.move_task(&id, None, &harness.ctx()).unwrap();
+            }
+            let case = format!("{first:?}, then {second:?}");
+
+            // The cloud of A was asked, and nobody heard.
+            let asked = service.accept_change(first.clone(), Some(a.clone()), &harness.ctx()).unwrap();
+            let begun = service.begin_change(&asked, Some(owner()), true, &harness.ctx()).unwrap();
+            let BeginCloudWish::Open(open) = begun else { panic!("{case}: {begun:?}") };
+            let OpenCloudWishAction::CreateSchedule { attempt, purpose, .. } = open.action else { panic!("{case}") };
+            let (account, reply) = (a.clone(), CloudCreateReply::Unclear);
+            let unheard =
+                CloudWishAnswer::Created { attempt: attempt.clone(), account, id: id.clone(), purpose, reply };
+            service.settle_change(&asked, Some(unheard), is_told, &harness.ctx()).0.unwrap();
+            assert_eq!(
+                (service.started_by(&id), service.is_owed(&asked)),
+                (StartedBy::MaybeCloudOf(&a), false),
+                "{case}"
+            );
+
+            // B wants it in its own: that is kept, over a restart and while A is back as well, and nobody hears a refusal.
+            harness.engine.set_account(Some(b.clone()));
+            let mut queue = ChangeQueue::default();
+            let wanted = accepts(&mut service, &mut queue, second.clone(), &b, Some("mine"), &harness);
+            let begun = service.begin_change(&wanted, Some(of_b.clone()), true, &harness.ctx());
+            assert_eq!((begun, service.is_owed(&wanted)), (Ok(BeginCloudWish::default()), true), "{case}");
+            let mut service = AutomationService::load(&harness.storage).unwrap();
+            let next = |queue: &mut ChangeQueue<_>, service: &AutomationService, of: &AccountId, epoch| {
+                queue.take_next(service, Some(of), AccountEpoch::new(epoch), harness.clock.monotonic())
+            };
+            assert_eq!((next(&mut queue, &service, &b, 1), next(&mut queue, &service, &a, 2)), (None, None), "{case}");
+            assert_eq!(
+                (queue.take_quiet(&service), service.pending_cloud_schedules().len()),
+                (vec!["mine"], 1),
+                "{case}"
+            );
+
+            // Neither does this computer start it when it is to be here, but for whoever starts it by hand.
+            let stored = harness.storage.get().unwrap();
+            let mut here = AutomationService::load(&harness.storage).unwrap();
+            let home = here.accept_change(comes_here.clone(), Some(b.clone()), &harness.ctx()).unwrap();
+            here.begin_change(&home, Some(of_b.clone()), true, &harness.ctx()).unwrap();
+            let mut left = ChangeQueue::default();
+            while let Some(on) = next(&mut left, &here, &b, 1) {
+                assert_eq!(
+                    here.begin_change(&on, None, false, &harness.ctx()),
+                    Ok(BeginCloudWish::default()),
+                    "{case}"
+                );
+                left.end(&on);
+            }
+            assert!(here.cloud_place(&id).is_none() && here.is_moving_to_cloud(&id), "{case}");
+            harness.clock.advance_millis(2 * HOUR);
+            assert_eq!(here.due_at(&harness.clock, &service_zone()), DueWork::Nothing, "{case}");
+            assert!(here.tick(&harness.ctx()).unwrap().started.is_empty(), "{case}");
+            here.run_now(&id, &harness.ctx()).unwrap();
+
+            // It is known: what that cloud may have started is not started here, and B's has its turn.
+            here.apply_orphan_outcome(&attempt, None, &harness.ctx()).unwrap();
+            let unknown = here.cloud_passes(&id).iter().filter(|pass| pass.reason == "unknown").count();
+            assert_eq!((here.started_by(&id), unknown), (StartedBy::ThisComputer, 2), "{case}");
+            assert_ne!(here.due_at(&harness.clock, &service_zone()), DueWork::Start, "{case}");
+            assert!(here.tick(&harness.ctx()).unwrap().started.is_empty(), "{case}");
+
+            harness.storage.put(&stored);
+            service.apply_orphan_outcome(&attempt, None, &harness.ctx()).unwrap();
+            assert_eq!(next(&mut queue, &service, &a, 3), None, "{case}");
+            assert_eq!(next(&mut queue, &service, &b, 4), Some(wanted.clone()), "{case}");
+            let begun = service.begin_change(&wanted, Some(of_b.clone()), false, &harness.ctx()).unwrap();
+            assert!(matches!(begun, BeginCloudWish::Open(_)), "{case}: {begun:?}");
+            assert_eq!(service.started_by(&id), StartedBy::MaybeCloudOf(&b), "{case}");
+        }
+    }
+}
+
+/// The disk took the wish and then nothing for a while. No time that comes meanwhile is one of how it was before.
+#[test]
+fn what_was_changed_here_and_not_done_yet_holds_the_automation() {
+    use crate::StartedBy;
+
+    let id = automation("auto_1");
+    let off = CloudWish::Turn { id: id.clone(), enabled: false };
+    let prompt = CloudWish::Save { id: id.clone(), change: TaskSettingChange::Prompt(String::from("别的")) };
+    for (wish, of) in [(off.clone(), None), (off, Some("acct_a")), (prompt, None), (CloudWish::PauseAll(true), None)] {
+        let harness = Harness::at(START);
+        let mut service = hourly_in_the_cloud(&harness);
+        service.move_task(&id, None, &harness.ctx()).unwrap();
+        let account = of.map(account);
+        harness.engine.set_account(account.clone());
+        let owed = service.accept_change(wish.clone(), account.clone(), &harness.ctx()).unwrap();
+        let mut queue = ChangeQueue::<()>::default();
+        let mut next = |service: &AutomationService, after| {
+            harness.clock.advance_millis(after);
+            queue.take_next(service, account.as_ref(), AccountEpoch::new(1), harness.clock.monotonic()).inspect(|id| {
+                queue.rest(id, |()| false);
+            })
+        };
+        assert_eq!(next(&service, 0), Some(owed.clone()), "{wish:?}");
+        harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+        assert!(service.begin_change(&owed, None, false, &harness.ctx()).is_err());
+        assert_eq!((service.is_owed(&owed), service.started_by(&id)), (true, StartedBy::NobodyYet), "{wish:?}");
+
+        harness.clock.advance_millis(HOUR);
+        assert_eq!(service.due_at(&harness.clock, &service_zone()), DueWork::Nothing, "{wish:?}");
+        assert!(service.tick(&harness.ctx()).unwrap().started.is_empty(), "{wish:?}");
+        assert_eq!(service.history(&id).len(), 0, "{wish:?}");
+
+        // It is tried again without a cloud, and not all the time.
+        assert_eq!(
+            [next(&service, 0), next(&service, 4_000), next(&service, 1_000)],
+            [Some(owed.clone()), None, Some(owed.clone())]
+        );
+        service.begin_change(&owed, None, false, &harness.ctx()).unwrap();
+        assert_eq!((service.is_owed(&owed), service.started_by(&id)), (false, StartedBy::ThisComputer), "{wish:?}");
+        let is_off = !service.task(&id).unwrap().enabled || service.paused();
+        let started = service.tick(&harness.ctx()).unwrap().started.len();
+        assert_eq!(started, usize::from(!is_off), "{wish:?}");
+    }
+}
+
+/// Two accounts want an automation in their cloud, and neither has it: the last word counts for both.
+#[test]
+fn of_two_clouds_the_one_that_was_wanted_last_gets_it() {
+    let harness = Harness::at(START);
+    let (a, b, id) = (account("acct_a"), account("acct_b"), automation("auto_1"));
+    let mut service = hourly_in_the_cloud(&harness);
+    service.move_task(&id, None, &harness.ctx()).unwrap();
+    let moves = || CloudWish::Save { id: id.clone(), change: TaskSettingChange::InCloud(true) };
+    let first = service.accept_change(moves(), Some(a.clone()), &harness.ctx()).unwrap();
+    harness.engine.set_account(Some(a.clone()));
+    service.begin_change(&first, Some(owner()), false, &harness.ctx()).unwrap();
+    assert!(service.is_owed(&first), "nobody was told anything, so it is tried again");
+
+    let last = service.accept_change(moves(), Some(b.clone()), &harness.ctx()).unwrap();
+    assert_eq!((service.is_owed(&first), service.is_owed(&last)), (false, true));
+    let looked = service.cloud_ledger_record(owner(), harness.clock.now_utc(), Default::default()).unwrap();
+    assert_eq!(looked.orphans.len(), 1, "what its cloud may have goes");
 }

@@ -290,6 +290,7 @@ fn a_run_was_accepted_when_an_engine_said_so() {
 
 fn pause_wanted(account: &AccountId, paused: bool) -> AcceptedChange {
     AcceptedChange {
+        zone: None,
         id: RequestId::new("request_pause").unwrap(),
         account: Some(account.clone()),
         wish: CloudWish::PauseAll(paused),
@@ -392,7 +393,7 @@ fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_
             project: None,
             schedule: None,
             jobs: Vec::new(),
-            moving_to_cloud: true,
+            is_undecided: true,
         }],
         ..AutomationsDocument::default()
     };

@@ -41,6 +41,21 @@ pub trait ClockPort: Send + Sync {
     fn local_zone_name(&self) -> Option<String> {
         None
     }
+
+    /// The zone that clock is in as another computer takes it: by its IANA name, or else as far ahead of UTC as it is
+    /// now.
+    fn local_zone(&self) -> String {
+        self.local_zone_name().unwrap_or_else(|| {
+            let minutes = self.local_offset_seconds(self.now_utc()) / 60;
+            match (minutes / 60, minutes % 60) {
+                // Those names count to the west.
+                (hours, 0) => format!("Etc/GMT{:+}", -hours),
+                (hours, rest) => {
+                    format!("{}{:02}:{:02}", if minutes < 0 { '-' } else { '+' }, hours.abs(), rest.abs())
+                }
+            }
+        })
+    }
 }
 
 /// Mints identifiers in the formats the owning systems require.
@@ -234,6 +249,20 @@ mod tests {
         clock.advance_millis(250);
         assert_eq!(clock.now_utc(), UtcTimestamp::from_epoch_millis(1_250));
         assert_eq!(clock.monotonic().saturating_elapsed_since(start), 250_000_000);
+    }
+
+    /// Nine o'clock is nine on the wall of whoever chose it, also where the system does not name the zone.
+    #[test]
+    fn the_zone_of_the_wall_has_a_name_everywhere() {
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_000));
+        for (minutes, zone) in
+            [(480, "Etc/GMT-8"), (-300, "Etc/GMT+5"), (0, "Etc/GMT+0"), (330, "+05:30"), (-210, "-03:30")]
+        {
+            clock.move_to_offset(minutes);
+            assert_eq!(clock.local_zone(), zone);
+        }
+        clock.move_to_zone("America/New_York", -300);
+        assert_eq!(clock.local_zone(), "America/New_York");
     }
 
     #[test]

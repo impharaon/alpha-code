@@ -676,10 +676,11 @@ impl AutomationHost {
     pub fn run_now(
         &mut self,
         id: &AutomationId,
+        by: Option<&AccountId>,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<BeginOutcome, AutomationError> {
-        let begun = self.by_hand(ids, clock, |service, ctx| service.run_now(id, ctx));
+        let begun = self.by_hand(ids, clock, |service, ctx| service.run_now_for(id, by, ctx));
         self.close_ended(ids, clock);
         begun
     }

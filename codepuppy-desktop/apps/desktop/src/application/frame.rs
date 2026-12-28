@@ -91,7 +91,9 @@ impl HostCore {
         if let Some(open) = &state.page_composing {
             nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
         }
-        Some(Places { nodes, workspace, page, sidebar, problems, broken, account_epoch: account.epoch })
+        let (account_epoch, reading) = (account.epoch, account.reading);
+        let account = reading.and_then(|reading| reading.snapshot.account);
+        Some(Places { nodes, workspace, page, sidebar, problems, broken, account_epoch, account })
     }
 
     /// What the title bar of `window` says, whose state is `state`.
@@ -140,6 +142,7 @@ struct Places {
     /// The places whose page failed.
     broken: Vec<Place>,
     account_epoch: AccountEpoch,
+    account: Option<AccountId>,
 }
 
 impl DesktopHost {
@@ -247,6 +250,7 @@ impl DesktopHost {
             settings: settings.ui.clone(),
             document: settings.state,
             account_epoch,
+            account: places.account,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,
             places: places.nodes.clone(),

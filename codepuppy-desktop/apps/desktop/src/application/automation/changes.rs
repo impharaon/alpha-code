@@ -44,7 +44,7 @@ impl Own<'_, AutomationScope> {
 impl HostCore {
     /// Has `wish` written down, for its turn. `press` of `window` waits until it is done.
     pub(super) fn in_turn(&mut self, window: WindowId, press: Press, wish: CloudWish) -> Result<(), HostError> {
-        let account = self.account.signed_in();
+        let account = self.pressed_by(window);
         let waiting = (window, press.clone(), wish.target().cloned());
         let accepted: Arc<Mutex<Option<RequestId>>> = Arc::default();
         let id = Arc::clone(&accepted);
@@ -76,14 +76,14 @@ impl HostCore {
         if self.may_begin().is_err() {
             return;
         }
-        let (account, epoch) = (self.account.signed_in(), self.account.epoch());
+        let (account, epoch, now) = (self.account.signed_in(), self.account.epoch(), self.kernel.clock.monotonic());
         loop {
             let AutomationScope { view, changes, .. } = &mut self.automation;
             let Some(service) = view.service() else { return };
-            let Some(id) = changes.take_next(service, account.as_ref(), epoch) else {
-                let replaced = changes.take_replaced(service);
+            let Some(id) = changes.take_next(service, account.as_ref(), epoch, now) else {
+                let quiet = changes.take_quiet(service);
                 let mut own = self.own::<AutomationScope>();
-                replaced.into_iter().for_each(|waiting| drop(own.press_ended(waiting, Ok(()))));
+                quiet.into_iter().for_each(|waiting| drop(own.press_ended(waiting, Ok(()))));
                 return;
             };
             // A lane that is full takes it once one of its jobs has ended.

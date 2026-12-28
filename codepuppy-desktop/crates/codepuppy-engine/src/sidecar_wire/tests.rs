@@ -9,6 +9,7 @@ use crate::multiplexer::{MultiplexerLimits, MuxEvent};
 mod connectors;
 mod documents;
 mod execution;
+mod hub;
 mod packages;
 
 const G1: EngineGeneration = EngineGeneration::new(1);
@@ -726,30 +727,6 @@ fn a_status_request_is_narrowed_by_its_own_filter_and_not_by_the_name_of_its_mes
         };
         assert_eq!(asked(filter), SidecarInbound::HubStatus(request), "{filter:?}");
     }
-}
-
-#[test]
-fn an_install_subject_request_with_an_unmodelled_connector_declaration_is_refused_not_dropped() {
-    let request = inbound(
-        1,
-        5,
-        "codepuppy.hub.install-subject.request",
-        json!({ "type": "codepuppy.hub.install-subject.request", "id": 5, "ref": "catalog:pdf", "scope": "this-project",
-            "directory": "/w", "connector": { "loopbackPorts": [8080] } }),
-    );
-    assert_eq!(
-        decode_inbound(&request).unwrap_err(),
-        WireError::Unsupported("an install-subject connector declaration")
-    );
-    let plain = inbound(
-        1,
-        6,
-        "codepuppy.hub.install-subject.request",
-        json!({ "id": 6, "ref": { "kind": "created", "draft": { "searchId": "s", "name": "n", "description": "d",
-            "files": [{ "path": "a.md", "text": "x" }] } } }),
-    );
-    let SidecarInbound::HubInstallSubject(subject) = decode_inbound(&plain).unwrap().message else { panic!() };
-    assert!(matches!(subject.subject, InstallSubjectRef::Created(_)));
 }
 
 #[test]

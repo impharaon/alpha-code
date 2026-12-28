@@ -6,10 +6,15 @@
 //! over the composer and never traps focus (#1478): the chat, the tabs and the composer stay usable.
 #![forbid(unsafe_code)]
 
+mod attachments;
 mod comments;
 mod composer;
 mod elicitation;
+mod ending;
+mod failure;
+mod files;
 mod helpers;
+mod installs;
 mod models;
 mod record;
 mod steps;
@@ -19,19 +24,23 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
+    CanonicalDirectory, InboxItemId, InstallScope, MessageId, PackageId, PartId, PreviewResourceRef,
+    RiskClassification, SessionId,
 };
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
+use codepuppy_contracts::session::{
+    CommentId, Excerpt, FailureCause, PlannedTask, PromptDelivery, SentComment, StepResult,
+};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Text, markdown_block, markdown_link,
+    OfferLook, Picture, PictureRoute, TaskList, Text, markdown_block, markdown_link,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
 
+pub use attachments::{AttachmentChipView, ChipStatus, FileNote, LARGE_PICTURE, LargePictureView, PictureView};
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SOURCE, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT,
@@ -39,9 +48,10 @@ pub use elicitation::{
     elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
 pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
+pub use installs::{InstallHelp, InstallView};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
-    ProviderView,
+    ProviderView, PurseView,
 };
 pub use record::tools;
 pub use turns::{item_key, turn_key};
@@ -63,10 +73,17 @@ const LATEST_COMMAND: &str = "conversation.latest";
 /// What a press in a chat is about. Its index is the [`mark`] of the part, with a number behind it.
 const EDIT: &str = "conversation/edit";
 const STEPS: &str = "conversation/steps";
+/// The views of connectors a step opens, and the tasks it has: each with its number there.
+const VIEWS: &str = "conversation/views";
+const CONNECTOR_TASKS: &str = "conversation/connector-tasks";
 const LINKS: &str = "conversation/links";
 /// The blocks of an answer that open by themselves.
 const FIGURES: &str = "conversation/figures";
 const FILES: &str = "conversation/files";
+/// What a step made or began.
+const OPENS: &str = "conversation/opens";
+/// The buttons on the card of an extension.
+const INSTALLS: &str = "conversation/installs";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
 /// The card of the approval that waits.
@@ -95,6 +112,11 @@ pub const REJECTED: &str = "conversation/rejected";
 pub const STOP: &str = "conversation/stop";
 /// Says that the last turn was cut off.
 pub const CUT_OFF: &str = "conversation/cut-off";
+/// The tasks the assistant plans to do.
+pub const TASKS: &str = "conversation/tasks";
+/// The last turn is to go on, and the composer is to be written in.
+const GO_ON_COMMAND: &str = "conversation.turn.go-on";
+const WRITE_COMMAND: &str = "conversation.turn.write";
 /// Says that the engine did not come back, with [`READ_AGAIN`] beside it.
 pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 /// Says that the chat goes on from before one of its messages.
@@ -179,6 +201,8 @@ pub enum SubmissionState {
     /// The engine definitely refused the last send and nothing was sent. The page says so and the
     /// user may edit the draft or send it again.
     Refused,
+    /// The same of a press that has the last turn go on, which nobody wrote. It can be pressed again.
+    TurnStays,
 }
 
 /// Whether the session runs a turn.
@@ -267,6 +291,54 @@ pub struct SubagentModelView {
     pub instead_of: Option<String>,
 }
 
+/// A call of a connector, with what opens the view the connector has for its result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorCallView {
+    /// What the engine calls it.
+    pub call: String,
+    pub connector: String,
+    pub tool: String,
+    /// The icon the connector gives the tool.
+    pub icon: Option<Picture>,
+    pub view: Option<PreviewResourceRef>,
+}
+
+/// How a task of a connector stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStateView {
+    Working,
+    NeedsInput,
+    Reconnecting,
+    NeedsSignIn,
+    /// The user ended it, and the connector did not say yet that it is over.
+    Cancelling,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStateView {
+    const fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// What a call of a connector goes on with in the background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskView {
+    pub id: String,
+    /// The tool whose call it goes on after.
+    pub tool: String,
+    pub state: TaskStateView,
+    /// How much of a hundred is done, where the connector says so.
+    pub percent: Option<u8>,
+    /// What the connector says of it.
+    pub detail: Option<String>,
+    pub result: Option<String>,
+    /// What it made, by name.
+    pub made: Vec<String>,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -277,38 +349,28 @@ pub struct ToolCardView {
     pub summary: Option<String>,
     /// What the model says a command is for.
     pub purpose: Option<String>,
-    /// Why it failed.
-    pub error: Option<String>,
+    /// Why it failed, in the words of the tool, and as far as that is known in ours.
+    pub error: Option<Box<Excerpt<str>>>,
+    pub cause: Option<FailureCause>,
+    /// What it gave, for a tool whose step shows that.
+    pub result: Option<StepResult>,
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,
+    /// The chat of the subagent it sent out.
+    pub chat: Option<Box<SessionId>>,
+    /// What became of the extension it looked for or installed.
+    pub install: Option<Box<InstallView>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
     pub time: TimeView,
     /// Whether what belongs to it shows, for a tool the settings decide that of; any other folds by itself.
     pub expanded: Option<bool>,
-}
-
-/// What an attachment chip says about its file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChipStatus {
-    /// An ordinary file, nothing pending.
-    Plain,
-    Reading,
-    /// An audio or video transcript is being made (#233).
-    Transcribing,
-    TranscriptReady,
-    /// The transcript failed; the file is still sent as is.
-    TranscriptFailed,
-}
-
-/// One attached file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttachmentChipView {
-    pub url: String,
-    pub name: String,
-    pub status: ChipStatus,
+    /// The calls of connectors in it.
+    pub connector_calls: Vec<ConnectorCallView>,
+    /// The tasks these go on with.
+    pub tasks: Vec<TaskView>,
 }
 
 /// One row of a chat: a part of one of its messages.
@@ -349,17 +411,37 @@ pub enum TimelineItemView {
     },
     ToolCard(ToolCardView),
     Attachment(AttachmentChipView),
-    /// A produced file the user can reopen in the preview.
-    Artifact {
-        label: String,
-        preview: PreviewResourceRef,
-    },
     CompactionSummary {
         summary: String,
     },
-    TurnError {
-        message: String,
+    TurnError(TurnErrorView),
+    /// It was stopped before the answer was whole.
+    Stopped {
+        by_user: bool,
     },
+    /// Nothing the user said: the turn before goes on because it was pressed that it is to.
+    GoesOn,
+}
+
+/// What is known of a turn that failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnErrorView {
+    /// What whoever failed says of it, and what programs call it.
+    pub message: String,
+    pub code: String,
+    pub cause: Option<FailureCause>,
+    /// When there is more of the plan, on the clock of the user.
+    pub returns: Option<String>,
+    /// Whether the user has a key of their own for the model it was asked.
+    pub own_key: bool,
+}
+
+/// A request to the model that did not go through and is made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryView {
+    /// How often it is made with this time.
+    pub attempt: u32,
+    pub cause: Option<FailureCause>,
 }
 
 /// What the engine works as.
@@ -389,6 +471,25 @@ pub struct TurnView {
     pub kept: Option<u64>,
     /// Whether the last answer is whole.
     pub is_whole: bool,
+    /// The files it left.
+    pub files: Vec<TurnFileView>,
+}
+
+/// A file a turn made or changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFileView {
+    /// The way to it from the folder of the chat.
+    pub path: String,
+    pub name: String,
+    pub much: Option<FileMuch>,
+    pub opens: bool,
+}
+
+/// How large a file is, or how many of its lines came and went where it is not there any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileMuch {
+    Bytes(u64),
+    Lines { added: u32, removed: u32 },
 }
 
 /// Where the timeline is scrolled.
@@ -438,6 +539,8 @@ pub struct SendingView {
     pub attachments: Vec<AttachmentChipView>,
     /// Something comes before it.
     pub waits: bool,
+    /// The user did not write it but pressed that the last turn is to go on.
+    pub goes_on: bool,
 }
 
 /// The chat was taken back to one of its messages.
@@ -623,6 +726,9 @@ pub struct ViewProps {
     pub waits_for: Option<WaitsFor>,
     /// What keeps the answer that runs from going on.
     pub held_up_by: Option<Message>,
+    pub retries: Option<RetryView>,
+    /// The tasks the assistant plans to do and is not through with.
+    pub tasks: Vec<PlannedTask>,
     /// In the order they were sent.
     pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -639,6 +745,10 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// How the model that is chosen gets the pictures among them.
+    pub picture_route: PictureRoute,
+    /// The picture that is looked at large, of a message or over the text.
+    pub looks_at: Option<LargePictureView>,
     /// What goes along about lines of the changes.
     pub comments: Vec<CommentChipView>,
     /// The list over the composer; `None` while it is closed.
@@ -696,6 +806,8 @@ impl ViewProps {
             execution: ExecutionView::Idle,
             waits_for: None,
             held_up_by: None,
+            retries: None,
+            tasks: Vec::new(),
             sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
@@ -706,6 +818,8 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            picture_route: PictureRoute::Unsure,
+            looks_at: None,
             comments: Vec::new(),
             offers: None,
             context: None,
@@ -809,6 +923,8 @@ pub enum FeatureAction {
     Send,
     /// Send while a turn runs, explicitly queued or steering it.
     SendWith(PromptDelivery),
+    /// Have the last turn go on where it ended too early, whatever is in the composer.
+    GoOn,
     /// End the running answer, or take back the message that still waits.
     Stop,
     /// Check read-only whether the last send was accepted.
@@ -844,8 +960,16 @@ pub enum FeatureAction {
     ToggleInfo,
     ExportMarkdown,
     ExportJson,
-    /// Take the attachment with this URL off the draft.
+    /// Take the attachment with this address off the draft.
     RemoveAttachment(String),
+    /// Look at the picture of this file large ([`AttachmentChipView::id`]).
+    OpenPicture(String),
+    ClosePicture,
+    /// Ask the assistant to read this file of a message, with the file once more: the user sends that.
+    AskToRead {
+        message: MessageId,
+        part: PartId,
+    },
     /// Go to the line this one of [`ViewProps::comments`] is about.
     ShowComment(CommentId),
     RemoveComment(CommentId),
@@ -855,6 +979,8 @@ pub enum FeatureAction {
     SelectTier(PermissionTier),
     /// Open or fold the card of this tool call.
     ToggleToolCard(PartId),
+    /// End the task of this name a connector goes on with.
+    CancelTask(String),
     /// Go to a chat nothing was said in yet.
     NewChat,
     /// Open the list of past chats, or close it again.
@@ -883,7 +1009,7 @@ impl FeatureAction {
     /// one that was drawn.
     pub const fn depends_on(&self) -> &'static [DrawnFor] {
         match self {
-            Self::Send | Self::SendWith(_) | Self::SteerQueued(_) | Self::Compact => {
+            Self::Send | Self::SendWith(_) | Self::GoOn | Self::SteerQueued(_) | Self::Compact => {
                 &[DrawnFor::Account, DrawnFor::Chat]
             }
             Self::Page(action) => action.depends_on(),
@@ -898,6 +1024,8 @@ impl FeatureAction {
             | Self::ExportMarkdown
             | Self::ExportJson
             | Self::RemoveAttachment(_)
+            | Self::OpenPicture(_)
+            | Self::AskToRead { .. }
             | Self::RemoveComment(_)
             | Self::SelectTier(_) => &[DrawnFor::Chat],
             Self::ReconcileNow
@@ -905,11 +1033,13 @@ impl FeatureAction {
             | Self::OpenBlock { .. }
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
+            | Self::ClosePicture
             | Self::ToggleContext
             | Self::ToggleInfo
             | Self::ShowComment(_)
             | Self::ToggleTiers
             | Self::ToggleToolCard(_)
+            | Self::CancelTask(_)
             | Self::NewChat
             | Self::ToggleChats
             | Self::OpenChat(_)
@@ -936,7 +1066,15 @@ pub enum PageAction {
     /// Get the models that wait for that.
     SignIn,
     /// Get the models that wait for money.
-    OpenAccount,
+    /// Pay something in, on the page of the platform for that.
+    TopUp,
+    /// Go on beyond what the plan gives, which is allowed on the page of the account.
+    PayOver,
+    OpenSettings,
+    /// Ask again what the account has.
+    ReadAccount,
+    /// Ask again which models there are.
+    ReadLists,
     TogglePlan,
     /// Begin the next chat in this folder.
     OpenFolder(CanonicalDirectory),
@@ -944,7 +1082,19 @@ pub enum PageAction {
     ChooseFolder,
     /// Name files of the folder in the message.
     NameFiles,
+    /// Go on writing in the composer.
+    Write,
     OpenPlugins,
+    /// Show the page of this installed extension.
+    ShowPackage {
+        package: PackageId,
+        scope: InstallScope,
+    },
+    /// Do something about what keeps it from working.
+    SolvePackage {
+        package: PackageId,
+        scope: InstallScope,
+    },
     /// Read what was said in the chat again.
     ReadAgain,
     /// Take back every message that waits.
@@ -966,10 +1116,17 @@ impl PageAction {
             | Self::AddProvider
             | Self::EnterKey(_)
             | Self::SignIn
-            | Self::OpenAccount
+            | Self::TopUp
+            | Self::PayOver
+            | Self::OpenSettings
+            | Self::ReadAccount
+            | Self::ReadLists
             | Self::OpenFolder(_)
             | Self::ChooseFolder
             | Self::OpenPlugins
+            | Self::Write
+            | Self::ShowPackage { .. }
+            | Self::SolvePackage { .. }
             | Self::ReadAgain
             | Self::NameMissing
             | Self::OpenConfiguration => &[],
@@ -1081,7 +1238,8 @@ pub fn view(props: &ViewProps) -> Node {
     let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
     let goes_back = props.goes_back_later.then(|| DockLine::new(GOES_BACK, Message::ConversationGoesBackLater).into());
-    let asked = [approval, question, checkpoint, goes_back].into_iter().flatten();
+    let tasks = (!props.tasks.is_empty()).then(|| TaskList::new(TASKS, props.tasks.clone()).into());
+    let asked = [approval, question, tasks, checkpoint, goes_back].into_iter().flatten();
     let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
@@ -1111,10 +1269,17 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
         return Some(action);
     }
+    if let Some(action) = failure::intent_action(&props.timeline, intent) {
+        return Some(action);
+    }
     if let Some(action) = page_action(props, intent) {
         return Some(FeatureAction::Page(action));
     }
+    if let Some(action) = attachments::intent_action(props, intent) {
+        return Some(action);
+    }
     match intent {
+        UiIntent::Command(GO_ON_COMMAND) => ending::can_go_on(props).then_some(FeatureAction::GoOn),
         UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
         UiIntent::Command(CONTEXT_COMMAND) => props.context.as_ref().map(|_| FeatureAction::ToggleContext),
         UiIntent::Command(COMPACT_COMMAND) => {
@@ -1167,9 +1332,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let mut lines = props.offers.as_ref()?.groups.iter().flat_map(|group| &group.lines);
             lines.nth(index).filter(|line| line.enabled).map(|_| FeatureAction::PickOffer(index))
         }
-        UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
-            props.attachments.get(index).map(|file| FeatureAction::RemoveAttachment(file.url.clone()))
-        }
         UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {
             PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
@@ -1191,9 +1353,23 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
+        UiIntent::Choose { listbox: listbox @ (VIEWS | CONNECTOR_TASKS), index } => {
+            let (TimelineRowView { item: TimelineItemView::ToolCard(card), .. }, number) = props.pressed(index)? else {
+                return None;
+            };
+            if listbox == VIEWS {
+                return card.connector_calls.get(number)?.view.clone().map(FeatureAction::OpenPreview);
+            }
+            let task = card.tasks.get(number)?;
+            (!task.state.is_over() && task.state != TaskStateView::Cancelling)
+                .then(|| FeatureAction::CancelTask(task.id.clone()))
+        }
         UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
+                TimelineItemView::ToolCard(ToolCardView { result: Some(StepResult::Pages(pages)), .. }) => {
+                    return pages.all.get(number).map(|page| FeatureAction::OpenLink(page.url.clone()));
+                }
                 TimelineItemView::AssistantText { text, .. } => text,
                 TimelineItemView::CompactionSummary { summary } => summary,
                 _ => return None,
@@ -1203,10 +1379,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
-        UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
-            TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
+        UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
+            TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),
             _ => None,
         },
+        UiIntent::Choose { listbox: FILES, index } => {
+            let (row, number) = props.pressed(index)?;
+            files::pressed(props.turns.get(&row.message)?, number).map(FeatureAction::OpenLink)
+        }
         // Where the user scrolled is no action of the page (see `scroll_intent`).
         UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
@@ -1223,10 +1403,17 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         }
         UiIntent::Command(CHOOSE_FOLDER_COMMAND) => Some(PageAction::ChooseFolder),
         UiIntent::Command(NAME_FILES_COMMAND) => Some(PageAction::NameFiles),
+        UiIntent::Command(WRITE_COMMAND) => Some(PageAction::Write),
         UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
         UiIntent::Command(CONFIGURATION_COMMAND) => props.is_unconfigured.then_some(PageAction::OpenConfiguration),
+        UiIntent::Choose { listbox: INSTALLS, index } => match props.pressed(index)? {
+            (TimelineRowView { item: TimelineItemView::ToolCard(call), .. }, number) => {
+                call.install.as_ref()?.pressed(number)
+            }
+            _ => None,
+        },
         // A chat stays in its folder.
         UiIntent::Choose { listbox: FOLDERS, index } if props.is_first() => {
             props.folders.get(index).map(|entry| PageAction::OpenFolder(entry.folder.clone()))

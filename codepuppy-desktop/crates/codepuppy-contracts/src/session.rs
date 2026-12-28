@@ -11,12 +11,21 @@ use crate::primitives::{AmbiguousCause, MutationFailure};
 
 mod comments;
 mod elicitation;
+mod failure;
+mod installs;
+mod results;
 
 pub use comments::{ChangeSide, CommentId, CommentedLine, SentComment};
 pub use elicitation::{
     ElicitationAnswer, ElicitationCondition, ElicitationField, ElicitationFieldKind, ElicitationNumber,
     ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,
     ElicitationTextFormat, ElicitationTextRules, ElicitationValue, NonFiniteNumber,
+};
+pub use failure::{FailureCause, KeptIn, NetLayer};
+pub use installs::{InstallCall, InstallStage};
+pub use results::{
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, PlannedTask, StepFile,
+    StepResult, TaskState,
 };
 
 /// How a prompt joins the session queue. Ordinary sends are always `Queue`.
@@ -80,6 +89,8 @@ pub enum PromptPartSnapshotV1 {
     Call {
         kind: CallKind,
     },
+    /// The user pressed that the last turn is to go on. The text says so to the model, and nobody wrote it.
+    GoesOn,
 }
 
 /// What a message calls by the name after its `/`.

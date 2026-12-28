@@ -121,6 +121,7 @@ fn engine_echo(message_id: &MessageId) -> HistoryMessage {
                     mime: csv().mime,
                     url: csv().url,
                     filename: csv().filename,
+                    ..AttachmentPart::default()
                 }),
             },
         ],

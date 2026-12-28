@@ -38,7 +38,7 @@ use codepuppy_ui::host::{FileDialogKind, Runtime};
 use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, Locale, Message};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use production::{CountingEngine, Outside, after_the_warm_up, open_drawn, poll_until, press_send, sign_in};
-use support::{TempRoot, press_only};
+use support::{StepGate, TempRoot, press_only};
 
 /// Shows nothing and notes what it was to show.
 #[derive(Default)]
@@ -87,6 +87,24 @@ impl LogArchivePort for Faster {
         if let Some(place) = self.meanwhile.0.lock().unwrap().take() {
             fs::write(place, "theirs").unwrap();
         }
+        self.archive.export(folders, about, to)
+    }
+}
+
+/// An archive that is made once the test lets it.
+struct Held {
+    archive: Arc<dyn LogArchivePort>,
+    gate: Arc<StepGate>,
+}
+
+impl LogArchivePort for Held {
+    fn export(
+        &self,
+        folders: &[(&str, &Path)],
+        about: &BTreeMap<&str, String>,
+        to: &CopyPlace,
+    ) -> Result<ExportedLogs, SystemFailure> {
+        self.gate.pass();
         self.archive.export(folders, about, to)
     }
 }
@@ -322,7 +340,10 @@ fn the_engine_is_started_anew_when_the_user_says_so_also_while_it_works() {
 fn both_are_a_button_of_the_page_which_says_how_it_went() {
     const EXPORT: &str = "settings/logs-export";
     const RESTART: &str = "settings/engine-restart";
-    let desktop = Desktop::new("diagnosis-page");
+    let mut desktop = Desktop::new("diagnosis-page");
+    let exports = Arc::<StepGate>::default();
+    let logs = desktop.outside.system.logs.as_mut().unwrap();
+    logs.archive = Arc::new(Held { archive: logs.archive.clone(), gate: exports.clone() });
     let (host, window, mut rt) = desktop.open(Surface::Settings);
     let (other, mut there) = open_drawn(&host, Surface::Settings);
     after_the_warm_up(&host, &desktop.outside);
@@ -339,6 +360,7 @@ fn both_are_a_button_of_the_page_which_says_how_it_went() {
 
     let closed = desktop.root.path.join("opencode/data/opencode/log/closed.log");
     fs::create_dir_all(closed.parent().unwrap()).unwrap();
+    let mut asked = 0;
     let mut export = |to: &Path| {
         redraw(&mut rt);
         press_only(&mut rt, EXPORT);
@@ -347,6 +369,8 @@ fn both_are_a_button_of_the_page_which_says_how_it_went() {
         rt.resolve_file_dialog(Some(to.to_owned())).unwrap();
         redraw(&mut rt);
         assert!(row(window, EXPORT).1, "it waits");
+        asked += 1;
+        exports.release(asked);
         poll_until(&host, "the export", |host| host.logs_export() != LogsExport::Exporting);
     };
     let downloads = &desktop.outside.folder.path;
@@ -364,6 +388,7 @@ fn both_are_a_button_of_the_page_which_says_how_it_went() {
     assert_eq!(row(window, EXPORT), said(String::from("已存到「给客服」文件夹：logs.zip")));
     export(&downloads.join("gone/logs.zip"));
     assert_eq!(row(window, EXPORT), (Some(Message::LogsNotExported.into()), false));
+    assert_eq!(exports.overstayed(), 0, "each was held until its button was seen");
 
     let engine = &desktop.outside.engine;
     let starts = engine.hold_starts();

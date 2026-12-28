@@ -78,6 +78,7 @@ fn the_button_saves_the_table_with_its_rows_as_they_are_shown() {
     let export = format!("{key}:export");
     assert_eq!(element(&rt, &export).label.as_deref(), Some("导出 CSV"));
 
+    let catalog = I18nCatalog::new(Locale::ZhCn);
     let mut orders = Vec::new();
     for column in [None, Some(0), Some(0), Some(0), Some(1), Some(1)] {
         if let Some(column) = column {
@@ -85,7 +86,8 @@ fn the_button_saves_the_table_with_its_rows_as_they_are_shown() {
         }
         press_at(&mut rt, &export);
         let [UiIntent::Choose { listbox: TABLES, index }] = sent(&mut rt)[..] else { panic!("one press") };
-        let file = markdown_table(WORDS, index).expect("a file");
+        let (name, file) = markdown_table(WORDS, index, &catalog).expect("a file");
+        assert_eq!(name, "数据表.csv");
         assert_eq!(file.lines().next(), Some("\u{feff}名称,价格,开放,备注"));
         let names = |names: Vec<&str>| names.join(" ");
         let saved = file.split("\r\n").skip(1).map(|line| line.split(',').next().unwrap_or_default()).collect();
@@ -101,7 +103,7 @@ fn the_button_saves_the_table_with_its_rows_as_they_are_shown() {
     // A page that does not save has no such button. No other number stands for a table.
     let rt = window(nodes![Markdown::new(ANSWER, WORDS)]);
     assert!(shown_as(&rt, "button").iter().all(|button| button.label.as_deref() != Some("导出 CSV")));
-    assert_eq!([0, 1, 3, 9].map(|number| markdown_table(WORDS, number)), [const { None }; 4]);
+    assert_eq!([0, 1, 3, 9].map(|number| markdown_table(WORDS, number, &catalog)), [const { None }; 4]);
 }
 
 fn shown_as(rt: &Runtime<Window>, role: &str) -> Vec<ElementInfo> {

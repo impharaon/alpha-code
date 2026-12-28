@@ -1,8 +1,9 @@
 //! What stands in a chat besides the answers themselves: the questions, the line under an answer, how a turn
 //! ended when it did not end well, what a shortened history keeps, and the files that were made.
 
-use rune::{El, Icon, col, el, row};
+use rune::{El, Icon, TxHandler, col, el, row};
 
+use super::super::changes::counts;
 use super::super::code::copy_button;
 use super::super::draw::{Draw, around, dot, outlined, ringed};
 use super::super::layout::{TextSize, Weight};
@@ -45,7 +46,7 @@ pub struct QuestionBubble {
     pub edit: Option<(NodeKey, ChoiceLabel, UiIntent)>,
     /// What the comments are called together.
     pub comments: Option<ChoiceLabel>,
-    pub places: Places<2>,
+    pub places: Places<3>,
 }
 
 impl QuestionBubble {
@@ -92,6 +93,8 @@ impl QuestionBubble {
     places! {
         /// The files that went with it: [`super::AttachmentChip`]s in the look of a message.
         fn files => 0;
+        /// The pictures that went with it, before the other files: [`super::AttachedPicture`]s.
+        fn pictures => 2;
     }
 }
 
@@ -123,10 +126,12 @@ impl Part for QuestionBubble {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let files = self.places.at(0);
-        let files = (!files.is_empty()).then(|| {
-            let files = draw.nodes(files);
-            row().flex_wrap().justify_end().gap(6.0).max_w_frac(WIDEST).children(files)
+        let files = [2, 0].map(|at| {
+            let files = self.places.at(at);
+            (!files.is_empty()).then(|| {
+                let files = draw.nodes(files);
+                row().role(Role::List.aria()).flex_wrap().justify_end().gap(6.0).max_w_frac(WIDEST).children(files)
+            })
         });
         let bubble = (!self.text.is_empty()).then(|| {
             let style = draw.style(TextSize::Body, Weight::Regular);
@@ -169,7 +174,7 @@ impl Part for QuestionBubble {
             .items_end()
             .gap(6.0)
             .hover_group()
-            .children(files)
+            .children(files.into_iter().flatten())
             .children(comments)
             .children(bubble)
             .child(line)
@@ -295,13 +300,23 @@ pub struct TurnNotice {
     pub words: ChoiceLabel,
     pub detail: Option<ChoiceLabel>,
     pub code: Option<String>,
+    /// What only somebody who builds something looks for, behind a line of its own.
+    pub behind: Option<String>,
     /// The ways on: the key of each, its words and what it sends.
     pub ways: Vec<(NodeKey, ChoiceLabel, UiIntent)>,
 }
 
 impl TurnNotice {
     pub fn new(key: impl Into<NodeKey>, end: TurnEnd, words: impl Into<ChoiceLabel>) -> TurnNotice {
-        TurnNotice { key: key.into(), end, words: words.into(), detail: None, code: None, ways: Vec::new() }
+        TurnNotice {
+            key: key.into(),
+            end,
+            words: words.into(),
+            detail: None,
+            code: None,
+            behind: None,
+            ways: Vec::new(),
+        }
     }
 
     with! {
@@ -309,6 +324,8 @@ impl TurnNotice {
         fn detail(words: impl Into<OptionalLabel>) => detail = words.into().0;
         /// The name programs have for it.
         fn code(code: impl Into<String>) => code = Some(code.into());
+        /// What programs say of it, which a press shows.
+        fn behind(words: impl Into<String>) => behind = Some(words.into());
     }
 
     /// Something that helps.
@@ -325,16 +342,17 @@ impl TurnNotice {
 
     /// The ways on as words that can be pressed.
     fn links(&self, draw: &Draw<'_>, size: TextSize) -> Vec<El> {
-        let palette = draw.palette();
-        let ways = self.ways.iter().map(|(key, words, press)| {
-            let words = draw.say(words);
-            let link = row().key(&**key).role(Role::Button.aria()).label(words.clone()).focusable(true);
-            let link = link.radius(radius::XS).focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
-            let words = draw.line(words, size, Weight::Medium, palette.accent);
-            link.child(words).press_on_return().on_press(draw.press(*press))
-        });
-        ways.collect()
+        self.ways.iter().map(|(key, words, press)| way(draw, key, draw.say(words), size, draw.press(*press))).collect()
     }
+}
+
+/// Words that can be pressed.
+pub(super) fn way(draw: &Draw<'_>, key: &str, words: String, size: TextSize, press: TxHandler) -> El {
+    let palette = draw.palette();
+    let link = row().key(key).role(Role::Button.aria()).label(words.clone()).focusable(true);
+    let link = link.radius(radius::XS).focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+    let words = draw.line(words, size, Weight::Medium, palette.accent);
+    link.child(words).press_on_return().on_press(press)
 }
 
 impl Part for TurnNotice {
@@ -377,19 +395,35 @@ impl Part for TurnNotice {
                     let words = draw.say(words);
                     draw.words(words, TextSize::Small, Weight::Regular, palette.text_secondary).selectable(true).mt(2.0)
                 });
-                let code = self.code.as_ref().map(|code| {
+                let written = |code: &str| {
                     let style = draw.theme.typography.as_code(draw.style(TextSize::Micro, Weight::Regular));
-                    rune::text(code.clone())
-                        .font(style.lh(style.size * leading::NORMAL))
-                        .wrap()
-                        .selectable(true)
-                        .mt(4.0)
-                        .color(palette.text_muted.color())
+                    let code = rune::text(code.to_owned()).font(style.lh(style.size * leading::NORMAL)).wrap();
+                    code.selectable(true).mt(4.0).color(palette.text_muted.color())
+                };
+                let code = self.code.as_deref().map(written);
+                let behind = self.behind.as_deref().map(|words| {
+                    let key = format!("{}:behind", self.key);
+                    let is_open = draw.memory.is_unfolded(&key, false);
+                    let named = draw.word(Message::SettingsToolsDetails).to_owned();
+                    let line = row().key(&*key).role(Role::Button.aria()).label(named.clone()).focusable(true);
+                    let line = line.items_center().gap(4.0).radius(radius::XS).expanded(is_open);
+                    let line = line.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+                    let line = line.child(draw.line(named, TextSize::Micro, Weight::Regular, palette.text_muted));
+                    let line = line.child(arrow(is_open, 10.0, palette.text_muted)).press_on_return();
+                    let line = line.on_press(fold(draw, &key, !is_open));
+                    col().mt(6.0).child(row().child(line)).children(is_open.then(|| written(words)))
                 });
                 let ways = (!self.ways.is_empty()).then(|| {
                     row().flex_wrap().items_center().gap(12.0).mt(6.0).children(self.links(draw, TextSize::Small))
                 });
-                let inside = col().shrink().min_w(0.0).child(words).children(detail).children(code).children(ways);
+                let inside = col()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(words)
+                    .children(detail)
+                    .children(code)
+                    .children(ways)
+                    .children(behind);
                 let card = notice.max_w(ANSWER).items_start().gap(10.0).px(15.0).py(12.0).radius(radius::LG);
                 let card = card.fill(palette.danger.surface.color()).border(1.0, palette.danger.foreground.color());
                 card.child(sign(&WRONG, 13.0, palette.danger.foreground).mt(3.0)).child(inside)
@@ -500,24 +534,36 @@ impl Part for CompactionNote {
 static PRODUCED: Icon = stroked!(
     "produced-file",
     "1.7",
-    r#"<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>"#
+    r#"<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/>"#
 );
 
-/// A file that was made in a turn, under its answer. A press opens it beside the chat.
+/// The widest a file under an answer gets.
+const PRODUCED_WIDEST: f32 = 280.0;
+
+/// A file that was made or changed in a turn, under its answer. A press opens it beside the chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProducedFile {
     pub key: NodeKey,
     pub name: String,
+    /// What a press on it is called, where that is more than its name.
+    pub label: Option<String>,
+    /// How large it is, in words.
+    pub size: Option<String>,
+    /// How many lines came and went.
+    pub lines: Option<(u32, u32)>,
     pub press: Option<UiIntent>,
 }
 
 impl ProducedFile {
     pub fn new(key: impl Into<NodeKey>, name: impl Into<String>) -> ProducedFile {
-        ProducedFile { key: key.into(), name: name.into(), press: None }
+        ProducedFile { key: key.into(), name: name.into(), label: None, size: None, lines: None, press: None }
     }
 
     with! {
+        fn label(label: impl Into<String>) => label = Some(label.into());
+        fn size(size: impl Into<String>) => size = Some(size.into());
+        fn lines(lines: (u32, u32)) => lines = Some(lines);
         /// What a press sends. Without one the file only is named.
         fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
     }
@@ -542,16 +588,21 @@ impl Part for ProducedFile {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let (ink, weight) = match self.press {
-            Some(_) => (palette.accent, Weight::Medium),
-            None => (palette.text_secondary, Weight::Regular),
-        };
-        let file = row().key(&*self.key).max_w_full().items_center().gap(7.0).py(5.0).pr(10.0).pl(8.0);
-        let file = file.radius(radius::MD).label(self.name.clone());
-        let file = file.child(rune::icon(&PRODUCED, 14.0).color(ink.color()).shrink_by(0.0).a11y_hidden());
-        let file = file.child(draw.line(self.name.clone(), TextSize::Small, weight, ink));
+        let ink = if self.press.is_some() { palette.text_primary } else { palette.text_secondary };
+        let file = row().key(&*self.key).max_w(PRODUCED_WIDEST).h(36.0).items_center().gap(8.0).pr(10.0).pl(8.0);
+        let file = file.radius(radius::MD).border(1.0, palette.border.color()).fill(palette.panel_background.color());
+        let file = file.label(self.label.clone().unwrap_or_else(|| self.name.clone()));
+        let sign = rune::icon(&PRODUCED, 16.0).color(palette.text_muted.color());
+        let file = file.child(sign.shrink_by(0.0).a11y_hidden());
+        let file = file.child(draw.line(self.name.clone(), TextSize::Small, Weight::Regular, ink));
+        let size = self.size.as_ref().map(|size| {
+            let words = draw.label(size.clone(), TextSize::Caption, Weight::Regular, palette.text_muted);
+            words.nowrap().shrink_by(0.0).font_features([(*b"tnum", 1)])
+        });
+        let lines = self.lines.map(|(came, went)| counts(draw, TextSize::Caption, came, went));
+        let file = file.children(size).children(lines);
         let Some(press) = self.press else { return file.role("none") };
-        let file = file.role(Role::Button.aria()).focusable(true).hover_fill(palette.accent_subtle.color());
+        let file = file.role(Role::Button.aria()).focusable(true).hover_fill(palette.muted_background.color());
         step_ring(file, palette).press_on_return().on_press(draw.press(press))
     }
 }

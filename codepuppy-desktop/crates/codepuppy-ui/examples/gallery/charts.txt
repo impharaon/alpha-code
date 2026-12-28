@@ -1,0 +1,29 @@
+各来源的花费，先是柱状图。
+
+```chart
+{"type":"bar","title":"每月收支","unit":"元","labels":["一月","二月","三月","四月"],"series":[{"name":"收入","values":[12500,9800,15600,14200]},{"name":"支出","values":[8000,-2400,7600,9100]}]}
+```
+
+```chart
+{"type":"line","title":"响应时间","unit":"ms","labels":["周一","周二","周三","周四","周五"],"series":[{"name":"P50","values":[120,132,101,134,90]},{"name":"P95","values":[320,302,341,374,390]}]}
+```
+
+```chart
+{"type":"area","labels":["一季度","二季度","三季度"],"series":[{"name":"用量","values":[0.25,0.5,0.75]}]}
+```
+
+```chart
+{"type":"donut","title":"占用","unit":" GB","labels":["对话","图片","缓存","其他"],"series":[{"name":"占用","values":[12.4,30.2,8,2.5]}]}
+```
+
+```chart
+{"type":"donut","labels":["全部","没有"],"series":[{"name":"份额","values":[7,0]}]}
+```
+
+```callout warning 先备份
+改之前请**先**备份,做法见[说明](https://example.com)。
+```
+
+```chart
+{"type":"pie","labels":["甲"],"series":[]}
+```

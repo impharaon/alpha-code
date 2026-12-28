@@ -320,6 +320,41 @@ fn a_dialog_higher_than_the_window_scrolls() {
     assert!(element(&rt, "test/line0").rect[1] < line, "the wheel scrolls what is in it");
 }
 
+/// However high a picture or low the window is: all of it is seen, in its proportions, and never larger than it is.
+#[test]
+fn a_large_picture_is_seen_whole() {
+    let large = |size: (u32, u32)| {
+        let pixels = picture(size.0 / 10, size.1 / 10);
+        let large = PictureDialog::new("test/large", text("首页.png"), pixels, size);
+        nodes![large.caption("一行说明").close(("test/close", 0))]
+    };
+    let place = |rt: &Runtime<Window>| {
+        let shown = rt.elements().into_iter().find(|info| info.role == "img").expect("the picture");
+        assert_eq!(shown.label.as_deref(), Some("首页.png"));
+        shown.rect
+    };
+    let mut rt = window(large((3000, 1500)));
+    let panel = read(&rt, "test/large");
+    assert_eq!((panel.role(), panel.label()), (A11yRole::Dialog, Some("首页.png")));
+    assert_eq!(panel.description(), Some("一行说明"));
+    let [left, top, width, height] = place(&rt);
+    assert_eq!((width, height), (598.0, 299.0), "as wide as the panel lets it be");
+    let [across, down, wide, high] = element(&rt, "test/large").rect;
+    assert!(left > across && top > down && left + width < across + wide && top + height < down + high);
+
+    show(&mut rt, large((900, 4500)));
+    let [_, top, width, height] = place(&rt);
+    let [_, down, _, high] = element(&rt, "test/large").rect;
+    assert!((width * 5.0 - height).abs() < 1.0, "{width} by {height}");
+    assert!(height > WINDOW.1 * 0.7 && top + height < down + high && down + high <= WINDOW.1, "{height} from {top}");
+
+    show(&mut rt, large((60, 40)));
+    let [.., width, height] = place(&rt);
+    assert_eq!((width, height), (60.0, 40.0), "a small one is as large as it is");
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(sent(&mut rt), [choose("test/close", 0)]);
+}
+
 #[test]
 fn a_question_starts_at_the_safe_answer() {
     let question = || {

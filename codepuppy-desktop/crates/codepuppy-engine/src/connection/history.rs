@@ -15,7 +15,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryCheckpoint, HistoryExecution, HistoryMessage};
 use codepuppy_session::{ChatListing, Helper, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
-use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
+use codepuppy_workspace::{ChatWrites, GitChangeKind, TurnPatch, TurnPatches};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -615,7 +615,7 @@ pub(super) fn turn_changes(
 pub(super) fn tool_writes(
     connection: &EngineConnectionHandle,
     session: &SessionId,
-) -> Result<Vec<ToolWrite>, EngineReadError> {
+) -> Result<ChatWrites, EngineReadError> {
     let (mut writes, mut known) = (Vec::new(), BTreeSet::from([session.clone()]));
     let mut unread = VecDeque::from([session.clone()]);
     while let Some(session) = unread.pop_front() {
@@ -625,7 +625,7 @@ pub(super) fn tool_writes(
             unread.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
         }
     }
-    Ok(writes)
+    Ok(ChatWrites { writes, sessions: known })
 }
 
 pub(super) fn fetch_approvals(

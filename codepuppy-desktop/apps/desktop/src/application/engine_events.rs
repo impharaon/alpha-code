@@ -6,18 +6,22 @@
 //! What an approval is about is looked up first ([`super::look_ups`]). Then it goes to the desk on the
 //! decision lane, after the decisions queued before it.
 
-use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolAuthority, ToolOrigin};
+use codepuppy_contracts::entities::{
+    CanonicalToolId, ElicitationRequestId, EnginePurpose, McpAppViewId, ToolAuthority, ToolOrigin,
+};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
 use codepuppy_engine::{
     ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, SessionLine,
 };
+use codepuppy_extensions::chat_install::InstallCard;
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport, risk_from_metadata};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
+use codepuppy_preview::connector_view_of;
 use codepuppy_session::timeline::TimelineEvent;
 use codepuppy_session::{ChatListing, Command as SessionCommand, LiveEngine, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
@@ -164,6 +168,8 @@ pub(super) struct LookedUp {
     origin: Option<ApprovalOrigin>,
     /// Where what it installs goes.
     installs: Vec<Destination>,
+    /// The package of the catalog it installs.
+    package: Option<Box<InstallCard>>,
 }
 
 impl EngineNews {
@@ -665,6 +671,18 @@ impl HostCore {
         self.server.news.approvals.push_back(ApprovalNews::Settled(request, is_allowed));
     }
 
+    /// Nobody waits for what a view of a connector asked that is not open any more. The engine takes its question back and
+    /// does not say so.
+    pub(super) fn only_open_views_ask(&mut self, is_open: impl Fn(&McpAppViewId) -> bool) {
+        let settled = &self.server.news.settled;
+        let asked = self.approvals.view().asked_by_views();
+        let left = asked.filter(|(request, view)| !settled.contains(*request) && !is_open(view));
+        for request in left.map(|(request, _)| request.clone()).collect::<Vec<_>>() {
+            self.approval_over(request, None);
+        }
+        self.tell_desk();
+    }
+
     /// The folders of the chats the windows show.
     pub(super) fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
         self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()))
@@ -1066,8 +1084,9 @@ impl HostCore {
         self.chat_has_begun(&asked.session);
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
         let of = LookUpOf::origin_or(origin.as_ref(), &asked.session);
-        let unseen =
-            (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone(), installs: Vec::new() });
+        let unseen = LookedUp { target_identity: None, origin: origin.clone(), installs: Vec::new(), package: None };
+        let unseen = (Box::new(asked.clone()), unseen);
+        let packages = self.extensions.cards_of_installs(self.kernel.locale);
         let (engine, projects) = (self.server.engine.clone(), EngineProjects::new(self.server.engine.clone()));
         let (mut asked, protected) = (Box::new(asked), Arc::clone(self.approvals.protected()));
         let look_at = Arc::clone(self.approvals.look_at());
@@ -1078,6 +1097,7 @@ impl HostCore {
             // It seldom says where its shell starts: in the project the request came from.
             let cwd = asked.directory.as_ref().ok().or(origin.as_ref().map(|origin| &origin.directory));
             let installs = engine.zip(cwd).map(|(engine, cwd)| engine.destinations(&asked, cwd)).unwrap_or_default();
+            let package = packages(&asked, origin.as_ref()).map(Box::new);
             let protected = protected_for_user(protected());
             let opens = folders_to_write(&asked, |path| {
                 look_at(path).is_ok_and(|found| protected.opens_alone(found.canonical_dir.as_str(), found.is_there))
@@ -1095,7 +1115,8 @@ impl HostCore {
             }
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
-                effects.raise(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin, installs }));
+                let looked_up = LookedUp { target_identity, origin, installs, package };
+                effects.raise(EngineEffect::RequestLookedUp(asked, looked_up));
                 None
             })
         };
@@ -1113,7 +1134,7 @@ impl HostCore {
     /// The desk's part of taking `asked`; `None` for a request that is over, or that no window here can decide
     /// any more.
     fn ask_desk(&self, asked: &EngineApproval, looked_up: &LookedUp) -> Option<DeskWork> {
-        let LookedUp { target_identity, origin, installs } = looked_up.clone();
+        let LookedUp { target_identity, origin, installs, package } = looked_up.clone();
         if self.server.news.settled.contains(&asked.request) {
             return None;
         }
@@ -1124,6 +1145,7 @@ impl HostCore {
         let account = self.account.signed_in();
         let policy = self.approvals.policy().clone();
         let call = asked.source.as_ref().and_then(ApprovalSource::part);
+        let view = asked.viewed_call().and_then(|call| connector_view_of(&asked.session, call));
         let remember = remember_basis(asked);
         let declared_risk = risk_from_metadata(&asked.metadata);
         let card = card_of(self.conversation.snapshot(), asked);
@@ -1132,8 +1154,9 @@ impl HostCore {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.note(&request, |pending| {
                 (pending.origin, pending.remember) = (origin, Some(remember));
-                (pending.call, pending.whose) = (call, whose);
+                (pending.call, pending.view, pending.whose) = (call, view, whose);
                 (pending.installs, pending.declared_risk) = (installs, declared_risk);
+                pending.package = package;
             });
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
@@ -1390,7 +1413,7 @@ mod tests {
     use codepuppy_session::tool_display::{
         CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
     };
-    use codepuppy_session::{ListedChat, ListedProject};
+    use codepuppy_session::{ListedChat, ListedProject, QueuedProbe};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
@@ -1580,6 +1603,17 @@ mod tests {
             let has_it = self.0.holds.lock().unwrap().contains(message);
             if has_it { ReconcileOutcome::Accepted } else { ReconcileOutcome::StillUnknown }
         }
+
+        fn probe_queued(&self, _: &SessionId, message: &MessageId) -> QueuedProbe {
+            let is_it = |(_, asked): &(u64, EngineControl)| matches!(asked, EngineControl::CancelQueued { item, .. } if item.as_str() == message.as_str());
+            if self.0.holds.lock().unwrap().contains(message) {
+                QueuedProbe::StillQueued
+            } else if self.0.controls.lock().unwrap().iter().any(is_it) {
+                QueuedProbe::Absent
+            } else {
+                QueuedProbe::StillUnknown
+            }
+        }
     }
 
     impl EngineControlPort for Handle {
@@ -1590,6 +1624,9 @@ mod tests {
             if self.0.is_lost_with_it.load(Ordering::SeqCst) {
                 self.0.breaks();
                 return Err(ControlFailure::Unconfirmed);
+            }
+            if let EngineControl::CancelQueued { item, .. } = request {
+                self.0.holds.lock().unwrap().retain(|message| message.as_str() != item.as_str());
             }
             Ok(())
         }
@@ -3462,7 +3499,8 @@ mod tests {
 
     /// A message waits in the queue of an engine that ends as it is to let go of it, for a folder was taken back. The next
     /// one goes on with that queue. The message is on its way there as another account comes, so it is not handed over, and
-    /// an engine may have it all the same: whatever the user presses then, it is asked for and carried out once.
+    /// an engine may have it all the same: it is taken out of the queue, and whatever the user presses then, it is carried
+    /// out once.
     #[test]
     fn a_message_an_engine_may_have_is_carried_out_once_when_its_next_hand_over_does_not_begin() {
         use codepuppy_contracts::entities::InboxItemId;
@@ -3512,6 +3550,7 @@ mod tests {
             drop(is_busy);
             settle(&host);
             assert_eq!(host.draft(window), "and that", "{way}");
+            assert!(engine.holds.lock().unwrap().is_empty(), "{way}: it waits for nobody any more");
 
             if is_checked {
                 host.conversation_action(window, ConversationAction::ReconcileNow).unwrap();
@@ -3523,7 +3562,9 @@ mod tests {
             }
             let prompts = engine.prompts.lock().unwrap();
             let of_it = prompts.iter().filter(|sent| sent.text == "and that").map(|sent| &sent.message_id);
-            // An engine takes one id once.
+            // An engine takes one id once, and carries out none that was taken out of its queue.
+            let is_out = |sent: &&MessageId| sent.as_str() == id.as_str();
+            let of_it = of_it.filter(|sent| !is_out(sent));
             (way, of_it.collect::<BTreeSet<_>>().len(), host.draft(window))
         });
         assert_eq!(seen, ways.map(|(way, _)| (way, 1, String::new())));

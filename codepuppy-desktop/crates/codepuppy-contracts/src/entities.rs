@@ -494,6 +494,26 @@ pub enum PreviewResourceRef {
     },
 }
 
+/// One call of a tool of a connector in a chat: the step itself, or one of those the script of a step made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorCallRef {
+    /// What the engine calls this very call. What goes on after it is told by that.
+    pub call_id: String,
+    /// What the engine calls the connector.
+    pub connector: String,
+    pub tool: String,
+    /// What the connector shows the result in, if it has something for that.
+    pub view: Option<ConnectorViewRef>,
+}
+
+/// A view of a connector: which one it is of, and what that one calls it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConnectorViewRef {
+    /// Of this very connector as it was set up then, whatever goes by its name now.
+    pub server_key: String,
+    pub resource_uri: String,
+}
+
 // ── web-carrier ──────────────────────────────────────────────────────────────────────────
 /// The four closed isolated web surface profiles (E1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

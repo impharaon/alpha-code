@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::entities::{ContentDigest, PackageId};
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
 use crate::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use crate::catalog_trust::{CatalogTrustState, CoherentCatalogSet, SignatureVerifierPort, TrustRoot, version_less};
@@ -116,11 +116,13 @@ impl CatalogShelf {
 
     /// Whether the catalog denies the package.
     pub fn is_denied(&self, definition: &PackageDefinition) -> bool {
+        self.denies(&definition.id, &definition.content, &definition.file_digests())
+    }
+
+    /// Whether it denies this `content` of the package `id`, whose files have the digests `files`.
+    pub(crate) fn denies(&self, id: &PackageId, content: &ContentDigest, files: &[Sha256Digest]) -> bool {
         let advisories = self.trust.as_ref().and_then(CatalogTrustState::committed_advisories);
-        advisories.is_some_and(|held| {
-            let files = definition.file_digests();
-            held.document.denying_package(&definition.id, &definition.content, &files).is_some()
-        })
+        advisories.is_some_and(|held| held.document.denying_package(id, content, files).is_some())
     }
 
     /// The version it has of the package `id` when that is newer than the `installed` one.

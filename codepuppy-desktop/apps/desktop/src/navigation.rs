@@ -8,7 +8,7 @@ use feature_customization::CustomizationChannel;
 use feature_settings::SettingsSectionTab;
 
 /// A page of a window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Surface {
     Conversation,
     Models,

@@ -712,7 +712,12 @@ mod with_the_engine_of_this_repository {
         rt.window_focus(true);
         let said = heard(&mut rt, "after");
         assert!(said.contains("the team says it is friday"), "{said}");
-        assert_eq!(word(&mut rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+        // What the engine said with a sign of life while the rule was there may be taken in after that. The next one,
+        // five seconds on, puts the page right without the user.
+        word(&mut rt);
+        until_within(&mut rt, Duration::from_secs(12), "that it is ready", |rt| {
+            package_status(rt).as_deref() == Some(Message::CustomizationWordReady.key())
+        });
         drop((rt, host));
         machine.world.nothing_left_this_computer();
     }

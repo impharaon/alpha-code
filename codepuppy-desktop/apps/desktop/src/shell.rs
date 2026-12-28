@@ -37,7 +37,7 @@ use feature_settings::SettingsTextField;
 use crate::application::background::TICK_EVERY;
 use crate::application::cloud::tasks::TaskKey;
 use crate::application::pages::Place;
-use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
+use crate::application::system::broken::{Step, holds_a_page, unless_it_fails};
 use crate::application::{DesktopHost, Frame, HostError, LinkOutcome, OpenFrame};
 use crate::bindings::gone;
 use crate::bootstrap::LaterLaunch;
@@ -813,8 +813,8 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     (
                         place,
                         drawn.unwrap_or_else(|| {
-                            shell.host.page_failed(shell.window, place, surface);
-                            render_node_in(&instead_of(place), context, parts, take)
+                            let instead = shell.host.page_failed(shell.window, place, surface);
+                            render_node_in(&instead, context, parts, take)
                         }),
                     )
                 })

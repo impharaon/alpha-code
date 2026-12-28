@@ -26,59 +26,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use asking::*;
-use candidate::{ENGINE_PATIENCE, Machine};
+use candidate::ENGINE_PATIENCE;
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::WindowShell;
-use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
-use codepuppy_ui::components::{SaveStatus, Select, SettingRow, Text};
-use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, list_item_key};
+use codepuppy_ui::components::Text;
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, list_item_key};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, SEND};
 use feature_settings::allowed::SITES;
-use serde_json::Value;
 use support::*;
 
 const SHELL: &str = "tool:builtin::shell";
 const READ: &str = "tool:builtin::read";
-
-fn row(rt: &Runtime<WindowShell>, rule: &str) -> Option<SettingRow> {
-    let key = format!("settings/tool-row:{rule}");
-    host_of(rt).page(id_of(rt)).unwrap().component::<SettingRow>(&key).cloned()
-}
-
-/// The control in the row of `rule`, with its key.
-fn control(rt: &Runtime<WindowShell>, rule: &str) -> (String, Select) {
-    fn select(node: &Node) -> Option<Select> {
-        node.component::<Select>(node.key()).cloned().or_else(|| node.children().iter().find_map(select))
-    }
-    let row = node(rt, &format!("settings/tool-row:{rule}")).unwrap();
-    let select = select(&row).unwrap();
-    (select.key.as_str().to_owned(), select)
-}
-
-/// What the row of `rule` says that counts, and that it is about to be saved or was not.
-fn shown(rt: &Runtime<WindowShell>, rule: &str) -> (Option<ChoiceLabel>, SaveStatus, bool) {
-    let row = row(rt, rule).unwrap();
-    (control(rt, rule).1.display, row.status, row.error.is_some())
-}
-
-/// The row of `rule` is saved and shows `state`.
-fn is(state: Message) -> (Option<ChoiceLabel>, SaveStatus, bool) {
-    (Some(state.into()), SaveStatus::Idle, false)
-}
-
-/// Opens the select `key` and presses the option that shows `text`.
-#[track_caller]
-fn pick(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
-    press(rt, key);
-    let of_it = |info: &ElementInfo| info.key.as_deref().is_some_and(|own| own.starts_with(&format!("{key}#")));
-    let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
-    let option = option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"));
-    press(rt, &option);
-}
 
 /// Has `git` do `step` in `folder`.
 fn git(folder: &Path, step: &[&str]) {
@@ -104,35 +66,6 @@ impl Run<'_> {
     fn is_there(&self, file: &str) -> bool {
         Path::new(self.machine.world.directory().as_str()).join(file).exists()
     }
-}
-
-/// The documents of the rules, wherever they lie below the folder the extension reads them from.
-fn documents(machine: &Machine) -> Vec<PathBuf> {
-    fn files(folder: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            if entry.path().is_dir() { files(&entry.path(), found) } else { found.push(entry.path()) }
-        }
-    }
-    let data = machine.world.root.compose().layout.path(LayoutKey::Opencode).join("data/opencode");
-    let mut found = Vec::new();
-    files(&data.join(TOOL_POLICY_FOLDER), &mut found);
-    found.retain(|file| file.extension().is_some_and(|kind| kind == "json"));
-    found.sort();
-    found
-}
-
-/// What the user chose, as the documents say it: the tool and its state.
-fn chosen(machine: &Machine) -> Vec<(String, String)> {
-    let read = |file: &PathBuf| serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap();
-    let mut chosen = Vec::new();
-    for document in documents(machine).iter().map(read) {
-        for record in document["records"].as_array().unwrap() {
-            let text = |value: &Value| value.as_str().unwrap().to_owned();
-            chosen.push((text(&record["selector"]["canonical"]), text(&record["state"])));
-        }
-    }
-    chosen.sort();
-    chosen
 }
 
 fn both(shell: &str, read: &str) -> Vec<(String, String)> {

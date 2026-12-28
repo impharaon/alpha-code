@@ -1,14 +1,15 @@
 //! A whole chat as the engine keeps it, and how full the context of its model is.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, PartId, SessionId};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_session::record::{ChatRecord, ContextReading, ContextShare, RecordEntry, RecordPart};
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
 use super::history::{EngineReadError, at, read, read_list};
 use crate::client::EngineRequest;
-use crate::session_shapes::text;
+use crate::session_shapes::{file_of, text};
 
 /// Reads pictures and videos for the application itself: to the user it is no connector.
 const VIDEO_SERVER: &str = "codepuppy-video";
@@ -74,6 +75,22 @@ impl EngineConnectionHandle {
             shares: list(usage, "buckets").filter_map(share).collect(),
             connectors: servers.filter_map(named).collect(),
         })
+    }
+
+    /// What was in the file `part` of `message` as it went out in `session`. `None` when the engine has it no more, and
+    /// for a file of more than `limit` bytes.
+    pub fn sent_file(
+        &self,
+        session: &SessionId,
+        message: &MessageId,
+        part: &PartId,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, EngineReadError> {
+        let path = ["api", "session", session.as_str(), "message", message.as_str()];
+        let answer = read(self, &EngineRequest::get(&path))?;
+        let stored = answer.get("data").ok_or(EngineReadError::Malformed)?;
+        let data = file_of(stored, part).and_then(|file| text(file, "data"));
+        Ok(data.and_then(|data| attachment_bytes(&format!("data:;base64,{data}"), limit)))
     }
 
     /// The whole of `session`, to look at and as the document the engine gives out of it.

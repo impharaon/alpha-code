@@ -102,11 +102,16 @@ impl SessionService {
 
     /// The next of them that the engine is to be asked for now, one at a time in each chat.
     pub fn next_turn(&mut self) -> Option<(Option<WindowId>, EngineControl)> {
-        let Snapshot { turns, outgoing, .. } = &mut self.snapshot;
+        let Snapshot { turns, outgoing, engines, .. } = &mut self.snapshot;
+        // What another account left in a chat goes on with whatever begins there.
+        let is_held = |asked: &TurnAsked| {
+            let chat = asked.control.place_in().filter(|_| asked.control.goes_on_in().is_some());
+            chat.is_some_and(|chat| engines.left.contains_key(chat))
+        };
         let mut chats = BTreeSet::new();
         let next = turns.iter_mut().find(|asked| {
             let is_first = chats.insert(asked.control.place_in().cloned());
-            is_first && !asked.is_out && !outgoing.values().any(|rec| asked.is_behind(rec))
+            is_first && !asked.is_out && !is_held(asked) && !outgoing.values().any(|rec| asked.is_behind(rec))
         })?;
         next.is_out = true;
         Some((next.window, next.control.clone()))

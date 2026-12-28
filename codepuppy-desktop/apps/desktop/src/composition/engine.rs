@@ -59,11 +59,11 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
-    Helper, Looked, PreparedPrompt, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe,
-    ReconcileOutcome, SentCommand, SlashCall, probe_outgoing, send_prepared,
+    Helper, Looked, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
+    SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
-use codepuppy_workspace::{ToolWrite, TurnPatches};
+use codepuppy_workspace::{ChatWrites, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
@@ -142,7 +142,7 @@ pub trait EngineLivePort: Send + Sync {
         self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
     }
     /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
-    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+    fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.tool_writes(session)
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
@@ -1690,27 +1690,14 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
-    /// Runs `request` on the engine of `generation` without starting another engine.
-    pub(crate) fn control_on(
+    /// Runs `request` for the user on the engine of `generation`, without starting another one. `None` once it is gone.
+    pub(crate) fn ask_on<T>(
         &self,
         generation: EngineGeneration,
-        request: &EngineControl,
-    ) -> Result<(), ControlFailure> {
-        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.control"))
-        else {
-            return Err(ControlFailure::EngineOffline);
-        };
-        self.try_using(held, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
-    }
-
-    /// Asks the engine of `generation` for `prepared`, read-only and without starting another one.
-    pub(crate) fn probe_on(&self, generation: EngineGeneration, prepared: &PreparedPrompt) -> QueuedProbe {
-        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.probe"))
-        else {
-            return QueuedProbe::StillUnknown;
-        };
-        self.try_using(held, |engine| probe_outgoing(engine.prompts.as_ref(), prepared))
-            .unwrap_or(QueuedProbe::StillUnknown)
+        request: impl FnOnce(&EngineRuntimePorts) -> T,
+    ) -> Option<T> {
+        let held = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.control"))?;
+        self.try_using(held, request).ok()
     }
 
     /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of
@@ -2021,7 +2008,7 @@ impl LazyEngine {
         &self,
         session: &SessionId,
         generation: EngineGeneration,
-    ) -> Option<Result<Vec<ToolWrite>, EngineReadError>> {
+    ) -> Option<Result<ChatWrites, EngineReadError>> {
         self.on_live_of(generation, "conversation.files", |live| live.tool_writes(session))
     }
 

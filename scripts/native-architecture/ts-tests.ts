@@ -103,6 +103,31 @@ export function registeredTests(source: string, file: string): RegisteredTest[] 
   return found
 }
 
+/** `source` without its comments, every other character where it was. */
+export function withoutScriptComments(source: string, file: string): string {
+  const tree = parse(source, file)
+  const parts: string[] = []
+  let at = 0
+  const visit = (node: ts.Node): void => {
+    // The text of a page may look like a comment.
+    if (ts.isJsxText(node)) return
+    // What documents a node stands before its first word, like any other comment.
+    const inside = node.getChildren(tree).filter((child) => !ts.isJSDoc(child))
+    if (inside.length) return inside.forEach(visit)
+    const from = node.getFullStart()
+    for (const { pos, end } of [
+      ...(ts.getTrailingCommentRanges(source, from) ?? []),
+      ...(ts.getLeadingCommentRanges(source, from) ?? []),
+    ]) {
+      if (pos < at) continue
+      parts.push(source.slice(at, pos), source.slice(pos, end).replace(/[^\n]/g, " "))
+      at = end
+    }
+  }
+  visit(tree)
+  return parts.join("") + source.slice(at)
+}
+
 /** What the function `name` of `source` says. A program of the repository that runs as a whole says it there. */
 export function functionBody(source: string, file: string, name: string): string {
   const given = namesOf(parse(source, file), false).get(name)

@@ -16,21 +16,23 @@
 //! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
 
 mod facts;
+mod reading;
 mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{
-    EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
-};
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, PartId, SessionId, TurnId, WindowId};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::FailureCause;
 
 use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
+use crate::service::attached_again;
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
-use crate::{LastAgent, LastModel};
+use crate::{AttachmentRef, LastAgent, LastModel};
 
 pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
+pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 
 /// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed
@@ -74,24 +76,28 @@ pub struct ToolCallPart {
 }
 
 /// A file a message carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentPart {
     pub mime: String,
     pub url: String,
     pub filename: Option<String>,
+    /// How many bytes went out, or are there for the reader.
+    pub size: Option<u64>,
+    /// The connector of this computer that reads it when the model asks for it. `None` for one that went along in the
+    /// message itself.
+    pub reader: Option<&'static str>,
 }
 
 impl AttachmentPart {
     pub fn class(&self) -> AttachmentClass {
         classify_attachment(self.filename.as_deref().unwrap_or(&self.url), &self.mime)
     }
-}
 
-/// A produced file the user can reopen in the preview.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArtifactReceiptPart {
-    pub label: String,
-    pub preview: PreviewResourceRef,
+    /// The attachment that sends it once more. `address` is the address of a file by its path in the folder of the
+    /// chat. `None` when nobody knows where it is.
+    pub fn again(&self, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {
+        attached_again(self, address)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,9 +105,20 @@ pub struct CompactionSummaryPart {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnErrorPart {
+    /// What whoever failed says of it, as [`crate::tool_result::said_of_failure`] has it.
     pub message: String,
+    /// What programs call it.
+    pub code: String,
+    pub cause: Option<FailureCause>,
+}
+
+/// The answer was stopped before it was whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoppedPart {
+    /// Whether by the user, as far as this process knows: the engine stores only that it was.
+    pub by_user: bool,
 }
 
 /// A part as the timeline keeps it. Tool calls are host-checked cards.
@@ -111,9 +128,11 @@ pub enum PartContent {
     Reasoning(ReasoningPart),
     ToolCall(ToolCallPart),
     Attachment(AttachmentPart),
-    ArtifactReceipt(ArtifactReceiptPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
+    Stopped(StoppedPart),
+    /// The user pressed that the turn before is to go on, and said nothing.
+    GoesOn,
 }
 
 /// A part as the engine reports it. A tool call is only a claim until the host checks it.
@@ -123,9 +142,10 @@ pub enum PartPayload {
     Reasoning(ReasoningPart),
     ToolCall(ReportedToolCall),
     Attachment(AttachmentPart),
-    ArtifactReceipt(ArtifactReceiptPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
+    Stopped(StoppedPart),
+    GoesOn,
 }
 
 impl PartPayload {
@@ -137,9 +157,10 @@ impl PartPayload {
                 PartContent::ToolCall(ToolCallPart { display: ToolDisplaySnapshotV1::from_report(report, trusted) })
             }
             Self::Attachment(part) => PartContent::Attachment(part),
-            Self::ArtifactReceipt(part) => PartContent::ArtifactReceipt(part),
             Self::CompactionSummary(part) => PartContent::CompactionSummary(part),
             Self::TurnError(part) => PartContent::TurnError(part),
+            Self::Stopped(part) => PartContent::Stopped(part),
+            Self::GoesOn => PartContent::GoesOn,
         }
     }
 }
@@ -539,6 +560,14 @@ impl SessionTimeline {
         self.written_and_comments_in(id).map(|(said, _)| said)
     }
 
+    /// The file `part` that went along with the message `id`.
+    pub fn attached(&self, id: &MessageId, part: &PartId) -> Option<&AttachmentPart> {
+        match &self.message(id)?.parts.iter().find(|known| known.id == *part)?.content {
+            PartContent::Attachment(file) => Some(file),
+            _ => None,
+        }
+    }
+
     /// The files that went along with the message `id`.
     pub fn sent_with(&self, id: &MessageId) -> Vec<&AttachmentPart> {
         let parts = self.message(id).into_iter().flat_map(|message| &message.parts);
@@ -556,6 +585,11 @@ impl SessionTimeline {
 
     pub(crate) fn status_mut(&mut self) -> &mut ExecutionStatus {
         &mut self.status
+    }
+
+    /// Whether something can wait in the queue of its engine, as far as was heard.
+    pub(crate) fn may_wait(&self) -> bool {
+        !self.reported_status.rests() || !self.dock.queue().is_empty()
     }
 
     pub const fn dock(&self) -> &SessionDock {
@@ -1074,6 +1108,12 @@ fn upsert_part(parts: &mut Vec<TimelinePart>, part: TimelinePart) {
                     }
                     part
                 }
+                (PartContent::Stopped(before), mut part) => {
+                    if let PartContent::Stopped(later) = &mut part.content {
+                        later.by_user |= before.by_user;
+                    }
+                    part
+                }
                 (_, part) => part,
             };
             *existing = part;
@@ -1118,6 +1158,7 @@ fn keep_local_part(
                 *slot = content;
                 snapshot.seq = local.seq;
             }
+            (PartContent::Stopped(now), PartContent::Stopped(before)) => now.by_user |= before.by_user,
             (slot, content) if is_begun && !has_words(slot) => *slot = content,
             _ => {}
         },

@@ -40,6 +40,24 @@ fn shown(sessions: &SessionService, key: &DraftKey) -> String {
     sessions.snapshot().drafts.get(key).map(|draft| draft.text.clone()).unwrap_or_default()
 }
 
+/// What a press puts into the composer stands behind what was written there, and once.
+#[test]
+fn what_a_press_adds_keeps_what_was_written() {
+    let mut sessions = SessionService::new();
+    let key = key(3, None);
+    let adds = |sessions: &mut SessionService| {
+        let words = String::from("请读取附件「合同.pdf」");
+        sessions.apply(Command::AddToDraft { key: key.clone(), words }).unwrap();
+        shown(sessions, &key)
+    };
+    assert_eq!(adds(&mut sessions), "请读取附件「合同.pdf」");
+    assert_eq!(adds(&mut sessions), "请读取附件「合同.pdf」", "a second press asks for nothing else");
+    says(&mut sessions, &key, "先看第三条");
+    assert_eq!(adds(&mut sessions), "先看第三条\n\n请读取附件「合同.pdf」");
+    types(&mut sessions, &key, "\n");
+    assert_eq!(adds(&mut sessions), "先看第三条\n\n请读取附件「合同.pdf」\n");
+}
+
 fn attach(sessions: &mut SessionService, key: &DraftKey, name: &str) {
     let attachment = AttachmentRef { mime: String::new(), url: format!("file:///{name}"), filename: None };
     sessions.apply(Command::AttachToDraft { key: key.clone(), attachment, content: None }).unwrap();
@@ -1292,6 +1310,142 @@ fn a_message_from_beside_the_composer_widens_nothing_that_comes_after_it() {
     sessions.begin_prompt_submission(sent);
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
     assert_eq!(sends(&mut sessions, went()), Some(PermissionTier::ReadOnly));
+}
+
+/// The user presses that the last turn is to go on while something else is in the composer. That stays, and what goes out
+/// is what is chosen there; when it does not go out nothing of it is left.
+#[test]
+fn a_turn_goes_on_beside_what_is_in_the_composer() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    says(&mut sessions, &chat, "half a thought");
+    let composer = |sessions: &SessionService| {
+        let snapshot = sessions.snapshot();
+        (snapshot.drafts.get(&chat).cloned(), snapshot.tier(&chat), snapshot.set_aside(&chat).len())
+    };
+    let had = composer(&sessions);
+    sessions.lift_to_go_on(&chat, "继续", None);
+    sessions.lower();
+    assert_eq!(composer(&sessions), had, "it could not go out");
+
+    sessions.lift_to_go_on(&chat, "继续", None);
+    let sent = press(&mut sessions, &chat, &ids);
+    sessions.lower();
+    let submission = sent.submission().clone();
+    assert_eq!((submission.text.as_str(), submission.parts), ("继续", vec![PromptPartSnapshotV1::GoesOn]));
+    assert_eq!(submission.tier, Some(PermissionTier::ReadOnly));
+    sessions.begin_prompt_submission(sent);
+    assert_eq!(composer(&sessions), had);
+    let on_its_way = sessions.snapshot().on_its_way(&chat);
+    assert!(on_its_way.len() == 1 && on_its_way[0].said.only_goes_on());
+
+    // Whoever writes the same word says it.
+    let mention = Mention { written: String::from("继续"), of: Mentioned::GoesOn };
+    let mine = Draft { text: String::from("继续"), ..Draft::default() };
+    let more = Draft { text: String::from("继续 吧"), mentions: vec![mention], ..Draft::default() };
+    assert!(!mine.only_goes_on() && !more.only_goes_on());
+}
+
+/// Nobody wrote that a turn goes on. When it does not go out, whatever the reason, the composer stays as the user has it,
+/// nothing waits beside it, and the next run knows nothing of it either.
+#[test]
+fn that_a_turn_goes_on_never_comes_back_as_something_that_was_written() {
+    type Ends = fn(&mut SessionService, &DraftKey, PreparedPrompt);
+    let refused: Ends = |sessions, _, sent| {
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        sessions.settle_prompt_submission(&id, definite(DefiniteSendError::Conflict).into()).unwrap();
+    };
+    let unheard: Ends = |sessions, _, sent| {
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        sessions.settle_prompt_submission(&id, ambiguous(AmbiguousCause::Transport).into()).unwrap();
+    };
+    let not_handed_over: Ends = |sessions, _, sent| {
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        sessions.prompt_not_sent(&id);
+    };
+    let kept_here: Ends = |sessions, _, sent| sessions.give_back(sent);
+    let stopped: Ends = |sessions, chat, _| assert_eq!(sessions.stop_waiting_in(chat).len(), 1);
+    let another_account: Ends = |sessions, _, _| {
+        sessions.apply(Command::AccountChanged).unwrap();
+    };
+    let another_account_meanwhile: Ends = |sessions, _, sent| {
+        let id = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        sessions.apply(Command::AccountChanged).unwrap();
+        sessions.prompt_not_sent(&id);
+    };
+    let ways = [
+        ("refused", refused),
+        ("not heard of", unheard),
+        ("not handed over", not_handed_over),
+        ("kept here", kept_here),
+        ("stopped", stopped),
+        ("another account", another_account),
+        ("another account while it is handed over", another_account_meanwhile),
+    ];
+    for (way, ends) in ways {
+        for has in ["", "half a thought"] {
+            let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+            if !has.is_empty() {
+                says(&mut sessions, &chat, has);
+            }
+            sessions.lift_to_go_on(&chat, "继续", None);
+            let sent = press(&mut sessions, &chat, &ids);
+            sessions.lower();
+            ends(&mut sessions, &chat, sent);
+            assert_eq!((shown(&sessions, &chat).as_str(), beside(&sessions, &chat).len()), (has, 0), "{way}");
+            assert!(sessions.snapshot().on_its_way(&chat).is_empty(), "{way}: it can be pressed again");
+
+            let mut next = SessionService::new();
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
+            next.apply(Command::UnsentRead { texts }).unwrap();
+            next.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            assert_eq!((shown(&next, &chat).as_str(), beside(&next, &chat).len()), (has, 0), "{way}, in the next run");
+        }
+    }
+}
+
+/// The engine may have taken what nobody heard of again. Pressed once more it is that very message, so the turn goes on
+/// once; after one that was refused, or behind another message, it is a new one.
+#[test]
+fn a_turn_whose_going_on_was_not_heard_of_goes_on_once() {
+    let ambiguous = ambiguous(AmbiguousCause::Transport);
+    let refused = definite(DefiniteSendError::Conflict);
+    for (admission, says_more, is_it) in
+        [(&ambiguous, false, true), (&ambiguous, true, false), (&refused, false, false)]
+    {
+        let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+        let arrives = |sessions: &mut SessionService, words: &str| {
+            says(sessions, &chat, words);
+            let sent = press(sessions, &chat, &ids);
+            let id = sent.submission().message_id.clone();
+            sessions.begin_prompt_submission(sent);
+            sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
+        };
+        let goes_on = |sessions: &mut SessionService| {
+            sessions.lift_to_go_on(&chat, "继续", None);
+            let sent = press(sessions, &chat, &ids);
+            sessions.lower();
+            sent
+        };
+        // The message whose turn goes on.
+        arrives(&mut sessions, "tell a story");
+        let first = goes_on(&mut sessions);
+        let id = first.submission().message_id.clone();
+        sessions.begin_prompt_submission(first);
+        sessions.settle_prompt_submission(&id, admission.clone().into()).unwrap();
+        let told = sessions.snapshot().composed_submission(&chat).map(|sent| &sent.submission.message_id);
+        assert_eq!(told, Some(&id), "what became of it is said at the composer");
+        if says_more {
+            arrives(&mut sessions, "never mind");
+        }
+        let again = goes_on(&mut sessions);
+        assert_eq!(again.submission().message_id == id, is_it, "{admission:?}, {says_more}");
+        assert_eq!(again.submission().parts, [PromptPartSnapshotV1::GoesOn]);
+    }
 }
 
 /// What was set aside in a new chat is seen in every other one once the window it was written in is closed.

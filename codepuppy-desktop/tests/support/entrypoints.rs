@@ -45,16 +45,18 @@ use codepuppy_engine::{
     EngineLiveNotification, EngineReadError, HostReply, LiveEngineRegistrationSource, SidecarInbound,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::crypto::encode_base64;
+use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::{
     EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, PtyError, PtyOutputChunk, PtySessionHandle,
     PtySessionSpec, PtySize, PtySupervisor, RunningInstance, SystemHttpClient, TransportFailure,
 };
-use codepuppy_session::HistorySnapshot;
+use codepuppy_session::{HistorySnapshot, MAX_ATTACHMENT_BYTES};
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{
-    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark, TierLook, Toasts,
-    menu_item_key, open_key,
+    AttachedPicture, AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark,
+    TierLook, Toasts, menu_item_key, open_key,
 };
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
@@ -285,6 +287,8 @@ pub struct PlatformState {
     pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
+    /// Whose sessions of the website were made for the page of a wallet, in order.
+    pub wallets_opened: Vec<String>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
     pub wallet_page: String,
     /// Every connection ends without an answer.
@@ -703,6 +707,7 @@ impl Platform {
                 Reply::Json(200, state.grant(&subject))
             }
             "POST /api/auth/desktop-session" => {
+                state.wallets_opened.push(subject_of(asked.body["refresh_token"].as_str().unwrap()));
                 let cookie = ("Set-Cookie", String::from("alpha_session=ticket; Path=/; HttpOnly"));
                 Reply::Raw(200, vec![cookie], json!({ "expiresAt": NOW + 600_000 }).to_string().into_bytes())
             }
@@ -828,10 +833,15 @@ pub const ELSEWHERE: [(&str, &str); 6] = [
     ("https://next.example.com/", "/service/next.example.com/"),
 ];
 
+/// Where a service has the list of the platform's models.
+pub const MODELS_PATH: &str = "/v1/models";
+
 /// The network of Production: its own client, except that this computer is all there is.
 pub struct ThisComputer {
     pub client: SystemHttpClient,
     pub platform: String,
+    /// Another service that has the list of the platform's models, once a test puts one in the place of the platform.
+    pub models_from: Mutex<Option<String>>,
     /// Addresses elsewhere that were asked for.
     pub refused: Mutex<Vec<String>>,
 }
@@ -839,6 +849,12 @@ pub struct ThisComputer {
 impl HttpExchangePort for ThisComputer {
     fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
         let url = request.url();
+        let source = self.models_from.lock().unwrap().clone();
+        if let Some(source) = source.filter(|_| url.as_str().ends_with(MODELS_PATH)) {
+            return self
+                .client
+                .exchange(&request.answered_at(HttpUrl::parse(&format!("{source}{MODELS_PATH}")).unwrap()));
+        }
         if url.is_loopback() && !url.is_https() {
             return self.client.exchange(request);
         }
@@ -1064,7 +1080,9 @@ fn taken_in(file: &Value) -> Value {
             // What kind it is says its content, which this engine goes by the name for.
             let is_picture = file["name"].as_str().is_some_and(|name| name.ends_with(".png"));
             let mime = if is_picture { "image/png" } else { "text/plain" };
-            json!({ "data": "", "mime": mime, "source": source, "name": file["name"] })
+            let content = file["uri"].as_str().and_then(|uri| attachment_bytes(uri, MAX_ATTACHMENT_BYTES));
+            let data = encode_base64(&content.unwrap_or_default());
+            json!({ "data": data, "mime": mime, "source": source, "name": file["name"] })
         },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )
@@ -1078,7 +1096,12 @@ impl EngineState {
     }
 
     pub fn publish(&mut self, kind: &str, data: &Value, session: &str) {
-        let mut event = json!({ "id": self.mint("evt"), "type": kind, "created": NOW, "data": data });
+        let id = self.mint("evt");
+        self.publish_as(&id, kind, data, session);
+    }
+
+    fn publish_as(&mut self, id: &str, kind: &str, data: &Value, session: &str) {
+        let mut event = json!({ "id": id, "type": kind, "created": NOW, "data": data });
         if let Some(chat) = self.chats.get(session) {
             event["location"] = chat.location.clone();
         }
@@ -1143,13 +1166,18 @@ impl EngineState {
     }
 
     pub fn end_turn(&mut self, session: &str, outcome: &str) {
-        let idle =
-            json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
+        // The engine names the message after the event that made it.
+        let id = self.mint("idle");
+        let idle = json!({ "id": format!("msg_{id}"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
         let chat = self.chats.get_mut(session).unwrap();
         chat.messages.push(idle);
         (chat.running, chat.idle) = (false, Some(NOW as u64 + self.minted as u64));
         self.asking.retain(|asked| asked["sessionID"] != session);
-        self.publish(&format!("session.execution.{outcome}"), &json!({ "sessionID": session }), session);
+        let mut ended = json!({ "sessionID": session });
+        if outcome == "interrupted" {
+            ended["reason"] = json!("user");
+        }
+        self.publish_as(&format!("evt_{id}"), &format!("session.execution.{outcome}"), &ended, session);
     }
 }
 
@@ -1506,7 +1534,11 @@ impl Engine {
                 done()
             }
             ("DELETE", ["inbox", item]) => {
+                let waited = chat.inbox.iter().any(|queued| queued["id"] == *item);
                 chat.inbox.retain(|queued| queued["id"] != *item);
+                if waited {
+                    state.publish("session.inbox.cancelled", &json!({ "sessionID": id, "inboxID": item }), id);
+                }
                 done()
             }
             ("GET", ["diff"]) if state.compares_nothing => refused(503, "ServiceUnavailableError"),
@@ -1855,6 +1887,7 @@ impl World {
         let network = ThisComputer {
             client: SystemHttpClient::default(),
             platform: platform.url.clone(),
+            models_from: Mutex::default(),
             refused: Mutex::default(),
         };
         World {
@@ -2341,8 +2374,12 @@ pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
 /// The names of the files that go with the message in the composer.
 pub fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
     let page = host_of(rt).page(id_of(rt)).unwrap();
-    let chip = |index: usize| page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#{index}"));
-    (0..).map_while(chip).map(|chip| chip.name.clone()).collect()
+    let name = |index: usize| {
+        let key = format!("{ATTACHED_FILES}#{index}");
+        let picture = || page.component::<AttachedPicture>(&key).map(|picture| picture.name.clone());
+        page.component::<AttachmentChip>(&key).map(|chip| chip.name.clone()).or_else(picture)
+    };
+    (0..).map_while(name).collect()
 }
 
 /// Drops the file at `path` on the window and waits until it is one of those that go with the message.

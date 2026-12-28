@@ -37,6 +37,16 @@ static SYSTEM: LazyLock<String> = LazyLock::new(|| {
     format!("{system}{version} {}", std::env::consts::ARCH.replace("aarch64", "arm64"))
 });
 
+/// The version, the channel and the system, as the assistant's diagnosis names them (`ExtensionDiagnosticsReport`).
+pub fn diagnosed_build() -> [String; 3] {
+    let channel = match crate::bootstrap::BUILD_CHANNEL {
+        BuildChannel::Prod => "prod",
+        BuildChannel::Dev => "dev",
+        BuildChannel::Beta => "beta",
+    };
+    [VERSION, channel, SYSTEM.as_str()].map(str::to_owned)
+}
+
 /// What copying the version puts on the clipboard.
 pub fn build_line(locale: Locale) -> String {
     let catalog = I18nCatalog::new(locale);

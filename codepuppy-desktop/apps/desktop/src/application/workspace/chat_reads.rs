@@ -82,25 +82,27 @@ impl HostCore {
     }
 
     fn chat_mark(&self, session: &SessionId) -> ChatMark {
-        use codepuppy_session::ExecutionStatus::{Running, Stopping};
         let timeline = self.conversation.snapshot().timeline(session);
-        let messages = timeline.map(|timeline| timeline.messages()).unwrap_or_default();
+        let (messages, last) = timeline.map(|timeline| timeline.extent()).unwrap_or_default();
         ChatMark {
             generation: self.server.generation(),
-            messages: messages.len(),
-            last: messages.last().map(|message| message.id.clone()),
-            is_running: timeline.is_some_and(|timeline| matches!(timeline.status(), Running { .. } | Stopping)),
+            messages,
+            last: last.cloned(),
+            is_running: timeline.is_some_and(|timeline| timeline.is_at_work()),
         }
     }
 
     /// Reads what the workspace pages on screen show of their chats and that has gone on since. The changes of a
-    /// chat whose next message has comments on them are read also while the rail is closed: the message says
-    /// which comments are about an older turn.
+    /// chat are read also while the rail is closed: once a turn is over its files stand under the answer, and a message
+    /// with comments on them says which of these are about an older turn.
     pub(super) fn poll_chat_reads(&mut self) {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
         let chats: BTreeSet<SessionId> = chats.collect();
         self.workspace.reviews.keep(&chats);
-        self.workspace.produced.keep(&chats);
+        let projects = self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()));
+        let projects = projects.collect();
+        self.workspace.produced.keep(&chats, &projects);
+        self.hear_of_turns(&chats);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;
@@ -108,13 +110,22 @@ impl HostCore {
             let page = self.rail_page(window);
             let has_comments =
                 || self.draft_key(window).is_some_and(|key| !self.conversation.snapshot().comments_of(&key).is_empty());
-            let Some(chat) = state.chat.clone().filter(|_| page.is_some() || has_comments()) else { continue };
-            let Some(session) = chat.session else { continue };
+            let Some(chat) = state.chat.clone() else { continue };
+            let is_of_made = page == Some(WorkspaceTab::Files) && files == FilesShown::Produced;
+            let is_over = |session: &SessionId| {
+                let timeline = self.conversation.snapshot().timeline(session);
+                state.shows(Surface::Conversation) && !timeline.is_some_and(|chat| chat.is_at_work())
+            };
+            let is_seen = page.is_some() || has_comments() || chat.session.as_ref().is_some_and(is_over);
+            if is_of_made {
+                self.read_project(&chat.directory);
+            }
+            let Some(session) = chat.session.filter(|_| is_seen) else { continue };
             // How many files it changed stands on the tab whatever page is seen. That alone is not worth the
             // start of an engine.
             let is_read = page == Some(WorkspaceTab::Review) && reviewed == ReviewShown::Turn;
             self.review_turn(window, session.clone(), chat.directory.clone(), is_read);
-            if page == Some(WorkspaceTab::Files) && files == FilesShown::Produced {
+            if is_of_made {
                 self.read_produced(window, session, chat.directory);
             }
         }

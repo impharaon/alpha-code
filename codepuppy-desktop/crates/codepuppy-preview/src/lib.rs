@@ -21,6 +21,8 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod connector_icon;
+mod connector_view;
 mod content;
 mod convert;
 mod image;
@@ -31,14 +33,23 @@ mod placement;
 mod read;
 mod service;
 mod sheet;
+mod shown;
 
 pub use answer::{answer_block, answer_language};
+pub use connector_icon::{ConnectorIcon, GivenIcons};
+pub use connector_view::{
+    ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
+    view_in,
+};
 pub use content::{
     Carrier, ContentFacts, ContentKind, MediaFormat, OfficeFormat, PageFormat, RichBlockKind, classify, is_document,
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
+pub use image::{
+    ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    decode_small,
+};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };
@@ -54,6 +65,7 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+pub use shown::{FileLook, ShownFile, ShownFiles};
 
 use std::sync::Arc;
 

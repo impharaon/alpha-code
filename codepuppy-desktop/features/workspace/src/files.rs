@@ -1,17 +1,16 @@
-//! The files of the open folder, one folder of it at a time, and the documents the chat wrote. Without a
-//! folder, or while another one is chosen, the way to one.
+//! The files of the open folder, one folder of it at a time, or what was made there. Without a folder, or
+//! while another one is chosen, the way to one.
 
 use codepuppy_ui::components::{
-    Breadcrumb, Button, ContextMenu, DirectoryRow, Glyph, InlineNotice, Justify, MenuItem, RailEmpty, RailPage,
-    Segmented, Skeleton, Stack, Status, StatusMark, Text, TextSize, Tree, TreeRow,
+    Breadcrumb, Button, ContextMenu, InlineNotice, Justify, MenuItem, RailEmpty, RailPage, Segmented, Skeleton, Stack,
+    Tree, TreeRow,
 };
 use codepuppy_ui::{Choice, Command, IconName, Message, Node, Tone, nodes};
 
 use crate::{
     CLOSE_FOLDER_COMMAND, FILES_KEY, FILES_SHOWN_KEY, FOLDER_MENU_KEY, FOLDER_OPTION_KEY, FOLDERS_KEY, FileNodeKind,
-    FileTreeItemView, FilesShown, FilesState, FolderChoiceView, KEEP_FOLDER_COMMAND, OPEN_FOLDER_COMMAND, PRODUCED_KEY,
-    PRODUCED_READ_COMMAND, ProducedFileView, ProducedState, READ_FOLDER_COMMAND, REVIEW_SHOWN_KEY, ReviewShown,
-    SWITCH_FOLDER_COMMAND, ViewProps, WAY_KEY,
+    FileTreeItemView, FilesShown, FilesState, FolderChoiceView, KEEP_FOLDER_COMMAND, OPEN_FOLDER_COMMAND,
+    READ_FOLDER_COMMAND, REVIEW_SHOWN_KEY, ReviewShown, SWITCH_FOLDER_COMMAND, ViewProps, WAY_KEY,
 };
 
 /// Whether the page has nothing to list and says so, which takes the height of the page.
@@ -19,7 +18,7 @@ pub(crate) fn is_empty(props: &ViewProps) -> bool {
     !props.types_folder()
         && match props.files_shown {
             FilesShown::All => matches!(&props.files, FilesState::Listed(files) if files.is_empty()),
-            FilesShown::Produced => matches!(&props.produced, ProducedState::Files(files) if files.is_empty()),
+            FilesShown::Produced => props.made_nothing(),
         }
 }
 
@@ -39,7 +38,7 @@ pub(crate) fn view(props: &ViewProps) -> Node {
         children.push(choice.sm().into());
         match props.files_shown {
             FilesShown::All => children.extend(folder(props)),
-            FilesShown::Produced => children.push(produced(&props.produced)),
+            FilesShown::Produced => children.extend(crate::produced::view(props)),
         }
     }
     let page = Stack::column("workspace/files-page").padding([8; 4]).children(children);
@@ -123,40 +122,4 @@ fn list(files: &[FileTreeItemView]) -> Node {
         if item.dirty { row.change(Message::WorkspaceFileDirty, Tone::Warning) } else { row }
     };
     Tree::new(FILES_KEY, Message::WorkspaceFileTreeLabel, files.iter().map(row), None).list().into()
-}
-
-/// The documents the chat wrote. Each opens in the preview.
-fn produced(produced: &ProducedState) -> Node {
-    let files = match produced {
-        ProducedState::Reading => return Skeleton::new("workspace/produced-loading").lines(4).into(),
-        ProducedState::Failed => {
-            let again = Button::new("workspace/produced-read", Message::CommonRetry).sm().press(PRODUCED_READ_COMMAND);
-            let said = InlineNotice::new("workspace/produced-state", Tone::Danger, Message::WorkspaceProducedFailed);
-            return said.actions(nodes![again]).into();
-        }
-        ProducedState::Files(files) if files.is_empty() => {
-            return RailEmpty::new("workspace/produced-state", RailPage::Files, Message::WorkspaceProducedEmpty).into();
-        }
-        ProducedState::Files(files) => files,
-    };
-    let title = Text::new("workspace/produced-title", Message::WorkspaceProducedLabel).size(TextSize::Caption).muted();
-    let row = |(index, file): (usize, &ProducedFileView)| {
-        let key = codepuppy_ui::list_item_key(PRODUCED_KEY, index);
-        let lead = Glyph::new(format!("{key}:mark"), IconName::File);
-        let (status, words) = if file.is_checked {
-            (Status::Success, Message::WorkspaceProducedChecked)
-        } else {
-            (Status::Idle, Message::WorkspaceProducedUnchecked)
-        };
-        let check = StatusMark::new(format!("{key}:check"), status).label(words).pill();
-        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-        DirectoryRow::new(key, name.to_owned())
-            .description((name != file.path).then(|| file.path.clone()))
-            .lead(nodes![lead])
-            .badge(nodes![check])
-            .open((PRODUCED_KEY, index))
-            .into()
-    };
-    let rows = Stack::column("workspace/produced-rows").gap(0).children(files.iter().enumerate().map(row).collect());
-    Stack::column("workspace/produced").children(nodes![title, rows]).into()
 }

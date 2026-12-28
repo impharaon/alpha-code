@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
@@ -19,7 +19,8 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{ChatListing, HistorySnapshot};
-use codepuppy_workspace::{ToolWrite, TurnPatches};
+use codepuppy_workspace::{ChatWrites, TurnPatches};
+use serde::Serialize;
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -27,11 +28,16 @@ use crate::client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EngineRequest, EngineResponse,
     ExchangeFailure, HandshakeError,
 };
+use crate::connector_runtime::{AskedConnector, ConnectorQuestion};
+use crate::managed::PipeTo;
+use crate::multiplexer::MuxError;
+use crate::sidecar_wire::{WireError, kind};
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSubscription};
 
 mod connector_calls;
 mod connector_tools;
+mod connector_views;
 pub(crate) mod connectors;
 pub(crate) mod directories;
 mod files;
@@ -45,6 +51,7 @@ mod user_files;
 
 pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
 pub use self::connector_tools::ConnectorTool;
+pub use self::connector_views::ViewedCall;
 pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
@@ -143,6 +150,8 @@ struct Connection {
     /// The prompts of automation runs the engine was told to stop.
     stopped: Mutex<BTreeSet<MessageId>>,
     left: left_work::Left,
+    /// The private pipe to a managed engine.
+    pipe: OnceLock<PipeTo>,
 }
 
 /// A shared handle of one connection; the ports are implemented on it.
@@ -182,8 +191,27 @@ impl EngineConnectionHandle {
                 phase: Mutex::new(ConnectionPhase::Open),
                 stopped: Mutex::default(),
                 left: left_work::Left::default(),
+                pipe: OnceLock::new(),
             }),
         })
+    }
+
+    /// What no request of the engine's own API can say goes over `pipe`.
+    pub(crate) fn is_asked_over(&self, pipe: PipeTo) {
+        let _ = self.inner.pipe.set(pipe);
+    }
+
+    /// Asks a managed engine about its connectors, or has it do something at one. Another has no pipe for it.
+    pub fn ask_connectors(&self, question: &ConnectorQuestion) -> Result<AskedConnector, WireError> {
+        #[derive(Serialize)]
+        struct Asked<'a> {
+            #[serde(rename = "type")]
+            message_type: &'static str,
+            request: &'a ConnectorQuestion,
+        }
+        let pipe = self.inner.pipe.get().ok_or(WireError::Mux(MuxError::Retired))?;
+        let asked = Asked { message_type: kind::CONNECTOR_REQUEST, request: question };
+        pipe.request(kind::CONNECTOR_REQUEST, kind::CONNECTOR_REPLY, &asked).map(AskedConnector::new)
     }
 
     pub fn identity(&self) -> &ConnectionIdentity {
@@ -289,7 +317,7 @@ impl EngineConnectionHandle {
     }
 
     /// What the tools of `session` and of the subagents it sent out wrote.
-    pub fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+    pub fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         history::tool_writes(self, session)
     }
 

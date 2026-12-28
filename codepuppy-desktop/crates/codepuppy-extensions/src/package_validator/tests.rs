@@ -158,9 +158,8 @@ fn a_valid_ten_component_bundle_is_admitted_with_effective_options() {
     let plugin = admitted.components.iter().find(|item| item.id == "plugin.main").unwrap();
     assert_eq!(plugin.runtime, Some(NativeRuntime::OpenCodePlugin));
     assert_eq!(plugin.policy_resources, vec![network("api.example.com:443")]);
-    let installed = admitted.installed(true);
-    assert_eq!(installed.content, package_content_digest(&ten_component_bundle().archive));
-    assert_eq!(installed.scope, InstallScope::Global);
+    assert_eq!(admitted.content, package_content_digest(&ten_component_bundle().archive));
+    assert_eq!(admitted.scope, InstallScope::Global);
 }
 
 #[test]

@@ -13,6 +13,7 @@
 mod comments;
 mod files;
 mod preview;
+mod produced;
 mod review;
 mod terminals;
 mod turn;
@@ -26,6 +27,7 @@ pub use comments::{
     TURN_COMMENT_CANCEL_COMMAND, TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_COMMENT_SAVE_COMMAND,
     TURN_COMMENTS_KEY, TurnNote,
 };
+pub use produced::{ProducedScope, RunFileState, RunFileView, RunView, RunsState, TasksView};
 pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
@@ -83,6 +85,7 @@ pub const REVIEW_MENU_KEY: &str = "workspace/review-menu";
 /// Chooses which changes are shown.
 pub const REVIEW_SHOWN_KEY: &str = "workspace/review-shown";
 pub const CLOSE_PREVIEW_COMMAND: &str = "workspace.preview.close";
+pub const VIEW_GOT_IT_COMMAND: &str = "workspace.view.got-it";
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
 pub const PREVIEW_RELOAD_COMMAND: &str = "workspace.preview.reload";
@@ -94,6 +97,12 @@ pub const ZOOM_IN_COMMAND: &str = "workspace.preview.zoom-in";
 pub const FILES_SHOWN_KEY: &str = "workspace/files-shown";
 /// The documents the chat wrote.
 pub const PRODUCED_KEY: &str = "workspace/produced-files";
+/// Chooses whose files are listed of what was made.
+pub const PRODUCED_SCOPE_KEY: &str = "workspace/produced-scope";
+/// The files of the tasks, all of them in one list.
+pub const RUN_FILES_KEY: &str = "workspace/task-files";
+/// The tasks. A choice has the files fetched that the cloud still has of one.
+pub const RUN_FETCH_KEY: &str = "workspace/tasks";
 pub const READ_FOLDER_COMMAND: &str = "workspace.files.read";
 pub const PRODUCED_READ_COMMAND: &str = "workspace.produced.read";
 /// Shows the file of the preview in the quick look of macOS.
@@ -557,7 +566,38 @@ pub enum PreviewPaneState {
     NoPermission,
     /// The document could not be turned into pages.
     NotConverted,
+    /// The view of a connector is not there, or not any more.
+    NoView(ViewProblem),
     Failed,
+}
+
+/// Why there is no view of a connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewProblem {
+    Invalid,
+    Disconnected,
+    Denied,
+    NotDrawn,
+}
+
+impl ViewProblem {
+    const fn message(self) -> Message {
+        match self {
+            Self::Invalid => Message::ConnectorViewInvalid,
+            Self::Disconnected => Message::ConnectorViewDisconnected,
+            Self::Denied => Message::ConnectorViewDenied,
+            Self::NotDrawn => Message::ConnectorViewNotDrawn,
+        }
+    }
+}
+
+/// What is known of the view of a connector beside its page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectorViewFacts {
+    /// In the words of the connector.
+    pub title: Option<String>,
+    /// Its page was kept from an address, and the user does not know yet.
+    pub was_blocked: bool,
 }
 
 /// How large the document in a native view stands there.
@@ -586,6 +626,8 @@ pub struct PreviewPaneView {
     pub file: Option<String>,
     /// The block of an answer it is on, by its language.
     pub answer: Option<String>,
+    /// The view of a connector it is on.
+    pub view: Option<ConnectorViewFacts>,
     /// What a native view shows can be made larger and smaller.
     pub zoom: Option<ZoomView>,
     /// The native view still lays the document out and shows nothing of it.
@@ -800,6 +842,7 @@ pub struct ViewProps {
     pub folder: String,
     pub files: FilesState,
     pub produced: ProducedState,
+    pub tasks: TasksView,
     pub review_shown: ReviewShown,
     pub changes: ChangesState,
     pub selected_change: Option<String>,
@@ -843,6 +886,7 @@ impl ViewProps {
             folder: String::new(),
             files: FilesState::default(),
             produced: ProducedState::default(),
+            tasks: TasksView::default(),
             review_shown: ReviewShown::default(),
             changes: ChangesState::default(),
             selected_change: None,
@@ -975,8 +1019,13 @@ pub enum FeatureAction {
     ShowFiles(FilesShown),
     /// Read the files of the folder again, which could not be read.
     ReadFolder,
-    /// Read the documents of the chat again, which could not be read.
+    /// Read what was made again, which could not be read.
     ReadProduced,
+    ShowProduced(ProducedScope),
+    /// Fetch the files of this task again, which could not be had.
+    FetchRun {
+        run: String,
+    },
     /// List the files of this folder; an empty path names the open one itself.
     ShowFolder {
         path: String,
@@ -1046,6 +1095,8 @@ pub enum FeatureAction {
     },
     /// Close the file that is open.
     ClosePreview,
+    /// The user knows that the view of a connector was kept from an address.
+    KnowViewBlocked,
     PreviewBack,
     PreviewForward,
     Zoom(ZoomStep),
@@ -1087,6 +1138,8 @@ impl FeatureAction {
             | Self::ShowFiles(_)
             | Self::ReadFolder
             | Self::ReadProduced
+            | Self::ShowProduced(_)
+            | Self::FetchRun { .. }
             | Self::ShowFolder { .. }
             | Self::LoadMoreFiles { .. }
             | Self::OpenFile { .. }
@@ -1104,6 +1157,7 @@ impl FeatureAction {
             | Self::CloseTerminal { .. }
             | Self::ActOnTerminal { .. }
             | Self::ClosePreview
+            | Self::KnowViewBlocked
             | Self::PreviewBack
             | Self::PreviewForward
             | Self::Zoom(_)
@@ -1183,6 +1237,9 @@ pub fn view(props: &ViewProps) -> Node {
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     let open = props.directory.is_some();
     match intent {
+        UiIntent::Command(VIEW_GOT_IT_COMMAND) => {
+            props.preview.view.as_ref().filter(|view| view.was_blocked).map(|_| FeatureAction::KnowViewBlocked)
+        }
         UiIntent::Command(CLOSE_PREVIEW_COMMAND) => props.rail().has_preview.then_some(FeatureAction::ClosePreview),
         UiIntent::Command(PREVIEW_BACK_COMMAND) => props.preview.can_back.then_some(FeatureAction::PreviewBack),
         UiIntent::Command(PREVIEW_FORWARD_COMMAND) => {
@@ -1198,9 +1255,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let has_failed = props.lists(FilesShown::All) && props.files == FilesState::Failed;
             has_failed.then_some(FeatureAction::ReadFolder)
         }
-        UiIntent::Command(PRODUCED_READ_COMMAND) => {
-            let has_failed = props.lists(FilesShown::Produced) && props.produced == ProducedState::Failed;
-            has_failed.then_some(FeatureAction::ReadProduced)
+        UiIntent::Command(PRODUCED_READ_COMMAND)
+        | UiIntent::Choose { listbox: PRODUCED_SCOPE_KEY | PRODUCED_KEY | RUN_FILES_KEY | RUN_FETCH_KEY, .. } => {
+            produced::intent_action(props, &intent)
         }
         UiIntent::Command(COPY_IMAGE_COMMAND) => props.preview.has_picture().then_some(FeatureAction::CopyImage),
         UiIntent::Command(NEW_TERMINAL_COMMAND) => open.then_some(FeatureAction::NewTerminal),
@@ -1277,10 +1334,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let names: Vec<&str> = files::folder_names(&props.folder).collect();
             // The last one is the folder that is listed.
             (index < names.len()).then(|| FeatureAction::ShowFolder { path: names[..index].join("/") })
-        }
-        UiIntent::Choose { listbox: PRODUCED_KEY, index } if props.lists(FilesShown::Produced) => {
-            let ProducedState::Files(files) = &props.produced else { return None };
-            files.get(index).map(|file| FeatureAction::OpenFile { path: file.path.clone() })
         }
         UiIntent::Choose { listbox: FILES_KEY, index } if props.lists(FilesShown::All) => {
             let FilesState::Listed(files) = &props.files else { return None };

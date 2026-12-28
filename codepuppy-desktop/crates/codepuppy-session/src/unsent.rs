@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
+use crate::left_by_another::Left;
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::service::PreparedPrompt;
@@ -502,6 +503,8 @@ pub struct UnsentTexts {
     /// the model each of these chats goes on with.
     last: BTreeMap<SessionId, LastPress>,
     models: BTreeMap<SessionId, (Press, LastModel)>,
+    /// What another account left in the queues of the engines, by its chat.
+    left: BTreeMap<SessionId, Left>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -525,16 +528,19 @@ struct Document {
     last: BTreeMap<SessionId, LastPress>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     models: BTreeMap<SessionId, (Press, LastModel)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    left: BTreeMap<SessionId, Left>,
 }
 
 impl UnsentTexts {
     /// What the document `bytes` keeps; `None` when they are no document of this build.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, .. } = read?;
+        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, left, .. } = read?;
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, deleted: BTreeSet::new() })
+        let deleted = BTreeSet::new();
+        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, deleted })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -548,8 +554,10 @@ impl UnsentTexts {
         models.retain(|chat, _| !self.deleted.contains(chat));
         commands.retain(|_, of| !self.deleted.contains(&of.chat));
         let (pressed, outgoing, goes_on) = (self.pressed, outgoing.cloned().collect(), self.goes_on.clone());
-        let writing = self.writing.clone();
-        let document = Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models };
+        let (writing, mut left) = (self.writing.clone(), self.left.clone());
+        left.retain(|chat, _| !self.deleted.contains(chat));
+        let document =
+            Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models, left };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
@@ -581,6 +589,19 @@ impl UnsentTexts {
         let of_chat = self.drafts.values().filter(|kept| kept.key.session.as_ref() == chat);
         let written = of_chat.filter(|kept| !kept.written.draft.text.is_empty());
         written.max_by_key(|kept| kept.typed).map(|kept| kept.written.draft.text.as_str())
+    }
+
+    /// The messages nobody knows the outcome of that came back into a draft, wherever that is.
+    pub(crate) fn unknown_in_drafts(&self) -> impl Iterator<Item = &PromptSubmissionSnapshot> {
+        let back = self.drafts.values().flat_map(|kept| &kept.written.unclear);
+        back.filter(|sent| sent.refused.is_none()).map(|sent| &sent.submission)
+    }
+
+    /// No engine has the messages `gone`: what came back of them into a draft is that of none any more.
+    pub(crate) fn are_known_to_be_nowhere(&mut self, gone: &[MessageId]) {
+        for kept in self.drafts.values_mut() {
+            kept.written.unclear.retain(|sent| !gone.contains(&sent.submission.message_id));
+        }
     }
 
     /// Whether the message `id` is among those on their way.
@@ -857,6 +878,8 @@ impl Snapshot {
             !kept.written.is_choice()
         });
         (self.unsent.drafts, self.unsent.outgoing) = (drafts, outgoing);
+        let left = self.engines.left.iter().map(|(chat, left)| (chat.clone(), left.unasked()));
+        self.unsent.left = left.collect();
         // A command is known for as long as something of it is: it may still make something, or it did.
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear).map(|sent| &sent.submission);
         let repeated = self.outgoing.values().flat_map(|rec| &rec.unclear);
@@ -870,8 +893,10 @@ impl Snapshot {
         let mut goes_on = std::mem::take(&mut self.goes_on);
         goes_on.retain(|id, _| is_there(id) || is_last(id));
         let mut commands = std::mem::take(&mut self.commands);
-        commands.retain(|id, _| is_there(id) || self.is_admitted(id));
-        let is_open = |(id, of): &(&MessageId, &CommandSent)| !self.is_admitted(id) && !self.is_gone(&of.chat);
+        commands.retain(|id, of| is_there(id) || self.is_admitted(id) || of.said.is_some());
+        let is_open = |(id, of): &(&MessageId, &CommandSent)| {
+            (!self.is_admitted(id) || of.said.is_some()) && !self.is_gone(&of.chat)
+        };
         self.unsent.commands = commands.iter().filter(is_open).map(|(id, of)| (id.clone(), of.clone())).collect();
         self.commands = commands;
         let unclear = self.unsent.drafts.values().flat_map(|kept| &kept.written.unclear);
@@ -902,6 +927,12 @@ impl Snapshot {
     /// Whether the message `id` arrived and is not on its way out of the engine again.
     pub(crate) fn stays_there(&self, id: &MessageId) -> bool {
         self.is_admitted(id) && !self.outgoing.get(id).is_some_and(|rec| self.may_be_out(rec))
+    }
+
+    /// `id` is not sent any more, also when an engine that is gone said that it has it.
+    pub(crate) fn is_with_no_engine(&mut self, id: &MessageId) {
+        self.admitted.values_mut().for_each(|messages| messages.retain(|message| message != id));
+        self.sent_files.remove(id);
     }
 
     /// Whether no engine may have `rec` any more: it is on its way out, or that engine is gone.
@@ -1273,9 +1304,6 @@ impl SessionService {
         (draft, comments, repeats): (Draft, Claim, Vec<Repeated>),
         to: &DraftKey,
     ) -> DraftId {
-        // Also when an engine that is gone said that it has it.
-        self.snapshot.admitted.values_mut().for_each(|messages| messages.retain(|message| message != &sent.message_id));
-        self.snapshot.sent_files.remove(&sent.message_id);
         let own = repeats.iter().fold(draft.text.as_str(), |rest, before| before.since(rest).unwrap_or(rest));
         let own = Repeated::new(sent.message_id.clone(), own.to_owned());
         let back: Vec<Repeated> = repeats.into_iter().chain([own]).collect();
@@ -1310,10 +1338,10 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, writing, outgoing, commands, goes_on, last, models, .. } = texts;
+        let UnsentTexts { pressed, drafts, writing, outgoing, mut commands, goes_on, last, models, mut left, .. } =
+            texts;
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
-        self.snapshot.commands.extend(commands);
         self.snapshot.goes_on.extend(goes_on);
         for (chat, model) in models {
             self.snapshot.last_models.entry(chat).or_insert(model);
@@ -1338,6 +1366,12 @@ impl SessionService {
             key.window = *windows.entry(key.window).or_insert(next);
             self.closed.insert(key.window);
         };
+        let went = commands.values_mut().chain(left.values_mut().flat_map(Left::commands_mut));
+        went.filter_map(|of| of.said.as_mut()).for_each(|said| closed(&mut said.key));
+        self.snapshot.commands.extend(commands);
+        for (chat, left) in left {
+            self.snapshot.engines.left.entry(chat).or_default().goes_on_with(left);
+        }
         let (mut unknown, mut refused, mut not_begun) = (Vec::new(), Vec::new(), Vec::new());
         for (id, mut kept) in drafts {
             closed(&mut kept.key);

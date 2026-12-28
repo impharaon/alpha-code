@@ -183,6 +183,7 @@ impl DesktopHost {
             core.follow_plugin_code();
         }
         changed |= core.show_answered();
+        changed |= core.follow_connector_apps();
         changed |= core.forget_copied();
         changed |= core.follow_cloud_tasks();
         changed |= core.follow_engine();
@@ -193,6 +194,7 @@ impl DesktopHost {
         core.forget_outcomes();
         changed |= core.follow_runtimes();
         core.follow_palette();
+        core.follow_connector_views();
         core.follow_preview_views();
         core.store_kept();
         changed

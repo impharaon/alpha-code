@@ -12,7 +12,7 @@ use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::InboxEvent;
 use codepuppy_session::timeline::{
     CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageFacts, MessageRole, PartPayload, Span,
-    TimelineEvent,
+    StoppedPart, TimelineEvent,
 };
 use codepuppy_session::tool_display::ToolCallStatus;
 use serde::Deserialize;
@@ -41,7 +41,7 @@ struct OpenTool {
 }
 
 /// Merges metadata entries from `next` into `into`. Returns true when a subagent fact (`sessionID` or
-/// `codepuppyWorkModel`) was added or changed.
+/// `codepuppyWorkModel`) was added or changed, or how far an install came (`stage`).
 fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
     let Some(incoming) = next.and_then(Value::as_object) else { return false };
     if !into.is_object() {
@@ -50,7 +50,7 @@ fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
     let Some(target) = into.as_object_mut() else { return false };
     let mut has_new_fact = false;
     for (key, value) in incoming {
-        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel") && target.get(key) != Some(value) {
+        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel" | "stage") && target.get(key) != Some(value) {
             has_new_fact = true;
         }
         target.insert(key.clone(), value.clone());
@@ -61,6 +61,8 @@ fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
 #[derive(Debug, Default)]
 struct SessionState {
     turns: TurnTracker,
+    /// The engine is at a turn.
+    is_running: bool,
     /// Queued items whose delivery will not repeat their content.
     inbox: BTreeMap<String, Value>,
     tools: BTreeMap<String, OpenTool>,
@@ -70,6 +72,8 @@ struct SessionState {
     shells: BTreeMap<String, (String, Value)>,
     /// Assistant messages showing an error, which a retried step takes back.
     failed: BTreeSet<String>,
+    /// The one of them that says that it was stopped.
+    stopped: Option<String>,
     /// Its own: every session numbers its calls as its model does.
     displays: ToolDisplays,
     /// The assistant message that is written.
@@ -160,6 +164,7 @@ impl EventProjector {
                 state.inbox.entry(id.to_owned()).or_insert_with(|| item.clone());
             }
         }
+        state.is_running = turns.is_some();
         if state.turns.current().is_none()
             && let Some(turns) = turns
         {
@@ -403,6 +408,7 @@ impl SessionState {
             display,
             input: Some(input),
             metadata: Some(metadata),
+            content: data.get("content").and_then(Value::as_array).map(Vec::as_slice),
             status,
             time,
             error: data.get("error"),
@@ -460,13 +466,16 @@ impl SessionState {
 
             // ── the turn ──
             "execution.started" => {
+                self.is_running = true;
                 Some(vec![TimelineEvent::ExecutionStarted { turn_id: self.turns.current().cloned() }])
             }
             "execution.succeeded" => {
+                self.is_running = false;
                 self.turns.idle();
                 Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionIdle]).collect())
             }
             "execution.failed" => {
+                self.is_running = false;
                 let turn = self.turns.current().cloned();
                 let mut events: Vec<_> = self.settled(at).into_iter().collect();
                 if !self.turns.idle()
@@ -480,12 +489,27 @@ impl SessionState {
                 Some(events)
             }
             "execution.interrupted" => {
+                self.is_running = false;
                 // The turn is not over for an engine that is shut down: whoever goes on with it goes on with the same.
                 if text(data, "reason") == Some("shutdown") {
                     return Some(vec![TimelineEvent::ExecutionCutOff]);
                 }
-                self.turns.idle();
-                Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionInterrupted]).collect())
+                let turn = self.turns.current().cloned();
+                let mut events: Vec<_> = self.settled(at).into_iter().collect();
+                let is_told = self.turns.idle();
+                let id = if is_told { self.stopped.take() } else { own_message() };
+                if let Some(id) = id {
+                    if !is_told {
+                        let time = json!({ "created": event.get("created") });
+                        let marker = json!({ "id": id, "type": "idle", "outcome": "interrupted", "time": time });
+                        events.extend(message_events(project_message(&marker, turn.as_ref(), &self.displays)));
+                    }
+                    // Only here it is said by whom.
+                    let by_user = text(data, "reason") == Some("user");
+                    events.extend(upsert(&id, error_part_id(&id), PartPayload::Stopped(StoppedPart { by_user })));
+                }
+                events.push(TimelineEvent::ExecutionInterrupted);
+                Some(events)
             }
 
             "revert.staged" => {
@@ -504,6 +528,7 @@ impl SessionState {
                     events.extend(self.settled(at));
                 }
                 self.written = Some(message_id.clone());
+                self.stopped = None;
                 let time = Span { began: moment(data, "started").or(at), ended: None };
                 let known =
                     TimelineEvent::MessageFacts { message_id: message_id.clone(), facts: answer_facts(data, time) };
@@ -525,6 +550,7 @@ impl SessionState {
                 if let Some(error) = error_payload(data.get("error")) {
                     self.turns.error_reported();
                     self.failed.insert(id.to_owned());
+                    self.stopped = matches!(error, PartPayload::Stopped(_)).then(|| id.to_owned());
                     events.extend(upsert(id, error_part_id(id), error));
                 }
                 Some(events)
@@ -616,7 +642,12 @@ impl SessionState {
                 message.insert(String::from("id"), Value::from(id.as_str()));
                 message.insert(String::from("type"), Value::from("synthetic"));
                 message.insert(String::from("time"), json!({ "created": event.get("created") }));
-                Some(self.prompt_message(&id, &Value::Object(message)))
+                let mut events = self.prompt_message(&id, &Value::Object(message));
+                if !self.is_running {
+                    // It is only written down, as is the end of what a connector did in the background.
+                    events.retain(|event| !matches!(event, TimelineEvent::ExecutionStarted { .. }));
+                }
+                Some(events)
             }
             "shell.started" | "shell.ended" => {
                 let shell = data.get("shell")?;

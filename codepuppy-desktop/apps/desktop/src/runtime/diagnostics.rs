@@ -19,8 +19,8 @@ use codepuppy_contracts::runtime::{
     ActivationReason, ActivationRecord, RuntimeEvent, RuntimeState, StartupPhase, TransitionGuard,
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
-use codepuppy_engine::sidecar_wire::PermissionStep;
-use codepuppy_platform::system::log_files::LogPort;
+use codepuppy_engine::sidecar_wire::{PermissionStep, UnmaskedSecret};
+use codepuppy_platform::system::log_files::{LogPort, Record};
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
 use super::resource_registry::{AcquireError, ResourceKind};
@@ -160,6 +160,7 @@ struct Entries {
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
     lanes: BTreeMap<&'static str, Arc<LaneGauge>>,
     engine_permissions: VecDeque<EnginePermission>,
+    unmasked: VecDeque<UnmaskedSecret>,
 }
 
 /// One model step as the engine of `generation` told of it.
@@ -181,6 +182,8 @@ pub struct RuntimeDiagnostics {
     entries: Mutex<Entries>,
     frame: FrameThreadWatch,
     log: OnceLock<Arc<dyn LogPort>>,
+    /// Of the last failure on the thread that draws.
+    failure: Mutex<Option<Arc<Record>>>,
 }
 
 fn keep<T>(entries: &mut VecDeque<T>, entry: T) {
@@ -212,6 +215,22 @@ impl RuntimeDiagnostics {
         if let Some(log) = self.log.get() {
             log.write(APPLICATION_LOG, &text());
         }
+    }
+
+    /// Writes down that something failed on this thread, as [`Self::note`] does. On the thread that draws it may be a
+    /// page, which says what became of the [record](Self::take_failure).
+    pub fn failed(&self, text: &str) {
+        let Some(log) = self.log.get() else { return };
+        if self.frame.on_frame_thread() {
+            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(log.keep(APPLICATION_LOG, text));
+        } else {
+            log.write(APPLICATION_LOG, text);
+        }
+    }
+
+    /// What was written down of the failure the thread that draws has just come out of.
+    pub fn take_failure(&self) -> Option<Arc<Record>> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     /// An engine printed `line`.
@@ -294,6 +313,21 @@ impl RuntimeDiagnostics {
     /// How many model steps were told of in two ways.
     pub fn contested_engine_permissions(&self) -> usize {
         self.lock().engine_permissions.iter().filter(|one| one.contested).count()
+    }
+
+    /// An engine says that it could not mask the secrets of something it was about to show.
+    pub fn record_unmasked(&self, told: UnmaskedSecret) {
+        keep(&mut self.lock().unmasked, told);
+    }
+
+    /// Each of those the engines told of, the oldest first.
+    pub fn unmasked(&self) -> Vec<UnmaskedSecret> {
+        self.lock().unmasked.iter().cloned().collect()
+    }
+
+    /// What they told of goes with the data it was about.
+    pub fn forget_unmasked(&self) {
+        self.lock().unmasked.clear();
     }
 
     /// Records one start of a registry resource.

@@ -4,8 +4,9 @@
 use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::{FailureCause, PlannedTask, StepResult};
 
-use super::{MessageRole, SessionTimeline};
+use super::{MessageRole, PartContent, SessionTimeline, TimelinePart};
 
 /// When something began and when it was over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +115,8 @@ pub struct TurnFacts {
     pub model: Option<EngineModelRef>,
     /// What all of it took. Every step of a turn asks the model again, and each of them is an answer of its own.
     pub tokens: Option<TokenCount>,
+    /// The files its calls made or wrote as a whole, as their records call them, in the order they were made.
+    pub made: Vec<String>,
 }
 
 impl SessionTimeline {
@@ -123,15 +126,40 @@ impl SessionTimeline {
         let asked = messages.next_if(|message| message.role == MessageRole::User);
         let began = asked.and_then(|asked| asked.facts.time.began);
         let nothing = TurnFacts { time: Span { began, ended: None }, ..TurnFacts::default() };
-        messages.fold(nothing, |turn, answer| {
+        messages.fold(nothing, |mut turn, answer| {
             let MessageFacts { time, agent, model, tokens } = &answer.facts;
+            let made = answer.parts.iter().filter_map(|part| match &part.content {
+                PartContent::ToolCall(call) => call.display.facts.made.as_deref(),
+                _ => None,
+            });
+            turn.made.extend(made.flatten().cloned());
             TurnFacts {
                 time: Span { began, ended: time.ended },
                 agent: agent.clone().or(turn.agent),
                 model: model.clone().or(turn.model),
                 tokens: tokens.map(|tokens| turn.tokens.unwrap_or_default().with(tokens)).or(turn.tokens),
+                made: turn.made,
             }
         })
+    }
+}
+
+impl SessionTimeline {
+    /// The tasks the assistant plans to do, as it wrote them last. They are only there while it is at work and not
+    /// through with them: a list from before says nothing of a chat that rests (`todoDockVisible` of the released
+    /// client).
+    pub fn tasks_at_hand(&self) -> Option<&[PlannedTask]> {
+        let last = if self.is_running() { self.messages.last_tasks() } else { None };
+        last.filter(|tasks| tasks.iter().any(|task| !task.state.is_over()))
+    }
+}
+
+/// The tasks the assistant wrote down with `part`.
+pub(super) fn tasks_of(part: &TimelinePart) -> Option<&[PlannedTask]> {
+    let PartContent::ToolCall(call) = &part.content else { return None };
+    match call.display.facts.result.as_deref()? {
+        StepResult::Tasks(tasks) => Some(tasks),
+        _ => None,
     }
 }
 
@@ -147,6 +175,6 @@ pub enum TurnPhase {
     /// A request did not go through and is made again, for this time.
     Retries {
         attempt: u32,
-        message: Option<String>,
+        cause: Option<FailureCause>,
     },
 }

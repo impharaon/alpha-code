@@ -1,7 +1,8 @@
 //! What a page tells of a package beside its texts: who stands behind it, its version, what it takes and the
-//! parts it is made of. All of it is what the signed definition says, for a package of the catalog and for an
-//! installed one alike; nothing here decides anything.
+//! parts it is made of; and what its files are known by. All of it is what the signed definition says, for a
+//! package of the catalog and for an installed one alike; nothing here decides anything.
 
+use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value};
 
 use crate::admission::{self, LedgerEntryKind};
@@ -53,6 +54,22 @@ pub enum Reach {
     Address(String),
 }
 
+/// The port of the server on this computer that `url` is the address of; `None` for any other address.
+pub(crate) fn own_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let standard = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let address = rest.split(['/', '?', '#']).next()?;
+    let (host, port) = match address.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, port.parse().ok()?),
+        _ => (address, standard),
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]").then_some(port)
+}
+
 /// One part of a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentFacts {
@@ -95,6 +112,8 @@ pub struct PackageFacts {
     pub tools: Vec<String>,
     /// The keys it needs, by what they are called.
     pub keys: Vec<String>,
+    /// Digests of its files, by which the catalog may take it back.
+    pub files: Vec<Sha256Digest>,
     pub components: Vec<ComponentFacts>,
 }
 
@@ -217,9 +236,10 @@ impl PackageFacts {
     /// Those of the definition `value`. What it does not say stays empty.
     pub fn of(value: &Value) -> Self {
         let of = |pointer: &str| value.pointer(pointer);
-        let files = list(of("/tree")).filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"));
+        let files = || list(of("/tree")).filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"));
         let bytes = |entry: &Value| entry.get("bytes").and_then(Value::as_u64).unwrap_or_default();
-        let tree: Vec<_> = files.filter_map(|entry| Some((entry.get("path")?.as_str()?, bytes(entry)))).collect();
+        let tree: Vec<_> = files().filter_map(|entry| Some((entry.get("path")?.as_str()?, bytes(entry)))).collect();
+        let digest = |entry: &Value| Sha256Digest::parse_prefixed(entry.get("digest")?.as_str()?).ok();
         let programs = string(of("/presentation/runtimeDep"));
         Self {
             version: string(of("/version")),
@@ -235,8 +255,18 @@ impl PackageFacts {
             programs: programs.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
             tools: strings(of("/presentation/tools")),
             keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
+            files: files().filter_map(digest).collect(),
             components: list(of("/entries")).filter_map(|entry| ComponentFacts::of(entry, &tree)).collect(),
         }
+    }
+
+    /// Whether a part of it is a service somewhere else than on this computer; `None` for a package without parts.
+    pub fn is_hosted(&self) -> Option<bool> {
+        let is_elsewhere = |part: &ComponentFacts| match &part.reach {
+            Some(Reach::Address(address)) => own_port(address).is_none(),
+            _ => part.kind == LedgerEntryKind::Cloud,
+        };
+        (!self.components.is_empty()).then(|| self.components.iter().any(is_elsewhere))
     }
 }
 
@@ -246,6 +276,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::definition::PackageDefinition;
 
     /// The definition of `id` as alpha-web published it.
     fn published(id: &str) -> Value {
@@ -255,6 +286,15 @@ mod tests {
         let payload: Value = serde_json::from_str(payload).unwrap();
         let mut packages = payload["packages"].as_array().unwrap().iter();
         packages.find(|package| package["id"] == id).unwrap()["manifest"].clone()
+    }
+
+    /// The catalog takes an installed package back by the same digests as one it offers.
+    #[test]
+    fn the_files_of_a_package_are_those_an_install_is_judged_by() {
+        let definition = published("package:core-skills");
+        let files = PackageFacts::of(&definition).files;
+        assert_eq!(files, PackageDefinition::read(&definition).unwrap().file_digests());
+        assert_eq!(files.len(), 24);
     }
 
     #[test]

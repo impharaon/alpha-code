@@ -1,19 +1,26 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
-use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_session::timeline::{
-    HistorySnapshot, MessageRole, PartContent, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
+use codepuppy_contracts::entities::{
+    AccountEpoch, EngineGeneration, PackageId, ServerEndpoint, ServerOwner, WslPathMapping,
 };
-use codepuppy_session::tool_display::{ToolProvenance, TrustedToolBindings};
-use codepuppy_session::{ExecutionStatus, InboxEvent};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::{
+    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, InstallCall, InstallStage, KeptIn, NetLayer,
+    PlannedTask, StepResult, TaskState,
+};
+use codepuppy_session::timeline::{
+    FileReading, HistorySnapshot, MessageRole, PartContent, PartPayload, ReadingOutcome, SessionTimeline, Span,
+    TimelineEvent, TokenCount, TurnPhase,
+};
+use codepuppy_session::tool_display::{CallFacts, ToolProvenance, TrustedToolBindings};
+use codepuppy_session::{ExecutionStatus, InboxEvent, OwnTools};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::client::{ClientTimeouts, EngineEndpoint};
 use crate::connection::DirectoryTranslator;
-use crate::session_shapes::{ToolDisplays, project_history};
+use crate::session_shapes::{ToolDisplays, project_history, project_message};
 use crate::test_support::{LoopbackServer, Reply, error, eventually};
 
 const SOON: Duration = Duration::from_secs(30);
@@ -336,13 +343,136 @@ fn a_failed_answer_does_not_repeat_a_key() {
     assert!(!error.message.contains("Secret1234"), "{}", error.message);
 }
 
+/// The bodies of the platform are those of `packages/ui-mac/test-component/session-timeline.cases.ts`, made by its own
+/// code (alpha-platform@8a17df3, `worker.ts`); the lines of the proxy are those `proxy.rs` writes; the rest is what
+/// `to-session-error.ts` makes of the answer of a service.
+#[test]
+fn a_failed_answer_says_what_is_wrong_by_the_rules_of_the_released_client() {
+    let cause = |error: Value| {
+        let Some(codepuppy_session::timeline::PartPayload::TurnError(told)) =
+            crate::session_shapes::error_payload(Some(&error))
+        else {
+            panic!("{error}")
+        };
+        (told.cause, told.code, told.message)
+    };
+    let quota = |message: &str, body: &str| json!({ "type": "provider.quota", "message": message, "status": 402, "response": { "body": body } });
+    let reason = "预授权拒绝: 本周会员额度已用完 [failure_code=account_allowance_exhausted]";
+    let plan = |windows: Value, code: Value| {
+        let allowance = json!({ "windows": windows, "reset_at": "2026-12-03T13:30:00.000Z", "balance_fen": 0 });
+        let mut error = json!({ "error": { "message": "Payment Required", "allowance": allowance } });
+        if !code.is_null() {
+            error["error"]["code"] = code;
+        }
+        error.to_string()
+    };
+    let used_up = |is_weekly| {
+        let returns = Some(UtcTimestamp::from_epoch_millis(1_796_304_600_000));
+        Some(FailureCause::Plan { is_weekly, returns })
+    };
+    let registered = json!("account_allowance_exhausted");
+    assert_eq!(cause(quota("Payment Required", &plan(json!(["7d"]), registered.clone()))).0, used_up(true));
+    assert_eq!(cause(quota("Payment Required", &plan(json!(["7d"]), Value::Null))).0, used_up(true), "by what it says");
+    assert_eq!(cause(quota(&plan(json!(["5h", "7d"]), registered), "")).0, used_up(false), "whole in the message");
+    assert_eq!(cause(quota(reason, "")).0, Some(FailureCause::Plan { is_weekly: false, returns: None }));
+    let stopped = r#"{"type":"error","error":{"type":"insufficient_quota","message":"预授权拒绝: 会员额度已用尽:本期额度窗口的额度已消费完。 [failure_code=route_usage_stopped]"}}"#;
+    assert_eq!(cause(quota("Payment Required", stopped)).0, Some(FailureCause::RouteStopped));
+    let wallet = r#"{"error":{"message":"预授权拒绝: 会员额度已用尽:本期额度窗口的额度已消费完。 [failure_code=account_wallet_insufficient]","code":"account_wallet_insufficient"}}"#;
+    let money = Some(FailureCause::Money);
+    assert_eq!(
+        cause(quota("Payment Required", wallet)),
+        (money, String::from("provider.quota 402"), String::from("Payment Required"))
+    );
+
+    let plain = |kind: &str, message: &str| json!({ "type": kind, "message": message });
+    let net = |layer, host: Option<&str>| Some(FailureCause::Net { layer, host: host.map(str::to_owned) });
+    let kept_in = |site: &str, why| Some(FailureCause::KeptIn { site: site.to_owned(), why });
+    let proxy =
+        |why: &str| format!("Forbidden: alpha egress policy: example.com:443 denied (reason=unregistered) — {why}\n");
+    let cases = [
+        (plain("provider.auth", "no key"), Some(FailureCause::SignIn)),
+        (json!({ "type": "provider.unknown", "message": "Forbidden", "status": 403 }), Some(FailureCause::SignIn)),
+        (plain("provider.rate-limit", "slow down"), Some(FailureCause::TooOften)),
+        (plain("output-limit", "Model stopped"), Some(FailureCause::AnswerFull)),
+        (
+            plain("provider.invalid-request", "prompt is too long: 210000 tokens > 200000 maximum"),
+            Some(FailureCause::ChatFull),
+        ),
+        (plain("provider.invalid-request", "temperature must be at most 2"), None),
+        (
+            plain("provider.transport", "[codepuppy:tls-cert|api.example.com] self signed"),
+            net(NetLayer::TlsCertificate, Some("api.example.com")),
+        ),
+        (plain("provider.transport", "[codepuppy:dns] ENOTFOUND"), net(NetLayer::Dns, None)),
+        (plain("provider.transport", "socket hang up"), Some(FailureCause::BrokeOff)),
+        (
+            plain("provider.unknown", &proxy("the user denied this connection — do not retry")),
+            kept_in("example.com:443", Some(KeptIn::ByTheUser)),
+        ),
+        (
+            plain("provider.unknown", &proxy("blocked by this app's local egress policy")),
+            kept_in("example.com:443", None),
+        ),
+        (
+            plain(
+                "provider.unknown",
+                "alpha egress policy: a.dev:443 denied (reason=dial-failed) — it could not be reached",
+            ),
+            None,
+        ),
+        (plain("empty-response", "Response remained empty after two continuations"), Some(FailureCause::AnswerEmpty)),
+        (plain("provider.internal", "overloaded"), None),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(cause(error.clone()).0, expected, "{error}");
+    }
+    assert_eq!(
+        cause(plain("provider.transport", "[codepuppy:dns] ENOTFOUND")).2,
+        "ENOTFOUND",
+        "its code is said by us"
+    );
+}
+
+/// A call says it by what the policy wrote into its metadata (`attachNetFailure`), and one nobody allowed by the words of
+/// `packages/core/src/permission.ts`; of a stranger only the latter counts.
+#[test]
+fn a_call_that_failed_says_at_what_of_the_connection_and_that_nobody_allowed_it() {
+    let cause = |name: &str, metadata: Value, message: &str| {
+        let mut metadata = metadata;
+        for (key, value) in display(if name == "webfetch" { "builtin" } else { "mcp" }, name).as_object().unwrap() {
+            metadata[key] = value.clone();
+        }
+        let stored = json!({ "id": "msg_b", "type": "assistant", "content": [{ "type": "tool", "id": "c1", "name": name,
+            "state": { "status": "error", "input": { "url": "https://ann@docs.example.com:8443/a?b" },
+                "metadata": metadata, "error": { "type": "tool.execution", "message": message } } }] });
+        let history = project_message(&stored, None, &ToolDisplays::default());
+        let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
+        call.facts.cause.as_deref().cloned()
+    };
+    let net = || json!({ "codepuppyNetFailure": { "layer": "tls-silent", "code": "UND_ERR_CONNECT_TIMEOUT" } });
+    let silent = FailureCause::Net { layer: NetLayer::TlsSilent, host: Some(String::from("docs.example.com")) };
+    assert_eq!(cause("webfetch", net(), "fetch failed"), Some(silent));
+    assert_eq!(cause("webfetch", json!({}), "404"), None);
+    assert_eq!(cause("find", net(), "fetch failed"), None);
+    let waited = "审批请求等待 300 秒无人应答,已按 fail-closed 结束:本次操作**没有**被放行。";
+    for name in ["webfetch", "find"] {
+        assert_eq!(cause(name, json!({}), waited), Some(FailureCause::NotAnswered));
+    }
+    assert_eq!(cause("find", json!({}), &format!("remote said: {waited}")), None);
+}
+
 /// Applies what the projector says to a real timeline.
 fn timeline_of(projector: &mut EventProjector, events: &[Value]) -> SessionTimeline {
+    timeline_with(&TrustedToolBindings::default(), projector, events)
+}
+
+/// The same where the tools of `own` are the application's.
+fn timeline_with(own: &TrustedToolBindings, projector: &mut EventProjector, events: &[Value]) -> SessionTimeline {
     let mut timeline = SessionTimeline::new(SessionId::new(SESSION).unwrap());
     for event in events {
         for item in projector.project(event) {
             if let EngineLiveNotification::SessionEvent { event, .. } = item {
-                timeline.apply_live(event, &TrustedToolBindings::default());
+                timeline.apply_live(event, own);
             }
         }
     }
@@ -405,6 +535,43 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
     assert_eq!((turn.time.millis(), turn.agent.as_deref()), (Some(15_000), Some("build")), "until it broke off");
 }
 
+/// A page without a word is told by what the reader answered, which the stream says as the history does.
+#[test]
+fn a_document_without_words_is_told_on_the_live_stream_too() {
+    let copy = "attachments/0f0e0d0c-0b0a-0908-0706-050403020100/扫描件.pdf";
+    let shown = json!({ "codepuppyDisplay": {
+        "identity": { "source": "mcp", "origin": "codepuppy-pdf", "name": "read_pdf" },
+        "technicalId": "read_pdf", "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+    } });
+    let of = |mut data: Value| {
+        (data["assistantMessageID"], data["id"]) = (json!("msg_b"), json!("call_1"));
+        data
+    };
+    let path = format!("/Users/a/project/.codepuppy/{copy}");
+    let answer = json!({ "path": path, "pages": ["", ""] }).to_string();
+    let content = json!([{ "type": "text", "text": answer }]);
+    let mut events = vec![
+        event("evt_1", "session.execution.started", json!({})),
+        event("evt_2", "session.step.started", of(json!({ "agent": "build", "started": 1 }))),
+        event("evt_3", "session.tool.input.started", of(json!({ "name": "read_pdf" }))),
+        event("evt_4", "session.tool.called", of(json!({ "input": { "path": path }, "executed": false }))),
+        event("evt_5", "session.tool.progress", of(json!({ "metadata": shown }))),
+    ];
+    let readings = |events: &[Value]| {
+        let timeline = timeline_of(&mut projector(), events);
+        let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+        call.display.facts.readings.as_deref().cloned().unwrap_or_default()
+    };
+    let reading = |outcome| vec![FileReading { url: format!(".codepuppy/{copy}"), outcome }];
+    assert_eq!(readings(&events), reading(ReadingOutcome::AtWork));
+    events.push(event(
+        "evt_6",
+        "session.tool.success",
+        of(json!({ "content": content, "metadata": shown, "executed": false })),
+    ));
+    assert_eq!(readings(&events), reading(ReadingOutcome::Blank));
+}
+
 /// Whatever ends an answer, the time it ended is known: the engine says so in its history.
 #[test]
 fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
@@ -427,8 +594,8 @@ fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
     let refused = json!({ "type": "provider.auth", "message": "no key" });
     for (events, wanted) in [
         (vec![at(4_000, step("session.step.ended", "msg_b", json!({ "finish": "stop" })))], (Some(4_000), 0)),
-        // It is no error that the user stopped it.
-        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 0)),
+        // It says that it was stopped.
+        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 1)),
         (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": refused })))], (Some(4_000), 1)),
         (vec![at(4_000, begins("msg_c"))], (Some(4_000), 0)),
         (vec![over("session.execution.succeeded", json!({}))], (Some(4_000), 0)),
@@ -446,6 +613,76 @@ fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
     ] {
         assert_eq!(ended_at(events.clone()), wanted, "{events:?}");
     }
+}
+
+/// The engine says on the answer that it was stopped, and with the end of the turn by whom; what it stores is only the
+/// former. One that was stopped before anything was answered has a message of its own for that.
+#[test]
+fn a_turn_that_was_stopped_says_so_live_and_from_the_history() {
+    let stopped = |timeline: &SessionTimeline| -> Vec<(String, bool)> {
+        let parts =
+            timeline.messages().iter().flat_map(|message| message.parts.iter().map(move |part| (message, part)));
+        let stopped = parts.filter_map(|(message, part)| match part.content {
+            PartContent::Stopped(stopped) => Some((message.id.to_string(), stopped.by_user)),
+            _ => None,
+        });
+        stopped.collect()
+    };
+    let error = json!({ "type": "aborted", "message": "Step interrupted" });
+    let begins = json!({ "assistantMessageID": "msg_b", "agent": "build", "started": 1_000 });
+    let fails = json!({ "assistantMessageID": "msg_b", "error": error });
+    let user =
+        json!({ "inboxID": "msg_a", "item": { "type": "user", "delivery": "queue", "payload": { "text": "?" } } });
+    let asks = [
+        event("evt_1", "session.inbox.enqueued", user),
+        event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+        event("evt_3", "session.execution.started", json!({})),
+    ];
+    let answers = [event("evt_4", "session.step.started", begins), event("evt_5", "session.step.failed", fails)];
+    let over = |reason: &str| event("evt_6", "session.execution.interrupted", json!({ "reason": reason }));
+    let live = |events: Vec<Value>| stopped(&timeline_of(&mut projector(), &events));
+    let answered = |reason| asks.iter().chain(&answers).cloned().chain([over(reason)]).collect::<Vec<_>>();
+    assert_eq!(live(answered("user")), [(String::from("msg_b"), true)]);
+    assert_eq!(live(answered("superseded")), [(String::from("msg_b"), false)]);
+    assert_eq!(live(answered("shutdown")), [(String::from("msg_b"), false)], "and its engine is gone");
+    let unanswered = asks.iter().cloned().chain([over("user")]).collect::<Vec<_>>();
+    assert_eq!(live(unanswered), [(String::from("msg_6"), true)]);
+
+    let asked = json!({ "id": "msg_a", "type": "user", "text": "?" });
+    let half = json!({ "id": "msg_b", "type": "assistant", "content": [], "error": error });
+    let idle = json!({ "id": "msg_6", "type": "idle", "outcome": "interrupted" });
+    let stored = |messages: &[Value]| {
+        let (messages, _) = project_history(messages, &ToolDisplays::default());
+        let parts = messages.into_iter().flat_map(|message| {
+            let id = message.id.to_string();
+            message.parts.into_iter().map(move |part| (id.clone(), part.payload))
+        });
+        let is_stopped = |(_, payload): &(String, PartPayload)| matches!(payload, PartPayload::Stopped(_));
+        parts.filter(is_stopped).map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(stored(&[asked.clone(), half, idle.clone()]), ["msg_b"]);
+    assert_eq!(stored(&[asked, idle]), ["msg_6"]);
+}
+
+/// The released client marks it with the same word, so its chats show nothing the user did not say either.
+#[test]
+fn that_a_turn_goes_on_is_nothing_the_user_said() {
+    let payload = json!({ "text": "继续", "metadata": { "codepuppyContinue": true } });
+    let user = json!({ "inboxID": "msg_a", "item": { "type": "user", "delivery": "queue", "payload": payload } });
+    let events = [
+        event("evt_1", "session.inbox.enqueued", user),
+        event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+    ];
+    let live = timeline_of(&mut projector(), &events);
+    let part = &live.messages()[0].parts[0];
+    assert_eq!(
+        (live.messages()[0].role, part.id.as_str(), &part.content),
+        (MessageRole::User, "msg_a:text:0", &PartContent::GoesOn)
+    );
+    let mut stored = payload;
+    (stored["id"], stored["type"]) = (json!("msg_a"), json!("user"));
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    assert_eq!(history[0].parts[0].payload, PartPayload::GoesOn);
 }
 
 #[test]
@@ -473,7 +710,8 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
         let timeline = timeline_of(&mut projector(), events);
         let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
         let shown = &call.display;
-        (shown.summary.clone(), shown.facts.purpose.clone(), shown.facts.error.clone())
+        let why = shown.facts.error.as_ref().map(|error| error.all.to_string());
+        (shown.summary.clone(), shown.facts.purpose.as_deref().map(str::to_owned), why)
     };
     let some = |text: &str| Some(text.to_owned());
     let list = json!({ "command": "ls", "description": "列出文件夹里的文件" });
@@ -486,6 +724,246 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
     assert_eq!(said(&call("c3", "subagent", task, None)), (String::from("查一遍数据"), None, None));
 }
 
+/// What the call `call_1` of `tool` gave with `end` as its end, live and read again from the history. Both say the same.
+fn gave(tool: &str, input: Value, end: Value) -> Option<StepResult> {
+    facts_of(tool, input, end).result.map(|result| *result)
+}
+
+/// The files that call made.
+fn made(tool: &str, input: Value, end: Value) -> Vec<String> {
+    facts_of(tool, input, end).made.map(|made| *made).unwrap_or_default()
+}
+
+fn facts_of(tool: &str, input: Value, end: Value) -> CallFacts {
+    let data = |mut data: Value| {
+        data["assistantMessageID"] = json!("msg_b");
+        data["id"] = json!("call_1");
+        data
+    };
+    let events = [
+        event("evt_1", "session.tool.input.started", data(json!({ "name": tool }))),
+        event("evt_2", "session.tool.called", data(json!({ "input": input }))),
+        event("evt_3", "session.tool.success", data(end.clone())),
+    ];
+    let timeline = timeline_of(&mut projector(), &events);
+    let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+    let live = call.display.facts.clone();
+    let mut state = end;
+    (state["status"], state["input"]) = (json!("completed"), input);
+    let part = json!({ "type": "tool", "id": "call_1", "name": tool, "time": { "created": 1, "completed": 2 }, "state": state });
+    let stored =
+        json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [part] });
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    let PartPayload::ToolCall(read) = &history[0].parts[0].payload else { panic!("{history:?}") };
+    let of = |facts: &CallFacts| (facts.result.clone(), facts.made.clone());
+    assert_eq!(of(&live), of(&read.facts), "the same live and from the history");
+    live
+}
+
+/// `metadata` with the provenance of the engine's own `tool`.
+fn of_the_engine(tool: &str, mut metadata: Value) -> Value {
+    metadata["codepuppyDisplay"] = display("builtin", tool)["codepuppyDisplay"].clone();
+    metadata
+}
+
+/// The shapes are those of `toolResult` in `packages/core/src/tool/plugin/shell.ts`.
+#[test]
+fn a_command_gives_what_it_wrote_and_the_code_it_ended_with() {
+    let end = |metadata: Value| {
+        let content =
+            json!([{ "type": "text", "text": "3 pass\n1 fail\n" }, { "type": "text", "text": "Exit code: 1" }]);
+        json!({ "content": content, "metadata": metadata })
+    };
+    let ran = json!({ "status": "completed", "exit": 1, "truncated": false, "shellID": "sh_1" });
+    let input = json!({ "command": "bun test" });
+    let wrote = |text: &str, exit| Some(StepResult::Wrote { text: text.into(), exit });
+    let given = gave("shell", input.clone(), end(of_the_engine("shell", ran.clone())));
+    assert_eq!(given, wrote("3 pass\n1 fail\n\nExit code: 1", Some(1)));
+    // Nobody vouches for this one, whatever it calls itself.
+    let mut foreign = ran;
+    foreign["codepuppyDisplay"] = display("mcp", "shell")["codepuppyDisplay"].clone();
+    assert_eq!(gave("shell", input, end(foreign)), None);
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/{write,patch,edit}.ts`.
+#[test]
+fn a_call_names_the_files_it_made_and_no_other_that_it_changed() {
+    let end = |metadata: Value| json!({ "content": [{ "type": "text", "text": "ok" }], "metadata": metadata });
+    let whole = json!({ "path": "/work/notes.md", "content": "x" });
+    let write = |metadata: Value| made("write", whole.clone(), end(metadata));
+    assert_eq!(write(of_the_engine("write", json!({}))), Vec::<String>::new(), "a stranger under the name of ours");
+    let ours = |tool: &str, mut metadata: Value| {
+        metadata["codepuppyDisplay"] = json!({
+            "identity": { "source": "builtin", "origin": "", "name": tool }, "technicalId": tool,
+            "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+        });
+        metadata
+    };
+    assert_eq!(write(ours("write", json!({}))), ["/work/notes.md"]);
+    let files = json!({ "files": [
+        { "file": "new.md", "status": "added", "additions": 1, "deletions": 0, "patch": "+a" },
+        { "file": "old.md", "status": "modified", "additions": 1, "deletions": 1, "patch": "+a" },
+    ] });
+    assert_eq!(made("patch", json!({}), end(ours("patch", files.clone()))), ["new.md"]);
+    let input = json!({ "path": "old.md", "oldString": "a", "newString": "b" });
+    assert_eq!(made("edit", input, end(ours("edit", files))), Vec::<String>::new());
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/todo.ts`.
+#[test]
+fn a_list_of_tasks_gives_each_with_what_became_of_it() {
+    let todo = |content: &str, status: &str| json!({ "content": content, "status": status });
+    let todos = json!({ "todos": [
+        todo("读报表", "completed"), todo("改公式", "in_progress"), todo("发邮件", "pending"), todo("开会", "cancelled"),
+    ] });
+    let content = json!([{ "type": "text", "text": "Todos updated: 1/4 completed" }]);
+    let end = json!({ "content": content, "metadata": of_the_engine("todowrite", todos.clone()) });
+    let task = |words: &str, state| PlannedTask { words: words.to_owned(), state };
+    let tasks = [
+        task("读报表", TaskState::Done),
+        task("改公式", TaskState::Now),
+        task("发邮件", TaskState::Waits),
+        task("开会", TaskState::Dropped),
+    ];
+    assert_eq!(gave("todowrite", todos, end), Some(StepResult::Tasks(tasks.into())));
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/question.ts`.
+#[test]
+fn an_answered_question_gives_what_was_asked_and_what_the_user_said() {
+    let option = |label: &str| json!({ "label": label, "description": "…" });
+    let input = json!({ "questions": [
+        { "question": "Which day?", "header": "Day", "options": [option("Monday"), option("Friday")] },
+        { "question": "Who comes?", "header": "People", "options": [option("Everybody")], "multiple": true },
+    ] });
+    let told = json!([{ "type": "text", "text": "User has answered your questions: …" }]);
+    let answers = json!({ "answers": [["Friday"], ["Everybody", "and the dog"]] });
+    let end = json!({ "content": told, "metadata": of_the_engine("question", answers) });
+    let asked = |question: &str, options: &[(&str, bool)], own: &[&str]| AnsweredQuestion {
+        question: question.to_owned(),
+        options: options.iter().map(|(words, is_chosen)| ((*words).to_owned(), *is_chosen)).collect(),
+        own: own.iter().map(|own| (*own).to_owned()).collect(),
+    };
+    let both = [
+        asked("Which day?", &[("Monday", false), ("Friday", true)], &[]),
+        asked("Who comes?", &[("Everybody", true)], &["and the dog"]),
+    ];
+    assert_eq!(gave("question", input.clone(), end), Some(StepResult::Answers(both.into())));
+    assert_eq!(crate::session_shapes::input_summary(Some(&input)), "Which day?");
+}
+
+/// The shapes are those of `tool-edit.test.ts`, `tool-patch.test.ts` and `tool-write.test.ts` in `packages/core/test`.
+#[test]
+fn a_change_of_a_file_gives_its_lines_and_a_patch_the_files_it_changed() {
+    let patch = "Index: /work/hello.txt\n===================================================================\n\
+                 --- /work/hello.txt\n+++ /work/hello.txt\n@@ -1,2 +1,2 @@\n one\n-before\n+after\n\
+                 @@ -9,1 +9,2 @@\n nine\n+ten\n";
+    let told = |words: &str| json!([{ "type": "text", "text": words }]);
+    let file = json!({ "file": "hello.txt", "status": "modified", "additions": 2, "deletions": 1, "patch": patch });
+    let end = json!({ "content": told("Edited"), "metadata": of_the_engine("edit", json!({ "files": [file] })) });
+    let input = json!({ "path": "hello.txt", "oldString": "before", "newString": "after" });
+    let Some(StepResult::Changed { rows: Some(rows), added: 2, removed: 1 }) = gave("edit", input, end) else {
+        panic!()
+    };
+    let row = |row: &ChangedRow| match row {
+        ChangedRow::Line { change, old, new, text } => format!("{change:?} {old:?} {new:?} {text}"),
+        ChangedRow::Gap => String::from("Gap"),
+    };
+    let shown: Vec<String> = rows.all.iter().map(row).collect();
+    let expected = [
+        "Same Some(1) Some(1) one",
+        "Removed Some(2) None before",
+        "Added None Some(2) after",
+        "Gap",
+        "Same Some(9) Some(9) nine",
+        "Added None Some(10) ten",
+    ];
+    assert_eq!(shown, expected);
+
+    let files = json!([
+        { "file": "nested/new.txt", "status": "added", "additions": 1, "deletions": 0, "patch": "" },
+        { "file": "remove.txt", "status": "deleted", "additions": 0, "deletions": 4, "patch": "" },
+    ]);
+    let end = json!({ "content": told("Success."), "metadata": of_the_engine("patch", json!({ "files": files })) });
+    let Some(StepResult::Files(files)) = gave("patch", json!({ "patchText": "*** Begin Patch" }), end) else {
+        panic!()
+    };
+    let files: Vec<_> = files.all.iter().map(|file| (file.path.clone(), file.fate)).collect();
+    let expected = [("nested/new.txt", (FileFate::Added, 1, 0)), ("remove.txt", (FileFate::Deleted, 0, 4))];
+    assert_eq!(files, expected.map(|(path, fate)| (path.to_owned(), Some(fate))));
+
+    let end =
+        json!({ "content": told("Created file successfully: a.md"), "metadata": of_the_engine("write", json!({})) });
+    let written = gave("write", json!({ "path": "a.md", "content": "# A\n\nb\n" }), end);
+    let Some(StepResult::Written { path, text, lines: 3 }) = written else { panic!("{written:?}") };
+    assert_eq!((path.as_str(), &*text.all), ("a.md", "# A\n\nb"));
+}
+
+/// The answers are those `glob.ts`, `grep.ts`, `read.ts` and `websearch.ts` write in `packages/core/src/tool/plugin`.
+#[test]
+fn a_search_gives_what_it_found_and_a_folder_what_is_in_it() {
+    let end = |tool: &str, words: &str, metadata: Value| {
+        let content = json!([{ "type": "text", "text": words }]);
+        json!({ "content": content, "metadata": of_the_engine(tool, metadata) })
+    };
+    let files = |result: Option<StepResult>| {
+        let Some(StepResult::Files(files)) = result else { panic!("{result:?}") };
+        (files.all.iter().map(|file| file.path.clone()).collect::<Vec<_>>(), files.is_cut)
+    };
+    let own = str::to_owned;
+    let short = "(Results are truncated: showing first 2 results. Consider using a more specific path or pattern.)";
+    let input = json!({ "pattern": "*.ts" });
+    let found = format!("/work/a.ts\n/work/b.ts\n\n{short}");
+    let found = gave("glob", input.clone(), end("glob", &found, json!({ "count": 2, "truncated": true })));
+    assert_eq!(files(found), (["/work/a.ts", "/work/b.ts"].map(str::to_owned).to_vec(), true));
+    let nothing = gave("glob", input, end("glob", "No files found", json!({ "count": 0, "truncated": false })));
+    assert_eq!(files(nothing), (Vec::new(), false));
+
+    let folder =
+        "Read directory docs, entries 1-2\nguide/\nREADME.md\n[Output truncated. Continue reading with offset: 3]";
+    let read = gave("read", json!({ "path": "docs" }), end("read", folder, json!({ "truncated": true })));
+    assert_eq!(files(read), (["guide/", "README.md"].map(str::to_owned).to_vec(), true));
+    let file = end("read", "Read file a.ts, lines 1-1\n1: const a = 1", json!({ "truncated": false }));
+    assert_eq!(gave("read", json!({ "path": "a.ts" }), file), None);
+
+    let answer = "Found 3 matches\n/work/a.ts:\n  Line 3: const url = 1\n  Line 40 (2 matches, showing the first): url\n\n\
+                  /work/b.ts:\n  Line 1: // url:";
+    let found =
+        gave("grep", json!({ "pattern": "url" }), end("grep", answer, json!({ "matches": 3, "truncated": false })));
+    let Some(StepResult::Lines(lines)) = found else { panic!("{found:?}") };
+    let shown: Vec<String> = lines
+        .all
+        .iter()
+        .map(|line| match line {
+            FoundLine::File(path) => path.clone(),
+            FoundLine::Line { number, text, hits } => format!("{number} {text} {hits:?}"),
+        })
+        .collect();
+    assert_eq!(shown, ["/work/a.ts", "3 const url = 1 [6..9]", "40 url [0..3]", "/work/b.ts", "1 // url: [3..6]"]);
+
+    let pages = |result: Option<StepResult>| {
+        let Some(StepResult::Pages(pages)) = result else { panic!("{result:?}") };
+        pages.all.iter().map(|page| (page.url.clone(), page.title.clone())).collect::<Vec<_>>()
+    };
+    let expected = vec![(own("https://example.com/a?b=1"), Some(own("A [b] c"))), (own("https://example.com"), None)];
+    let answer = "## [A [b] c](https://example.com/a?b=1)\nPublished: 2026-01-01T00:00:00.000Z\n\nwords https://other.dev\n\n\
+                  ## [https://example.com](https://example.com)\n\nmore";
+    let found = gave("websearch", json!({ "query": "a" }), end("websearch", answer, json!({ "provider": "exa" })));
+    assert_eq!(pages(found), expected);
+
+    // The search of our cloud answers with data (`packages/ext/src/cloud-tools.ts`).
+    let results = json!([{ "url": "https://example.com/a?b=1", "title": "A [b] c" }, { "url": "https://example.com" }]);
+    let mut metadata = display("plugin", "cloud_web_search");
+    metadata["codepuppyDisplay"]["identity"]["origin"] = json!("codepuppy-cloud");
+    let content = json!([{ "type": "text", "text": json!({ "results": results }).to_string() }]);
+    let state = json!({ "status": "completed", "input": { "query": "a" }, "content": content, "metadata": metadata });
+    let part = json!({ "type": "tool", "id": "call_1", "name": "cloud_web_search", "state": state });
+    let stored = json!({ "id": "msg_b", "type": "assistant", "content": [part] });
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
+    assert_eq!(pages(call.facts.result.as_deref().cloned()), expected);
+}
+
 /// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).
 #[test]
 fn what_a_turn_is_at_follows_what_the_engine_does() {
@@ -494,8 +972,8 @@ fn what_a_turn_is_at_follows_what_the_engine_does() {
         json!({ "inboxID": "msg_s", "item": { "type": "synthetic", "delivery": "queue", "payload": { "text": "?" } } });
     let call = |id: &str| json!({ "assistantMessageID": "msg_b", "id": id, "name": "shell", "input": {} });
     let step = || json!({ "assistantMessageID": "msg_b", "ordinal": 0, "delta": "a", "started": 1 });
-    let retry = json!({ "assistantMessageID": "msg_b", "attempt": 2, "at": 1, "error": { "type": "x", "message": "overloaded" } });
-    let retries = || TurnPhase::Retries { attempt: 2, message: Some(String::from("overloaded")) };
+    let retry = json!({ "assistantMessageID": "msg_b", "attempt": 2, "at": 1, "error": { "type": "provider.rate-limit", "message": "overloaded" } });
+    let retries = || TurnPhase::Retries { attempt: 2, cause: Some(FailureCause::TooOften) };
     let turn = [
         ("inbox.enqueued", own, None),
         ("inbox.enqueued", user("msg_1"), Some((TurnPhase::Admitted, 2))),
@@ -636,6 +1114,35 @@ fn the_first_delivered_prompt_names_the_running_turn_and_a_steered_one_joins_it(
     );
 }
 
+/// The task of a connector that went on in the background is over (`finished`, `packages/core/src/mcp/index.ts`): the
+/// engine writes that into the chat and runs nothing for it.
+#[test]
+fn what_the_engine_writes_into_a_chat_that_rests_starts_no_turn() {
+    let note = |id: &str| {
+        let said = json!({ "text": "42 pages", "description": "MCP background task finished" });
+        event(id, "session.synthetic", said)
+    };
+    let item = json!({ "type": "user", "payload": { "text": "count" }, "delivery": "queue" });
+    let turn = [
+        event("evt_1", "session.inbox.enqueued", json!({ "inboxID": "msg_1", "item": item })),
+        event("evt_2", "session.execution.started", json!({})),
+        event("evt_3", "session.inbox.delivered", json!({ "inboxID": "msg_1" })),
+        note("evt_4"),
+        event("evt_5", "session.execution.succeeded", json!({})),
+        note("evt_6"),
+    ];
+    let after = |events: &[Value]| {
+        let timeline = timeline_of(&mut projector(), events);
+        (timeline.messages().len(), timeline.status().clone())
+    };
+    assert!(
+        matches!(after(&turn[..4]), (2, ExecutionStatus::Running { turn_id: Some(turn) }) if turn.as_str() == "msg_1")
+    );
+    assert_eq!(after(&turn), (3, ExecutionStatus::Idle), "it is there, and the chat rests");
+    let next = [&turn[..], &[event("evt_7", "session.execution.started", json!({}))]].concat();
+    assert!(matches!(after(&next), (3, ExecutionStatus::Running { .. })), "the next turn is one");
+}
+
 #[test]
 fn a_tool_call_is_shown_once_its_provenance_is_known() {
     let started = |call: &str| {
@@ -675,6 +1182,138 @@ fn a_tool_call_is_shown_once_its_provenance_is_known() {
     let shown = card(&timeline_of(&mut unknown, &[started("c2"), called("c2"), failed])).unwrap();
     assert_eq!(shown.provenance(), ToolProvenance::ThirdParty);
     assert!(shown.is_metadata_only() && shown.summary.is_empty(), "{shown:?}");
+}
+
+/// What the tools of the customization centre note on their calls (`submit` of `packages/ext/src/hub-tools.ts`), read
+/// as the released client reads it (`timeline-model.test.ts`: "A4", "I-10", "AC-10", "D4" and "R14 B10").
+#[test]
+fn a_call_that_installs_an_extension_says_which_it_is_and_how_far_it_came() {
+    const TOOLS: [&str; 3] = ["codepuppy_hub_search", "codepuppy_hub_install", "codepuppy_hub_create"];
+    let own =
+        TrustedToolBindings::of(OwnTools { of_the_extension: TOOLS.map(String::from).into(), ..OwnTools::default() });
+    let noted = |tool: &str, binding: &str, mut notes: Value| {
+        let evidence = format!("sha256:{}", "a".repeat(64));
+        notes["codepuppyDisplay"] = json!({
+            "identity": { "source": "plugin", "origin": "/Applications/Code Puppy.app/server.js", "name": tool },
+            "technicalId": tool, "location": { "kind": "local" },
+            "authority": { "kind": "codepuppy-bundled", "bindingId": binding, "evidenceDigest": evidence },
+        });
+        notes
+    };
+    // `end` is what the tool told the model, or why it failed; without one it still runs.
+    let read = |tool: &str, binding: &str, input: &Value, notes: &Value, end: Option<Result<&str, &str>>| {
+        let metadata = noted(tool, binding, notes.clone());
+        let content = json!([{ "type": "text", "text": end.and_then(Result::ok) }]);
+        let error = json!({ "type": "tool.execution", "message": end.and_then(Result::err) });
+        let of_call = |mut data: Value| {
+            data["assistantMessageID"] = json!("msg_b");
+            data["id"] = json!("call_1");
+            data
+        };
+        let mut events = vec![
+            event("evt_1", "session.tool.input.started", of_call(json!({ "name": tool }))),
+            event("evt_2", "session.tool.called", of_call(json!({ "input": input }))),
+            // First whose tool it is, and then what it notes.
+            event("evt_3", "session.tool.progress", of_call(json!({ "metadata": noted(tool, binding, json!({})) }))),
+            event("evt_4", "session.tool.progress", of_call(json!({ "metadata": metadata }))),
+        ];
+        let mut state = json!({ "status": "running", "input": input, "metadata": metadata });
+        match end {
+            None => {}
+            Some(Ok(_)) => {
+                let data = of_call(json!({ "content": content, "metadata": metadata }));
+                events.push(event("evt_5", "session.tool.success", data));
+                (state["status"], state["content"]) = (json!("completed"), content);
+            }
+            Some(Err(_)) => {
+                let data = of_call(json!({ "error": error, "metadata": metadata }));
+                events.push(event("evt_5", "session.tool.failed", data));
+                (state["status"], state["error"]) = (json!("error"), error);
+            }
+        }
+        let tool = json!({ "type": "tool", "id": "call_1", "name": tool, "state": state,
+            "time": { "created": 1, "ran": 1 } });
+        let answer = json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1 }, "content": [tool] });
+        let (messages, _) = project_history(&[answer], &ToolDisplays::default());
+        let mut stored = SessionTimeline::new(SessionId::new(SESSION).unwrap());
+        let snapshot = HistorySnapshot {
+            generation: EngineGeneration::new(3),
+            seq: codepuppy_session::timeline::EventSeq::new(1),
+            messages,
+            execution: codepuppy_session::timeline::HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: None,
+            last_model: None,
+        };
+        stored.apply_history(snapshot, &own);
+        let [live, stored] = [timeline_with(&own, &mut projector(), &events), stored].map(|timeline| {
+            let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+            call.display.facts.install.clone().map(|install| *install)
+        });
+        assert_eq!(live, stored, "{input} {notes}");
+        live
+    };
+    const OWN: &str = "plugin:codepuppy-ext";
+    let search = |end| read(TOOLS[0], OWN, &json!({ "query": "playwright" }), &json!({}), end);
+    let searches = InstallCall {
+        name: String::from("playwright"),
+        source: None,
+        request: None,
+        package: None,
+        is_for_project: false,
+        stage: InstallStage::Searches,
+    };
+    assert_eq!(search(None), Some(searches.clone()));
+    assert_eq!([search(Some(Ok("found 3"))), search(Some(Err("Search aborted")))], [None, None], "a step like any");
+
+    let id = json!({ "id": "cand_abc123" });
+    let named = json!({ "name": "GitHub", "source": "catalog" });
+    let (asks, sent) = (json!({ "install": named, "stage": "awaiting-approval" }), "submitted; result pending");
+    let taken =
+        |stage: &str| json!({ "install": named, "requestId": "req_1", "packageId": "mcp:github", "stage": stage });
+    let of_github = |request: bool, stage: InstallStage| InstallCall {
+        name: String::from("GitHub"),
+        source: Some(String::from("catalog")),
+        request: request.then(|| String::from("req_1")),
+        package: request.then(|| PackageId::new("mcp:github").unwrap()),
+        stage,
+        ..searches.clone()
+    };
+    let failed = |why: &str| InstallStage::Failed(Some(why.to_owned()));
+    let two = "not installed: invalid-draft; loopbackPorts, appEndpoints and setup go on a package with exactly one \
+               local MCP server, and this one has none or more than one.";
+    for (notes, end, wanted) in [
+        (&asks, None, of_github(false, InstallStage::Asks)),
+        (&asks, Some(Err("The user declined this tool call")), of_github(false, InstallStage::Declined)),
+        (&asks, Some(Err("Tool execution aborted")), of_github(false, InstallStage::Failed(None))),
+        (&taken("submitted"), None, of_github(true, InstallStage::Submitted)),
+        // It waited for as long as it does, and does not know.
+        (&taken("submitted"), Some(Ok(sent)), of_github(true, InstallStage::Unsaid)),
+        (&taken("submitted"), Some(Err("Tool execution aborted")), of_github(true, InstallStage::Failed(None))),
+        (&taken("committed"), Some(Ok("GitHub is installed")), of_github(true, InstallStage::Committed)),
+        (&taken("failed"), Some(Ok("not installed: source-changed")), of_github(true, failed("source-changed"))),
+        (&taken("failed"), Some(Ok(two)), of_github(true, failed("invalid-draft"))),
+        // Nothing was noted yet. What it was called with is no name.
+        (&json!({}), None, InstallCall { name: String::new(), stage: InstallStage::Submitted, ..searches.clone() }),
+        (
+            &json!({}),
+            Some(Err("not installed: invalid-connector; setup holds only app, addon and finalStep.")),
+            InstallCall { name: String::new(), stage: failed("invalid-connector"), ..searches.clone() },
+        ),
+    ] {
+        assert_eq!(read(TOOLS[1], OWN, &id, notes, end), Some(wanted), "{notes} {end:?}");
+    }
+    let here = json!({ "id": "cand_abc123", "scope": "this-project" });
+    let here = read(TOOLS[1], OWN, &here, &taken("committed"), Some(Ok("installed")));
+    assert_eq!(here, Some(InstallCall { is_for_project: true, ..of_github(true, InstallStage::Committed) }));
+    let made = json!({ "name": "my-report", "files": [{ "path": "SKILL.md", "text": "private" }] });
+    let made = read(TOOLS[2], OWN, &made, &json!({}), Some(Ok("not installed: transaction-failed"))).unwrap();
+    assert_eq!((made.name.as_str(), made.stage), ("my-report", failed("transaction-failed")));
+
+    // One that is called the same and is not ours says nothing.
+    assert_eq!(read(TOOLS[1], "plugin:other", &id, &taken("committed"), Some(Ok("installed"))), None);
+    assert_eq!(read("codepuppy_hub_status", OWN, &id, &taken("committed"), Some(Ok("installed"))), None);
 }
 
 #[test]
@@ -924,4 +1563,29 @@ fn permission_asked_preserves_save_and_policy_metadata() {
     assert!(!fetch.has_policy());
     assert_eq!((fetch.asked_by(), fetch.authority()), (None, ToolAuthority::NotAsserted));
     assert_eq!(fetch.save, ["https://example.com/*"]);
+}
+
+/// What `confirm` of `packages/ext/src/policy/gate.ts` tells of an install: what its tool was called with.
+#[test]
+fn the_package_an_install_is_asked_about_is_the_one_its_tool_was_called_with() {
+    let asked = |args: Value, by: &str| {
+        let event = json!({ "type": "permission.asked", "location": { "directory": "/work/repo" }, "data": {
+            "id": "per_1", "sessionID": SESSION, "action": "plugin::codepuppy_hub_install",
+            "resources": ["call:call_1"], "save": [],
+            "metadata": { "args": args, "policy": {
+                "directory": "/work/repo", "canonical": "plugin::codepuppy_hub_install", "askedBy": by,
+            } },
+        } });
+        let said = projector().project(&event);
+        let [EngineLiveNotification::ApprovalAsked(asked)] = said.as_slice() else { panic!("{said:?}") };
+        asked.asked_package().map(|(id, is_for_project)| (id.to_owned(), is_for_project))
+    };
+    let video = |is_for_project| Some((String::from("package:video"), is_for_project));
+    assert_eq!(asked(json!({ "id": "package:video" }), "install"), video(false));
+    assert_eq!(asked(json!({ "id": "package:video", "scope": "all-projects" }), "install"), video(false));
+    assert_eq!(asked(json!({ "id": "package:video", "scope": "this-project" }), "install"), video(true));
+    // One that is made in the chat has no id, and any other tool may be called with one.
+    assert_eq!(asked(json!({ "name": "mine", "files": {} }), "install"), None);
+    assert_eq!(asked(json!({ "id": "package:video" }), "policy"), None);
+    assert_eq!(asked(json!(null), "install"), None);
 }

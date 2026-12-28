@@ -24,19 +24,23 @@ use codepuppy_cloud::{
 };
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_engine::connector_runtime::ConnectorNews;
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
-    UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallRequest, DiagnosticsReport, EngineHeartbeat, HubDiagnosticsReply, HubDiagnosticsRequest, HubInstallReply,
+    HubInstallRequest, JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
+    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, ReplyWritten, SidecarInbound};
+use codepuppy_extensions::catalog::CatalogFreshness;
+use codepuppy_extensions::chat_install::AllowedInstalls;
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer};
+use super::connector_apps::ConnectorAppsPort;
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
 use super::*;
@@ -243,9 +247,9 @@ impl InstalledPackages {
     }
 }
 
-/// How long an engine that asks for an install is kept waiting for the user. It gives up after twenty
-/// seconds (`DEFAULT_TIMEOUT_MS` of `packages/ext/src/hub-bridge.ts`).
-const INSTALL_ANSWER: Duration = Duration::from_secs(15);
+/// For how long another document of the catalog is still asked for while an engine waits, which gives up after twenty
+/// seconds (`DEFAULT_TIMEOUT_MS` of `packages/ext/src/hub-bridge.ts`). What was read last counts then.
+const CATALOG_ANSWER: Duration = Duration::from_secs(10);
 
 /// The domains of this host. Each answers its own questions, and none knows of another.
 struct HostDomains {
@@ -254,7 +258,9 @@ struct HostDomains {
     clock: Arc<dyn ClockPort>,
     notes: Arc<AnswerNotes>,
     gate: Arc<AnswerGate>,
-    patience: Duration,
+    /// The installs the user allowed on their cards.
+    allowed: Arc<Mutex<AllowedInstalls>>,
+    language: &'static str,
 }
 
 impl HostDomains {
@@ -266,26 +272,12 @@ impl HostDomains {
 }
 
 impl DelegatedAnswers for HostDomains {
-    /// The engine hears whether it was installed when the user decides while it waits. Later than that it
-    /// hears that the install was taken on, and the page goes on asking.
+    /// The engine hears at once that it was taken on, and by its name what becomes of it (`codepuppy.hub.request`).
     fn install(&self, engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
-        let asked = self.packages(|host| host.request_from_chat(request, engine.account_epoch))?;
-        let awaited = match asked {
-            Ok(awaited) => awaited,
-            Err(refusal) => return Some(HubInstallReply::refused(refusal)),
-        };
+        let (account, allowed) = (engine.account_epoch, self.allowed.as_ref());
+        let asked = self.packages(|host| host.request_from_chat(request, account, allowed, self.language))?;
         self.notes.extensions.store(true, Ordering::SeqCst);
-        // A clear of the data root waits for this answer, and takes with it what waits for the user.
-        let installed = awaited.wait(self.patience, || !self.gate.is_shut());
-        if installed.is_none() && self.gate.is_shut() {
-            self.packages(|host| host.decline_request(&request.request_id));
-            self.notes.extensions.store(true, Ordering::SeqCst);
-            return Some(HubInstallReply::refused(HubInstallRefusal::Unavailable));
-        }
-        Some(match installed {
-            Some(false) => HubInstallReply::refused(HubInstallRefusal::Unavailable),
-            Some(true) | None => HubInstallReply::ACCEPTED,
-        })
+        Some(asked.map_or_else(HubInstallReply::refused, |()| HubInstallReply::ACCEPTED))
     }
 
     fn skill_consent(&self, _engine: &AskingEngine, request: &SkillConsentRequest) -> Option<SkillConsentReply> {
@@ -391,10 +383,22 @@ pub struct SidecarAnswers {
     clock: Arc<dyn ClockPort>,
     notes: Arc<AnswerNotes>,
     gate: Arc<AnswerGate>,
+    /// How the catalog was asked last what it has.
+    freshness: Arc<Mutex<CatalogFreshness>>,
+    diagnostics: Arc<RuntimeDiagnostics>,
     delegated: Arc<dyn DelegatedAnswers>,
+    /// It keeps the engine, which keeps this.
+    connector_apps: Option<Weak<dyn ConnectorAppsPort>>,
 }
 
 impl SidecarAnswers {
+    /// The engine of `generation` tells what happened at its connectors.
+    pub fn connectors_told(&self, generation: EngineGeneration, news: ConnectorNews) {
+        if let Some(apps) = self.connector_apps.as_ref().and_then(Weak::upgrade) {
+            apps.told(generation, news);
+        }
+    }
+
     /// The same answers, with `delegated` for the questions of the other domains.
     #[must_use]
     pub fn delegating_to(self, delegated: Arc<dyn DelegatedAnswers>) -> Self {
@@ -563,13 +567,30 @@ impl SidecarAnswers {
                 HostReply::HubStatus(self.extensions(admitted, |host| host.hub_status(request, self.language))?)
             }
             SidecarInbound::HubInstallSubject(request) => {
-                HostReply::HubInstallSubject(self.extensions(admitted, |host| host.hub_install_subject(request))?)
+                self.ask_catalog(admitted);
+                let subject = |host: &mut ExtensionsHost| host.hub_install_subject(request, self.language);
+                HostReply::HubInstallSubject(self.extensions(admitted, subject)?)
             }
+            SidecarInbound::HubRequest(query) => {
+                HostReply::HubRequest(self.extensions(admitted, |host| host.hub_request(query, engine.account_epoch))?)
+            }
+            SidecarInbound::SourcesSearch(request) => {
+                self.ask_catalog(admitted);
+                let search = self.ids.mint_request_id().ok()?.as_str().to_owned();
+                let find = |host: &mut ExtensionsHost| host.search_sources(request, search, self.language);
+                HostReply::SourcesSearch(self.extensions(admitted, find)?)
+            }
+            SidecarInbound::PackageAuthorization(request) => {
+                let wanted = |host: &mut ExtensionsHost| host.package_authorization(request, self.language);
+                HostReply::PackageAuthorization(self.extensions(admitted, wanted)?)
+            }
+            SidecarInbound::HubDiagnostics(request) => HostReply::HubDiagnostics(self.diagnosed(admitted, request)?),
             SidecarInbound::PackageSource(_) => {
                 HostReply::PackageSource(self.extensions(admitted, |host| host.package_source())?)
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
             SidecarInbound::HubInstall(request) => {
+                self.ask_catalog(admitted);
                 HostReply::HubInstall(admitted.answering(|| self.delegated.install(engine, request))?)
             }
             SidecarInbound::SkillConsent(request) => {
@@ -600,6 +621,7 @@ impl SidecarAnswers {
             | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
             | SidecarInbound::FolderReady(_)
+            | SidecarInbound::Connectors(_)
             // The start of a connector is the composition's: it knows the installation and the way out.
             | SidecarInbound::ConnectorLaunch(_)
             | SidecarInbound::LaunchChanged(_)
@@ -683,10 +705,8 @@ impl SidecarAnswers {
     /// run. Returns whether the host could take it in.
     pub fn engine_says(&self, admitted: &AdmittedAnswer, engine: EngineGeneration, beat: &EngineHeartbeat) -> bool {
         self.take_in(admitted, |host| {
-            beat.refusals.iter().fold(host.list_read(engine, beat.revision), |is_news, one| {
-                let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
-                host.code_refused(engine, code, one.code) || is_news
-            })
+            let is_read = host.list_read(engine, beat.revision);
+            host.code_refused_now(engine, &beat.refusals) || is_read
         })
     }
 
@@ -702,6 +722,33 @@ impl SidecarAnswers {
 
     fn extensions<T>(&self, admitted: &AdmittedAnswer, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
         if admitted.is_current() { self.packages.ask(ask) } else { None }
+    }
+
+    /// Reads what is published now before an engine hears what the catalog has, unless that was read a moment ago: no
+    /// page may have been open for days. Where it does not answer, what was read last counts.
+    fn ask_catalog(&self, admitted: &AdmittedAnswer) {
+        let freshness = || self.freshness.lock().unwrap_or_else(PoisonError::into_inner);
+        if !freshness().is_due(false, self.clock.monotonic()) {
+            return;
+        }
+        // One that is connected to no catalog has none to ask.
+        let Some(Ok(fetch)) = self.extensions(admitted, |host| host.catalog_fetch()) else { return };
+        let until = Instant::now() + CATALOG_ANSWER;
+        let candidate = fetch.run(self.clock.as_ref(), || !self.gate.is_shut() && Instant::now() < until);
+        let accept = |host: &mut ExtensionsHost| candidate.and_then(|it| host.accept_catalog(&it, self.clock.as_ref()));
+        if let Some(accepted) = self.extensions(admitted, accept) {
+            freshness().record(self.clock.monotonic(), accepted.is_ok());
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn diagnosed(&self, admitted: &AdmittedAnswer, request: &HubDiagnosticsRequest) -> Option<HubDiagnosticsReply> {
+        let at = self.clock.now_utc();
+        let extensions = self.extensions(admitted, |host| host.diagnosed(request, self.language, at))?;
+        let [version, channel, os] = crate::bindings::build_identity::diagnosed_build();
+        let diagnostics = self.diagnostics.unmasked();
+        let report = DiagnosticsReport { version, channel, os, extensions, diagnostics };
+        Some(HubDiagnosticsReply::Report { report })
     }
 
     fn record_job(&self, session: &str, news: JobNews) {
@@ -755,7 +802,8 @@ impl HostCore {
             clock: Arc::clone(&self.kernel.clock),
             notes: Arc::clone(self.cloud.answered()),
             gate: Arc::clone(self.cloud.answering()),
-            patience: INSTALL_ANSWER,
+            allowed: Arc::clone(self.extensions.allowed_in_chats()),
+            language: customization::language(self.kernel.locale),
         };
         SidecarAnswers {
             packages,
@@ -768,7 +816,10 @@ impl HostCore {
             clock: Arc::clone(&self.kernel.clock),
             notes: Arc::clone(self.cloud.answered()),
             gate: Arc::clone(self.cloud.answering()),
+            freshness: Arc::clone(self.extensions.freshness()),
+            diagnostics: Arc::clone(&self.kernel.diagnostics),
             delegated: Arc::new(domains),
+            connector_apps: self.workspace.connector_apps().map(Arc::downgrade),
         }
     }
 
@@ -827,6 +878,7 @@ mod tests {
     use std::time::Duration;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_engine::sidecar_wire::{HubInstallRefusal, HubRequestQuery, HubRequestReply};
 
     use super::*;
 
@@ -979,9 +1031,23 @@ mod tests {
         assert_eq!(answers.answer(&engine(), &video(query)), failed("unavailable"));
         let again = serde_json::json!({ "action": "prepare", "requestId": "vid_1", "request": cut(|_| ())["request"] });
         assert_eq!(answers.answer(&engine(), &video(again)), failed("video_request_invalid"));
-        // The catalog was never read, so nobody can tell whether there is such a package.
-        let refused = HubInstallReply::refused(HubInstallRefusal::Unavailable);
-        assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(refused)));
+        // The catalog was never read, so nobody can tell whether there is such a package: what becomes of it is asked
+        // for by its name.
+        let name = |request: &str| HubRequestQuery { request_id: request.to_owned() };
+        let known = |request: &str| match answers.answer(&engine(), &SidecarInbound::HubRequest(name(request))) {
+            Some(HostReply::HubRequest(HubRequestReply::Known { record })) => serde_json::to_value(record).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(known("install_0001"), serde_json::Value::Null, "nobody asked for it yet");
+        assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
+        assert_eq!(known("install_0001")["outcome"]["code"], "source-unreachable");
+        assert_eq!(known("install_0002"), serde_json::Value::Null);
+        // Asked for once more under that name it is the same, and something else may not go by it.
+        assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
+        let SidecarInbound::HubInstall(mut other) = install() else { panic!() };
+        other.agent = String::from("plan");
+        let refused = HostReply::HubInstall(HubInstallReply::refused(HubInstallRefusal::Invalid));
+        assert_eq!(answers.answer(&engine(), &SidecarInbound::HubInstall(other)), Some(refused));
         let nonsense = SidecarInbound::SkillConsent(Box::new(SkillConsentRequest { command: None }));
         let broken = SkillConsentReply::failed(SkillConsentFailure::IntegrityError);
         assert_eq!(answers.answer(&engine(), &nonsense), Some(HostReply::SkillConsent(broken)));

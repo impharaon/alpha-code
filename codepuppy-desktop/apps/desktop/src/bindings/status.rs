@@ -375,6 +375,7 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::Supervisor(SupervisorError::Quarantined) => Message::CustomizationQuarantined,
         CustomizationError::Supervisor(SupervisorError::GenerationUnavailable) => Message::ConversationEngineOffline,
         CustomizationError::Withdrawn => Message::CustomizationWithdrawn,
+        CustomizationError::Domain(ExtensionsError::Withdrawn) => Message::CustomizationGoneShort,
         CustomizationError::ConsentChanged | CustomizationError::Refused(InstallRefusal::UndeclaredGrant(_)) => {
             Message::CustomizationConsentChanged
         }
@@ -697,6 +698,7 @@ mod tests {
                 CustomizationError::Supervisor(SupervisorError::Quarantined).into(),
                 CustomizationError::Supervisor(SupervisorError::GenerationUnavailable).into(),
                 CustomizationError::Withdrawn.into(),
+                CustomizationError::Domain(ExtensionsError::Withdrawn).into(),
                 CustomizationError::ConsentChanged.into(),
                 CustomizationError::Ledger(PackagesDbError::ChannelRollback).into(),
                 CustomizationError::Archive(ArchiveRefusal::Unsupported).into(),

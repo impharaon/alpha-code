@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,16 @@ impl PendingReply {
                 return None;
             }
             state = self.shared.wait(state, left);
+        }
+    }
+
+    /// Tells the engine that nobody waits for it any more. One that answered already hears nothing.
+    pub(crate) fn give_up(&self) {
+        let mut state = self.shared.state();
+        if state.outcomes.get(&self.id).is_some_and(Option::is_none)
+            && let Ok(frame) = (HostNotice::ConnectorGivenUp { request: self.id }).encode(&mut state.mux)
+        {
+            state.queue(&frame);
         }
     }
 }
@@ -544,6 +554,18 @@ pub(super) struct Link {
     shared: Arc<Shared>,
 }
 
+/// The link for who may outlive it.
+#[derive(Clone, Debug)]
+pub(crate) struct PipeTo(Weak<Shared>);
+
+impl PipeTo {
+    /// See [`Link::request`]. Refused once the engine is gone.
+    pub fn request<B: Serialize>(&self, kind: &str, reply_kind: &str, body: &B) -> Result<PendingReply, WireError> {
+        let shared = self.0.upgrade().ok_or(WireError::Mux(MuxError::Retired))?;
+        Link { shared }.request(kind, reply_kind, body)
+    }
+}
+
 /// What the link's own thread hands to the host, in order.
 pub(super) struct Calls(Receiver<Arrival>);
 
@@ -674,6 +696,10 @@ impl Link {
         let pushed = PushedRevision { shared: Arc::clone(&self.shared), key };
         self.notify(notice)?;
         Ok(pushed)
+    }
+
+    pub fn pipe(&self) -> PipeTo {
+        PipeTo(Arc::downgrade(&self.shared))
     }
 
     /// Asks the engine something; it is sent once.

@@ -1,11 +1,12 @@
-//! What takes the window until it is answered: `Dialog`, `AlertDialog`, `ConsentDialog` and `Sheet`.
+//! What takes the window until it is answered: `Dialog`, `PictureDialog`, `AlertDialog`, `ConsentDialog` and
+//! `Sheet`.
 //!
 //! One that is in the tree of the page is open, wherever in it it stands. The keyboard stays in it, starting
 //! at the first text field, else at the first button, and goes back to where it was when it closes.
 
-use rune::{El, ScrollSpec, Transition, col, el, row};
+use rune::{El, ScrollSpec, SurfaceFit, Transition, col, el, row};
 
-use super::draw::{Draw, over_window, popup_surface, raised};
+use super::draw::{Draw, Picture, over_window, popup_surface, raised};
 use super::layout::{TextSize, Weight};
 use super::{
     Button, ButtonLook, ChoiceLabel, Fact, IconButton, Node, NodeKey, OptionalLabel, Part, Places, Risk, RiskTag, Role,
@@ -13,6 +14,7 @@ use super::{
 };
 use crate::i18n::Message;
 use crate::icons::{IconName, icon};
+use crate::render::raster_pixels;
 use crate::theme::Swatch;
 use crate::tokens::radius;
 
@@ -89,12 +91,19 @@ fn lined(part: El, sides: [f32; 4], line: Swatch) -> El {
 /// Points between what is in a dialog.
 const BODY_GAP: f32 = 12.0;
 
+/// Points at both sides of what is in a dialog.
+const BODY_SIDE: f32 = 20.0;
+
+/// The body of a dialog, which scrolls where the window is not high enough.
+fn scrolled(body: Vec<El>) -> El {
+    let body = col().w_full().gap(BODY_GAP).pt(12.0).pb(20.0).px(BODY_SIDE).children(body);
+    col().w_full().min_h(0.0).shrink().scroll(ScrollSpec::default()).child(body)
+}
+
 /// The panel of a dialog from its head, its body and its foot, in the middle of the window.
-fn boxed(draw: &Draw<'_>, over: Over<'_>, size: DialogSize, head: El, body: Vec<El>, foot: Option<El>) -> El {
+fn boxed(draw: &Draw<'_>, over: Over<'_>, size: DialogSize, head: El, body: El, foot: Option<El>) -> El {
     let palette = draw.palette();
-    let head = head.items_start().gap(12.0).pt(20.0).px(20.0);
-    let body = col().w_full().gap(BODY_GAP).pt(12.0).pb(20.0).px(20.0).children(body);
-    let body = col().w_full().min_h(0.0).shrink().scroll(ScrollSpec::default()).child(body);
+    let head = head.items_start().gap(12.0).pt(20.0).px(BODY_SIDE);
     let foot = foot.map(|foot| {
         let foot = foot.items_center().justify_end().gap(8.0).px(20.0).py(12.0).flex_wrap();
         let foot = foot.fill(palette.subtle_background.color()).corners([0.0, 0.0, radius::LG, radius::LG]);
@@ -213,7 +222,90 @@ impl Part for Dialog {
             let start = row().items_center().gap(8.0).grow(1.0).shrink().children(draw.nodes(start));
             row().child(start).children(draw.nodes(buttons))
         });
-        boxed(draw, over, self.size, head, body, foot)
+        boxed(draw, over, self.size, head, scrolled(body), foot)
+    }
+}
+
+/// A picture over the page: whole, as large as it is and the window lets it be, with a line about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PictureDialog {
+    pub key: NodeKey,
+    /// The name of its file.
+    pub title: ChoiceLabel,
+    /// Pixels for it. They may be fewer than it has, and more may come while it is open.
+    pub picture: Picture,
+    /// How wide and high it is: it is not shown larger.
+    pub size: (u32, u32),
+    pub caption: String,
+    pub close: Option<UiIntent>,
+}
+
+impl PictureDialog {
+    /// `size` is how wide and high the picture itself is.
+    pub fn new(
+        key: impl Into<NodeKey>,
+        title: impl Into<ChoiceLabel>,
+        picture: Picture,
+        size: (u32, u32),
+    ) -> PictureDialog {
+        PictureDialog { key: key.into(), title: title.into(), picture, size, caption: String::new(), close: None }
+    }
+
+    with! {
+        /// How large it is, under it.
+        fn caption(words: impl Into<String>) => caption = words.into();
+        /// What the cross, Escape and a press outside send.
+        fn close(intent: impl Into<UiIntent>) => close = Some(intent.into());
+    }
+}
+
+impl Part for PictureDialog {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Dialog
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.title)));
+        tell(Fact::Sends(self.close));
+    }
+
+    fn width(&self) -> Width {
+        Width::Own
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let title = draw.say(&self.title);
+        let over = Over {
+            key: &self.key,
+            role: Role::Dialog,
+            name: title.clone(),
+            described: Some(self.caption.clone()).filter(|caption| !caption.is_empty()),
+            close: self.close,
+            closes_outside: true,
+        };
+        let head = row()
+            .child(draw.heading(&self.title, TextSize::Title, 3).grow(1.0))
+            .child(close_button(draw, &self.key, self.close, true));
+        let (width, height) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
+        // The panel has a line of one point at each side.
+        let widest = width.min(DialogSize::Large.points() - 2.0 * BODY_SIDE - 2.0);
+        let pixels = raster_pixels(self.picture.width, self.picture.height, &self.picture.rgba);
+        let picture = el().role(Role::Img.aria()).label(title).radius(radius::MD);
+        let picture = picture.aspect_fit(width / height).max_w(widest).max_h(widest * height / width);
+        let picture = picture.pixels_fit(&pixels, SurfaceFit::Fill);
+        let caption = (!self.caption.is_empty()).then(|| {
+            let words = draw.line(self.caption.clone(), TextSize::Caption, Weight::Regular, palette.text_muted);
+            words.font_features([(*b"tnum", 1)]).shrink_by(0.0)
+        });
+        // It does not scroll: a picture that is seen whole is made smaller instead.
+        let body = col().w_full().min_h(0.0).shrink().items_center().gap(8.0).pt(12.0).pb(20.0).px(BODY_SIDE);
+        boxed(draw, over, DialogSize::Large, head, body.child(picture).children(caption), None)
     }
 }
 
@@ -333,7 +425,7 @@ impl AlertDialog {
             let button = Button::new(format!("{}:confirm", self.key), label.clone()).look(look).busy(self.is_busy);
             button.drawn(draw, Some(draw.press(*intent)))
         });
-        boxed(draw, over, DialogSize::Medium, head, body, Some(row().child(cancel).children(confirm)))
+        boxed(draw, over, DialogSize::Medium, head, scrolled(body), Some(row().child(cancel).children(confirm)))
     }
 }
 
@@ -477,7 +569,7 @@ impl Part for ConsentDialog {
         let allow = Button::primary(format!("{}:allow", self.key), self.allow_label.clone()).sm().busy(self.is_busy);
         let deny = deny.first().drawn(draw, self.deny.map(|intent| draw.press(intent)));
         let allow = allow.drawn(draw, self.allow.map(|intent| draw.press(intent)));
-        boxed(draw, over, DialogSize::Medium, head, body, Some(row().child(deny).child(allow)))
+        boxed(draw, over, DialogSize::Medium, head, scrolled(body), Some(row().child(deny).child(allow)))
     }
 }
 

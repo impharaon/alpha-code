@@ -1,15 +1,16 @@
 //! The files a chat made: the documents its tools wrote below the open folder, with the check a document
 //! tool made of them. Only what the record of a call says counts, never what the model says.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::files::FolderDisk;
+use crate::project_output::SavedRun;
 
 /// The folder document tools work in. What lies there is not finished.
-const WORK_FOLDER: &str = ".document-output";
+pub(crate) const WORK_FOLDER: &str = ".document-output";
 
 /// A file a tool call wrote, as the record of the call has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,14 @@ pub struct ToolWrite {
     /// When the call ended, in milliseconds since 1970.
     pub at: i64,
     pub kind: WriteKind,
+}
+
+/// What a chat wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatWrites {
+    pub writes: Vec<ToolWrite>,
+    /// The chat, the subagents it sent out, and theirs.
+    pub sessions: BTreeSet<SessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,21 +58,39 @@ pub struct FinishedFile {
     pub is_checked: bool,
 }
 
+/// What a chat made, as it lies in its folder now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatOutput {
+    /// The documents, the latest first.
+    pub files: Vec<FinishedFile>,
+    /// Who ordered the tasks that are of this chat: itself, the subagents it sent out, and theirs.
+    pub sessions: BTreeSet<SessionId>,
+}
+
+impl ChatOutput {
+    /// The documents but for those of `runs`, which are listed with their task.
+    pub fn beside<'a>(&'a self, runs: &'a [SavedRun]) -> impl Iterator<Item = &'a FinishedFile> {
+        let is_of_task = |path: &str| runs.iter().flat_map(|run| &run.files).any(|saved| saved.path == path);
+        self.files.iter().filter(move |file| !is_of_task(&file.path))
+    }
+}
+
 impl FolderDisk {
     /// The documents `writes` left in `root`, the latest first. A file that cannot be read is listed all
     /// the same: opening it says why.
     pub fn finished(
         &self,
         root: &CanonicalDirectory,
-        writes: Vec<ToolWrite>,
+        wrote: ChatWrites,
         is_document: impl Fn(&str) -> bool,
-    ) -> Vec<FinishedFile> {
+    ) -> ChatOutput {
         let look = |file: ProducedFile| {
             let holds =
                 |passed| self.files.read(root, &file.path).is_ok_and(|now| Sha256Digest::hash_bytes(&now) == passed);
             FinishedFile { is_checked: file.passed.is_some_and(holds), path: file.path }
         };
-        produced_files(root, writes, is_document).into_iter().map(look).collect()
+        let files = produced_files(root, wrote.writes, is_document).into_iter().map(look).collect();
+        ChatOutput { files, sessions: wrote.sessions }
     }
 }
 
@@ -105,7 +132,7 @@ fn produced_files(
 }
 
 /// `path` from `folder` on, or nothing when it does not lie below it.
-fn below(folder: &CanonicalDirectory, path: &str) -> Option<String> {
+pub(crate) fn below(folder: &CanonicalDirectory, path: &str) -> Option<String> {
     let root = folder.as_str().trim_end_matches('/');
     let path = match path.strip_prefix('/') {
         Some(_) => path.strip_prefix(root)?.strip_prefix('/')?,

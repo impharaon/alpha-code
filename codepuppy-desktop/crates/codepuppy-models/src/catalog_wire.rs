@@ -119,6 +119,13 @@ pub struct PricingMultiplier {
     pub output_tenths: u32,
 }
 
+impl PricingMultiplier {
+    /// What goes in and what comes out, as they are written: with one place behind the point.
+    pub fn figures(self) -> [String; 2] {
+        [self.input_tenths, self.output_tenths].map(|tenths| format!("{}.{}", tenths / 10, tenths % 10))
+    }
+}
+
 /// Pricing display metadata. No resolution predicate reads it (#679).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PricingDisplay {
@@ -655,6 +662,12 @@ impl PlatformCatalogV4 {
     pub fn model(&self, id: &str) -> Option<&PlatformModelV4> {
         self.models.iter().find(|model| model.id.as_str() == id)
     }
+
+    /// What the model is called the others are priced by. It need not be one of the list.
+    pub fn price_basis(&self) -> &str {
+        let id = self.pricing.basis_model_id.as_str();
+        self.model(id).map_or(id, |model| &model.display_name)
+    }
 }
 
 impl ByokCatalogEntryV2 {
@@ -698,10 +711,14 @@ pub fn project_byok_providers(catalog: &ByokCatalogV2) -> Vec<ByokCatalogProvide
         .filter(|provider| byok_adapter(provider.id.as_str()).is_some())
         .map(|provider| ByokCatalogProvider {
             id: provider.id.clone(),
+            name: provider.name.clone(),
             model_meta: provider
                 .models
                 .iter()
-                .map(|model| (model.id.clone(), ByokModelMeta { variants: variant_ids(&model.variants) }))
+                .map(|model| {
+                    let name = (model.name != model.id.as_str()).then(|| model.name.clone());
+                    (model.id.clone(), ByokModelMeta { name, variants: variant_ids(&model.variants) })
+                })
                 .collect(),
         })
         .collect()

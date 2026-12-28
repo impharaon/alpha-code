@@ -412,6 +412,7 @@ const ANSWERS_THE_HOST = new Set(["write-probe-result"])
  */
 const WHOLE = new Set([
   "codepuppy.hub.install.request",
+  "codepuppy.hub.request.request",
   "codepuppy.network.attached",
   "codepuppy.network.snapshot",
   "codepuppy.reload.report",
@@ -426,6 +427,18 @@ function hexSkill(message) {
   if (!(observation?.skillMdBytes instanceof Uint8Array)) return message
   const skillMdBytes = Buffer.from(observation.skillMdBytes).toString("hex")
   return { ...message, command: { ...message.command, observation: { ...observation, skillMdBytes } } }
+}
+
+const CONNECTOR_REPLY = "codepuppy.mcp-runtime.reply"
+
+/** A connector may answer with more than one frame holds. Whoever asked hears that, and waits for nothing. */
+function connectorReply(message) {
+  try {
+    control(CONNECTOR_REPLY, message.id, message)
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error
+    control(CONNECTOR_REPLY, message.id, { type: CONNECTOR_REPLY, id: message.id, ok: false, detail: error.message })
+  }
 }
 
 port.postMessage = (message) => {
@@ -451,6 +464,7 @@ port.postMessage = (message) => {
       return // The exit that follows says so.
   }
   if (type.startsWith("host-code.")) return control(type, pipeId("named", ++namedRequests), { message })
+  if (type === CONNECTOR_REPLY) return connectorReply(message)
   if (ANSWERS_THE_HOST.has(type)) return control(type, Number(message.id), message)
   // Its string stays in the message, and the answer brings it back.
   if (typeof message.id === "string") return control(type, pipeId("named", ++namedRequests), message)
@@ -764,6 +778,8 @@ function receiveControl(payload) {
   }
   // A string is the entry's own name for its request.
   if (requestId >= RANGE && typeof body.id !== "string") body.id = requestId % RANGE
+  // The entry answers this one by the number in it.
+  if (kind === "codepuppy.mcp-runtime.request") body.id = requestId
   // These carry the entry's own message, `type` included or deliberately without one.
   if (kind.startsWith("codepuppy.")) {
     const privateInput = body.result?.lease?.shellPrivateInput

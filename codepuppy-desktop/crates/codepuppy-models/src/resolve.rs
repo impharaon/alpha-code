@@ -67,6 +67,8 @@ pub struct CatalogModel {
 /// Per-model metadata of one BYOK catalog provider (`ByokProvider.modelMeta`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ByokModelMeta {
+    /// What the catalog calls it; `None` where that is its id.
+    pub name: Option<String>,
     /// Reasoning variant names in catalog order.
     pub variants: Vec<ReasoningVariantId>,
 }
@@ -75,6 +77,8 @@ pub struct ByokModelMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ByokCatalogProvider {
     pub id: ProviderId,
+    /// What the provider is called.
+    pub name: String,
     pub model_meta: BTreeMap<ModelId, ByokModelMeta>,
 }
 
@@ -147,33 +151,34 @@ fn custom_verdict(reference: &EngineModelRef, ctx: &ModelResolveCtx) -> Option<b
     (source == ModelSource::Custom).then(|| custom.allows(reference))
 }
 
-/// Variant names of a BYOK catalog model, or none when the catalog does not list it.
-fn byok_variants(
-    catalog: &ModelCatalog,
+/// The direct provider the engine knows as `engine_provider_id`; `None` when the catalog does not list it.
+fn direct_provider<'a>(
+    catalog: Option<&'a ModelCatalog>,
     engine_provider_id: &ProviderId,
-    model_id: &ModelId,
-) -> Vec<ReasoningVariantId> {
-    let Some(display_id) = engine_provider_id.as_str().strip_suffix(BYOK_ENGINE_SUFFIX) else {
-        return Vec::new();
-    };
-    catalog
-        .byok_providers
-        .iter()
-        .find(|provider| provider.id.as_str() == display_id)
-        .and_then(|provider| provider.model_meta.get(model_id))
-        .map(|meta| meta.variants.clone())
-        .unwrap_or_default()
+) -> Option<&'a ByokCatalogProvider> {
+    let display_id = engine_provider_id.as_str().strip_suffix(BYOK_ENGINE_SUFFIX)?;
+    catalog?.byok_providers.iter().find(|provider| provider.id.as_str() == display_id)
 }
 
 /// Variants of a non-platform model: BYOK catalog metadata for direct nodes, none otherwise
 /// (custom node variants live only in the engine list).
 fn direct_variants(catalog: Option<&ModelCatalog>, model: &EngineModelRef) -> Vec<ReasoningVariantId> {
-    match catalog {
-        Some(catalog) if is_byok_engine_id(model.provider_id.as_str()) => {
-            byok_variants(catalog, &model.provider_id, &model.model_id)
-        }
-        _ => Vec::new(),
+    let meta =
+        direct_provider(catalog, &model.provider_id).and_then(|provider| provider.model_meta.get(&model.model_id));
+    meta.map(|meta| meta.variants.clone()).unwrap_or_default()
+}
+
+/// What the model `reference`, whose key the user brings, is called, and its supplier: a direct one as the catalog has
+/// both, an endpoint of the user's own as they named it. A model nobody has a name for goes by its id.
+fn own_names(source: ModelSource, reference: &EngineModelRef, ctx: &ModelResolveCtx) -> (String, Option<String>) {
+    let id = || reference.model_id.as_str().to_owned();
+    if source == ModelSource::Byok {
+        let provider = direct_provider(ctx.catalog.as_ref(), &reference.provider_id);
+        let named = provider.and_then(|provider| provider.model_meta.get(&reference.model_id)?.name.clone());
+        return (named.unwrap_or_else(id), provider.map(|provider| provider.name.clone()));
     }
+    let own = ctx.custom_providers.as_ref().and_then(|custom| custom.get(&reference.provider_id));
+    (id(), own.map(|own| own.display_name.clone()))
 }
 
 fn platform_model(provider_id: &ProviderId, pick: &CatalogModel) -> DefaultResolution {
@@ -218,21 +223,31 @@ fn left_the_platform(model_id: &ModelId, catalog: Option<&ModelCatalog>) -> bool
     !listed.is_empty() && !listed.iter().any(|model| &model.id == model_id)
 }
 
+/// Why an account can use no model of the platform at all. Without a plan only a balance known to be negative refuses;
+/// one not read yet does not.
+pub(crate) const fn account_refusal(
+    logged_in: bool,
+    account_usable: bool,
+    is_verified: bool,
+) -> Option<SelectedInvalidReason> {
+    match (logged_in, account_usable || !is_verified) {
+        (false, _) => Some(SelectedInvalidReason::NeedsLogin),
+        (true, false) => Some(SelectedInvalidReason::NeedsCredit),
+        (true, true) => None,
+    }
+}
+
 /// Level 1: is the current selection usable? Only definite negative facts revoke it.
 pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) -> SelectedVerdict {
     if is_platform(&selected.provider_id, ctx.platform_provider_id.as_ref()) {
-        if !ctx.logged_in {
-            return Err(SelectedInvalidReason::NeedsLogin);
-        }
-        // No payment brings back a model the platform took down.
-        if left_the_platform(&selected.model_id, ctx.catalog.as_ref()) {
-            return Err(SelectedInvalidReason::ProviderGone);
-        }
-        // Without a plan only a balance known to be negative refuses; one not read yet does not.
-        if !ctx.account_usable && ctx.account_verified != Some(false) {
-            return Err(SelectedInvalidReason::NeedsCredit);
-        }
-        return Ok(());
+        return match account_refusal(ctx.logged_in, ctx.account_usable, ctx.account_verified != Some(false)) {
+            Some(SelectedInvalidReason::NeedsLogin) => Err(SelectedInvalidReason::NeedsLogin),
+            // No payment brings back a model the platform took down.
+            _ if left_the_platform(&selected.model_id, ctx.catalog.as_ref()) => {
+                Err(SelectedInvalidReason::ProviderGone)
+            }
+            refusal => refusal.map_or(Ok(()), Err),
+        };
     }
     if ctx.local_keyed_byok_providers.contains(&selected.provider_id) {
         return Ok(());
@@ -457,19 +472,20 @@ pub fn model_choices(ctx: &ModelResolveCtx, traits: &ModelTraitsIndex) -> Vec<Mo
     let platform = ctx.platform_provider_id.as_ref();
     let custom = ctx.custom_providers.as_ref();
     let mut choices: Vec<ModelChoice> = Vec::new();
-    let mut push = |source: ModelSource, reference: EngineModelRef, name: String| {
+    let mut push = |source: ModelSource, reference: EngineModelRef, name: Option<&str>| {
         if choices.iter().any(|choice| choice.key.engine_ref() == reference) {
             return;
         }
+        let (name, supplier) = name.map_or_else(|| own_names(source, &reference, ctx), |name| (name.to_owned(), None));
         let unavailable = selection_verdict(&reference, ctx).err();
         let traits = model_traits(source, &reference, traits, custom);
         let key = ModelKey { source, provider_id: reference.provider_id, model_id: reference.model_id };
-        choices.push(ModelChoice { key, name, selectable: unavailable.is_none(), unavailable, traits });
+        choices.push(ModelChoice { key, name, supplier, selectable: unavailable.is_none(), unavailable, traits });
     };
     if let (Some(platform), Some(catalog)) = (platform, ctx.catalog.as_ref()) {
         for model in &catalog.platform_models {
             let reference = EngineModelRef { provider_id: platform.clone(), model_id: model.id.clone() };
-            push(ModelSource::Platform, reference, model.name.clone());
+            push(ModelSource::Platform, reference, Some(&model.name));
         }
     }
     if let Some(catalog) = ctx.catalog.as_ref() {
@@ -481,21 +497,20 @@ pub fn model_choices(ctx: &ModelResolveCtx, traits: &ModelTraitsIndex) -> Vec<Mo
             };
             for model_id in provider.model_meta.keys() {
                 let reference = EngineModelRef { provider_id: engine_id.clone(), model_id: model_id.clone() };
-                push(ModelSource::Byok, reference, model_id.as_str().to_owned());
+                push(ModelSource::Byok, reference, None);
             }
         }
     }
     for entry in custom.into_iter().flat_map(CustomProvidersV1::usable) {
         for reference in entry.engine_refs() {
-            let name = reference.model_id.as_str().to_owned();
-            push(ModelSource::Custom, reference, name);
+            push(ModelSource::Custom, reference, None);
         }
     }
     for model in registered(&ctx.engine_models) {
         if is_platform(&model.provider_id, platform) || custom_verdict(model, ctx) == Some(false) {
             continue;
         }
-        push(model_source(&model.provider_id, platform, custom), model.clone(), model.model_id.as_str().to_owned());
+        push(model_source(&model.provider_id, platform, custom), model.clone(), None);
     }
     choices
 }

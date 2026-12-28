@@ -16,7 +16,7 @@ use crate::custom_providers::{
     CustomProvidersV1, classify_base_url,
 };
 use crate::service::{AccountFacts, CatalogFacts};
-use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
+use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, ImageRoute, RegistrationSource, Snapshot};
 
 pub(super) fn entry(id: &str, models: &[&str]) -> CustomProviderEntryV1 {
     CustomProviderEntryV1 {
@@ -213,6 +213,31 @@ fn a_usable_endpoint_is_offered_before_registration_and_held_until_it_registers(
     assert_eq!(snapshot.selected_invalid, None);
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::ByokNotRegistered));
     assert!(snapshot.executable_target.is_none());
+}
+
+#[test]
+fn a_picture_goes_to_a_model_that_sees_else_to_the_cloud_and_nothing_is_claimed_of_a_model_nobody_describes() {
+    let mut models = service(vec![mref("lab", "blind"), mref("lab", "seeing"), mref("deepseek", "deepseek-chat")], &[]);
+    let route = |snapshot: &Snapshot| [true, false].map(|cloud| snapshot.image_route(|| cloud));
+    // No chat is on any model yet.
+    assert_eq!(route(models.snapshot()), [ImageRoute::Unknown; 2]);
+    let models_of = |id: &str, image_input| CustomModelEntryV1 { id: mid(id), image_input };
+    let list = CustomProvidersV1::new(vec![CustomProviderEntryV1 {
+        models: vec![models_of("blind", false), models_of("seeing", true)],
+        ..entry("lab", &[])
+    }])
+    .unwrap();
+    models.apply(Command::CustomProvidersChanged(list)).unwrap();
+    for (model, expected) in [
+        (custom("lab", "seeing"), [ImageRoute::Native; 2]),
+        (custom("lab", "blind"), [ImageRoute::Cloud, ImageRoute::None]),
+        // Neither the list of the platform nor one of the direct providers was read: nobody says what it can do.
+        (ModelKey { source: ModelSource::Byok, ..custom("deepseek", "deepseek-chat") }, [ImageRoute::Unknown; 2]),
+    ] {
+        assert_eq!(route(models.pick(model.clone())), expected, "{model:?}");
+    }
+    // The cloud is asked only where that decides.
+    models.pick(custom("lab", "seeing")).image_route(|| unreachable!("the model sees for itself"));
 }
 
 #[test]

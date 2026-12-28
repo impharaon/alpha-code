@@ -21,19 +21,21 @@ use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLay
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::extensions_host::CatalogSource;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::composition::own_tools::own_tools;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+use codepuppy_platform::HttpExchangePort;
 use codepuppy_platform::proxy::{EgressDialer, EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
 use codepuppy_ui::Locale;
 use codepuppy_ui::system::ScreenAccess;
 use serde_json::{Value, json};
 
-use crate::entrypoints::{Asked, NOW, Platform, PlatformState, Reply, World, exchange, serve};
+use crate::entrypoints::{Asked, MODELS_PATH, NOW, Platform, PlatformState, Reply, World, exchange, serve};
 use crate::fixtures::CountingSecrets;
 use crate::packages::{bare, dev_kit, file_node, install, repo, reseal, unprefixed};
 use crate::support::{command_lines, write};
@@ -178,6 +180,11 @@ impl HeldAnswer {
         assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": says(text) })), json!(true), "{text}");
     }
 
+    /// The next piece as it is.
+    pub fn give(&self, chunk: &Value) {
+        assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": chunk.to_string() })), json!(true));
+    }
+
     pub fn end(self) {
         self.end_with(ends("stop"));
     }
@@ -227,6 +234,8 @@ struct Serving {
     platform: Arc<Mutex<PlatformState>>,
     /// What servers at the far end of a tunnel have, by their name and the path.
     stock: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
+    /// The keys nobody takes any more, each with what its service says then.
+    refused: Mutex<HashMap<String, (u16, Value)>>,
     accepted: AtomicU64,
     requests: AtomicU64,
     tunnels: AtomicU64,
@@ -332,6 +341,11 @@ impl Serving {
             // As alpha-platform `packages/gateway/src/lib/api-error.ts` has it.
             return Reply::Json(401, json!({ "error": { "message": "unauthorized", "code": "unauthorized" } }));
         }
+        let refused = call.bearer.as_ref().and_then(|bearer| self.refused.lock().unwrap().get(bearer).cloned());
+        if let Some((status, why)) = refused {
+            self.calls.lock().unwrap().push(call);
+            return Reply::Json(status, why);
+        }
         let answer = if call.names_the_session() {
             let title = says(&self.title.lock().unwrap());
             Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
@@ -433,6 +447,7 @@ impl Gateway {
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
             stock: Mutex::default(),
+            refused: Mutex::default(),
             accepted: AtomicU64::default(),
             requests: AtomicU64::default(),
             tunnels: AtomicU64::default(),
@@ -485,6 +500,18 @@ impl Gateway {
     pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
         let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
         serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
+    }
+
+    /// Whoever asks with `key` from now on is turned away with `status`, and told `why`.
+    pub fn refuses(&self, key: &str, status: u16, why: Value) {
+        let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
+        serving.refused.lock().unwrap().insert(key.to_owned(), (status, why));
+    }
+
+    /// The model answers with `chunks` as they are.
+    pub fn answers_next(&self, chunks: &[Value]) {
+        let events: Vec<_> = chunks.iter().map(Value::to_string).chain([String::from("[DONE]")]).collect();
+        self.reach.ask("answer", json!({ "events": events }));
     }
 
     /// The model says `text`, and that what it was asked with came to `tokens`.
@@ -670,6 +697,54 @@ impl Drop for FarEnd {
     }
 }
 
+/// Hands out the files of a folder to whoever reads them, and takes nothing. It speaks first, on its output, to say
+/// where it listens.
+const DIRECTORY: &str = r#"
+import { readFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import { join } from "node:path"
+
+const [folder] = process.argv.slice(2)
+const server = createServer(async (asked, answer) => {
+  if (asked.method !== "GET") return answer.writeHead(405, { Allow: "GET" }).end()
+  const file = await readFile(join(folder, new URL(asked.url, "http://directory").pathname)).catch(() => undefined)
+  if (!file) return answer.writeHead(404).end()
+  answer.writeHead(200, { "Content-Type": "application/json" }).end(file)
+})
+server.listen(0, "127.0.0.1", () => console.log(server.address().port))
+"#;
+
+/// A directory of the platform's models that is a service of its own: a program that only reads.
+pub struct Directory {
+    program: Child,
+    folder: PathBuf,
+    pub url: String,
+}
+
+impl Directory {
+    pub fn start(place: &Path, runtime: &Path) -> Self {
+        let (script, folder) = (place.join("directory.mjs"), place.join("directory"));
+        write(&script, DIRECTORY.as_bytes());
+        let mut program = Command::new(runtime);
+        let mut program = program.arg(script).arg(&folder).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        BufReader::new(program.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        Self { program, folder, url: format!("http://127.0.0.1:{}", said.trim()) }
+    }
+
+    /// What it has where the list of the models is read from now on.
+    pub fn has(&self, list: &str) {
+        write(&self.folder.join(MODELS_PATH.trim_start_matches('/')), list.as_bytes());
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        self.program.kill().ok();
+        self.program.wait().ok();
+    }
+}
+
 // ── the application ─────────────────────────────────────────────────────────────────────────
 
 /// The egress proxy of the engine of one host, behind the port of the [`Gateway`]. Terminals leave through one
@@ -724,6 +799,10 @@ pub struct Machine {
     pub around: OnceLock<Around>,
     /// Optional egress dialer override for scenarios that test DNS/proxy/addressing rules locally.
     pub egress_dialer: OnceLock<Arc<dyn EgressDialer>>,
+    /// How the application asks other computers in place of the network of the test.
+    pub http: OnceLock<Arc<dyn HttpExchangePort>>,
+    /// The catalog it takes in place of the published one, with who vouches for that.
+    pub catalog: OnceLock<CatalogSource>,
 }
 
 /// What the connectors of the application find on a computer beside it.
@@ -767,6 +846,8 @@ impl Machine {
             driver: OnceLock::new(),
             around: OnceLock::new(),
             egress_dialer: OnceLock::new(),
+            http: OnceLock::new(),
+            catalog: OnceLock::new(),
         }
     }
 
@@ -787,6 +868,16 @@ impl Machine {
             write(&self.install.ext_plugin.as_ref().unwrap().join(OWN_TOOLS), list.to_string().as_bytes());
         }
         self
+    }
+
+    /// From its next start on the engine of this repository has `instead` at the one place where `file` says `place`. Its
+    /// files stay as they are.
+    pub fn changes_engine(&self, file: &str, place: &str, instead: &str) {
+        assert_eq!(self.source, "repository", "a packaged engine is what it was built from");
+        let sources = repo().canonicalize().unwrap();
+        let given = json!([sources.join(TREE_ENGINE), sources.join(file), place, instead]);
+        let entry = format!("const [engine, file, place, instead] = {given}\n{CHANGED_ENGINE}");
+        write(&self.install.entry, entry.as_bytes());
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -836,7 +927,7 @@ impl Machine {
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),
             secrets: Arc::new(CountingSecrets::default()),
             key_store: world.keys.clone(),
-            http: world.network.clone(),
+            http: self.http.get().cloned().unwrap_or_else(|| world.network.clone()),
             browser: world.browser.clone(),
             engine: Some(activator.clone()),
             egress_listener: Some(Arc::new(BehindGateway {
@@ -854,7 +945,11 @@ impl Machine {
             environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
-        let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
+        let mut composed =
+            compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
+        if let (Some(own), Some(services)) = (self.catalog.get(), &mut composed.environment.customization) {
+            services.catalog = Some(own.clone());
+        }
         let host = composed.desktop_host(HostConfig { locale, ..world.config(None) });
         host.set_foreign_source_env(codepuppy_desktop::application::ForeignSourceEnv::isolated(
             self.home.clone(),
@@ -879,12 +974,10 @@ impl Machine {
     }
 }
 
-/// A package `acme:<name>` of one skill of that name, with its content where an install puts it. It runs
-/// nothing when it is loaded.
-pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall {
+/// The skill `name` of a package, with the file it is in and what that says.
+pub fn skill(name: &str) -> (Value, String, String) {
     let (folder, file) = (format!("skills/{name}"), format!("skills/{name}/SKILL.md"));
     let text = format!("---\nname: {name}\ndescription: What {name} is for.\n---\n\nSay {name}.\n");
-    let mut definition = bare(name);
     let mut skill = dev_kit()["entries"][0].take();
     skill["id"] = json!(format!("skill:{file}"));
     skill["sourcePath"] = json!(file);
@@ -892,6 +985,15 @@ pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall 
     skill["directory"] = json!(folder);
     skill["instruction"] = json!([text]);
     skill["display"] = json!({ "shortDescription": format!("What {name} is for.") });
+    (skill, file, text)
+}
+
+/// A package `acme:<name>` of one skill of that name, with its content where an install puts it. It runs
+/// nothing when it is loaded.
+pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall {
+    let (skill, file, text) = skill(name);
+    let folder = format!("skills/{name}");
+    let mut definition = bare(name);
     definition["entries"] = json!([skill]);
     let directory = |path: &str| json!({ "kind": "directory", "path": path, "mode": 493 });
     definition["tree"] = json!([directory("skills"), directory(&folder), file_node(&file, text.as_bytes())]);
@@ -1011,9 +1113,31 @@ pub fn engine_of(folder: &Path) -> (EngineInstall, &'static str) {
 /// The processes of this computer that run the engine of `install`, each by its number and its command line: one that
 /// took the place of another is told from it.
 pub fn processes_of(install: &EngineInstall) -> Vec<String> {
-    let entry = install.entry.to_str().unwrap();
-    command_lines().into_iter().filter(|line| line.contains(entry)).collect()
+    processes_with(install.entry.to_str().unwrap())
 }
+
+/// The processes of this computer with `text` on their command line, each by its number and that.
+pub fn processes_with(text: &str) -> Vec<String> {
+    command_lines().into_iter().filter(|line| line.contains(text)).collect()
+}
+
+/// What runs the engine of this repository from its sources.
+const TREE_ENGINE: &str = "codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/tree-engine.ts";
+
+/// Runs `engine`, which reads `file` with `instead` at its one `place`.
+const CHANGED_ENGINE: &str = r#"
+Bun.plugin({
+  name: "changed-engine",
+  setup(build) {
+    build.onLoad({ filter: new RegExp(`^${RegExp.escape(file)}$`) }, async () => {
+      const parts = (await Bun.file(file).text()).split(place)
+      if (parts.length !== 2) throw new Error(`${file} says ${place} ${parts.length - 1} times`)
+      return { contents: parts.join(instead), loader: "ts" }
+    })
+  },
+})
+await import(engine)
+"#;
 
 /// The engine of this repository, started from its sources by `bun`. Its files are put into `app`.
 fn from_sources(app: &Path) -> EngineInstall {
@@ -1022,8 +1146,7 @@ fn from_sources(app: &Path) -> EngineInstall {
         write(&app.join(file), content.as_bytes());
         app.join(file)
     };
-    let engine = sources.join("codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/tree-engine.ts");
-    let entry = place("engine.ts", format!("import {}\n", json!(engine)));
+    let entry = place("engine.ts", format!("import {}\n", json!(sources.join(TREE_ENGINE))));
     let ext = sources.join("packages/ext/src/plugin.ts");
     place("ext/server.js", format!("export {{ default }} from {}\n", json!(ext)));
     let path = std::env::var_os("PATH").unwrap_or_default();

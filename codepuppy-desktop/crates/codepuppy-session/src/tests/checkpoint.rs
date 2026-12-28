@@ -286,7 +286,12 @@ fn an_edited_message_has_the_files_it_had() {
     let mut history = history(None);
     let file = |url: String, name: &str| HistoryPart {
         id: pid(&format!("msg_3:{url}")),
-        payload: PartPayload::Attachment(AttachmentPart { mime: "image/png".into(), url, filename: Some(name.into()) }),
+        payload: PartPayload::Attachment(AttachmentPart {
+            mime: "image/png".into(),
+            url,
+            filename: Some(name.into()),
+            ..AttachmentPart::default()
+        }),
     };
     let text = "read @docs/我的 a.md and @src/ but not @b.md";
     history.messages[2].parts = vec![

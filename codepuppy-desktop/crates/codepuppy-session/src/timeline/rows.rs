@@ -3,15 +3,18 @@
 //! One part is one row. A message is found by its id, and the rows before it are summed in a tree over
 //! the messages (a Fenwick tree), so neither finding a row nor moving the rows after a changed message
 //! walks the history. A change is told to the index by the message it was made in. The sequence of the
-//! last write of a part is the revision of its row. Every message and part that is looked at is
+//! last write of a part is the revision of its row. Where the assistant wrote down its tasks is known in the
+//! same way, for every frame asks for the last of them. Every message and part that is looked at is
 //! counted ([`SessionTimeline::visits`]): what a page costs is observed, not assumed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::session::PlannedTask;
 
+use super::facts::tasks_of;
 use super::{MessageRole, PartContent, ResolvedAnchor, ScrollAnchor, SessionTimeline, TimelineMessage, TimelinePart};
 
 /// Nominal height of one row. A scroll position is kept as a message and a pixel offset from its top,
@@ -70,7 +73,14 @@ pub(super) struct Messages {
     places: BTreeMap<MessageId, usize>,
     /// Entry `i` sums the rows of the messages from `i & (i + 1)` to `i`.
     sums: Vec<usize>,
+    /// Where the messages are with which the assistant wrote down its tasks.
+    planned: BTreeSet<usize>,
     visits: Visits,
+}
+
+/// Whether the assistant wrote down its tasks with `message`.
+fn plans(message: &TimelineMessage) -> bool {
+    message.parts.iter().any(|part| tasks_of(part).is_some())
 }
 
 impl Messages {
@@ -95,6 +105,13 @@ impl Messages {
         self.list.get(self.place(id)?)
     }
 
+    /// The tasks the assistant wrote down last.
+    pub(super) fn last_tasks(&self) -> Option<&[PlannedTask]> {
+        let message = self.list.get(*self.planned.last()?)?;
+        self.visits.count(1);
+        message.parts.iter().rev().inspect(|_| self.visits.count(1)).find_map(tasks_of)
+    }
+
     /// Puts `message` after the others and returns its place. There is none of its id yet.
     pub(super) fn push(&mut self, message: TimelineMessage) -> usize {
         let place = self.list.len();
@@ -108,6 +125,9 @@ impl Messages {
         self.visits.count(1 + message.parts.len());
         self.sums.push(sum);
         self.places.insert(message.id.clone(), place);
+        if plans(&message) {
+            self.planned.insert(place);
+        }
         self.list.push(message);
         place
     }
@@ -119,6 +139,11 @@ impl Messages {
         let changed = change(message);
         let after = message.parts.len();
         self.visits.count(1 + after);
+        if plans(message) {
+            self.planned.insert(place);
+        } else {
+            self.planned.remove(&place);
+        }
         if before != after {
             let mut entry = place;
             while let Some(sum) = self.sums.get_mut(entry) {
@@ -135,6 +160,7 @@ impl Messages {
         let Some(place) = self.place(id) else { return };
         let after = self.list.split_off(place);
         self.sums.truncate(place);
+        self.planned.split_off(&place);
         self.places.remove(id);
         for message in after.into_iter().skip(1) {
             self.push(message);
@@ -145,6 +171,7 @@ impl Messages {
     pub(super) fn take(&mut self) -> Vec<TimelineMessage> {
         self.places.clear();
         self.sums.clear();
+        self.planned.clear();
         std::mem::take(&mut self.list)
     }
 
@@ -183,6 +210,11 @@ impl SessionTimeline {
     /// The messages, the first one first. Only those that are taken are looked at.
     pub fn from_the_first(&self) -> impl Iterator<Item = &TimelineMessage> {
         self.messages.list.iter().inspect(|_| self.messages.visits.count(1))
+    }
+
+    /// How many messages there are, and which is the last one: known without a look at what is in any of them.
+    pub fn extent(&self) -> (usize, Option<&MessageId>) {
+        (self.messages.list.len(), self.messages.list.last().map(|message| &message.id))
     }
 
     /// The ids of what the user said there, the last one first. Only those that are taken are looked at.

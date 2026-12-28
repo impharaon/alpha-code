@@ -41,11 +41,12 @@ use codepuppy_engine::sidecar_wire::{
     CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
     CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
     EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
-    HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
-    HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
-    NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UserFilesQuestion,
+    HostCodeError, HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal, HubInstallReply,
+    HubInstallSubjectReply, HubRequestReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageAuthorizationReply,
+    PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply, PermissionStep,
+    PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure, SkillConsentReply, SourcesSearchReply,
+    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UnmaskedSecret, UserFilesQuestion,
     VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
     WriteScopeResult, WriteScopeUnavailable,
 };
@@ -97,7 +98,7 @@ use codepuppy_storage::{
     resolve_data_layout, write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
-use codepuppy_workspace::{ToolWrite, TurnPatches};
+use codepuppy_workspace::{ChatWrites, TurnPatches};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -335,6 +336,8 @@ impl ManagedEngineConfig {
 struct Given {
     /// The platform's endpoint, while there is a credential that goes with it.
     platform: Option<EndpointUrl>,
+    /// Of the entries of the connectors; `None` where they could not be told.
+    connectors: Option<Sha256Digest>,
     /// Of the whole table; `None` for one without the entries of the connectors.
     table: Option<Sha256Digest>,
 }
@@ -406,6 +409,7 @@ impl CredentialSources {
     /// The credentials of `models` under the names the engine looks them up by, and those of
     /// `connectors`. `None` when two of them claim one name: one would be read for the other.
     fn table(&self, models: ModelAccess, connectors: Vec<CredentialRefEntry>) -> Option<(CredentialsTable, Given)> {
+        let of_connectors = CredentialsTable::new(connectors.clone()).ok()?.digest();
         let mut entries = connectors;
         let mut add = |name: &str, value| -> Option<()> {
             entries.push(CredentialRefEntry::new(self.path(name)?, value, CredentialUse::Inline).ok()?);
@@ -426,7 +430,7 @@ impl CredentialSources {
             add(PLATFORM_CREDENTIAL, access.credential.unwrap_or_else(|| Redacted::new(String::new())))?;
         }
         let table = CredentialsTable::new(entries).ok()?;
-        let given = Given { platform, table: Some(table.digest()) };
+        let given = Given { platform, connectors: Some(of_connectors), table: Some(table.digest()) };
         Some((table, given))
     }
 }
@@ -495,6 +499,8 @@ struct KnownEngine {
 struct Handed {
     /// The last one that was sent, which says nothing yet of what the engine works by.
     last: Given,
+    /// Those of its connectors in the one it was to load its configuration by last: it reads them only then.
+    loads: Option<Sha256Digest>,
     /// The number of the last one that was pushed.
     revision: u64,
     /// The word of the engine that it works by that one, until it was heard, and since when it is due.
@@ -632,7 +638,8 @@ impl KnownEngine {
         let revision = handed.revision.saturating_add(1);
         let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
         let pushed = Arc::new(pushed.map_err(|_| NoTable)?);
-        *handed = Handed { last: given, revision, receipt: Some((Arc::clone(&pushed), Instant::now())) };
+        (handed.last, handed.revision) = (given, revision);
+        handed.receipt = Some((Arc::clone(&pushed), Instant::now()));
         Ok(pushed)
     }
 
@@ -674,11 +681,12 @@ impl KnownEngine {
         }
     }
 
-    /// Whether it was sent the table that counts now, or nothing is sent to it any more.
+    /// Whether it was sent the table that counts now and was to load what its connectors have there, or nothing is sent to
+    /// it any more. Whoever sent it the table may have had another reason.
     fn was_told(&self, sources: &CredentialSources) -> bool {
         let handed = lock(&self.handed);
         match self.table(sources) {
-            Ok((_, given)) => handed.last == given || self.is_gone(),
+            Ok((_, given)) => handed.last == given && handed.loads == given.connectors || self.is_gone(),
             Err(NoTable) => self.is_gone(),
         }
     }
@@ -689,6 +697,8 @@ impl KnownEngine {
             match self.push(sources) {
                 Ok(pushed) if pushed.wait(CREDENTIALS_RECEIPT) == RevisionDelivery::Applied => {
                     let reload = HostNotice::Reload(EngineReload::Credentials { revision: pushed.revision() });
+                    let mut handed = lock(&self.handed);
+                    handed.loads = handed.last.connectors;
                     self.running.get().map(|(process, _)| process.notify(&reload));
                     return;
                 }
@@ -808,6 +818,7 @@ struct EngineDesk {
     credentials: Arc<CredentialSources>,
     /// Where what an engine measured is kept, once the composition handed it over.
     diagnostics: OnceLock<Arc<RuntimeDiagnostics>>,
+    clock: Arc<dyn ClockPort>,
     /// The engines that may ask.
     engines: Mutex<HashMap<EngineGeneration, Arc<KnownEngine>>>,
     /// Those that were let go, each until everything it set going is known to have ended.
@@ -952,6 +963,12 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         SidecarInbound::HostCodeSettle(_) => HostReply::HostCodeSettle(HostCodeSettleReply { ok: false }),
         SidecarInbound::HubView(_) => HostReply::HubView(HubViewReply::Failed { error: error() }),
         SidecarInbound::HubStatus(_) => HostReply::HubStatus(HubStatusReply::Failed { error: error() }),
+        SidecarInbound::HubRequest(_) => HostReply::HubRequest(HubRequestReply::Failed { error: error() }),
+        SidecarInbound::HubDiagnostics(_) => HostReply::HubDiagnostics(HubDiagnosticsReply::Failed { error: error() }),
+        SidecarInbound::SourcesSearch(_) => HostReply::SourcesSearch(SourcesSearchReply::Failed { error: error() }),
+        SidecarInbound::PackageAuthorization(_) => {
+            HostReply::PackageAuthorization(PackageAuthorizationReply::failed(error()))
+        }
         SidecarInbound::HubInstallSubject(_) => {
             HostReply::HubInstallSubject(HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable))
         }
@@ -999,6 +1016,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::Reloaded(_)
         | SidecarInbound::FenceRevised(_)
         | SidecarInbound::FolderReady(_)
+        | SidecarInbound::Connectors(_)
         | SidecarInbound::LaunchChanged(_)
         | SidecarInbound::LaunchEnded { .. }
         | SidecarInbound::PinnedFileCancelled { .. }
@@ -1162,6 +1180,11 @@ impl SidecarHost for EngineDesk {
                     engine.launches.ended(holding, &identity);
                 }
                 (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::Connectors(news), _) => {
+                    if let Some(answers) = self.answers.get() {
+                        answers.connectors_told(generation, *news);
+                    }
+                }
                 (SidecarInbound::CloudCallCancelled { request }, _) => {
                     if let Some(answers) = self.answers.get() {
                         answers.cancel_cloud_call(generation, request);
@@ -1227,9 +1250,10 @@ impl SidecarHost for EngineDesk {
     }
 
     fn printed(&self, generation: EngineGeneration, line: &str) {
-        if let Some(kept) = self.diagnostics.get() {
-            kept.engine_printed(generation, line);
-        }
+        let Some(kept) = self.diagnostics.get() else { return };
+        kept.engine_printed(generation, line);
+        let at = self.clock.now_utc().epoch_millis().unsigned_abs();
+        UnmaskedSecret::told_in(line, at).into_iter().for_each(|told| kept.record_unmasked(told));
     }
 
     /// Not of an engine that was let go: what counts by now is another's.
@@ -1715,18 +1739,19 @@ impl ManagedEngineActivator {
             account: OnceLock::new(),
             connectors: OnceLock::new(),
         };
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
         let desk = Arc::new(EngineDesk {
             ownership: ownership.clone(),
             watcher: Mutex::default(),
             answers: OnceLock::new(),
             credentials: Arc::new(credentials),
             diagnostics: OnceLock::new(),
+            clock: Arc::clone(&clock),
             engines: Mutex::default(),
             ending: Arc::default(),
             changes: AtomicU64::default(),
             code_changes: Mutex::default(),
         });
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
         let supervisor = ManagedEngineSupervisor::new(
             Arc::new(EngineConnections::new()),
             Arc::clone(&desk) as Arc<dyn SidecarHost>,
@@ -2037,7 +2062,9 @@ impl ManagedEngineActivator {
         let whole = connectors.is_ok();
         let table = sources.table(models, connectors.unwrap_or_default());
         let (credentials, mut given) = table.ok_or_else(|| StartFailure::clean("engine-credentials-refused"))?;
-        given.table.take_if(|_| !whole);
+        if !whole {
+            (given.connectors, given.table) = (None, None);
+        }
         let mut known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
@@ -2053,7 +2080,7 @@ impl ManagedEngineActivator {
             opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
-            handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
+            handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
@@ -2194,7 +2221,7 @@ impl EngineLivePort for LiveConnection {
         self.connection.turn_changes(session)
     }
 
-    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+    fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         self.connection.tool_writes(session)
     }
 
@@ -2372,6 +2399,10 @@ impl PromptReconcilePort for WatchedPrompts {
 
     fn probe_queued(&self, session: &SessionId, message: &MessageId) -> codepuppy_session::QueuedProbe {
         self.connection.probe_queued(session, message)
+    }
+
+    fn made_in_queue(&self, session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
+        self.connection.made_in_queue(session)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
@@ -2746,6 +2777,7 @@ pub(crate) mod tests {
                 connectors: OnceLock::new(),
             }),
             diagnostics: OnceLock::new(),
+            clock: Arc::new(SystemClock::new()),
             engines: Mutex::default(),
             ending: Arc::default(),
             changes: AtomicU64::default(),
@@ -2774,7 +2806,12 @@ pub(crate) mod tests {
             opened: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
-            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            handed: Mutex::new(Handed {
+                last: Given { platform: None, connectors: None, table: None },
+                loads: None,
+                revision: 0,
+                receipt: None,
+            }),
             variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
@@ -3640,6 +3677,25 @@ pub(crate) mod tests {
         assert_eq!(desk.forget(&runs, Instant::now()), EndState::Ended);
         desk.step_measured(known, PermissionStep { request_id: 2, step_id: "msg_two".to_owned(), ..step.clone() });
         assert_eq!(kept.engine_permissions(), [(known, step)]);
+    }
+
+    /// The assistant is told of it when it asks why something does not work: by the names of the failure, and of
+    /// nothing else an engine prints.
+    #[test]
+    fn what_an_engine_could_not_mask_is_kept_as_it_prints_that() {
+        let root = folder(&own_executable().unwrap().with_extension("unmasked"), "data");
+        let desk = desk(Path::new(root.as_str()));
+        let kept = Arc::new(RuntimeDiagnostics::default());
+        desk.diagnostics.set(Arc::clone(&kept)).ok().unwrap();
+        let line = "[@codepuppy/ext] {\"event\":\"secret-mask.failed\",\"phase\":\"read\",\"errorCode\":\"EIO\",\
+                    \"sourceKind\":\"npmrc\",\"outcome\":\"file-deferred\"}";
+        desk.printed(EngineGeneration::new(1), "listening on a port");
+        assert_eq!(kept.unmasked(), []);
+        desk.printed(EngineGeneration::new(1), line);
+        // With the time it was printed at.
+        let told = serde_json::to_value(kept.unmasked()).unwrap();
+        assert_eq!((told.as_array().unwrap().len(), told[0]["errorCode"].as_str()), (1, Some("EIO")));
+        assert!(told[0]["at"].as_u64().unwrap() > 1_700_000_000_000, "{told}");
     }
 
     /// While package credentials cannot be told, the table is refused rather than built without them.

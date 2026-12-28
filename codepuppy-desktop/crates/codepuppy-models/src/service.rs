@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, PreflightBlockReason, ProviderId,
-    ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, PreflightBlockReason,
+    ProviderId, ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
@@ -33,8 +33,9 @@ use crate::refresh::{
     StoredCatalogTicket, StoredModelsTicket,
 };
 use crate::resolve::{
-    ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
-    model_variants, own_default, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
+    ModelCatalog, ModelResolveCtx, PreflightCtx, account_refusal, keyed_byok_providers, missing_byok_key,
+    model_choices, model_source, model_variants, own_default, preflight_block_reason, resolve_default_model,
+    selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
 use crate::{
@@ -61,6 +62,16 @@ impl AccountFacts {
     const fn sign_in_known(&self) -> bool {
         self.logged_in || self.verified
     }
+}
+
+/// Whether an account can use the models of the platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformAccess {
+    /// Nobody is signed in.
+    NeedsLogin,
+    /// There is nothing to pay with.
+    NeedsCredit,
+    Open,
 }
 
 /// Catalog and key facts merged on the input side.
@@ -356,6 +367,31 @@ impl ModelsService {
     /// Why the user has no newer platform list, once nothing retries by itself any more.
     pub fn platform_trouble(&self) -> Option<(ListFailure, bool)> {
         self.platform_refresh.trouble()
+    }
+
+    /// From when the platform's list in force is and why there is no newer one, where that is worth a word.
+    pub fn outdated_platform(&self, now: UtcTimestamp) -> Option<(UtcTimestamp, ListFailure)> {
+        let since = self.platform_at.filter(|_| self.catalog.platform_list.is_some())?;
+        Some((since, self.platform_refresh.outdated(since, now)?))
+    }
+
+    /// Whose models are not listed as they are now: the last try failed, none is on its way, and of the platform there
+    /// is not even an older list, which would say from when it is ([`Self::outdated_platform`]).
+    pub fn unlisted(&self) -> Vec<ModelSource> {
+        let has_failed = |list: &ListRefresh| list.trouble().is_some_and(|(_, is_asking)| !is_asking);
+        let platform = self.catalog.platform_list.is_none() && has_failed(&self.platform_refresh);
+        let lists = [(ModelSource::Platform, platform), (ModelSource::Byok, has_failed(&self.providers_refresh))];
+        lists.into_iter().filter(|(_, is_unlisted)| *is_unlisted).map(|(source, _)| source).collect()
+    }
+
+    /// Whether the account can use the models of the platform; `None` until it is known who is signed in.
+    pub fn platform_access(&self) -> Option<PlatformAccess> {
+        let account = self.account.as_ref().filter(|account| account.sign_in_known())?;
+        Some(match account_refusal(account.logged_in, account.account_usable, account.verified) {
+            Some(SelectedInvalidReason::NeedsLogin) => PlatformAccess::NeedsLogin,
+            Some(SelectedInvalidReason::NeedsCredit) => PlatformAccess::NeedsCredit,
+            Some(SelectedInvalidReason::ProviderGone) | None => PlatformAccess::Open,
+        })
     }
 
     /// Why the platform's list never came, once nothing tries by itself any more and no kept list exists.
@@ -762,17 +798,12 @@ impl ModelsService {
                     return Ok(out);
                 }
                 self.active_provider_fetch = None;
-                match result {
-                    Err(failure) => {
-                        self.providers_refresh.failed(now, failure.failure, failure.is_passing);
-                    }
-                    Ok(bytes) => {
-                        let decoded =
-                            std::str::from_utf8(&bytes).ok().and_then(|text| decode_byok_catalog_v2(text).ok());
-                        let Some(list) = decoded else {
-                            self.providers_refresh.failed(now, ListFailure::NeedsUpdate, false);
-                            return Ok(out);
-                        };
+                let told = self.providers_refresh.trouble();
+                let decoded = |bytes: &[u8]| decode_byok_catalog_v2(std::str::from_utf8(bytes).ok()?).ok();
+                match result.map(|bytes| (decoded(&bytes), bytes)) {
+                    Err(failure) => self.providers_refresh.failed(now, failure.failure, failure.is_passing),
+                    Ok((None, _)) => self.providers_refresh.failed(now, ListFailure::NeedsUpdate, false),
+                    Ok((Some(list), bytes)) => {
                         self.providers_refresh.came(now);
                         if let Some(newer) = list.in_place_of(self.catalog.byok_list.as_deref()) {
                             self.take_catalog(self.catalog.with_byok(newer));
@@ -782,6 +813,7 @@ impl ModelsService {
                         }
                     }
                 }
+                out.changed |= self.providers_refresh.trouble() != told;
             }
             Event::RegistrationRead { ticket, current_seen, found } => {
                 if ticket.epoch != self.snapshot.account_epoch {
@@ -926,7 +958,9 @@ impl ModelsService {
             },
         };
         let reference = selected.as_ref().map(ModelKey::engine_ref);
-        let missing_key = reference.as_ref().and_then(|reference| self.missing_key(&reference.provider_id));
+        let missing_key = reference.as_ref().and_then(|reference| {
+            self.missing_key(&reference.provider_id).or_else(|| self.keyless_endpoint(reference))
+        });
         let selected_invalid = match &missing_key {
             Some(_) => Some(SelectedInvalidReason::ProviderGone),
             None => reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err()),
@@ -1223,6 +1257,15 @@ impl ModelsService {
 
     fn missing_key(&self, engine_provider: &ProviderId) -> Option<ProviderId> {
         missing_byok_key(engine_provider, self.configured_byok.as_ref()?)
+    }
+
+    /// The endpoint of the user's own that serves `reference` and lacks nothing but its key. A key table nobody read
+    /// yet says nothing about that.
+    fn keyless_endpoint(&self, reference: &EngineModelRef) -> Option<ProviderId> {
+        self.configured_byok.as_ref()?;
+        let endpoint = self.custom.as_ref()?.get(&reference.provider_id)?;
+        let lacks_it = endpoint.enabled && !endpoint.has_credential && endpoint.serves(&reference.model_id);
+        lacks_it.then(|| endpoint.provider_id.clone())
     }
 
     /// What the engine registered, without the models of a provider whose key is gone: an engine that was

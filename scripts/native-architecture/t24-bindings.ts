@@ -12,6 +12,8 @@ import { dirname } from "node:path"
 import { receiptOf } from "./records"
 import type { PLAN_COMPONENTS, UPSTREAM_GROUPS } from "./verify-t24-parity"
 
+/** A file of this checkout and what stands in it. */
+type Source = { file: string; contains: string[] }
 /** The texts of a row that give a reason. */
 export type Reason = "gap" | "justification" | "closure" | "hold" | "correction"
 /** What the test a row is proven by has to do: in itself or in the step `in` that it runs, and in this order. The code is quoted as it stands. */
@@ -33,6 +35,11 @@ export type Binding = {
   published?: RegExp
   /** The ids of the native commands it runs. Left out: its own id. */
   native?: RegExp
+  /**
+   * The ways out of a failure that it gives, by the names of the published desktop, and the code each goes through here from what is
+   * pressed to what it does. One that nothing here does has none, and the gap is about it.
+   */
+  recovers?: Record<string, Source[]>
 }
 
 export const SURFACES: Record<string, Binding> = {
@@ -173,7 +180,7 @@ export const SURFACES: Record<string, Binding> = {
       in: "a_stream_is_shown_and_stopped",
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
-    seen: ["conversation/item-", "Markdown", ":steps"],
+    seen: ["conversation/item-", "Markdown", ":steps", "left_files"],
     absent: ["DiagramFrame"],
     says: { gap: "Markdown" },
   },
@@ -187,7 +194,7 @@ export const SURFACES: Record<string, Binding> = {
         "assert!(height(run) > drawn,",
       ],
     },
-    seen: ["settings/tab-"],
+    seen: ["settings/tab-", "settings/sound-"],
     says: { gap: "十个分区" },
   },
   "overlay.session-search": {
@@ -236,17 +243,114 @@ export const SURFACES: Record<string, Binding> = {
     },
     seen: ["Trouble::", "opencode-backup", "state/backups", "settings/repair"],
     says: { gap: "扩展账本" },
+    recovers: {
+      "restore-latest-backup": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: [
+            "Self::ChatsDamaged { has_backup: true } => &[Restore, Quit, Continue]",
+            "RecoveryAction::Restore => chats.is_some_and(|chats| chats.restore())",
+          ],
+        },
+        { file: "codepuppy-desktop/apps/desktop/src/composition/chats.rs", contains: ["self.database.restore_newest("] },
+      ],
+      "backup-and-continue": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: [
+            "Self::ChatsNewer => &[Quit, BackUpAndContinue, Continue]",
+            "RecoveryAction::BackUpAndContinue => chats.is_some_and(|chats| chats.back_up())",
+          ],
+        },
+        { file: "codepuppy-desktop/apps/desktop/src/composition/chats.rs", contains: ["self.database.back_up("] },
+      ],
+      "continue-startup": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: [
+            "Self::ChatsDamaged { has_backup: false } => &[Quit, Continue]",
+            'open_window(WindowSpec::from_app("application", app))',
+          ],
+        },
+      ],
+      "exit-app": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/recovery.rs",
+          contains: ["Self::NotOpened(_) => &[Quit]", "notice.actions(offers.collect())", "window.press(action)", "tx.quit()"],
+        },
+      ],
+    },
   },
   "inline.surface-recovery": {
     action: "unless_it_fails",
     proof: {
       says: [
-        "break_at(Some((Place::Page, step)));",
-        "press(&mut rt, broken::RELOAD_KEY);",
-        "assert!(shows(&rt, OF_THE_MODELS) && !shows(&rt, broken::BROKEN_KEY)",
+        "break_at(Some((place, step)));",
+        'says_soon(&mut rt, "错误记录保存失败");',
+        "press(&mut rt, save);",
+        'assert!(matches!(&saved[..], [line] if line.starts_with("[2026-12-24T04:05:06.000Z] panic at "))',
+        "press(&mut rt, reload);",
+        "assert!(!shows(&rt, broken::BROKEN_KEY) && !shows(&rt, broken::RAIL_KEY)",
       ],
     },
     seen: ["LazyEngine", "break_at", "job_error"],
+    recovers: {
+      "retry-engine": [
+        {
+          file: "codepuppy-desktop/features/conversation/src/composer.rs",
+          contains: ["gone.action(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND)"],
+        },
+        {
+          file: "codepuppy-desktop/features/conversation/src/lib.rs",
+          contains: ["UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain)"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/conversation/page.rs",
+          contains: ["PageAction::ReadAgain => {", "core.open_history(window, &session)"],
+        },
+      ],
+      reloadRegion: [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
+          contains: [
+            "nodes![home, reload(RELOAD_KEY, record)]",
+            "nodes![reload(RELOAD_RAIL_KEY, record)]",
+            ".press(RELOAD)",
+          ],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+          contains: ["own.broken.retain(|(_, broken), _| *broken != place)"],
+        },
+      ],
+      goHome: [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
+          contains: ["Button::new(HOME_KEY, Message::ShellGoneHome).press(HOME)"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+          contains: ["if matches!(intent, UiIntent::Command(broken::HOME)) { self.go_home(window) }"],
+        },
+      ],
+      "retry-failure-save": [
+        {
+          file: "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
+          contains: ['missing(format!("{key}:record"), save, record)', ".actions(nodes![save.press(SAVE)])"],
+        },
+        {
+          file: "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+          contains: ["core.save_record_again(window, place)", "log.keep_again(&record)"],
+        },
+        {
+          file: "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs",
+          contains: [
+            "self.order(Order::Keep(Handed(Arc::clone(record))))",
+            "self.append(record.part, &lines, File::sync_all)",
+          ],
+        },
+      ],
+    },
   },
   "dev.surface-map": {
     action: "Surface",
@@ -269,14 +373,14 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.cloud": {
     action: "CloudToolCall",
-    unserved: 19,
+    unserved: 13,
     proof: {
       says: [
         "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
         'assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);',
       ],
     },
-    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE"],
+    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE", "cloud-task/"],
     absent: ["quick_look", "cloud_git_diff"],
     says: { gap: "云端任务" },
     published:
@@ -594,7 +698,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.extensions": {
     action: "HostCodeSupervisor",
-    unserved: 16,
+    unserved: 12,
     proof: {
       says: [
         "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
@@ -627,7 +731,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.local-import": {
     action: "LocalFile",
-    unserved: 5,
+    unserved: 4,
     proof: {
       in: "a_connector_is_imported",
       says: [
@@ -636,8 +740,8 @@ export const IPC: Record<string, Binding> = {
         'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
-    seen: ["import_file", "IMPORT_KEY"],
-    absent: ["discover_external", "external_candidate"],
+    seen: ["import_file", "IMPORT_KEY", "FOREIGN_IMPORT_KEY"],
+    absent: ["sources_search", "preflight_package_source"],
     says: { gap: "按路径导入" },
     published:
       /^(ext-import-agent-.+|ext-install-from-source|extensions-(import-selected|discover-external)-candidates|ext-prepare-plugin-source|ext-preflight-package-source|ext-sources-search.*)$/,
@@ -713,7 +817,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 6,
+    unserved: 4,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
     seen: ["settings/tab-", "settings/repair", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
     absent: ["pinch_zoom"],
@@ -753,7 +857,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.cli": {
     action: "CommandLineTool",
-    unserved: 1,
     proof: {
       says: [
         "assert_eq!(installs(&mut desktop), ready);",
@@ -1252,12 +1355,13 @@ const of267 = (recorded: string) => `^${PROBE_267}probe-manifest\\.json#/t06/(${
 const PORT_267 = `${dirname(receiptOf("t06-evidence.json"))}/`
 /** That 2.6.7 came in by its own commit, and that nothing upstream was changed without being on the list. */
 const TAKEN_267 = `^${PORT_267}t06-evidence\\.json#/(upstream/ancestryRecorded|takeovers/unregistered)$`
-/** A file of this checkout and what stands in it. */
-type Source = { file: string; contains: string[] }
 export type UpstreamBinding = Binding & {
   /** What its component is called. */
   component: string
-  /** What uses it, and by what: each is cited, and nothing else is. */
+  /**
+   * What uses it, and by what: each is cited, and nothing else is. An import, a dependency or a name says whose it is and uses
+   * nothing yet, so the call stands beside it.
+   */
   consumers: Source[]
   /** Where its probes and its recorded facts (`file#pointer`) are. */
   probes: RegExp
@@ -1279,6 +1383,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     consumers: [
       { file: "codepuppy-desktop/Cargo.toml", contains: ["https://github.com/anomalyco/rune"] },
       { file: "codepuppy-desktop/crates/codepuppy-ui/Cargo.toml", contains: ["rune = { workspace = true }"] },
+      {
+        file: "codepuppy-desktop/apps/desktop/src/shell.rs",
+        contains: ['open_window(WindowSpec::from_app(format!("window-{}", window.get())'],
+      },
     ],
     probes: /\/upstream-rust-inventory\.json$/,
     facts: /\/architecture\.json#\/pins\//,
@@ -1293,12 +1401,15 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'run.idle("the end of the turn");',
       ],
     },
-    seen: ["RuntimeState"],
+    seen: ["RuntimeState", "agent-turn-orchestration"],
     says: { hold: "回合编排" },
     component: "回合编排",
     consumers: [
-      { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream"] },
-      { file: "packages/ext/engine/engine-embed.ts", contains: ["@opencode/server/process"] },
+      { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream("] },
+      {
+        file: "packages/ext/engine/engine-embed.ts",
+        contains: ["@opencode/server/process", "start(options, undefined, (served) => {"],
+      },
     ],
     probes: new RegExp(`^${PORT_267}README\\.md$`),
     facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/engine$`),
@@ -1318,8 +1429,8 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     says: { hold: "TypeScript AI SDK", gap: "流式回答" },
     component: "模型协议",
     consumers: [
-      { file: "packages/core/src/session/model-request.ts", contains: ["@opencode/ai/effect"] },
-      { file: "packages/core/src/aisdk.ts", contains: ["@ai-sdk/provider"] },
+      { file: "packages/core/src/session/model-request.ts", contains: ["@opencode/ai/effect", "ai.request({"] },
+      { file: "packages/core/src/aisdk.ts", contains: ["@ai-sdk/provider", "language.doStream(options)"] },
     ],
     probes: /^packages\/core\/test\/session-runner-recorded\.test\.ts$/,
     facts: /\/t12-evidence\.json#\/ac03Status$|\/readiness-report\.json#\/candidate\/engine$/,
@@ -1354,7 +1465,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert_eq!(std::fs::read_to_string(&notes).unwrap(), "outside\\nrevised\\n");',
       ],
     },
-    seen: ["WriteProbe", "SANDBOX_EXEC", "conversation/approval"],
+    seen: ["WriteProbe", "SANDBOX_EXEC", "conversation/approval", "builtin-tool-execution"],
     says: { hold: "codepuppy-fence", gap: "在围栏里走过" },
     component: "工具执行",
     consumers: [
@@ -1364,9 +1475,16 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       { file: "packages/core/src/tool/plugin/write.ts", contains: ['export const name = "write"'] },
       { file: "packages/core/src/tool/plugin/glob.ts", contains: ['export const name = "glob"'] },
       { file: "packages/core/src/tool/plugin/grep.ts", contains: ['export const name = "grep"'] },
-      { file: "packages/ext/host/main/execution-file-worker.ts", contains: ["localFiles"] },
+      {
+        file: "packages/core/src/plugin/internal.ts",
+        contains: ["Shell", "Read", "Edit", "Write", "Glob", "Grep"].map((tool) => `${tool}Tool.Plugin,`),
+      },
+      {
+        file: "packages/ext/host/main/execution-file-worker.ts",
+        contains: ['request.port === "files" ? localFiles : fsUtil'],
+      },
       { file: "packages/ext/engine/execution-local-files.js", contains: ["localFiles"] },
-      { file: "packages/ext/host/main/execution-host.ts", contains: ["createExecutionFileClient"] },
+      { file: "packages/ext/host/main/execution-host.ts", contains: ["await createExecutionFileClient("] },
     ],
     probes: /\/process-fence-engine\.test\.ts$/,
     facts: new RegExp(of267("trialMerge/takeoverPathsConflicting|runtimeProbe/notCovered/1")),
@@ -1380,13 +1498,15 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers"],
+    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers", "generic-mcp-runtime"],
     says: { hold: "MCP 协议", gap: "MCP 任务" },
     component: "MCP",
     consumers: [
       { file: "packages/core/src/mcp/index.ts", contains: ["@opencode/MCP"] },
       { file: "packages/core/src/mcp/client.ts", contains: ["export const connect = "] },
+      { file: "packages/core/src/mcp/connection.ts", contains: ["McpClient.connect("] },
       { file: "packages/ui-mac/src/main/plugin-mcp-proxy.ts", contains: ["bindPluginMcpProxy"] },
+      { file: "packages/ui-mac/src/main/package-mcp-activation.ts", contains: ["await bindPluginMcpProxy(name, {"] },
     ],
     probes: /\/plugin-mcp-proxy\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/notCovered/[25]")),
@@ -1407,13 +1527,22 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       "SupervisorEvent",
       "hangs_and_is_ended",
       "heartbeats",
+      "plugin-api-execution",
     ],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [
-      { file: "packages/ext/src/plugin.ts", contains: ['import type { Plugin } from "@opencode/plugin"'] },
-      { file: "packages/core/src/plugin/supervisor.ts", contains: ["plugin-supervisor"] },
+      {
+        file: "packages/ext/src/plugin.ts",
+        contains: [
+          'import type { Plugin } from "@opencode/plugin"',
+          "export const CodePuppyExt: Plugin.Plugin = {",
+        ],
+      },
+      { file: "packages/core/src/plugin/supervisor.ts", contains: ["plugin-supervisor", "registry.activate("] },
+      { file: "packages/core/src/config/codepuppy-project-gate.ts", contains: ["runtimePluginTargets("] },
       { file: "packages/ui-mac/src/main/host-code-supervisor.ts", contains: ["createHostCodeSupervisor"] },
+      { file: "packages/ui-mac/src/main/index.ts", contains: ["createHostCodeSupervisor({ store: packagesStore()"] },
     ],
     probes: /\/host-code-supervisor\.scenario\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/(notCovered/5|observed/pluginCount)")),
@@ -1428,12 +1557,13 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert!(said.iter().any(|text| text.contains("the notes say friday")),',
       ],
     },
-    seen: ["opencode.db", "HistoryMessage", "ListedChat"],
+    seen: ["opencode.db", "HistoryMessage", "ListedChat", "session-history-persistence"],
     says: { hold: "opencode.db", gap: "迁移" },
     component: "会话历史",
     consumers: [
       { file: "packages/core/src/database/migration.ts", contains: ['CREATE TABLE ${sql.identifier("migration")}'] },
       { file: "packages/core/src/database/database.ts", contains: ["@opencode/storage/Database"] },
+      { file: "packages/ext/host/main/engine-server-options.ts", contains: ["path: input.databasePath"] },
       { file: "packages/core/src/permission/saved.ts", contains: ["@opencode/PermissionSaved"] },
     ],
     probes: /\/engine-db-records\.engine\.test\.ts$/,
@@ -1454,6 +1584,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     consumers: [
       { file: "packages/core/src/config.ts", contains: ["@opencode/Config"] },
       { file: "packages/ext/host/main/codepuppy-config-injection.ts", contains: ["CodePuppyConfigInjectionFailure"] },
+      { file: "packages/ext/host/main/engine-server-options.ts", contains: ["content: input.config.content"] },
     ],
     probes: /\/config-injection-throat\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/observed/injectionLine")),
@@ -1472,9 +1603,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     says: { hold: "断开事件流" },
     component: "事件流",
     consumers: [
-      { file: "packages/ext/host/main/sidecar.ts", contains: ["installExecutionHost"] },
+      { file: "packages/ext/host/main/sidecar.ts", contains: ["await installExecutionHost({"] },
       { file: "packages/server/src/process.ts", contains: ["ServerProcess.start"] },
       { file: "packages/server/src/event-feed.ts", contains: ["EventFeed"] },
+      { file: "packages/server/src/handlers/event.ts", contains: [".subscribe(ctx.query.types)"] },
     ],
     probes: new RegExp(`^${PORT_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
     facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/node$`),
@@ -1492,7 +1624,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     component: "Rust AI SDK",
     consumers: [
       { file: "scripts/native-sdk-probe/verify-t12.ts", contains: ["switchAxes"] },
-      { file: "packages/codepuppy-engine-native/src/call.rs", contains: ["opencode_ai"] },
+      {
+        file: "packages/codepuppy-engine-native/src/call.rs",
+        contains: ["opencode_ai", "Client::builder().transport(Arc::new(wire))"],
+      },
     ],
     probes: /^scripts\/native-sdk-probe\/|\/upstream-rust-inventory\.json$/,
     facts:
@@ -1733,12 +1868,13 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "an_extension_is_installed_from_the_chat",
       says: [
         '("call_install", "codepuppy_hub_install", install)',
-        'press_only(&mut run.rt, "customization/request:allow");',
+        'press(&mut run.rt, &card("allow-once"));',
         "installed(machine) == with_the_kit",
+        'assert!(element(&run.rt, REQUEST_KEY).is_none(), "it was asked about twice");',
       ],
     },
     seen: ["customization/request"],
-    says: { closure: "安装请求", gap: "codepuppy.hub.request.request" },
+    says: { closure: "安装请求", gap: "在扩展页再确认一次" },
     crate: "codepuppy-desktop",
   },
   "sidecar-stop-drains": {

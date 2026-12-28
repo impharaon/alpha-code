@@ -191,9 +191,23 @@ impl EngineApproval {
         said.unwrap_or(ToolAuthority::NotAsserted)
     }
 
+    /// The call whose view asks, when it is the view of a connector that does (`callTool` of the runtime in
+    /// `packages/core/src/mcp/index.ts`).
+    pub fn viewed_call(&self) -> Option<&str> {
+        self.metadata.pointer("/codepuppyMcpApp/toolCallID")?.as_str()
+    }
+
     /// The project directory carried by `metadata.policy.directory`, when present.
     pub fn policy_directory(&self) -> Option<&str> {
         self.gate("directory").filter(|value| !value.trim().is_empty())
+    }
+
+    /// The package an install is asked about by its id in the catalog, as the tool was called with it, and whether it is
+    /// for the project of the chat alone. `None` for anything else and for a plugin that was made in the chat.
+    pub fn asked_package(&self) -> Option<(&str, bool)> {
+        let args = self.metadata.get("args").filter(|_| self.asked_by() == Some(AskedBy::Install))?;
+        let text = |field: &str| args.get(field).and_then(serde_json::Value::as_str);
+        Some((text("id")?, text("scope") == Some("this-project")))
     }
 
     /// Whether a shell is to run what this names: the engine asks for its own action, the gate of the extension

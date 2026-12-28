@@ -19,7 +19,7 @@ use crate::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1, CustomP
 use crate::recovery::ModelRecoveryAction;
 use crate::refresh::{Event, FetchFailure, ListFailure};
 use crate::resolve::send_verdict;
-use crate::service::{AccountFacts, CatalogFacts, StoredModels};
+use crate::service::{AccountFacts, CatalogFacts, PlatformAccess, StoredModels};
 use crate::{
     CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource,
     SavedDefault, SessionBinding, Snapshot,
@@ -548,6 +548,27 @@ fn ep06_a_key_is_only_missing_once_the_key_table_was_read_and_the_engine_has_no_
     }
 }
 
+/// An endpoint of the user's own is told from one that is gone: all it lacks is its key. One that is switched off does
+/// not wait for a key, and nothing is said of a key while nobody could read the keys.
+#[test]
+fn ep06_an_own_endpoint_without_its_key_says_so() {
+    let own = key(ModelSource::Custom, "no-key", "gpt-5.4");
+    let judged = |custom: CustomProvidersV1, configured_byok| {
+        let mut models = Chat::new(Box::new(Asleep), AccountEpoch::new(1));
+        models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+        let stored = StoredModels { custom: Some(custom), configured_byok, ..stored() };
+        models.apply(Command::StoredModelsArrived(stored)).unwrap();
+        let snapshot = models.pick(own.clone());
+        assert_eq!((snapshot.selected.as_ref(), &snapshot.executable_target), (Some(&own), &None));
+        assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+        snapshot.missing_key.clone()
+    };
+    let read = || Some([pid("deepseek")].into());
+    assert_eq!(judged(endpoints(), read()), Some(pid("no-key")));
+    assert_eq!(judged(endpoints(), None), None, "nobody read the keys");
+    assert_eq!(judged(endpoints().switched(&[pid("no-key")].into()), read()), None, "it is off");
+}
+
 #[test]
 fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
     let registered = vec![mref("deepseek-byok", "deepseek-chat"), mref("zhipuai-byok", "glm-4.5-air")];
@@ -654,7 +675,8 @@ fn rt01_ac07_the_stored_models_are_offered_and_judged_while_no_engine_runs() {
             (&direct, waiting, None),
             (&key(ModelSource::Byok, "zhipuai-byok", "glm-5.3"), gone, Some("zhipuai")),
             (&custom, waiting, None),
-            (&key(ModelSource::Custom, "no-key", "gpt-5.4"), gone, None),
+            (&key(ModelSource::Custom, "no-key", "gpt-5.4"), gone, Some("no-key")),
+            (&key(ModelSource::Custom, "no-key", "taken-down"), gone, None),
         ];
         for (pick, block, missing) in cases {
             let snapshot = models.pick(pick.clone());
@@ -1005,6 +1027,55 @@ fn message_model_keeps_what_the_press_had_and_never_changes_payer() {
     unread.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
     let gone = Some(Err(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
     assert_eq!(unread.message_model(&unchosen, Some((&reasoner, None))), ((Some(reasoner), None), gone));
+}
+
+/// What stands over the models and among them: why the account can use none of the platform, which is also why one that
+/// is chosen cannot run, and whose list did not come. Nothing is said of a list while it is on its way.
+#[test]
+fn the_list_says_why_the_platform_is_closed_and_whose_models_are_missing() {
+    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+    chat.models.configure_start(true, false, AccountEpoch::new(1));
+    // As after another account signed in: which provider is the platform is known, no list of its models came yet.
+    let known = CatalogFacts { platform_provider_id: Some(pid(PLATFORM)), ..CatalogFacts::shipped() };
+    chat.apply(Command::CatalogChanged(known)).unwrap();
+    let chosen = mref(PLATFORM, crate::service::DEFAULT_PLATFORM_MODEL);
+    let chosen = ChatChoice::for_chat(None, Some((&chosen, None)), false, None);
+    let needs_login = Some(SelectedInvalidReason::NeedsLogin);
+    let accounts = [
+        (account(1, false, false, false), None, None),
+        (account(1, false, false, true), Some(PlatformAccess::NeedsLogin), needs_login),
+        (account(1, true, false, false), Some(PlatformAccess::Open), None),
+        (account(1, true, false, true), Some(PlatformAccess::NeedsCredit), Some(SelectedInvalidReason::NeedsCredit)),
+        (account(1, true, true, true), Some(PlatformAccess::Open), None),
+    ];
+    for (who, access, why) in accounts {
+        chat.apply(Command::AccountFactsArrived(who.clone())).unwrap();
+        assert_eq!(chat.models.platform_access(), access, "{who:?}");
+        let refused = chat.models.snapshot_for(&chosen).selected_invalid;
+        assert_eq!(refused, why, "{who:?}: and so does the one that is chosen");
+    }
+
+    let epoch = AccountEpoch::new(1);
+    let at = |seconds: u64| MonotonicInstant::from_nanos(seconds * 1_000_000_000);
+    let hour = |hour: i64| UtcTimestamp::from_epoch_millis(hour * 3_600_000);
+    let mut ask = |platform: Result<Vec<u8>, ListFailure>, providers: Result<Vec<u8>, ListFailure>, seconds| {
+        let asked = chat.models.handle(Event::AskForLists { epoch, now: at(seconds) }).unwrap();
+        assert_eq!(chat.models.unlisted(), [], "they are on their way");
+        let failed = |failure| FetchFailure { failure, is_passing: false };
+        let (now, ticket) = (at(seconds + 1), asked.fetch_platform.unwrap());
+        let came = Event::PlatformCatalogFetched { ticket, now, now_utc: hour(0), result: platform.map_err(failed) };
+        chat.models.handle(came).unwrap();
+        let ticket = asked.fetch_providers.unwrap();
+        let came = Event::ProvidersCatalogFetched { ticket, now, result: providers.map_err(failed) };
+        assert!(chat.models.handle(came).unwrap().changed, "the pages say so");
+        (chat.models.unlisted(), chat.models.outdated_platform(hour(1)))
+    };
+    let both = vec![ModelSource::Platform, ModelSource::Byok];
+    assert_eq!(ask(Err(ListFailure::Network), Err(ListFailure::Network), 1), (both, None));
+    let list = |fixture| Ok(fixture_text(fixture).as_bytes().to_vec());
+    assert_eq!(ask(list(V4_PRODUCER), Err(ListFailure::Server), 10), (vec![ModelSource::Byok], None));
+    let since = Some((hour(0), ListFailure::Server));
+    assert_eq!(ask(Err(ListFailure::Server), list(BYOK_PRODUCER), 20), (Vec::new(), since), "an older one is there");
 }
 
 /// The models of the platform with their picker facts, whether there is a list with their prices, and its day.

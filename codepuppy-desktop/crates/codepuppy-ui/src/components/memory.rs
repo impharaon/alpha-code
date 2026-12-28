@@ -32,6 +32,8 @@ struct Held {
     unfolded: BTreeMap<String, bool>,
     /// The number a knob is dragged to while the page still has the old one.
     dragged: BTreeMap<String, i32>,
+    /// How large a drawing in an answer is drawn, in hundredths of its size.
+    zoomed: BTreeMap<String, u16>,
     /// The bar of a chart the pointer is over.
     pointed: BTreeMap<String, usize>,
     /// What is typed into a number and not yet given to the page.
@@ -130,6 +132,15 @@ impl Memory {
         };
     }
 
+    /// How large the drawing `key` is drawn, in hundredths of its size.
+    pub fn zoom_of(&self, key: &str) -> u16 {
+        self.0.borrow().zoomed.get(key).copied().unwrap_or(100)
+    }
+
+    pub fn zoom(&self, key: &str, hundredths: u16) {
+        self.0.borrow_mut().zoomed.insert(key.to_owned(), hundredths);
+    }
+
     /// Whether the button `key` copied the words with this digest a moment ago.
     pub fn is_copied(&self, key: &str, digest: u64) -> bool {
         self.0.borrow().copied.get(key) == Some(&digest)
@@ -144,7 +155,8 @@ impl Memory {
     }
 
     /// A digest of what things in `key` are drawn by besides what the page gave: which button says that it
-    /// copied, how a table is sorted and how wide its cells are.
+    /// copied, how a table is sorted and how wide its cells are, how large a drawing is and which of its bars is
+    /// under the pointer.
     pub fn digest_in(&self, key: &str) -> u64 {
         fn within<'a, T>(all: &'a BTreeMap<String, T>, key: &'a str) -> impl Iterator<Item = (&'a String, &'a T)> {
             all.range(key.to_owned()..).take_while(move |(name, _)| name.starts_with(key))
@@ -153,6 +165,8 @@ impl Memory {
         let mut digest = DefaultHasher::new();
         within(&held.copied, key).for_each(|copied| copied.hash(&mut digest));
         within(&held.sorted, key).for_each(|sorted| sorted.hash(&mut digest));
+        within(&held.zoomed, key).for_each(|zoomed| zoomed.hash(&mut digest));
+        within(&held.pointed, key).for_each(|pointed| pointed.hash(&mut digest));
         within(&held.widths, key).for_each(|(name, width)| (name, width.to_bits()).hash(&mut digest));
         digest.finish()
     }

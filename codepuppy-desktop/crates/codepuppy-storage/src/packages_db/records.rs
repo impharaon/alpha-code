@@ -180,6 +180,7 @@ impl LedgerPackage {
             id: self.key.id.clone(),
             scope: self.key.scope.clone(),
             content: self.content.unwrap_or_else(|| ContentDigest::new(self.manifest_digest)),
+            files: self.facts.files.clone(),
             enabled: self.enabled,
         }
     }

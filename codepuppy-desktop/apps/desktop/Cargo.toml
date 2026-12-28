@@ -270,6 +270,20 @@ path = "../../tests/integration/native_system.rs"
 name = "candidate_packaging_and_backup"
 path = "../../tests/integration/candidate_packaging_and_backup.rs"
 
+# The pages of its views are drawn by the system, on the main thread of a process.
+[[test]]
+name = "connector_views"
+path = "../../tests/scenarios/connector_views.rs"
+harness = false
+
+[[test]]
+name = "connector_protocol"
+path = "../../tests/scenarios/connector_protocol.rs"
+
+[[test]]
+name = "engine_refusals"
+path = "../../tests/scenarios/engine_refusals.rs"
+
 [[test]]
 name = "tool_rules"
 path = "../../tests/scenarios/tool_rules.rs"
@@ -322,5 +336,17 @@ name = "packaged_recovery"
 path = "../../tests/scenarios/packaged_recovery.rs"
 
 [[test]]
+name = "packaged_account"
+path = "../../tests/scenarios/packaged_account.rs"
+
+[[test]]
+name = "packaged_trust"
+path = "../../tests/scenarios/packaged_trust.rs"
+
+[[test]]
 name = "packaged_services"
 path = "../../tests/scenarios/packaged_services.rs"
+
+[[test]]
+name = "packaged_models"
+path = "../../tests/scenarios/packaged_models.rs"

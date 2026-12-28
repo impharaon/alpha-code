@@ -11,22 +11,26 @@ use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, col, el, memo, row
 use super::code::code_block;
 use super::draw::{Draw, Picture, copied_words};
 use super::layout::{TextSize, Weight};
-use super::{Fact, NodeKey, Part};
+use super::{ChoiceLabel, Fact, NodeKey, Part};
 use crate::Role;
-use crate::i18n::Message;
+use crate::i18n::{I18nCatalog, Message};
 use crate::render::UiIntent;
 
 mod blocks;
+mod chart;
 mod data;
 mod file;
+mod frame;
 mod json;
 mod measures;
 mod parse;
 mod pictures;
+mod reason;
 
 pub use file::MarkdownFile;
 
 use blocks::Page;
+use chart::Chart;
 use data::Data;
 use measures::{ANSWER, FILE, QUIET};
 use parse::{Block, blocks, each_words};
@@ -54,7 +58,8 @@ const BLINK: &[Beat] = &[
 /// While the text grows only its last block is made again: those before it stay as they are, at their place.
 ///
 /// A block of code in the language `datatable` is a table written as data, and drawn as a
-/// [`DataTable`](super::DataTable) once all of it is there.
+/// [`DataTable`](super::DataTable) once all of it is there. One in the language `chart` is drawn as bars, lines,
+/// areas or a ring, in a frame that makes it larger and smaller.
 ///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
 /// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file. [`markdown_pictures`]
@@ -112,7 +117,7 @@ impl Markdown {
         /// themselves. A press on it arrives as [`UiIntent::Choose`] with `list` and a number;
         /// [`markdown_block`] tells which block that is.
         fn opens(list: &'static str) => opens = Some(list);
-        /// The tables written as data have a button that saves them. A press on it arrives as
+        /// The tables and charts written as data have a button that saves their numbers. A press on it arrives as
         /// [`UiIntent::Choose`] with `list` and a number; [`markdown_table`] tells what the file holds.
         fn export(list: &'static str) => export = Some(list);
         /// The pictures that came, by their addresses, and `None` for one that cannot be shown. One of
@@ -165,14 +170,34 @@ pub fn markdown_pictures(text: &str) -> Vec<String> {
     addresses(&blocks(shown(text))).into_iter().map(str::to_owned).collect()
 }
 
-/// The content of the file for the button with this number of a table in `text`: CSV, the rows as they were
-/// sorted when it was pressed. The released client asks where to save it, as 「数据表.csv」
-/// ([`Message::AnswerTable`]).
-pub fn markdown_table(text: &str, number: usize) -> Option<String> {
+/// The name and the content of the file for the button with this number of a table or a chart in `text`: CSV,
+/// the rows of a table as they were sorted when it was pressed. The released client asks where to save it.
+pub fn markdown_table(text: &str, number: usize, catalog: &I18nCatalog) -> Option<(String, String)> {
     let order = (number / LONGEST).checked_sub(1);
     let blocks = blocks(shown(text));
-    let source = blocks.get(number % LONGEST)?.data()?;
-    Some(Data::read(source).ok()?.file(order.map(|order| (order / 2, order % 2 == 1))))
+    let (language, source) = blocks.get(number % LONGEST)?.figure()?;
+    let (name, content) = if is_chart(language) {
+        let chart = Chart::read(source).ok()?;
+        let name = match chart.name() {
+            ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
+            ChoiceLabel::Text(title) => title,
+        };
+        (name, chart.file(catalog.text(Message::AnswerChartItem)))
+    } else if is_table(language) {
+        let sorted = order.map(|order| (order / 2, order % 2 == 1));
+        (catalog.text(Message::AnswerTable).to_owned(), Data::read(source).ok()?.file(sorted))
+    } else {
+        return None;
+    };
+    Some((format!("{name}.csv"), content))
+}
+
+fn is_chart(language: &str) -> bool {
+    language.eq_ignore_ascii_case("chart")
+}
+
+fn is_table(language: &str) -> bool {
+    language.eq_ignore_ascii_case("datatable")
 }
 
 /// The number that stands for the table in the block `index`, sorted by a column, from the last to the first or
@@ -270,9 +295,10 @@ impl Markdown {
             let gap = last.replace(under).map_or(top, |last| last.max(above));
             let key = format!("{key}:block{index}");
             // What is still being written cannot be drawn yet.
-            let figure = block.figure().filter(|_| !is_file && !(is_growing && block.is_open()));
+            let is_whole = !(is_growing && block.is_open());
+            let figure = block.figure().filter(|_| !is_file && is_whole);
             let version = (
-                (block, figure.is_some()),
+                (block, is_whole),
                 (is_file, self.is_quiet),
                 (self.opens, self.export, &seen),
                 gap.to_bits(),
@@ -280,13 +306,20 @@ impl Markdown {
                 draw.memory.digest_in(&key),
             );
             memo(key.clone(), version, || {
+                if let Block::Callout { source, note, .. } = block
+                    && is_whole
+                {
+                    return page.callout(&key, source, note).mt(gap);
+                }
                 let Some((language, source)) = figure else { return page.block(&key, block, 0).mt(gap) };
                 let sent = |list: Option<&'static str>, number: usize| {
                     list.map(|listbox| UiIntent::Choose { listbox, index: first + number })
                 };
                 let open = sent(self.opens, index);
-                let drawn = if block.data().is_some() {
+                let drawn = if is_table(language) {
                     page.data(&key, source, open, |sorted| sent(self.export, table_number(index, sorted)))
+                } else if is_chart(language) {
+                    page.chart(&key, source, open, sent(self.export, index))
                 } else {
                     code_block(draw, &key, source, language, open.map(|open| draw.press(open)))
                 };

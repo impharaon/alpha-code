@@ -13,8 +13,8 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord,
-    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive,
+    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord, TakenOut,
+    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
 };
 
 use super::*;
@@ -99,14 +99,13 @@ fn probe_job(
     w: Option<WindowId>,
     all: bool,
 ) -> Job<ConversationScope> {
-    let (sub, id) = (of.1.submission.clone(), of.1.submission.message_id.clone());
-    let cmd = of.0.command_of(&id).cloned();
+    let (look, id) = (of.0.look_up(of.1), of.1.submission.message_id.clone());
     Job::on(LaneName::Prompt, move || -> Settle<ConversationScope> {
-        let found = codepuppy_session::probe_submission(p.as_ref(), &sub, cmd.as_ref());
+        let found = look.ask(p.as_ref());
         Box::new(move |own, st, ef| {
             if st.is_current()
-                && (all || found == ReconcileOutcome::Accepted)
-                && own.session.settle_reconcile_probe(&id, found) == Ok(ReconcileOutcome::Accepted)
+                && (all || found.is_accepted())
+                && own.session.settle_look_up(&id, found) == Ok(ReconcileOutcome::Accepted)
             {
                 ef.look_again(ConversationEffect::Admitted);
             }
@@ -178,10 +177,37 @@ impl HostCore {
         dir: CanonicalDirectory,
         how: PromptDelivery,
     ) -> Result<(), HostError> {
+        self.send_beside(key, dir, how, |session, key, shown| match aside {
+            Some(of) => session.lift(key, of, shown).ok_or(HostError::NoChatSession),
+            None => Ok(()),
+        })
+    }
+
+    /// Has the last turn of the chat `key` go on, whatever is in the composer there.
+    pub(in crate::application) fn continue_turn(
+        &mut self,
+        key: DraftKey,
+        dir: CanonicalDirectory,
+    ) -> Result<(), HostError> {
+        let words = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationGoesOn).to_owned();
+        self.send_beside(key, dir, PromptDelivery::Queue, |session, key, shown| {
+            session.lift_to_go_on(key, &words, shown);
+            Ok(())
+        })
+    }
+
+    /// Sends what is in the composer of `key` after `lift`, which gets the model that is shown there.
+    fn send_beside(
+        &mut self,
+        key: DraftKey,
+        dir: CanonicalDirectory,
+        how: PromptDelivery,
+        lift: impl FnOnce(&mut SessionService, &DraftKey, Option<ModelPick>) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
         self.follow_waiting_sends();
         let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
         let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
-        aside.map(|of| self.conversation.session.lift(&key, of, shown).ok_or(HostError::NoChatSession)).transpose()?;
+        lift(&mut self.conversation.session, &key, shown)?;
         let sent = self.send_composed(key, dir, how);
         self.conversation.session.lower();
         self.follow_waiting_sends();
@@ -414,7 +440,7 @@ impl HostCore {
                 }
             }
         }
-        if self.conversation.snapshot().outgoing.is_empty() {
+        if !self.conversation.snapshot().has_a_next_step() {
             return;
         }
         for _ in 0..3 {
@@ -443,13 +469,13 @@ impl HostCore {
     fn run_step_job(
         &mut self,
         lane: LaneName,
-        id: &MessageId,
+        id: Option<&MessageId>,
         now_ms: u64,
         lost: StepOutcome,
         work: impl FnOnce() -> StepOutcome + Send + 'static,
     ) {
         // The step ends in any case. What is heard once another account is there says nothing of its messages.
-        let unheard = lost.clone();
+        let (unheard, refused) = (lost.clone(), lost.clone());
         let job = Job::on(lane, move || -> Settle<ConversationScope> {
             let out = work();
             Box::new(move |own, st, ef| {
@@ -465,7 +491,10 @@ impl HostCore {
             ef.look_again(ConversationEffect::PumpOutgoing);
         });
         if self.submit(job).is_err() {
-            self.conversation.session.outgoing_step_not_begun(id, now_ms);
+            match id {
+                Some(id) => self.conversation.session.outgoing_step_not_begun(id, now_ms),
+                None => self.conversation.session.settle_step_outcome(refused, now_ms),
+            }
         }
     }
 
@@ -503,8 +532,13 @@ impl HostCore {
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());
-                self.run_step_job(LaneName::Control, id, now_ms, StepOutcome::lost_withdraw(i1, g), move || {
-                    StepOutcome::Withdrawn { id: i2, engine: g, result: l.control_on(g, &ctl) }
+                self.run_step_job(LaneName::Control, Some(id), now_ms, StepOutcome::lost_withdraw(i1, g), move || {
+                    let result = l.ask_on(g, |engine| engine.control.control(&ctl));
+                    StepOutcome::Withdrawn {
+                        id: i2,
+                        engine: g,
+                        result: result.unwrap_or(Err(ControlFailure::EngineOffline)),
+                    }
                 });
                 false
             }
@@ -520,10 +554,28 @@ impl HostCore {
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());
-                self.run_step_job(LaneName::Prompt, id, now_ms, StepOutcome::lost_ask(i1, g), move || {
-                    let probe = l.probe_on(g, &asked);
+                self.run_step_job(LaneName::Prompt, Some(id), now_ms, StepOutcome::lost_ask(i1, g), move || {
+                    let probe = l.ask_on(g, |engine| probe_outgoing(engine.prompts.as_ref(), &asked));
+                    let probe = probe.unwrap_or(QueuedProbe::StillUnknown);
                     let rev = l.running_generation() == Some(g) && l.keeps_out_of_the_fence_of(g);
                     StepOutcome::Asked { id: i2, engine: g, probe, fence_revoked: rev }
+                });
+                false
+            }
+            OutgoingStep::TakeOut { chat, engine } => {
+                let (g, of, left) = (*engine, chat.clone(), self.conversation.snapshot().left_in(chat));
+                let is_done = move |taken| StepOutcome::TakenOut { chat: of.clone(), engine: g, taken };
+                let Some(l) = self.server.engine().cloned() else {
+                    let ports = self.server.prompts().zip(self.server.control());
+                    let taken = ports.map(|(p, c)| take_out(p.as_ref(), c.as_ref(), chat, &left));
+                    self.conversation.session.settle_step_outcome(is_done(taken.unwrap_or_default()), now_ms);
+                    return true;
+                };
+                let chat = chat.clone();
+                self.run_step_job(LaneName::Control, None, now_ms, is_done(TakenOut::default()), move || {
+                    let taken =
+                        l.ask_on(g, |engine| take_out(engine.prompts.as_ref(), engine.control.as_ref(), &chat, &left));
+                    is_done(taken.unwrap_or_default())
                 });
                 false
             }

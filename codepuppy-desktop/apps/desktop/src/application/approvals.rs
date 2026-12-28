@@ -6,7 +6,7 @@
 
 use std::sync::TryLockError;
 
-use codepuppy_contracts::entities::{AccountId, ApprovalScope, PartId};
+use codepuppy_contracts::entities::{AccountId, ApprovalScope, McpAppViewId, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
@@ -90,6 +90,11 @@ impl ApprovalsView {
         let of_session = |card: &PendingApproval| session.is_none_or(|session| &card.session == session);
         let asked = self.pending.iter().filter(|card| card.asker == ApprovalAsker::Engine && of_session(card));
         asked.map(|card| card.request.clone()).collect()
+    }
+
+    /// The requests of the views of connectors, each with the view that makes it.
+    pub(super) fn asked_by_views(&self) -> impl Iterator<Item = (&ApprovalRequestId, &McpAppViewId)> {
+        self.pending.iter().filter_map(|card| Some((&card.request, card.view.as_ref()?)))
     }
 
     /// The calls the engine waits for the user for, by the session each is of. One whose answer is on its way is none.
@@ -1016,14 +1021,29 @@ impl HostCore {
         let remembers = choice.allows().as_ref().is_some_and(is_persistent);
         let (cloud, epoch) = (Arc::clone(self.cloud.host()), target.fence.account_epoch);
         let decided = Some((target.request.clone(), card));
+        let allowed = Arc::clone(self.extensions.allowed_in_chats());
         let decision = self.approvals.desk_job(self.desk_stores(), window, decided, remembers, move |desk, stores| {
             let context = DecisionContext { account: stores.account.clone() };
             let installs = desk.installs_of(&target.request);
             let commands =
                 desk.get(&target.request).map(|pending| pending.facts.normalized_resources.clone()).unwrap_or_default();
+            let allowed = || allowed.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_allowed = choice.allows().is_some();
+            let pending = desk.get(&target.request);
+            match pending.and_then(|it| Some(it.package.as_ref()?.allowed(it.session.clone(), epoch))) {
+                // The tool asks for the install as soon as the engine has the answer.
+                Some(install) if is_allowed => allowed().allow(target.request.clone(), install),
+                Some(install) => allowed().decline(&install),
+                None => {}
+            }
             let result = stores.with(Some(&target), found, |stores| {
                 desk.decide(&target, choice, &context, stores, clock.as_ref(), ids.as_ref())
             });
+            // One the engine may have heard of holds.
+            let unconfirmed = ApprovalError::Permissions(codepuppy_permissions::DomainError::ReplyUnconfirmed);
+            if result.as_ref().is_err_and(|error| *error != unconfirmed) {
+                allowed().take_back(&target.request);
+            }
             if let (Ok(Some(_)), Some(engine), true) = (&result, &stores.engine, remembers && !installs.is_empty()) {
                 let grant = AllowedInstallGrant {
                     project: target.origin.as_ref().and_then(|origin| origin.engines.as_ref()),

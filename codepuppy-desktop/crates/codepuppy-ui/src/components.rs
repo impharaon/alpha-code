@@ -123,17 +123,17 @@ pub use changes::{ChangesHead, all_files_key};
 pub use chart::{BarChart, BarSeries, Sparkline};
 use chat::ChatScroll;
 pub use chat::{
-    AnswerFoot, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
-    CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
-    ComposerTray, DockLine, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills,
-    PanelSide, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton,
-    SendState, StepDetail, StepIcon, StepsNow, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
-    offer_row_key, queued_menu_key,
+    AnswerFoot, AttachedPicture, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark,
+    ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel,
+    ComposerSurface, ComposerTray, DockLine, ExtensionCard, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList,
+    OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PicturePlace, PictureRoute, ProducedFile, QuestionBubble,
+    QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow,
+    TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
 pub use comment::{CommentCard, LineComment};
 pub use data::{JsonRow, JsonView, JsonWords, TableView, json_row_key};
-pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
+pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, PictureDialog, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
 pub use form::{Fieldset, Form, FormField};
@@ -370,17 +370,16 @@ macro_rules! components {
 pub struct OtherNode;
 
 components! {
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Avatar, Badge,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachedPicture, AttachmentChip,
+    Avatar, Badge,
     Banner, BarChart, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, ChatStatus, Checkbox,
     ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CommentCard, CompactionNote, ComposerChip, ComposerFold,
     ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog,
-    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form,
-    FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment,
-    Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard,
+    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, ExtensionCard, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PanelNotice, PictureDialog, Popover, Pressable, PreviewCard,
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
     QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,
-    StepProcessRow, Switch, TabbedPage, TableView, Tabs, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip,
+    StepProcessRow, Switch, TabbedPage, TableView, Tabs, TaskList, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip,
     Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
 }
 

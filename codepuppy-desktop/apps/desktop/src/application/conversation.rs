@@ -25,10 +25,12 @@ use self::composer::ComposerList;
 use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
+use self::looks::{LookedAt, Looks};
 use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
+use crate::bindings::chat_installs;
 use crate::composition::engine::EngineDemand;
 use crate::shell::DropTarget;
 use crate::windows::PageTextField;
@@ -37,6 +39,7 @@ mod comments;
 mod composer;
 mod files;
 mod inspect;
+mod looks;
 mod page;
 mod sending;
 mod unsent;
@@ -57,6 +60,7 @@ pub(super) struct ConversationScope {
     /// What each folder has for a message to name, as the engine said last.
     offers: BTreeMap<CanonicalDirectory, FolderOffers>,
     usages: ChatUsages,
+    looks: Looks,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
     /// Why the last send of a chat with no open window went nowhere; shown once any window opens that chat.
@@ -107,6 +111,8 @@ pub(crate) struct ConversationWindow {
     exports: Option<Export>,
     /// The address of a page the user wants to see.
     opens: Option<String>,
+    /// The picture the window looks at large.
+    looks_at: Option<LookedAt>,
     /// The form the user wanted to send before everything was in it.
     unfilled: Option<ElicitationRequestId>,
 }
@@ -137,6 +143,7 @@ impl WindowPart for ConversationWindow {
         self.info = self.info.take().or(left.info.and_then(ChatInfo::again));
         self.exports = self.exports.take().or(left.exports);
         self.opens = self.opens.take().or(left.opens);
+        self.looks_at = self.looks_at.take().or(left.looks_at);
     }
 }
 
@@ -514,6 +521,7 @@ impl Own<'_, ConversationScope> {
         match read {
             Ok(content) => {
                 let (key, url) = (file.key.clone(), file.url.clone());
+                self.looks.is_attached(&url);
                 // Ending the read of a file no draft holds any more changes nothing.
                 self.session.apply(codepuppy_session::Command::AttachmentRead { key, url, content }).ok();
                 // The chip says when nobody makes its transcript.
@@ -1238,8 +1246,16 @@ impl HostCore {
             let child_waits = |child: &SessionId| {
                 snapshot.is_in_chat(child, session) && approvals.waits_for(child, snapshot).is_some()
             };
-            let calls =
-                conversation_binding::Calls { opened: &part.opened_cards, asked, models, child_waits: &child_waits };
+            let project = self.chat_project(window).map(|(project, ..)| project);
+            let (view, ledger) = (self.extensions.view(), self.extensions.reading());
+            let known = chat_installs::Known { view, ledger, project: project.as_ref() };
+            let calls = conversation_binding::Calls {
+                opened: &part.opened_cards,
+                asked,
+                models,
+                child_waits: &child_waits,
+                installs: &|call| chat_installs::card(call, &known, &catalog),
+            };
             conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
         props
@@ -1506,6 +1522,13 @@ impl DesktopHost {
             }
             ConversationAction::Send => ModelsAction::Send,
             ConversationAction::SendWith(delivery) => ModelsAction::SendWith(delivery),
+            ConversationAction::GoOn => {
+                let mut core = self.core.borrow_mut();
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
+                let directory = core.chat_folder(window).cloned().ok_or(HostError::NoChatSession)?;
+                core.kernel.redraw();
+                return core.continue_turn(key, directory);
+            }
             ConversationAction::ReconcileNow => ModelsAction::Reconcile,
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
@@ -1560,6 +1583,7 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::CancelTask(id) => return self.core.borrow_mut().end_connector_task(window, &id),
             ConversationAction::OpenBlock { info, source } => {
                 let mut core = self.core.borrow_mut();
                 return core.open_answer_block(window, info, &source);
@@ -1590,6 +1614,11 @@ impl DesktopHost {
             ConversationAction::ExportJson => return self.core.borrow_mut().export_chat(window, RecordFormat::Json),
             ConversationAction::RemoveAttachment(url) => {
                 return self.core.borrow_mut().remove_attachment(window, url);
+            }
+            ConversationAction::OpenPicture(id) => return self.core.borrow_mut().open_picture(window, id),
+            ConversationAction::ClosePicture => return self.core.borrow_mut().look_at(window, None),
+            ConversationAction::AskToRead { message, part } => {
+                return self.core.borrow_mut().ask_to_read(window, &message, &part);
             }
             ConversationAction::ShowComment(id) => return self.show_comment(window, id),
             ConversationAction::RemoveComment(id) => {

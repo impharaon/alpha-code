@@ -15,13 +15,15 @@
 //! passes and computer-use grants),
 //! [`egress_documents`] (the remembered sites and the pass log), [`egress_held`] (the state machine of
 //! connections held at the egress proxies), [`egress_notice`] (what the engine is told of a
-//! connection that waits or was refused), `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
+//! connection that waits or was refused), [`connector_view`] (what the page of a connector may ask of the application),
+//! `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
 //! the user's tool settings), [`tool_inventory`] (every tool with the rule it goes by), [`unfence`] (when
 //! one tool call may leave the fence), [`network_activity`] (when its connections need no question) and
 //! [`approval_reply`] (the engine reply port and which answers a card may offer).
 #![forbid(unsafe_code)]
 
 pub mod approval_reply;
+pub mod connector_view;
 pub mod directory_fence;
 pub mod egress_cua;
 pub mod egress_documents;

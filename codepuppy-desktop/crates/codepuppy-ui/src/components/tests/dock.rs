@@ -1,5 +1,7 @@
 //! What stands over the composer: a question with its answers, and a line with a way back.
 
+use codepuppy_contracts::session::{PlannedTask, TaskState};
+
 use super::super::item::item_key;
 use super::*;
 
@@ -109,4 +111,22 @@ fn a_line_about_the_chat_has_its_way_back_at_its_end() {
     assert!((line[0] + line[2] - back[0] - back[2] - 12.0).abs() < 1.5, "{line:?} {back:?}");
     press_at(&mut rt, "test/back");
     assert_eq!(sent(&mut rt), vec![GO]);
+}
+
+#[test]
+fn a_list_of_tasks_says_how_far_it_is_and_what_each_is_at() {
+    let task = |words: &str, state| PlannedTask { words: words.to_owned(), state };
+    let states = [TaskState::Done, TaskState::Now, TaskState::Waits, TaskState::Dropped];
+    let tasks = states.map(|state| task(&format!("{state:?}"), state)).to_vec();
+    let mut rt = window(nodes![TaskList::new("test/tasks", tasks)]);
+    let card = read(&rt, "test/tasks");
+    assert_eq!((card.role(), card.label()), (A11yRole::Group, Some("任务清单")));
+    assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some("2 / 4")));
+    let said = [0, 1, 2, 3].map(|index| read(&rt, &format!("test/tasks:{index}")).description().map(str::to_owned));
+    assert_eq!(said, ["已完成", "进行中", "等待中", "已取消"].map(|words| Some(words.to_owned())));
+    let height = |rt: &Runtime<Window>| element(rt, "test/tasks").rect[3];
+    let few = height(&rt);
+    let many = (0..40).map(|index| task(&format!("第 {index} 项"), TaskState::Waits)).collect();
+    show(&mut rt, nodes![TaskList::new("test/tasks", many)]);
+    assert!(height(&rt) > few && height(&rt) < 230.0, "the composer stays in view: {}", height(&rt));
 }

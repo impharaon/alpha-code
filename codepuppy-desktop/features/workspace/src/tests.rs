@@ -246,6 +246,7 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::Gone,
         PreviewPaneState::NoPermission,
         PreviewPaneState::NotConverted,
+        PreviewPaneState::NoView(ViewProblem::Disconnected),
         PreviewPaneState::Failed,
     ]
 }
@@ -582,6 +583,53 @@ fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
     assert_eq!(said.len(), 4, "{said:?}");
 }
 
+/// As in `packages/ui-mac/src/renderer/features/preview/preview-pane.tsx`.
+#[test]
+fn the_view_of_a_connector_says_that_it_opens_why_it_does_not_and_what_it_was_kept_from() {
+    let of = |state: PreviewPaneState, was_blocked: bool| {
+        let known = ConnectorViewFacts { title: Some(String::from("Sales")), was_blocked };
+        let preview = PreviewPaneView { state, view: Some(known), ..PreviewPaneView::default() };
+        ViewProps { preview, ..on(WorkspaceTab::Preview) }
+    };
+    let drawn = |props: &ViewProps| {
+        let page = view(props);
+        let frame = <&PreviewFrame>::try_from(page.find("workspace/preview-frame").unwrap()).unwrap().clone();
+        assert_eq!((frame.title, frame.is_isolated), (ChoiceLabel::Text(String::from("Sales")), true));
+        runtime(page, Locale::ZhCn)
+    };
+    let loading = of(PreviewPaneState::Loading { format: Some(PreviewFormat::McpApp), read: None }, false);
+    let rt = drawn(&loading);
+    assert!(has(&rt, "workspace/view-loading") && !has(&rt, "workspace/view-failed"));
+
+    let problems = [
+        (ViewProblem::Invalid, "这个应用的资源无效"),
+        (ViewProblem::Disconnected, "连接器已断开，重新连接后再打开"),
+        (ViewProblem::Denied, "没有权限打开这个应用"),
+        (ViewProblem::NotDrawn, "当前系统版本打不开应用视图"),
+    ];
+    for (problem, words) in problems {
+        let rt = drawn(&of(PreviewPaneState::NoView(problem), false));
+        assert_eq!(a11y(&rt, "workspace/view-failed").label(), Some("无法打开应用"));
+        let said: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+        assert!(said.iter().any(|said| said == words), "{said:?}");
+        assert!(rt.find(PREVIEW_SURFACE_KEY).is_none(), "nothing of it is drawn");
+    }
+
+    let open = |was_blocked| {
+        let body = PreviewBodyView::NativeSurface;
+        of(PreviewPaneState::Ready { format: PreviewFormat::McpApp, integrity: None, body }, was_blocked)
+    };
+    let (quiet, blocked) = (open(false), open(true));
+    assert!(!has(&drawn(&quiet), "workspace/view-blocked"));
+    let mut rt = drawn(&blocked);
+    assert!(rt.find(PREVIEW_SURFACE_KEY).is_some(), "it stays open below the notice");
+    let known = press(&mut rt, "workspace/view-got-it").unwrap();
+    assert_eq!(intent_action(&blocked, known), Some(FeatureAction::KnowViewBlocked));
+    let closed = press(&mut rt, "workspace/view-close").unwrap();
+    assert_eq!(intent_action(&blocked, closed), Some(FeatureAction::ClosePreview));
+    assert_eq!(intent_action(&quiet, UiIntent::Command(VIEW_GOT_IT_COMMAND)), None);
+}
+
 #[test]
 fn what_is_shown_stands_in_the_surface_that_a_native_view_covers() {
     let loading = ViewProps {
@@ -730,8 +778,17 @@ fn a_document_offers_the_sizes_there_are_from_where_it_stands() {
 
 #[test]
 fn the_list_of_files_has_them_all_or_the_documents_the_chat_wrote() {
-    let listed =
-        |produced| ViewProps { tab: WorkspaceTab::Files, files_shown: FilesShown::Produced, produced, ..page() };
+    let nothing = || TasksView {
+        scope: ProducedScope::Chat,
+        runs: RunsState::Read { usage: String::from("0 B · 0 files"), runs: Vec::new() },
+    };
+    let listed = |produced| ViewProps {
+        tab: WorkspaceTab::Files,
+        files_shown: FilesShown::Produced,
+        produced,
+        tasks: nothing(),
+        ..page()
+    };
     let choose = |listbox, index| UiIntent::Choose { listbox, index };
     let all = ViewProps { tab: WorkspaceTab::Files, ..page() };
     for (index, shown) in FilesShown::ALL.into_iter().enumerate() {
@@ -764,6 +821,73 @@ fn the_list_of_files_has_them_all_or_the_documents_the_chat_wrote() {
         let taken = intent_action(&props, UiIntent::Command(PRODUCED_READ_COMMAND));
         assert_eq!(taken, reads_again.then_some(FeatureAction::ReadProduced), "{key}");
     }
+}
+
+/// The page of the project has the tasks alone. What is pressed is the row that is seen, whichever task it is of, and what
+/// could not be had or read is said where it is missing.
+#[test]
+fn what_tasks_made_is_listed_by_task_for_the_chat_or_the_whole_project() {
+    let file = |name: &str, state| RunFileView {
+        name: name.to_owned(),
+        path: format!(".codepuppy/runs/job/artifacts/{name}"),
+        size: Some(String::from("1.0 KiB")),
+        state,
+    };
+    let run = |run: &str, files, trouble| RunView {
+        run: run.to_owned(),
+        title: format!("the task {run}"),
+        files,
+        is_readable: trouble != Some(Message::WorkspaceDiskFull),
+        trouble,
+    };
+    let late = Some(Message::WorkspaceRunOwed);
+    let runs = vec![
+        run("job_2", Vec::new(), late),
+        run("job_1", vec![file("a.md", RunFileState::Verified), file("b.md", RunFileState::Mismatch)], None),
+        run("job_0", vec![file("c.md", RunFileState::Unlisted)], Some(Message::WorkspaceDiskFull)),
+    ];
+    let listed = |scope, runs| ViewProps {
+        tab: WorkspaceTab::Files,
+        files_shown: FilesShown::Produced,
+        produced: ProducedState::Files(vec![ProducedFileView { path: String::from("plan.md"), is_checked: true }]),
+        tasks: TasksView { scope, runs },
+        ..page()
+    };
+    let choose = |listbox, index| UiIntent::Choose { listbox, index };
+    let all = RunsState::Read { usage: String::from("3.0 KiB · 3 files"), runs };
+    let project = listed(ProducedScope::Project, all.clone());
+    assert_eq!(view(&project).validate(), Ok(()));
+    let mut rt = runtime(view(&project), Locale::ZhCn);
+    assert!(!has(&rt, &list_item_key(PRODUCED_KEY, 0)), "what the chat wrote is not of the project");
+    let opens = |path: &str| Some(FeatureAction::OpenFile { path: format!(".codepuppy/runs/job/artifacts/{path}") });
+    for (index, name) in ["a.md", "b.md", "c.md"].into_iter().enumerate() {
+        let row = press(&mut rt, &list_item_key(RUN_FILES_KEY, index));
+        assert_eq!(row.and_then(|intent| intent_action(&project, intent)), opens(name));
+    }
+    let again = |index| format!("{}:again", list_item_key(RUN_FETCH_KEY, index));
+    let fetched = press(&mut rt, &again(0)).and_then(|intent| intent_action(&project, intent));
+    assert_eq!(fetched, Some(FeatureAction::FetchRun { run: String::from("job_2") }));
+    assert!(!has(&rt, &again(1)) && has(&rt, &again(2)));
+    assert_eq!(intent_action(&project, choose(RUN_FETCH_KEY, 1)), None, "nothing of it is missing");
+    assert!(has(&rt, &format!("{}:unreadable", list_item_key(RUN_FETCH_KEY, 2))));
+    assert_eq!(intent_action(&project, choose(PRODUCED_KEY, 0)), None);
+
+    let chat = listed(ProducedScope::Chat, all);
+    assert!(has(&runtime(view(&chat), Locale::ZhCn), &list_item_key(PRODUCED_KEY, 0)));
+    for (index, scope) in ProducedScope::ALL.into_iter().enumerate() {
+        let taken = intent_action(&chat, choose(PRODUCED_SCOPE_KEY, index));
+        assert_eq!(taken, Some(FeatureAction::ShowProduced(scope)));
+    }
+
+    // The documents of the chat are there though those of the tasks cannot be read.
+    let failed = listed(ProducedScope::Chat, RunsState::Failed);
+    let mut rt = runtime(view(&failed), Locale::ZhCn);
+    assert!(has(&rt, &list_item_key(PRODUCED_KEY, 0)));
+    let read = press(&mut rt, "workspace/project-read").and_then(|intent| intent_action(&failed, intent));
+    assert_eq!(read, Some(FeatureAction::ReadProduced));
+    let none = RunsState::Read { usage: String::from("0 B · 0 files"), runs: Vec::new() };
+    let none = runtime(view(&listed(ProducedScope::Project, none)), Locale::ZhCn);
+    assert_eq!(a11y(&none, "workspace/produced-state").label(), Some("这个项目还没有产出文件"));
 }
 
 #[test]

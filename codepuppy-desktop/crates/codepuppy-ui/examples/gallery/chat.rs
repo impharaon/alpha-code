@@ -3,17 +3,20 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::session::SentComment;
+use codepuppy_contracts::session::{AnsweredQuestion, PlannedTask, SentComment, TaskState};
 use codepuppy_ui::components::{
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
-    ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
-    ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown,
-    MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
-    ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField,
-    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep,
-    TurnStepState, TurnSteps, offer_row_key,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachedPicture, AttachmentChip,
+    AttachmentState, Button, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard,
+    CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
+    ComposerTray, DockLine, ExtensionCard, Glyph, Item, LogoSize, Mark, Markdown, MenuItem, ModeDot, NoticeLook,
+    OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PictureDialog,
+    PicturePlace, PictureRoute, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar,
+    Risk, SearchField, SendButton, SendState, Stack, Status, StatusMark, StepDetail, StepIcon, StepsNow, TaskList,
+    TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key,
 };
-use codepuppy_ui::{IconName, Message, Node, nodes};
+use codepuppy_ui::{IconName, Message, Node, Tone, nodes};
+
+use super::striped;
 
 const TEXT: &str = "gallery/composer";
 const OFFERS: &str = "gallery/offers";
@@ -53,18 +56,39 @@ fn tiers(chosen: usize, is_under: bool, is_open: bool) -> Node {
 /// The panel with the models.
 fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
     let rows = [
-        ("DeepSeek V4 Flash", "deepseek-v4-flash", "deepseek", "0.2x"),
-        ("Claude Opus 5", "claude-opus-5", "anthropic", "5x"),
-        ("GPT-5.6", "gpt-5.6", "openai", "3x"),
-        ("Qwen 4 Max", "qwen-4-max", "qwen", "1x"),
+        ("DeepSeek V4 Flash", "deepseek-v4-flash", "deepseek", "输入 0.2× · 输出 0.2×"),
+        ("Claude Opus 5", "claude-opus-5", "anthropic", "输入 5× · 输出 12.5×"),
+        ("GPT-5.6", "gpt-5.6", "openai", "输入 3× · 输出 3×"),
+        ("Qwen 4 Max", "qwen-4-max", "qwen", "输入 1× · 输出 1×"),
     ];
     let row = |(name, id, vendor, price): (&str, &str, &str, &str)| {
         let mark = ChoiceMark::Vendor(Mark::Provider(vendor.to_owned()));
         ChoiceEntry::from(ChoiceRow::new(say(name)).mark(mark).id(id).dot(say("推理")).aside(say(price)))
     };
     let title = ChoiceEntry::Title(say("Code Puppy 模型").into(), None);
-    let locked = ChoiceRow::new(say("Gemini 3 Pro")).id("gemini-3-pro").muted(true).aside(say("需登录")).press(GO);
-    let entries = std::iter::once(title).chain(rows.map(row)).chain([locked.into()]);
+    // The most a row has to say at its end.
+    let locked = ChoiceRow::new(say("Gemini 3 Pro"))
+        .id("gemini-3-pro")
+        .muted(true)
+        .aside(say("余额不足 · 输入 12.5× · 输出 12.5×"))
+        .press(GO);
+    let again = |key: &'static str, words: &str| {
+        PanelNotice::new(key, Tone::Neutral, say(words)).action(format!("{key}-again"), say("重试"), GO)
+    };
+    let lacks = [
+        ChoiceEntry::Empty(
+            say("平台模型清单尚未获取").into(),
+            say("连上网络后会自动获取。自带密钥的模型照常可用。").into(),
+        ),
+        ChoiceEntry::Lacking(say("自带密钥的模型").into(), again("gallery/own", "暂时取不到").into()),
+    ];
+    let entries = std::iter::once(title).chain(rows.map(row)).chain([locked.into()]).chain(lacks);
+    let purse = if is_under {
+        let purse = PanelNotice::new("gallery/purse", Tone::Danger, say("账户信息读取失败"));
+        purse.action("gallery/purse-again", say("重试"), GO)
+    } else {
+        PanelNotice::new("gallery/purse", Tone::Success, say("专业版 会员 · 剩余 5,800 额度 · 明天 09:00 重置"))
+    };
     let chip = ComposerChip::new("gallery/model", say(rows[chosen].0))
         .vendor(Mark::Provider(rows[chosen].2.to_owned()))
         .cut()
@@ -74,14 +98,20 @@ fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
         .under(is_under)
         .side(PanelSide::End)
         .least(374)
-        .head(nodes![SearchField::new("gallery/model-search", say("搜索模型 / 供应商"), String::new()).in_panel()])
+        .head(nodes![
+            SearchField::new("gallery/model-search", say("搜索模型 / 供应商"), String::new()).in_panel(),
+            purse,
+        ])
         .children(nodes![ChoiceMenu::new("gallery/models", say("模型"), entries, chosen)])
-        .foot(nodes![ChoiceMenu::new(
-            "gallery/models-more",
-            say("更多"),
-            [ChoiceRow::action(say("＋ 添加供应商 / 接入其它服务"), GO)],
-            None
-        )]);
+        .foot(nodes![
+            ChoiceMenu::new(
+                "gallery/models-more",
+                say("更多"),
+                [ChoiceRow::action(say("＋ 添加供应商 / 接入其它服务"), GO)],
+                None
+            ),
+            again("gallery/outdated", "当前使用 12月27日 09:12 同步的清单 · 网络连接失败").foot(),
+        ]);
     if is_open { panel.open(true, GO).into() } else { panel.into() }
 }
 
@@ -160,8 +190,15 @@ pub fn states(chosen: usize) -> Node {
             .items(vec![MenuItem::new(say("立即发送")).press(GO)])
             .removes(MenuItem::new(say("移除")).icon(IconName::Trash).danger().press(GO)),
     ];
+    let route = [PictureRoute::Told, PictureRoute::Seen, PictureRoute::Unseen, PictureRoute::Unsure][chosen % 4];
+    let picture = AttachedPicture::new("gallery/picture-0", "首页.png")
+        .picture(striped(160, 100), (1600, 1000))
+        .route(Some(route))
+        .open("gallery/picture-0-o", say("看大图：首页.png"), GO)
+        .remove("gallery/picture-0-x", say("移除"), GO);
     let files = nodes![
-        AttachmentChip::new("gallery/file-0", "需求说明.docx").detail(say("48 KB")).remove(
+        picture,
+        AttachmentChip::new("gallery/file-0", "需求说明.docx").size(Some(say("48 KB"))).detail(say("本机读取")).remove(
             "gallery/file-0-x",
             say("移除"),
             GO
@@ -178,12 +215,21 @@ pub fn states(chosen: usize) -> Node {
         .action("gallery/unsent-go", say("换模型"), GO);
     let full = composer("把 README 里过时的安装步骤更新一下\n顺便检查链接", chosen, false, "")
         .queue(nodes![QueuedInputsBar::new("gallery/queue", say("排队的消息"), queued)])
-        .attachments(files)
+        .attachments(say("4 个附件"), files)
+        .route(route, say("1 张图片：当前模型看不了图，发送时由 Code Puppy 云识图后转成文字 · 按次计费，图片会上传"))
         .notice(nodes![notice]);
     let running = ComposerSurface::new("gallery/running", say("输入消息"), "")
         .placeholder(say("继续补充，会排在这轮之后…"))
         .tools_end(nodes![SendButton::new("gallery/stop", say("停止生成"), SendState::Running).press(GO)]);
     stage(nodes![full, running, ask_all()])
+}
+
+/// A picture of a message, large: a high one, a wide one and a small one.
+pub fn large(chosen: usize) -> Node {
+    let (width, height) = [(900, 2400), (1600, 1000), (120, 80)][chosen % 3];
+    let (name, picture) = (say("首页改版前的样子.png"), striped(width, height));
+    let large = PictureDialog::new("gallery/large", name, picture, (width, height));
+    large.caption(format!("{width} × {height} · 1.2 MB")).close(GO).into()
 }
 
 /// The composer of the first page with an open panel.
@@ -217,10 +263,13 @@ fn steps(is_open: bool) -> Vec<Node> {
     let read = |key, object| step(key, StepIcon::Read, "读取", object).code(true);
     let failed = step("gallery/step-2", StepIcon::Terminal, "运行", "bun test --filter plan-pill").code(true);
     let failed = failed.state(TurnStepState::Failed).end(vec![say("没成功").into()]).detail(vec![
-        StepDetail::Output("$ bun test --filter plan-pill".to_owned()),
-        StepDetail::Error("error: script \"test\" exited with code 1".to_owned()),
+        StepDetail::Command { line: "bun test --filter plan-pill".to_owned(), wrote: "1 pass\n1 fail".into() },
+        StepDetail::Error("error: script \"test\" exited with code 1".into()),
         StepDetail::Origin(say("Code Puppy 内置 · 本机").into()),
     ]);
+    let options = [("名称后面", true), ("最后一列", false)].map(|(words, is_chosen)| (words.to_owned(), is_chosen));
+    let answered =
+        AnsweredQuestion { question: "状态放在哪一列？".to_owned(), options: options.into(), own: Vec::new() };
     nodes![
         TurnStep::new("gallery/step-0")
             .icon(StepIcon::Thought)
@@ -238,6 +287,9 @@ fn steps(is_open: bool) -> Vec<Node> {
             .detail(vec![StepDetail::Note(say("这一步的输入和结果不在这里显示。").into())]),
         step("gallery/step-4", StepIcon::Connector, "第三方工具", "context7 resolve")
             .detail(vec![StepDetail::Note(say("这个工具来自第三方，我们不显示它收到和返回的内容。").into())]),
+        step("gallery/step-5", StepIcon::Question, "问了你", "状态放在哪一列？")
+            .end(vec![say("你选了 名称后面").into()])
+            .detail(vec![StepDetail::Answers([answered].into())]),
     ]
 }
 
@@ -264,6 +316,13 @@ fn turn(key: &'static str, nodes: Vec<Node>) -> Node {
     Stack::column(key).gap(16).children(nodes).into()
 }
 
+/// An extension the assistant installed.
+fn extension(key: &'static str, name: &str, state: &str, status: Status) -> ExtensionCard {
+    let picture = Glyph::new(format!("{key}-mark"), Mark::Letters(say(name))).framed(LogoSize::Small);
+    let state = StatusMark::new(format!("{key}-state"), status).label(say(state)).pill();
+    ExtensionCard::new(key, IconName::Package, say("安装扩展"), name).lead(nodes![picture]).state(nodes![state])
+}
+
 fn page(turns: Vec<Node>, composer: ComposerSurface) -> ChatPage {
     ChatPage::chat("gallery/chat", "sample", say("对话记录"))
         .turns(turns)
@@ -278,18 +337,56 @@ pub fn first(chosen: usize) -> Node {
 
 /// Turns that are over: one with everything, one that was stopped, one that failed, one without an answer.
 pub fn over(chosen: usize) -> Node {
-    let files = nodes![AttachmentChip::new("gallery/sent", "需求说明.docx").detail(say("48 KB")).sent()];
+    let sent = |at: usize, mark: Option<Tone>, words: &str| {
+        let name = ["需求说明.docx", "旧版说明.pdf", "预算.xlsx", "扫描件.pdf"][at];
+        AttachmentChip::new(format!("gallery/sent-{at}"), name).mark(mark).detail(say(words)).sent()
+    };
+    let files = nodes![
+        sent(0, Some(Tone::Success), "已读取").size(Some(say("48 KB"))),
+        sent(1, Some(Tone::Warning), "这一轮助手没有读取").way("gallery/ask", say("请助手读取"), GO),
+        sent(2, Some(Tone::Danger), "读取失败：本机读取工具没有启动").state(AttachmentState::Failed).way(
+            "gallery/again",
+            say("重新读取"),
+            GO
+        ),
+        sent(3, None, "已存到本机，等助手读取"),
+    ];
+    let shown = |at: usize, (width, height)| {
+        AttachedPicture::new(format!("gallery/shown-{at}"), "首页.png")
+            .place(PicturePlace::Among)
+            .picture(striped(width, height), (width, height))
+            .open(format!("gallery/shown-{at}-o"), say("看大图：首页.png"), GO)
+    };
+    let pictures = nodes![shown(0, (320, 200)), shown(1, (120, 400)), shown(2, (40, 24))];
     let answer = "计划表现在有**状态胶囊**了：\n\n- `PlanTable.tsx` 新增一列\n- 进行中的计划标成绿色";
     let whole = nodes![
         question("gallery/question", "把计划表加上状态胶囊，进行中的标绿")
             .files(files)
+            .pictures(pictures)
             .comments(say("2 条审查评论"), comments()),
         TurnSteps::new("gallery/steps", say("已处理 6 步"))
             .failed(say("1 步没成功"))
             .took(say("1 分 12 秒"))
             .steps(steps(false)),
         Markdown::new("gallery/answered", answer),
-        ProducedFile::new("gallery/produced", "计划表对比.pdf").press(GO),
+        ProducedFile::new("gallery/produced", "计划表对比.pdf").size("48 KB").press(GO),
+        ProducedFile::new("gallery/produced-gone", "旧计划.md").lines((0, 12)),
+        extension("gallery/installed", "GitHub", "需要登录", Status::Warning)
+            .about(say("连接器"))
+            .meta(nodes![
+                ApprovalProvenance::new("gallery/installed-from", say("本地 · 定制中心")).mark(IconName::Monitor),
+                StatusMark::new("gallery/installed-dot", Status::Warning).label(say("需要登录")).only(),
+            ])
+            .actions(nodes![
+                Button::new("gallery/installed-help", say("登录")).xs().press(GO),
+                Button::ghost("gallery/installed-show", say("在定制中心查看"))
+                    .xs()
+                    .trailing(IconName::ArrowUpRight)
+                    .press(GO),
+            ]),
+        extension("gallery/gone", "Sentry", "未能安装", Status::Error)
+            .lines(vec![say("目录里已没有这一项").into()])
+            .actions(nodes![Button::new("gallery/gone-help", say("在定制中心查找")).xs().press(GO)]),
         AnswerFoot::new("gallery/foot", answer)
             .provider(Some(say("deepseek")))
             .agent(say("自动"))
@@ -331,7 +428,7 @@ pub fn over(chosen: usize) -> Node {
 /// A turn that goes on: `waits` for the user or not.
 pub fn goes_on(waits: bool, chosen: usize) -> Node {
     let mut steps = steps(true);
-    let last = step("gallery/step-5", StepIcon::Terminal, "运行", "bun run build").code(true);
+    let last = step("gallery/step-6", StepIcon::Terminal, "运行", "bun run build").code(true);
     let state = if waits { TurnStepState::Waiting } else { TurnStepState::Running };
     let end = if waits { "等你批准" } else { "运行中" };
     steps.push(last.state(state).since(*BEGAN).end(vec![say(end).into()]).into());
@@ -379,10 +476,18 @@ pub fn asked(chosen: usize) -> Node {
     let card = QuestionCard::new("gallery/asks", say("发版"), parts).submit(submit).dismiss(dismiss);
     let card = card.error("gallery/unsent", say("回答提交失败，请重试"));
     let back = Button::ghost("gallery/back", say("撤销回退")).sm().press(GO);
+    let task = |words, state| PlannedTask { words: say(words), state };
+    let tasks = vec![
+        task("跑一遍测试", TaskState::Done),
+        task("写发版说明", TaskState::Now),
+        task("通知大家", TaskState::Waits),
+        task("改版本号", TaskState::Dropped),
+    ];
+    let tasks = TaskList::new("gallery/tasks", tasks);
     let line = DockLine::new("gallery/reverted", say("已回退到检查点"));
     let line = line.detail("gallery/reverted-detail", say("下次发送会丢弃之后的 2 条消息")).action(back);
     let turns = nodes![turn("gallery/turn-0", nodes![question("gallery/question", "发版")])];
-    page(turns, composer("", chosen, false, "")).cards(nodes![card, line]).into()
+    page(turns, composer("", chosen, false, "")).cards(nodes![card, tasks, line]).into()
 }
 
 /// A chat without messages.

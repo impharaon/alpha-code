@@ -137,6 +137,7 @@ pub mod automation_wakes;
 pub(crate) mod background;
 mod begin;
 pub(crate) mod cloud;
+pub mod connector_apps;
 mod conversation;
 mod customization;
 mod data_clear;
@@ -383,6 +384,7 @@ impl DesktopHost {
             cloud_transport,
             preview_authority,
             preview_views,
+            connector_apps,
             packages,
             packages_source,
             runtime_snapshot,
@@ -502,6 +504,7 @@ impl DesktopHost {
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
+            apps: connector_apps,
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),
@@ -526,6 +529,10 @@ impl DesktopHost {
             system,
             runtimes: RuntimesScope::start(runtimes),
         };
+        if let Some(apps) = core.workspace.connector_apps() {
+            let waker = core.kernel.waker.clone();
+            apps.wakes(Box::new(move || waker.wake()));
+        }
         core.settle_before_engines();
         if !is_staged {
             let protected = Arc::clone(core.approvals.protected());

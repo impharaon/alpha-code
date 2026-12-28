@@ -1,5 +1,5 @@
 //! The chat: its page and the first one (`ChatPage`), what stands in it (`QuestionBubble`, `TurnSteps`,
-//! `AnswerFoot`), what a message is written in (`ComposerSurface`, `ComposerTray`, `AttachmentChip`,
+//! `ExtensionCard`, `AnswerFoot`), what a message is written in (`ComposerSurface`, `ComposerTray`, `AttachmentChip`,
 //! `QueuedInputsBar`), what is chosen for it there and what waits over it (`QuestionCard`, `DockLine`).
 //!
 //! The measures and colours are those of `packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.css`,
@@ -10,19 +10,22 @@ mod attachments;
 mod choices;
 mod composer;
 mod dock;
+mod extension;
 mod messages;
 mod offers;
 mod page;
 mod queue;
+mod results;
 mod steps;
 
-pub use attachments::{AttachmentChip, AttachmentState};
-pub use choices::{ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, ComposerPanel, PanelSide};
+pub use attachments::{AttachedPicture, AttachmentChip, AttachmentState, PicturePlace, PictureRoute};
+pub use choices::{ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, ComposerPanel, PanelNotice, PanelSide};
 pub use composer::{
     ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerSurface, ComposerTray, NoticeLook, SendButton,
     SendState, TierLook,
 };
-pub use dock::{DockLine, OptionPills, QuestionCard, QuestionPart};
+pub use dock::{DockLine, OptionPills, QuestionCard, QuestionPart, TaskList};
+pub use extension::ExtensionCard;
 pub use messages::{AnswerFoot, CompactionNote, ModeDot, ProducedFile, QuestionBubble, TurnEnd, TurnNotice};
 pub use offers::{OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, offer_row_key};
 pub(super) use page::ChatScroll;

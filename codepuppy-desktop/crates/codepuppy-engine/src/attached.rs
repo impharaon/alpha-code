@@ -16,11 +16,12 @@ use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapsho
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_platform::fs_identity::file_revision;
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
-use codepuppy_session::timeline::AttachmentPart;
+use codepuppy_session::timeline::{AttachmentPart, ReaderState};
 use codepuppy_session::{FileVersion, MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::connection::{ConnectorState, EngineConnector};
 use crate::sidecar_wire::DocumentReader as Reader;
 
 /// The names records go under.
@@ -35,13 +36,26 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 /// As much of a file is read to see whether it is still the one that was sent; no larger clip gets a transcript either.
 const MAX_COMPARED_BYTES: u64 = 100 * 1024 * 1024;
 
+/// The connector of ours that reads clips, and its tool (`packages/ext/host/shared/media-attachment.ts`).
+const CLIP_READER: (&str, &str) = ("codepuppy-video", "transcript");
+
 impl Reader {
+    const ALL: [Self; 4] = [Self::Word, Self::Excel, Self::Powerpoint, Self::Pdf];
+
     /// The one for a file called `name`: the tools go by the extension.
     fn of(name: &str) -> Option<Self> {
         let (_, extension) = name.rsplit_once('.')?;
-        [Self::Word, Self::Excel, Self::Powerpoint, Self::Pdf]
-            .into_iter()
-            .find(|reader| extension.eq_ignore_ascii_case(reader.extension()))
+        Self::ALL.into_iter().find(|reader| extension.eq_ignore_ascii_case(reader.extension()))
+    }
+
+    /// The connector of ours, and its tool (`packages/ext/host/shared/attachment-path.ts`).
+    const fn tool(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Word => ("codepuppy-word", "read_docx"),
+            Self::Excel => ("codepuppy-excel", "read_xlsx"),
+            Self::Powerpoint => ("codepuppy-powerpoint", "read_pptx"),
+            Self::Pdf => ("codepuppy-pdf", "read_pdf"),
+        }
     }
 
     const fn extension(self) -> &'static str {
@@ -76,12 +90,51 @@ struct DocumentRecord {
 
 impl DocumentRecord {
     fn is_of_a_copy(&self) -> bool {
-        let Ok([own, id, file]) = <[&str; 3]>::try_from(self.path.split('/').collect::<Vec<_>>()) else { return false };
-        let is_id = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
-            && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'));
-        let is_file = !matches!(file, "" | "." | "..") && !file.contains('\\');
-        self.v == 1 && own == "attachments" && is_id && is_file
+        self.v == 1 && address_of(&self.path).is_some()
     }
+}
+
+/// The address that `copy`, seen from [`OWN_DIRECTORY`], has in its message; `None` for what is no copy.
+pub(crate) fn address_of(copy: &str) -> Option<String> {
+    let [own, id, file] = <[&str; 3]>::try_from(copy.split('/').collect::<Vec<_>>()).ok()?;
+    let is_id = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'));
+    let is_file = !matches!(file, "" | "." | "..") && !file.contains('\\');
+    (own == "attachments" && is_id && is_file).then(|| format!("{OWN_DIRECTORY}/{copy}"))
+}
+
+/// The connector of this computer that reads a file called `name` when the model asks for it. `None` for a file that
+/// goes along in its message: a picture, a text, a folder.
+pub fn reader_of(name: &str) -> Option<&'static str> {
+    let is_clip = classify_attachment(name, "").media().is_some();
+    if is_clip { Some(CLIP_READER.0) } else { Reader::of(name).map(|reader| reader.tool().0) }
+}
+
+/// Where the connectors stand that read the files of messages, by what an engine lists for a folder. It lists none of
+/// them while it opens that one, which says nothing yet.
+pub fn reader_states(listed: &BTreeMap<String, EngineConnector>) -> BTreeMap<&'static str, ReaderState> {
+    let state = |connector: &str| match listed.get(connector) {
+        Some(found) if found.state == ConnectorState::Connected => ReaderState::Runs,
+        Some(found) if found.state == ConnectorState::Pending && found.why().is_none() => ReaderState::Starts,
+        _ => ReaderState::Gone,
+    };
+    let readers: Vec<_> = Reader::ALL.iter().map(|reader| reader.tool().0).chain([CLIP_READER.0]).collect();
+    let is_known = readers.iter().any(|connector| listed.contains_key(*connector));
+    readers.into_iter().filter(|_| is_known).map(|connector| (connector, state(connector))).collect()
+}
+
+/// The address in its message of the file that a call of `tool` of `connector` with `input` is to read. `None` for any
+/// other tool, and for a document that is no copy.
+pub(crate) fn read_by(connector: &str, tool: &str, input: &Value) -> Option<String> {
+    let said = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    if (connector, tool) == CLIP_READER {
+        let source = input.get("source")?;
+        return said(source, "path").filter(|_| said(source, "kind").as_deref() == Some("path"));
+    }
+    let path = Reader::ALL.iter().any(|reader| reader.tool() == (connector, tool)).then(|| said(input, "path"))??;
+    let parts: Vec<&str> = path.split('/').filter(|part| !matches!(*part, "" | ".")).collect();
+    let [.., OWN_DIRECTORY, copies, id, file] = parts.as_slice() else { return None };
+    address_of(&format!("{copies}/{id}/{file}"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -342,12 +395,16 @@ pub(crate) fn recorded(name: &str, data: &str) -> Option<AttachmentPart> {
     match name {
         DOCUMENT => {
             let record: DocumentRecord = serde_json::from_slice(&bytes()?).ok()?;
-            let url = if record.is_of_a_copy() { format!("{OWN_DIRECTORY}/{}", record.path) } else { String::new() };
-            Some(AttachmentPart { mime: record.mime, url, filename: Some(record.name) })
+            let copy = address_of(&record.path).filter(|_| record.is_of_a_copy());
+            // What names no copy nobody can read.
+            let reader = copy.is_some().then(|| record.reader.tool().0);
+            let (mime, url, size) = (record.mime, copy.unwrap_or_default(), Some(record.size));
+            Some(AttachmentPart { mime, url, filename: Some(record.name), size, reader })
         }
         CLIP => {
-            let ClipRecord { name, path, .. } = serde_json::from_slice(&bytes()?).ok()?;
-            Some(AttachmentPart { mime: String::new(), url: path, filename: Some(name) })
+            let ClipRecord { name, path, bytes, .. } = serde_json::from_slice(&bytes()?).ok()?;
+            let (filename, size, reader) = (Some(name), Some(bytes), Some(CLIP_READER.0));
+            Some(AttachmentPart { mime: String::new(), url: path, filename, size, reader })
         }
         _ => None,
     }
@@ -682,11 +739,18 @@ mod tests {
             let shown = recorded(record["name"].as_str().unwrap(), data).unwrap();
             assert_eq!(shown.filename.as_deref(), Some(name));
             assert!(work.join(&shown.url).is_file(), "{} can be attached again", shown.url);
+            assert_eq!((shown.size, shown.reader), (Some(name.len() as u64), reader_of(name)), "{name}");
+            assert!(shown.reader.is_some(), "{name} is read here");
+        }
+        for name in ["图.png", "笔记.txt", "旧.doc", "数据.csv", "目录"] {
+            assert_eq!(reader_of(name), None, "{name} goes along as it is");
+            assert_eq!(record_of(&folder.file(name), &work, &message()).unwrap(), None, "{name}");
         }
         for path in ["../secret.docx", "attachments/../../secret.docx", "attachments/1/a.docx"] {
             let record = json!({ "v": 1, "name": "a.docx", "mime": "", "size": 1, "path": path, "reader": "word" });
             let shown = recorded(DOCUMENT, &encode_base64(record.to_string().as_bytes())).unwrap();
             assert_eq!((shown.url.as_str(), shown.filename.as_deref()), ("", Some("a.docx")), "{path} is no copy");
+            assert_eq!(shown.reader, None, "nobody can read {path}");
         }
         assert_eq!(recorded("notes.txt", "aGk="), None, "any other file is what it is");
         assert_eq!(recorded(DOCUMENT, "aGk="), None);

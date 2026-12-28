@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
-    EngineGeneration, PartId, PermissionFingerprint, ProjectId, RiskClassification, SessionId, WorkspaceId,
+    EngineGeneration, McpAppViewId, PartId, PermissionFingerprint, ProjectId, RiskClassification, SessionId,
+    WorkspaceId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
@@ -31,6 +32,7 @@ use codepuppy_engine::sidecar_wire::{
     WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteApprovalKind, WriteProbeOutcome, WriteScopeOutcome,
     WriteScopeReply, WriteScopeRequest, WriteScopeResult, WriteScopeTarget,
 };
+use codepuppy_extensions::chat_install::InstallCard;
 use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots};
 use codepuppy_permissions::egress_cua::{
     ComputerUseError, ComputerUseGrants, EgressDestination, InteractiveConfirmation, ScreenSignal,
@@ -110,10 +112,14 @@ pub struct PendingApproval {
     pub origin: Option<ApprovalOrigin>,
     /// The call that waits for the answer, by its part of the chat; `None` when nothing names one.
     pub call: Option<PartId>,
+    /// The view of a connector that asks: it is part of what its chat shows, and named by its call.
+    pub view: Option<McpAppViewId>,
     /// Whose the tool is that this very call uses.
     pub whose: ToolProvenance,
     /// Where what it installs goes. Allowing it opens these folders for this one command.
     pub installs: Vec<Destination>,
+    /// The package of the catalog it installs. Allowing it agrees to exactly that.
+    pub package: Option<Box<InstallCard>>,
     pub asker: ApprovalAsker,
     /// What the request itself carries (`save` and `metadata.policy`) so "always" remembers only what it names.
     pub remember: Option<RememberBasis>,
@@ -264,8 +270,10 @@ impl ApprovalDesk {
             fence,
             origin: None,
             call: None,
+            view: None,
             whose: ToolProvenance::ThirdParty,
             installs: Vec::new(),
+            package: None,
             asker: ApprovalAsker::Engine,
             remember: None,
             declared_risk: None,
@@ -319,8 +327,10 @@ impl ApprovalDesk {
                     fence: fence.clone(),
                     origin: None,
                     call: None,
+                    view: None,
                     whose: ToolProvenance::ThirdParty,
                     installs: Vec::new(),
+                    package: None,
                     asker: ApprovalAsker::Egress,
                     remember: None,
                     declared_risk: None,
@@ -877,6 +887,11 @@ fn decision_of(verdict: HeldGateVerdict) -> EgressDecision {
 }
 
 impl EgressDesk {
+    /// How this computer reaches other hosts.
+    pub fn dialer(&self) -> Arc<dyn EgressDialer> {
+        Arc::clone(&self.dialer)
+    }
+
     /// The desk over the egress documents of `documents`. Destinations are reached through `dialer`;
     /// `run` is sixteen random bytes that name this run in the pass log.
     pub fn new(

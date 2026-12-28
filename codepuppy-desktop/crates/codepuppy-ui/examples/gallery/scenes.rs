@@ -19,11 +19,12 @@ mod patterns;
 mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 44] = [
+pub const SCENES: [&str; 46] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
     "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "data",
-    "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty", "palette",
-    "composer", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting", "asked", "begins",
+    "charts", "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
+    "palette", "composer", "large", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting", "asked",
+    "begins",
 ];
 
 /// A picture of stripes in a frame.
@@ -89,6 +90,7 @@ impl Gallery {
             "alert" => nodes![behind(), alert()],
             "consent" => nodes![behind(), consent()],
             "sheet" => nodes![behind(), sheet()],
+            "large" => nodes![behind(), chat::large(self.chosen)],
             "notices" => patterns::notices(self.is_on),
             "settings" => patterns::settings(self.chosen, self.is_on),
             "form" => patterns::form(self.chosen, self.is_on),
@@ -101,6 +103,10 @@ impl Gallery {
             "edges" => nodes![Markdown::new("gallery/edges", include_str!("edges.txt"))],
             "written" => nodes![Markdown::new("gallery/written", WRITTEN).streaming(true)],
             "data" => nodes![Markdown::new("gallery/data", include_str!("data.txt")).export("gallery/tables")],
+            "charts" => {
+                let answer = Markdown::new("gallery/charts", include_str!("charts.txt"));
+                nodes![answer.opens("gallery/figures").export("gallery/tables")]
+            }
             "pictures" => {
                 let known = [("small", Some(striped(240, 150))), ("wide", Some(striped(1600, 500))), ("none", None)];
                 let known = known.map(|(name, picture)| (format!("https://pictures.test/{name}.png"), picture));

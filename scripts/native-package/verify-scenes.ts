@@ -1,10 +1,13 @@
 #!/usr/bin/env bun
 // Plays what a user meets in a built candidate when something goes wrong, or is installed, one program of scenes after the other:
 //
-//   bun scripts/native-package/verify-scenes.ts --bundle "<…/Code Puppy.app>" --evidence <folder> [--only recovery|installs] [--test <name>]
+//   bun scripts/native-package/verify-scenes.ts --bundle "<…/Code Puppy.app>" --evidence <folder> [--only recovery|models|account|trust|installs] [--test <name>]
 //
-// `recovery` ends the engine while a turn, a card, a command, a subagent or an automation is under way (`packaged_recovery.rs`). `installs`
-// has the real package managers of this computer, copied into a home of the run, install from a registry of the run (`real_installs.rs`).
+// `recovery` ends the engine while a turn, a card, a command, a subagent or an automation is under way (`packaged_recovery.rs`). `models`
+// asks a model over the platform, with a key of the user and at an endpoint of their own (`packaged_models.rs`). `account` has the sign-in
+// end by itself, and somebody else sign in after the first one (`packaged_account.rs`). `trust` opens projects that
+// bring programs of their own (`packaged_trust.rs`). `installs` has the real package managers of this computer, copied into a home of
+// the run, install from a registry of the run (`real_installs.rs`).
 // Nothing of the user is touched, and no notice comes on the screen.
 //
 // The process exit code says only whether the diagnosis itself ran; a scene result makes no candidate acceptance claim.
@@ -43,6 +46,9 @@ export type SceneStatus =
 
 const PROGRAMS = {
   recovery: { program: "packaged_recovery", arguments: ["--ignored"] },
+  models: { program: "packaged_models", arguments: ["--ignored"] },
+  account: { program: "packaged_account", arguments: ["--ignored"] },
+  trust: { program: "packaged_trust", arguments: ["--ignored"] },
   // These take the managers from the folders of the developer, so what they open is not watched.
   installs: { program: "real_installs", arguments: [] },
 } as const
@@ -280,7 +286,7 @@ export async function diagnoseScenes(options: DiagnoseOptions): Promise<RunSumma
         problems.splice(0)
         const built = await options.buildProgram(plan.suite, plan.program)
         const asked = [...plan.more, "--test-threads=1", "--exact", ...plan.tests]
-        const watchThis = plan.suite === "recovery" && options.watchSuite !== false
+        const watchThis = plan.suite !== "installs" && options.watchSuite !== false
         const executablePath = watchThis ? place(built, join(folder, "runner", plan.program)).path : built
         const env =
           plan.suite === "installs"

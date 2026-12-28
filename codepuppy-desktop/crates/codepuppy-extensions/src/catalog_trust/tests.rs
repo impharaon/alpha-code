@@ -8,6 +8,7 @@
 
 use std::sync::Mutex;
 
+use codepuppy_contracts::entities::InstallScope;
 use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use serde_json::{Value, json};
@@ -16,6 +17,8 @@ use super::*;
 use crate::catalog_shelf::CatalogShelf;
 use crate::encoding::format_iso_utc;
 use crate::kept_catalog::KeptCatalog;
+use crate::tests::Ledger;
+use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
 
 const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
@@ -656,6 +659,66 @@ fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
     assert!(refresh(&mut shelf, &w, &fourth.candidate(true)).is_err());
     assert!(!shelf.has_catalog() && shelf.packages().is_empty() && !shelf.is_withdrawn(&other.id));
     assert!(is_taken_back(&shelf, &one));
+}
+
+/// What was taken back is not put to work again, as a whole or by one of its parts, while that stands and is about
+/// what is installed. It can always be switched off.
+#[test]
+fn what_the_catalog_took_back_is_switched_off_and_not_on_again() {
+    let (w, content, file, other) = (world(), sha256(b"pkg"), sha256(b"file"), sha256(b"next"));
+    let (id, scope) = (PackageId::new("package:fixture").unwrap(), InstallScope::Global);
+    let about = |changes: Value| {
+        let mut notice = pulled("adv-001", &content);
+        notice.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        notice
+    };
+    let of_file = |digest: &Sha256Digest| about(json!({ "digestDomain": "file-sha256", "sha256": digest.to_hex() }));
+    let mut of_all = about(json!({}));
+    for field in ["sha256", "digestDomain"] {
+        of_all.as_object_mut().unwrap().remove(field);
+    }
+    for (notice, is_taken_back) in [
+        (of_all, true),
+        (about(json!({})), true),
+        (about(json!({ "sha256": other.to_hex() })), false),
+        (of_file(&file), true),
+        (of_file(&other), false),
+        (about(json!({ "catalogId": "package:other" })), false),
+        (about(json!({ "status": "withdrawn", "withdrawnAt": iso(T0) })), false),
+    ] {
+        let publication =
+            Publication { advisories: vec![notice.clone()], payload: listing(&w.first.version, 1), ..w.first.clone() };
+        let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+        refresh(&mut shelf, &w, &publication.candidate(true)).unwrap();
+        let package = |enabled| {
+            let (id, scope, content) = (id.clone(), scope.clone(), ContentDigest::new(content));
+            Snapshot { installed: vec![InstalledPackage { id, scope, content, files: vec![file], enabled }] }
+        };
+        let whole = |enabled| Command::SetEnabled { id: id.clone(), scope: scope.clone(), enabled };
+        let part = |enabled| {
+            let (id, scope, entry) = (id.clone(), scope.clone(), String::from("skill:slides"));
+            Command::SetComponentEnabled { id, scope, entry, enabled }
+        };
+        for (is_on, turns, command) in [
+            (false, true, whole(true)),
+            (false, true, part(true)),
+            (true, true, part(true)),
+            (true, false, whole(false)),
+            (true, false, part(false)),
+            (false, false, part(false)),
+        ] {
+            let (ledger, mut packages) = (Ledger::answering(Ok(())), package(is_on));
+            let refused = turns && is_taken_back;
+            let expected = if refused { Err(DomainError::Withdrawn) } else { Ok(()) };
+            assert_eq!(
+                apply_command(&mut packages, command.clone(), &shelf, &ledger),
+                expected,
+                "{notice} {command:?}"
+            );
+            assert_eq!(ledger.commits().is_empty(), refused, "{notice} {command:?}");
+            assert!(!refused || packages == package(is_on), "{notice} {command:?}");
+        }
+    }
 }
 
 #[test]

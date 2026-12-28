@@ -6,16 +6,18 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{FailureCause, InstallCall, InstallStage, PromptDelivery, TaskState};
 
 use super::session;
 use super::timeline::{generation, live, mid, pid};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
-    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, TimelineEvent, TokenCount, TurnFacts, TurnPhase,
+    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TextPart, TimelineEvent, TokenCount,
+    TurnFacts, TurnPhase,
 };
 use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
+use crate::tool_result;
 
 const fn at(millis: i64) -> UtcTimestamp {
     UtcTimestamp::from_epoch_millis(millis)
@@ -151,13 +153,39 @@ fn a_turn_took_what_all_its_answers_took_and_is_told_by_the_last_of_them() {
     assert_eq!((first.agent.as_deref(), first.model), (Some("build"), Some(flash())));
     let all = TokenCount { input: 1_000, output: 20, cache_read: 1_000, ..TokenCount::default() };
     assert_eq!((first.tokens, all.kept()), (Some(all), Some(50)));
-    let second =
-        TurnFacts { time: Span::begun(at(20_000)), agent: Some(text("build")), model: Some(flash()), tokens: None };
+    let time = Span::begun(at(20_000));
+    let second = TurnFacts { time, agent: Some(text("build")), model: Some(flash()), ..TurnFacts::default() };
     assert_eq!(chat.turn_facts(&id(4)), second, "it goes on");
     assert_eq!(chat.turn_facts(&id(6)), TurnFacts::default());
     // From within a turn nobody knows when it was asked.
     let rest = chat.turn_facts(&id(2));
     assert_eq!((rest.time.began, rest.tokens), (None, took(100, 1_000)));
+}
+
+/// The files of a turn are those its calls say they made, call by call; those of a stranger are none.
+#[test]
+fn a_turn_tells_the_files_its_calls_made_in_their_order() {
+    let made = |origin, files: &[&str]| {
+        let files = files.iter().map(|file| text(file)).collect();
+        call(origin, ToolCallStatus::Completed, CallFacts { made: Some(Box::new(files)), ..CallFacts::default() })
+    };
+    let answers = [
+        (MessageRole::User, Vec::new()),
+        (MessageRole::Assistant, vec![made(ToolOrigin::Builtin, &["a.md", "b.md"]), made(ToolOrigin::Mcp, &["x.md"])]),
+        (MessageRole::Assistant, vec![made(ToolOrigin::Builtin, &["c.md"])]),
+        (MessageRole::User, Vec::new()),
+        (MessageRole::Assistant, vec![made(ToolOrigin::Builtin, &["d.md"])]),
+    ];
+    let id = |number: usize| mid(&format!("msg_{number}"));
+    let messages = answers.into_iter().enumerate().map(|(number, (role, parts))| {
+        let part = |(at, payload)| HistoryPart { id: pid(&format!("prt_{number}_{at}")), payload };
+        let stored = stored(MessageFacts::default(), parts.into_iter().enumerate().map(part).collect());
+        HistoryMessage { id: id(number), role, ..stored }
+    });
+    let mut chat = timeline();
+    read(&mut chat, 1, messages.collect(), HistoryExecution::Idle);
+    assert_eq!(chat.turn_facts(&id(0)).made, ["a.md", "b.md", "c.md"]);
+    assert_eq!(chat.turn_facts(&id(3)).made, ["d.md"]);
 }
 
 fn text(text: &str) -> String {
@@ -195,12 +223,22 @@ fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPay
     })
 }
 
+fn install(name: &str) -> InstallCall {
+    let source = Some(String::from("catalog"));
+    let (request, package, stage) = (None, None, InstallStage::Submitted);
+    InstallCall { name: String::from(name), source, request, package, is_for_project: false, stage }
+}
+
 #[test]
 fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when() {
     let said = CallFacts {
         time: span(1_000, 13_000),
-        purpose: Some(String::from("列出文件 token=abc123")),
-        error: Some(String::from("no such file\nsk-0123456789")),
+        purpose: Some("列出文件 token=abc123".into()),
+        error: Some(Box::new(crate::tool_result::error("no such file\nsk-0123456789"))),
+        cause: Some(Box::new(FailureCause::BrokeOff)),
+        result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
+        made: Some(Box::new(vec![String::from("a.txt")])),
+        install: Some(Box::new(install("GitHub token=abc123"))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
                 model: codepuppy_contracts::models::EngineModelRef {
@@ -211,6 +249,13 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             }),
             child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
         })),
+        connector_calls: Some(Box::new(vec![codepuppy_contracts::entities::ConnectorCallRef {
+            call_id: String::from("call_1"),
+            connector: String::from("飞书"),
+            tool: String::from("draw"),
+            view: None,
+        }])),
+        readings: None,
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -237,11 +282,16 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         ("ls", span(1_000, 13_000)),
         "a call that failed is still about something"
     );
-    assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
-    assert_eq!(facts.error, Some(format!("no such file sk-{REDACTED}")));
+    assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}").into()));
+    assert_eq!(facts.error, Some(Box::new(format!("no such file\nsk-{REDACTED}").as_str().into())));
+    assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!(facts.subagent, said.subagent);
+    assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
     let (about, facts) = shown(ToolOrigin::Mcp);
-    assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
+    // Which calls they were is said of a stranger too: what goes on after one is told by that.
+    let connector_calls = said.connector_calls;
+    let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
+    assert_eq!((about.as_str(), facts), ("", nothing_else));
 }
 
 #[test]
@@ -282,7 +332,7 @@ fn a_turn_says_what_it_is_at_until_it_is_over() {
     assert_eq!(now(&chat), None, "nobody knows");
     read(&mut chat, 12, Vec::new(), HistoryExecution::Running { turn_id: None });
     assert_eq!(now(&chat), None);
-    let retries = TurnPhase::Retries { attempt: 2, message: Some(String::from("overloaded")) };
+    let retries = TurnPhase::Retries { attempt: 2, cause: Some(FailureCause::BrokeOff) };
     hear(&mut chat, 13, phase(retries.clone(), 40));
     assert_eq!(now(&chat), Some((retries, 40)));
 
@@ -310,4 +360,133 @@ fn a_chat_that_was_cut_off_says_what_its_next_message_is_at() {
     assert_eq!(now(&chat), Some((TurnPhase::Admitted, 10)));
     hear(&mut chat, 6, TimelineEvent::Inbox(InboxEvent::Cancelled { id: id() }));
     assert_eq!(now(&chat), None, "it was taken back");
+}
+
+/// By whom an answer was stopped is only told as it happens. Reading the history again does not forget it.
+#[test]
+fn that_the_user_stopped_it_outlives_what_is_read_later() {
+    let stopped = |by_user| PartPayload::Stopped(StoppedPart { by_user });
+    let part = |by_user| HistoryPart { id: pid("msg_b:error"), payload: stopped(by_user) };
+    let stored = || {
+        let (time, turn_id) = (begun(), None);
+        vec![HistoryMessage {
+            id: mid("msg_b"),
+            role: MessageRole::Assistant,
+            turn_id,
+            facts: time,
+            parts: vec![part(false)],
+        }]
+    };
+    let by_user = |chat: &SessionTimeline| chat.message(&mid("msg_b")).unwrap().parts[0].content.clone();
+    let upsert = |by_user| TimelineEvent::PartUpserted {
+        message_id: mid("msg_b"),
+        part_id: pid("msg_b:error"),
+        part: stopped(by_user),
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, upsert(false));
+    assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: false }));
+    hear(&mut chat, 2, upsert(true));
+    hear(&mut chat, 3, upsert(false));
+    read(&mut chat, 4, stored(), HistoryExecution::Idle);
+    assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: true }));
+}
+
+/// The call by which the assistant writes `tasks` down.
+fn list(tasks: &[(&str, TaskState)]) -> PartPayload {
+    let result = Some(Box::new(tool_result::tasks(tasks.iter().copied())));
+    call(ToolOrigin::Builtin, ToolCallStatus::Completed, CallFacts { result, ..CallFacts::default() })
+}
+
+/// The rule of `todoDockVisible` of the released client: the last list counts, while the assistant is at work and has
+/// something left to do.
+#[test]
+fn the_tasks_at_hand_are_those_of_the_last_list_while_there_is_something_to_do() {
+    let says = |part: &str, payload| TimelineEvent::PartUpserted {
+        message_id: mid("msg_b"),
+        part_id: pid(part),
+        part: payload,
+    };
+    let words = |chat: &SessionTimeline| {
+        chat.tasks_at_hand().map(|tasks| tasks.iter().map(|task| task.words.clone()).collect::<Vec<_>>())
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(words(&chat), None);
+    hear(
+        &mut chat,
+        2,
+        says("one", list(&[("a", TaskState::Now), ("key sk-abcdefghijklmnopqrstuvwxyz0123", TaskState::Waits)])),
+    );
+    let shown = words(&chat).unwrap();
+    assert!(shown[0] == "a" && shown[1].contains(REDACTED), "{shown:?}");
+    hear(&mut chat, 3, says("two", list(&[("a", TaskState::Done), ("c", TaskState::Now)])));
+    assert_eq!(words(&chat), Some(vec![String::from("a"), String::from("c")]));
+    let mut resting = chat.clone();
+    hear(&mut resting, 4, TimelineEvent::ExecutionInterrupted);
+    assert_eq!(words(&resting), None, "nobody is at it");
+    hear(&mut chat, 4, says("three", list(&[("a", TaskState::Done), ("c", TaskState::Dropped)])));
+    assert_eq!(words(&chat), None, "it is through with them");
+}
+
+/// Every frame asks for them, so that must not cost more in a long chat: neither where no list was ever written, nor
+/// where the only one is far above.
+#[test]
+fn the_tasks_at_hand_are_known_without_a_walk_through_the_history() {
+    for count in [160, 1_600, 16_000] {
+        for first in [None, Some(list(&[("a", TaskState::Now)]))] {
+            let is_written = first.is_some();
+            let said = |number| {
+                let words = PartPayload::Text(TextPart { text: String::from("said") });
+                let payload = first.clone().filter(|_| number == 0).unwrap_or(words);
+                HistoryMessage {
+                    id: mid(&format!("msg_{number:06}")),
+                    role: MessageRole::Assistant,
+                    turn_id: None,
+                    facts: MessageFacts::default(),
+                    parts: vec![HistoryPart { id: pid(&format!("prt_{number:06}")), payload }],
+                }
+            };
+            let mut chat = timeline();
+            read(&mut chat, 1, (0..count).map(said).collect(), HistoryExecution::Running { turn_id: None });
+            let before = chat.visits();
+            assert_eq!(chat.tasks_at_hand().map(<[_]>::len), is_written.then_some(1));
+            assert!(chat.visits() - before <= 4, "{count} messages, {is_written}: {}", chat.visits() - before);
+        }
+    }
+}
+
+/// The last list is the one that stands last in the chat, whatever happens to it: an earlier one that is told again
+/// stays an earlier one, and one that is taken out gives way to the one before it.
+#[test]
+fn the_list_before_counts_again_once_the_last_one_is_taken_out() {
+    let words = |chat: &SessionTimeline| Some(chat.tasks_at_hand()?.first()?.words.clone());
+    let writes = |message: &str, part: &str, tasks: &str| TimelineEvent::PartUpserted {
+        message_id: mid(message),
+        part_id: pid(part),
+        part: list(&[(tasks, TaskState::Now)]),
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    for (seq, message, part, tasks) in
+        [(2, "msg_a", "one", "a"), (3, "msg_b", "two", "b"), (4, "msg_b", "three", "c"), (5, "msg_c", "four", "d")]
+    {
+        hear(&mut chat, seq, writes(message, part, tasks));
+        assert_eq!(words(&chat).as_deref(), Some(tasks));
+    }
+    hear(&mut chat, 6, writes("msg_a", "one", "a again"));
+    assert_eq!(words(&chat).as_deref(), Some("d"), "an earlier one was told again");
+    let mut cut = chat.clone();
+    hear(&mut cut, 7, TimelineEvent::HistoryCut { message_id: mid("msg_b") });
+    assert_eq!(words(&cut).as_deref(), Some("a again"));
+
+    hear(&mut chat, 7, TimelineEvent::MessageRemoved { message_id: mid("msg_c") });
+    assert_eq!(words(&chat).as_deref(), Some("c"));
+    hear(&mut chat, 8, TimelineEvent::PartRemoved { message_id: mid("msg_b"), part_id: pid("three") });
+    assert_eq!(words(&chat).as_deref(), Some("b"));
+    // The ones after a message that is taken out move up.
+    hear(&mut chat, 9, TimelineEvent::MessageRemoved { message_id: mid("msg_a") });
+    assert_eq!(words(&chat).as_deref(), Some("b"));
+    hear(&mut chat, 10, TimelineEvent::PartRemoved { message_id: mid("msg_b"), part_id: pid("two") });
+    assert_eq!(words(&chat), None);
 }

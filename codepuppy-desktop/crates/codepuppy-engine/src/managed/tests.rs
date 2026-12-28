@@ -28,16 +28,17 @@ use serde_json::{Value, json};
 use super::*;
 use crate::client::{EngineHttpClient, EngineRequest};
 use crate::connection::{ConnectionPhase, StopAuthority};
+use crate::connector_runtime::{ConnectorFault, ConnectorQuestion, ViewDocument, ViewOwner};
 use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
     EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply,
-    HubInstallReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply,
-    PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound,
-    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply,
-    kind,
+    HubInstallReply, HubRequestRecord, HubRequestReply, HubView, HubViewReply, JsonDocument, NativeFileSyncFailure,
+    NativeFileSyncReply, NetworkActivityReply, PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome,
+    ReloadReport, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
+    UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -134,6 +135,10 @@ impl SidecarHost for Host {
                 HostReply::NetworkActivity(NetworkActivityReply { seq: report.seq, ok: true })
             }
             SidecarInbound::HubInstall(_) => HostReply::HubInstall(HubInstallReply::ACCEPTED),
+            SidecarInbound::HubRequest(asked) => {
+                let record = HubRequestRecord::submitted(asked.request_id.clone(), "Git".into());
+                HostReply::HubRequest(HubRequestReply::Known { record: Some(record) })
+            }
             SidecarInbound::SkillConsent(_) => {
                 HostReply::SkillConsent(SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable))
             }
@@ -805,7 +810,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
         &bench,
         &bench.supervisor,
         "port.on('message', ({ data }) => {
-           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'hub.request.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
            if (!kinds.some((kind) => data.type?.includes(kind))) return
            const bytes = data.result?.lease?.shellPrivateInput.data
            const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
@@ -827,6 +832,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
            unfence('question-b', 'call_2')
            port.postMessage({ type: 'codepuppy.network.snapshot', id: 1, generation: 1, seq: 4, activities: [] })
            port.postMessage({ type: 'codepuppy.hub.install.request', id: 1, requestId: 'install_0001', ...install })
+           port.postMessage({ type: 'codepuppy.hub.request.request', id: 2, requestId: 'install_0001' })
            port.postMessage({ type: 'codepuppy.skill-consent.request', id: 1, command: {
              action: 'observe', ref: skill, serverName: 'Docs', observation: { entry, skillMdBytes: new Uint8Array([0, 255, 65]) } } })
            port.postMessage({ type: 'codepuppy.video.understand', id: 1, call, action: 'query', requestId: 'vid_1' })
@@ -834,7 +840,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
          })",
     );
     tell(&process, "ask", None);
-    eventually("every answer", || said(&process).len() == 7);
+    eventually("every answer", || said(&process).len() == 8);
     assert_eq!(
         said(&process),
         [
@@ -842,6 +848,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
             json!({ "type": "codepuppy.execution.unfence.reply", "id": "question-b", "granted": false, "reason": "undeclared" }),
             json!({ "type": "codepuppy.network.activity.reply", "id": 1, "seq": 4, "ok": true }),
             json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
+            json!({ "type": "codepuppy.hub.request.reply", "id": 2,
+                "record": { "requestId": "install_0001", "stage": "submitted", "displayName": "Git" } }),
             json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
             json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
             json!(["codepuppy.package-manager.reply", 1, true, [0, 195, 191, 65]]),
@@ -860,8 +868,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
     process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
     process.notify(&HostNotice::EgressProxy(EgressProxyEnv::default())).unwrap();
-    eventually("every notice", || said(&process).len() == 11);
-    let notices = said(&process).split_off(7);
+    eventually("every notice", || said(&process).len() == 12);
+    let notices = said(&process).split_off(8);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
     assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!((1u64 << 32) + 4), &json!("ledger-commit")));
@@ -880,6 +888,73 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     }
     let without = json!({ "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1" });
     assert_eq!(notices[3], json!({ "type": "egress-proxy", "environment": without }));
+}
+
+/// What the application asks of the connectors goes as `packages/ext/host/main/mcp-runtime-message.ts` takes it. It hears
+/// why the engine did not do something, also of an answer that is larger than the pipe takes at once, and the engine
+/// hears once that nobody waits any more.
+#[test]
+fn what_is_asked_of_the_connectors_is_answered_refused_or_given_up() {
+    let bench = Bench::new("connectors");
+    let StartedEngine { process, connection, .. } = started_with(
+        &bench,
+        &bench.supervisor,
+        "port.on('message', ({ data }) => {
+           if (!data.type?.startsWith('codepuppy.mcp-runtime.')) return
+           console.log('said', JSON.stringify(data))
+           const { id, request } = data
+           const says = (answer) => port.postMessage({ type: 'codepuppy.mcp-runtime.reply', id, ...answer })
+           if (request?.op === 'apps.toolVisibility') says({ ok: false, detail: 'That project is not open in the engine.' })
+           if (request?.op !== 'apps.resource') return
+           const csp = { connectDomains: ['https://a.example', 7] }
+           const html = request.uri === 'ui://docs/large' ? 'x'.repeat(8 * 1024 * 1024) : '<p>'
+           says({ ok: true, value: { html, serverName: 'Docs', csp } })
+         })",
+    );
+    let view = |uri: &str| ConnectorQuestion::View {
+        directory: String::from("/w"),
+        server_key: String::from("docs"),
+        uri: uri.to_owned(),
+    };
+    let ask = |question: &ConnectorQuestion| connection.ask_connectors(question).unwrap();
+    let answer = |question: &ConnectorQuestion| ask(question).wait(SOON).expect("an answer");
+
+    let page = answer(&view("ui://docs/chart")).unwrap().read_as::<Option<ViewDocument>>().unwrap().unwrap();
+    assert_eq!((page.html.as_str(), page.title), ("<p>", None));
+    // What is no address is one nobody can go to.
+    assert_eq!(
+        (page.origins.connect, page.origins.resource),
+        (vec!["https://a.example".into(), String::new()], vec![])
+    );
+
+    let large = answer(&view("ui://docs/large")).unwrap_err();
+    assert!(matches!(&large, ConnectorFault::Refused(why) if why.contains("larger than one frame")), "{large:?}");
+    let (directory, server_key) = (String::from("/w"), String::from("docs"));
+    let whom = ConnectorQuestion::WhoMayCall { directory: directory.clone(), server_key, name: String::from("redraw") };
+    let refused = ConnectorFault::Refused(String::from("That project is not open in the engine."));
+    assert_eq!(answer(&whom), Err(refused));
+
+    let owner =
+        ViewOwner { server_key: String::from("docs"), session: String::from("ses_1"), call: String::from("call_1") };
+    let args = JsonDocument::from_json_text(r#"{"points":4}"#).unwrap();
+    let call = ask(&ConnectorQuestion::Call { directory, owner, name: String::from("redraw"), args });
+    assert_eq!(call.wait(Duration::from_millis(50)), None, "the user is still asked");
+    call.give_up();
+    eventually("the end of the question", || said(&process).len() == 5);
+    let heard = said(&process);
+    let (asked, given_up) = (&heard[3], &heard[4]);
+    assert_eq!(
+        asked["request"],
+        json!({ "op": "apps.callTool", "directory": "/w", "name": "redraw", "args": { "points": 4 },
+            "owner": { "serverKey": "docs", "sessionID": "ses_1", "toolCallID": "call_1" } })
+    );
+    assert_eq!(given_up, &json!({ "type": "codepuppy.mcp-runtime.abort", "id": asked["id"] }));
+
+    // Nor does this engine answer this one.
+    let left = ask(&ConnectorQuestion::Tasks { session: String::from("ses_1") });
+    bench.supervisor.stop_all();
+    assert_eq!(left.wait(SOON), Some(Err(ConnectorFault::EngineLost)));
+    assert!(connection.ask_connectors(&view("ui://docs/chart")).is_err(), "nothing is asked of an engine that is gone");
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────
@@ -1423,6 +1498,10 @@ fn both_ends_refuse_a_control_message_whose_header_is_not_whole() {
 /// The protocol server with `source` beside it, which finds the bridge's streams as `streams`, the
 /// parent port as `port`, and `told(what, act)` for what [`tell`] says.
 fn start_with(bench: &Bench, supervisor: &ManagedEngineSupervisor, source: &str) -> ManagedEngineProcess {
+    started_with(bench, supervisor, source).process
+}
+
+fn started_with(bench: &Bench, supervisor: &ManagedEngineSupervisor, source: &str) -> StartedEngine {
     let entry = bench.entry(&format!(
         "import {:?}
          const [streams, port] = [globalThis.__codepuppyPipeStreams, process.parentPort]
@@ -1430,7 +1509,7 @@ fn start_with(bench: &Bench, supervisor: &ManagedEngineSupervisor, source: &str)
          {source}",
         format!("file://{}", fixture("protocol-engine.mjs").display()),
     ));
-    supervisor.start(&ManagedEngineSpec { entry, ..bench.spec() }).unwrap().process
+    supervisor.start(&ManagedEngineSpec { entry, ..bench.spec() }).unwrap()
 }
 
 fn tell(process: &ManagedEngineProcess, what: &str, stream: Option<&EngineStreamChannel>) {

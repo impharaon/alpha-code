@@ -6,19 +6,25 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, InboxItemId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
+    CanonicalDirectory, ConnectorCallRef, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, ToolLocation,
+    ToolOrigin,
 };
-use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
+use codepuppy_contracts::models::{EngineModelRef, ModelSource, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, PromptDelivery,
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, FailureCause,
+    InstallCall, PromptDelivery,
 };
-use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
+use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskStatus};
+use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
+use codepuppy_models::service::CatalogFacts;
+use codepuppy_models::{ListFailure, ModelChoice, Payer, PlatformAccess, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
 use codepuppy_platform::package_managers::Work;
+use codepuppy_preview::{Picture as PreviewPicture, connector_view_of};
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -31,25 +37,32 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
-    ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace, ScrollAnchor,
+    SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
+use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook, Picture};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
+use codepuppy_workspace::{HowMuch, TurnFile};
+use feature_account::{Loaded, OverviewView};
 use feature_conversation::{
-    AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
+    AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ConnectorCallView,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
-    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
-    ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
-    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
-    ViewProps, WaitsFor,
+    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
+    InstallView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView,
+    ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState,
+    TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView,
+    ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
-use crate::bindings::models as models_binding;
+use crate::bindings::wall_time::WallTime;
+use crate::bindings::{chat_installs, models as models_binding, providers as providers_binding};
+
+mod files;
+
+pub use files::{KnownFiles, large_picture, picture_route, show_files};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -293,6 +306,8 @@ pub struct Calls<'a> {
     pub models: &'a ModelsSnapshot,
     /// Whether a child session of this chat currently waits for the user.
     pub child_waits: &'a dyn Fn(&SessionId) -> bool,
+    /// The card of a call that looks for an extension or installs one.
+    pub installs: &'a dyn Fn(&InstallCall) -> InstallView,
 }
 
 /// Display name of `model` from `models`, falling back to its raw id.
@@ -305,13 +320,13 @@ fn model_name(models: &ModelsSnapshot, model: &EngineModelRef) -> String {
 }
 
 /// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
-fn timeline_row(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> TimelineRowView {
+fn timeline_row(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_writing: bool) -> TimelineRowView {
     TimelineRowView {
         part: row.part.id.clone(),
         message: row.message.id.clone(),
         is_users: row.message.role == MessageRole::User,
         begins_turn: row.begins_turn(),
-        item: timeline_item(row, calls, is_writing),
+        item: timeline_item(row, chat, calls, is_writing),
     }
 }
 
@@ -348,9 +363,13 @@ fn tool_card(
         name: if name.is_empty() { String::from("?") } else { name },
         source: tool_source(tool, owner),
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
-        purpose: tool.facts.purpose.clone(),
+        purpose: tool.facts.purpose.as_deref().map(str::to_owned),
         error: tool.facts.error.clone(),
+        cause: tool.facts.cause.as_deref().cloned(),
+        result: tool.facts.result.as_deref().cloned(),
         work_model,
+        chat: subagent.and_then(|facts| facts.child_session.clone()).map(Box::new),
+        install: tool.facts.install.as_deref().map(|call| Box::new((calls.installs)(call))),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,
@@ -363,10 +382,87 @@ fn tool_card(
         },
         time: time(tool.facts.time),
         expanded: folds(tool).then(|| calls.opened.contains(id)),
+        connector_calls: Vec::new(),
+        tasks: Vec::new(),
     }
 }
 
-fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> TimelineItemView {
+/// A call of a connector in the `chat`, with the name of its view.
+fn connector_call(chat: &SessionId, call: &ConnectorCallRef) -> ConnectorCallView {
+    let view = call.view.as_ref().and_then(|_| connector_view_of(chat, &call.call_id));
+    ConnectorCallView {
+        call: call.call_id.clone(),
+        connector: call.connector.clone(),
+        icon: None,
+        tool: sanitize(&call.tool, MAX_TOOL_TITLE_CHARS),
+        view: view.map(|view_id| PreviewResourceRef::McpAppView { view_id }),
+    }
+}
+
+/// Gives each call of a tool in `rows` the icon `icon_of` its connector and its name.
+pub fn show_icons(rows: &mut [TimelineRowView], icon_of: impl Fn(&str, &str) -> Option<PreviewPicture>) {
+    let cards = rows.iter_mut().filter_map(|row| match &mut row.item {
+        TimelineItemView::ToolCard(card) => Some(card),
+        _ => None,
+    });
+    for call in cards.flat_map(|card| &mut card.connector_calls) {
+        let icon = icon_of(&call.connector, &call.tool);
+        call.icon = icon.map(|PreviewPicture { width, height, rgba }| Picture { width, height, rgba });
+    }
+}
+
+/// The most characters a card has of what a connector says of a task.
+const MAX_TASK_WORDS: usize = 500;
+
+/// How `task` of a call of `tool` stands. What is over is over, whatever the connection is; of what goes on, the first that the user
+/// should know.
+fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
+    let words = |words: &Option<String>| {
+        let words = sanitize(words.as_deref()?, MAX_TASK_WORDS);
+        (!words.is_empty()).then_some(words)
+    };
+    let (is_done, status_message) = (task.status == TaskStatus::Completed, words(&task.status_message));
+    TaskView {
+        id: task.owner.id(),
+        tool: tool.to_owned(),
+        state: match (task.status, task.connection) {
+            (TaskStatus::Completed, _) => TaskStateView::Done,
+            (TaskStatus::Failed, _) => TaskStateView::Failed,
+            (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
+            _ if task.cancel_requested => TaskStateView::Cancelling,
+            (TaskStatus::InputRequired, _) => TaskStateView::NeedsInput,
+            (_, TaskConnection::Reconnecting) => TaskStateView::Reconnecting,
+            (_, TaskConnection::NeedsAuth) => TaskStateView::NeedsSignIn,
+            (TaskStatus::Working, TaskConnection::Connected) => TaskStateView::Working,
+        },
+        percent: task.presentation.percent.filter(|_| !task.status.is_over()),
+        detail: match task.status {
+            TaskStatus::Completed | TaskStatus::Cancelled => None,
+            TaskStatus::Failed => status_message,
+            TaskStatus::Working | TaskStatus::InputRequired => words(&task.input_error).or(status_message),
+        },
+        result: if is_done { words(&task.presentation.result_summary) } else { None },
+        made: match is_done {
+            true => task.presentation.artifacts.iter().map(|made| sanitize(&made.name, MAX_TASK_WORDS)).collect(),
+            false => Vec::new(),
+        },
+    }
+}
+
+/// Puts each of `tasks` under the call it goes on after.
+pub fn show_tasks(rows: &mut [TimelineRowView], tasks: &[ConnectorTask]) {
+    for row in rows {
+        let TimelineItemView::ToolCard(card) = &mut row.item else { continue };
+        let calls = &card.connector_calls;
+        let of_it = tasks.iter().filter_map(|task| {
+            let call = calls.iter().find(|call| call.call == task.owner.call)?;
+            Some(task_view(&call.tool, task))
+        });
+        card.tasks = of_it.collect();
+    }
+}
+
+fn timeline_item(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
             MessageRole::User => match codepuppy_session::said(&text.text) {
@@ -383,20 +479,25 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
             is_streaming: is_writing,
         },
         PartContent::ToolCall(call) => {
-            TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, row.message.facts.model.as_ref(), calls))
+            let model = row.message.facts.model.as_ref();
+            let card = tool_card(&row.part.id, &call.display, model, calls);
+            let connector_calls = call.display.facts.connector_calls.iter().flat_map(|calls| calls.iter());
+            let connector_calls = connector_calls.map(|call| connector_call(chat, call));
+            TimelineItemView::ToolCard(ToolCardView { connector_calls: connector_calls.collect(), ..card })
         }
-        PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
-            url: attachment.url.clone(),
-            name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
-            status: ChipStatus::Plain,
-        }),
-        PartContent::ArtifactReceipt(receipt) => {
-            TimelineItemView::Artifact { label: receipt.label.clone(), preview: receipt.preview.clone() }
-        }
+        PartContent::Attachment(attachment) => TimelineItemView::Attachment(files::arrived(attachment, &row.part.id)),
         PartContent::CompactionSummary(summary) => {
             TimelineItemView::CompactionSummary { summary: summary.summary.clone() }
         }
-        PartContent::TurnError(error) => TimelineItemView::TurnError { message: error.message.clone() },
+        PartContent::Stopped(stopped) => TimelineItemView::Stopped { by_user: stopped.by_user },
+        PartContent::GoesOn => TimelineItemView::GoesOn,
+        PartContent::TurnError(error) => TimelineItemView::TurnError(TurnErrorView {
+            message: error.message.clone(),
+            code: error.code.clone(),
+            cause: error.cause.clone(),
+            returns: None,
+            own_key: row.message.facts.model.as_ref().is_some_and(|model| Payer::of(&model.provider_id) == Payer::User),
+        }),
     }
 }
 
@@ -466,7 +567,7 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let shown = rows.into_iter().enumerate().map(|(index, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
-        timeline_row(row, calls, is_writing)
+        timeline_row(row, &viewport.session, calls, is_writing)
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -489,16 +590,45 @@ pub fn hour(at: UtcTimestamp, ahead: i16, catalog: &I18nCatalog) -> String {
     catalog.time_of_day(minutes / 60, minutes % 60)
 }
 
-/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is.
+/// The request of the turn that runs which is made again.
+fn retries(timeline: &SessionTimeline) -> Option<RetryView> {
+    match timeline.phase() {
+        Some((TurnPhase::Retries { attempt, cause }, _)) => Some(RetryView { attempt: *attempt, cause: cause.clone() }),
+        _ => None,
+    }
+}
+
+/// Says on `page` when there is more of a plan that is used up, where the clock is `ahead` minutes east of Greenwich.
+pub fn say_when_plans_return(page: &mut ViewProps, ahead: impl Fn(UtcTimestamp) -> i16, catalog: &I18nCatalog) {
+    for row in &mut page.timeline {
+        let TimelineItemView::TurnError(failed) = &mut row.item else { continue };
+        let Some(FailureCause::Plan { returns: Some(at), .. }) = failed.cause else { continue };
+        let then = WallTime::at(at, ahead(at));
+        let hour = catalog.time_of_day(then.hour, then.minute);
+        failed.returns = Some(catalog.moment(Some((then.month, then.day)), &hour));
+    }
+}
+
+fn turn_file(TurnFile { path, name, much, is_there }: TurnFile) -> TurnFileView {
+    let much = much.map(|much| match much {
+        HowMuch::Bytes(bytes) => FileMuch::Bytes(bytes),
+        HowMuch::Lines { added, removed } => FileMuch::Lines { added, removed },
+    });
+    TurnFileView { path, name, much, opens: is_there }
+}
+
+/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is, and
+/// `files` which files the turn left that a message began, and whose calls say that they made some.
 pub fn turns(
     page: &ViewProps,
     timeline: &SessionTimeline,
     models: &ModelsSnapshot,
     hour: impl Fn(UtcTimestamp) -> String,
+    files: impl Fn(&MessageId, &[String]) -> Vec<TurnFile>,
 ) -> BTreeMap<MessageId, TurnView> {
     let name = |model: &EngineModelRef| model_name(models, model);
     let turn = |row: &TimelineRowView| {
-        let TurnFacts { time: span, agent, model, tokens } = timeline.turn_facts(&row.message);
+        let TurnFacts { time: span, agent, model, tokens, made } = timeline.turn_facts(&row.message);
         let view = TurnView {
             time: time(span),
             hour: span.began.map(&hour),
@@ -508,6 +638,7 @@ pub fn turns(
             tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
+            files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)
     };
@@ -670,7 +801,8 @@ pub fn approval_view(
     };
     // "Always" is offered only where it can be remembered without widening it.
     let mut allow_always = can_remember_request(&asked.facts, asked.remember.as_ref());
-    let mut lines: Vec<String> = Vec::new();
+    let plan = asked.package.as_ref().map(|card| &card.plan);
+    let mut lines: Vec<String> = plan.map(|plan| chat_installs::lines(plan, catalog)).unwrap_or_default();
     if !asked.installs.is_empty() {
         // What is allowed: which folder is written, and by whom.
         for to in &asked.installs {
@@ -720,7 +852,12 @@ pub fn approval_view(
         risk: effective_risk(&asked.facts, asked.declared_risk),
         allow_always,
     };
-    (card, approval_subject(&asked.facts, own_part(asked.whose)))
+    let mut subject = approval_subject(&asked.facts, own_part(asked.whose));
+    if let Some(plan) = plan {
+        (subject.icon, subject.target) = chat_installs::subject(plan, catalog);
+        subject.does = Some(Message::ApprovalInstalls);
+    }
+    (card, subject)
 }
 
 /// The conversation page of the chat `key` composes in, without the rows of its history ([`show_rows`]).
@@ -736,15 +873,17 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
         && let Some(draft) = session.drafts.get(key)
     {
         props.draft = draft.text.clone();
-        props.attachments = files_of(draft, |url| match session.media.held_by(key, url) {
+        props.attachments = files::of_draft(draft, |url| match session.media.held_by(key, url) {
             _ if session.media.is_reading(key, url) => ChipStatus::Reading,
             held => chip_status(held.map(|(_, entry)| &entry.state)),
         });
     }
-    props.submission = match key.and_then(|key| session.composed_submission(key)).map(|record| record.state) {
-        Some(SessionSubmission::Sending) => SubmissionState::Sending,
-        Some(SessionSubmission::Unconfirmed { .. }) => SubmissionState::Reconciling,
-        Some(SessionSubmission::Rejected { .. }) => SubmissionState::Refused,
+    let composed = key.and_then(|key| session.composed_submission(key));
+    props.submission = match composed.map(|record| (record.state, record.confirmed.only_goes_on())) {
+        Some((SessionSubmission::Sending, _)) => SubmissionState::Sending,
+        Some((SessionSubmission::Unconfirmed { .. }, _)) => SubmissionState::Reconciling,
+        Some((SessionSubmission::Rejected { .. }, false)) => SubmissionState::Refused,
+        Some((SessionSubmission::Rejected { .. }, true)) => SubmissionState::TurnStays,
         None => SubmissionState::Idle,
     };
     let admitted = id.as_ref().and_then(|id| session.admitted.get(id)?.last());
@@ -792,6 +931,8 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                 ExecutionView::Disconnected { pending_reconcile: *pending_reconcile }
             }
         };
+        props.retries = retries(timeline);
+        props.tasks = timeline.tasks_at_hand().map(<[_]>::to_vec).unwrap_or_default();
         props.checkpoint =
             timeline.checkpoint().map(|_| CheckpointView { discards: timeline.discards(), detail: None });
         let moving = session.moving.get(timeline.session_id());
@@ -822,7 +963,9 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             // Nothing runs that it could wait for: a chat begins with it. A message keeps the id it waits with.
             let QueuedPromptView { text, .. } = props.queued.remove(0);
             if props.sending.iter().all(|sent| sent.message != message) {
-                props.sending.insert(0, SendingView { message, text, attachments: Vec::new(), waits: false });
+                props
+                    .sending
+                    .insert(0, SendingView { message, text, attachments: Vec::new(), waits: false, goes_on: false });
             }
         }
     }
@@ -878,20 +1021,11 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
     session.helpers_at_work(chat).map(view).collect()
 }
 
-/// The files of `draft`, each with what `status` says about the one at an address.
-fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<AttachmentChipView> {
-    let file = |file: &AttachmentRef| AttachmentChipView {
-        url: file.url.clone(),
-        name: file.filename.clone().unwrap_or_else(|| file.url.clone()),
-        status: status(&file.url),
-    };
-    draft.attachments.iter().map(file).collect()
-}
-
 /// The row of a message that was not sent, which says what it takes along when it says nothing else.
 fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<QueuedPromptView> {
     let (text, _) = codepuppy_session::said(&aside.said.text);
-    let names = || files_of(aside.said, |_| ChipStatus::Plain).into_iter().map(|file| file.name).collect::<Vec<_>>();
+    let name = |file: &AttachmentRef| file.filename.clone().unwrap_or_else(|| file.url.clone());
+    let names = || aside.said.attachments.iter().map(name).collect::<Vec<_>>();
     let says_nothing = text.trim().is_empty() && aside.comments == 0;
     Some(QueuedPromptView {
         id: InboxItemId::new(aside.message.as_str()).ok()?,
@@ -910,8 +1044,9 @@ fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
     SendingView {
         message: message.clone(),
         text: text.to_owned(),
-        attachments: files_of(said, |_| ChipStatus::Plain),
+        attachments: files::on_their_way(said, message),
         waits,
+        goes_on: said.only_goes_on(),
     }
 }
 
@@ -1021,34 +1156,80 @@ fn model_view(choice: &ModelChoice) -> ModelView {
     ModelView {
         key: choice.key.clone(),
         name: choice.name.clone(),
+        supplier: choice.supplier.clone(),
         vendor: traits.and_then(|traits| traits.brand.as_deref()).map(vendor),
         thinks: traits.is_some_and(|traits| traits.reasoning),
+        price: None,
         unavailable: choice.unavailable,
     }
 }
 
-/// The open list with what `query` leaves of it. Of the `providers` those without a key stand where their models
-/// would. What needs an account is not listed without one: the page says so instead.
-pub fn models_list(
-    models: &ModelsSnapshot,
-    providers: &[ByokProviderRow],
-    query: &str,
-    catalog: &I18nCatalog,
-) -> ModelListView {
+/// What the models of the platform are paid from: why the account has no `access` to them, else what it `has`.
+pub fn purse_view(access: Option<PlatformAccess>, has: Loaded<OverviewView>, catalog: &I18nCatalog) -> PurseView {
+    match (access, has) {
+        (Some(PlatformAccess::NeedsLogin), _) => PurseView::SignedOut,
+        (Some(PlatformAccess::NeedsCredit), _) => PurseView::Empty,
+        (None, _) | (_, Loaded::Loading) => PurseView::Reading,
+        (_, Loaded::Failed(_)) => PurseView::Unread,
+        (_, Loaded::Ready(OverviewView { plan: Some(plan), .. })) => {
+            let plan_name = catalog.filled(Message::ModelsPursePlan, &plan.name);
+            PurseView::Plan([plan_name, plan.week.left, plan.week.reset].join(" · "))
+        }
+        (_, Loaded::Ready(OverviewView { balance, plan: None })) => {
+            PurseView::Balance(catalog.filled(Message::ModelsPurseBalance, &balance))
+        }
+    }
+}
+
+/// What the open list of the models is made of.
+pub struct ModelListFacts<'a> {
+    pub models: &'a ModelsSnapshot,
+    pub lists: &'a CatalogFacts,
+    pub providers: &'a [ByokProviderRow],
+    pub purse: PurseView,
+    /// Whose models could not be listed as they are now.
+    pub unlisted: Vec<ModelSource>,
+    /// From when the list of the platform is and why there is no newer one, where that is worth a word.
+    pub outdated: Option<(UtcTimestamp, ListFailure)>,
+    pub now: UtcTimestamp,
+    /// How many minutes the clock on the wall is ahead of UTC.
+    pub offset: i16,
+}
+
+/// The open list with what `query` leaves of it, and what each costs by the lists. Of the providers those without a key
+/// stand where their models would. What needs an account is not listed without one: the page says so instead.
+pub fn models_list(facts: ModelListFacts<'_>, query: &str, catalog: &I18nCatalog) -> ModelListView {
+    let ModelListFacts { models, lists, providers, purse, unlisted, outdated, now, offset } = facts;
+    let offered = lists.platform_list.as_deref();
+    let price = |choice: &ModelChoice| match offered?.pricing.multipliers.get(&choice.key.model_id) {
+        _ if choice.key.source != ModelSource::Platform => None,
+        Some(price) => {
+            let [input, output] = price.figures();
+            Some(catalog.multiples(&input, &output))
+        }
+        None => Some(catalog.text(Message::ModelsListNoPrice).to_owned()),
+    };
     let needs_login = |choice: &ModelChoice| choice.unavailable == Some(SelectedInvalidReason::NeedsLogin);
     let fitting = models.choices.iter().zip(models_binding::picker_props(models, query).rows);
     let fitting = fitting.filter(|(choice, row)| !needs_login(choice) && feature_models::matches_query(row, query));
     let needle = query.trim().to_lowercase();
     let key_missing = catalog.text(Message::ModelsListKeyMissing);
-    let keyless = providers.iter().filter(|provider| !provider.configured).map(|provider| ProviderView {
-        id: provider.provider_id.clone(),
-        name: provider.provider_id.as_str().to_owned(),
-        vendor: Some(vendor(provider.provider_id.as_str())),
-        model: None,
+    let keyless = providers.iter().filter(|provider| !provider.configured).map(|provider| {
+        let id = provider.provider_id.as_str();
+        let listed = lists.byok_list.as_deref().and_then(|list| list.provider(id));
+        ProviderView {
+            id: provider.provider_id.clone(),
+            name: listed.map_or(id, |listed| &listed.name).to_owned(),
+            vendor: Some(vendor(listed.map_or(id, |listed| &listed.brand))),
+            model: listed.and_then(ByokCatalogEntryV2::tested).map(|model| model.as_str().to_owned()),
+        }
     });
-    let keyless =
-        keyless.filter(|provider| format!("{} {key_missing}", provider.name).to_lowercase().contains(&needle));
-    let mut rows: Vec<ModelRowView> = fitting.map(|(choice, _)| ModelRowView::Model(model_view(choice))).collect();
+    let keyless = keyless.filter(|ProviderView { id, name, model, .. }| {
+        let known_by = [name, id.as_str(), model.as_deref().unwrap_or_default(), key_missing];
+        known_by.into_iter().any(|name| name.to_lowercase().contains(&needle))
+    });
+    let shown = |choice: &ModelChoice| ModelView { price: price(choice), ..model_view(choice) };
+    let mut rows: Vec<ModelRowView> = fitting.map(|(choice, _)| ModelRowView::Model(shown(choice))).collect();
     rows.extend(keyless.map(ModelRowView::NeedsKey));
     rows.sort_by_key(|row| {
         let id = match row {
@@ -1057,7 +1238,19 @@ pub fn models_list(
         };
         providers.iter().position(|provider| provider.provider_id.as_str() == id.strip_suffix("-byok").unwrap_or(id))
     });
-    ModelListView { query: query.to_owned(), rows, needs_login: models.choices.iter().any(needs_login) }
+    let outdated = outdated.map(|(since, why)| {
+        let since = providers_binding::kept_since(since, now, offset, catalog);
+        format!("{since} · {}", catalog.text(providers_binding::why_unlisted(why)))
+    });
+    ModelListView {
+        query: query.to_owned(),
+        rows,
+        price_basis: offered.map(|list| catalog.filled(Message::ModelsListBasis, list.price_basis())),
+        is_unfetched: offered.is_none() && purse != PurseView::SignedOut,
+        purse,
+        unlisted,
+        outdated,
+    }
 }
 
 /// The model of the chat, with the `list` of them while it is open.
@@ -1067,8 +1260,10 @@ pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> Mode
         known.unwrap_or_else(|| ModelView {
             key: key.clone(),
             name: key.model_id.as_str().to_owned(),
+            supplier: None,
             vendor: None,
             thinks: false,
+            price: None,
             unavailable: None,
         })
     });
@@ -1157,17 +1352,18 @@ pub fn figures_view(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId};
-    use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+    use codepuppy_contracts::models::{ModelId, ModelKey, ProviderId};
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
-        PartPayload, TextPart, TimelineEvent, TokenCount,
+        PartPayload, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
     };
     use codepuppy_session::tool_display::TrustedBindingSet;
     use codepuppy_session::{InboxEvent, QueuedPrompt};
     use codepuppy_ui::{ChoiceLabel, Locale};
+    use feature_account::{PlanView, QuotaView};
     use serde_json::{Value, json};
 
     use super::*;
@@ -1178,6 +1374,31 @@ mod tests {
 
     const fn from(began: i64) -> Span {
         Span { began: Some(at(began)), ended: None }
+    }
+
+    /// A membership is told with what is left of it, not as if there were always enough.
+    #[test]
+    fn the_purse_says_what_stands_against_the_account_before_what_it_has() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let week = QuotaView {
+            used: 1_000,
+            limit: 1_000,
+            left: String::from("剩余 0 额度"),
+            reset: String::from("12 月 26 日重置"),
+        };
+        let pro = PlanView { name: String::from("Pro"), week };
+        let has = |plan| Loaded::Ready(OverviewView { balance: String::from("¥3.00"), plan });
+        let says = |access, has| purse_view(Some(access), has, &catalog);
+        let plan = String::from("Pro 会员 · 剩余 0 额度 · 12 月 26 日重置");
+        let balance = String::from("钱包余额 ¥3.00 · 按量扣费");
+        assert_eq!(says(PlatformAccess::Open, has(Some(pro))), PurseView::Plan(plan));
+        assert_eq!(says(PlatformAccess::Open, has(None)), PurseView::Balance(balance));
+        assert_eq!(says(PlatformAccess::NeedsCredit, has(None)), PurseView::Empty);
+        assert_eq!(says(PlatformAccess::NeedsLogin, Loaded::Loading), PurseView::SignedOut);
+        assert_eq!(says(PlatformAccess::Open, Loaded::Loading), PurseView::Reading);
+        let failed = Loaded::Failed(ChoiceLabel::Text(String::new()));
+        assert_eq!(says(PlatformAccess::Open, failed), PurseView::Unread);
+        assert_eq!(purse_view(None, has(None), &catalog), PurseView::Reading, "nobody knows yet who is signed in");
     }
 
     /// The chat `ses_1` with a message for each of `facts`, asked where nobody is said to have written it.
@@ -1249,17 +1470,37 @@ mod tests {
         let listed = ModelChoice {
             key: ModelKey { source: ModelSource::Platform, provider_id, model_id },
             name: String::from("DeepSeek V4 Flash"),
+            supplier: None,
             selectable: true,
             unavailable: None,
             traits: None,
         };
         let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
         let told = |rows: std::ops::Range<usize>| {
-            let calls =
-                Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
-            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, calls, false));
+            let calls = Calls {
+                opened: &BTreeSet::new(),
+                asked: &BTreeSet::new(),
+                models: &models,
+                child_waits: &|_| false,
+                installs: &|_| panic!("no call of it installs anything"),
+            };
+            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
-            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))
+            let left = |opened: &MessageId, _: &[String]| {
+                let much = [Some(HowMuch::Bytes(9)), Some(HowMuch::Lines { added: 0, removed: 2 })];
+                let file = |much| TurnFile {
+                    path: String::from("docs/a.md"),
+                    name: String::from("a.md"),
+                    much,
+                    is_there: matches!(much, Some(HowMuch::Bytes(_))),
+                };
+                if opened == &message(1) { much.map(file).into() } else { Vec::new() }
+            };
+            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()), left)
+        };
+        let file = |much, opens| {
+            let (path, name) = (String::from("docs/a.md"), String::from("a.md"));
+            TurnFileView { path, name, much: Some(much), opens }
         };
         let first = TurnView {
             time: TimeView { began: Some(at(60_000)), took: Some(12_900) },
@@ -1270,6 +1511,7 @@ mod tests {
             tokens: Some(1_234),
             kept: Some(75),
             is_whole: true,
+            files: vec![file(FileMuch::Bytes(9), true), file(FileMuch::Lines { added: 0, removed: 2 }, false)],
         };
         let second = TurnView {
             time: TimeView { began: Some(at(120_000)), took: None },
@@ -1281,11 +1523,12 @@ mod tests {
             tokens: None,
             kept: None,
             is_whole: false,
+            files: Vec::new(),
         };
         let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
         assert_eq!(told(0..6), BTreeMap::from(all));
         // A page that begins within a turn says who wrote it, and not when it was asked.
-        let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), ..first };
+        let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), files: Vec::new(), ..first };
         assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
     }
 
@@ -1330,7 +1573,7 @@ mod tests {
             (TurnPhase::AwaitsReply, Message::ConversationAwaitsReply, Some(5_000)),
             (TurnPhase::Writes, Message::ConversationReplies, Some(5_000)),
             (TurnPhase::UsesTool, Message::ConversationUsesTool, Some(5_000)),
-            (TurnPhase::Retries { attempt: 2, message: None }, Message::ConversationRetries, None),
+            (TurnPhase::Retries { attempt: 2, cause: None }, Message::ConversationRetries, None),
         ];
         for (phase, words, since) in phases {
             assert_eq!(now(phase.clone(), None), Some((words, false, since)));
@@ -1357,6 +1600,49 @@ mod tests {
             chat.apply_live(event, &TrustedBindingSet::default());
         }
         assert_eq!(says(&chat, None), Some((Message::ConversationPrepares, false, Some(5_000))));
+    }
+
+    /// The day a plan has more again is that of where the user is, and whoever has a key of their own is told apart.
+    #[test]
+    fn a_failed_answer_says_when_the_plan_returns_and_whose_the_model_is() {
+        let failed = |provider: &str| {
+            let model = EngineModelRef { provider_id: ProviderId::new(provider).unwrap(), ..deepseek("flash") };
+            let facts = MessageFacts { agent: Some(String::from("build")), model: Some(model), ..Default::default() };
+            let mut chat = chat([facts], HistoryExecution::Running { turn_id: None });
+            // 2026-12-03T13:30:00Z
+            let cause = Some(FailureCause::Plan { is_weekly: true, returns: Some(at(1_796_304_600_000)) });
+            let told = TurnErrorPart { message: String::from("no more"), code: String::from("provider.quota"), cause };
+            let again = TurnPhase::Retries { attempt: 3, cause: Some(FailureCause::TooOften) };
+            let events = [
+                TimelineEvent::PhaseChanged { phase: again, since: at(1) },
+                TimelineEvent::PartUpserted {
+                    message_id: message(1),
+                    part_id: PartId::new("error").unwrap(),
+                    part: PartPayload::TurnError(told),
+                },
+            ];
+            for (seq, event) in (2..).zip(events) {
+                let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+                assert_eq!(chat.apply_live(event, &TrustedBindingSet::default()), LiveOutcome::Applied);
+            }
+            let models = ModelsSnapshot::initial(AccountEpoch::new(1));
+            let calls = Calls {
+                opened: &BTreeSet::new(),
+                asked: &BTreeSet::new(),
+                models: &models,
+                child_waits: &|_| false,
+                installs: &|_| panic!("no call of it installs anything"),
+            };
+            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
+            let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
+            say_when_plans_return(&mut page, |_| 480, &I18nCatalog::new(Locale::ZhCn));
+            assert_eq!(retries(&chat), Some(RetryView { attempt: 3, cause: Some(FailureCause::TooOften) }));
+            let TimelineItemView::TurnError(told) = &page.timeline[1].item else { panic!("{:?}", page.timeline) };
+            (told.returns.clone(), told.own_key, told.code.clone())
+        };
+        let when = Some(String::from("12月3日 21:30"));
+        assert_eq!(failed("deepseek"), (when.clone(), true, String::from("provider.quota")));
+        assert_eq!(failed("codepuppy"), (when, false, String::from("provider.quota")));
     }
 
     /// The form the engine makes of two questions of the assistant (`toField` of
@@ -1496,6 +1782,44 @@ mod tests {
         let proven = AskerView::Own(Message::StepFromBuiltin);
         assert_eq!(asked(Some(Message::StepFromBuiltin)), uses("click", proven));
         assert_eq!(asked(None), uses("click", of("codepuppy-computer-use")));
+    }
+
+    #[test]
+    fn a_task_says_first_what_the_user_should_know_of_it() {
+        // As `McpTasks.viewOf` (`packages/core/src/mcp/tasks.ts`) tells it, with `change`.
+        let shown = |change: Value| {
+            let mut told = json!({
+                "owner": {
+                    "serverKey": "k", "taskId": "t", "sessionID": "ses_1", "messageID": "msg_1", "toolCallID": "c1",
+                },
+                "status": "working", "statusMessage": "第 2 页\n共 5 页", "transport": "connected", "cancelRequested": false,
+                "revision": 1,
+                "presentation": {
+                    "title": "draw", "serverName": "飞书", "progress": { "completed": 2, "total": 5 },
+                    "resultSummary": "画好了", "artifacts": [{ "name": "图.svg", "uri": "ui://x" }],
+                },
+            });
+            told.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            task_view("count", &serde_json::from_value(told).unwrap())
+        };
+        let working = shown(json!({}));
+        assert_eq!((working.id.as_str(), working.state, working.percent), ("k/t", TaskStateView::Working, Some(40)));
+        assert_eq!((working.detail.as_deref(), working.result, working.made.len()), (Some("第 2 页 共 5 页"), None, 0));
+        let state = |change| shown(change).state;
+        assert_eq!(state(json!({ "transport": "reconnecting" })), TaskStateView::Reconnecting);
+        assert_eq!(state(json!({ "transport": "needs-auth" })), TaskStateView::NeedsSignIn);
+        let waits = json!({ "status": "input_required", "transport": "needs-auth", "inputError": "答不了" });
+        assert_eq!((state(waits.clone()), shown(waits).detail.as_deref()), (TaskStateView::NeedsInput, Some("答不了")));
+        let ending = json!({ "status": "input_required", "cancelRequested": true });
+        assert_eq!(state(ending), TaskStateView::Cancelling);
+        // What is over is over, whatever was asked for before.
+        let done = shown(json!({ "status": "completed", "cancelRequested": true, "transport": "reconnecting" }));
+        assert_eq!((done.state, done.percent, done.detail), (TaskStateView::Done, None, None));
+        assert_eq!((done.result.as_deref(), done.made), (Some("画好了"), vec![String::from("图.svg")]));
+        let failed = shown(json!({ "status": "failed", "statusMessage": "纸用完了" }));
+        assert_eq!((failed.state, failed.detail.as_deref()), (TaskStateView::Failed, Some("纸用完了")));
+        assert_eq!((failed.result, failed.made.len()), (None, 0));
+        assert_eq!(state(json!({ "status": "cancelled" })), TaskStateView::Cancelled);
     }
 
     #[test]

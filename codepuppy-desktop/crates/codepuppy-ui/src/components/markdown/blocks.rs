@@ -10,17 +10,20 @@ use rune::{
 };
 use rune_markdown::Alignment;
 
+use super::chart::Chart;
 use super::data::Data;
+use super::frame::Frame;
 use super::measures::{Heading, Measures, Room};
-use super::parse::{Block, Link, Look, Words};
+use super::parse::{Block, Callout, Link, Look, Words};
 use super::pictures::{Drawn, Pictures};
+use super::reason::Reason;
 use super::{WIDEST, link_key};
 use crate::components::code::{code_block, code_in_file};
 use crate::components::draw::{Draw, empty_cell, outlined, ringed};
 use crate::components::notice::tone_icon;
 use crate::components::{InlineNotice, Part};
 use crate::i18n::Message;
-use crate::icons::icon;
+use crate::icons::{IconName, icon};
 use crate::render::UiIntent;
 use crate::theme::{Swatch, Tone};
 use crate::tokens::{focus, radius};
@@ -41,6 +44,8 @@ pub(super) const BOLD: f32 = 700.0;
 const BAR: f32 = 2.0;
 const NOTE_BAR: f32 = 3.0;
 const NOTE_LINE: f32 = 1.6;
+/// The least room under the title of a note.
+const NOTE_TITLE: f32 = 2.0;
 
 /// The room at the sides of code in a line.
 const CODE_SIDE: f32 = 5.0;
@@ -131,7 +136,7 @@ impl<'a> Page<'a> {
                 let edges = [items.first(), items.last()].map(|item| item.map_or(&[][..], Vec::as_slice));
                 self.room_with(own, edges[0], edges[1], depth + 1)
             }
-            Block::Code { .. } => self.points(measures.code_block),
+            Block::Code { .. } | Block::Callout { .. } => self.points(measures.code_block),
             Block::Table { .. } => self.points(measures.table),
             Block::Rule => self.points(measures.rule),
         }
@@ -173,12 +178,14 @@ impl<'a> Page<'a> {
                 quoted.pl(14.0).border_sides(bar, palette.border_strong.color()).role("blockquote")
             }
             Block::Quote(blocks) => self.column(key, blocks, depth).px(self.measures.indent).role("blockquote"),
-            Block::Note(tone, blocks) => self.note(key, *tone, blocks, depth),
+            Block::Note(tone, blocks) => self.note(key, *tone, None, blocks, depth),
             Block::List { start, items } => self.list(key, *start, items, depth),
             Block::Code { language, code, .. } if self.measures.has_code_head => {
                 code_in_file(self.draw, key, code, language)
             }
             Block::Code { language, code, .. } => code_block(self.draw, key, code, language, None),
+            // One that is not all there yet.
+            Block::Callout { source, .. } => code_block(self.draw, key, source, "", None),
             Block::Table { head, rows, sides } => self.table(key, head, rows, sides),
             Block::Rule => el().w_full().h(1.0).fill(palette.border_faint.color()).role("separator"),
         }
@@ -195,12 +202,35 @@ impl<'a> Page<'a> {
     ) -> El {
         match Data::read(source) {
             Ok(data) => data.table(key, open, export(self.draw.memory.sorted(key))).draw(self.draw),
-            Err(reason) => {
-                let reason = InlineNotice::new(format!("{key}:why"), Tone::Warning, reason.said(self.draw.catalog));
-                let reason = reason.title(Message::AnswerTableBroken).draw(self.draw);
-                col().w_full().gap(8.0).child(code_block(self.draw, key, source, "", None)).child(reason)
-            }
+            Err(reason) => self.broken(key, source, Message::AnswerTableBroken, &reason),
         }
+    }
+
+    /// The chart written as `source`, with a button that sends `open` and one that sends `save`.
+    pub fn chart(&self, key: &str, source: &str, open: Option<UiIntent>, save: Option<UiIntent>) -> El {
+        match Chart::read(source) {
+            Ok(chart) => {
+                let title = self.draw.say(&chart.name());
+                let frame = Frame { key, icon: IconName::Chart, title, source, save, open };
+                frame.drawn(self.draw, |width, zoom| chart.drawn(self.draw, key, width, zoom))
+            }
+            Err(reason) => self.broken(key, source, Message::AnswerChartBroken, &reason),
+        }
+    }
+
+    /// The note the block `key` with this `source` is.
+    pub fn callout(&self, key: &str, source: &str, note: &Result<Callout, Reason>) -> El {
+        match note {
+            Ok(Callout { tone, title, blocks }) => self.note(key, *tone, title.as_deref(), blocks, 0),
+            Err(reason) => self.broken(key, source, Message::AnswerNoteBroken, reason),
+        }
+    }
+
+    /// What cannot be drawn is there as it was written, and under it `what` that means, and why.
+    fn broken(&self, key: &str, source: &str, what: Message, reason: &Reason) -> El {
+        let reason = InlineNotice::new(format!("{key}:why"), Tone::Warning, reason.said(self.draw.catalog));
+        let reason = reason.title(what).draw(self.draw);
+        col().w_full().gap(8.0).child(code_block(self.draw, key, source, "", None)).child(reason)
     }
 
     fn headline(&self, key: &str, level: u8, words: &Words) -> El {
@@ -231,18 +261,22 @@ impl<'a> Page<'a> {
         drawn
     }
 
-    fn note(&self, key: &str, tone: Tone, blocks: &[Block], depth: usize) -> El {
+    fn note(&self, key: &str, tone: Tone, title: Option<&str>, blocks: &[Block], depth: usize) -> El {
         let palette = self.draw.palette();
         let colours = palette.tone(tone);
-        let em = self.draw.theme.typography.small;
+        let scale = &self.draw.theme.typography;
+        let em = (self.measures.note)(scale);
         let words = self.apart(Prose { em, line: em * NOTE_LINE, ink: palette.text_primary }, || {
-            // The last paragraph asks for no room.
             let under = match blocks.last() {
-                Some(Block::Paragraph(_)) => 0.0,
+                Some(Block::Paragraph(_)) if self.measures.is_note_tight => 0.0,
                 _ => self.room_with((0.0, 0.0), &[], blocks, depth).1,
             };
             let above = self.room_with((0.0, 0.0), blocks, &[], depth).0;
-            self.column(key, blocks, depth).pt(above).pb(under)
+            let words = self.column(key, blocks, depth).pb(under);
+            let Some(title) = title else { return words.pt(above) };
+            let style = TextStyle { weight: BOLD, ..scale.regular(em) }.lh(self.line()).features(LETTERS);
+            let title = text(title.to_owned()).font(style).color(palette.text_primary.color()).copy_breaks(1, 1);
+            col().w_full().child(title).child(words.mt(above.max(NOTE_TITLE)))
         });
         let mark = icon(tone_icon(tone), 16.0, colours.foreground).mt(2.0);
         let frame = row().w_full().items_start().gap(10.0).px(14.0).py(10.0).radius(radius::MD);

@@ -3,10 +3,14 @@
 
 use codepuppy_session::composer::PLAN_AGENT;
 use codepuppy_ui::I18nCatalog;
+use feature_account::WebPage;
 use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewProps};
+use feature_customization::ItemRef;
 
 use super::*;
 use crate::application::frame::WindowTitle;
+use crate::bindings::conversation::ModelListFacts;
+use crate::bindings::sidebar::package_key;
 use crate::shell::SystemAsk;
 
 impl ConversationScope {
@@ -82,14 +86,34 @@ impl HostCore {
         props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
-            props.turns = conversation_binding::turns(&props, timeline, models, hour);
+            let folder = state.chat.as_ref().map(|chat| &chat.directory);
+            let files = |opened: &_, made: &[_]| self.files_of_turn(timeline.session_id(), opened, (folder, made));
+            props.turns = conversation_binding::turns(&props, timeline, models, hour, files);
+            conversation_binding::say_when_plans_return(&mut props, |at| self.shell.offset_at(at), &catalog);
+        }
+        if let Some(session) = &props.session {
+            conversation_binding::show_tasks(&mut props.timeline, &self.connector_tasks(session));
+            let icon_of = |connector: &str, tool: &str| self.connector_icon(window, connector, tool);
+            conversation_binding::show_icons(&mut props.timeline, icon_of);
         }
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
         }
         let list = state.summary.composer_picker_open.then(|| {
-            let (query, keyed) = (state.parts.models().picker_query(), self.start.account_known());
-            conversation_binding::models_list(models, &self.models.byok_rows(keyed), query, &catalog)
+            let (is_known, now) = (self.start.account_known(), self.kernel.clock.now_utc());
+            let access = self.models.platform_access().filter(|_| is_known);
+            let purse = conversation_binding::purse_view(access, self.account.overview(catalog.locale()), &catalog);
+            let facts = ModelListFacts {
+                models,
+                lists: self.models.catalog_facts(),
+                providers: &self.models.byok_rows(is_known),
+                purse,
+                unlisted: self.models.unlisted(),
+                outdated: self.models.outdated_platform(now),
+                now,
+                offset: self.shell.offset_at(now),
+            };
+            conversation_binding::models_list(facts, state.parts.models().picker_query(), &catalog)
         });
         props.models = conversation_binding::models_view(models, list);
         if let Some(key) = self.draft_key(window) {
@@ -103,6 +127,7 @@ impl HostCore {
             let is_due = self.server.is_history_due(session);
             props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
         }
+        self.show_files(&mut props, state, models);
         props
     }
 
@@ -135,8 +160,9 @@ impl DesktopHost {
             }
             PageAction::OpenConfiguration => self.core.borrow_mut().open_configuration(window),
             PageAction::ToggleModels => {
-                // The list opens with all of them.
+                // The list opens with all of them, and with what there is now to pay them from.
                 self.picker_action(window, PickerAction::SetSearchQuery(String::new()))?;
+                self.core.borrow_mut().account_seen_again();
                 self.models_action(window, ModelsAction::TogglePicker)
             }
             PageAction::SelectModel(model) => self.picker_action(window, PickerAction::Select(model)),
@@ -148,7 +174,17 @@ impl DesktopHost {
                 self.picker_action(window, PickerAction::EditByokKey(provider))
             }
             PageAction::SignIn => self.run_command(window, Command::AccountSignIn),
-            PageAction::OpenAccount => self.run_command(window, Command::SurfaceAccount),
+            PageAction::TopUp => self.core.borrow_mut().open_web(window, WebPage::TopUp),
+            PageAction::PayOver => self.core.borrow_mut().open_web(window, WebPage::Account),
+            PageAction::OpenSettings => self.run_command(window, Command::SurfaceSettings),
+            PageAction::ReadAccount => {
+                self.core.borrow_mut().look_at_account();
+                Ok(())
+            }
+            PageAction::ReadLists => {
+                self.core.borrow_mut().ask_for_lists();
+                Ok(())
+            }
             PageAction::TogglePlan => self.core.borrow_mut().turn_plan(window),
             PageAction::OpenFolder(folder) => {
                 self.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.as_str().to_owned() })
@@ -160,9 +196,21 @@ impl DesktopHost {
                 self.core.borrow_mut().windows.ask_system(window, ask);
                 Ok(())
             }
+            PageAction::Write => {
+                let ask = SystemAsk::Focus(feature_conversation::COMPOSER);
+                self.core.borrow_mut().windows.ask_system(window, ask);
+                Ok(())
+            }
             PageAction::OpenPlugins => {
                 self.set_surface(window, Surface::Customization);
                 Ok(())
+            }
+            PageAction::ShowPackage { package: id, scope } => {
+                self.show_package(window, ItemRef { id, scope });
+                Ok(())
+            }
+            PageAction::SolvePackage { package: id, scope } => {
+                self.solve_problem(window, &package_key(&ItemRef { id, scope }))
             }
             PageAction::ClearQueue => {
                 let key = self.draft_key(window).ok_or(HostError::NoChatSession)?;

@@ -2,13 +2,18 @@
 //! line, and all of them stand behind one that says how much it was. While the turn runs that one says what it
 //! is at.
 
-use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
+use codepuppy_contracts::session::{AnsweredQuestion, FailureCause, StepResult};
+use codepuppy_ui::components::{
+    Align, Button, Loader, Markdown, Meter, Picture, Stack, StepDetail, StepIcon, StepsNow, Text, TextSize, TurnStep,
+    TurnStepState, TurnSteps,
+};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node, UiIntent};
 
+use crate::failure;
 use crate::turns::{item_key, mark, written};
 use crate::{
-    STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
-    ToolStatusView, WaitsFor,
+    CONNECTOR_TASKS, ConnectorCallView, FeatureAction, LINKS, OPENS, STEPS, SubagentModelView, TaskStateView, TaskView,
+    TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -17,15 +22,17 @@ const MOST_TOGETHER: usize = 24;
 const LONG: i64 = 10_000;
 
 /// The turn the steps belong to.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Course {
     pub(crate) goes_on: bool,
     /// What it waits for the user for while it does.
     pub(crate) waits_for: Option<WaitsFor>,
     /// Why it cannot go on by itself just now.
-    pub(crate) held_up_by: Option<Message>,
+    pub(crate) held_up_by: Option<ChoiceLabel>,
     /// Whether its answer has begun.
     pub(crate) is_answering: bool,
+    /// Whether its engine was gone before it was done.
+    pub(crate) is_cut_off: bool,
     /// Whether it broke off, which its notice says.
     pub(crate) has_failed: bool,
     pub(crate) time: TimeView,
@@ -236,15 +243,70 @@ fn work_model_words(work: &SubagentModelView, catalog: &I18nCatalog) -> String {
     }
 }
 
+/// What `card`, which `does` what there are words for, was about and what it gave.
+fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
+    let about = card.summary.clone().filter(|about| !about.is_empty());
+    match (&card.result, does) {
+        (Some(StepResult::Wrote { text, .. }), _) => {
+            Some(StepDetail::Command { line: about.unwrap_or_default(), wrote: text.clone() })
+        }
+        (Some(StepResult::Changed { rows: None, .. }), _) => Some(StepDetail::Note(Message::StepChangeTooLarge.into())),
+        (Some(StepResult::Changed { rows: Some(rows), .. }), _) if !rows.all.is_empty() => {
+            Some(StepDetail::Change(rows.clone()))
+        }
+        (Some(StepResult::Written { path, text, lines }), _) => {
+            Some(StepDetail::Written { path: path.clone(), text: text.clone(), lines: *lines })
+        }
+        (Some(StepResult::Files(files)), _) if !files.all.is_empty() => Some(StepDetail::Files(files.clone())),
+        (Some(StepResult::Lines(lines)), _) if !lines.all.is_empty() => Some(StepDetail::Lines(lines.clone())),
+        (Some(StepResult::Pages(pages)), _) if !pages.all.is_empty() => {
+            Some(StepDetail::Pages { pages: pages.clone(), list: LINKS, from: mark(&row.part) })
+        }
+        (Some(StepResult::Answers(asked)), _) if !asked.is_empty() => Some(StepDetail::Answers(asked.clone())),
+        (_, Message::StepCommand) => about.map(|line| StepDetail::Command { line, wrote: "".into() }),
+        _ => about.map(StepDetail::Output),
+    }
+}
+
+/// What `card` leads to and what that is called: the chat of the subagent it sent out, or the file it wrote.
+pub(crate) fn opens(card: &ToolCardView) -> Option<(Message, FeatureAction)> {
+    let does = known(card)?.1;
+    let is_over = !matches!(card.status, ToolStatusView::Running | ToolStatusView::Waiting);
+    match does {
+        Message::StepTask => Some((Message::StepOpenChat, FeatureAction::OpenChat(*card.chat.clone()?))),
+        Message::StepEdit | Message::StepWrite if is_over => {
+            let file = card.summary.as_deref().filter(|path| !path.is_empty())?;
+            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(file))))
+        }
+        _ => None,
+    }
+}
+
+/// The link that leads to the file at `path`, whatever is in its name.
+pub(crate) fn link_to(path: &str) -> String {
+    let path = path.replace('%', "%25").replace('?', "%3F").replace('#', "%23");
+    if path.starts_with('/') { path } else { format!("./{path}") }
+}
+
 /// What the line of `card` opens to.
-fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
-    let about = card.summary.as_ref().filter(|about| !about.is_empty()).zip(known(card));
-    let about = about.map(|(about, (_, does))| match does {
-        // What it wrote does not arrive here.
-        Message::StepCommand => StepDetail::Command { line: about.clone(), wrote: String::new() },
-        _ => StepDetail::Output(about.clone()),
-    });
-    let why = card.error.clone().filter(|why| !why.is_empty()).map(StepDetail::Error);
+fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
+    let about = known(card).and_then(|(_, does)| gave((row, card), does));
+    let said = card.error.as_deref().cloned().filter(|said| !said.is_empty());
+    let why = match (&card.cause, said) {
+        // The words of the engine are for the model there, and those of a tool nobody vouches for are not shown.
+        (Some(FailureCause::NotAnswered), _) => {
+            let words = [Message::FailureNotAnswered, Message::FailureNotAnsweredWhy].map(|words| catalog.text(words));
+            Some(StepDetail::Note(words.join("\n").into()))
+        }
+        (cause, Some(said)) => Some(match cause.as_ref().and_then(|cause| failure::why(cause, catalog)) {
+            Some(why) => {
+                let is_enough = matches!(cause, Some(FailureCause::KeptIn { .. }));
+                StepDetail::Because { why: why.into(), said, is_enough }
+            }
+            None => StepDetail::Error(said),
+        }),
+        (_, None) => None,
+    };
     let model = card.work_model.as_deref().map(|work| StepDetail::Note(work_model_words(work, catalog).into()));
     let hidden = (about.is_none() && why.is_none() && model.is_none()).then(|| {
         StepDetail::Note(
@@ -256,14 +318,105 @@ fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
             .into(),
         )
     });
+    let open = opens(card).map(|(words, _)| StepDetail::Open {
+        words: words.into(),
+        press: UiIntent::Choose { listbox: OPENS, index: mark(&row.part) },
+    });
     let origin = StepDetail::Origin(origin(card, catalog).into());
-    about.into_iter().chain(why).chain(model).chain(hidden).chain([origin]).collect()
+    about.into_iter().chain(why).chain(model).chain(hidden).chain(open).chain([origin]).collect()
+}
+
+/// What the user answered, at the end of a line: so much of it that the line stays one.
+fn chosen(asked: &AnsweredQuestion, catalog: &I18nCatalog) -> Option<ChoiceLabel> {
+    const LETTERS: usize = 48;
+    let answers = asked.answers().collect::<Vec<_>>().join(catalog.text(Message::CommonListSeparator));
+    let answers = answers.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = match answers.char_indices().nth(LETTERS) {
+        Some((end, _)) => format!("{}…", &answers[..end]),
+        None => answers,
+    };
+    (!shown.is_empty()).then(|| catalog.filled(Message::StepYouChose, &shown).into())
+}
+
+/// What a connector goes on with, keyed `key`: how it stands, what there is to know and, until it is over, what ends
+/// it by a press of `cancel`. What is not over stands away from its call and names the tool.
+fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog: &I18nCatalog) -> Node {
+    let state = match (task.state, task.percent) {
+        (TaskStateView::Working, Some(percent)) => catalog.filled(Message::ConnectorTaskProgress, &percent.to_string()),
+        (state, _) => catalog
+            .text(match state {
+                TaskStateView::Working => Message::ConnectorTaskWorking,
+                TaskStateView::NeedsInput => Message::ConnectorTaskNeedsInput,
+                TaskStateView::Reconnecting => Message::ConnectorTaskReconnecting,
+                TaskStateView::NeedsSignIn => Message::ConnectorTaskNeedsSignIn,
+                TaskStateView::Cancelling => Message::ConnectorTaskCancelling,
+                TaskStateView::Done => Message::ConnectorTaskDone,
+                TaskStateView::Failed => Message::ConnectorTaskFailed,
+                TaskStateView::Cancelled => Message::ConnectorTaskCancelled,
+            })
+            .to_owned(),
+    };
+    let is_over = task.state.is_over();
+    let of = (!is_over).then(|| task.tool.clone());
+    let words = [of, Some(state), task.detail.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let line = |name: &str, words: &str| {
+        Text::new(format!("{key}:{name}"), words.to_owned()).size(TextSize::Small).secondary()
+    };
+    let head: Node = match task.percent {
+        None if !is_over => Loader::new(format!("{key}:words"), words.clone()).into(),
+        _ => line("words", &words).into(),
+    };
+    let cancel = (!is_over).then(|| {
+        let is_cancelled = task.state == TaskStateView::Cancelling;
+        let words = if is_cancelled { Message::ConnectorTaskCancelling } else { Message::ConnectorTaskCancel };
+        Button::new(format!("{key}:cancel"), words).xs().enabled(!is_cancelled).press(cancel).into()
+    });
+    let head = Stack::row(format!("{key}:head"))
+        .gap(8)
+        .align(Align::Center)
+        .children([head].into_iter().chain(cancel).collect());
+    let share = task
+        .percent
+        .filter(|_| !is_over)
+        .map(|percent| Meter::new(format!("{key}:progress"), words, u64::from(percent), 100).plain().slim().into());
+    let result = task.result.as_ref().map(|result| line("result", result).into());
+    let made = task.made.iter().enumerate().map(|(at, name)| line(&format!("made-{at}"), name).into());
+    let parts = [head.into()].into_iter().chain(share).chain(result).chain(made);
+    Stack::column(key.to_owned()).gap(4).children(parts.collect()).into()
+}
+
+/// The tasks of a call that are over, or those that are not.
+fn tasks((row, card): Call<'_>, are_over: bool, catalog: &I18nCatalog) -> impl Iterator<Item = Node> {
+    let (key, mark) = (item_key(&row.part), mark(&row.part));
+    let tasks = card.tasks.iter().enumerate().filter(move |(_, task)| task.state.is_over() == are_over);
+    tasks.map(move |(at, task)| task_card(&format!("{key}:task-{at}"), task, (CONNECTOR_TASKS, mark + at), catalog))
+}
+
+/// What stands under the line of a call: what came of the tasks it went on with, and what opens the views of connectors.
+fn under(one: Call<'_>, catalog: &I18nCatalog) -> Vec<Node> {
+    let (row, card) = one;
+    let (key, mark) = (item_key(&row.part), mark(&row.part));
+    let views = card.connector_calls.iter().enumerate().filter(|(_, call)| call.view.is_some());
+    let is_alone = views.clone().count() == 1;
+    let views = views.map(|(at, call)| {
+        let words = catalog.text(Message::ConnectorViewOpen);
+        let words = if is_alone { words.to_owned() } else { format!("{words} · {}", call.tool) };
+        Button::new(format!("{key}:view-{at}"), words).sm().press((VIEWS, mark + at)).into()
+    });
+    tasks(one, true, catalog).chain(views).collect()
 }
 
 /// How long the longest of `calls` took, if that is worth a word.
 fn length(calls: &[Call<'_>], catalog: &I18nCatalog) -> Option<ChoiceLabel> {
     let longest = calls.iter().filter_map(|(_, card)| card.time.took).max();
     longest.filter(|took| *took > LONG).map(|took| catalog.duration(took).into())
+}
+
+/// The icon of the tool of a connector `card` is about; of a script that used more than one there is none for all of it.
+fn picture(card: &ToolCardView) -> Option<Picture> {
+    let (first, more) = card.connector_calls.split_first()?;
+    let is_same = |other: &ConnectorCallView| (&other.connector, &other.tool) == (&first.connector, &first.tool);
+    first.icon.clone().filter(|_| more.iter().all(is_same))
 }
 
 /// The line of one call.
@@ -274,17 +427,52 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
         ToolStatusView::Waiting => (TurnStepState::Waiting, Some(Message::StepWaits)),
         ToolStatusView::Running => (TurnStepState::Running, Some(Message::StepRunning)),
         ToolStatusView::Done => (TurnStepState::Done, None),
+        ToolStatusView::Error if card.cause == Some(FailureCause::NotAnswered) => {
+            (TurnStepState::Failed, Some(Message::StepNotAnswered))
+        }
         ToolStatusView::Error if known(card).is_some_and(|(_, does)| does == Message::StepPage) => {
             (TurnStepState::Failed, Some(Message::StepNotOpened))
         }
         ToolStatusView::Error => (TurnStepState::Failed, Some(Message::StepFailed)),
         left @ (ToolStatusView::Unknown | ToolStatusView::NotRun) => (TurnStepState::Failed, left.left_behind()),
     };
+    let looks_for = known(card).is_some_and(|(_, does)| matches!(does, Message::StepGlob | Message::StepGrep));
+    let is_nothing = looks_for
+        && match &card.result {
+            Some(StepResult::Files(files)) => files.all.is_empty(),
+            Some(StepResult::Lines(lines)) => lines.all.is_empty(),
+            _ => false,
+        };
+    let (words, changed, gave) = match &card.result {
+        _ if is_nothing => (words, None, Some(Message::StepNotFound.into())),
+        Some(StepResult::Written { text, lines, .. }) if !text.is_cut => {
+            (words, u32::try_from(*lines).ok().map(|lines| (lines, 0)), None)
+        }
+        Some(StepResult::Wrote { exit: Some(code), .. }) if *code != 0 => {
+            (words, None, Some(catalog.filled(Message::StepExit, &code.to_string()).into()))
+        }
+        Some(StepResult::Changed { added, removed, .. }) => (words, Some((*added, *removed)), None),
+        Some(StepResult::Answers(asked)) => (words, None, asked.first().and_then(|asked| chosen(asked, catalog))),
+        // How many there are says more than that there are some.
+        Some(StepResult::Files(files)) if known(card).is_some_and(|(_, does)| does == Message::StepPatch) => {
+            let lines = files.all.iter().filter_map(|file| file.fate);
+            let lines = lines.fold((0, 0), |(added, removed), (_, more, less)| (added + more, removed + less));
+            let count = files.all.len().to_string();
+            (Some(catalog.filled(Message::StepPatchFiles, &count).into()), Some(lines), None)
+        }
+        _ => (words, None, None),
+    };
     let model = card.work_model.as_deref().map(|work| ChoiceLabel::from(work_model_words(work, catalog)));
     let place = card.is_remote.then_some(Message::StepRanInCloud).map(ChoiceLabel::from);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
-    let end = model.into_iter().chain(place).chain(end.map(ChoiceLabel::from)).chain(length(&[(row, card)], catalog));
-    let step = step.end(end.collect()).detail(behind(card, catalog));
+    let step = step.picture(picture(card)).changed(changed);
+    let end = model
+        .into_iter()
+        .chain(place)
+        .chain(end.map(ChoiceLabel::from))
+        .chain(gave)
+        .chain(length(&[(row, card)], catalog));
+    let step = step.end(end.collect()).detail(behind((row, card), catalog)).under(under((row, card), catalog));
     match card.expanded {
         Some(is_open) => step.open(is_open, (STEPS, mark(&row.part))),
         None => step,
@@ -382,13 +570,13 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
     }
 }
 
-/// The line over the steps `rows` with the steps behind it, keyed `key`; `None` when a turn that is over took
-/// none.
-pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Option<Node> {
-    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time } = course;
+/// The line over the steps `rows` with the steps behind it, keyed `key`, and what still goes on in the background after
+/// them, which nobody has to open anything for. Nothing when a turn that is over took none.
+pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Vec<Node> {
+    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time, .. } = course;
     let steps = together(rows);
     if steps.is_empty() && !goes_on {
-        return None;
+        return Vec::new();
     }
     let cards = rows.iter().filter_map(|row| match &row.item {
         TimelineItemView::ToolCard(card) => Some(card),
@@ -396,8 +584,8 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     });
     let used = cards.clone().count();
     let failed = cards.filter(|card| card.status == ToolStatusView::Error).count();
-    let words = match (used, goes_on, waits_for, held_up_by) {
-        (_, true, None, Some(why)) => why.into(),
+    let words = match (used, goes_on, waits_for, &held_up_by) {
+        (_, true, None, Some(why)) => why.clone(),
         (0, true, ..) if steps.is_empty() => Message::ConversationTurnRunning.into(),
         (0, ..) => ChoiceLabel::from(Message::ConversationSteps),
         (used, ..) => catalog.filled(Message::ConversationStepsDone, &used.to_string()).into(),
@@ -434,7 +622,7 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     let line = match (waits_for, held_up_by) {
         _ if !goes_on => line.took(time.took.map(|took| catalog.duration(took))),
         (None, None) => line.running(doing(&steps, catalog), Message::ConversationTurnRunning),
-        (None, Some(why)) => line.running(StepsNow::Doing { words: why.into(), object: None, step: None }, why),
+        (None, Some(why)) => line.running(StepsNow::Doing { words: why.clone(), object: None, step: None }, why),
         (Some(WaitsFor::Decision), _) => {
             waiting(line, Message::ConversationWaitsDecision, Message::ConversationWaitsDecisionHint, catalog)
         }
@@ -442,7 +630,11 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
             waiting(line, Message::ConversationWaitsAnswer, Message::ConversationWaitsAnswerHint, catalog)
         }
     };
-    Some(line.into())
+    let calls = rows.iter().filter_map(|row| match &row.item {
+        TimelineItemView::ToolCard(card) => Some((*row, card)),
+        _ => None,
+    });
+    [line.into()].into_iter().chain(calls.flat_map(|one| tasks(one, false, catalog))).collect()
 }
 
 fn waiting(line: TurnSteps, words: Message, hint: Message, catalog: &I18nCatalog) -> TurnSteps {

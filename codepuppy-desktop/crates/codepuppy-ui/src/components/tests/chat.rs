@@ -2,11 +2,14 @@
 
 use std::ops::Range;
 
-use codepuppy_contracts::session::SentComment;
+use codepuppy_contracts::session::{
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, LineChange, SentComment, StepFile,
+};
 use rune::clipboard;
 
 use super::*;
-use crate::approval_part_key;
+use crate::theme::Tone;
+use crate::{BrandName, approval_part_key};
 
 const CHAT: &str = "test/chat";
 const LOG: &str = "test/chat:log";
@@ -299,8 +302,8 @@ fn handled(steps: Vec<Node>) -> TurnSteps {
 
 #[test]
 fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know() {
-    let ran = StepDetail::Command { line: text("bun test"), wrote: text("3 pass\n1 fail") };
-    let output = vec![ran, StepDetail::Error(text("exited with code 1"))];
+    let ran = StepDetail::Command { line: text("bun test"), wrote: "3 pass\n1 fail".into() };
+    let output = vec![ran, StepDetail::Error("exited with code 1".into())];
     let failed =
         step("test/run", "运行", "bun  test\n--all").state(TurnStepState::Failed).end(vec![text("没成功").into()]);
     let group = step("test/group", "读取 2 个文件", "")
@@ -331,6 +334,86 @@ fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know
     press_at(&mut rt, "test/steps");
     assert_eq!(read(&rt, "test/run").is_expanded(), Some(true), "as they were left");
     assert_eq!(sent(&mut rt), []);
+}
+
+/// What is too long shows its beginning, says so and has the rest behind a button; an error can be copied.
+#[test]
+fn a_long_output_shows_the_rest_when_it_is_asked_for() {
+    let long = |is_cut| Excerpt { all: "第一行\n第二行\n第三行".into(), first: "第一行".len(), is_cut };
+    let details = |is_cut| vec![StepDetail::Command { line: text("ls"), wrote: long(is_cut) }];
+    let words = |rt: &Runtime<Window>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<_>>();
+    let has = |rt: &Runtime<Window>, wanted: &str| words(rt).iter().any(|words| words == wanted);
+    for is_cut in [false, true] {
+        let mut rt = window(nodes![handled(nodes![step("test/run", "运行", "ls").detail(details(is_cut))])]);
+        press_at(&mut rt, "test/steps");
+        press_at(&mut rt, "test/run");
+        assert!(has(&rt, "$ ls\n第一行") && has(&rt, "内容过长，已截断展示"), "{:?}", words(&rt));
+        assert_eq!(read(&rt, "test/run:detail-0:all").label(), Some("显示更多"));
+        press_at(&mut rt, "test/run:detail-0:all");
+        assert!(has(&rt, "$ ls\n第一行\n第二行\n第三行") && shown(&rt, "test/run:detail-0:all").is_none());
+        assert_eq!(has(&rt, "内容过长，已截断展示"), is_cut, "there was more than anybody kept");
+    }
+    let failed = step("test/run", "读取", "a.ts").detail(vec![StepDetail::Error("File not found: a.ts".into())]);
+    let mut rt = window(nodes![handled(nodes![failed])]);
+    press_at(&mut rt, "test/steps");
+    press_at(&mut rt, "test/run");
+    assert!(has(&rt, "工具执行失败") && has(&rt, "File not found: a.ts"));
+    assert_eq!(read(&rt, "test/run:detail-0:copy").label(), Some("复制错误信息"));
+}
+
+/// What was changed stands line by line with the numbers beside it. Of very many lines only those in view are made.
+#[test]
+fn a_change_shows_its_lines_and_files_what_became_of_them() {
+    let line = |number: u32| {
+        let change = if number == 2 { LineChange::Added } else { LineChange::Same };
+        let old = (number != 2).then_some(number);
+        ChangedRow::Line { change, old, new: Some(number), text: format!("line {number}").into() }
+    };
+    let rows = |count: u32, first| Excerpt { all: (1..=count).map(line).collect(), first, is_cut: false };
+    let words = |rt: &Runtime<Window>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<_>>();
+    let open = |details: Vec<StepDetail>| {
+        let step = step("test/run", "编辑", "a.ts").changed(Some((3, 1))).detail(details);
+        let mut rt = window(nodes![handled(nodes![step])]);
+        press_at(&mut rt, "test/steps");
+        assert_eq!(read(&rt, "test/run").label(), Some("编辑 a.ts +3 −1"));
+        press_at(&mut rt, "test/run");
+        rt
+    };
+    let mut rt = open(vec![StepDetail::Change(rows(1_000, 3))]);
+    let shown: Vec<_> = words(&rt).into_iter().filter(|words| words.starts_with("line ")).collect();
+    assert_eq!(shown, ["line 1", "line 2", "line 3"]);
+    assert!(words(&rt).iter().any(|words| words == "+"));
+    press_at(&mut rt, "test/run:detail-0:all");
+    let made = words(&rt).into_iter().filter(|words| words.starts_with("line ")).count();
+    assert!((10..200).contains(&made), "{made}");
+
+    let file = |path: &str, fate| StepFile { path: path.to_owned(), fate };
+    let files = [file("src/new.ts", Some((FileFate::Added, 5, 0))), file("old.ts", Some((FileFate::Deleted, 0, 2)))];
+    let written = StepDetail::Written { path: text("doc/a.md"), text: "# A".into(), lines: 1 };
+    let rt = open(vec![StepDetail::Files(Excerpt { all: files.into(), first: 2, is_cut: false }), written]);
+    for wanted in ["src/new.ts", "新增", "+5", "old.ts", "删除", "−2", "doc/a.md", "写入", "# A", "全文 1 行"]
+    {
+        assert!(words(&rt).iter().any(|words| words == wanted), "{wanted} in {:?}", words(&rt));
+    }
+}
+
+/// What the user chose is told apart also for who does not see it.
+#[test]
+fn an_answered_question_shows_its_options_and_which_were_chosen() {
+    let asked = AnsweredQuestion {
+        question: text("哪一天？"),
+        options: vec![(text("周一"), false), (text("周五"), true)],
+        own: vec![text("晚上也行")],
+    };
+    let step = step("test/run", "问了你", "哪一天？").detail(vec![StepDetail::Answers([asked].into())]);
+    let mut rt = window(nodes![handled(nodes![step])]);
+    press_at(&mut rt, "test/steps");
+    press_at(&mut rt, "test/run");
+    for words in ["哪一天？", "周一", "周五", "晚上也行"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
+    let is_said = |words: &str| rt.elements().iter().any(|info| info.label.as_deref() == Some(words));
+    assert!(is_said("你选了 周五") && is_said("你选了 晚上也行") && !is_said("你选了 周一"));
 }
 
 #[test]
@@ -429,6 +512,68 @@ fn a_question_is_copied_and_edited_from_the_line_that_shows_under_the_pointer() 
     assert_eq!(sent(&mut rt), [GO]);
 }
 
+/// A picture stands before the other files, whole and never larger than it is; of one alone more is seen.
+#[test]
+fn the_pictures_of_a_question_are_seen_whole() {
+    let attached = |at: usize, place, size: (u32, u32)| {
+        let attached = AttachedPicture::new(format!("test/picture-{at}"), "首页.png").place(place);
+        let attached = attached.picture(picture(size.0, size.1), size);
+        Node::from(attached.open(format!("test/open-{at}"), text("看大图：首页.png"), ("test/large", at)))
+    };
+    let question = |pictures| {
+        let file = AttachmentChip::new("test/file", "说明.pdf").sent();
+        nodes![QuestionBubble::new("test/question", "看一下").pictures(pictures).files(nodes![file])]
+    };
+    let size = |rt: &Runtime<Window>, at: usize| {
+        let [.., width, height] = element(rt, &format!("test/open-{at}")).rect;
+        (width - 2.0, height - 2.0)
+    };
+    let mut rt = window(question(vec![attached(0, PicturePlace::Alone, (1600, 800))]));
+    assert_eq!(size(&rt, 0), (240.0, 120.0));
+    let [_, top, _, height] = element(&rt, "test/open-0").rect;
+    assert!(element(&rt, "test/file").rect[1] >= top + height + 6.0, "the other files are under it");
+
+    let several = [(1600, 800), (300, 1200), (40, 24)];
+    let several = several.into_iter().enumerate().map(|(at, size)| attached(at, PicturePlace::Among, size));
+    show(&mut rt, question(several.collect()));
+    assert_eq!([0, 1, 2].map(|at| size(&rt, at)), [(104.0, 52.0), (26.0, 104.0), (40.0, 24.0)]);
+    press_at(&mut rt, "test/open-1");
+    assert_eq!(sent(&mut rt), [choose("test/large", 1)]);
+}
+
+/// What became of a file stands on it, with what helps.
+#[test]
+fn a_file_of_a_question_says_what_became_of_it() {
+    let file = |file: AttachmentChip| nodes![QuestionBubble::new("test/question", "看一下").files(nodes![file.sent()])];
+    let new = || AttachmentChip::new("test/file", "说明.pdf").size(Some(text("48 KB")));
+    let mut rt = window(file(new().mark(Some(Tone::Success)).detail(text("已读取"))));
+    assert_eq!(read(&rt, "test/file").description(), Some("已读取 · 48 KB"));
+    let words = |rt: &Runtime<Window>| {
+        let words = rt.elements().into_iter().filter_map(|info| info.text.map(|text| text.to_string()));
+        words.filter(|words| ["已读取", "·", "48 KB", "重新读取"].contains(&words.as_str())).collect::<Vec<_>>()
+    };
+    assert_eq!(words(&rt), ["已读取", "·", "48 KB"], "what became of it comes first");
+    let under_its_name = |rt: &Runtime<Window>, words: &str| {
+        let shown = rt.elements();
+        let top = |words: &str| shown.iter().find(|info| info.text.as_deref() == Some(words)).unwrap().rect[1];
+        top(words) - top("说明.pdf")
+    };
+    let one_line = under_its_name(&rt, "已读取");
+
+    let failed = |why| new().state(AttachmentState::Failed).mark(Some(Tone::Danger)).detail(text(why));
+    let long = "读取失败：本机读取工具没有启动，重新打开后再试一次，或者换一种格式";
+    show(&mut rt, file(failed(long)));
+    let several = under_its_name(&rt, long);
+    assert!((several - one_line).abs() < 1.0, "{several} {one_line}: the mark stands before them, not over them");
+
+    show(&mut rt, file(failed("读取失败").size(None).way("test/again", text("重新读取"), GO)));
+    assert_eq!(read(&rt, "test/again").label(), Some("重新读取 说明.pdf"), "which file is read again");
+    focus(&mut rt, "test/again");
+    press_key(&mut rt, Key::Enter);
+    press_at(&mut rt, "test/again");
+    assert_eq!(sent(&mut rt), [GO, GO]);
+}
+
 /// The comments that went with a question are there as they were written, and are copied with it.
 #[test]
 fn a_question_says_what_was_written_on_lines_of_the_changes() {
@@ -471,6 +616,36 @@ fn a_question_says_what_was_written_on_lines_of_the_changes() {
     }
 }
 
+/// `cards/hub-install-card.tsx` of the released client: a reader hears what was done with which extension and how it
+/// is now, and the buttons on it are pressed from the keyboard too.
+#[test]
+fn an_extension_the_assistant_installed_says_how_it_is_and_what_can_be_done() {
+    let key = |part: &str| format!("test/installed{part}");
+    let state = StatusMark::new(key("/state"), Status::Warning).label(text("需要登录")).pill();
+    let card = ExtensionCard::new(key(""), IconName::Package, text("安装扩展"), "GitHub")
+        .about(text("连接器 · 12 个工具"))
+        .meta(nodes![StatusMark::new(key("/dot"), Status::Warning).label(text("需要登录")).only()])
+        .lead(nodes![Glyph::new(key("/mark"), BrandName::Github).framed(LogoSize::Small)])
+        .state(nodes![state])
+        .actions(nodes![
+            Button::new(key("/help"), text("登录")).xs().press(GO),
+            Button::ghost(key("/show"), text("在定制中心查看")).xs().press("sample.open"),
+        ]);
+    let asks = ExtensionCard::new("test/asks", IconName::Package, text("安装扩展"), "GitHub");
+    let asks = asks.title(text("等待你允许安装『GitHub』")).lines(vec![text("来源：定制中心").into()]);
+    let mut rt = window(nodes![card, asks]);
+    let heard = |rt: &Runtime<Window>, key: &str| read(rt, key).label().unwrap_or_default().to_owned();
+    assert_eq!(read(&rt, "test/installed").role(), A11yRole::Status);
+    assert_eq!(heard(&rt, "test/installed"), "安装扩展\nGitHub\n连接器 · 12 个工具");
+    assert_eq!(heard(&rt, "test/asks"), "安装扩展\n等待你允许安装『GitHub』\n来源：定制中心");
+    assert_eq!(stops(&mut rt), ["test/installed/help", "test/installed/show"]);
+    for key in ["test/installed/help", "test/installed/show"] {
+        focus(&mut rt, key);
+        press_key(&mut rt, Key::Enter);
+    }
+    assert_eq!(sent(&mut rt), [GO, UiIntent::Command("sample.open")]);
+}
+
 #[test]
 fn what_a_turn_ended_with_is_said_with_its_way_on() {
     let failed = TurnNotice::new("test/failed", TurnEnd::Failed, text("这轮回复没有完成"));
@@ -479,8 +654,14 @@ fn what_a_turn_ended_with_is_said_with_its_way_on() {
     let empty = empty.way("test/again", text("修改后再试"), "sample.again");
     let kept = Markdown::new("test/kept", "计划表在 `src/billing`");
     let compacted = CompactionNote::new("test/compacted", text("上下文已压缩"), text("保留要点"), Some(kept));
-    let file = ProducedFile::new("test/file", "对比.pdf").press("sample.open");
-    let mut rt = window(nodes![failed, empty, compacted, file]);
+    let file =
+        ProducedFile::new("test/file", "对比.pdf").label("打开 docs/对比.pdf").size("48 KB").press("sample.open");
+    let gone = ProducedFile::new("test/gone", "旧.md").lines((0, 12));
+    let mut rt = window(nodes![failed, empty, compacted, file, gone]);
+    assert_eq!(read(&rt, "test/file").label(), Some("打开 docs/对比.pdf"));
+    for words in ["对比.pdf", "48 KB", "旧.md", "−12"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
     assert_eq!(read(&rt, "test/failed").role(), A11yRole::Alert);
     assert_eq!(read(&rt, "test/empty").role(), A11yRole::Status);
     assert_eq!(read(&rt, "test/compacted").is_expanded(), Some(false));

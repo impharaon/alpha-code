@@ -64,13 +64,13 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
-use codepuppy_ui::components::{ConsentDialog, Picture, PreviewPicture, Text, open_key};
+use codepuppy_ui::components::{ApprovalTarget, Picture, PreviewPicture, Text, open_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Message, list_item_key};
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, ELICITATION_SUBMIT, elicitation_input};
-use feature_customization::{ItemRef, REQUEST_KEY, installed_key};
+use feature_customization::{ItemRef, REQUEST_KEY, installed_key, offer_key};
 use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use production::{CountingKeys, account_of, poll_until};
@@ -688,9 +688,9 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
     run.follow("planted approvals", Some(&asked), "call_planted");
 }
 
-/// The model asks for an extension of the published catalog. The user lets it ask in the chat, agrees to
-/// the package on the page of the extensions, and the ledger has it. Where the application brought it along, the
-/// user removed it before.
+/// The model asks for an extension of the published catalog. Its card in the chat names it, and once the user allowed
+/// that the ledger has it, without another question, and the model hears how it stands. Where the application brought
+/// it along, the user removed it before.
 fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     go(&mut run.rt, Surface::Customization);
     let machine = run.machine;
@@ -703,24 +703,26 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     }
     show_packages(&mut run.rt);
     run.wait("the catalog", |rt| !offered(rt).is_empty());
+    // The page has its name in the language of this start, and the card is to have the same.
+    let offer = cards(&run.rt, &offer_key(&PackageId::new("package:dev-kit").unwrap()));
+    let [(_, name)] = &offer[..] else { panic!("{offer:?}: {:?}", offered(&run.rt)) };
     go(&mut run.rt, Surface::Conversation);
 
     let install = json!({ "id": "package:dev-kit" });
     run.asks_for("install the kit", ("call_install", "codepuppy_hub_install", install), "answer to the install");
     let asked = run.card();
     assert_eq!(installed(machine), without);
+    let page = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
+    let named = page.component::<ApprovalTarget>(&card("target")).unwrap().target.clone();
+    assert_eq!(named, Some(said(&run.rt, Message::InstallOfPackage).replace("{}", name)));
     press(&mut run.rt, &card("allow-once"));
-    go(&mut run.rt, Surface::Customization);
-    run.wait("the request", |rt| element(rt, "customization/request:allow").is_some());
-    let asked_for = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
-    let asked_for = asked_for.component::<ConsentDialog>(REQUEST_KEY).unwrap().items.clone();
-    assert_eq!(asked_for.first().map(|item| words_of(&item.label)).as_deref(), Some("package:dev-kit"));
-    press_only(&mut run.rt, "customization/request:allow");
-    run.wait("the package", |rt| element(rt, "customization/request").is_none() && installed(machine) == with_the_kit);
-    go(&mut run.rt, Surface::Conversation);
-    // The engine goes on to ask how it went (`codepuppy.hub.request.request`). The application does not
-    // know that question, so the model hears twenty seconds later that the install was submitted.
+    run.wait("the package", |_| installed(machine) == with_the_kit);
     run.answered("answer to the install");
+    let told = run.told();
+    assert!(!told.contains("not installed") && !told.contains("submitted; result pending"), "{told}");
+    go(&mut run.rt, Surface::Customization);
+    assert!(element(&run.rt, REQUEST_KEY).is_none(), "it was asked about twice");
+    go(&mut run.rt, Surface::Conversation);
     run.follow("an extension from the chat", Some(&asked), "call_install");
 }
 

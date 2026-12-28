@@ -3,18 +3,20 @@
 
 use codepuppy_contracts::entities::{MessageId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_ui::components::{
-    AnswerFoot, AttachmentChip, AttachmentState, CompactionNote, Divider, Markdown, ModeDot, ProducedFile,
-    QuestionBubble, Stack, TurnEnd, TurnNotice,
-};
+use codepuppy_ui::components::{AnswerFoot, CompactionNote, Divider, Markdown, ModeDot, QuestionBubble, Stack};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
+use crate::attachments::{self, AttachmentChipView};
 use crate::comments::cards;
 use crate::composer::{look, name};
+use crate::ending::{Ending, rests};
+use crate::failure::again as tried_again;
+use crate::files;
+use crate::installs;
 use crate::steps::{self, Course};
 use crate::{
-    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
-    TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
+    AgentView, EDIT, ExecutionView, FIGURES, LINKS, SendingView, TimelineItemView, TimelineRowView, ToolCardView,
+    ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -23,17 +25,22 @@ pub(crate) const NUMBER: usize = u32::MAX as usize;
 const LONGEST: usize = 900;
 
 /// A part without its words: 32 bits (FNV-1a).
-fn digest(id: &str) -> u32 {
+pub(crate) fn digest(id: &str) -> u32 {
     id.bytes().fold(0x811c_9dc5, |digest: u32, byte| (digest ^ u32::from(byte)).wrapping_mul(0x0100_0193))
 }
 
 /// What the index of a press on something of `part` begins with. A press only carries a number, and other rows
 /// may stand where it was drawn by the time it arrives.
 pub(crate) fn mark(part: &PartId) -> usize {
-    (digest(part.as_str()) as usize) << 32
+    marked(part.as_str())
 }
 
-fn keyed(what: &str, id: &str) -> String {
+/// [`mark`] of the part called `id`.
+pub(crate) fn marked(id: &str) -> usize {
+    (digest(id) as usize) << 32
+}
+
+pub(crate) fn keyed(what: &str, id: &str) -> String {
     match id.len() {
         0..=LONGEST => format!("conversation/{what}-{id}"),
         _ => format!("conversation/{what}-#{:08x}", digest(id)),
@@ -55,18 +62,6 @@ pub(crate) fn starts(rows: &[TimelineRowView]) -> impl Iterator<Item = usize> + 
     rows.iter().enumerate().filter(|(index, row)| *index == 0 || row.begins_turn).map(|(index, _)| index)
 }
 
-/// An attached file, as it stands in the message it went with.
-pub(crate) fn chip(key: String, file: &AttachmentChipView) -> AttachmentChip {
-    let (state, detail) = match file.status {
-        ChipStatus::Plain => (AttachmentState::Ready, None),
-        ChipStatus::Reading => (AttachmentState::Busy, Some(Message::ConversationAttachmentLoading)),
-        ChipStatus::Transcribing => (AttachmentState::Busy, Some(Message::ConversationTranscriptLoading)),
-        ChipStatus::TranscriptReady => (AttachmentState::Ready, Some(Message::ConversationTranscriptReady)),
-        ChipStatus::TranscriptFailed => (AttachmentState::Ready, Some(Message::ConversationTranscriptFailed)),
-    };
-    AttachmentChip::new(key, file.name.clone()).state(state).detail(detail)
-}
-
 /// The turns of the page, the first at the top.
 pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
     let rows = &props.timeline;
@@ -82,12 +77,14 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
         let rows = &rows[*start..end];
         let goes_on = has_end && end == props.timeline.len() && goes_on(props, rows);
         let facts = rows.first().and_then(|row| props.turns.get(&row.message)).unwrap_or(&unknown);
-        let course = Course { goes_on, time: facts.time, ..at(props) };
-        turn(rows, facts, course, props.moving, is_first(*start), catalog)
+        let is_last = end == props.timeline.len() && rests(props);
+        let is_cut_off = is_last && props.execution == ExecutionView::CutOff;
+        let course = Course { goes_on, is_cut_off, time: facts.time, ..at(props, catalog) };
+        turn(rows, facts, course, (props.moving, is_last), is_first(*start), catalog)
     });
     let turns: Vec<Node> = turns.collect();
     let sending = props.sending.iter().enumerate().map(|(index, sending)| {
-        let course = Course { goes_on: !sending.waits, ..at(props) };
+        let course = Course { goes_on: !sending.waits, ..at(props, catalog) };
         begun(sending, course, index == 0 && props.total_rows == 0, catalog)
     });
     turns.into_iter().chain(sending).collect()
@@ -144,8 +141,9 @@ fn goes_on(props: &ViewProps, rows: &[TimelineRowView]) -> bool {
 }
 
 /// What a turn that goes on is at.
-fn at(props: &ViewProps) -> Course {
-    let held_up_by = props.held_up_by.filter(|_| props.running());
+fn at(props: &ViewProps, catalog: &I18nCatalog) -> Course {
+    let retries = || props.retries.as_ref().map(|retry| tried_again(retry, catalog).into());
+    let held_up_by = props.held_up_by.map(ChoiceLabel::from).or_else(retries).filter(|_| props.running());
     Course { goes_on: true, waits_for: props.waits_for, held_up_by, ..Course::default() }
 }
 
@@ -154,12 +152,14 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
     let key = turn_key(&sending.message);
     // The engine calls the text of a message like this, so the bubble stays when it arrives.
     let text = keyed("item", &format!("{}:text:0", sending.message));
-    let files = sending.attachments.iter().enumerate();
-    let files = files.map(|(index, file)| chip(format!("{text}:file-{index}"), file).sent().into());
+    let files: Vec<&AttachmentChipView> = sending.attachments.iter().collect();
+    let (pictures, files) = attachments::of_message(&files, false, catalog);
     let waits = sending.waits.then_some(Message::ConversationWaitsToGo);
-    let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect()).meta(waits);
+    let question = QuestionBubble::new(text, sending.text.clone()).pictures(pictures).files(files).meta(waits);
     let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
-    let nodes = again(&key, is_first, None, catalog).into_iter().chain([question.into()]).chain(steps).collect();
+    let asked = again(&key, is_first, None, catalog).into_iter().chain([question.into()]);
+    // Nobody said anything when a turn only goes on.
+    let nodes = asked.filter(|_| !sending.goes_on).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
 }
 
@@ -178,16 +178,20 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
                 texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
                 comments.extend(sent);
             }
-            TimelineItemView::Attachment(file) => files.push(chip(item_key(&row.part), file).sent().into()),
+            TimelineItemView::Attachment(file) => files.push(file),
             _ => {}
         }
     }
+    let (pictures, files) = attachments::of_message(&files, !is_moving, catalog);
     let Some(first) = first else {
         let key = format!("{}:files", item_key(&rows.first()?.part));
-        return (!files.is_empty()).then(|| QuestionBubble::new(key, "").files(files).meta(sent).dot(dot).into());
+        let has_files = !pictures.is_empty() || !files.is_empty();
+        let question = QuestionBubble::new(key, "").pictures(pictures).files(files);
+        return has_files.then(|| question.meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let mut question = QuestionBubble::new(key.clone(), texts.join("\n")).files(files).meta(sent).dot(dot);
+    let question = QuestionBubble::new(key.clone(), texts.join("\n")).pictures(pictures).files(files);
+    let mut question = question.meta(sent).dot(dot);
     if !comments.is_empty() {
         let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
         question = question.comments(label, cards(&key, comments.into_iter()));
@@ -219,12 +223,13 @@ fn foot(key: &str, texts: &[&str], turn: &TurnView, catalog: &I18nCatalog) -> No
         .into()
 }
 
-/// The turn of `rows`, which is at what `course` says; `is_first` whether the chat begins with it.
+/// The turn of `rows`, which is at what `course` says; `can_go_on` whether it is the last one of a chat that rests, and
+/// `is_first` whether the chat begins with it.
 fn turn(
     rows: &[TimelineRowView],
     facts: &TurnView,
     course: Course,
-    is_moving: bool,
+    (is_moving, can_go_on): (bool, bool),
     is_first: bool,
     catalog: &I18nCatalog,
 ) -> Node {
@@ -253,11 +258,9 @@ fn turn(
         _ => false,
     };
     let steps: Vec<&TimelineRowView> = done.iter().enumerate().filter(is_step).map(|(_, row)| *row).collect();
-    let failure = done.iter().find_map(|row| match &row.item {
-        TimelineItemView::TurnError { message } => Some((row, message)),
-        _ => None,
-    });
-    let has_failed = failure.is_some();
+    let ending = Ending::of(rows, facts, &course);
+    let has_failed = matches!(ending, Some(Ending::Failed(..)));
+    let is_over = !course.goes_on;
     let course = Course { is_answering: !answered.is_empty(), has_failed, ..course };
 
     let compacted = done.iter().filter_map(|row| match &row.item {
@@ -275,24 +278,23 @@ fn turn(
         }
     }
     nodes.extend(done.iter().filter_map(|row| match &row.item {
-        TimelineItemView::Artifact { label, .. } => {
-            Some(ProducedFile::new(item_key(&row.part), label.clone()).press((FILES, mark(&row.part))).into())
-        }
-        TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
+        TimelineItemView::Attachment(file) => Some(attachments::given(file, catalog)),
         _ => None,
     }));
-    let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });
-    if facts.is_whole && done.iter().any(is_work) && !course.goes_on && !has_failed {
+    nodes.extend(installs::nodes(&done));
+    let is_work = |row: &&TimelineRowView| {
+        !matches!(row.item, TimelineItemView::CompactionSummary { .. } | TimelineItemView::Stopped { .. })
+    };
+    let has_answer = ending.as_ref().is_none_or(Ending::leaves_an_answer);
+    if facts.is_whole && done.iter().any(is_work) && is_over && has_answer {
         let texts = done.iter().filter_map(|row| match &row.item {
             TimelineItemView::AssistantText { text, .. } => Some(text.trim()).filter(|text| !text.is_empty()),
             _ => None,
         });
         nodes.push(foot(&key, &texts.collect::<Vec<_>>(), facts, catalog));
     }
-    if let Some((row, message)) = failure {
-        let notice = TurnNotice::new(item_key(&row.part), TurnEnd::Failed, Message::ConversationTurnFailed);
-        nodes.push(notice.detail(Some(message.clone()).filter(|message| !message.is_empty())).into());
-    }
+    nodes.extend(rows.first().filter(|_| is_over).and_then(|first| files::node(&key, first, facts, catalog)));
+    nodes.extend(ending.map(|ending| ending.notice(&key, can_go_on, catalog).into()));
     Stack::column(key).gap(16).children(nodes).into()
 }
 

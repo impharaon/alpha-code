@@ -1093,7 +1093,7 @@ messages! {
     WorkspaceReviewShown = "workspace.review.shown" { zh: "显示哪些改动", en: "Changes to show" }
     WorkspaceReviewAll = "workspace.review.all" { zh: "全部改动", en: "All changes" }
     WorkspaceReviewNone = "workspace.review.none" { zh: "没有改动", en: "No changes" }
-    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
+    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "Produced" }
     WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成", en: "Written on this Mac" }
     WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
     WorkspaceProducedFailed = "workspace.produced.failed" {
@@ -1102,6 +1102,31 @@ messages! {
     }
     WorkspaceProducedChecked = "workspace.produced.checked" { zh: "已检查", en: "Checked" }
     WorkspaceProducedUnchecked = "workspace.produced.unchecked" { zh: "未经结构检查", en: "Structure not checked" }
+    WorkspaceProducedScope = "workspace.produced.scope" { zh: "产出范围", en: "Whose files" }
+    WorkspaceProducedChat = "workspace.produced.chat" { zh: "本次对话", en: "This chat" }
+    WorkspaceProducedProject = "workspace.produced.project" { zh: "项目全部", en: "Whole project" }
+    WorkspaceProjectUsage = "workspace.project.usage" { zh: "项目产物用量", en: "Used by task files" }
+    WorkspaceProjectFailed = "workspace.project.failed" {
+        zh: "没能读取这个项目的产出记录。",
+        en: "Couldn’t read what tasks made in this project."
+    }
+    WorkspaceProjectEmpty = "workspace.project.empty" {
+        zh: "这个项目还没有产出文件",
+        en: "No task has made files in this project yet"
+    }
+    WorkspaceRunUnreadable = "workspace.run.unreadable" {
+        zh: "读不到这次任务在本机的产出记录",
+        en: "Couldn’t read this Mac’s record of what this task made"
+    }
+    WorkspaceRunOwed = "workspace.run.owed" {
+        zh: "云端产出暂时取不到",
+        en: "Can’t get this task’s files from the cloud right now"
+    }
+    WorkspaceRunVerified = "workspace.run.verified" { zh: "已校验", en: "Verified" }
+    WorkspaceRunUnverified = "workspace.run.unverified" { zh: "未校验", en: "Not verified" }
+    WorkspaceRunMismatch = "workspace.run.mismatch" { zh: "校验未通过", en: "Failed verification" }
+    WorkspaceRunMissing = "workspace.run.missing" { zh: "未落盘", en: "Not on this Mac" }
+    WorkspaceRunUnlisted = "workspace.run.unlisted" { zh: "未登记", en: "Not on record" }
     WorkspacePreviewIsolated = "workspace.preview.isolated" { zh: "隔离", en: "Isolated" }
     WorkspacePreviewReading = "workspace.preview.reading" { zh: "正在读取文件内容…", en: "Reading file…" }
     WorkspaceFileMenu = "workspace.file.menu" { zh: "文件操作", en: "File actions" }
@@ -1561,6 +1586,7 @@ messages! {
     CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
     CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
     CustomizationPackages = "customization.packages" { zh: "扩展包", en: "Packages" }
+    CustomizationPackage = "customization.package" { zh: "扩展包", en: "Package" }
     CustomizationInstall = "customization.install" { zh: "安装", en: "Install" }
     CustomizationEnable = "customization.enable" { zh: "启用", en: "Enable" }
     CustomizationDisable = "customization.disable" { zh: "停用", en: "Disable" }
@@ -2486,6 +2512,10 @@ messages! {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
     }
+    ConversationTurnStays = "conversation.turn.stays" {
+        zh: "这一轮没有继续，可以再试一次",
+        en: "This turn didn’t continue. You can try again."
+    }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
     SubSession = "conversation.sub-session" { zh: "子会话", en: "Sub-session" }
     SubSessionOpen = "conversation.sub-session.open" { zh: "打开子对话", en: "Open sub-session" }
@@ -2682,6 +2712,22 @@ messages! {
     ModelsListNeedsLogin = "models.list.needs-login" { zh: "需登录", en: "Sign-in required" }
     ModelsListNeedsCredit = "models.list.needs-credit" { zh: "余额不足", en: "Insufficient balance" }
     ModelsListGone = "models.list.gone" { zh: "当前不可用", en: "Currently unavailable" }
+    ModelsListNoPrice = "models.list.no-price" { zh: "计价信息暂不可用", en: "Pricing unavailable" }
+    ModelsListBasis = "models.list.basis" { zh: "价格倍数以 {} 为基准", en: "Price multiples relative to {}" }
+    ModelsListUnlisted = "models.list.unlisted" { zh: "暂时取不到", en: "Unavailable" }
+    ModelsListUnfetched = "models.list.unfetched" { zh: "平台模型清单尚未获取", en: "Platform models not loaded yet" }
+    ModelsListUnfetchedHint = "models.list.unfetched.hint" {
+        zh: "连上网络后会自动获取。自带密钥的模型照常可用。",
+        en: "They load automatically once you’re online. Your own-key models still work."
+    }
+    ModelsPurseReading = "models.purse.reading" { zh: "正在读取账户状态…", en: "Reading account status…" }
+    ModelsPurseUnread = "models.purse.unread" { zh: "账户信息读取失败", en: "Account status could not be read" }
+    ModelsPurseEmpty = "models.purse.empty" {
+        zh: "余额不足 · 充值后解锁代理",
+        en: "Insufficient balance · recharge to unlock proxy models"
+    }
+    ModelsPurseBalance = "models.purse.balance" { zh: "钱包余额 {} · 按量扣费", en: "Wallet balance {} · usage based" }
+    ModelsPursePlan = "models.purse.plan" { zh: "{} 会员", en: "{} member" }
 
     // What stands in a chat, in the words of the released client.
     ConversationToEnd = "conversation.to-end" { zh: "回到底部", en: "Back to bottom" }
@@ -2694,6 +2740,103 @@ messages! {
     ConversationCopyMessage = "conversation.copy.message" { zh: "复制消息", en: "Copy message" }
     ConversationCopyAnswer = "conversation.copy.answer" { zh: "复制回复", en: "Copy response" }
     ConversationTurnFailed = "conversation.turn.failed" { zh: "这轮回复没有完成", en: "This reply didn't finish" }
+    FailureMoney = "failure.money" { zh: "余额或会员不足", en: "Not enough balance or membership" }
+    FailurePlan = "failure.plan" { zh: "会员额度已用完。", en: "Your membership allowance is used up." }
+    FailurePlanUntil = "failure.plan.until" {
+        zh: "会员额度已用完，将于 {} 恢复",
+        en: "Your membership allowance is used up. It returns on {}."
+    }
+    FailurePlanWeekly = "failure.plan.weekly" {
+        zh: "7 天会员额度已用完。",
+        en: "The 7-day membership allowance is used up."
+    }
+    FailurePlanWeeklyUntil = "failure.plan.weekly.until" {
+        zh: "7 天会员额度已用完，将于 {} 恢复",
+        en: "The 7-day membership allowance is used up. It returns on {}."
+    }
+    FailureRouteStopped = "failure.route-stopped" {
+        zh: "这个模型的计费已暂停，待人工审核后再使用。这不是会员额度用完。",
+        en: "Billing for this model is paused pending review. This is not a membership allowance limit."
+    }
+    FailureSignIn = "failure.sign-in" { zh: "登录状态或 API 密钥无效", en: "Sign-in or key is invalid" }
+    FailureTooOften = "failure.too-often" { zh: "请求太频繁，稍后再试", en: "Too many requests, try again later" }
+    FailureChatFull = "failure.chat-full" { zh: "对话太长", en: "This conversation is too long" }
+    FailureAnswerFull = "failure.answer-full" { zh: "回答被截断", en: "The reply was cut off" }
+    FailureNotAnswered = "failure.not-answered" { zh: "审批已超时，未获批准", en: "Approval timed out — not granted" }
+    FailureNotAnsweredWhy = "failure.not-answered.why" {
+        zh: "这次调用在等待你批准时超时，已按安全策略拒绝（不会自动放行）。重新发起会再次询问；需要长期放行，请在权限规则中配置允许。",
+        en: "This call timed out waiting for your approval and was denied fail-closed (it is never auto-approved). Retry to be asked again; to allow it long-term, add a permission rule."
+    }
+    FailureKeptIn = "failure.kept-in" {
+        zh: "这台电脑上的网络策略拦下了这次请求 —— {} 不在本应用允许访问的地址名单里。不是模型服务的问题，也不是你的 API 密钥的问题；原样再发一次仍会被同一道策略拦下。",
+        en: "This computer's own network policy blocked the request — {} is not on the list of destinations this app is allowed to reach. The model service and your key are not at fault, and sending again will hit the same block."
+    }
+    FailureKeptInByUser = "failure.kept-in.user" { zh: "你拒绝了连接 {}。", en: "You denied the connection to {}." }
+    FailureKeptInNotPublic = "failure.kept-in.not-public" {
+        zh: "{} 不是公网地址，按规则不连接。",
+        en: "{} is not a public address, so it is not connected."
+    }
+    FailureKeptInNotAnswered = "failure.kept-in.not-answered" {
+        zh: "这次连接等待批准超时，可重新发起。",
+        en: "This connection timed out waiting for approval. You can try again."
+    }
+    FailureKeptInNotAsked = "failure.kept-in.not-asked" {
+        zh: "批准服务暂时不可用。",
+        en: "Connection approval is temporarily unavailable."
+    }
+    FailureHost = "failure.net.host" { zh: "对方服务器", en: "the server" }
+    FailureNetPolicy = "failure.net.policy" {
+        zh: "这台电脑的网络策略没有放行 {}，批准该地址后再试",
+        en: "This computer's network policy did not allow {}; approve the address and try again"
+    }
+    FailureNetDns = "failure.net.dns" {
+        zh: "解析不了 {}，检查网络或代理软件后重试",
+        en: "Couldn't resolve {}; check your network or proxy app and try again"
+    }
+    FailureNetTcp = "failure.net.tcp" { zh: "连不上 {}，稍后重试", en: "Couldn't reach {}; try again later" }
+    FailureNetConnectTimeout = "failure.net.connect-timeout" {
+        zh: "与 {} 建立连接超时，稍后重试",
+        en: "Connecting to {} timed out; try again later"
+    }
+    FailureNetTlsSilent = "failure.net.tls-silent" {
+        zh: "{} 的加密握手没有回应，切换网络或代理节点后重试",
+        en: "{} didn't answer the secure handshake; switch network or proxy node and try again"
+    }
+    FailureNetTlsFailed = "failure.net.tls-failed" {
+        zh: "与 {} 的加密握手失败，切换网络或代理节点后重试",
+        en: "The secure handshake with {} failed; switch network or proxy node and try again"
+    }
+    FailureNetTlsCertificate = "failure.net.tls-cert" {
+        zh: "{} 的证书校验失败，先检查系统时间和网络再继续",
+        en: "{}'s certificate couldn't be verified; check the system clock and your network before continuing"
+    }
+    FailureNetTimeout = "failure.net.timeout" {
+        zh: "等待 {} 超时，稍后重试",
+        en: "Waiting for {} timed out; try again later"
+    }
+    FailureNetBrokeOff = "failure.net.broke-off" { zh: "连接中途断开了", en: "The connection dropped partway" }
+    FailureBriefPolicy = "failure.brief.policy" { zh: "网络策略未放行", en: "Blocked by network policy" }
+    FailureBriefDns = "failure.brief.dns" { zh: "地址解析失败", en: "Couldn't resolve the address" }
+    FailureBriefTcp = "failure.brief.tcp" { zh: "连不上服务器", en: "Couldn't reach the server" }
+    FailureBriefConnectTimeout = "failure.brief.connect-timeout" { zh: "连接超时", en: "Connection timed out" }
+    FailureBriefTlsSilent = "failure.brief.tls-silent" {
+        zh: "加密握手没有回应",
+        en: "No answer to the secure handshake"
+    }
+    FailureBriefTlsFailed = "failure.brief.tls-failed" { zh: "加密握手失败", en: "Secure handshake failed" }
+    FailureBriefTlsCertificate = "failure.brief.tls-cert" { zh: "证书校验失败", en: "Certificate check failed" }
+    FailureBriefTimeout = "failure.brief.timeout" { zh: "等待响应超时", en: "Waiting for a response timed out" }
+    FailureBriefUnknown = "failure.brief.unknown" { zh: "上次请求没有成功", en: "The last request didn't go through" }
+    FailureChooseModel = "failure.choose-model" { zh: "换模型", en: "Switch model" }
+    FailurePayOver = "failure.pay-over" { zh: "开启余额扣费", en: "Enable balance billing" }
+    FailureTopUp = "failure.top-up" { zh: "充值", en: "Recharge" }
+    FailureSettings = "failure.settings" { zh: "去设置", en: "Open settings" }
+    FailureNewChat = "failure.new-chat" { zh: "新对话", en: "New chat" }
+    ConversationTurnStopped = "conversation.turn.stopped" { zh: "已由你停止", en: "Stopped by you" }
+    ConversationTurnCutOff = "conversation.turn.cut-off" { zh: "这一轮已中断", en: "This turn was interrupted" }
+    ConversationTurnGoOn = "conversation.turn.go-on" { zh: "继续生成", en: "Continue" }
+    ConversationGoesOn = "conversation.goes-on" { zh: "继续", en: "Continue" }
+    ConversationTasks = "conversation.tasks" { zh: "任务清单", en: "Task list" }
     ConversationTurnEmpty = "conversation.turn.empty" { zh: "模型没有返回内容", en: "The model returned no reply" }
     ConversationTurnEmptyWhy = "conversation.turn.empty.why" {
         zh: "可能未通过内容安全审核，也可能是模型或网络异常",
@@ -2708,11 +2851,15 @@ messages! {
     ConversationStepsEarlier = "conversation.steps.earlier" { zh: "前面还有 {} 步", en: "{} earlier steps" }
     ConversationStepsAt = "conversation.steps.at" { zh: "第 {} 步", en: "Step {}" }
     ConversationTurnNew = "conversation.turn.new" { zh: "新一轮", en: "New turn" }
+    ConversationTurnFiles = "conversation.turn.files" { zh: "本轮产出", en: "Files from this turn" }
+    ConversationTurnFilesOpen = "conversation.turn.files.open" { zh: "打开 {}", en: "Open {}" }
+    ConversationTurnFilesMore = "conversation.turn.files.more" { zh: "另有 {} 个文件", en: "{} more files" }
     ConversationTurnRunning = "conversation.turn.running" { zh: "正在生成", en: "Generating" }
     ConversationPrepares = "conversation.phase.prepares" { zh: "正在准备", en: "Starting" }
     ConversationAwaitsReply = "conversation.phase.awaits" { zh: "等待回复", en: "Waiting for a reply" }
     ConversationReplies = "conversation.phase.replies" { zh: "正在回复", en: "Replying" }
     ConversationUsesTool = "conversation.phase.uses-tool" { zh: "正在使用工具", en: "Using a tool" }
+    ConversationRetriesFor = "conversation.phase.retries.for" { zh: "正在重试 · 第 {} 次", en: "Retrying · attempt {}" }
     ConversationRetries = "conversation.phase.retries" { zh: "正在重试", en: "Retrying" }
     ConversationWaitsApproval = "conversation.phase.approval" { zh: "等你批准", en: "Waiting for your approval" }
     ConversationSentTo = "conversation.sent-to" { zh: "发往 {}", en: "To {}" }
@@ -2749,6 +2896,15 @@ messages! {
     StepWaited = "step.waited" { zh: "已等 {}", en: "Waiting {}" }
     StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
     StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
+    StepExit = "step.exit" { zh: "退出 {}", en: "Exit {}" }
+    StepNotAnswered = "step.not-answered" { zh: "没等到你批准", en: "Not approved in time" }
+    StepNotFound = "step.not-found" { zh: "没找到", en: "Nothing found" }
+    StepYouChose = "step.you-chose" { zh: "你选了 {}", en: "You chose {}" }
+    StepWentWrong = "step.went-wrong" { zh: "工具执行失败", en: "Tool run failed" }
+    StepOpenChat = "step.open-chat" { zh: "打开子会话", en: "Open subsession" }
+    StepOpenFile = "step.open-file" { zh: "在面板打开", en: "Open in panel" }
+    StepCopyError = "step.error.copy" { zh: "复制错误信息", en: "Copy error details" }
+    StepShowMore = "step.show-more" { zh: "显示更多", en: "Show more" }
     StepNotOpened = "step.not-opened" { zh: "没打开", en: "Couldn't open" }
     StepAllFailed = "step.failed.all" { zh: "都没成功", en: "None succeeded" }
     StepSomeFailed = "step.failed.some" { zh: "{} 次没成功", en: "{} didn't succeed" }
@@ -2766,6 +2922,13 @@ messages! {
     StepWrite = "step.write" { zh: "写入", en: "Write" }
     StepWriteFiles = "step.write.files" { zh: "写入 {} 个文件", en: "Write {} files" }
     StepPatch = "step.patch" { zh: "修改文件", en: "Change files" }
+    StepPatchFiles = "step.patch.files" { zh: "修改 {} 个文件", en: "Change {} files" }
+    StepWritten = "step.written" { zh: "写入", en: "Write" }
+    StepWrittenLines = "step.written.lines" { zh: "全文 {} 行", en: "{} lines total" }
+    StepChangeTooLarge = "step.change.too-large" {
+        zh: "改动过大，不在此内联展示",
+        en: "Change too large to show inline"
+    }
     StepSkill = "step.skill" { zh: "使用技能", en: "Use skill" }
     StepTask = "step.task" { zh: "子任务", en: "Subtask" }
     StepQuestion = "step.question" { zh: "问了你", en: "Asked you" }
@@ -2805,6 +2968,40 @@ messages! {
     StepRanInCloud = "step.ran.cloud" { zh: "云端", en: "Cloud" }
     StepPayerUser = "step.payer.user" { zh: "自带密钥", en: "Your own key" }
     StepModelInsteadOf = "step.model.instead-of" { zh: "未用 {}", en: "not {}" }
+    ConnectorTaskWorking = "connector.task.working" { zh: "正在后台处理…", en: "Working in the background…" }
+    ConnectorTaskProgress = "connector.task.progress" { zh: "进度 {}%", en: "Progress {}%" }
+    ConnectorTaskNeedsInput = "connector.task.needs-input" {
+        zh: "等待你补充信息",
+        en: "Waiting for more information from you"
+    }
+    ConnectorTaskReconnecting = "connector.task.reconnecting" { zh: "正在重新连接…", en: "Reconnecting…" }
+    ConnectorTaskNeedsSignIn = "connector.task.needs-sign-in" {
+        zh: "需要重新登录该服务",
+        en: "Sign in to this service again"
+    }
+    ConnectorTaskCancel = "connector.task.cancel" { zh: "取消", en: "Cancel" }
+    ConnectorTaskCancelling = "connector.task.cancelling" { zh: "正在取消…", en: "Cancelling…" }
+    ConnectorTaskDone = "connector.task.done" { zh: "已完成", en: "Done" }
+    ConnectorTaskFailed = "connector.task.failed" { zh: "未能完成", en: "Couldn’t finish" }
+    ConnectorTaskCancelled = "connector.task.cancelled" { zh: "已取消", en: "Cancelled" }
+    ConnectorViewOpen = "connector.view.open" { zh: "打开交互视图", en: "Open interactive view" }
+    ConnectorViewFailed = "connector.view.failed" { zh: "无法打开应用", en: "This app can’t be opened" }
+    ConnectorViewInvalid = "connector.view.invalid" { zh: "这个应用的资源无效", en: "What the app sent can’t be shown." }
+    ConnectorViewDisconnected = "connector.view.disconnected" {
+        zh: "连接器已断开，重新连接后再打开",
+        en: "The connector is disconnected. Connect it again, then open the view."
+    }
+    ConnectorViewDenied = "connector.view.denied" { zh: "没有权限打开这个应用", en: "You don’t have access to this app." }
+    ConnectorViewNotDrawn = "connector.view.not-drawn" {
+        zh: "当前系统版本打不开应用视图",
+        en: "This version of the system can’t show app views."
+    }
+    ConnectorViewBlocked = "connector.view.blocked" {
+        zh: "已阻止该视图访问未允许的地址",
+        en: "This view was blocked from reaching an address that isn’t allowed"
+    }
+    ConnectorViewGotIt = "connector.view.got-it" { zh: "知道了", en: "Got it" }
+    ConnectorViewClose = "connector.view.close" { zh: "关闭视图", en: "Close this view" }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
@@ -2883,6 +3080,63 @@ messages! {
     ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationComments = "conversation.comments" { zh: "{} 条审查评论", en: "{} review comments" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
+    ConversationAttachments = "conversation.attachments" { zh: "{} 个附件", en: "{} attachments" }
+    ConversationAttachmentInline = "conversation.attachment.inline" { zh: "直接进对话", en: "Sent as text" }
+    ConversationAttachmentLocal = "conversation.attachment.local" { zh: "本机读取", en: "Read on this Mac" }
+    ConversationPicturesSeen = "conversation.pictures.seen" {
+        zh: "{} 张图片：当前模型可以直接看图",
+        en: "{} images: this model can see images"
+    }
+    ConversationPicturesTold = "conversation.pictures.told" {
+        zh: "{} 张图片：当前模型看不了图，发送时由 Code Puppy 云识图后转成文字 · 按次计费，图片会上传",
+        en: "{} images: this model can’t see images — Code Puppy Cloud will describe them in text when you send · billed per use, images are uploaded"
+    }
+    ConversationPicturesUnseen = "conversation.pictures.unseen" {
+        zh: "{} 张图片：当前模型看不了图 · 换一个能看图的模型，或登录后用云端识图",
+        en: "{} images: this model can’t see images · pick one that can, or sign in to use cloud recognition"
+    }
+    ConversationPicturesUnsure = "conversation.pictures.unsure" {
+        zh: "{} 张图片：还不确定当前模型能不能看图",
+        en: "{} images: not sure whether this model can see images"
+    }
+    ConversationPictureOpen = "conversation.picture.open" { zh: "看大图：{}", en: "View larger: {}" }
+    ConversationAttachmentSent = "conversation.attachment.sent" { zh: "已随消息发出", en: "Sent with the message" }
+    ConversationAttachmentKept = "conversation.attachment.kept" {
+        zh: "已存到本机，等助手读取",
+        en: "Saved, waiting to be read"
+    }
+    ConversationAttachmentWaits = "conversation.attachment.waits" {
+        zh: "等待本机读取工具 · 准备中",
+        en: "Waiting for the local reader · starting"
+    }
+    ConversationAttachmentRead = "conversation.attachment.read" { zh: "已读取", en: "Read" }
+    ConversationAttachmentNoReader = "conversation.attachment.no-reader" {
+        zh: "读取失败：本机读取工具没有启动",
+        en: "Couldn’t read: the local reader isn’t running"
+    }
+    ConversationAttachmentUnreadable = "conversation.attachment.unreadable" {
+        zh: "读取失败：文件打不开",
+        en: "Couldn’t read: the file can’t be opened"
+    }
+    ConversationAttachmentTimedOut = "conversation.attachment.timed-out" {
+        zh: "读取失败：读取超时",
+        en: "Couldn’t read: reading timed out"
+    }
+    ConversationAttachmentReadFailed = "conversation.attachment.read-failed" { zh: "读取失败", en: "Read failed" }
+    ConversationAttachmentNotRead = "conversation.attachment.not-read" {
+        zh: "这一轮助手没有读取",
+        en: "Not read this turn"
+    }
+    ConversationAttachmentBlank = "conversation.attachment.blank" {
+        zh: "读到 0 字，可能是扫描件",
+        en: "0 characters found — may be a scan"
+    }
+    ConversationReadAttachmentAgain = "conversation.attachment.read-again" { zh: "重新读取", en: "Read again" }
+    ConversationAskToRead = "conversation.attachment.ask-to-read" { zh: "请助手读取", en: "Ask to read" }
+    ConversationReadRequest = "conversation.attachment.read-request" {
+        zh: "请读取附件「{}」",
+        en: "Please read the attachment “{}”"
+    }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
     ConversationTranscriptReady = "conversation.transcript.ready" { zh: "文字稿已就绪", en: "Transcript ready" }
@@ -3043,6 +3297,78 @@ messages! {
     ApprovalReadsCode = "approval.does.lsp" { zh: "查询代码信息", en: "Look up code information" }
     ApprovalUsesSkill = "approval.does.skill" { zh: "使用技能", en: "Use a skill" }
     ApprovalRepeats = "approval.does.loop" { zh: "继续重复同一步", en: "Keep repeating the same step" }
+    InstallOfConnector = "install.of.connector" { zh: "{} 连接器", en: "the {} connector" }
+    InstallOfSkill = "install.of.skill" { zh: "{} 技能", en: "the {} skill" }
+    InstallOfAgent = "install.of.agent" { zh: "{} 助手", en: "the {} assistant" }
+    InstallOfPackage = "install.of.package" { zh: "{} 扩展包", en: "the {} package" }
+    InstallSource = "install.source" { zh: "来源：{}", en: "Source: {}" }
+    InstallFromCodePuppy = "install.from.code-puppy" { zh: "Code Puppy", en: "Code Puppy" }
+    InstallFromOfficial = "install.from.official" { zh: "官方上游", en: "Official upstream" }
+    InstallFromCommunity = "install.from.community" { zh: "第三方社区", en: "Third-party community" }
+    InstallFromHub = "install.from.hub" { zh: "定制中心", en: "Customization center" }
+    InstallContents = "install.contents" { zh: "内容：{}", en: "Contents: {}" }
+    InstallConnectors = "install.contents.connectors" { zh: "{} 个连接器", en: "Connectors: {}" }
+    InstallSkills = "install.contents.skills" { zh: "{} 个技能", en: "Skills: {}" }
+    InstallAgents = "install.contents.agents" { zh: "{} 个助手", en: "Assistants: {}" }
+    InstallCommands = "install.contents.commands" { zh: "{} 个命令", en: "Commands: {}" }
+    InstallTools = "install.contents.tools" { zh: "{} 个工具", en: "Tools: {}" }
+    InstallNeeds = "install.needs" { zh: "需要：{}", en: "Needs: {}" }
+    InstallNeedsSignIn = "install.needs.sign-in" { zh: "登录 {} 账户", en: "Sign in to your {} account" }
+    InstallNeedsKey = "install.needs.key" { zh: "填写密钥", en: "An API key" }
+    InstallConnects = "install.connects" {
+        zh: "它会连接本机的 {}（端口 {}）",
+        en: "It will connect to {} on this Mac (port {})"
+    }
+    InstallConnectsApp = "install.connects.app" {
+        zh: "它会连接本机正在运行的 {}",
+        en: "It will connect to {} while it runs on this Mac"
+    }
+    InstallRunsContainer = "install.connects.container" {
+        zh: "它会用 Docker 运行 {}",
+        en: "It will run {} in Docker"
+    }
+    InstallCardSearch = "install.card.search" { zh: "查找扩展", en: "Find extensions" }
+    InstallCardInstall = "install.card.install" { zh: "安装扩展", en: "Install extension" }
+    InstallCardSearches = "install.card.searches" { zh: "正在查找 {}", en: "Finding {}" }
+    InstallCardAwaits = "install.card.awaits" {
+        zh: "等待你允许安装『{}』",
+        en: "Waiting for your approval to install “{}”"
+    }
+    InstallCardDeclined = "install.card.declined" {
+        zh: "已拒绝，未安装『{}』",
+        en: "Declined; “{}” was not installed"
+    }
+    InstallCardInstalls = "install.card.installs" { zh: "正在连接工具", en: "Connecting its tools" }
+    InstallCardFailed = "install.card.failed" { zh: "未能安装", en: "Installation failed" }
+    InstallCardGone = "install.card.gone" { zh: "目录里已没有这一项", en: "The catalog no longer has it" }
+    InstallCardUnreachable = "install.card.unreachable" {
+        zh: "未能读取插件来源，请重试。",
+        en: "Could not read the plugin source. Try again."
+    }
+    InstallCardChanged = "install.card.changed" {
+        zh: "来源内容已变化，请重新搜索或选择。",
+        en: "The source content changed. Search or select it again."
+    }
+    InstallCardIncomplete = "install.card.incomplete" {
+        zh: "工具配置不完整，暂时无法连接",
+        en: "The tool configuration is incomplete, so it cannot connect yet"
+    }
+    InstallCardTryAgain = "install.card.try-again" { zh: "未能安装，请重试。", en: "Installation failed. Try again." }
+    InstallCardAllowCode = "install.card.allow-code" {
+        zh: "请前往定制中心允许此插件运行代码",
+        en: "Allow this plugin to run its code in the customization center"
+    }
+    InstallCardOutcome = "install.card.outcome" { zh: "当次安装", en: "This installation" }
+    InstallCardDone = "install.card.done" { zh: "已提交安装", en: "Installed" }
+    InstallCardUnsure = "install.card.unsure" { zh: "未确认", en: "Not confirmed" }
+    InstallCardNow = "install.card.now" { zh: "当前连接", en: "Connection now" }
+    InstallCardUnseen = "install.card.unseen" { zh: "未观测到", en: "Not observed" }
+    InstallCardRemoved = "install.card.removed" { zh: "已移除", en: "Removed" }
+    InstallCardUnread = "install.card.unread" { zh: "读取失败", en: "Could not be read" }
+    InstallCardFind = "install.card.find" { zh: "在定制中心查找", en: "Find it in the customization center" }
+    InstallCardShow = "install.card.show" { zh: "在定制中心查看", en: "View in the customization center" }
+    InstallRunsHere = "install.runs.here" { zh: "本地 · {}", en: "Local · {}" }
+    InstallRunsElsewhere = "install.runs.elsewhere" { zh: "云端 · {}", en: "Cloud · {}" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
     ApprovalGone = "approval.gone" { zh: "这个请求已经处理过或撤回，不用再批准", en: "This request was already answered or withdrawn." }
     ApprovalChanged = "approval.changed" {
@@ -3219,6 +3545,11 @@ messages! {
         zh: "操作未完成，请选择其他安全选项。",
         en: "The action did not finish. Choose another safe option."
     }
+    RecoveryRetryable = "recovery.retryable" {
+        zh: "操作未完成，可以重试。",
+        en: "The action did not finish. You can retry."
+    }
+    RecoveryCompleted = "recovery.completed" { zh: "恢复操作已完成。", en: "Recovery completed." }
     RecoveryPrivacy = "recovery.privacy" {
         zh: "出错记录里没有文件路径和密钥。",
         en: "The error record contains no file paths or keys."
@@ -3260,6 +3591,14 @@ messages! {
         zh: "退出后再打开一次。还是不行时，把下面这句话发给我们。",
         en: "Exit and open the app again. If that doesn’t help, send us the line below."
     }
+    RecoveryRecordTitle = "recovery.record.title" { zh: "错误记录保存失败", en: "Error record could not be saved" }
+    RecoveryRecordSummary = "recovery.record.summary" {
+        zh: "这一块界面出错停下了，出错记录还没保存好。",
+        en: "This part of the app stopped and its error record has not been saved yet."
+    }
+    RecoveryRecordCard = "recovery.record.card" { zh: "记录没保存", en: "Record not saved" }
+    RecoveryRecordDetail = "recovery.record.detail" { zh: "可以再试一次保存。", en: "You can try saving it again." }
+    RecoveryRecordSave = "recovery.record.save" { zh: "重新保存记录", en: "Save record again" }
     RecoveryRestore = "recovery.restore" { zh: "从最近备份恢复", en: "Restore latest backup" }
     RecoveryBackUp = "recovery.back-up" { zh: "备份后继续", en: "Back up and continue" }
     RecoveryContinue = "recovery.continue" { zh: "仍要继续启动", en: "Continue startup anyway" }
@@ -3327,6 +3666,49 @@ messages! {
         zh: "rows[{index}].{name} 只能是文字、数字、布尔或 null",
         en: "rows[{index}].{name} must be words, a number, true, false or null"
     }
+    AnswerChart = "answer.chart" { zh: "图表", en: "Chart" }
+    AnswerChartItem = "answer.chart.item" { zh: "项目", en: "Item" }
+    AnswerChartSave = "answer.chart.save" { zh: "下载数据", en: "Download the data" }
+    AnswerChartMore = "answer.chart.more" { zh: "比上一个点高 {}", en: "{} more than the point before" }
+    AnswerChartLess = "answer.chart.less" { zh: "比上一个点低 {}", en: "{} less than the point before" }
+    AnswerChartBroken = "answer.chart.broken" { zh: "图表无法显示", en: "The chart cannot be shown" }
+    AnswerChartNotMap = "answer.chart.not-map" { zh: "图表定义必须是对象", en: "The chart must be an object" }
+    AnswerChartType = "answer.chart.type" {
+        zh: "type 必须是 bar / line / area / donut 之一",
+        en: "type must be one of bar / line / area / donut"
+    }
+    AnswerChartTitle = "answer.chart.title" { zh: "title 必须是文字", en: "title must be text" }
+    AnswerChartUnit = "answer.chart.unit" { zh: "unit 必须是文字", en: "unit must be text" }
+    AnswerChartMax = "answer.chart.max" { zh: "max 必须是正数", en: "max must be a number above zero" }
+    AnswerChartLabels = "answer.chart.labels" {
+        zh: "labels 必须是非空的文字列表",
+        en: "labels must be a list of texts with one at least"
+    }
+    AnswerChartSeries = "answer.chart.series" {
+        zh: "series 至少要有一组数据",
+        en: "series needs one row of numbers at least"
+    }
+    AnswerChartSeriesNeeds = "answer.chart.series-needs" {
+        zh: "series[{index}] 需要 name(文字)与 values(数字列表)",
+        en: "series[{index}] needs name (text) and values (a list of numbers)"
+    }
+    AnswerChartSeriesCount = "answer.chart.series-count" {
+        zh: "series[{index}] 有 {count} 个值,labels 有 {name} 个",
+        en: "series[{index}] has {count} values, labels has {name}"
+    }
+    AnswerChartValue = "answer.chart.value" {
+        zh: "series[{index}].values 里有不是有限数字的值",
+        en: "A value in series[{index}].values is no finite number"
+    }
+    AnswerChartDonut = "answer.chart.donut" { zh: "donut 的值不能为负", en: "No value of a donut can be negative" }
+    AnswerCopySource = "answer.copy-source" { zh: "复制源码", en: "Copy the source" }
+    AnswerActualSize = "answer.actual-size" { zh: "恢复原始大小", en: "Back to the actual size" }
+    AnswerNoteBroken = "answer.note.broken" { zh: "提示无法显示", en: "The note cannot be shown" }
+    AnswerNoteKind = "answer.note.kind" {
+        zh: "提示类型「{name}」不受支持,可用:info / success / warning / error",
+        en: "“{name}” is no kind of note: use info / success / warning / error"
+    }
+    AnswerNoteEmpty = "answer.note.empty" { zh: "提示内容为空", en: "The note is empty" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }
@@ -3487,6 +3869,32 @@ pub(crate) fn grouped_digits(digits: &str) -> String {
         shown.push(digit);
     }
     shown
+}
+
+/// `number` as it is read: a comma between thousands, and `places` after the point at most.
+pub(crate) fn rounded(number: f64, places: usize) -> String {
+    let sign = if number.is_sign_negative() { "-" } else { "" };
+    if number.is_infinite() {
+        return format!("{sign}∞");
+    }
+    let digits = number.abs().to_string();
+    let (whole, part) = digits.split_once('.').unwrap_or((&digits, ""));
+    let part_bytes = part.bytes().chain(std::iter::repeat(b'0')).take(places);
+    let mut digits: Vec<u8> = whole.bytes().chain(part_bytes).collect();
+    if part.as_bytes().get(places).is_some_and(|next| *next >= b'5') {
+        // One more in the last place, and in those before it where that was a nine.
+        let nines = digits.iter().rev().take_while(|digit| **digit == b'9').count();
+        let end = digits.len();
+        digits[end - nines..].fill(b'0');
+        match (end - nines).checked_sub(1) {
+            Some(last) => digits[last] += 1,
+            None => digits.insert(0, b'1'),
+        }
+    }
+    let digits = String::from_utf8_lossy(&digits);
+    let (whole, part) = digits.split_at(digits.len() - places);
+    let part = part.trim_end_matches('0');
+    format!("{sign}{}{}{part}", grouped_digits(whole), if part.is_empty() { "" } else { "." })
 }
 
 /// `fen` in yuan: `¥1,234.50`.
@@ -3683,6 +4091,14 @@ impl I18nCatalog {
             0..10_000 => self.amount(tokens),
             _ if tokens.is_multiple_of(unit) => format!("{}{name}", tokens / unit),
             _ => format!("{:.1}{name}", tokens as f64 / unit as f64),
+        }
+    }
+
+    /// What goes into a model and what comes out of it, as multiples of the price they are measured by.
+    pub fn multiples(&self, input: &str, output: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("输入 {input}× · 输出 {output}×"),
+            Locale::EnUs => format!("In {input}× · Out {output}×"),
         }
     }
 

@@ -16,6 +16,7 @@ mod line_diff;
 mod links;
 mod memory;
 mod produced;
+mod project_output;
 mod projects;
 mod registry;
 mod review;
@@ -23,6 +24,7 @@ mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
+mod turn_files;
 mod unsaved;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +73,10 @@ pub use memory::{
     MemoryRefreshKind, MemoryRequest, MemoryScope, MemoryService, MemorySyncRecord, MemoryWorkerState,
     SettledMemoryItem, build_injection, decode_memory, encode_memory, memory_context_limit, memory_revision,
 };
-pub use produced::{FinishedFile, ToolWrite, WriteKind};
+pub use produced::{ChatOutput, ChatWrites, FinishedFile, ToolWrite, WriteKind};
+pub use project_output::{
+    FileState, OwedRun, ProjectFound, ProjectOutput, ProjectReads, ProjectUsage, SavedFile, SavedRun,
+};
 pub use projects::{OpenedProjects, ProjectChange};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
 pub use review::{
@@ -90,6 +95,7 @@ pub use terminal_input::{
     FlushOutcome, MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
     TerminalKeyAction, TerminalModes, TerminalMods, WriteStep, classify_key,
 };
+pub use turn_files::{HowMuch, TurnFile, TurnFiles};
 pub use unsaved::UnsavedFiles;
 
 use codepuppy_contracts::entities::{

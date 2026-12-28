@@ -10,25 +10,29 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    CanonicalToolId, InboxItemId, MessageId, PartId, RiskClassification, SessionId, ToolAuthority, ToolLocation,
-    ToolOrigin, TurnId,
+    CanonicalToolId, ConnectorCallRef, ConnectorViewRef, InboxItemId, MessageId, PartId, RiskClassification, SessionId,
+    ToolAuthority, ToolLocation, ToolOrigin, TurnId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_platform::network::cloud::attachment::decoded_size;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
-    ReasoningPart, Span, TextPart, TokenCount, TurnErrorPart,
+    ReasoningPart, Span, StoppedPart, TextPart, TokenCount,
 };
-use codepuppy_session::tool_display::{
-    CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel, scrub_secrets,
-};
+use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
+use codepuppy_session::tool_result;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::attached;
 
+pub(crate) mod failure;
+mod installs;
+mod readings;
+mod results;
 mod writes;
 pub(crate) use writes::writes_of;
 
@@ -139,19 +143,37 @@ pub(crate) fn reasoning_payload(text: &str, time: Span) -> PartPayload {
     PartPayload::Reasoning(ReasoningPart { summary: text.to_owned(), time })
 }
 
-/// The error of a turn or step, unless it only says that the user stopped it.
+/// What the metadata of a message says that the user did not write but pressed that the last turn is to go on, as the
+/// released client marks it (`CONTINUE_METADATA_KEY`).
+pub(crate) const GOES_ON: &str = "codepuppyContinue";
+
+/// The error of a turn or step, which may only say that it was stopped.
 pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
     let error = error?;
     let kind = text(error, "type").unwrap_or_default().to_ascii_lowercase();
     if kind.contains("abort") || kind.contains("interrupt") {
-        return None;
+        return Some(PartPayload::Stopped(StoppedPart { by_user: false }));
     }
-    // A service may repeat the key it refused.
-    Some(PartPayload::TurnError(TurnErrorPart { message: scrub_secrets(text(error, "message").unwrap_or_default()) }))
+    Some(PartPayload::TurnError(failure::of_turn(error)))
 }
 
 pub(crate) fn error_part_id(message: &str) -> String {
     format!("{message}:error")
+}
+
+fn file_part_id(message: &str, index: usize) -> String {
+    format!("{message}:file:{index}")
+}
+
+/// What the timeline calls the file at `index` among those that go out with `message`: they keep their order.
+pub fn file_part(message: &MessageId, index: usize) -> Option<PartId> {
+    PartId::new(file_part_id(message.as_str(), index)).ok()
+}
+
+/// The file of `message`, as the engine stores it, that the timeline has as `part`.
+pub(crate) fn file_of<'a>(message: &'a Value, part: &PartId) -> Option<&'a Value> {
+    let (id, files) = (text(message, "id")?, message.get("files")?.as_array()?);
+    files.iter().enumerate().find(|(index, _)| file_part_id(id, *index) == part.as_str()).map(|(_, file)| file)
 }
 
 fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
@@ -160,15 +182,19 @@ fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
         let recorded =
             text(file, "name").zip(text(file, "data")).and_then(|(name, data)| attached::recorded(name, data));
         if let Some(recorded) = recorded {
-            return part(format!("{message_id}:file:{index}"), PartPayload::Attachment(recorded));
+            return part(file_part_id(message_id, index), PartPayload::Attachment(recorded));
         }
         let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
+        let data = text(file, "data");
         let url = match file.get("source").and_then(|source| text(source, "uri")) {
             Some(uri) => uri.to_owned(),
-            None => format!("data:{mime};base64,{}", text(file, "data")?),
+            None => format!("data:{mime};base64,{}", data?),
         };
+        // Of a folder only what is in it went along.
+        let size = data.filter(|_| mime != "application/x-directory").and_then(decoded_size);
         let filename = text(file, "name").map(str::to_owned);
-        part(format!("{message_id}:file:{index}"), PartPayload::Attachment(AttachmentPart { mime, url, filename }))
+        let sent = AttachmentPart { mime, url, filename, size, reader: None };
+        part(file_part_id(message_id, index), PartPayload::Attachment(sent))
     };
     files.iter().enumerate().filter_map(attachment).collect()
 }
@@ -220,6 +246,11 @@ fn canonical_tool_id(origin: ToolOrigin, namespace: &str, name: &str) -> Option<
 }
 
 impl ToolDisplay {
+    /// Whether the engine brings the tool itself.
+    fn is_builtin(&self) -> bool {
+        matches!(self.identity.source, ToolOrigin::Builtin | ToolOrigin::BuiltinV2) && self.identity.origin.is_empty()
+    }
+
     pub fn of_metadata(metadata: Option<&Value>) -> Option<Self> {
         Self::deserialize(metadata?.get(DISPLAY_KEY)?).ok()
     }
@@ -248,19 +279,20 @@ impl ToolDisplays {
     }
 }
 
-/// What a card says about the call's input: the first member that names its subject.
-fn input_summary(input: Option<&Value>) -> String {
+/// What a card says about the call's input: the first member that names its subject, or the first thing it asks the user.
+pub(crate) fn input_summary(input: Option<&Value>) -> String {
     const SUBJECTS: [&str; 9] =
         ["command", "filePath", "path", "pattern", "query", "url", "description", "name", "prompt"];
     let input = input.unwrap_or(&Value::Null);
-    SUBJECTS.iter().find_map(|subject| text(input, subject)).unwrap_or_default().to_owned()
+    let asked = || text(input.get("questions")?.get(0)?, "question");
+    SUBJECTS.iter().find_map(|subject| text(input, subject)).or_else(asked).unwrap_or_default().to_owned()
 }
 
 /// What the model says a command is for.
-fn purpose(input: Option<&Value>) -> Option<String> {
+fn purpose(input: Option<&Value>) -> Option<Box<str>> {
     let input = input?;
     text(input, "command")?;
-    text(input, "description").map(str::to_owned)
+    text(input, "description").map(Box::from)
 }
 
 /// Which model a subagent worked on and the one asked for that was not used.
@@ -276,12 +308,62 @@ fn child_session(metadata: Option<&Value>) -> Option<SessionId> {
     SessionId::new(text(metadata?, "sessionID")?).ok()
 }
 
+/// Where the policy names the call of a connector and keeps what its view is given
+/// (`packages/ext/src/policy/connector-call.ts`).
+const CONNECTOR_CALL_KEY: &str = "codepuppyCall";
+
+/// A call of a tool of a connector in a step, with what it was called with and what its view gets of the answer.
+pub(crate) struct CalledConnector<'a> {
+    pub call: ConnectorCallRef,
+    pub input: Option<&'a Value>,
+    pub result: Option<&'a Value>,
+}
+
+impl<'a> CalledConnector<'a> {
+    /// The call `metadata` is of. The policy takes the mark from every tool that is of no connector.
+    fn of(metadata: &'a Value, input: Option<&'a Value>) -> Option<Self> {
+        let named = metadata.get(CONNECTOR_CALL_KEY)?;
+        let view = named.get("view").and_then(|view| {
+            let (server_key, resource_uri) = (text(view, "serverKey")?, text(view, "resourceUri")?);
+            let is_view = resource_uri.starts_with("ui://");
+            is_view
+                .then(|| ConnectorViewRef { server_key: server_key.to_owned(), resource_uri: resource_uri.to_owned() })
+        });
+        let call = ConnectorCallRef {
+            call_id: text(named, "id")?.to_owned(),
+            connector: text(named, "connector")?.to_owned(),
+            tool: text(named, "tool")?.to_owned(),
+            view,
+        };
+        Some(Self { call, input, result: named.get("result") })
+    }
+}
+
+/// The calls of connectors in the step of `display`: the step itself, or those the script of an `execute` made, which
+/// the engine keeps as its rows.
+pub(crate) fn connector_calls<'a>(
+    display: Option<&ToolDisplay>,
+    metadata: Option<&'a Value>,
+    input: Option<&'a Value>,
+) -> Vec<CalledConnector<'a>> {
+    let (Some(display), Some(metadata)) = (display, metadata) else { return Vec::new() };
+    if display.identity.source == ToolOrigin::Mcp {
+        return CalledConnector::of(metadata, input).into_iter().collect();
+    }
+    let is_script = display.is_builtin() && display.identity.name == "execute";
+    let rows = metadata.get("toolCalls").and_then(Value::as_array).filter(|_| is_script);
+    let called = |row: &'a Value| CalledConnector::of(row.get("metadata")?, row.get("input"));
+    rows.into_iter().flatten().filter_map(called).collect()
+}
+
 /// One tool call, as an event or the history has it.
 pub(crate) struct ToolReport<'a> {
     pub name: &'a str,
     pub display: Option<&'a ToolDisplay>,
     pub input: Option<&'a Value>,
     pub metadata: Option<&'a Value>,
+    /// What it told the model.
+    pub content: Option<&'a [Value]>,
     pub status: ToolCallStatus,
     pub time: Span,
     pub error: Option<&'a Value>,
@@ -300,21 +382,38 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
-    let ToolReport { name, display, input, metadata, status, time, error } = report;
+    let readings = readings::readings_of(&report);
+    let ToolReport { name, display, input, metadata, content, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
-    let error = error.and_then(|error| text(error, "message")).map(str::to_owned);
+    let words = error.and_then(|error| text(error, "message"));
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
     });
-    let is_subagent = matches!(origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2)
-        && namespace.is_empty()
-        && matches!(tool, "subagent" | "task");
+    let is_engines = matches!(origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2);
+    let is_subagent = is_engines && namespace.is_empty() && matches!(tool, "subagent" | "task");
+    // Whether the cloud vouches for its tool the host looks at before anybody sees this.
+    let is_clouds = namespace == "codepuppy-cloud" && origin == ToolOrigin::Plugin;
+    let is_ours = is_engines || is_clouds;
+    let cause = words.and_then(|words| failure::of_call(words, metadata, input, is_ours));
+    let error = words.map(tool_result::error);
+    let made = display.filter(|_| status == ToolCallStatus::Completed);
+    let made = made.map(|display| writes::made_by(display, (input, metadata, content.unwrap_or_default())));
+    let made = made.filter(|made| !made.is_empty()).map(Box::new);
+    let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
+    let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
+    let said = || content?.iter().find_map(|item| text(item, "text"));
+    let install = display
+        .filter(|_| origin == ToolOrigin::Plugin)
+        .and_then(|_| installs::install_call(tool, input, metadata, words.or_else(said), status).map(Box::new));
     let subagent = is_subagent
         .then(|| {
             let facts = SubagentFacts { work_model: work_model(metadata), child_session: child_session(metadata) };
             (facts.work_model.is_some() || facts.child_session.is_some()).then(|| Box::new(facts))
         })
         .flatten();
+    let calls: Vec<_> = connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect();
+    let connector_calls = Some(calls).filter(|calls| !calls.is_empty()).map(Box::new);
+    let readings = Some(readings).filter(|readings| !readings.is_empty()).map(Box::new);
     Some(PartPayload::ToolCall(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
@@ -325,7 +424,18 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, subagent },
+        facts: CallFacts {
+            time,
+            purpose: purpose(input),
+            error: error.map(Box::new),
+            cause: cause.map(Box::new),
+            result,
+            made,
+            install,
+            subagent,
+            connector_calls,
+            readings,
+        },
     }))
 }
 
@@ -388,7 +498,9 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     let began = moment(&time, "ran").or_else(|| moment(&time, "created"));
     let time = Span { began, ended: moment(&time, "completed") };
     let (input, metadata, error) = (Some(&state.input), Some(&state.metadata), state.error.as_ref());
-    part(tool_part_id(&id), tool_payload(ToolReport { name: &name, display, input, metadata, status, time, error })?)
+    let content = Some(state.content.as_slice());
+    let report = ToolReport { name: &name, display, input, metadata, content, status, time, error };
+    part(tool_part_id(&id), tool_payload(report)?)
 }
 
 /// Nobody works on the calls in `messages` any more. What became of one that had begun is unknown, and one that was
@@ -443,8 +555,14 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
     let first_text = |body: &str| part(format!("{id}:text:0"), text_payload(body));
     let projected = match kind {
         "user" => {
-            let mut parts: Vec<_> =
-                text(message, "text").filter(|body| !body.is_empty()).and_then(first_text).into_iter().collect();
+            let goes_on =
+                message.get("metadata").and_then(|metadata| metadata.get(GOES_ON)) == Some(&Value::Bool(true));
+            let mut parts: Vec<_> = match text(message, "text").filter(|body| !body.is_empty()) {
+                _ if goes_on => part(format!("{id}:text:0"), PartPayload::GoesOn),
+                body => body.and_then(first_text),
+            }
+            .into_iter()
+            .collect();
             parts.extend(file_parts(id, message));
             vec![entry(id.to_owned(), MessageRole::User, sent, parts)]
         }
@@ -484,7 +602,9 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
             vec![entry(id.to_owned(), MessageRole::Assistant, MessageFacts::default(), parts)]
         }
         "idle" => {
-            let Some(error) = error_payload(message.get("error")) else { return Vec::new() };
+            let is_stopped = text(message, "outcome") == Some("interrupted");
+            let stopped = is_stopped.then_some(PartPayload::Stopped(StoppedPart { by_user: false }));
+            let Some(error) = error_payload(message.get("error")).or(stopped) else { return Vec::new() };
             let parts = part(error_part_id(id), error).into_iter().collect();
             // The turn was over when this was written.
             let facts = MessageFacts { time: Span { ended: time.began, ..time }, ..MessageFacts::default() };

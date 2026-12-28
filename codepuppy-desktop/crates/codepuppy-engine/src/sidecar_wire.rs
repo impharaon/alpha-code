@@ -18,9 +18,9 @@
 //!   no `type` member (DESIGN-local-plugin-install §4.6); only its envelope kind names it.
 //! - A few TypeScript messages have members of their own named like the envelope's: host code
 //!   (`host-code.*`, `packages/schema/src/codepuppy-runtime-plugins.ts`) correlates by a string
-//!   `requestId`, an installation and a video name theirs so, and the network messages say the
-//!   `generation` they are about. Each of these travels whole, as the single body member
-//!   `message`, and the sidecar is handed exactly that. An integer `id` in it still is the
+//!   `requestId`, an installation, the question what became of one and a video name theirs so, and the
+//!   network messages say the `generation` they are about. Each of these travels whole, as the single
+//!   body member `message`, and the sidecar is handed exactly that. An integer `id` in it still is the
 //!   envelope's.
 //! - `codepuppy.execution.unfence` correlates by a string `id`. The envelope has an integer id of
 //!   its own beside it, and the reply repeats the string exactly.
@@ -49,11 +49,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::connector_runtime::ConnectorNews;
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
 mod connectors;
 mod documents;
 mod execution;
+mod hub;
 mod launch;
 mod packages;
 
@@ -76,6 +78,13 @@ pub use execution::{
     CredentialsPublished, CredentialsReply, EngineReload, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
     NetworkActivityReply, NetworkActivityReport, ReloadOutcome, ReloadReport, ToolPolicyWriteReply,
     ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest,
+};
+pub use hub::{
+    AuthorizationItem, Candidate, DiagnosticsReport, HubDiagnosticsReply, HubDiagnosticsRequest,
+    HubInstallSubjectReply, HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectShown, InstalledPart,
+    MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis, PackagePlace, PartDiagnosis,
+    PlaceAsked, PlaceFault, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest, UnmaskedSecret,
+    WantedBy,
 };
 pub use launch::{
     BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, DocumentBootstrap,
@@ -136,6 +145,14 @@ pub mod kind {
     pub const HUB_STATUS_REPLY: &str = "codepuppy.hub.status.reply";
     pub const HUB_INSTALL_SUBJECT_REQUEST: &str = "codepuppy.hub.install-subject.request";
     pub const HUB_INSTALL_SUBJECT_REPLY: &str = "codepuppy.hub.install-subject.reply";
+    pub const HUB_REQUEST_REQUEST: &str = "codepuppy.hub.request.request";
+    pub const HUB_REQUEST_REPLY: &str = "codepuppy.hub.request.reply";
+    pub const HUB_DIAGNOSTICS_REQUEST: &str = "codepuppy.hub.diagnostics.request";
+    pub const HUB_DIAGNOSTICS_REPLY: &str = "codepuppy.hub.diagnostics.reply";
+    pub const SOURCES_SEARCH_REQUEST: &str = "codepuppy.sources.search.request";
+    pub const SOURCES_SEARCH_REPLY: &str = "codepuppy.sources.search.reply";
+    pub const PACKAGE_AUTHORIZATION_REQUEST: &str = "codepuppy.package.authorization.request";
+    pub const PACKAGE_AUTHORIZATION_REPLY: &str = "codepuppy.package.authorization.reply";
     pub const WRITE_SCOPE_REQUEST: &str = "codepuppy.write-scope.request";
     pub const WRITE_SCOPE_REPLY: &str = "codepuppy.write-scope.reply";
     pub const PACKAGE_MANAGER_REQUEST: &str = "codepuppy.package-manager.request";
@@ -196,6 +213,11 @@ pub mod kind {
     pub const DOCUMENT_VERIFY_RECEIPT: &str = "codepuppy.document.runtime.verify.receipt";
     pub const DOCUMENT_CHECK_READY: &str = "codepuppy.document.check-ready";
     pub const DOCUMENT_CHECK_ADMISSION: &str = "codepuppy.document.check-admission";
+    // The connectors of the running engine (`packages/ext/host/main/mcp-runtime-message.ts`).
+    pub const CONNECTOR_EVENT: &str = "codepuppy.mcp-runtime.event";
+    pub const CONNECTOR_REQUEST: &str = "codepuppy.mcp-runtime.request";
+    pub const CONNECTOR_REPLY: &str = "codepuppy.mcp-runtime.reply";
+    pub const CONNECTOR_ABORT: &str = "codepuppy.mcp-runtime.abort";
 }
 
 /// Why a message could not be built, decoded or answered.
@@ -634,6 +656,10 @@ pub enum HostNotice {
     /// What became of a connection of a connector that starts.
     EgressEvidence(EgressEvidence),
     Document(DocumentNotice),
+    /// Nobody waits any more for the answer to the request of this id about a connector.
+    ConnectorGivenUp {
+        request: u64,
+    },
     /// Close the engine and exit.
     Stop,
 }
@@ -669,6 +695,15 @@ impl HostNotice {
             Self::Document(notice) => {
                 let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
                 mux.notify(notice.kind(), &notice.body(generation))?
+            }
+            Self::ConnectorGivenUp { request } => {
+                #[derive(Serialize)]
+                struct GivenUp {
+                    #[serde(rename = "type")]
+                    message_type: &'static str,
+                    id: u64,
+                }
+                mux.notify(kind::CONNECTOR_ABORT, &GivenUp { message_type: kind::CONNECTOR_ABORT, id: *request })?
             }
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
@@ -1169,28 +1204,18 @@ pub enum CreatedDraftRef {
     Created { draft: CreatedPluginDraft },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HubInstallSubjectRequest {
-    pub subject: InstallSubjectRef,
-    pub scope: Option<InstallSubjectScope>,
-    pub directory: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct HubInstallSubjectBody {
     #[serde(rename = "ref")]
-    subject: InstallSubjectRef,
+    pub subject: InstallSubjectRef,
     #[serde(default)]
-    scope: Option<InstallSubjectScope>,
+    pub scope: Option<InstallSubjectScope>,
     #[serde(default)]
-    directory: Option<String>,
+    pub directory: Option<String>,
+    /// What the assistant says of its connector. The catalog knows that of its packages itself.
     #[serde(default)]
-    connector: Option<IgnoredMember>,
+    pub connector: Option<ConnectorDeclaration>,
 }
-
-/// Presence marker for a member this codec does not model.
-#[derive(Deserialize)]
-struct IgnoredMember(serde::de::IgnoredAny);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum InstallSubjectFailure {
@@ -1198,20 +1223,6 @@ pub enum InstallSubjectFailure {
     UnknownEntry,
     #[serde(rename = "unavailable")]
     Unavailable,
-}
-
-/// Reply to an install-subject request. The success shape (`InstallSubjectV1`) belongs to the
-/// extensions domain and is not modelled here yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct HubInstallSubjectReply {
-    ok: bool,
-    code: InstallSubjectFailure,
-}
-
-impl HubInstallSubjectReply {
-    pub fn failed(code: InstallSubjectFailure) -> Self {
-        Self { ok: false, code }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1646,7 +1657,7 @@ impl UnattendedLedger {
 
 /// A JSON document whose shape belongs to another owner (a tool's input or output). It is
 /// carried verbatim and only exposed as text.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JsonDocument(Value);
 
@@ -1657,6 +1668,15 @@ impl JsonDocument {
 
     pub fn to_json_text(&self) -> String {
         self.0.to_string()
+    }
+
+    /// Reads it as what its owner says it is.
+    pub fn read_as<T: DeserializeOwned>(&self) -> Option<T> {
+        T::deserialize(&self.0).ok()
+    }
+
+    pub(crate) fn of(value: &Value) -> Self {
+        Self(value.clone())
     }
 }
 
@@ -1678,6 +1698,10 @@ pub enum RequestMethod {
     HubView,
     HubStatus,
     HubInstallSubject,
+    HubRequest,
+    HubDiagnostics,
+    SourcesSearch,
+    PackageAuthorization,
     WriteScope,
     PackageManager,
     CloudAccess,
@@ -1707,6 +1731,11 @@ pub enum SidecarInbound {
     HubView(HubViewRequest),
     HubStatus(HubStatusRequest),
     HubInstallSubject(HubInstallSubjectRequest),
+    /// What became of an install a tool asked for.
+    HubRequest(HubRequestQuery),
+    HubDiagnostics(HubDiagnosticsRequest),
+    SourcesSearch(SourcesSearchRequest),
+    PackageAuthorization(PackageAuthorizationRequest),
     WriteScope(WriteScopeRequest),
     PackageManager(PackageManagerControl),
     CloudAccess,
@@ -1757,6 +1786,8 @@ pub enum SidecarInbound {
     HubInstall(Box<HubInstallRequest>),
     SkillConsent(Box<SkillConsentRequest>),
     VideoUnderstand(Box<VideoUnderstandRequest>),
+    /// What happened at the connectors.
+    Connectors(Box<ConnectorNews>),
 }
 
 impl SidecarInbound {
@@ -1769,6 +1800,10 @@ impl SidecarInbound {
             Self::HubView(_) => RequestMethod::HubView,
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
+            Self::HubRequest(_) => RequestMethod::HubRequest,
+            Self::HubDiagnostics(_) => RequestMethod::HubDiagnostics,
+            Self::SourcesSearch(_) => RequestMethod::SourcesSearch,
+            Self::PackageAuthorization(_) => RequestMethod::PackageAuthorization,
             Self::WriteScope(_) => RequestMethod::WriteScope,
             Self::PackageManager(_) => RequestMethod::PackageManager,
             Self::CloudAccess => RequestMethod::CloudAccess,
@@ -1799,7 +1834,8 @@ impl SidecarInbound {
             | Self::CredentialsPublished(_)
             | Self::Reloaded(_)
             | Self::FenceRevised(_)
-            | Self::FolderReady(_) => return None,
+            | Self::FolderReady(_)
+            | Self::Connectors(_) => return None,
         })
     }
 }
@@ -1905,17 +1941,11 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         }
         kind::HUB_VIEW_REQUEST => SidecarInbound::HubView(family2(control)?),
         kind::HUB_STATUS_REQUEST => SidecarInbound::HubStatus(family2(control)?),
-        kind::HUB_INSTALL_SUBJECT_REQUEST => {
-            let body: HubInstallSubjectBody = family2(control)?;
-            if body.connector.is_some() {
-                return Err(WireError::Unsupported("an install-subject connector declaration"));
-            }
-            SidecarInbound::HubInstallSubject(HubInstallSubjectRequest {
-                subject: body.subject,
-                scope: body.scope,
-                directory: body.directory,
-            })
-        }
+        kind::HUB_INSTALL_SUBJECT_REQUEST => SidecarInbound::HubInstallSubject(family2(control)?),
+        kind::HUB_REQUEST_REQUEST => SidecarInbound::HubRequest(whole(control)?),
+        kind::HUB_DIAGNOSTICS_REQUEST => SidecarInbound::HubDiagnostics(family2(control)?),
+        kind::SOURCES_SEARCH_REQUEST => SidecarInbound::SourcesSearch(family2(control)?),
+        kind::PACKAGE_AUTHORIZATION_REQUEST => SidecarInbound::PackageAuthorization(family2(control)?),
         kind::WRITE_SCOPE_REQUEST => SidecarInbound::WriteScope(family2(control)?),
         kind::PACKAGE_MANAGER_REQUEST => {
             SidecarInbound::PackageManager(family2::<PackageManagerBody>(control)?.check()?)
@@ -1955,6 +1985,13 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             SidecarInbound::FenceRevised(FenceRevisionAnswer { revision, failure })
         }
         kind::PACKAGE_LOCATION_READY => SidecarInbound::FolderReady(uncorrelated(control)?),
+        kind::CONNECTOR_EVENT => {
+            #[derive(Deserialize)]
+            struct ConnectorEventBody {
+                event: ConnectorNews,
+            }
+            SidecarInbound::Connectors(Box::new(uncorrelated::<ConnectorEventBody>(control)?.event))
+        }
         kind::UNFENCE => SidecarInbound::Unfence(uncorrelated(control)?),
         kind::NETWORK_ACTIVITY => SidecarInbound::NetworkActivity(family2::<NetworkActivityBody>(control)?.into()),
         kind::NETWORK_SNAPSHOT => SidecarInbound::NetworkActivity(whole::<NetworkSnapshotBody>(control)?.into()),
@@ -2222,6 +2259,10 @@ pub enum HostReply {
     HubView(HubViewReply),
     HubStatus(HubStatusReply),
     HubInstallSubject(HubInstallSubjectReply),
+    HubRequest(HubRequestReply),
+    HubDiagnostics(HubDiagnosticsReply),
+    SourcesSearch(SourcesSearchReply),
+    PackageAuthorization(PackageAuthorizationReply),
     WriteScope(WriteScopeReply),
     PackageManager(PackageManagerReply),
     CloudAccess(CloudAccessReply),
@@ -2248,6 +2289,10 @@ impl HostReply {
             Self::HubView(_) => RequestMethod::HubView,
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
+            Self::HubRequest(_) => RequestMethod::HubRequest,
+            Self::HubDiagnostics(_) => RequestMethod::HubDiagnostics,
+            Self::SourcesSearch(_) => RequestMethod::SourcesSearch,
+            Self::PackageAuthorization(_) => RequestMethod::PackageAuthorization,
             Self::WriteScope(_) => RequestMethod::WriteScope,
             Self::PackageManager(_) => RequestMethod::PackageManager,
             Self::CloudAccess(_) => RequestMethod::CloudAccess,
@@ -2358,6 +2403,10 @@ pub fn send_reply(
         HostReply::HubView(body) => family2_reply(mux, &ticket, kind::HUB_VIEW_REPLY, body),
         HostReply::HubStatus(body) => family2_reply(mux, &ticket, kind::HUB_STATUS_REPLY, body),
         HostReply::HubInstallSubject(body) => family2_reply(mux, &ticket, kind::HUB_INSTALL_SUBJECT_REPLY, body),
+        HostReply::HubRequest(body) => family2_reply(mux, &ticket, kind::HUB_REQUEST_REPLY, body),
+        HostReply::HubDiagnostics(body) => family2_reply(mux, &ticket, kind::HUB_DIAGNOSTICS_REPLY, body),
+        HostReply::SourcesSearch(body) => family2_reply(mux, &ticket, kind::SOURCES_SEARCH_REPLY, body),
+        HostReply::PackageAuthorization(body) => family2_reply(mux, &ticket, kind::PACKAGE_AUTHORIZATION_REPLY, body),
         HostReply::WriteScope(body) => family2_reply(mux, &ticket, kind::WRITE_SCOPE_REPLY, body),
         HostReply::PackageManager(body) => family2_reply(mux, &ticket, kind::PACKAGE_MANAGER_REPLY, body),
         HostReply::CloudAccess(body) => family2_reply(mux, &ticket, kind::CLOUD_ACCESS, body),

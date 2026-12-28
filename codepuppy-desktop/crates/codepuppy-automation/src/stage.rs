@@ -14,7 +14,7 @@ pub enum RunStage {
     /// Whoever is to run it has it.
     Begins,
     Works,
-    /// Tasks in the cloud it started go on.
+    /// Tasks in the cloud it started go on, or what they made is on its way to it.
     AwaitsCloud,
     /// The user wants it to end.
     Stops,
@@ -36,7 +36,9 @@ impl RunRecord {
             RunPhase::Queued | RunPhase::WaitsForEngine => RunStage::Prepares,
             RunPhase::PendingStage => RunStage::Submits,
             RunPhase::Staged => RunStage::Begins,
-            _ if self.cloud_jobs.iter().any(|job| !job.state.is_terminal()) => RunStage::AwaitsCloud,
+            _ if self.cloud_jobs.iter().any(|job| !job.state.is_terminal()) || self.waits_for_return() => {
+                RunStage::AwaitsCloud
+            }
             _ => RunStage::Works,
         }
     }

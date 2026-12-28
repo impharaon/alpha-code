@@ -4448,6 +4448,7 @@ mod tests {
                 started_at: ago(2),
                 updated_at: ago(1),
                 cloud_jobs: Vec::new(),
+                taken_in: BTreeSet::new(),
                 summary: None,
                 is_answer_unread: false,
                 was_sign_in_unreadable: false,

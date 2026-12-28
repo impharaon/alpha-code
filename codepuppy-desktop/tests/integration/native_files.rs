@@ -782,7 +782,7 @@ fn a_run_is_looked_at_by_itself_with_its_answer_and_the_files_it_wrote() {
 
     // Its prompt is taken out of the chat: then nothing else stands for it.
     world.engine.state().chats.get_mut(&session).unwrap().messages.retain(|message| message["text"] != "写日报");
-    press(&mut rt, "automation/run-close");
+    press(&mut rt, "automation/run:close");
     press(&mut rt, "automation/result#0");
     until(&mut rt, "that it is gone", |rt| element(rt, "automation/run-gone").is_some());
     assert!(said(&rt).is_none() && files(&rt).is_none());

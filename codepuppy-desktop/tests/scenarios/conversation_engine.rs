@@ -37,6 +37,7 @@ use codepuppy_contracts::entities::{
     SessionId,
 };
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
@@ -2000,6 +2001,74 @@ fn what_an_allowed_project_names_does_not_change_who_pays() {
         assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
         assert!(chat.len() >= 3, "one of them asked for the title: {chat:?}");
         assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        run.quits();
+    });
+}
+
+/// The user switches their own service off, and the platform takes back the model they pick then. Each stays what was
+/// picked, the chat says why it cannot run, and the text stays. That is decided on the page: the engine that runs hears
+/// nothing of the message, no model is asked and nobody pays, neither for the one that was picked nor for another in its
+/// place. With the service back the same text goes out once, on the key of the user.
+#[test]
+fn a_model_that_cannot_run_reaches_no_engine_and_costs_nobody_anything() {
+    const TEXT: &str = "on the model I picked";
+    with_a_service("a_model_that_cannot_run_reaches_no_engine_and_costs_nobody_anything", |machine| {
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        run.asks("hello", "good morning");
+        run.wait("the name of the chat", |_| machine.gateway.calls() == 2);
+        // What the engine has of the chat, and how often any model was asked.
+        let reached = |run: &mut Run<'_>| {
+            let (engine, session) = (Arc::clone(&run.engine), run.session());
+            let connection = || engine.process(EnginePurpose::Interactive)?.connection().cloned();
+            run.wait("the engine", |_| connection().is_some());
+            let history = connection().unwrap().fetch_history_snapshot(&session).unwrap();
+            (history.messages.len(), history.inbox.len(), machine.gateway.calls())
+        };
+        let before = reached(&mut run);
+        let is_refused = |run: &mut Run<'_>, picked: &str| {
+            run.wait("what became of it", |rt| {
+                element(rt, WINDOW_ERROR_KEY).is_some() || machine.gateway.calls() > before.2
+            });
+            assert_eq!(reached(run), before, "{picked}");
+            let reason = Message::selected_invalid(SelectedInvalidReason::ProviderGone);
+            let words = I18nCatalog::new(Locale::EnUs).text(reason);
+            assert_eq!(label_of(&run.rt, WINDOW_ERROR_KEY).as_deref(), Some(words), "{picked}");
+            assert_eq!(value(&run.rt, COMPOSER), TEXT, "{picked}: nothing typed is lost");
+            go(&mut run.rt, Surface::Models);
+            assert_eq!(text_of(&run.rt, "models/selected").as_deref(), Some(picked), "it stays what the user picked");
+            assert_eq!(says(&run.rt, "models/selected-invalid"), Some(reason.key()), "{picked}");
+        };
+        let switches_the_service = |run: &mut Run<'_>| {
+            show_providers(&mut run.rt);
+            let menu = "models/provider/lab:more";
+            press(&mut run.rt, menu);
+            press(&mut run.rt, &menu_item_key(menu, 1));
+        };
+
+        switches_the_service(&mut run);
+        go(&mut run.rt, Surface::Conversation);
+        run.send(TEXT, SEND);
+        is_refused(&mut run, "lab/own-large");
+
+        press(&mut run.rt, "models/picker");
+        choose(&mut run.rt, "models/picker-option-platform", "DeepSeek V4 Flash");
+        machine.world.platform.state().models.retain(|model| model != PLATFORM_MODEL);
+        go(&mut run.rt, Surface::Account);
+        run.wait("the list without it", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_some());
+        go(&mut run.rt, Surface::Conversation);
+        press(&mut run.rt, SEND);
+        is_refused(&mut run, "codepuppy/deepseek-v4-flash");
+
+        switches_the_service(&mut run);
+        picks_the_own_model(&mut run);
+        assert_eq!(reached(&mut run), before, "what was refused waits for the user");
+        machine.gateway.says_next("on yours");
+        press(&mut run.rt, SEND);
+        run.ends_with("on yours");
+        assert_eq!(rows(&run.rt), ["hello", "good morning", TEXT, "on yours"]);
+        let paid = machine.gateway.all_calls().into_iter().map(|call| call.bearer.unwrap()).collect::<Vec<_>>();
+        assert_eq!(paid, [OWN_KEY; 3]);
         run.quits();
     });
 }

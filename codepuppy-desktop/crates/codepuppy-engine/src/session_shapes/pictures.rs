@@ -20,14 +20,14 @@ pub(super) fn picture_of(report: &ToolReport<'_>) -> Option<MadePicture> {
     if !is_of_the_cloud || display.identity.name != PICTURE_TOOL {
         return None;
     }
+    let told = |name| report.input.and_then(|input| text(input, name));
     let outcome = match report.status {
         ToolCallStatus::Pending | ToolCallStatus::Running => PictureOutcome::Asked,
         ToolCallStatus::Completed => saved(&answer_of(report.content)?)?,
-        ToolCallStatus::Error => failed(report.metadata?.get(FAILURE_KEY)?)?,
+        ToolCallStatus::Error => failed(report.metadata?.get(FAILURE_KEY)?, told("output_path"))?,
         ToolCallStatus::Unknown | ToolCallStatus::NotRun => return None,
     };
-    let prompt = report.input.and_then(|input| text(input, "prompt")).unwrap_or_default();
-    Some(MadePicture { prompt: prompt.to_owned(), outcome })
+    Some(MadePicture { prompt: told("prompt").unwrap_or_default().to_owned(), outcome })
 }
 
 /// What the host says once it has put the picture where it belongs (`ImageGenerationResult`).
@@ -40,8 +40,9 @@ fn saved(answer: &Value) -> Option<PictureOutcome> {
     })
 }
 
-/// What `failure` says (`CloudToolFailureV1`). `None` when nobody knows whether it was made.
-fn failed(failure: &Value) -> Option<PictureOutcome> {
+/// What `failure` says (`CloudToolFailureV1`) of one that was to be saved as `named`. `None` when nobody knows whether it
+/// was made.
+fn failed(failure: &Value, named: Option<&str>) -> Option<PictureOutcome> {
     let code = text(failure, "code")?;
     match text(failure, "certainty").unwrap_or("not-run") {
         "not-run" if code == "cancelled" => Some(PictureOutcome::Cancelled),
@@ -50,6 +51,7 @@ fn failed(failure: &Value) -> Option<PictureOutcome> {
             request: RequestId::new(text(failure, "request_id")?).ok()?,
             why: NotSaved::of_code(code),
             said: text(failure, "message").unwrap_or_default().to_owned(),
+            named: named.map(str::to_owned),
         }),
         _ => None,
     }

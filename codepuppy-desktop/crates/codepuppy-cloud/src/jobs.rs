@@ -1113,36 +1113,31 @@ impl CloudJobService {
             return Err(CloudCallFailure::unsaved_image(
                 refusal.code(),
                 &refusal.to_string(),
-                image.artifact.id(),
+                &image.artifact,
                 request_id,
             ));
         }
         if ctx.account.current_epoch() != origin_epoch {
-            return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+            return Err(CloudCallFailure::unsaved_image_account_changed(&image.artifact, request_id));
         }
         let place = match open_place(&image.artifact) {
             Ok(place) => place,
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
-                return Err(CloudCallFailure::unsaved_image(
-                    save_err.code,
-                    &save_err.why,
-                    image.artifact.id(),
-                    request_id,
-                ));
+                return Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, &image.artifact, request_id));
             }
         };
         let bytes = match self.read_artifact_bytes(&image.artifact, ctx) {
             Ok(bytes) => bytes,
             Err(DomainError::StaleEpoch) => {
-                return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+                return Err(CloudCallFailure::unsaved_image_account_changed(&image.artifact, request_id));
             }
             Err(DomainError::Refused(CloudFailure::Unauthorized)) => {
                 record_attempt(Attempt::Unanswered);
                 return Err(CloudCallFailure::unsaved_image(
                     "not-authenticated",
                     &CloudFailure::Unauthorized.to_string(),
-                    image.artifact.id(),
+                    &image.artifact,
                     request_id,
                 ));
             }
@@ -1152,14 +1147,14 @@ impl CloudJobService {
                     DomainError::Refused(f) => f.to_string(),
                     _ => err.to_string(),
                 };
-                return Err(CloudCallFailure::unsaved_image("not-found", &why, image.artifact.id(), request_id));
+                return Err(CloudCallFailure::unsaved_image("not-found", &why, &image.artifact, request_id));
             }
             Err(_) => {
                 record_attempt(Attempt::Unanswered);
                 return Err(CloudCallFailure::unsaved_image(
                     "network",
                     "the cloud did not answer",
-                    image.artifact.id(),
+                    &image.artifact,
                     request_id,
                 ));
             }
@@ -1169,12 +1164,12 @@ impl CloudJobService {
             return Err(CloudCallFailure::unsaved_image(
                 refusal.code(),
                 &refusal.to_string(),
-                image.artifact.id(),
+                &image.artifact,
                 request_id,
             ));
         }
         if ctx.account.current_epoch() != origin_epoch {
-            return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+            return Err(CloudCallFailure::unsaved_image_account_changed(&image.artifact, request_id));
         }
         match write_file(place, &image.artifact, &bytes) {
             Ok((full_path, rel_path)) => {
@@ -1202,7 +1197,7 @@ impl CloudJobService {
             }
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
-                Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, image.artifact.id(), request_id))
+                Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, &image.artifact, request_id))
             }
         }
     }

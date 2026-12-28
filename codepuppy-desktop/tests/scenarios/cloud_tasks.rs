@@ -454,8 +454,7 @@ fn asks_the_cloud(
 
 /// The model of the chat `session` calls the cloud for a picture, as the extension of the engine does, and the chat
 /// hears of the call. Returns what came of it, for [`has_drawn`].
-fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &str) -> CloudCallReply {
-    let input = json!({ "prompt": prompt });
+fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, input: &Value) -> CloudCallReply {
     {
         let mut engine = world.engine.state();
         let mut tell = |kind: &str, mut data: Value| {
@@ -468,7 +467,7 @@ fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &st
         tell("session.tool.called", json!({ "input": input }));
         tell("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": of_the_cloud() } }));
     }
-    asks_the_cloud(world, host, session, id, CloudCallTool::CloudImageGenerate, &input)
+    asks_the_cloud(world, host, session, id, CloudCallTool::CloudImageGenerate, input)
 }
 
 /// Whose the engine says the tool for pictures is.
@@ -484,8 +483,8 @@ fn of_the_cloud() -> Value {
     })
 }
 
-/// The call `id` of [`draws`] for `prompt` ends with `reply`, and the turn with it. The engine keeps it in its history.
-fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &CloudCallReply) {
+/// The call `id` of [`draws`] for `input` ends with `reply`, and the turn with it. The engine keeps it in its history.
+fn has_drawn(world: &World, session: &str, (id, input): (&str, &Value), reply: &CloudCallReply) {
     let metadata = json!({ "codepuppyDisplay": of_the_cloud() });
     let mut end = json!({ "metadata": metadata });
     let (kind, status) = match reply {
@@ -500,7 +499,7 @@ fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &C
         }
     };
     let (mut state, mut data) = (end.clone(), end);
-    (state["status"], state["input"]) = (json!(status), json!({ "prompt": prompt }));
+    (state["status"], state["input"]) = (json!(status), input.clone());
     let call = json!({
         "type": "tool", "id": id, "name": "cloud_image_generate", "state": state, "time": { "created": NOW, "ran": NOW },
     });
@@ -514,20 +513,79 @@ fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &C
     world.engine.end_turn(session);
 }
 
+/// Four pixels by two, of one colour.
+const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\
+    \xf0\xca\xea4\x00\x00\x00\x10IDATx\xdac8Q\xa1\x01G\x0c\xc8\x1c\x00\x97Z\x0bA\x11UQ\xf5\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// The same in another colour.
+const OTHER_PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\xf0\xca\xea4\x00\x00\x00\x10\
+    IDATx\xdac\xe0:\x11\x05G\x0c\xc8\x1c\x00wz\x09a\x0a|\xc3\x93\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// The application over `world`, which knows the tool for pictures for its own.
+fn draws_with(world: &World) -> DesktopHost {
+    let host = world.start();
+    let of_the_cloud = [String::from("cloud_image_generate")].into();
+    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    host
+}
+
+/// A picture that was to be saved under a name of the user and got here only later stands in its chat, also in the next
+/// run of the application. Another file that lies there since is not taken for it.
+#[test]
+fn a_picture_that_came_later_stands_where_it_was_asked_to_be_after_a_restart() {
+    let world = World::new("cloud-picture-named");
+    let mut host = draws_with(&world);
+    let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    const ARTIFACT: &str = "art_tool_image_generate_0000000000000000000000000000000c";
+    world.platform.state().schedules.files.insert("image_generate".into(), vec![(ARTIFACT, "image.png", PNG)]);
+    let content = format!("GET /v1/cloud/artifacts/{ARTIFACT}/content");
+    world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
+    let card = |part: &str| format!("conversation/item-tool:call_1:picture{part}");
+    let place = world.folder.path.join("art/bird.png");
+
+    let session = send(&world, &mut rt, "draw a bird");
+    let bird = json!({ "prompt": "a bird", "output_path": "art/bird.png" });
+    let reply = draws(&world, &host, &session, "call_1", &bird);
+    has_drawn(&world, &session, ("call_1", &bird), &reply);
+    until(&mut rt, "that it can be fetched again", |rt| {
+        world.clock.advance_millis(1_000);
+        element(rt, &card(":again")).is_some()
+    });
+    settled(&mut rt);
+    world.platform.state().next.remove(&content);
+    press(&mut rt, &card(":again"));
+    until(&mut rt, "the picture", |rt| element(rt, &card(":picture")).is_some());
+    assert_eq!(std::fs::read(&place).unwrap(), PNG);
+
+    let chat = SessionId::new(&*session).unwrap();
+    for is_another in [false, true] {
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        if is_another {
+            std::fs::write(&place, OTHER_PNG).unwrap();
+        }
+        host = draws_with(&world);
+        rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+        settled(&mut rt);
+        host.open_chat_session(id_of(&rt), Some(chat.clone())).unwrap();
+        until(&mut rt, "the chat", |rt| reads(rt, "a bird"));
+        settled(&mut rt);
+        assert_eq!(element(&rt, &card(":picture")).is_some(), !is_another, "{:?}", drawn(&rt));
+        assert!(element(&rt, &card(":again")).is_none());
+    }
+    assert_eq!(world.platform.count("POST /v1/tools/image_generate"), 1);
+}
+
 /// A picture the cloud makes for the assistant stands in the chat: it is looked at, copied and opened there. One that
 /// was paid for and did not get here is fetched again from there, for nothing, and stands there then.
 #[test]
 fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying_again() {
     const GENERATE: &str = "POST /v1/tools/image_generate";
-    // Four pixels by two, of one colour.
-    const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\
-        \xf0\xca\xea4\x00\x00\x00\x10IDATx\xdac8Q\xa1\x01G\x0c\xc8\x1c\x00\x97Z\x0bA\x11UQ\xf5\x00\x00\x00\x00IEND\xaeB`\x82";
     let system = Arc::new(Opened::default());
     let mut world = World::new("cloud-picture");
     world.user_files.system = Some(system.clone());
-    let host = world.start();
-    let of_the_cloud = [String::from("cloud_image_generate")].into();
-    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    let host = draws_with(&world);
     let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
     ready_to_chat(&world, &mut rt, "acct_a");
     let artifact = |last: char| format!("art_tool_image_generate_0000000000000000000000000000000{last}");
@@ -541,11 +599,12 @@ fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying
 
     put('a');
     let session = send(&world, &mut rt, "draw a cat");
-    let reply = draws(&world, &host, &session, "call_1", "a cat in the rain");
+    let cat = json!({ "prompt": "a cat in the rain" });
+    let reply = draws(&world, &host, &session, "call_1", &cat);
     assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
     until(&mut rt, "that it is made", |rt| tells(rt, Message::PictureMaking));
     assert!(reads(&rt, "a cat in the rain") && element(&rt, &card("call_1", ":view")).is_none(), "{:?}", drawn(&rt));
-    has_drawn(&world, &session, ("call_1", "a cat in the rain"), &reply);
+    has_drawn(&world, &session, ("call_1", &cat), &reply);
     until(&mut rt, "the picture", |rt| element(rt, &card("call_1", ":picture")).is_some());
     assert!(reads(&rt, "1024 × 512") && !tells(&rt, Message::PictureMaking), "{:?}", drawn(&rt));
     press(&mut rt, &card("call_1", ":open"));
@@ -567,10 +626,11 @@ fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying
     let content = format!("GET /v1/cloud/artifacts/{}/content", artifact('b'));
     world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
     let session = send(&world, &mut rt, "draw a dog");
-    let reply = draws(&world, &host, &session, "call_2", "a dog in the snow");
+    let dog = json!({ "prompt": "a dog in the snow" });
+    let reply = draws(&world, &host, &session, "call_2", &dog);
     let is_kept = |failure: &CloudToolFailure| failure.certainty == Some(CloudCallCertainty::ChargedUnsaved);
     assert!(matches!(&reply, CloudCallReply::Failed { failure, .. } if is_kept(failure)), "{reply:?}");
-    has_drawn(&world, &session, ("call_2", "a dog in the snow"), &reply);
+    has_drawn(&world, &session, ("call_2", &dog), &reply);
     until(&mut rt, "that it can be fetched again", |rt| {
         world.clock.advance_millis(1_000);
         element(rt, &card("call_2", ":again")).is_some()

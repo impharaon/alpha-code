@@ -367,7 +367,7 @@ pub fn is_issued(run: &str) -> bool {
 }
 
 /// Whether letters of both cases and digits are mixed in `run` as no name or number has them.
-fn is_random(run: &str) -> bool {
+pub(crate) fn is_random(run: &str) -> bool {
     let numbers = run.split(|c: char| !c.is_ascii_digit()).filter(|number| !number.is_empty()).count();
     run.len() >= 32
         && !run.contains('.')

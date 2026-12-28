@@ -18,6 +18,7 @@ mod field;
 mod foreign;
 mod list;
 mod options;
+mod own_connector;
 mod prompt;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
@@ -30,6 +31,7 @@ pub use foreign::{
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
+pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
 
 /// The search of the list. What is typed closes the page of a package.
 pub const SEARCH_KEY: &str = "customization/search";
@@ -382,6 +384,8 @@ pub enum PageDialog {
     /// The options of the package that is shown.
     Options,
     Import,
+    /// A connector of the user's own.
+    OwnConnector,
     /// The words the user puts in place of those of the ability of the engine at this index.
     Rewrite(usize),
     /// Whether the engine shall do without the agent it works with.
@@ -524,6 +528,8 @@ pub struct ViewProps {
     pub dialog: Option<PageDialog>,
     /// The path of a file to import, as far as it was typed.
     pub import_path: String,
+    /// What was typed of a connector of the user's own.
+    pub own_connector: OwnConnectorView,
     /// Discovered Claude Code and Codex setups shown on the import page.
     pub foreign: ForeignImportView,
     /// The options of the package that is shown.
@@ -608,6 +614,12 @@ pub enum FeatureAction {
     SignIn,
     /// Reads the file whose path was typed and asks for consent to what it becomes.
     Import,
+    /// The connector that is typed is a service at an address, or a program on this computer.
+    ChooseConnectorKind {
+        is_remote: bool,
+    },
+    /// Adds the connector that was typed.
+    AddConnector,
     /// Toggles selection of the discovered Claude Code / Codex entry at this index.
     ToggleForeign(usize),
     /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
@@ -661,6 +673,8 @@ impl FeatureAction {
             | Self::RefreshCatalog
             | Self::ReadAgain
             | Self::SignIn
+            | Self::ChooseConnectorKind { .. }
+            | Self::AddConnector
             | Self::ToggleForeign(_)
             | Self::RefreshForeign
             | Self::SwitchOption { .. }
@@ -698,6 +712,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
     own.or_else(|| options::intent_action(props, intent))
+        .or_else(|| own_connector::intent_action(props, intent))
         .or_else(|| foreign::intent_action(props, intent))
         .or_else(|| builtin::intent_action(props, intent))
         .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
@@ -780,6 +795,7 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         BACK_TO_PACKAGE => FeatureAction::Show(Shown::Package(props.package()?.1.item.clone())),
         CLOSE_DIALOG => FeatureAction::CloseDialog,
         IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
+        own_connector::OPEN => FeatureAction::Open(PageDialog::OwnConnector),
         IMPORT => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import)?,
         REQUEST_CONFIRM => FeatureAction::ConfirmInstall(requested()?),
         REQUEST_DECLINE => FeatureAction::DeclineInstall(requested()?),

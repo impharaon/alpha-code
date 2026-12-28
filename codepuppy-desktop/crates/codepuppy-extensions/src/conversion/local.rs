@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::{Map, Value, json};
 
+pub(crate) use self::arguments::is_random;
 use self::arguments::{Written, auth_scheme_len, is_credential_field, only_refers, written_in_value, written_out};
 pub use self::arguments::{is_credential, is_issued};
 use super::ConvertedPlugin;
@@ -201,6 +202,37 @@ pub(crate) fn convert_server_with_secrets(
         .map_err(|(_, detail)| detail.unwrap_or(ServerRefusal::InvalidField(fallback_field)))
 }
 
+/// The connector `name` the user typed, as the package of their own it becomes. `server` says of it what a configuration
+/// file would. What a variable or header holds that goes by one of `sealed` is a credential as it was typed, whatever it
+/// looks like.
+pub(crate) fn convert_own(
+    name: &str,
+    server: &Value,
+    sealed: BTreeSet<String>,
+) -> Result<ConvertedLocal, LocalFileRefusal> {
+    let mut made = Made { sealed, ..Made::default() };
+    let provider = made.servers(json!({ "mcpServers": { name: server } }))?;
+    let origin = Origin {
+        id: package_id("user", name),
+        authored: "user",
+        source: json!({ "kind": "created", "locator": name }),
+    };
+    made.package(provider, name, origin, &BTreeSet::new())
+}
+
+/// Where a package comes from.
+struct Origin<'a> {
+    id: String,
+    authored: &'a str,
+    source: Value,
+}
+
+/// The id of the package that is told apart by `what` among those of `kind`.
+fn package_id(kind: &str, what: &str) -> String {
+    let digest = Sha256Digest::hash_bytes(what.as_bytes()).to_hex();
+    format!("{kind}:{}", digest.get(..32).unwrap_or(&digest))
+}
+
 fn convert_inner(path: &str, file: LocalFile) -> Result<ConvertedLocal, (LocalFileRefusal, Option<ServerRefusal>)> {
     let mut parts = path.rsplit(['/', '\\']);
     let file_name = parts.next().unwrap_or_default();
@@ -234,28 +266,8 @@ fn convert_inner(path: &str, file: LocalFile) -> Result<ConvertedLocal, (LocalFi
         }
     };
     let source = json!({ "kind": "folder", "locator": path, "entryName": name });
-    let id = Sha256Digest::hash_bytes(canonical_json(&source).as_bytes()).to_hex();
-    let titled = made.entries.iter().any(|entry| entry["kind"] != "skill" && entry.get("display").is_some());
-    let (tree, digest) = listed(&made.files, &runs).ok_or((LocalFileRefusal::Unreadable, None))?;
-    let definition = json!({
-        "schema": "codepuppy.plugin-package.v2",
-        "id": format!("local:{}", id.get(..32).unwrap_or(&id)),
-        "ownership": { "authored": path, "curated": false, "distributed": "third-party", "supportTier": "community" },
-        "requires": { "kernelRevision": if titled { TITLED_KERNEL } else { BASE_KERNEL } },
-        "risk": { "hostCode": false },
-        "provider": provider,
-        "name": package_name(&name),
-        "source": source,
-        "materialization": "copy",
-        "tree": tree,
-        "treeDigest": digest,
-        "entries": made.entries,
-        "secrets": made.needs,
-        "options": {},
-        "defaults": {},
-        "diagnostics": made.diagnostics,
-    });
-    Ok(ConvertedLocal { plugin: ConvertedPlugin { definition, files: made.files }, secrets: made.extracted })
+    let origin = Origin { id: package_id("local", &canonical_json(&source)), authored: path, source };
+    made.package(provider, &name, origin, &runs).map_err(|refusal| (refusal, None))
 }
 
 /// `files` as the definition of their package lists them, those of `runs` as programs, with the digest of all.
@@ -649,6 +661,8 @@ struct Made {
     last_server_refusal: Option<ServerRefusal>,
     /// The [`receiver`] of what is asked for now.
     receiver: String,
+    /// The variables and headers whose whole value is a credential, because the user said so.
+    sealed: BTreeSet<String>,
 }
 
 /// Where a value of an MCP server is, for the credential it may be.
@@ -660,6 +674,40 @@ struct Field<'a> {
 }
 
 impl Made {
+    /// All of it as the package `name` from `origin`, with those of its files that `runs` names as programs.
+    fn package(
+        self,
+        provider: Provider,
+        name: &str,
+        origin: Origin<'_>,
+        runs: &BTreeSet<String>,
+    ) -> Result<ConvertedLocal, LocalFileRefusal> {
+        let Origin { id, authored, source } = origin;
+        let titled = self.entries.iter().any(|entry| entry["kind"] != "skill" && entry.get("display").is_some());
+        let (tree, digest) = listed(&self.files, runs).ok_or(LocalFileRefusal::Unreadable)?;
+        let definition = json!({
+            "schema": "codepuppy.plugin-package.v2",
+            "id": id,
+            "ownership": {
+                "authored": authored, "curated": false, "distributed": "third-party", "supportTier": "community",
+            },
+            "requires": { "kernelRevision": if titled { TITLED_KERNEL } else { BASE_KERNEL } },
+            "risk": { "hostCode": false },
+            "provider": provider,
+            "name": package_name(name),
+            "source": source,
+            "materialization": "copy",
+            "tree": tree,
+            "treeDigest": digest,
+            "entries": self.entries,
+            "secrets": self.needs,
+            "options": {},
+            "defaults": {},
+            "diagnostics": self.diagnostics,
+        });
+        Ok(ConvertedLocal { plugin: ConvertedPlugin { definition, files: self.files }, secrets: self.extracted })
+    }
+
     fn note(&mut self, path: &str, field: Option<&str>, code: &str, message: &str) {
         let mut note = json!({ "path": path, "code": code, "message": message });
         if let Some(field) = field {
@@ -1046,6 +1094,21 @@ impl Made {
         parts
     }
 
+    /// What the variable or header `key` holds, as its parts.
+    fn value(
+        &mut self,
+        document: &mut Value,
+        key: &str,
+        text: &str,
+        field: &Field,
+        asked: &mut BTreeMap<String, Sha256Digest>,
+    ) -> Vec<Value> {
+        if text.is_empty() || !self.sealed.contains(key) {
+            return self.text(document, text, field, asked);
+        }
+        vec![self.need_unique(key, field, Redacted::new(text.to_owned()), asked)]
+    }
+
     /// The part `text` of a command as its own parts; the credentials `written` out in it are replaced in `document`
     /// by their needs. `asked` are those the server is asked for already, by what they are asked for as.
     fn argument(
@@ -1238,7 +1301,7 @@ impl Made {
             let mut clean_env = Map::new();
             for (key, part) in variables {
                 let at = format!("{pointer}/{variables_field}/{}", escaped(&key));
-                let part = self.text(document, &part, &field(at, is_credential_field(&key)), &mut asked);
+                let part = self.value(document, &key, &part, &field(at, is_credential_field(&key)), &mut asked);
                 clean_env.insert(key.clone(), Value::from(spelled(&part)));
                 environment.insert(key, part.into());
             }
@@ -1314,7 +1377,7 @@ impl Made {
         let mut clean_headers = Map::new();
         for (key, part) in texts(value, headers_field).ok_or(ServerRefusal::InvalidField(headers_field))? {
             let at = format!("{pointer}/{headers_field}/{}", escaped(&key));
-            let part = self.text(document, &part, &field(at, is_credential_field(&key)), &mut asked);
+            let part = self.value(document, &key, &part, &field(at, is_credential_field(&key)), &mut asked);
             clean_headers.insert(key.clone(), Value::from(spelled(&part)));
             headers.insert(key, part.into());
         }

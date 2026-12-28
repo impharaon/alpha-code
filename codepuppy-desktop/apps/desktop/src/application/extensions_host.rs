@@ -102,6 +102,7 @@ use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, Sign
 use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::known::{Known, Unread};
+use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
@@ -2705,12 +2706,39 @@ impl ExtensionsHost {
                 LedgerScope::Project { project: project.clone(), path: path.clone() }
             }
         };
+        self.put(definition, &accepted.files, scope, plan.enabled, config.as_ref(), at).map_err(foreign_failure_of)?;
+        Ok(true)
+    }
+
+    /// Adds the connector the user typed, for all their projects, in the place of the one they typed under that name
+    /// before. Returns whether it is on: that one may have been switched off.
+    pub fn add_own(&mut self, own: &OwnPackage, at: UtcTimestamp) -> Result<bool, CustomizationError> {
+        self.observe(at);
+        self.settle(at).ok();
+        let key = PackageKey { id: own.definition.id.clone(), scope: InstallScope::Global };
+        let is_on = self.committed.packages.iter().find(|row| row.key == key).is_none_or(|row| row.enabled);
+        let config = PackageConfig { options: BTreeMap::new(), secrets: own.secrets.clone() };
+        self.put(&own.definition, &own.files, LedgerScope::Global, is_on, Some(&config), at)?;
+        Ok(is_on)
+    }
+
+    /// Puts a package that brings no code of its own into the ledger with its files and with what it is given, in one
+    /// transaction.
+    fn put(
+        &mut self,
+        definition: &PackageDefinition,
+        files: &Files,
+        scope: LedgerScope,
+        is_on: bool,
+        config: Option<&PackageConfig>,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
         let install = PackageInstall {
             package_id: definition.id.clone(),
             manifest_json: definition.json.clone(),
             manifest_digest: definition.digest,
             materialization: Materialization::Copy { content: definition.content },
-            desired_state: if plan.enabled { DesiredState::Enabled } else { DesiredState::Disabled },
+            desired_state: if is_on { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
             components: component_records(definition, None),
@@ -2718,14 +2746,13 @@ impl ExtensionsHost {
             source_key: None,
             scope,
         };
-        let roots = self.roots.as_ref().ok_or(ForeignFailure::WriteFailed)?;
+        let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let tree = PackageTree {
             root: roots.packages.join(definition.content.digest().to_hex()),
-            files: &accepted.files,
+            files,
             programs: executable_paths(definition),
         };
-        self.install_with(&install, &[tree], config.as_ref(), at).map_err(foreign_failure_of)?;
-        Ok(true)
+        self.install_with(&install, &[tree], config, at)
     }
 
     // ── connectors ───────────────────────────────────────────────────────────────────────────

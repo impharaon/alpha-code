@@ -20,6 +20,7 @@
 //! * [`connector_failure`]: what the engine says a connector failed at.
 //! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
+//! * [`own_connector`]: a connector the user types themselves, as a package of their own.
 //! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
 //!   agents, commands) with immediate secret separation (U-37).
 //! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
@@ -74,6 +75,7 @@ pub mod kept_catalog;
 pub mod key;
 pub mod known;
 pub mod local_app;
+pub mod own_connector;
 pub mod package_validator;
 pub mod preinstalled;
 pub mod process;

@@ -1965,6 +1965,60 @@ messages! {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
         en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
     }
+    CustomizationOwn = "customization.own" { zh: "自定义连接器", en: "Custom connector" }
+    CustomizationOwnTitle = "customization.own.title" {
+        zh: "添加自己的连接器（MCP）",
+        en: "Add your own connector (MCP)"
+    }
+    CustomizationOwnHint = "customization.own.hint" {
+        zh: "你可以添加 Claude Code、Codex 或 Cursor 使用的 MCP 连接器。请提供服务说明中的启动命令或地址。启动命令只支持 npx、uvx、node、python 等允许的程序；远程地址必须以 https:// 开头。",
+        en: "You can add MCP connectors used by Claude Code, Codex, or Cursor. Provide the startup command or address from the service’s instructions. Commands are limited to allowed programs such as npx, uvx, node, and python; remote addresses must start with https://."
+    }
+    CustomizationOwnName = "customization.own.name" { zh: "名称", en: "Name" }
+    CustomizationOwnLocal = "customization.own.local" { zh: "本地命令", en: "Local command" }
+    CustomizationOwnRemote = "customization.own.remote" { zh: "远程服务地址", en: "Remote service address" }
+    CustomizationOwnCommand = "customization.own.command" {
+        zh: "启动命令（空格分隔）",
+        en: "Launch command (space-separated)"
+    }
+    CustomizationOwnAddress = "customization.own.address" { zh: "服务地址（https）", en: "Server URL (https)" }
+    CustomizationOwnSettings = "customization.own.settings" {
+        zh: "服务设置（可选，每行 KEY=VALUE）",
+        en: "Service settings (optional, one KEY=VALUE per line)"
+    }
+    CustomizationOwnSecrets = "customization.own.secrets" {
+        zh: "服务密钥（每行 KEY=VALUE；加密保存，配置文件不保存密钥内容）",
+        en: "Service secrets (one KEY=VALUE per line; stored encrypted, with no secret values in the config file)"
+    }
+    CustomizationOwnAdd = "customization.own.add" { zh: "添加并连接", en: "Add & connect" }
+    CustomizationOwnRefused = "customization.own.refused" {
+        zh: "连接器未能添加。请检查名称、启动命令或服务地址和所需设置后重试。",
+        en: "The connector could not be added. Check its name, startup command or service address, and required settings, then retry."
+    }
+    CustomizationOwnAddressInvalid = "customization.own.address.invalid" {
+        zh: "请填写以 https:// 开头的有效服务地址，例如 https://mcp.example.com/mcp。",
+        en: "Enter a valid service address starting with https://, such as https://mcp.example.com/mcp."
+    }
+    CustomizationOwnAddressHttps = "customization.own.address.https" {
+        zh: "服务地址必须以 https:// 开头。请换用 https 地址。",
+        en: "The service address must start with https://. Please use an https address."
+    }
+    CustomizationOwnAddressLocal = "customization.own.address.local" {
+        zh: "这里不支持连接本机地址，例如 localhost 或 127.0.0.1。请填写远程服务器地址。",
+        en: "Local addresses such as localhost or 127.0.0.1 are not supported here. Enter a remote server address."
+    }
+    CustomizationOwnAddressHost = "customization.own.address.host" {
+        zh: "请使用域名或 IPv4 地址。不支持通配符、末尾带点的域名或 IPv6 地址。",
+        en: "Use a domain name or IPv4 address. Wildcards, domains ending in a dot, and IPv6 addresses are not supported."
+    }
+    CustomizationOwnAddressPort = "customization.own.address.port" {
+        zh: "端口号必须在 1–65535 之间，请检查服务地址。",
+        en: "The port must be between 1 and 65535. Check the service address."
+    }
+    CustomizationOwnOff = "customization.own.off" {
+        zh: "已安装，尚未开启。需要使用时，请打开这一行的开关。",
+        en: "Installed but off. Turn on the switch in this row when you want to use it."
+    }
     CustomizationForeignTitle = "customization.foreign.title" {
         zh: "从 Claude Code 和 Codex 导入",
         en: "Import from Claude Code and Codex"

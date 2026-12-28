@@ -3,11 +3,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, DirectoryRow, KeyValueList, SettingRow, Text, clear_key, menu_item_key,
-    open_key,
+    Button, CollapsibleGroup, ConsentDialog, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow, Text, TextArea,
+    TextField, clear_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
-use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
+use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, render_node};
 
 use super::*;
 
@@ -319,7 +319,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
         let notice = Some(NoticeView { look, words: Message::CommonLoading.into() });
         cases.push(ViewProps { notice, consent: Some(prompt()), ..full() });
     }
-    let own = [PageDialog::Import, PageDialog::DisableDefault, PageDialog::Defaults];
+    let own = [PageDialog::Import, PageDialog::DisableDefault, PageDialog::Defaults, PageDialog::OwnConnector];
     let own = own.into_iter().chain((0..6).map(PageDialog::Rewrite));
     cases.extend(own.map(|dialog| ViewProps { dialog: Some(dialog), ..on(CustomizationChannel::Agents) }));
     for props in cases {
@@ -932,6 +932,73 @@ fn a_file_is_imported_once_its_path_was_typed() {
     assert_eq!(press(&mut rt, IMPORT_KEY), Some(FeatureAction::Import));
     assert!(a11y(&runtime(typed("  ")), IMPORT_KEY).is_disabled());
     assert_eq!(intent_action(&typed("  "), UiIntent::Command(IMPORT)), None);
+}
+
+/// Among the connectors the menu begins with one of the user's own, and nowhere else (`extension-hub.tsx` of the released
+/// client). The form asks for what that kind has, and says at a field what is wrong with it.
+#[test]
+fn a_connector_of_the_users_own_is_typed_in_a_form() {
+    use OwnConnectorField::{Address, Command, Name, Secrets, Settings};
+    let mut rt = runtime(on(CustomizationChannel::Connectors));
+    assert_eq!(opened_menu(&mut rt, ADD_KEY), ["自定义连接器", "导入外部配置"]);
+    let open = press(&mut rt, &menu_item_key(ADD_KEY, 0));
+    assert_eq!(open, Some(FeatureAction::Open(PageDialog::OwnConnector)));
+    for channel in [CustomizationChannel::Skills, CustomizationChannel::Agents, CustomizationChannel::Packages] {
+        assert_eq!(opened_menu(&mut runtime(on(channel)), ADD_KEY), ["导入外部配置"], "{channel:?}");
+    }
+
+    let form = OwnConnectorView {
+        name: String::from("notes"),
+        command: String::from("npx -y notes"),
+        address: String::from("https://notes.example/mcp"),
+        settings: String::from("REGION=cn\nLIMIT=3"),
+        secrets: String::from("TOKEN=•••"),
+        ..OwnConnectorView::default()
+    };
+    let typed = |form: &OwnConnectorView| ViewProps {
+        own_connector: form.clone(),
+        dialog: Some(PageDialog::OwnConnector),
+        ..on(CustomizationChannel::Connectors)
+    };
+    let shown = |form: &OwnConnectorView| {
+        let rt = runtime(typed(form));
+        let is_shown = |field: &OwnConnectorField| !absent(&rt, field.key());
+        let value = |field| (field, a11y(&rt, OwnConnectorField::key(field)).value().unwrap_or_default().to_owned());
+        OwnConnectorField::ALL.into_iter().filter(is_shown).map(value).collect::<Vec<_>>()
+    };
+    let (name, settings) = ((Name, form.name.clone()), (Settings, form.settings.clone()));
+    let secrets = (Secrets, form.secrets.clone());
+    let command = (Command, form.command.clone());
+    assert_eq!(shown(&form), [name.clone(), command, settings.clone(), secrets.clone()]);
+    let remote = OwnConnectorView { is_remote: true, ..form.clone() };
+    assert_eq!(shown(&remote), [name, (Address, form.address.clone()), settings, secrets]);
+
+    let mut rt = runtime(typed(&form));
+    let kind = view(&typed(&remote)).component::<Segmented>(OWN_CONNECTOR_KIND).unwrap().chosen;
+    let choose = press(&mut rt, &list_item_key(OWN_CONNECTOR_KIND, 1));
+    assert_eq!((choose, kind), (Some(FeatureAction::ChooseConnectorKind { is_remote: true }), Some(1)));
+    assert_eq!(press(&mut rt, OWN_CONNECTOR_ADD), Some(FeatureAction::AddConnector));
+    // Without a name there is none, and one that is being added is not added again.
+    let nameless = OwnConnectorView { name: String::from(" "), ..form.clone() };
+    for form in [nameless, OwnConnectorView { is_busy: true, ..form.clone() }] {
+        assert!(!view(&typed(&form)).component::<Button>(OWN_CONNECTOR_ADD).unwrap().is_usable());
+        assert_eq!(intent_action(&typed(&form), UiIntent::Command("customization.own.add")), None);
+    }
+    let closed = ViewProps { dialog: None, ..typed(&form) };
+    assert_eq!(intent_action(&closed, UiIntent::Command("customization.own.add")), None);
+
+    for refused in [Name, Command, Settings, Secrets] {
+        let form = OwnConnectorView { refused: Some((refused, Message::CustomizationOwnRefused)), ..form.clone() };
+        let page = view(&typed(&form));
+        let error = |field: OwnConnectorField| {
+            let line = page.component::<TextField>(field.key()).and_then(|field| field.error.clone());
+            line.or_else(|| page.component::<TextArea>(field.key())?.error.clone())
+        };
+        let told: Vec<_> = OwnConnectorField::ALL.into_iter().filter(|field| error(*field).is_some()).collect();
+        assert_eq!((told, error(refused)), (vec![refused], Some(Message::CustomizationOwnRefused.into())));
+    }
+    let described = view(&typed(&form)).component::<Dialog>("customization/own").unwrap().description.clone();
+    assert_eq!(described, Some(Message::CustomizationOwnHint.into()));
 }
 
 #[test]

@@ -18,8 +18,10 @@ use codepuppy_extensions::foreign::{
 use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
 };
+use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
+use codepuppy_models::BaseUrlRejection;
 use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::i18n::I18nCatalog;
@@ -27,8 +29,8 @@ use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
     AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
     CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
-    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, ProjectTrust, Reach, Reading, RuleView,
-    RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind, PartText, PartView,
+    ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
@@ -476,6 +478,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         part,
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
+        own_connector: own_connector(window),
         foreign: foreign_import_view(&say, known, window),
         options,
         project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),
@@ -486,6 +489,44 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         skills: view.skills.iter().filter_map(prompt).collect(),
         cloud_tasks: Vec::new(),
     }
+}
+
+/// What `window` typed of a connector of the user's own.
+fn own_connector(window: &CustomizationWindow) -> OwnConnectorView {
+    let typed = window.own_connector();
+    OwnConnectorView {
+        is_remote: typed.is_remote,
+        name: typed.name.clone(),
+        command: typed.command.clone(),
+        address: typed.address.clone(),
+        settings: typed.settings.clone(),
+        secrets: typed.shown_secrets(),
+        refused: window.own_refused().map(own_refusal),
+        is_busy: window.adds_own(),
+    }
+}
+
+/// The field that keeps it from being added, and why.
+const fn own_refusal(refusal: OwnConnectorRefusal<BaseUrlRejection>) -> (OwnConnectorField, Message) {
+    let field = match refusal {
+        OwnConnectorRefusal::Name => OwnConnectorField::Name,
+        OwnConnectorRefusal::Command => OwnConnectorField::Command,
+        OwnConnectorRefusal::Settings => OwnConnectorField::Settings,
+        OwnConnectorRefusal::Secrets => OwnConnectorField::Secrets,
+        OwnConnectorRefusal::Address(why) => {
+            let why = match why {
+                BaseUrlRejection::InvalidUrl | BaseUrlRejection::EmbeddedCredentials => {
+                    Message::CustomizationOwnAddressInvalid
+                }
+                BaseUrlRejection::NotHttps => Message::CustomizationOwnAddressHttps,
+                BaseUrlRejection::Loopback => Message::CustomizationOwnAddressLocal,
+                BaseUrlRejection::HostShape => Message::CustomizationOwnAddressHost,
+                BaseUrlRejection::Port => Message::CustomizationOwnAddressPort,
+            };
+            return (OwnConnectorField::Address, why);
+        }
+    };
+    (field, Message::CustomizationOwnRefused)
 }
 
 fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceLabel {

@@ -20,7 +20,9 @@ pub use codepuppy_extensions::foreign_import::ForeignFailure;
 use codepuppy_extensions::foreign_import::{
     ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
+use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
 use codepuppy_extensions::supervisor::SupervisorEvent;
+use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
@@ -29,7 +31,7 @@ use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
     BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
-    OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
+    OptionValue, OwnConnectorField, PageDialog, Reading, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
@@ -106,6 +108,8 @@ enum Awaited {
     Catalog,
     /// This package.
     Package(PackageId),
+    /// The connector the window typed.
+    OwnConnector,
     Other,
 }
 
@@ -160,6 +164,10 @@ pub struct CustomizationWindow {
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
     import_input: String,
+    /// What the window typed of a connector of the user's own, which stays when the form is closed.
+    own_connector: OwnConnector,
+    /// What of it kept it from being added, until the form changes.
+    own_refused: Option<OwnConnectorRefusal<BaseUrlRejection>>,
     /// Discovered Claude Code and Codex setup entries for this window's import dialog.
     foreign: ForeignImportSession,
     /// What the window has in the field for the words of an ability of the engine.
@@ -177,6 +185,10 @@ pub struct CustomizationWindow {
 impl WindowPart for CustomizationWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         put_back(&mut self.import_input, left.import_input);
+        // One form as a whole: a key was typed for what stands beside it.
+        if self.own_connector == OwnConnector::default() {
+            self.own_connector = left.own_connector;
+        }
         self.waiting.extend(left.waiting);
         self.said = self.said.take().or(left.said);
         // What was typed is of the package that is shown.
@@ -234,6 +246,7 @@ impl CustomizationWindow {
         let is_in = |dialog: &PageDialog| match dialog {
             PageDialog::Options => option_field(key).is_some(),
             PageDialog::Import => key == IMPORT_INPUT_KEY,
+            PageDialog::OwnConnector => OwnConnectorField::from_key(key).is_some(),
             PageDialog::Rewrite(_) => key == BUILTIN_TEXT_KEY,
             PageDialog::DisableDefault | PageDialog::Defaults => false,
         };
@@ -279,6 +292,27 @@ impl CustomizationWindow {
         &self.import_input
     }
 
+    /// What was typed of a connector of the user's own.
+    pub const fn own_connector(&self) -> &OwnConnector {
+        &self.own_connector
+    }
+
+    /// What of it kept it from being added.
+    pub const fn own_refused(&self) -> Option<OwnConnectorRefusal<BaseUrlRejection>> {
+        self.own_refused
+    }
+
+    /// What stands in `field` of the form for one.
+    pub(crate) fn own_text(&self, field: OwnConnectorField) -> &str {
+        match field {
+            OwnConnectorField::Name => &self.own_connector.name,
+            OwnConnectorField::Command => &self.own_connector.command,
+            OwnConnectorField::Address => &self.own_connector.address,
+            OwnConnectorField::Settings => &self.own_connector.settings,
+            OwnConnectorField::Secrets => self.own_connector.secrets.expose_secret(),
+        }
+    }
+
     pub(crate) const fn foreign(&self) -> &ForeignImportSession {
         &self.foreign
     }
@@ -298,6 +332,11 @@ impl CustomizationWindow {
 
     fn is_checking(&self) -> bool {
         self.waiting.values().any(|awaited| *awaited == Awaited::Catalog)
+    }
+
+    /// Whether the connector that was typed is being added.
+    pub fn adds_own(&self) -> bool {
+        self.waiting.values().any(|awaited| *awaited == Awaited::OwnConnector)
     }
 
     /// Whether an install of the package `id` is on its way for the window.
@@ -977,6 +1016,23 @@ impl ExtensionsScope {
         }))
     }
 
+    /// Adds the connector `typed`, which became `package`, for all the projects of the user.
+    fn add_connector(&self, press: Press, dialog: Option<u64>, typed: OwnConnector, package: OwnPackage) -> Job<Self> {
+        let add = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.add_own(&package, clock.now_utc());
+        self.step(press, add, move |own, is_on, _| {
+            let name = typed.name.trim().to_owned();
+            if let Some(page) = own.window(press.window).filter(|page| page.own_connector == typed) {
+                page.own_connector = OwnConnector { is_remote: typed.is_remote, ..OwnConnector::default() };
+                page.close(dialog);
+            }
+            Step::Ends(Some(if is_on {
+                Said::done(Message::CustomizationAdded, name)
+            } else {
+                Said::new(ToastLook::Success, Message::CustomizationOwnOff)
+            }))
+        })
+    }
+
     /// Scans Claude Code and Codex locations off the UI thread and updates `window`'s import list.
     fn foreign_scan_job(
         &self,
@@ -1096,6 +1152,20 @@ impl Own<'_, ExtensionsScope> {
     pub(super) fn type_import(&mut self, window: WindowId, text: String) {
         if let Some(page) = self.window(window) {
             page.import_input = text;
+        }
+    }
+
+    /// `window` typed `text` into `field` of the form for a connector of the user's own.
+    pub(super) fn type_own_connector(&mut self, window: WindowId, field: OwnConnectorField, text: String) {
+        let Some(page) = self.window(window) else { return };
+        page.own_refused = None;
+        let typed = &mut page.own_connector;
+        match field {
+            OwnConnectorField::Name => typed.name = text,
+            OwnConnectorField::Command => typed.command = text,
+            OwnConnectorField::Address => typed.address = text,
+            OwnConnectorField::Settings => typed.settings = text,
+            OwnConnectorField::Secrets => typed.secrets = Redacted::new(text),
         }
     }
 
@@ -1887,6 +1957,7 @@ impl DesktopHost {
                 let typed = props;
                 props = feature_customization::ViewProps {
                     import_path: typed.import_path,
+                    own_connector: typed.own_connector,
                     search: typed.search,
                     builtin_text: typed.builtin_text,
                     ..drawn.clone()
@@ -1939,6 +2010,22 @@ impl DesktopHost {
                     core.own::<ExtensionsScope>().type_builtin(window, text);
                 } else if dialog == PageDialog::Import {
                     core.start_foreign_scan(window, false)?;
+                } else if dialog == PageDialog::OwnConnector {
+                    page.own_refused = None;
+                }
+            }
+            CustomizationAction::ChooseConnectorKind { is_remote } => {
+                (page.own_connector.is_remote, page.own_refused) = (is_remote, None);
+            }
+            CustomizationAction::AddConnector => {
+                let (dialog, typed) = (page.open_one(), page.own_connector.clone());
+                match typed.package(classify_base_url) {
+                    Ok(package) => {
+                        let press = core.press_in(window)?;
+                        let add = core.extensions.add_connector(press, dialog, typed, package);
+                        core.begin_press(press, Awaited::OwnConnector, add)?;
+                    }
+                    Err(refused) => page.own_refused = Some(refused),
                 }
             }
             CustomizationAction::RefreshForeign => {
@@ -2285,9 +2372,10 @@ mod tests {
         TextField, Toasts, menu_item_key, open_key,
     };
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_ui::list_item_key;
     use feature_customization::{
         ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, ForeignPhase, ForeignRowStatus,
-        IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
+        IMPORT_KEY, OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, option_input, option_switch,
     };
     use serde_json::{Value, json};
 
@@ -6896,6 +6984,132 @@ mod tests {
         choose(&mut rt, Message::CustomizationRemove);
         assert_eq!((error(&rt), imported(&desk), on()), (None, Vec::new(), Vec::new()));
         assert_eq!(read_raw(&sealed).unwrap(), RawReadOutcome::Missing);
+    }
+
+    /// The user types a connector of their own: what it is called, how it is started or where it is, its settings and its
+    /// keys (`addCustomMcp` of the released client). One press adds it. What is wrong is told at its field, what was typed
+    /// stays until it was added, and a key is sealed and goes to that connector alone.
+    #[test]
+    fn a_connector_the_user_types_is_added_by_one_press_and_given_its_keys() {
+        use OwnConnectorField::{Address, Command, Name, Secrets, Settings};
+        let desk = Desk::new("own-connector");
+        let mut rt = desk.start();
+        let open = |rt: &mut Runtime<WindowShell>| {
+            press(rt, "app/customize-connectors");
+            choose_in(rt, ADD_KEY, Message::CustomizationOwn);
+        };
+        let write = |rt: &mut Runtime<WindowShell>, texts: &[(OwnConnectorField, &str)]| {
+            texts.iter().for_each(|(field, text)| type_text(rt, field.key(), text));
+        };
+        let wipe = |rt: &mut Runtime<WindowShell>, field: OwnConnectorField| {
+            let back = KeyEvent { key: Key::Backspace, mods: Mods::NONE };
+            for _ in 0..own_connector(rt).unwrap()[field as usize].chars().count() {
+                assert!(host(rt).handle_key(rt.state.window(), &back, Some(field.key())));
+            }
+            settle(rt);
+        };
+        let refused = |rt: &Runtime<WindowShell>| props_of(rt).own_connector.refused;
+        let empty = || Some([const { String::new() }; 5]);
+        let own = || -> Vec<PackageKey> {
+            let ledger = PackagesDb::open_existing(&desk.compose().layout, Arc::new(PlatformWriteHardening)).unwrap();
+            let packages = ledger.map(|ledger| ledger.installed_packages().unwrap()).unwrap_or_default();
+            packages.into_iter().map(|package| package.key).filter(|key| key.id.as_str().starts_with("user:")).collect()
+        };
+        let on = || desk.launcher.on.lock().unwrap().clone();
+        let has = |name: &str, key: &str| (name.to_owned(), vec![key.to_owned()]);
+
+        // A program. A line that is no setting would be missing from the connector: it is told, and can be completed.
+        open(&mut rt);
+        write(&mut rt, &[(Name, "notes"), (Command, "npx -y @a/notes"), (Settings, "REGION=cn\nLIMIT")]);
+        press(&mut rt, OWN_CONNECTOR_ADD);
+        assert_eq!((refused(&rt), own()), (Some((Settings, Message::CustomizationOwnRefused)), Vec::new()));
+        write(&mut rt, &[(Settings, "=3"), (Secrets, "NOTES_TOKEN=FAKE-typed")]);
+        assert_eq!(refused(&rt), None);
+        // Whoever looks up the key elsewhere finds the form as it was.
+        press(&mut rt, "customization/own-cancel");
+        open(&mut rt);
+        let typed = ["notes", "npx -y @a/notes", "", "REGION=cn\nLIMIT=3", "NOTES_TOKEN=••••••••••"];
+        assert_eq!(own_connector(&rt), Some(typed.map(String::from)));
+        press(&mut rt, OWN_CONNECTOR_ADD);
+        assert_eq!((error(&rt), notice(&rt).as_deref()), (None, Some("已添加『notes』")));
+        let [notes] = &own()[..] else { panic!("one package") };
+        assert_eq!((state(&rt, notes), on()), (Some(PackageRuntimeState::Active), vec![has("notes", "FAKE-typed")]));
+        assert_eq!(own_connector(&rt), None, "the form is closed");
+        assert_no_plaintext_below(&desk.root, "FAKE-typed");
+        let entry = desk.published_package(notes).unwrap()["entries"][0]["entry"].take();
+        assert_eq!(entry["command"], json!([["npx"], ["-y"], ["@a/notes"]]));
+        assert_eq!((&entry["environment"]["REGION"], &entry["environment"]["LIMIT"]), (&json!(["cn"]), &json!(["3"])));
+
+        // A service, which is reached without a question from then on.
+        open(&mut rt);
+        assert_eq!(own_connector(&rt), empty(), "nothing is left of the one before");
+        press(&mut rt, &list_item_key(OWN_CONNECTOR_KIND, 1));
+        write(&mut rt, &[(Name, "docs"), (Address, "http://docs.example/mcp"), (Secrets, "X-Api-Key=FAKE-header")]);
+        press(&mut rt, OWN_CONNECTOR_ADD);
+        assert_eq!((refused(&rt), own().len()), (Some((Address, Message::CustomizationOwnAddressHttps)), 1));
+        wipe(&mut rt, Address);
+        write(&mut rt, &[(Address, "https://docs.example/mcp")]);
+        press(&mut rt, OWN_CONNECTOR_ADD);
+        assert_eq!((error(&rt), notice(&rt).as_deref()), (None, Some("已添加『docs』")));
+        assert_eq!(on(), [has("notes", "FAKE-typed"), has("docs", "FAKE-header")]);
+        assert_eq!(*desk.launcher.serves.lock().unwrap(), ["https://docs.example/mcp"]);
+
+        // Under the name of one that is off it takes its place, and stays off. Its key was for the other program.
+        host(&rt)
+            .core
+            .borrow_mut()
+            .extensions_inline(|host, clock| host.set_enabled(notes, false, clock.now_utc()))
+            .unwrap();
+        open(&mut rt);
+        press(&mut rt, &list_item_key(OWN_CONNECTOR_KIND, 0));
+        write(&mut rt, &[(Name, "notes"), (Command, "npx -y @b/notes")]);
+        press(&mut rt, OWN_CONNECTOR_ADD);
+        assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationOwnOff)));
+        assert_eq!((own().len(), state(&rt, notes)), (2, Some(PackageRuntimeState::Disabled)));
+        drop(rt);
+
+        let rt = desk.start();
+        let held = host(&rt).core.borrow().extensions.lock().package_credentials().held();
+        let held: Vec<_> = held.into_iter().map(|credential| credential.value.expose_secret().clone()).collect();
+        assert_eq!((held, state(&rt, notes)), (vec![String::from("FAKE-header")], Some(PackageRuntimeState::Disabled)));
+    }
+
+    /// A press on the form is not lost with what the user goes on to type, and one that fails leaves all of it there.
+    #[test]
+    fn what_is_typed_of_a_connector_goes_only_with_the_press_that_added_it() {
+        use OwnConnectorField::{Command, Name};
+        let desk = Desk::new("own-connector-kept");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        choose_in(&mut rt, ADD_KEY, Message::CustomizationOwn);
+        type_text(&mut rt, Name.key(), "notes");
+        type_text(&mut rt, Command.key(), "npx notes");
+        let release = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
+        press_only(&mut rt, OWN_CONNECTOR_ADD);
+        let add = |rt: &Runtime<WindowShell>| page(rt).component::<Button>(OWN_CONNECTOR_ADD).cloned();
+        assert!(!add(&rt).unwrap().is_usable(), "it is on its way");
+        assert!(host(&rt).handle_ime(rt.state.window(), &Ime::Commit(String::from("-2")), Some(Name.key())));
+        release.send(()).unwrap();
+        settle(&mut rt);
+        let typed = |name: &str| Some([name, "npx notes", "", "", ""].map(String::from));
+        assert_eq!((notice(&rt).as_deref(), own_connector(&rt)), (Some("已添加『notes』"), typed("notes-2")));
+
+        // The name is taken by one that was imported.
+        let servers = json!({ "mcpServers": { "notes-2": { "command": "npx" } } });
+        install_for(&rt, LedgerScope::Global, convert("/home/me/two.json", LocalFile::Servers(servers)).unwrap());
+        settle(&mut rt);
+        press(&mut rt, OWN_CONNECTOR_ADD);
+        assert_eq!(failure(&rt), Some(Message::CustomizationNameConflict.key()));
+        assert_eq!(own_connector(&rt), typed("notes-2"));
+        assert!(add(&rt).unwrap().is_usable(), "it can be pressed again");
+    }
+
+    /// What the form for a connector of the user's own shows, in the order of its fields; `None` while it is closed.
+    fn own_connector(rt: &Runtime<WindowShell>) -> Option<[String; 5]> {
+        let props = props_of(rt);
+        props.dialog.filter(|dialog| *dialog == PageDialog::OwnConnector)?;
+        let form = props.own_connector;
+        Some([form.name, form.command, form.address, form.settings, form.secrets])
     }
 
     /// The user entered a key for one server. A file that has another server under its name by now, at another address or

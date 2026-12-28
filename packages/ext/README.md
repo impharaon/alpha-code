@@ -21,6 +21,8 @@ alpha-code 的**后端隔离扩展**:零改 opencode 源码的 server plugin + �
 - `native/`:围栏插件的 C 源码,由 `scripts/build-fence-addon.ts --out <文件>` 编译。
 - `office-page/`:画出 Word、Excel、PowerPoint 原版式的预览页,由 `scripts/build-office-page.ts --out <目录>` 打包;与宿主的约定在 `wire.ts`。
 
+画公式与流程图的那一页在原生端的程序里,本包只由 `scripts/build-drawing-page.ts --out <目录>` 备好它要的 KaTeX 与 Mermaid。
+
 五处都是原生候选包的产品输入(`scripts/native-package/engine-runtime.ts`);旧端 `packages/ui-mac` 只是它们的使用者,这里的生产代码不得反过来引用旧端(`src/ext-imports.test.ts`)。
 
 ## 构建

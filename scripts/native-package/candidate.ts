@@ -47,6 +47,12 @@ export const ENGINE_FILES = {
   officePageScript: "office-page/app.js",
   officePageSlides: "office-page/pptx.worker.js",
   officePageSheets: "office-page/sheet.worker.js",
+  // The libraries that draw the formulas and diagrams of answers (`composition/production.rs`), which `build-drawing-page.ts` there makes ready.
+  drawingFormulas: "drawing-page/katex.js",
+  drawingFormulaStyle: "drawing-page/katex.css",
+  drawingDiagrams: "drawing-page/mermaid.js",
+  drawingComponents: "drawing-page/components.json",
+  drawingLicenses: "drawing-page/licenses.txt",
   /** Which migrations it runs on the chats: the host copies them before, and tells those of a newer application. */
   migrations: "migrations.json",
 } as const

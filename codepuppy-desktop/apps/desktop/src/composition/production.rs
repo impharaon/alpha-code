@@ -63,7 +63,7 @@ use super::{
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::application::system::SystemPorts;
-use crate::application::{PreviewViewsPort, UserFiles};
+use crate::application::{DrawingPagePort, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
 use crate::runtime::resource_registry::DataRootKey;
 use crate::runtime::{RuntimeDiagnostics, lock};
@@ -414,6 +414,8 @@ impl HostEnvironment {
         });
         let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone() };
         ports.web_surfaces.backend().report_to(Arc::new(news));
+        let draws = ports.web_surfaces.backend().draws_formulas();
+        let drawing_page = draws.then(|| Arc::clone(&ports.web_surfaces) as Arc<dyn DrawingPagePort>);
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
             clock: ports.clock,
@@ -451,6 +453,7 @@ impl HostEnvironment {
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
             preview_views: Some(Arc::new(previews)),
+            drawing_page,
             account_link: Some(ports.account_link),
             runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,
@@ -541,9 +544,19 @@ impl PreviewViewsPort for PaneViews {
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A
 /// package without it shows their text.
 fn office_page(executable: &Path) -> Option<PathBuf> {
-    let runtimes = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes));
-    let page = runtimes.join("engine").join("office-page");
+    let page = packaged_runtimes(executable)?.join("engine").join("office-page");
     page.join("host.html").is_file().then_some(page)
+}
+
+/// The libraries that draw the formulas and diagrams of answers, packaged like that. A package without them shows
+/// their source.
+fn drawing_libraries(executable: &Path) -> Option<PathBuf> {
+    let libraries = packaged_runtimes(executable)?.join("engine").join("drawing-page");
+    libraries.join("mermaid.js").is_file().then_some(libraries)
+}
+
+fn packaged_runtimes(executable: &Path) -> Option<PathBuf> {
+    Some(packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)))
 }
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
@@ -877,6 +890,9 @@ pub fn production_ports(
     web_views.watch_disk(move || watched.frame().note_blocking());
     if let Some(page) = own_executable().and_then(|own| office_page(&own)) {
         web_views.lay_out_with(page);
+    }
+    if let Some(libraries) = own_executable().and_then(|own| drawing_libraries(&own)) {
+        web_views.draw_with(libraries);
     }
     let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
     ProductionPorts {

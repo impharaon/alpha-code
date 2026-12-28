@@ -19,6 +19,7 @@ mod controls;
 mod data;
 mod dock;
 mod fields;
+mod formulas;
 mod markdown;
 mod markdown_file;
 mod overlays;

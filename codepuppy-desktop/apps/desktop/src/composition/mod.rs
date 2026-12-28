@@ -49,7 +49,7 @@ use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
 use crate::application::system::SystemPorts;
-use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
+use crate::application::{DesktopHost, DrawingPagePort, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
@@ -418,6 +418,7 @@ impl Composition {
             customization,
             preview_reader,
             preview_views,
+            drawing_page,
             account_link,
             runtimes,
             diagnostics,
@@ -464,6 +465,7 @@ impl Composition {
             packages_source,
             preview_reader,
             preview_views,
+            drawing_page,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(|| system_disk(&self.layout)),
@@ -646,6 +648,8 @@ pub struct HostEnvironment {
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     /// The native views of the preview panes; `None` opens none.
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Draws the formulas and diagrams of answers; `None` leaves their source.
+    pub drawing_page: Option<Arc<dyn DrawingPagePort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
     /// The large parts of the application that are fetched; `None` where nothing fetches them.
@@ -690,6 +694,7 @@ impl HostEnvironment {
             customization: None,
             preview_reader: None,
             preview_views: None,
+            drawing_page: None,
             account_link: None,
             runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
@@ -752,6 +757,7 @@ pub(crate) struct HostParts {
     /// Reads the bytes of an authorised workspace file; `None` leaves them to the authority's adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
+    pub drawing_page: Option<Arc<dyn DrawingPagePort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,

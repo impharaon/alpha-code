@@ -116,6 +116,8 @@ struct PreviewScope {
     reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
     views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Has the formulas and diagrams of answers drawn, here and in the chats; `None` leaves their source.
+    drawings: Option<Arc<DrawingDesk>>,
     /// Whether any pane had a native view when `views` was last brought up to date.
     had_views: bool,
 }
@@ -134,6 +136,7 @@ pub(super) struct WorkspaceStart {
     pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
     pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
+    pub(super) drawing_page: Option<Arc<dyn DrawingPagePort>>,
 }
 
 /// The window-local choices of the workspace page.
@@ -344,6 +347,7 @@ impl WorkspaceScope {
             authority,
             reader,
             views,
+            drawing_page,
         } = parts;
         let mut previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
         if let Some(views) = &views {
@@ -371,6 +375,7 @@ impl WorkspaceScope {
                 effects: Vec::new(),
                 reader,
                 views,
+                drawings: drawing_page.map(DrawingDesk::new),
                 had_views: false,
             },
             answers: answers::AnswerBlocks::default(),
@@ -412,6 +417,11 @@ impl WorkspaceScope {
     /// What shows web pages and applications in the previews.
     pub(super) const fn preview_views(&self) -> Option<&Arc<dyn PreviewViewsPort>> {
         self.previews.views.as_ref()
+    }
+
+    /// Who has the formulas and diagrams of answers drawn.
+    pub(super) const fn drawings(&self) -> Option<&Arc<DrawingDesk>> {
+        self.previews.drawings.as_ref()
     }
 
     /// What the preview pane of `window` shows.

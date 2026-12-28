@@ -27,11 +27,12 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_preview::{NativeTarget, NativeView, OfficeFormat, PageFormat, PageZoom, Snapshot};
+use codepuppy_preview::{Drawing, Drawn, NativeTarget, NativeView, OfficeFormat, PageFormat, PageZoom, Snapshot};
 
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
 
+mod drawing;
 mod mcp_app;
 #[cfg(not(target_os = "macos"))]
 #[path = "web_surface/no_views.rs"]
@@ -42,6 +43,7 @@ mod native;
 mod page;
 mod partitioned;
 
+pub use drawing::{DRAWING_LIBRARIES, DrawingFailure};
 pub use mcp_app::McpAppProxy;
 pub use page::{CapturedImage, PageEvents};
 pub use partitioned::{
@@ -179,6 +181,11 @@ pub const OFFICE_LAYOUT_CSP: &str = "default-src 'none'; script-src 'self'; styl
 pub const MEDIA_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; \
      media-src blob:; connect-src 'self'; frame-src 'none'; object-src 'none'; form-action 'none'; \
      base-uri 'none'; frame-ancestors 'none'";
+/// CSP of the page that draws formulas and diagrams of an answer. Its scripts are the application's own, a diagram
+/// brings the rules for its colours, and nothing is loaded that is not in the page.
+pub const DRAWING_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     font-src data:; connect-src 'none'; img-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; \
+     form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 /// MCP App messages the shell may forward before the host returns a credit.
 pub const MCP_APP_CREDIT_WINDOW: u16 = 1;
 /// Largest offscreen capture edge in CSS pixels.
@@ -187,6 +194,9 @@ pub const MAX_CAPTURE_EDGE: u32 = 4096;
 pub const CAPTURE_SCALE_PERCENT: std::ops::RangeInclusive<u16> = 50..=400;
 /// Longest offscreen capture timeout.
 pub const MAX_CAPTURE_TIMEOUT_MS: u32 = 60_000;
+/// The view of the page that draws, before it has the size of what it drew.
+const DRAWING_VIEW: OffscreenCaptureSpec =
+    OffscreenCaptureSpec { css_width: 1200, css_height: 800, device_scale_factor_percent: 200, timeout_ms: 10_000 };
 
 /// What the name of every wallet partition begins with, those of earlier builds included.
 const WALLET: &str = "wallet-";
@@ -399,10 +409,11 @@ pub struct SurfacePolicy {
 }
 
 impl SurfacePolicy {
-    /// Whether its page is one of the application's own, which lay out an Office document or play a recording.
-    /// No other page of a document runs a script.
+    /// Whether its page is one of the application's own, which lay out an Office document, play a recording or
+    /// draw a formula. No other page of a document runs a script.
     pub fn lays_out(&self) -> bool {
-        self.document_csp.as_deref().is_some_and(|csp| [OFFICE_LAYOUT_CSP, MEDIA_PAGE_CSP].contains(&csp))
+        let own = [OFFICE_LAYOUT_CSP, MEDIA_PAGE_CSP, DRAWING_PAGE_CSP];
+        self.document_csp.as_deref().is_some_and(|csp| own.contains(&csp))
     }
 
     /// Whether a top-level navigation to `url` stays inside this surface's scope.
@@ -463,6 +474,8 @@ pub enum SurfaceSpec {
     /// The preview sandbox with the page of the application that plays a recording or shows a picture.
     MediaPage,
     OffscreenHtmlCapture(OffscreenCaptureSpec),
+    /// A capture of the page of the application that draws the formulas and diagrams of answers.
+    DrawingPage,
 }
 
 impl SurfaceSpec {
@@ -480,6 +493,7 @@ impl SurfaceSpec {
         match self {
             Self::OfficeLayout => OFFICE_LAYOUT_CSP,
             Self::MediaPage => MEDIA_PAGE_CSP,
+            Self::DrawingPage => DRAWING_PAGE_CSP,
             _ => HTML_PREVIEW_CSP,
         }
     }
@@ -489,7 +503,7 @@ impl SurfaceSpec {
             Self::WalletSession => WebSurfaceProfile::WalletSession,
             Self::McpAppSandbox(_) => WebSurfaceProfile::McpAppSandbox,
             Self::HtmlPreviewSandbox | Self::OfficeLayout | Self::MediaPage => WebSurfaceProfile::HtmlPreviewSandbox,
-            Self::OffscreenHtmlCapture(_) => WebSurfaceProfile::OffscreenHtmlCapture,
+            Self::OffscreenHtmlCapture(_) | Self::DrawingPage => WebSurfaceProfile::OffscreenHtmlCapture,
         }
     }
 }
@@ -632,13 +646,17 @@ pub fn policy_for(
             on_screen: true,
             capture: None,
         }),
-        SurfaceSpec::OffscreenHtmlCapture(capture) => {
+        SurfaceSpec::OffscreenHtmlCapture(_) | SurfaceSpec::DrawingPage => {
+            let (name, capture) = match spec {
+                SurfaceSpec::OffscreenHtmlCapture(capture) => ("offscreen-capture", capture),
+                _ => ("drawing-page", &DRAWING_VIEW),
+            };
             capture.validate()?;
             Ok(SurfacePolicy {
                 profile,
-                partition: isolated("offscreen-capture"),
+                partition: isolated(name),
                 network: NetworkAccess::None,
-                document_csp: Some(String::from(HTML_PREVIEW_CSP)),
+                document_csp: Some(String::from(spec.preview_csp())),
                 frame: None,
                 frame_csp: None,
                 navigation: preview_scope,
@@ -710,6 +728,11 @@ pub trait NativeWebViewBackend: Send + Sync {
     fn tell_app(&self, _handle: WebSurfaceHandle, _message: Option<&str>, _credit: bool) {}
     /// Shows the document of the preview `handle` at `zoom`, now or once it is loaded.
     fn zoom(&self, _handle: WebSurfaceHandle, _zoom: PageZoom) {}
+    /// Has the [`SurfaceSpec::DrawingPage`] in `handle` draw `drawing`, and waits for it no longer than
+    /// `within`. A backend that draws nothing has no such page.
+    fn draw(&self, _: WebSurfaceHandle, _: &Drawing, _within: Duration) -> Result<Drawn, DrawingFailure> {
+        Err(DrawingFailure::NoPage)
+    }
     /// Keeps `cookie` in the persistent partition of the open surface `handle`, instead of the one that is
     /// there. A backend that has no place for it refuses it.
     fn store_cookie(&self, _handle: WebSurfaceHandle, _cookie: &SessionCookie) -> Result<(), BackendFailure> {
@@ -915,6 +938,20 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         };
         state.enter(handle, policy, view);
         Ok(handle)
+    }
+
+    /// Opens the page that draws formulas and diagrams, for the account that is there now: it closes with it.
+    /// Waits for the disk and for the page, so never from a frame.
+    pub fn open_drawing_page(&self) -> Result<WebSurfaceHandle, WebSurfaceError> {
+        let epoch = self.lock().epoch;
+        let handle = self.open_surface(&SurfaceSpec::DrawingPage, epoch)?;
+        self.navigate(handle, &drawing_page_url()).inspect_err(|_| drop(self.close(handle)))?;
+        Ok(handle)
+    }
+
+    /// Has the page of [`Self::open_drawing_page`] draw `drawing`, and waits for it no longer than `within`.
+    pub fn draw(&self, handle: WebSurfaceHandle, drawing: &Drawing, within: Duration) -> Result<Drawn, DrawingFailure> {
+        self.backend.draw(handle, drawing, within)
     }
 
     /// Opens the wallet at `url` with the `session` its website answered with for the account of `epoch`,
@@ -1272,6 +1309,11 @@ pub fn preview_page_url(digest: &Sha256Digest, format: Option<PageFormat>) -> St
             format!("{root}/{MEDIA_PAGE}/page.html?kind={}&document={digest}", media.name())
         }
     }
+}
+
+/// The page that draws formulas and diagrams.
+fn drawing_page_url() -> String {
+    partitioned::page_file_url(drawing::DRAWING_PAGE, drawing::DRAWING_PAGE_FILE)
 }
 
 /// The document `url` asks for and what it is, for the backend that answers the scheme: it serves exactly

@@ -10,6 +10,7 @@ use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, col, el, memo, row
 
 use super::code::code_block;
 use super::draw::{Draw, Picture, copied_words};
+use super::drawings::{block_key, watched};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, NodeKey, Part};
 use crate::Role;
@@ -20,6 +21,7 @@ mod blocks;
 mod chart;
 mod data;
 mod file;
+mod formula;
 mod frame;
 mod json;
 mod measures;
@@ -32,6 +34,7 @@ pub use file::MarkdownFile;
 use blocks::Page;
 use chart::Chart;
 use data::Data;
+pub(crate) use formula::LINE_END;
 use measures::{ANSWER, FILE, QUIET};
 use parse::{Block, blocks, each_words};
 use pictures::{Known, Pictures, addresses};
@@ -43,6 +46,10 @@ const LONGEST: usize = 60_000;
 /// The widest an answer gets, and a file: longer lines are hard to read.
 const WIDEST: f32 = 760.0;
 const WIDEST_FILE: f32 = 656.0;
+
+/// The letters of the released client (`codepuppy-ui/base.css`): digits of one width, straight sixes and
+/// nines, and the slanted comma of PingFang.
+const LETTERS: &str = "'tnum' 1, 'ss01' 1, 'cv01' 1";
 
 /// The cursor after a text that is being written: there for half of the time.
 const BLINK: &[Beat] = &[
@@ -59,7 +66,9 @@ const BLINK: &[Beat] = &[
 ///
 /// A block of code in the language `datatable` is a table written as data, and drawn as a
 /// [`DataTable`](super::DataTable) once all of it is there. One in the language `chart` is drawn as bars, lines,
-/// areas or a ring, in a frame that makes it larger and smaller.
+/// areas or a ring, in a frame that makes it larger and smaller. A formula between dollars or in the language
+/// `math` is drawn by whoever does that for the window ([`Drawings`](super::drawings::Drawings)), once somebody is
+/// about to see it; its source stands there until then.
 ///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
 /// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file. [`markdown_pictures`]
@@ -200,6 +209,10 @@ fn is_table(language: &str) -> bool {
     language.eq_ignore_ascii_case("datatable")
 }
 
+fn is_formula(language: &str) -> bool {
+    language.eq_ignore_ascii_case("math")
+}
+
 /// The number that stands for the table in the block `index`, sorted by a column, from the last to the first or
 /// not.
 fn table_number(index: usize, sorted: Option<(usize, bool)>) -> usize {
@@ -223,7 +236,7 @@ fn shown(text: &str) -> &str {
 /// What the look of a text depends on besides the text.
 fn look(draw: &Draw<'_>) -> impl Hash + use<> {
     let scale = &draw.theme.typography;
-    (draw.theme.mode, scale.body_font_size, scale.sans, scale.mono, draw.catalog.locale())
+    (draw.theme.mode, scale.body_font_size, scale.sans, scale.mono, draw.catalog.locale(), draw.memory.density())
 }
 
 /// How many blocks this thread made of texts.
@@ -288,12 +301,13 @@ impl Markdown {
         let page = Page::new(draw, (key, list, first), measures, press, pictures);
         let seen = self.seen();
         let mut last: Option<f32> = None;
+        let text_key = key;
         let drawn = blocks.iter().enumerate().map(|(index, block)| {
             let (above, under) = page.room(block, 0);
             // Whatever the first block of a file asks for, the page has its own edge.
             let top = if is_file { 0.0 } else { above };
             let gap = last.replace(under).map_or(top, |last| last.max(above));
-            let key = format!("{key}:block{index}");
+            let key = block_key(text_key, index);
             // What is still being written cannot be drawn yet.
             let is_whole = !(is_growing && block.is_open());
             let figure = block.figure().filter(|_| !is_file && is_whole);
@@ -305,7 +319,7 @@ impl Markdown {
                 look(draw),
                 draw.memory.digest_in(&key),
             );
-            memo(key.clone(), version, || {
+            let made = || {
                 if let Block::Callout { source, note, .. } = block
                     && is_whole
                 {
@@ -320,10 +334,16 @@ impl Markdown {
                     page.data(&key, source, open, |sorted| sent(self.export, table_number(index, sorted)))
                 } else if is_chart(language) {
                     page.chart(&key, source, open, sent(self.export, index))
+                } else if is_formula(language) {
+                    page.formula_block(&key, source, language)
                 } else {
                     code_block(draw, &key, source, language, open.map(|open| draw.press(open)))
                 };
                 drawn.mt(gap)
+            };
+            memo(key.clone(), version, || {
+                let drawn = made();
+                watched(&draw.memory, text_key, index, page.asked.take(), drawn)
             })
         });
         let whole = col().w_full().max_w(if is_file { WIDEST_FILE } else { WIDEST }).role(Role::Group.aria());

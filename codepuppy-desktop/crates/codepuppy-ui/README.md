@@ -189,7 +189,9 @@ assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
 - `.opens(FIGURES)` gives the blocks `mermaid`, `chart` and `datatable` a button that opens them by themselves. A press arrives as `UiIntent::Choose { listbox: FIGURES, index }`, and `markdown_block(text, index)` tells the language and the text of the block. One that is still being written has none.
 - `Markdown::of_file(key, file)` sets a file as a page to read, 656 points wide, with its notes (`> [!TIP]`), the language over its code, and its HTML as it is written; a picture is a link to its file. `MarkdownFile::read(text)` takes the longer the more there is to read and belongs on another thread; `file.link(number)` tells an address.
 - A block of code in the language `datatable` is a table written as data, in the form of the released client (`packages/ui-mac/src/shared/rich-block-manifest.ts`). It is a `DataTable` as soon as its end is there. One with a mistake stays as it was written, and under it stands what is wrong.
-- `.export(TABLES)` gives each of these tables a button that saves it. A press arrives as `UiIntent::Choose { listbox: TABLES, index }`, and `markdown_table(text, index)` is the content of the file, its rows as they are sorted on the screen. The released client asks where to save it and proposes `数据表.csv` (`Message::AnswerTable`). Without `.export(..)` there is no button.
+- One in the language `chart` is drawn as bars, lines, areas or a ring, and one in the language `callout` as a note. A chart stands in a frame with its title, which makes it larger and smaller, copies its source and opens it by itself.
+- A formula (`$..$`, `$$..$$`, a block in the language `math`) is drawn by whoever does that for the window: `NativeSlots::draw_with(drawings)`, a `components::drawings::Drawings`. The text says which it shows and how near they are to being seen, and only those are drawn. Until one is there, and in a window nobody draws for, its source stands in its place. The source is also what is copied and read out. One with a mistake stays as it was written, with what is wrong.
+- `.export(TABLES)` gives each table and each chart a button that saves its numbers. A press arrives as `UiIntent::Choose { listbox: TABLES, index }`, and `markdown_table(text, index)` is the name and the content of the file, the rows of a table as they are sorted on the screen. The released client asks where to save it and proposes the title of the chart, or `数据表.csv` (`Message::AnswerTable`). Without `.export(..)` there is no button.
 - Pictures are loaded by the page, as soon as they are written and without asking, as the released client does: `markdown_pictures(text)` tells their addresses, each once. `https:` is loaded from the web, and every step of a redirect has to be `https:` too; `data:` is the picture itself. `.pictures(SAVED, known)` hands over what came: `(address, Some(Picture))`, or `(address, None)` for one that cannot be shown. Nothing stands in the place of one that is on its way. One that cannot be shown is a mark and its words, and so is one with any other address (`http:`, the path of a file), which is never loaded.
 - A picture stands in its line, a point for each pixel or as large as `<img width height>` says. In a link it is pressed as the link. A right click copies it, or saves its file: that arrives as `UiIntent::Choose { listbox: SAVED, index }`, and `markdown_pictures(text)[index]` is the address. The released client asks where to save it and proposes the name of the file.
 
@@ -310,14 +312,14 @@ No window opens. Build it anew after `cargo test`, which leaves one without the 
 
 | In the design system | State |
 | --- | --- |
-| Of an answer: drawn formulas, diagrams, charts, callouts, places in a recording | Missing. A formula and a block of `mermaid`, `chart` or `callout` is shown as it was written. |
+| Of an answer: diagrams, places in a recording | Missing. A block of `mermaid` is shown as it was written. |
 | Of pictures: moving ones, dragging one out of the window, and those of a Markdown file | Missing. A `Picture` is one frame. In a file the words of a picture are a link to it. |
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
 | `ToolCallCard`, `TerminalView`, `ProvenanceBadge` | Missing. A chat of the released client says it in `TurnStep`s. |
 | `AppShell`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
 | `MediaPlayer` | Missing. The preview of sound and film uses it. |
-| `Chart`: lines and side by side bars, `DiagramFrame` | Missing. Rich blocks of the chat use them. |
+| `Chart`: lines and side by side bars, `DiagramFrame` | Parts of `Markdown`: only an answer has them. |
 | `SchemaForm` | `Form` and the fields draw it. Reading a schema and checking what was typed belongs to the feature that asks. |
 | `Combobox`, `HoverCard`, `DropZone`, `DiffViewer`, `Timestamp` | Missing. No page of the released client uses them; what a turn changed is `Node::Diff`. |
 | `DataTable`: rows that unfold | Missing. No page unfolds rows. |

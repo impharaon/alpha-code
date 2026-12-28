@@ -23,6 +23,7 @@
 mod answer;
 mod content;
 mod convert;
+mod drawing;
 mod image;
 mod integrity;
 mod office;
@@ -38,6 +39,7 @@ pub use content::{
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
+pub use drawing::{Drawing, DrawingKind, DrawingShelf, DrawingState, Drawn, Sight};
 pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,

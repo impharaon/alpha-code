@@ -82,13 +82,18 @@ const token = /^[A-Za-z0-9.+-]+$/
 const spdx = (text: string): License[] => [token.test(text) ? { license: { id: text } } : { expression: text }]
 const inWords = (name: string, url?: string): License => ({ license: { name, ...(url ? { url } : {}) } })
 
+const npmComponent = ({ name, version, license }: { name: string; version: string; license?: string }): Component => {
+  const purl = `pkg:npm/${name.replace(/^@/, "%40")}@${version}`
+  return { type: "library", "bom-ref": purl, name, version, purl, licenses: license ? spdx(license) : [] }
+}
+
 /** A package of npm out of its `package.json`. */
 function npmPackage(file: BundleFile): Component | undefined {
   const { name, version, license, licenses } = JSON.parse(file.bytes.toString("utf8")) as { name?: string; version?: string; license?: string; licenses?: { type: string }[] }
   // Also a folder of a package may have such a file, which says how its modules are read and names nothing.
   if (!name || !version) return
-  const purl = `pkg:npm/${name.replace(/^@/, "%40")}@${version}`
-  return { type: "library", "bom-ref": purl, name, version, purl, licenses: license ? spdx(license) : (licenses ?? []).map(({ type }) => inWords(type)) }
+  const component = npmComponent({ name, version, license })
+  return license ? component : { ...component, licenses: (licenses ?? []).map(({ type }) => inWords(type)) }
 }
 
 /** A package of Python out of the `METADATA` it was installed with. */
@@ -109,8 +114,9 @@ const DRIVER = "packages/ext/scripts/build-cua-runtime.ts"
 const SEARCH = "packages/core/src/ripgrep/release.ts"
 
 /**
- * What the services are made of, with the licence of each. The packages in them say it themselves, in the `files` of the engine. The
- * programs do not: their versions and digests are those of the pins in the sources, which `read` reads as they were for this candidate.
+ * What the services and the page that draws are made of, with the licence of each. The packages in them say it themselves, in the `files`
+ * of the engine, or in the list that was made when they became one file. The programs do not: their versions and digests are those of the
+ * pins in the sources, which `read` reads as they were for this candidate.
  */
 export function serviceComponents(files: readonly BundleFile[], read: (path: string) => string): Component[] {
   const [launchers, python, fonts] = [LAUNCHERS, PYTHON, FONTS].map((path) => JSON.parse(read(path))) as [any, any, any]
@@ -136,5 +142,7 @@ export function serviceComponents(files: readonly BundleFile[], read: (path: str
     if (/(^|\/)node_modules\/(.*\/)?package\.json$/.test(file.path)) return npmPackage(file) ?? []
     return /\.dist-info\/METADATA$/.test(file.path) ? pythonPackage(file) : []
   })
-  return [...new Map([...programs, ...video, ...packages].map((component) => [component["bom-ref"], component])).values()]
+  const drawn = files.find((file) => file.path === ENGINE_FILES.drawingComponents)
+  const libraries = drawn ? (JSON.parse(drawn.bytes.toString("utf8")) as { name: string; version: string; license: string }[]).map(npmComponent) : []
+  return [...new Map([...programs, ...video, ...packages, ...libraries].map((component) => [component["bom-ref"], component])).values()]
 }

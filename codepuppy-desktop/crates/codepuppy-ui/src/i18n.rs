@@ -3370,6 +3370,17 @@ messages! {
         en: "“{name}” is no kind of note: use info / success / warning / error"
     }
     AnswerNoteEmpty = "answer.note.empty" { zh: "提示内容为空", en: "The note is empty" }
+    AnswerFormulaBroken = "answer.formula.broken" { zh: "公式无法显示", en: "The formula cannot be shown" }
+    AnswerFormulaEmpty = "answer.formula.empty" { zh: "公式为空", en: "The formula is empty" }
+    AnswerFormulaClosed = "answer.formula.closed" {
+        zh: "公式里的右花括号多于左花括号",
+        en: "The formula closes a brace it did not open"
+    }
+    AnswerFormulaOpen = "answer.formula.open" {
+        zh: "公式里的花括号没有配平",
+        en: "The formula leaves a brace open"
+    }
+    AnswerFormulaWrong = "answer.formula.wrong" { zh: "公式无法排版:{name}", en: "The formula cannot be set: {name}" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }

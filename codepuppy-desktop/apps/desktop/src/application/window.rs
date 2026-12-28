@@ -157,6 +157,7 @@ impl DesktopHost {
         core.preview(codepuppy_preview::Command::WorkspaceChanged { window, workspace }).ok();
         core.preview(codepuppy_preview::Command::SetMode { window, mode: SurfaceMode::Chat, focus: None }).ok();
         core.switch_surface(window, surface);
+        drop(core);
         WindowShell::new(self.clone(), window)
     }
 
@@ -172,6 +173,9 @@ impl DesktopHost {
         core.give_up_unconfirmed(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
+        if let Some(drawings) = core.workspace.drawings() {
+            drawings.close(window);
+        }
         core.leave_workspaces(window);
         core.conversation.discard_drafts(window);
         core.kernel.redraw();

@@ -1,0 +1,24 @@
+/* What lies outside of the view is cut, and never scrolled to. */
+html {
+  overflow: hidden;
+  background: transparent;
+}
+/* A diagram that fills its page, as one of a plan does, is laid out for this width. */
+body {
+  margin: 0;
+  width: 1200px;
+}
+#place {
+  position: absolute;
+  width: max-content;
+}
+/* The measures of a formula in the released client (`timeline.css`, `components.css`). */
+#place.line .katex {
+  font-size: 1.05em;
+}
+#place.apart .katex-display {
+  margin: 0;
+}
+#place svg {
+  display: block;
+}

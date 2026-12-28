@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{OfficeFormat, PageFormat, PageZoom};
+use codepuppy_preview::{Drawing, Drawn, OfficeFormat, PageFormat, PageZoom, Picture};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rune_objc::cf::NSString;
 use rune_objc::foundation::NSData;
@@ -37,13 +37,14 @@ use rune_objc::{
     msg_send, register_once, sel,
 };
 
+use super::drawing::{laid, request};
 use super::page::{
     Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge,
 };
 use super::partitioned::app_origin_of;
 use super::{
-    CaptureFrame, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie, SurfacePlacement, SurfacePolicy,
-    WebSurfaceHandle,
+    CaptureFrame, DRAWING_PAGE_CSP, DrawingFailure, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie,
+    SurfacePlacement, SurfacePolicy, WebSurfaceHandle,
 };
 use crate::crypto::decode_hex;
 use crate::proxy::PROXY_USER;
@@ -124,6 +125,11 @@ impl View {
     /// Whether it is to show a document that is laid out here.
     fn has_document(&self) -> bool {
         self.page.as_ref().is_some_and(|page| page.format.is_some())
+    }
+
+    /// Whether it is the one that draws formulas and diagrams.
+    fn is_drawing(&self) -> bool {
+        is_drawing(&self.policy)
     }
 }
 
@@ -235,6 +241,13 @@ pub(super) fn lays_out() -> bool {
     draws(WebSurfaceProfile::HtmlPreviewSandbox) && has(c"WKPreferences", sel!(_setPeerConnectionEnabled:))
 }
 
+/// Whether pictures of a page can be had with nothing behind what is drawn in it.
+pub(super) fn draws_formulas() -> bool {
+    lays_out()
+        && has(c"WKWebView", sel!(_setDrawsBackground:))
+        && has(c"WKSnapshotConfiguration", sel!(_setUsesTransparentBackground:))
+}
+
 /// Whether this process is an application that runs its events: in any other nothing carries out an order,
 /// and nothing was ever drawn. The main thread says so; no other one asks the application.
 static APPLICATION: AtomicU8 = AtomicU8::new(NONE);
@@ -254,6 +267,11 @@ pub(super) fn application_draws() -> bool {
         APPLICATION.store(RUNS, Ordering::Release);
     }
     runs
+}
+
+/// Whether somebody carries out the orders.
+pub(super) fn runs() -> bool {
+    APPLICATION.load(Ordering::Acquire) == RUNS
 }
 
 pub(super) fn application_ends() {
@@ -319,6 +337,7 @@ fn execute(order: Order) {
             open(handle, |open| open.zoom = zoom);
             size(handle);
         }
+        Order::Draw { handle, drawing, done } => draw(handle, drawing, done),
         Order::Tell { handle, message, credit } => tell(handle, message.as_deref(), credit),
         Order::Destroy { handle } => destroy(handle),
         Order::Remove { store, done } => remove(store, done),
@@ -671,6 +690,9 @@ fn create(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<(Object, Ob
         let view: Object = Retained::from_retained(view)?;
         let (): () = msg_send![view.as_ptr(), setNavigationDelegate: delegate.as_ptr()];
         let (): () = msg_send![view.as_ptr(), setUIDelegate: delegate.as_ptr()];
+        if is_drawing(policy) {
+            let (): () = msg_send![view.as_ptr(), _setDrawsBackground: NO];
+        }
         // A preview of a link would load a page nobody decided about.
         let (): () = msg_send![view.as_ptr(), setAllowsLinkPreview: NO];
         if policy.profile == wallet {
@@ -733,7 +755,7 @@ fn visit(handle: WebSurfaceHandle, page: &Rc<Page>) {
     let Some(view) = open(handle, still).flatten() else { return };
     let navigation = go(&view, &page.url);
     if navigation.is_none() {
-        page.capture.take();
+        drop((page.capture.take(), page.loaded.take()));
         not_shown(handle);
     }
     open(handle, |open| open.navigation = navigation);
@@ -934,6 +956,41 @@ fn ask_page(view: &Object, body: &str, given: Option<(&str, &str)>, answered: im
         msg_send![view.as_ptr(), callAsyncJavaScript: body.as_objc_ptr(), arguments: arguments, inFrame: NIL,
             inContentWorld: world, completionHandler: done.as_ptr()]
     }
+}
+
+fn is_drawing(policy: &SurfacePolicy) -> bool {
+    policy.document_csp.as_deref() == Some(DRAWING_PAGE_CSP)
+}
+
+/// Has the page in `handle` draw `drawing`, makes the view as large as that is, and tells `done` what it shows.
+fn draw(handle: WebSurfaceHandle, drawing: Drawing, done: mpsc::Sender<Result<Drawn, DrawingFailure>>) {
+    // One whose process ended has no page any more.
+    let Some(view) = open(handle, |open| open.page.is_some().then(|| open.view.clone())).flatten() else {
+        done.send(Err(DrawingFailure::NoPage)).ok();
+        return;
+    };
+    let asked = request(&drawing);
+    let body = "return String(await globalThis.draw?.(JSON.parse(request)))";
+    ask_page(&view, body, Some(("request", &asked)), move |said| {
+        let laid = match laid(&drawing, &said) {
+            Ok(laid) => laid,
+            Err(failure) => return drop(done.send(Err(failure))),
+        };
+        // This block has no view of its own: a page that hangs never answers, and would stay for it.
+        let Some(view) = open(handle, |open| open.view.clone()) else {
+            return drop(done.send(Err(DrawingFailure::NoPage)));
+        };
+        let [width, height] = laid.view().map(f64::from);
+        // SAFETY: a view of this application takes any size.
+        unsafe {
+            let (): () = msg_send![view.as_ptr(), setFrameSize: NSSize::new(width, height)];
+        }
+        let done = done.clone();
+        capture_page(&view, laid.pixels, true, move |image| {
+            let picture = image.map(|CapturedImage { width, height, rgba }| Picture { width, height, rgba });
+            done.send(picture.map(|picture| laid.drawn(picture)).ok_or(DrawingFailure::Lost)).ok();
+        });
+    });
 }
 
 /// Asks the page that lays out Office documents what became of the one it was given. The page is loaded
@@ -1188,13 +1245,23 @@ extern "C-unwind" fn received(_: *mut AnyObject, _: Sel, _: *mut AnyObject, mess
 
 /// What waits for the pixels of the page, if `navigation` is the one that loads it.
 fn capture_of(open: &View, navigation: *mut AnyObject) -> Option<(CaptureFrame, mpsc::Sender<CapturedImage>)> {
+    page_of(open, navigation).and_then(|page| page.capture.take())
+}
+
+/// The page that `navigation` loads, if that is the one the view is to show.
+fn page_of(open: &View, navigation: *mut AnyObject) -> Option<&Rc<Page>> {
     let own = open.navigation.as_ref().filter(|own| own.as_ptr() == navigation);
-    own.and(open.page.as_ref()).and_then(|page| page.capture.take())
+    own.and(open.page.as_ref())
 }
 
 extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, navigation: *mut AnyObject) {
     let Some(handle) = handle_of(view) else { return };
-    let loaded = open(handle, |open| (open.view.clone(), open.events.clone(), capture_of(open, navigation)));
+    let loaded = open(handle, |open| {
+        if let Some(waits) = page_of(open, navigation).and_then(|page| page.loaded.take()) {
+            waits.send(()).ok();
+        }
+        (open.view.clone(), open.events.clone(), capture_of(open, navigation))
+    });
     let Some((view, events, capture)) = loaded else { return };
     match open(handle, |open| open.page.as_ref().and_then(|page| page.format)).flatten() {
         Some(PageFormat::Office(OfficeFormat::Pdf)) => return laid_out(handle),
@@ -1217,7 +1284,11 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, n
         events.loaded(handle);
     }
     if let Some((frame, taken)) = capture {
-        capture_page(&view, frame, taken);
+        capture_page(&view, [frame.pixel_width, frame.pixel_height], false, move |pixels| {
+            if let Some(pixels) = pixels {
+                taken.send(pixels).ok();
+            }
+        });
     }
 }
 
@@ -1250,7 +1321,7 @@ extern "C-unwind" fn failed(
     let Some(handle) = handle_of(view) else { return };
     let is_given_up = is_given_up(error);
     let is_missed = open(handle, |open| {
-        drop(capture_of(open, navigation));
+        drop((capture_of(open, navigation), page_of(open, navigation).and_then(|page| page.loaded.take())));
         let is_own = open.navigation.as_ref().is_some_and(|own| own.as_ptr() == navigation);
         // Whatever kept a document from being shown here, somebody else has to show it.
         if open.has_document() { is_own } else { !is_given_up }
@@ -1276,6 +1347,10 @@ extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObje
     let now = Instant::now();
     let Some(handle) = handle_of(view) else { return };
     let again = open(handle, |open| {
+        // Whoever has it draw finds it empty and opens another one.
+        if open.is_drawing() {
+            open.page = None;
+        }
         let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
         open.revived = Some(now);
         open.page.clone().filter(|_| due)
@@ -1288,22 +1363,29 @@ extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObje
 
 // ── pixels ───────────────────────────────────────────────────────────────────────────────────
 
-/// Hands `taken` the page as `frame` wants it, laid out in CSS pixels and drawn at the size it asks for.
-fn capture_page(view: &Object, frame: CaptureFrame, taken: mpsc::Sender<CapturedImage>) -> Option<()> {
+/// Hands `taken` all that `view` shows, in a picture of `width` by `height` pixels, or nothing if there is none.
+/// `is_clear` leaves out what is behind the page, for a view that draws none.
+fn capture_page(
+    view: &Object,
+    [width, height]: [u32; 2],
+    is_clear: bool,
+    taken: impl Fn(Option<CapturedImage>) + 'static,
+) -> Option<()> {
     let configuration = new(c"WKSnapshotConfiguration")?;
     let drawn =
         RcBlock::<dyn Fn(*mut AnyObject, *mut AnyObject)>::new(move |image: *mut AnyObject, _error: *mut AnyObject| {
-            if let Some(pixels) = pixels(image, frame.pixel_width, frame.pixel_height) {
-                taken.send(pixels).ok();
-            }
+            taken(pixels(image, width, height, is_clear));
         });
     // SAFETY: a screen's scale is a number above zero, null answers zero, and the block is kept until it
     // was called.
     unsafe {
         let screen: *mut AnyObject = msg_send![class(c"NSScreen")?, mainScreen];
         let scale: f64 = msg_send![screen, backingScaleFactor];
+        if is_clear {
+            let (): () = msg_send![configuration.as_ptr(), _setUsesTransparentBackground: YES];
+        }
         // The width is given in points of the screen.
-        let width = f64::from(frame.pixel_width) / if scale > 0.0 { scale } else { 1.0 };
+        let width = f64::from(width) / if scale > 0.0 { scale } else { 1.0 };
         let width: *mut AnyObject = msg_send![class(c"NSNumber")?, numberWithDouble: width];
         let (): () = msg_send![configuration.as_ptr(), setSnapshotWidth: width];
         let (): () = msg_send![view.as_ptr(), takeSnapshotWithConfiguration: configuration.as_ptr(),
@@ -1312,8 +1394,9 @@ fn capture_page(view: &Object, frame: CaptureFrame, taken: mpsc::Sender<Captured
     Some(())
 }
 
-/// The `NSImage` at `image` as exactly `width` by `height` pixels in sRGB, the colours CSS names.
-fn pixels(image: *mut AnyObject, width: u32, height: u32) -> Option<CapturedImage> {
+/// The `NSImage` at `image` as exactly `width` by `height` pixels in sRGB, the colours CSS names. Where something
+/// `is_clear` a pixel has the colour of what is drawn there and how much of it there is.
+fn pixels(image: *mut AnyObject, width: u32, height: u32, is_clear: bool) -> Option<CapturedImage> {
     if image.is_null() {
         return None;
     }
@@ -1336,6 +1419,17 @@ fn pixels(image: *mut AnyObject, width: u32, height: u32) -> Option<CapturedImag
         }
         CGContextDrawImage(context, whole, bitmap);
         CGContextRelease(context);
+    }
+    if is_clear {
+        // The system has the colours of what shines through darker by just that.
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(pixel[3]);
+            if (1..255).contains(&alpha) {
+                for part in &mut pixel[..3] {
+                    *part = u8::try_from((u32::from(*part) * 255 + alpha / 2) / alpha).unwrap_or(u8::MAX);
+                }
+            }
+        }
     }
     Some(CapturedImage { width, height, rgba: Arc::from(rgba) })
 }

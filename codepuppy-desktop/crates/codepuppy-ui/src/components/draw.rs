@@ -10,6 +10,7 @@ use rune::{
 };
 
 use super::layout::{TextSize, Weight};
+use super::markdown::LINE_END;
 use super::memory::Send;
 use super::{Gate, Memory};
 use crate::i18n::{I18nCatalog, Message};
@@ -140,7 +141,8 @@ pub(crate) fn empty_cell(style: TextStyle) -> El {
 /// The plain text to copy for a selection, if it is not what stands there.
 pub(crate) fn copied_words(selection: &TextSelection) -> Option<String> {
     let text = selection.text();
-    text.contains(EMPTY).then(|| text.replace(&format!("{EMPTY} "), ""))
+    let is_marked = text.contains(EMPTY) || text.contains(LINE_END);
+    is_marked.then(|| text.replace(&format!("{EMPTY} "), "").replace(&format!("{LINE_END} "), "\n"))
 }
 
 /// The page a component is drawn on.

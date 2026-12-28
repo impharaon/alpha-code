@@ -580,6 +580,10 @@ impl DesktopHost {
             let waker = core.kernel.waker.clone();
             pty.wake_on_output(Arc::new(move || waker.wake()));
         }
+        if let Some(drawings) = core.workspace.drawings() {
+            let waker = core.kernel.waker.clone();
+            drawings.wake_on_news(Arc::new(move || waker.wake()));
+        }
     }
 
     /// The later launches that arrived since the last look, in order, and the clicks on notices, each of

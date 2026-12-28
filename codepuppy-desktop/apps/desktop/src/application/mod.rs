@@ -109,6 +109,7 @@ use self::conversation::{ConversationEffect, ConversationScope, ConversationWind
 use self::customization::{ExtensionsEffect, ExtensionsScope};
 pub(crate) use self::customization::{ProjectAnswer, ProjectQuestion};
 use self::data_clear::{ClearDone, ClearScope, ClearWindow};
+use self::drawings::DrawingDesk;
 use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
@@ -140,6 +141,7 @@ pub(crate) mod cloud;
 mod conversation;
 mod customization;
 mod data_clear;
+mod drawings;
 mod engine_events;
 pub mod extensions_host;
 mod frame;
@@ -174,6 +176,7 @@ mod workspace;
 pub(crate) use account::wallet::WalletFrame;
 pub use customization::ForeignSourceEnv;
 pub(crate) use customization::{CustomizationWindow, ForeignFailure, language};
+pub use drawings::DrawingPagePort;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub(crate) use models::ServiceTest;
@@ -383,6 +386,7 @@ impl DesktopHost {
             cloud_transport,
             preview_authority,
             preview_views,
+            drawing_page,
             packages,
             packages_source,
             runtime_snapshot,
@@ -502,6 +506,7 @@ impl DesktopHost {
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
+            drawing_page,
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),

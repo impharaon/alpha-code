@@ -802,3 +802,44 @@ fn another_account_and_another_page_get_their_own_wallet_keys_in_the_same_proces
         "another account in the same process must not open account A's sealed cookie"
     );
 }
+
+#[test]
+fn the_page_that_draws_is_never_on_the_screen_and_no_document_is_loaded_in_it() {
+    let (root, digest) = (DataRoot::new(), sha256(HTML));
+    let backend = root.backend();
+    backend.serve_documents(Arc::new(Always(HTML)));
+    let handle = WebSurfaceHandle(1);
+    let page = policy(&SurfaceSpec::DrawingPage, handle);
+    assert!(page.lays_out() && !page.on_screen && !page.credentials);
+    assert_eq!((page.profile, &page.network), (WebSurfaceProfile::OffscreenHtmlCapture, &NetworkAccess::None));
+    // Its scripts run in no preview, and the page of a preview is not captured with them.
+    let preview = policy(&SurfaceSpec::HtmlPreviewSandbox, handle);
+    for (policy, csp) in [(&preview, DRAWING_PAGE_CSP), (&page, OFFICE_LAYOUT_CSP), (&page, MEDIA_PAGE_CSP)] {
+        let wider = SurfacePolicy { document_csp: Some(csp.to_owned()), ..policy.clone() };
+        assert_eq!(backend.create(handle, &wider), Err(BackendFailure), "{csp}");
+    }
+    backend.create(handle, &page).unwrap();
+    let bounds = SurfaceBounds { x: 0, y: 0, width: 320, height: 200 };
+    let place = SurfacePlacement::Attached { bounds, focused: false };
+    assert_eq!(backend.place(handle, place), Err(BackendFailure));
+    assert_eq!(backend.load(handle, &preview_page_url(&digest, None)), Err(BackendFailure));
+
+    // Nobody waits for a page in a program that shows none.
+    let folder = root.0.join("libraries");
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["katex.js", "katex.css", "mermaid.js"] {
+        assert!(drawing_page(&folder).is_none(), "a page without {name} is none");
+        fs::write(folder.join(name), name).unwrap();
+    }
+    let files = drawing_page(&folder).unwrap();
+    assert!(files.iter().all(|file| header(&file.headers, "content-security-policy") == Some(DRAWING_PAGE_CSP)));
+    assert!(files.iter().any(|file| file.url == drawing_page_url()));
+    backend.draw_with(folder);
+    let begun = Instant::now();
+    assert_eq!(backend.load(handle, &drawing_page_url()), Err(BackendFailure));
+    let source = Arc::from("x");
+    let kind = codepuppy_preview::DrawingKind::Diagram;
+    let drawing = Drawing { kind, source, size: 1400, ink: [0; 3], is_dark: false, width: None, scale: 200 };
+    assert_eq!(backend.draw(handle, &drawing, Duration::from_secs(20)), Err(DrawingFailure::NoPage));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+}

@@ -435,6 +435,9 @@ impl WindowShell {
     pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
         let slots = NativeSlots::default();
         slots.hear_paste(PasteContentHandler::new(window_paste));
+        if let Some(drawings) = host.drawings(window) {
+            slots.draw_with(drawings);
+        }
         WindowShell {
             host,
             window,
@@ -784,6 +787,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     shell.slots.redrawn(cx.unix_ms());
+    shell.slots.set_density(cx.env().scale * shell.host.zoom());
     let width = cx.window_size().0;
     match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {
@@ -1098,7 +1102,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         screen.hide_when_due(shell.window);
     }
     shell.slots.go_on(tx);
-    shell.host.is_stale(shell.window)
+    shell.slots.is_stale() | shell.host.is_stale(shell.window)
 }
 
 /// Input method events for the text fields the window draws itself.

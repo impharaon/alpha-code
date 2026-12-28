@@ -491,6 +491,9 @@ impl HostCore {
                 .map(|sink| sink.account_epoch_changed(snapshot.epoch, owner))
                 .unwrap_or_default();
             self.account.wipe.mark_due();
+            if let Some(drawings) = self.workspace.drawings() {
+                drawings.forget();
+            }
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;

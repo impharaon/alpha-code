@@ -43,6 +43,13 @@ pub(super) enum Block {
         is_open: bool,
         note: Result<Callout, Reason>,
     },
+    /// A paragraph with formulas on lines of their own: the words between them, and the formulas.
+    Parted(Vec<Block>),
+    /// One of those: as it was written, and what is between the dollars.
+    Formula {
+        source: String,
+        tex: String,
+    },
     Table {
         head: Vec<Words>,
         rows: Vec<Vec<Words>>,
@@ -61,11 +68,12 @@ pub(super) struct Callout {
 }
 
 impl Block {
-    /// The language and the text of a drawing, a chart or a table written as data. The released client has a
-    /// button on those that opens them by themselves.
+    /// The language and the text of a diagram, a chart, a table written as data or a formula. The released client
+    /// has a button on the first three that opens them by themselves.
     pub fn figure(&self) -> Option<(&str, &str)> {
         let Block::Code { language, code, .. } = self else { return None };
-        let is_figure = ["mermaid", "chart", "datatable"].iter().any(|name| language.eq_ignore_ascii_case(name));
+        let names = ["mermaid", "chart", "datatable", "math"];
+        let is_figure = names.iter().any(|name| language.eq_ignore_ascii_case(name));
         is_figure.then_some((language, code))
     }
 
@@ -119,7 +127,18 @@ pub(super) struct Image {
     pub link: Option<usize>,
 }
 
-/// Words with their looks, links and pictures, by their places in the text.
+/// A formula between the words, in the language of TeX.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Formula {
+    /// Its dollars and what is between them, on one line.
+    pub place: Range<usize>,
+    /// What is between them as it was written.
+    pub tex: String,
+    /// It is to stand on lines of its own.
+    pub is_apart: bool,
+}
+
+/// Words with their looks, links, pictures and formulas, by their places in the text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Words {
     pub text: String,
@@ -127,6 +146,7 @@ pub(super) struct Words {
     /// One around pictures alone is at an empty place.
     pub links: Vec<Link>,
     pub images: Vec<Image>,
+    pub formulas: Vec<Formula>,
 }
 
 impl Words {
@@ -136,18 +156,52 @@ impl Words {
 
     /// These words without the first `length` bytes and what stands there.
     pub fn after(&self, length: usize) -> Words {
-        let moved = |place: &Range<usize>| place.start.saturating_sub(length)..place.end.saturating_sub(length);
+        self.piece(length..self.text.len())
+    }
+
+    /// The words at `place` and what stands between them.
+    pub fn piece(&self, place: Range<usize>) -> Words {
+        let Range { start, end } = place;
+        let moved = |other: &Range<usize>| other.start.clamp(start, end) - start..other.end.clamp(start, end) - start;
         let looks = self.looks.iter().map(|(place, look)| (moved(place), *look));
         let links = self.links.iter().map(|link| Link { place: moved(&link.place), ..link.clone() });
-        let images = self.images.iter().filter(|image| image.at >= length);
-        let images: Vec<_> = images.map(|image| Image { at: image.at - length, ..image.clone() }).collect();
+        let images = self.images.iter().filter(|image| (start..=end).contains(&image.at));
+        let images: Vec<_> = images.map(|image| Image { at: image.at - start, ..image.clone() }).collect();
+        let formulas = self.formulas.iter().filter(|formula| start <= formula.place.start && formula.place.end <= end);
         let has_image = |link: &Link| images.iter().any(|image| image.link == Some(link.number));
         Words {
-            text: self.text[length..].to_owned(),
+            text: self.text[start..end].to_owned(),
             looks: looks.filter(|(place, _)| !place.is_empty()).collect(),
             links: links.filter(|link| !link.place.is_empty() || has_image(link)).collect(),
+            formulas: formulas.map(|formula| Formula { place: moved(&formula.place), ..formula.clone() }).collect(),
             images,
         }
+    }
+
+    /// The words as a block, which `whole` makes of them. Where a formula is to stand on lines of its own the
+    /// words before and after it do too.
+    fn block(self, whole: impl FnOnce(Words) -> Block) -> Block {
+        let words = |start: usize, end: usize| {
+            // Between lines there is no space.
+            let is_image = |at: usize| self.images.iter().any(|image| image.at == at);
+            let text = &self.text[start..end];
+            let [first, last] = [text.trim_start(), text.trim_end()].map(str::len);
+            let from = if is_image(start) { start } else { end - first };
+            let to = if is_image(end) { end } else { (start + last).max(from) };
+            Some(self.piece(from..to)).filter(|words| !words.is_empty()).map(Block::Line)
+        };
+        let mut blocks = Vec::new();
+        let mut from = 0;
+        for Formula { place, tex, .. } in self.formulas.iter().filter(|formula| formula.is_apart) {
+            blocks.extend(words(from, place.start));
+            blocks.push(Block::Formula { source: format!("$${tex}$$"), tex: tex.clone() });
+            from = place.end;
+        }
+        if blocks.is_empty() {
+            return whole(self);
+        }
+        blocks.extend(words(from, self.text.len()));
+        Block::Parted(blocks)
     }
 
     /// Where the last picture stands: the text up to there stays as it is.
@@ -178,7 +232,7 @@ pub(super) fn blocks(text: &str) -> Vec<Block> {
 /// The first `most` [`blocks`] of a file with this `text`, and whether there are more. The HTML is as it is
 /// written, for the released client shows that of a file so, and a picture is a link to it.
 pub(super) fn first_blocks(text: &str, most: usize) -> (Vec<Block>, bool) {
-    let mut reader = Reader { is_file: true, ..Reader::new(text) };
+    let mut reader = Reader { is_file: true, has_formulas: false, ..Reader::new(text) };
     let blocks = reader.blocks_up_to(most);
     (blocks, reader.events.next().is_some())
 }
@@ -188,11 +242,11 @@ pub(super) fn each_words<'a>(blocks: &'a [Block], tell: &mut dyn FnMut(&'a Words
     for block in blocks {
         match block {
             Block::Line(words) | Block::Paragraph(words) | Block::Heading(_, words) => tell(words),
-            Block::Quote(blocks) | Block::Note(_, blocks) => each_words(blocks, tell),
+            Block::Quote(blocks) | Block::Note(_, blocks) | Block::Parted(blocks) => each_words(blocks, tell),
             Block::Callout { note: Ok(Callout { blocks, .. }), .. } => each_words(blocks, tell),
             Block::List { items, .. } => items.iter().for_each(|item| each_words(item, tell)),
             Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).for_each(&mut *tell),
-            Block::Code { .. } | Block::Callout { .. } | Block::Rule => {}
+            Block::Code { .. } | Block::Callout { .. } | Block::Formula { .. } | Block::Rule => {}
         }
     }
 }
@@ -212,6 +266,8 @@ struct Reader<'a> {
     /// The mark of a footnote, before the first words of what it says.
     footnote: Option<String>,
     is_file: bool,
+    /// Whether a formula is drawn there: not in a file, and not in a note.
+    has_formulas: bool,
     /// In how many other blocks the next one is.
     depth: usize,
 }
@@ -227,7 +283,8 @@ struct Line {
 impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Reader<'a> {
         let events = Parser::new_ext(source, DIALECT).into_offset_iter();
-        Reader { source, events, links: 0, images: 0, footnote: None, is_file: false, depth: 0 }
+        let (is_file, has_formulas) = (false, true);
+        Reader { source, events, links: 0, images: 0, footnote: None, is_file, has_formulas, depth: 0 }
     }
 
     /// The blocks up to the end of what holds them.
@@ -245,7 +302,7 @@ impl<'a> Reader<'a> {
             && let Some((event, place)) = self.events.next()
         {
             let block = match event {
-                Event::Start(Tag::Paragraph) => Block::Paragraph(self.words()),
+                Event::Start(Tag::Paragraph) => self.words().block(Block::Paragraph),
                 Event::Start(Tag::Heading { level, .. }) => Block::Heading(level as u8, self.words()),
                 Event::Start(Tag::BlockQuote(_)) => Block::Quote(self.blocks()),
                 Event::Start(Tag::List(start)) => Block::List { start, items: self.items() },
@@ -280,7 +337,7 @@ impl<'a> Reader<'a> {
 
     fn take_line(&mut self, line: &mut Line) -> Option<Block> {
         let line = std::mem::take(line);
-        (!line.words.is_empty()).then(|| Block::Line(self.finish(line)))
+        (!line.words.is_empty()).then(|| self.finish(line).block(Block::Line))
     }
 
     fn items(&mut self) -> Vec<Vec<Block>> {
@@ -323,7 +380,8 @@ impl<'a> Reader<'a> {
         }
         let title = about.collect::<Vec<_>>().join(" ");
         // Its links and pictures count among those of the answer.
-        let mut inner = Reader { links: self.links, images: self.images, depth: 1, ..Reader::new(source) };
+        let of_note = Reader { has_formulas: false, depth: 1, ..Reader::new(source) };
+        let mut inner = Reader { links: self.links, images: self.images, ..of_note };
         let blocks = inner.blocks();
         (self.links, self.images) = (inner.links, inner.images);
         Ok(Callout { tone, title: Some(title).filter(|title| !title.is_empty()), blocks })
@@ -401,15 +459,15 @@ impl<'a> Reader<'a> {
             Event::InlineMath(formula) => {
                 // A price is no formula: what the released client takes for one ends before no digit.
                 let is_price = self.source[place.end..].starts_with(|next: char| next.is_ascii_digit());
-                line.words.text.push('$');
                 if is_price {
+                    line.words.text.push('$');
                     self.read_apart(&formula, line);
+                    line.words.text.push('$');
                 } else {
-                    line.words.text.push_str(&formula);
+                    self.formula(&formula, false, line);
                 }
-                line.words.text.push('$');
             }
-            Event::DisplayMath(formula) => line.words.text.extend(["$$", &*formula, "$$"]),
+            Event::DisplayMath(formula) => self.formula(&formula, true, line),
             Event::FootnoteReference(label) => line.words.text.extend(["[^", &*label, "]"]),
             Event::InlineHtml(tag) if self.is_file => line.words.text.push_str(&tag),
             Event::InlineHtml(tag) => line.html(&tag, false),
@@ -418,6 +476,19 @@ impl<'a> Reader<'a> {
             Event::Start(tag) => self.read_tag(&tag, line),
             Event::Html(_) | Event::TaskListMarker(_) | Event::Rule | Event::End(_) => {}
         }
+    }
+
+    /// Adds the formula `tex` to `line`.
+    fn formula(&self, tex: &str, is_apart: bool, line: &mut Line) {
+        let (text, dollars) = (&mut line.words.text, if is_apart { "$$" } else { "$" });
+        let start = text.len();
+        if !self.has_formulas || tex.trim().is_empty() {
+            return text.extend([dollars, tex, dollars]);
+        }
+        // A picture stands in one line.
+        text.extend([dollars, &*tex.replace('\n', " "), dollars]);
+        let place = start..text.len();
+        line.words.formulas.push(Formula { place, tex: tex.to_owned(), is_apart });
     }
 
     fn read_tag(&mut self, tag: &Tag<'a>, line: &mut Line) {
@@ -470,6 +541,7 @@ impl<'a> Reader<'a> {
             images: self.images,
             footnote: None,
             is_file: self.is_file,
+            has_formulas: self.has_formulas,
             depth: self.depth,
         };
         while let Some((event, place)) = inner.events.next() {
@@ -878,7 +950,13 @@ mod tests {
     #[test]
     fn a_formula_stays_as_it_was_written_and_a_price_is_none() {
         assert_eq!(only("$a_1 * b * c_1$ 与 $\\{x\\}$").text, "$a_1 * b * c_1$ 与 $\\{x\\}$");
-        assert_eq!(only("$$\\sum_{i} x_i$$").text, "$$\\sum_{i} x_i$$");
+        // One on lines of its own is a block of its own.
+        let apart = |source: &str, tex: &str| Block::Formula { source: source.to_owned(), tex: tex.to_owned() };
+        let sum = apart("$$\\sum_{i} x_i$$", "\\sum_{i} x_i");
+        assert_eq!(blocks("$$\\sum_{i} x_i$$"), [Block::Parted(vec![sum])]);
+        let [before, after] = ["前", "后"].map(|words| Block::Line(plain(words)));
+        let lines = apart("$$\na_1\n= b_1\n$$", "\na_1\n= b_1\n");
+        assert_eq!(blocks("前 $$\na_1\n= b_1\n$$ 后"), [Block::Parted(vec![before, lines, after])]);
         let price = only("每月$20，含**500**次，超出按$0.04计费");
         assert_eq!(price.text, "每月$20，含500次，超出按$0.04计费");
         assert_eq!(looks(&price), [("500", Look::Strong)]);

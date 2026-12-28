@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
+use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, FoundPage, LineChange, StepFile};
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
 };
@@ -619,6 +620,99 @@ fn a_command_opens_to_what_it_wrote_and_says_the_code_it_ended_with() {
     for wanted in ["$ ls\na.txt\nb.txt", "$ bun test\n3 pass\n1 fail"] {
         assert!(words.iter().any(|words| words == wanted), "{wanted} in {words:?}");
     }
+}
+
+#[test]
+fn a_step_that_changed_files_opens_to_what_it_changed() {
+    let row_of = |change, number, words: &str| ChangedRow::Line {
+        change,
+        old: (change == LineChange::Removed).then_some(number),
+        new: (change == LineChange::Added).then_some(number),
+        text: words.into(),
+    };
+    let rows = [row_of(LineChange::Removed, 7, "周一"), row_of(LineChange::Added, 7, "周二")];
+    let list = Excerpt { all: rows.into(), first: 2, is_cut: false };
+    let changed = |rows| StepResult::Changed { rows, added: 1, removed: 1 };
+    let file = |path: &str, fate| StepFile { path: text(path), fate: Some(fate) };
+    let files = [file("a.md", (FileFate::Modified, 2, 1)), file("b.md", (FileFate::Added, 4, 0))];
+    let files = StepResult::Files(Excerpt { all: files.into(), first: 2, is_cut: false });
+    let written = StepResult::Written { path: text("~/周报.md"), text: "# 周报".into(), lines: 1 };
+    let step = |part: &str, name: &str, about: Option<&str>, result| {
+        let done = card(name, ToolSourceView::Builtin, about, ToolStatusView::Done);
+        row(part, TimelineItemView::ToolCard(gave(result, done)))
+    };
+    let mut rt = runtime(&chat(vec![
+        asked("msg_1", "改成周二"),
+        step("edit", "edit", Some("plan.md"), changed(Some(list))),
+        step("patch", "patch", None, files),
+        step("write", "write", Some("周报.md"), written),
+        said("aside", "还有一份。"),
+        step("huge", "edit", Some("data.json"), changed(None)),
+        said("answer", "改好了。"),
+    ]));
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let line = |line: &str| label(&rt, &format!("conversation/item-{line}"));
+    let lines = ["edit", "patch", "write", "huge"].map(line);
+    let expected = ["编辑 plan.md +1 −1", "修改 2 个文件 +6 −1", "写入 周报.md +1", "编辑 data.json +1 −1"];
+    assert_eq!(lines, expected.map(text));
+    for part in ["edit", "patch", "write", "huge"] {
+        press(&mut rt, &format!("conversation/item-{part}"));
+    }
+    let words = words(&rt);
+    for wanted in ["周一", "周二", "a.md", "b.md", "~/周报.md", "# 周报", "改动过大，不在此内联展示"]
+    {
+        assert!(words.iter().any(|words| words == wanted), "{wanted} in {words:?}");
+    }
+}
+
+#[test]
+fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
+    let file = |path: &str| StepFile { path: text(path), fate: None };
+    let files = |all: Vec<StepFile>| StepResult::Files(Excerpt { first: all.len(), all: all.into(), is_cut: false });
+    let hit = 0.."预算".len();
+    let line = FoundLine::Line { number: 12, text: "预算表".into(), hits: Vec::from([hit]) };
+    let lines = [FoundLine::File(text("~/计划.md")), line];
+    let lines = StepResult::Lines(Excerpt { all: lines.into(), first: 2, is_cut: false });
+    let page = |number: usize| FoundPage {
+        url: format!("https://example.com/{number}?a=b"),
+        title: (number != 1).then(|| format!("第 {number} 页")),
+        address: format!("https://example.com/{number}"),
+        host: text("example.com"),
+    };
+    let pages: Vec<FoundPage> = (0..10).map(page).collect();
+    let pages = StepResult::Pages(Excerpt { all: pages.into(), first: 8, is_cut: false });
+    let step = |part: &str, name: &str, about: &str, result| {
+        let done = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
+        row(part, TimelineItemView::ToolCard(gave(result, done)))
+    };
+    let props = chat(vec![
+        asked("msg_1", "查一下预算"),
+        step("glob", "glob", "**/*.md", files(vec![file("docs/计划.md")])),
+        step("none", "glob", "**/*.xls", files(Vec::new())),
+        step("grep", "grep", "预算", lines),
+        step("web", "websearch", "预算 模板", pages),
+        said("answer", "查到了。"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    press(&mut rt, "conversation/item-glob:group");
+    let line = |line: &str| label(&rt, &format!("conversation/item-{line}"));
+    assert_eq!(
+        ["glob", "none", "grep", "web"].map(line),
+        ["查找文件 **/*.md", "查找文件 **/*.xls 没找到", "查找内容 预算", "搜索 预算 模板"]
+    );
+    for part in ["glob", "grep", "web"] {
+        press(&mut rt, &format!("conversation/item-{part}"));
+    }
+    let shown = words(&rt);
+    for wanted in ["docs/计划.md", "~/计划.md", ":12", "预算表", "第 0 页", "https://example.com/1"] {
+        assert!(shown.iter().any(|words| words == wanted), "{wanted} in {shown:?}");
+    }
+    assert!(!shown.iter().any(|words| words == "第 8 页"));
+    press(&mut rt, "conversation/item-web:detail-0:all");
+    assert!(shows(&rt, "第 9 页"));
+    let opened = does(&mut rt, &props, "conversation/item-web:detail-0:page-2");
+    assert_eq!(opened, Some(FeatureAction::OpenLink(text("https://example.com/2?a=b"))));
 }
 
 /// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.

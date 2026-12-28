@@ -350,7 +350,7 @@ fn tool_card(
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
         purpose: tool.facts.purpose.clone(),
         error: tool.facts.error.clone(),
-        result: tool.facts.result.clone(),
+        result: tool.facts.result.as_deref().cloned(),
         work_model,
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {

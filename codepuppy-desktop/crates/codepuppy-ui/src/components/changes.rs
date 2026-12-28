@@ -635,7 +635,7 @@ static STRIPES: LazyLock<Pixels> = LazyLock::new(|| {
 const STRIPE_TILE: f32 = 5.0 * std::f32::consts::SQRT_2;
 
 /// How many lines came and went, each in its colour, a figure under a figure.
-fn counts(draw: &Draw<'_>, size: TextSize, additions: u32, deletions: u32) -> El {
+pub(super) fn counts(draw: &Draw<'_>, size: TextSize, additions: u32, deletions: u32) -> El {
     let palette = draw.palette();
     let count = |words: String, ink: Swatch| {
         draw.label(words, size, Weight::Regular, ink).nowrap().font_features([(*b"tnum", 1)])

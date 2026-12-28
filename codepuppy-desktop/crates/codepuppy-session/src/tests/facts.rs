@@ -201,7 +201,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         time: span(1_000, 13_000),
         purpose: Some(String::from("列出文件 token=abc123")),
         error: Some(crate::tool_result::error("no such file\nsk-0123456789")),
-        result: Some(crate::tool_result::wrote("a.txt", Some(0))),
+        result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
                 model: codepuppy_contracts::models::EngineModelRef {

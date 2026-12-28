@@ -19,7 +19,7 @@ pub use elicitation::{
     ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,
     ElicitationTextFormat, ElicitationTextRules, ElicitationValue, NonFiniteNumber,
 };
-pub use results::{Excerpt, StepResult};
+pub use results::{ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile, StepResult};
 
 /// How a prompt joins the session queue. Ordinary sends are always `Queue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

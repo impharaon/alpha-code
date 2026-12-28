@@ -1,6 +1,7 @@
 //! What a tool gave, as far as a step of an answer shows it. The session domain makes it, without a secret in it, and
 //! the page draws it as it is.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Something long. Its first parts show at once, the others when the user asks for them.
@@ -11,6 +12,13 @@ pub struct Excerpt<T: ?Sized> {
     pub first: usize,
     /// There was even more, which is not kept.
     pub is_cut: bool,
+}
+
+impl<T> Excerpt<[T]> {
+    /// What shows at once.
+    pub fn first(&self) -> &[T] {
+        self.all.get(..self.first).unwrap_or(&self.all)
+    }
 }
 
 impl<T: ?Sized> Clone for Excerpt<T> {
@@ -42,4 +50,65 @@ impl From<&str> for Excerpt<str> {
 pub enum StepResult {
     /// What a command wrote, and the code it ended with if it did.
     Wrote { text: Excerpt<str>, exit: Option<i64> },
+    /// What was changed in a file, and how many lines came and went. `rows` is not there when that is too much.
+    Changed { rows: Option<Excerpt<[ChangedRow]>>, added: u32, removed: u32 },
+    /// The file that was written, and how many lines it has as far as it was read.
+    Written { path: String, text: Excerpt<str>, lines: usize },
+    /// The files that were changed together, found, or are in the folder that was read.
+    Files(Excerpt<[StepFile]>),
+    /// Lines that were found, under the file each is in.
+    Lines(Excerpt<[FoundLine]>),
+    /// Pages of the web that were found.
+    Pages(Excerpt<[FoundPage]>),
+}
+
+/// A row of what was found in files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundLine {
+    /// The rows after it are of this file.
+    File(String),
+    /// A line with its number, and where in it stands what was looked for.
+    Line { number: u32, text: Arc<str>, hits: Vec<Range<usize>> },
+}
+
+/// A page of the web a search found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundPage {
+    /// Where it opens.
+    pub url: String,
+    pub title: Option<String>,
+    /// Its address as it is shown, without what follows a `?`, and whose it is.
+    pub address: String,
+    pub host: String,
+}
+
+/// A row of a file before and after a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangedRow {
+    /// With its number before and after. A line that came or went has only one of them.
+    Line { change: LineChange, old: Option<u32>, new: Option<u32>, text: Arc<str> },
+    /// Lines nobody changed are left out here.
+    Gap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineChange {
+    Same,
+    Added,
+    Removed,
+}
+
+/// A file a tool names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepFile {
+    pub path: String,
+    /// What became of it, and how many lines came and went.
+    pub fate: Option<(FileFate, u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileFate {
+    Added,
+    Modified,
+    Deleted,
 }

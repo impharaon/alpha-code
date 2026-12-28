@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use codepuppy_contracts::session::{Excerpt, StepResult};
+use codepuppy_contracts::session::{ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, StepFile, StepResult};
 
-use crate::tool_display::{is_invisible_format, scrub_secrets};
+use crate::tool_display::{REDACTED, is_invisible_format, sanitize, scrub_secrets};
 
 /// How many characters of a text are read.
 const READ_CHARS: usize = 64_000;
@@ -19,6 +19,18 @@ const READ_CHARS: usize = 64_000;
 const SHOWN_CHARS: usize = 16_000;
 const SHOWN_LINES: usize = 400;
 const ERROR_CHARS: usize = 4_000;
+/// How long a change is at most that is shown line by line, and how many of its rows show at once.
+const CHANGE_CHARS: usize = 200_000;
+const CHANGE_LINES: usize = 4_000;
+const SHOWN_ROWS: usize = 160;
+/// How many lines of a file that was written show at once.
+const WRITTEN_LINES: usize = 2;
+/// How many files and found lines show at once, how many pages, and how many of either are read.
+const SHOWN_FILES: usize = 50;
+const SHOWN_PAGES: usize = 8;
+const READ_ITEMS: usize = 500;
+/// How long one of them is at most.
+const ITEM_CHARS: usize = 400;
 /// A text is cut at a space at most this many characters before its end, so that no half of a secret is left that
 /// nothing recognises.
 const LOOK_BACK: usize = 512;
@@ -31,6 +43,129 @@ pub fn wrote(text: &str, exit: Option<i64>) -> StepResult {
 /// Why a call did not work, in the words of the tool.
 pub fn error(text: &str) -> Excerpt<str> {
     excerpt(text, ERROR_CHARS, usize::MAX)
+}
+
+/// What was changed in a file: `patches` is how the tool wrote it down, `rows` takes that apart. A change that is too
+/// long for a step is not taken apart at all.
+pub fn changed(patches: &[&str], (added, removed): (u32, u32), rows: impl FnOnce() -> Vec<ChangedRow>) -> StepResult {
+    let is_long = |patch: &&str| patch.len() > CHANGE_CHARS || patch.split('\n').nth(CHANGE_LINES).is_some();
+    let rows = (!patches.iter().any(is_long)).then(|| {
+        let mut is_in_key = false;
+        let rows = rows().into_iter().map(|row| match row {
+            ChangedRow::Line { change, old, new, text } => {
+                ChangedRow::Line { change, old, new, text: line_of_change(&text, &mut is_in_key).into() }
+            }
+            ChangedRow::Gap => ChangedRow::Gap,
+        });
+        list(rows.collect(), SHOWN_ROWS, false)
+    });
+    StepResult::Changed { rows, added, removed }
+}
+
+/// One line of a change. A private key goes over many of them, and each has to keep its place.
+fn line_of_change(text: &str, is_in_key: &mut bool) -> String {
+    const MARK: &str = "PRIVATE KEY-----";
+    let was_in_key = *is_in_key;
+    if let Some(at) = text.rfind(MARK) {
+        *is_in_key = text[..at].rfind("-----").is_some_and(|begins| text[begins..].starts_with("-----BEGIN "));
+    }
+    if was_in_key { REDACTED.to_owned() } else { scrub_secrets(&plain(text)) }
+}
+
+/// The file at `path`, which was written as `text`.
+pub fn written(path: &str, text: &str) -> StepResult {
+    let (read, _) = readable(text);
+    let lines = read.split_terminator('\n').count();
+    StepResult::Written { path: place(path), text: excerpt(text, SHOWN_CHARS, WRITTEN_LINES), lines }
+}
+
+/// The files that were changed together, each with how many lines came and went.
+pub fn files_changed<'a>(files: impl IntoIterator<Item = (&'a str, FileFate, u32, u32)>) -> StepResult {
+    let file = |(path, fate, added, removed)| StepFile { path: place(path), fate: Some((fate, added, removed)) };
+    StepResult::Files(list(files.into_iter().map(file).collect(), SHOWN_FILES, false))
+}
+
+/// The files at `paths`, which were found or are in the folder that was read. `is_short` when the tool left some out.
+pub fn files_found<'a>(paths: impl IntoIterator<Item = &'a str>, is_short: bool) -> StepResult {
+    let mut paths = paths.into_iter();
+    let files = paths.by_ref().take(READ_ITEMS).map(|path| StepFile { path: place(path), fate: None }).collect();
+    StepResult::Files(list(files, SHOWN_FILES, is_short || paths.next().is_some()))
+}
+
+/// The lines `rows` that were found when somebody looked for `pattern`. Where it stands in them is only marked when it
+/// stands there letter by letter: the pattern comes from the model and is run by nobody here.
+pub fn lines_found(rows: impl IntoIterator<Item = FoundLine>, pattern: &str, is_short: bool) -> StepResult {
+    let mut rows = rows.into_iter();
+    let shown = rows.by_ref().take(READ_ITEMS).map(|row| match row {
+        FoundLine::File(path) => FoundLine::File(place(&path)),
+        FoundLine::Line { number, text, .. } => {
+            let text = item(&text);
+            let hits = text.match_indices(pattern).filter(|(_, hit)| !hit.is_empty());
+            let hits = hits.map(|(at, hit)| at..at + hit.len()).collect();
+            FoundLine::Line { number, text: text.into(), hits }
+        }
+    });
+    let shown = shown.collect();
+    StepResult::Lines(list(shown, SHOWN_FILES, is_short || rows.next().is_some()))
+}
+
+/// The pages a search found, by address and title. What has no address of the web is left out.
+pub fn pages_found<'a>(pages: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> StepResult {
+    let mut found: Vec<FoundPage> = Vec::new();
+    for (url, title) in pages.into_iter().take(READ_ITEMS) {
+        let Some((url, address, host)) = address_of(url) else { continue };
+        if found.iter().any(|page| page.url == url) {
+            continue;
+        }
+        let title =
+            title.map(|title| item(title.trim())).filter(|title| !title.is_empty() && !title.starts_with("http"));
+        found.push(FoundPage { url, title, address, host });
+    }
+    StepResult::Pages(list(found, SHOWN_PAGES, false))
+}
+
+/// Where `url` leads without the name and password of anybody, how it is shown, and whose page it is.
+fn address_of(url: &str) -> Option<(String, String, String)> {
+    let url = url.trim();
+    let scheme = ["https://", "http://"].into_iter().find(|scheme| url.starts_with(scheme))?;
+    if url.chars().count() > ITEM_CHARS * 5 || url.chars().any(|letter| letter.is_whitespace() || letter.is_control()) {
+        return None;
+    }
+    let rest = &url[scheme.len()..];
+    let (site, place) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let site = site.rsplit('@').next().filter(|site| !site.is_empty())?;
+    let shown = place.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let shown = item(&format!("{scheme}{site}{shown}"));
+    let whole = format!("{scheme}{site}{place}");
+    // A page whose address is a secret opens without it.
+    let whole = if scrub_secrets(&whole) == whole { whole } else { shown.clone() };
+    Some((whole, shown, site.strip_prefix("www.").unwrap_or(site).to_owned()))
+}
+
+/// One of many on a line of its own.
+fn item(text: &str) -> String {
+    let text = scrub_secrets(plain(text).replace('\n', " ").trim_end());
+    match text.char_indices().nth(ITEM_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+fn list<T>(all: Vec<T>, first: usize, is_cut: bool) -> Excerpt<[T]> {
+    Excerpt { first: all.len().min(first), all: all.into(), is_cut }
+}
+
+/// The path of a file as it is shown: in the home of the user it begins there.
+fn place(path: &str) -> String {
+    let path = scrub_secrets(&sanitize(path, usize::MAX));
+    let mut parts = path.splitn(4, ['/', '\\']);
+    let (drive, homes, _user, below) = (parts.next(), parts.next(), parts.next(), parts.next());
+    let is_home = drive.is_some_and(|drive| drive.is_empty() || drive.ends_with(':'))
+        && homes.is_some_and(|homes| matches!(homes, "Users" | "home"));
+    match below.filter(|_| is_home) {
+        Some(below) => format!("~/{below}"),
+        None => path,
+    }
 }
 
 fn excerpt(raw: &str, chars: usize, lines: usize) -> Excerpt<str> {

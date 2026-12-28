@@ -312,8 +312,10 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     });
     let is_engines = matches!(origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2);
     let is_subagent = is_engines && namespace.is_empty() && matches!(tool, "subagent" | "task");
-    let gave = content.filter(|_| is_engines && status == ToolCallStatus::Completed);
-    let result = gave.and_then(|content| results::result_of(tool, metadata, content));
+    // Whether the cloud vouches for its tool the host looks at before anybody sees this.
+    let is_clouds = namespace == "codepuppy-cloud" && origin == ToolOrigin::Plugin;
+    let gave = content.filter(|_| (is_engines || is_clouds) && status == ToolCallStatus::Completed);
+    let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let subagent = is_subagent
         .then(|| {
             let facts = SubagentFacts { work_model: work_model(metadata), child_session: child_session(metadata) };

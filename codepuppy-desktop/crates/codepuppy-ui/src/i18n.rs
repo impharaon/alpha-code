@@ -2750,6 +2750,7 @@ messages! {
     StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
     StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
     StepExit = "step.exit" { zh: "退出 {}", en: "Exit {}" }
+    StepNotFound = "step.not-found" { zh: "没找到", en: "Nothing found" }
     StepWentWrong = "step.went-wrong" { zh: "工具执行失败", en: "Tool run failed" }
     StepCopyError = "step.error.copy" { zh: "复制错误信息", en: "Copy error details" }
     StepShowMore = "step.show-more" { zh: "显示更多", en: "Show more" }
@@ -2770,6 +2771,13 @@ messages! {
     StepWrite = "step.write" { zh: "写入", en: "Write" }
     StepWriteFiles = "step.write.files" { zh: "写入 {} 个文件", en: "Write {} files" }
     StepPatch = "step.patch" { zh: "修改文件", en: "Change files" }
+    StepPatchFiles = "step.patch.files" { zh: "修改 {} 个文件", en: "Change {} files" }
+    StepWritten = "step.written" { zh: "写入", en: "Write" }
+    StepWrittenLines = "step.written.lines" { zh: "全文 {} 行", en: "{} lines total" }
+    StepChangeTooLarge = "step.change.too-large" {
+        zh: "改动过大，不在此内联展示",
+        en: "Change too large to show inline"
+    }
     StepSkill = "step.skill" { zh: "使用技能", en: "Use skill" }
     StepTask = "step.task" { zh: "子任务", en: "Subtask" }
     StepQuestion = "step.question" { zh: "问了你", en: "Asked you" }

@@ -8,7 +8,7 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::turns::{item_key, mark, written};
 use crate::{
-    STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
+    LINKS, STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
     ToolStatusView, WaitsFor,
 };
 
@@ -237,16 +237,33 @@ fn work_model_words(work: &SubagentModelView, catalog: &I18nCatalog) -> String {
     }
 }
 
-/// What the line of `card` opens to.
-fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
-    let about = card.summary.as_ref().filter(|about| !about.is_empty()).zip(known(card));
-    let about = about.map(|(about, (_, does))| match does {
-        Message::StepCommand => {
-            let wrote = card.result.as_ref().map(|StepResult::Wrote { text, .. }| text.clone());
-            StepDetail::Command { line: about.clone(), wrote: wrote.unwrap_or_else(|| "".into()) }
+/// What `card`, which `does` what there are words for, was about and what it gave.
+fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
+    let about = card.summary.clone().filter(|about| !about.is_empty());
+    match (&card.result, does) {
+        (Some(StepResult::Wrote { text, .. }), _) => {
+            Some(StepDetail::Command { line: about.unwrap_or_default(), wrote: text.clone() })
         }
-        _ => StepDetail::Output(about.clone()),
-    });
+        (Some(StepResult::Changed { rows: None, .. }), _) => Some(StepDetail::Note(Message::StepChangeTooLarge.into())),
+        (Some(StepResult::Changed { rows: Some(rows), .. }), _) if !rows.all.is_empty() => {
+            Some(StepDetail::Change(rows.clone()))
+        }
+        (Some(StepResult::Written { path, text, lines }), _) => {
+            Some(StepDetail::Written { path: path.clone(), text: text.clone(), lines: *lines })
+        }
+        (Some(StepResult::Files(files)), _) if !files.all.is_empty() => Some(StepDetail::Files(files.clone())),
+        (Some(StepResult::Lines(lines)), _) if !lines.all.is_empty() => Some(StepDetail::Lines(lines.clone())),
+        (Some(StepResult::Pages(pages)), _) if !pages.all.is_empty() => {
+            Some(StepDetail::Pages { pages: pages.clone(), list: LINKS, from: mark(&row.part) })
+        }
+        (_, Message::StepCommand) => about.map(|line| StepDetail::Command { line, wrote: "".into() }),
+        _ => about.map(StepDetail::Output),
+    }
+}
+
+/// What the line of `card` opens to.
+fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
+    let about = known(card).and_then(|(_, does)| gave((row, card), does));
     let why = card.error.clone().filter(|why| !why.is_empty()).map(StepDetail::Error);
     let model = card.work_model.as_deref().map(|work| StepDetail::Note(work_model_words(work, catalog).into()));
     let hidden = (about.is_none() && why.is_none() && model.is_none()).then(|| {
@@ -283,18 +300,42 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
         ToolStatusView::Error => (TurnStepState::Failed, Some(Message::StepFailed)),
         left @ (ToolStatusView::Unknown | ToolStatusView::NotRun) => (TurnStepState::Failed, left.left_behind()),
     };
-    let code = card.result.as_ref().and_then(|StepResult::Wrote { exit, .. }| *exit).filter(|code| *code != 0);
-    let code = code.map(|code| ChoiceLabel::from(catalog.filled(Message::StepExit, &code.to_string())));
+    let looks_for = known(card).is_some_and(|(_, does)| matches!(does, Message::StepGlob | Message::StepGrep));
+    let is_nothing = looks_for
+        && match &card.result {
+            Some(StepResult::Files(files)) => files.all.is_empty(),
+            Some(StepResult::Lines(lines)) => lines.all.is_empty(),
+            _ => false,
+        };
+    let (words, changed, gave) = match &card.result {
+        _ if is_nothing => (words, None, Some(Message::StepNotFound.into())),
+        Some(StepResult::Written { text, lines, .. }) if !text.is_cut => {
+            (words, u32::try_from(*lines).ok().map(|lines| (lines, 0)), None)
+        }
+        Some(StepResult::Wrote { exit: Some(code), .. }) if *code != 0 => {
+            (words, None, Some(catalog.filled(Message::StepExit, &code.to_string()).into()))
+        }
+        Some(StepResult::Changed { added, removed, .. }) => (words, Some((*added, *removed)), None),
+        // How many there are says more than that there are some.
+        Some(StepResult::Files(files)) if known(card).is_some_and(|(_, does)| does == Message::StepPatch) => {
+            let lines = files.all.iter().filter_map(|file| file.fate);
+            let lines = lines.fold((0, 0), |(added, removed), (_, more, less)| (added + more, removed + less));
+            let count = files.all.len().to_string();
+            (Some(catalog.filled(Message::StepPatchFiles, &count).into()), Some(lines), None)
+        }
+        _ => (words, None, None),
+    };
     let model = card.work_model.as_deref().map(|work| ChoiceLabel::from(work_model_words(work, catalog)));
     let place = card.is_remote.then_some(Message::StepRanInCloud).map(ChoiceLabel::from);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
+    let step = step.changed(changed);
     let end = model
         .into_iter()
         .chain(place)
         .chain(end.map(ChoiceLabel::from))
-        .chain(code)
+        .chain(gave)
         .chain(length(&[(row, card)], catalog));
-    let step = step.end(end.collect()).detail(behind(card, catalog));
+    let step = step.end(end.collect()).detail(behind((row, card), catalog));
     match card.expanded {
         Some(is_open) => step.open(is_open, (STEPS, mark(&row.part))),
         None => step,

@@ -4207,13 +4207,15 @@ mod tests {
     /// then. What was typed is written once more behind that answer.
     #[test]
     fn what_the_disk_had_no_room_for_a_moment_ago_is_written_as_the_user_quits() {
-        /// The disk, which is full for so many more files.
+        /// The disk, which is full for so many more files, and the documents it was to take.
         #[derive(Default)]
-        struct Full(AtomicUsize);
+        struct Full(AtomicUsize, Mutex<Vec<String>>);
 
         impl codepuppy_storage::WriteHardening for Full {
             fn restrict_to_owner(&self, path: &Path) -> std::io::Result<()> {
                 let is_full = self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |files| files.checked_sub(1));
+                let name = path.file_name().unwrap().to_string_lossy();
+                self.1.lock().unwrap().push(name.split(".json").next().unwrap().to_owned());
                 match is_full {
                     Ok(_) => Err(std::io::ErrorKind::StorageFull.into()),
                     Err(_) => codepuppy_platform::restrict_file_to_owner(path),
@@ -4238,13 +4240,16 @@ mod tests {
         };
         let mut page = start();
         page.edit("a.txt");
+        // That is on the disk before it is full: no write is on its way that the next one would wait for.
+        draw(&mut page.rt);
+        disk.1.lock().unwrap().clear();
         disk.0.store(2, Ordering::SeqCst);
-        page.rt.key(KeyEvent { key: Key::Text(String::from(" too")), mods: Mods::NONE });
+        assert!(page.host.handle_ime(page.window, &Ime::Commit(String::from(" too")), Some(FOLDER_INPUT_KEY)));
         let typed = feature_conversation::FeatureAction::EditDraft(String::from("not sent yet"));
         page.host.conversation_action(page.window, typed).unwrap();
         page.host.poll_background();
         page.host.shutdown(LONG);
-        assert_eq!(disk.0.load(Ordering::SeqCst), 0, "both were on their way");
+        assert_eq!(disk.1.lock().unwrap()[..2], [".drafts", ".unsaved-files"], "it had no room for either of them");
         drop(page);
 
         let mut page = start();

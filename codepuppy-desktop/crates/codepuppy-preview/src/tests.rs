@@ -696,12 +696,15 @@ fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
             deliver(service, &adapter, fetch_of(&opened).0, &chunks);
             status(service)
         };
-        let is_named = |shown: PreviewStatus| {
-            let body = PictureState::NotDecoded;
-            matches!(shown, PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Image { picture, .. }, .. }) if picture == body)
+        // The picture one that moves begins with is decoded, and of a drawing its words are told.
+        let is_there = |shown: PreviewStatus| {
+            let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Image { picture, .. }, .. }) = shown else {
+                return false;
+            };
+            matches!((format, picture), (MediaFormat::Gif, PictureState::Decoding(_)) | (_, PictureState::NotDecoded))
         };
         service.lay_out_documents(Vec::new());
-        assert!(is_named(show(&mut service)), "{name}: nothing here draws it");
+        assert!(is_there(show(&mut service)), "{name}: no page shows it");
         service.lay_out_documents(PageFormat::all().collect());
         let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { target, .. }, .. }) = show(&mut service)
         else {
@@ -711,7 +714,7 @@ fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
         assert_eq!(shown, Some(PageFormat::Media(format)));
         let failed = Command::LayoutEnded { window: WINDOW, source_digest: digest, is_drawn: false };
         service.apply(failed, &adapter).unwrap();
-        assert!(is_named(status(&service)), "{name} is named when the view could not show it");
+        assert!(is_there(status(&service)), "{name}: the view could not show it");
     }
 
     // AVIF uses the platform media view when available, and reports Unsupported otherwise.

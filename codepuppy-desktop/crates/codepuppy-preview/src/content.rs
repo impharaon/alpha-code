@@ -31,7 +31,7 @@ impl OfficeFormat {
     }
 }
 
-/// Recordings and films, and the pictures whose pixels are not decoded here because they move or are drawn.
+/// Recordings and films, and the pictures a page shows as they are: they move, are drawn, or are not decoded here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MediaFormat {
     Mp3,

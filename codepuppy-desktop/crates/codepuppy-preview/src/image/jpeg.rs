@@ -3,7 +3,7 @@
 //! The inverse transform, the smoothing of halved colour and the colour conversion are those of the
 //! Independent JPEG Group's decoder, step by step, so a picture has the pixels other programs show.
 
-use super::{Canvas, MAX_HELD_BYTES, Picture};
+use super::{Canvas, MAX_HELD_BYTES, Picture, turn};
 use crate::office::CancellationToken;
 
 /// The place of each coefficient in its block, in the order they are sent.
@@ -425,7 +425,7 @@ impl Scan<'_> {
 pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     let mut tables = Tables::default();
     let mut frame: Option<Frame> = None;
-    let mut transform = None;
+    let (mut transform, mut held) = (None, None);
     let mut reader = Bits::new(bytes);
     let mut is_drawn = false;
     if reader.next_marker()? != 0xd8 {
@@ -460,6 +460,7 @@ pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture
                 read_scan(frame, &tables, data, &mut reader, cancel)?;
                 is_drawn = !frame.progressive;
             }
+            0xe1 => held = held.or_else(|| turn(data)),
             0xee => transform = data.strip_prefix(b"Adobe").and_then(|adobe| adobe.get(6)).copied(),
             _ => {}
         }
@@ -480,7 +481,31 @@ pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture
     if frame.components.iter().any(|component| component.steps.is_none()) {
         return None;
     }
-    paint(&frame, transform, cancel)
+    let picture = paint(&frame, transform, cancel)?;
+    match held {
+        Some(turn @ 2..) => upright(&picture, turn, cancel),
+        _ => Some(picture),
+    }
+}
+
+/// `picture`, which was taken with the camera held as `turn` says, the way the photographer saw it.
+fn upright(picture: &Picture, turn: u32, cancel: &CancellationToken) -> Option<Picture> {
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    let is_on_its_side = turn >= 5;
+    let (across, down) = if is_on_its_side { (height, width) } else { (width, height) };
+    let pixels = picture.rgba.as_chunks::<4>().0;
+    let mut canvas = Canvas::new(across, down, cancel)?;
+    let mut row = vec![[0; 4]; across];
+    for y in 0..down {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let (x, y) = if is_on_its_side { (y, x) } else { (x, y) };
+            let x = if matches!(turn, 2 | 3 | 7 | 8) { width - 1 - x } else { x };
+            let y = if matches!(turn, 3 | 4 | 6 | 7) { height - 1 - y } else { y };
+            *pixel = pixels[y * width + x];
+        }
+        canvas.push(row.as_flattened())?;
+    }
+    canvas.finish()
 }
 
 fn read_scan(

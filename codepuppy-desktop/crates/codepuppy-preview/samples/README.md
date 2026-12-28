@@ -18,6 +18,8 @@ written for these tests. Nothing here is copied from a user or a third party.
 | `pillow-grey16.png` | Pillow 12.2.0 | 40×24 pixels of 16 bits, `(1365x + 521y) mod 65536` |
 | `ffmpeg-adam7.png` | FFmpeg 8.1 | the same disc with alpha, interlaced |
 | `pillow-baseline.jpg` `pillow-progressive.jpg` | Pillow 12.2.0 | the same disc at quality 80, with 4:2:0 and 4:4:4 colours |
+| `pillow-turned.jpg` | Pillow 12.2.0 | the first of them, taken with the camera on its side (Exif orientation 6) |
 
 The GIF and WebP samples of the same producer stand in `src/image.rs` as hexadecimal text. The digests the
-tests compare decoded pixels with are those of Pillow's own `convert("RGBA").tobytes()`.
+tests compare decoded pixels with are those of Pillow's own `convert("RGBA").tobytes()`, of a photo after its
+`ImageOps.exif_transpose`.

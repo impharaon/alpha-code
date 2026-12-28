@@ -1066,6 +1066,8 @@ fn a_wallet_session_that_stayed_goes_while_the_application_runs_or_with_the_next
     };
     sign_in(&host, &outside, window, SUBJECT);
     let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    // The sign-out writes down once whose the unsent messages are.
+    poll_until(&host, "the rest of the sign-out", |host| host.pending_background_jobs() == 0);
     // Not at every frame.
     for _ in 0..50 {
         host.run_due_work();

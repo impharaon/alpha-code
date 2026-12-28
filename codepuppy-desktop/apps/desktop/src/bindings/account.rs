@@ -16,6 +16,7 @@ use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
+use codepuppy_permissions::partitions::policy_account;
 use codepuppy_ui::{
     ChoiceLabel, I18nCatalog, Locale, Message, ThemeChoice, format_change, format_money, grouped, yuan,
 };
@@ -357,7 +358,14 @@ pub fn facts(snapshot: &AccountSnapshot) -> AccountFacts {
     let account_usable = summary.is_some_and(|summary| {
         summary.status == MembershipState::Active || balance.is_some_and(|money| money.amount_minor >= 0)
     });
-    AccountFacts { epoch: snapshot.epoch, logged_in, account_usable, verified: !logged_in || balance.is_some() }
+    let account = snapshot.account.as_ref().and_then(policy_account).map(|account| account.key().to_owned());
+    AccountFacts {
+        epoch: snapshot.epoch,
+        account,
+        logged_in,
+        account_usable,
+        verified: !logged_in || balance.is_some(),
+    }
 }
 
 /// Process-level endpoint pins read once at start (`CODEPUPPY_*_URL`); empty values do not pin.

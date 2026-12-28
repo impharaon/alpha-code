@@ -521,7 +521,13 @@ pub fn first_window(options: &LaunchOptions, later: &[String], instance: Running
 /// the language of the system.
 pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError> {
     let workspace = workspace.map(chosen_folder).transpose()?;
-    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+    let account = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: false,
+        account_usable: false,
+        verified: true,
+    };
     Ok(HostConfig { workspace, account, catalog: CatalogFacts::shipped(), locale: Locale::ZhCn })
 }
 

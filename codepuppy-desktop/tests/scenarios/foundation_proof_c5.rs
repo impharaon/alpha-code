@@ -76,6 +76,7 @@ use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineApproval, EngineConnectionHandle, EngineEndpoint, EngineHttpClient,
     EngineLiveNotification, EngineReadError, HandshakeError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
 };
+use codepuppy_models::KeptOffer;
 use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::CapabilityRulesDocument;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
@@ -596,7 +597,7 @@ impl Machine {
         (composed.desktop_host(config), activator)
     }
 
-    /// What earlier runs left in the data root: the catalog the platform sent.
+    /// What earlier runs left in the data root: the catalog the platform sent the user.
     fn ran_before(&self) {
         let composition = self.root.compose();
         let mut catalog = serde_json::from_str::<Value>(MODEL_CATALOG).unwrap()["value"].take();
@@ -605,7 +606,9 @@ impl Machine {
         model["display"] = json!({ "name": "Fable", "brand": "test" });
         catalog["pricing_basis_model_id"] = json!("fable");
         catalog["data"] = json!([model]);
-        write(composition.layout.path(LayoutKey::LiveModels), catalog.to_string().as_bytes());
+        let account = format!("acct:{}", Sha256Digest::hash_bytes(SUBJECT.as_bytes()).to_hex());
+        let kept = KeptOffer::file(Some(&account), Some(catalog.to_string().as_bytes())).unwrap();
+        write(composition.layout.path(LayoutKey::LiveModels), &kept);
     }
 
     /// How many processes of this machine run this engine.

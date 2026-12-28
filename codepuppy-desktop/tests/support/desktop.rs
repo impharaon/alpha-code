@@ -323,7 +323,7 @@ pub fn catalog() -> CatalogFacts {
 }
 
 pub fn signed_in() -> AccountFacts {
-    AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true }
+    AccountFacts { epoch: AccountEpoch::new(1), account: None, logged_in: true, account_usable: true, verified: true }
 }
 
 /// The directory every test window opens its chat in.

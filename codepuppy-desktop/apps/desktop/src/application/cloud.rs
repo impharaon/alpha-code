@@ -2095,7 +2095,7 @@ pub(super) mod tests {
         let EngineModelRef { provider_id, model_id } = model();
         let config = crate::HostConfig {
             workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
-            account: AccountFacts { epoch, logged_in: true, account_usable: true, verified: true },
+            account: AccountFacts { epoch, account: None, logged_in: true, account_usable: true, verified: true },
             catalog: CatalogFacts {
                 platform_provider_id: Some(provider_id),
                 catalog: Some(ModelCatalog {

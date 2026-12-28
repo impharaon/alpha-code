@@ -177,7 +177,13 @@ pub fn found() -> DiscoveredEndpoints {
 pub fn signed_out_config() -> HostConfig {
     HostConfig {
         workspace: Some(workspace()),
-        account: AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true },
+        account: AccountFacts {
+            epoch: AccountEpoch::new(1),
+            account: None,
+            logged_in: false,
+            account_usable: false,
+            verified: true,
+        },
         catalog: catalog(),
         locale: Locale::EnUs,
     }

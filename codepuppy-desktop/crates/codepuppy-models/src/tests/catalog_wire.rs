@@ -297,7 +297,13 @@ fn snapshot_for(doc: &Value) -> crate::Snapshot {
     };
     models.apply(Command::CatalogChanged(facts)).unwrap();
     models.apply(Command::ModelTraitsChanged(model_traits_index(Some(&platform), Some(&byok)))).unwrap();
-    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    let account = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: true,
+        account_usable: true,
+        verified: true,
+    };
     models.apply(Command::AccountFactsArrived(account)).unwrap().clone()
 }
 
@@ -347,7 +353,13 @@ fn refreshed_service() -> Chat {
     };
     models.apply(Command::CatalogChanged(start)).unwrap();
     models.apply(Command::PlatformCatalogArrived(platform)).unwrap();
-    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    let account = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: true,
+        account_usable: true,
+        verified: true,
+    };
     models.apply(Command::AccountFactsArrived(account)).unwrap();
     models
 }
@@ -467,16 +479,34 @@ fn ac07_a_refresh_that_drops_the_chosen_platform_model_keeps_the_choice_and_neve
     assert!(!gone.choices.iter().any(|choice| choice.key == chosen), "it is not offered any more");
 
     // The balance is not read yet: what does not depend on it still holds.
-    let unread = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: false, verified: false };
+    let unread = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: true,
+        account_usable: false,
+        verified: false,
+    };
     let snapshot = models.apply(Command::AccountFactsArrived(unread)).unwrap();
     assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
     // Out of credit: paying would not bring the model back.
-    let broke = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: false, verified: true };
+    let broke = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: true,
+        account_usable: false,
+        verified: true,
+    };
     let snapshot = models.apply(Command::AccountFactsArrived(broke)).unwrap();
     assert_eq!(snapshot.selected_invalid, Some(SelectedInvalidReason::ProviderGone));
 
     // The model is back: the same choice runs again without being made again.
-    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    let account = AccountFacts {
+        epoch: AccountEpoch::new(1),
+        account: None,
+        logged_in: true,
+        account_usable: true,
+        verified: true,
+    };
     models.apply(Command::AccountFactsArrived(account)).unwrap();
     let back = models.apply(Command::PlatformCatalogArrived(decode_v4(&v4()).unwrap())).unwrap();
     assert_eq!((back.executable_target.as_ref(), back.send_block), (Some(&chosen), None));

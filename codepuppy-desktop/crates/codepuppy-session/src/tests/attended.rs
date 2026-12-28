@@ -6,6 +6,7 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::PromptDelivery;
 
+use super::chats::{kept, list};
 use super::timeline::live;
 use super::{dir, key, session};
 use crate::attended::{ChatLeft, ChatNews, ChatWaits, NewsOfChat};
@@ -109,6 +110,8 @@ fn every_chat_is_over_with_its_account() {
 #[test]
 fn what_a_chat_waits_for_is_told_with_its_name() {
     let mut sessions = chats();
+    // The engine names a chat it has.
+    list(&mut sessions, vec![kept("ses_1", None, 1, &dir())]);
     sessions.apply(Command::ChatRenamed { session: session("ses_1"), name: String::from("The report") }).unwrap();
     let asks = || ChatWaits::Permission(String::from("Run a command"));
     let news = sessions.waits(session("ses_1"), asks(), "per_1");

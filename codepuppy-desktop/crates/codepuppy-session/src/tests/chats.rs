@@ -105,12 +105,12 @@ fn a_chat_that_was_just_started_is_listed_and_one_nothing_is_known_of_is_not() {
     assert_eq!(titles(&sessions, &dir(), ""), ["你好"]);
 }
 
-fn kept(id: &str, title: Option<&str>, updated_ms: u64, directory: &CanonicalDirectory) -> ListedChat {
+pub(super) fn kept(id: &str, title: Option<&str>, updated_ms: u64, directory: &CanonicalDirectory) -> ListedChat {
     let (session, title) = (session(id), title.map(str::to_owned));
     ListedChat { session, title, updated_ms, directory: directory.clone(), project: None }
 }
 
-fn list(sessions: &mut SessionService, chats: Vec<ListedChat>) {
+pub(super) fn list(sessions: &mut SessionService, chats: Vec<ListedChat>) {
     sessions.apply(Command::ChatsListed(ChatListing { chats, ..ChatListing::default() })).unwrap();
 }
 

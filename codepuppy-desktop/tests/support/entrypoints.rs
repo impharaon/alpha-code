@@ -1090,7 +1090,12 @@ impl EngineState {
     }
 
     pub fn publish(&mut self, kind: &str, data: &Value, session: &str) {
-        let mut event = json!({ "id": self.mint("evt"), "type": kind, "created": NOW, "data": data });
+        let id = self.mint("evt");
+        self.publish_as(&id, kind, data, session);
+    }
+
+    fn publish_as(&mut self, id: &str, kind: &str, data: &Value, session: &str) {
+        let mut event = json!({ "id": id, "type": kind, "created": NOW, "data": data });
         if let Some(chat) = self.chats.get(session) {
             event["location"] = chat.location.clone();
         }
@@ -1155,8 +1160,9 @@ impl EngineState {
     }
 
     pub fn end_turn(&mut self, session: &str, outcome: &str) {
-        let idle =
-            json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
+        // The engine names the message after the event that made it.
+        let id = self.mint("idle");
+        let idle = json!({ "id": format!("msg_{id}"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
         let chat = self.chats.get_mut(session).unwrap();
         chat.messages.push(idle);
         (chat.running, chat.idle) = (false, Some(NOW as u64 + self.minted as u64));
@@ -1165,7 +1171,7 @@ impl EngineState {
         if outcome == "interrupted" {
             ended["reason"] = json!("user");
         }
-        self.publish(&format!("session.execution.{outcome}"), &ended, session);
+        self.publish_as(&format!("evt_{id}"), &format!("session.execution.{outcome}"), &ended, session);
     }
 }
 

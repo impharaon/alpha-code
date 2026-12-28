@@ -724,10 +724,15 @@ fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
         assert!(shown.iter().any(|words| words == wanted), "{wanted} in {shown:?}");
     }
     assert!(!shown.iter().any(|words| words == "第 8 页"));
-    press(&mut rt, "conversation/item-web:detail-0:all");
-    assert!(shows(&rt, "第 9 页"));
-    let opened = does(&mut rt, &props, "conversation/item-web:detail-0:page-2");
+    let third = "conversation/item-web:detail-0:page-2";
+    let opened = does(&mut rt, &props, third);
     assert_eq!(opened, Some(FeatureAction::OpenLink(text("https://example.com/2?a=b"))));
+    // What is long scrolls in its place, and the way to the rest is under it.
+    let (x, y) = rt.find(third).unwrap();
+    rt.wheel(x, y, -2_000.0);
+    settle(&mut rt);
+    press(&mut rt, "conversation/item-web:detail-0:all");
+    assert!(shows(&rt, "第 9 页"), "{:?}", words(&rt));
 }
 
 /// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.
@@ -1191,7 +1196,8 @@ fn a_turn_whose_next_try_answered_did_not_fail_and_a_try_says_which_it_is() {
     let slow = retries(Some(FailureCause::Net { layer, host: Some(text("api.example.com")) }));
     assert_eq!(says(&slow), "正在重试 · 第 2 次 · 连接超时");
     assert_eq!(says(&retries(None)), "正在重试 · 第 2 次 · 上次请求没有成功");
-    assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..slow }), "");
+    let over = runtime(&ViewProps { execution: ExecutionView::Idle, ..slow });
+    assert!(find(&over, "conversation/turn-msg_1:steps").is_none() && !shows(&over, "正在重试"));
 }
 
 /// A turn that was stopped says by whom and goes on with a press, which says nothing in the name of the user. Only the
@@ -1233,8 +1239,8 @@ fn a_turn_that_was_stopped_goes_on_with_a_press_and_without_a_bubble() {
     }
 
     // Until the engine has it, and then, nothing stands there but what is done.
-    let (sent, words) = (message("msg_3"), text("继续"));
-    let sending = SendingView { message: sent, text: words, attachments: Vec::new(), waits: false, goes_on: true };
+    let (sent, said_of_it) = (message("msg_3"), text("继续"));
+    let sending = SendingView { message: sent, text: said_of_it, attachments: Vec::new(), waits: false, goes_on: true };
     let on_its_way = ViewProps { sending: vec![sending], execution: ExecutionView::Running, ..props.clone() };
     let mut rows = rows;
     let goes_on = TimelineRowView { is_users: true, begins_turn: true, ..row("go", TimelineItemView::GoesOn) };
@@ -1243,7 +1249,9 @@ fn a_turn_that_was_stopped_goes_on_with_a_press_and_without_a_bubble() {
     for props in [&on_its_way, &went_on] {
         let rt = runtime(props);
         assert!(find(&rt, "conversation/turn-msg_3").is_some());
-        assert!(find(&rt, "conversation/turn-msg_3:begins").is_none() && !shows(&rt, "继续"));
+        assert!(
+            find(&rt, "conversation/turn-msg_3:begins").is_none() && !words(&rt).iter().any(|words| words == "继续")
+        );
         assert!(find(&rt, "conversation/item-go").is_none() && find(&rt, "conversation/item-msg_3:text:0").is_none());
     }
     assert!(shows(&runtime(&went_on), "，有一座山"));

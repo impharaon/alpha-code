@@ -668,6 +668,25 @@ fn a_message_with_a_file_that_was_never_read_is_the_same_again() {
     assert_eq!((ids[0] == ids[1], ids[1] == ids[2]), (true, false));
 }
 
+/// The engine may have a message before anybody read what is in its files: that is known of what was sent all the same, but
+/// not of what a file is by then.
+#[test]
+fn what_was_in_a_file_is_known_of_a_message_that_arrived_before_it_was_read() {
+    let chat = key(1, Some("ses_1"));
+    for (says, read) in [(0x21, Some(digest(0x03))), (0x22, None)] {
+        let mut has = Windows::new();
+        has.writes(&chat, "said");
+        has.sessions.apply(Command::AttachUnread { key: chat.clone(), attachment: audio() }).unwrap();
+        has.sessions.look_at_files(&chat, &told(0x21));
+        let (said, _) = has.sends(&chat);
+        let sent = |has: &Windows| has.sessions.snapshot().sent_file(&said, &audio().url);
+        assert_eq!(sent(&has), None, "it did not arrive yet");
+        has.sessions.settle_prompt_submission(&said, PromptAdmission::Admitted.into()).unwrap();
+        has.sessions.note_files_read(&said, &version_of(says, 0x03));
+        assert_eq!(sent(&has), Some(FileVersion { told: Some(digest(0x21)), read, before: None }), "{says:x}");
+    }
+}
+
 /// One draft that came back is in two windows as it is pressed again with an edited file: it is one draft still, and gone
 /// from both.
 #[test]

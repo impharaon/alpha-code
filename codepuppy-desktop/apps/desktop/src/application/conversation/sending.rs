@@ -631,14 +631,13 @@ impl HostCore {
         let (prompts, check) = (self.server.prompts().cloned(), self.file_check());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
-            match (check.holds_back(&rec), &prompts) {
+            let (files, why) = sent.looks_last(codepuppy_engine::read_as_pressed, || check.holds_back(&rec));
+            let receipt = match (why, &prompts) {
                 (Some(why), _) => PromptReceipt::held_back(why),
-                (None, Some(p)) => {
-                    let files = sent.compares_files(codepuppy_engine::read_as_pressed);
-                    PromptReceipt { files, ..codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call) }
-                }
+                (None, Some(p)) => codepuppy_session::send_what_did_not_arrive(p.as_ref(), &sent, call),
                 (None, None) => PromptReceipt::unanswered(),
-            }
+            };
+            PromptReceipt { files, ..receipt }
         });
         let Ok(_) = self.submit(job) else {
             self.conversation.session.outgoing_step_not_begun(id, now_ms);

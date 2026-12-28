@@ -20,7 +20,7 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::comments::Claim;
-use crate::composer::{ENGINE_AGENT, SentCommand};
+use crate::composer::{ENGINE_AGENT, Mentioned, SentCommand, mentioned_in};
 use crate::dock::InboxEvent;
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::prompt::{FileVersion, PromptOrigin, agent_of_tier, same_revision};
@@ -978,6 +978,12 @@ impl SessionService {
             }
             version.map(|version| draft.revisions.insert(url.clone(), version));
         }
+        let named =
+            mentioned_in(&draft.text, &draft.mentions).into_iter().filter_map(|(_, mention)| match &mention.of {
+                Mentioned::File { url, .. } => Some((url.clone(), now(url, None)?)),
+                _ => None,
+            });
+        draft.named = named.collect();
         self.snapshot.keep_unsent_with_back(key, &back, &mut self.typed);
     }
 
@@ -987,7 +993,10 @@ impl SessionService {
         if files.is_empty() {
             return;
         }
-        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
+        let Snapshot { outgoing, submissions, sent_files, .. } = &mut self.snapshot;
+        for (url, known) in sent_files.get_mut(id).into_iter().flatten() {
+            files.get(url).filter(|read| read.told == known.told).into_iter().for_each(|read| *known = *read);
+        }
         let of_record = outgoing.get_mut(id).map(|rec| {
             rec.disk_dirty = true;
             (&mut rec.confirmed, &mut rec.submission.parts)
@@ -1686,6 +1695,7 @@ impl SessionService {
         for key in keys_to_clean {
             let back = self.back_in(&key);
             if is_removed && back.last().is_some_and(|own| own.message != *message) {
+                self.snapshot.drafts.entry(key).and_modify(|draft| draft.loses_agent_of(is_gone));
                 continue;
             }
             let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
@@ -1710,15 +1720,11 @@ impl SessionService {
                 } else if draft.text.is_empty() {
                     draft.attachments.clear();
                     draft.revisions.clear();
-                    (draft.model, draft.variant, draft.agent) = (None, None, None);
+                    (draft.model, draft.variant) = (None, None);
                     self.snapshot.clear_comments(&key);
                 }
             }
-            if let Some(rec) = rec
-                && key == rec.key
-            {
-                draft.agent = draft.agent.filter(|agent| Some(agent) != rec.confirmed.agent.as_ref());
-            }
+            draft.loses_agent_of(is_gone);
             if !draft.is_blank() {
                 self.snapshot.drafts.insert(key.clone(), draft);
             }
@@ -1996,6 +2002,7 @@ impl SessionService {
 impl crate::Snapshot {
     /// The engine that had `id` has it no more: what comes of it from here on is said by its next hand-over.
     fn forget_admitted(&mut self, session: &SessionId, id: &MessageId) {
+        self.sent_files.remove(id);
         if let Some(ids) = self.admitted.get_mut(session) {
             ids.retain(|admitted| admitted != id);
         }

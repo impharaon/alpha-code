@@ -101,6 +101,9 @@ pub struct Draft {
     /// The agent the user picked. A tier with an agent of its own goes before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The message that agent was picked for, which is on its way or came back. `None` when it was picked for this draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_of: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<EngineModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +116,10 @@ pub struct Draft {
     /// they were at the press. One of which nothing is known goes out as it is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revisions: BTreeMap<String, FileVersion>,
+    /// What the system said at the press of the files its text names. They go out as they are by then, so this holds nothing
+    /// back: it only says afterwards whether one is still what was sent.
+    #[serde(skip)]
+    pub(crate) named: BTreeMap<String, FileVersion>,
     /// The message it is, which came back and which the user changed nothing of since: pressed again it is that one and
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,8 +129,20 @@ pub struct Draft {
 impl Draft {
     /// Whether the user sees nothing in it that they wrote or chose.
     pub fn is_blank(&self) -> bool {
-        let Self { text, attachments, agent, model, variant, mentions: _, revisions: _, made_of: _ } = self;
+        let Self { text, attachments, agent, model, variant, .. } = self;
         text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
+    }
+
+    /// The user picked `agent` for it, or none.
+    pub(crate) fn works_as(&mut self, agent: Option<String>) {
+        (self.agent, self.agent_of) = (agent, None);
+    }
+
+    /// The messages `is_gone` names are none any more, and with one of them goes the agent that was picked for it.
+    pub(crate) fn loses_agent_of(&mut self, is_gone: impl Fn(&MessageId) -> bool) {
+        if self.agent_of.as_ref().is_some_and(is_gone) {
+            self.works_as(None);
+        }
     }
 
     /// `mention` was picked.
@@ -471,6 +490,8 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// What the files of those were as they were sent, by their addresses.
+    pub(crate) sent_files: BTreeMap<MessageId, BTreeMap<String, FileVersion>>,
     /// The messages that are commands, by their ids here. Nothing else says that one is a command, and it is known
     /// before the first one goes out. The engine makes messages of its own of them.
     commands: BTreeMap<MessageId, CommandSent>,
@@ -571,6 +592,11 @@ impl Snapshot {
     /// The session that admitted `message_id`.
     pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
+    }
+
+    /// What the file at `url` was as the admitted `message` was sent with it. `None` where nobody knows.
+    pub fn sent_file(&self, message: &MessageId, url: &str) -> Option<FileVersion> {
+        self.sent_files.get(message)?.get(url).copied()
     }
 
     /// The message the user sent from here that `message` of `session` is: itself, or the command the engine made

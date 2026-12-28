@@ -102,7 +102,7 @@ pub struct PreparedPrompt {
 impl PreparedPrompt {
     /// `read` says what is in its files where a message it repeats may have arrived: what is the same is not sent again.
     /// And what is in a clip that may be another one than its transcript is of. Returns that ([`PromptReceipt::files`]).
-    pub fn compares_files(
+    pub(crate) fn compares_files(
         &mut self,
         read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
     ) -> BTreeMap<String, FileVersion> {
@@ -112,6 +112,16 @@ impl PreparedPrompt {
         let files = if asked.is_empty() { asked } else { read(&asked) };
         self.confirmed.files_read(&mut self.submission.parts, &files);
         files
+    }
+
+    /// The last look at its files: what is `read` in them ([`Self::compares_files`]), and whether one of them `holds_back` the
+    /// message. That is asked last: of one that was written once more since nobody knows what was said in it.
+    pub fn looks_last(
+        &mut self,
+        read: impl FnOnce(&BTreeMap<String, FileVersion>) -> BTreeMap<String, FileVersion>,
+        holds_back: impl FnOnce() -> Option<HeldBack>,
+    ) -> (BTreeMap<String, FileVersion>, Option<HeldBack>) {
+        (self.compares_files(read), holds_back())
     }
 
     /// The draft it was made from.
@@ -447,7 +457,7 @@ impl SessionService {
                 draft.model = model;
                 draft.variant = variant;
             }),
-            Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.agent = agent),
+            Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.works_as(agent)),
             Command::PickOffer { key, picked } => self.offer_picked(key, picked),
             Command::SelectTier { key, tier } => {
                 self.snapshot.chosen_tiers.insert(key.clone(), tier);
@@ -1703,7 +1713,9 @@ impl SessionService {
                 had.revisions.extend(draft.revisions);
                 had.prune_revisions();
                 draft.mentions.into_iter().for_each(|mention| had.mention(mention));
-                had.agent = draft.agent.or(had.agent.take());
+                if draft.agent.is_some() {
+                    (had.agent, had.agent_of) = (draft.agent, draft.agent_of);
+                }
                 if draft.model.is_some() {
                     (had.model, had.variant) = (draft.model, draft.variant);
                 }
@@ -1751,7 +1763,7 @@ impl SessionService {
                 draft.mention(mention);
             }
             if let Then::WorkAs(agent) = then {
-                draft.agent = Some(agent);
+                draft.works_as(Some(agent));
             }
         });
     }
@@ -2178,6 +2190,9 @@ impl SessionService {
             if !admitted.contains(message_id) {
                 admitted.push(message_id.clone());
             }
+            // One that is attached as well was sent as that.
+            let files = confirmed.named.iter().chain(&confirmed.revisions).map(|(url, file)| (url.clone(), *file));
+            self.snapshot.sent_files.entry(message_id.clone()).or_default().extend(files);
             self.record_agent(session, sent);
             let is_last = self.snapshot.last_models.get(session).is_none_or(|(since, _)| *since <= sent.pressed);
             if let Some(last) = self.snapshot.last_model(submission).filter(|_| is_last) {

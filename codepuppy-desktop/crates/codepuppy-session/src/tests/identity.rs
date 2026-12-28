@@ -153,7 +153,7 @@ fn attachment(url: &str) -> AttachmentRef {
     AttachmentRef { mime: String::new(), url: url.to_owned(), filename }
 }
 
-fn commented_line(path: &str) -> CommentedLine {
+pub(super) fn commented_line(path: &str) -> CommentedLine {
     CommentedLine {
         path: path.to_owned(),
         side: ChangeSide::New,

@@ -260,5 +260,14 @@ pub fn read_published(path: &Path) -> Result<PublishedList, NoList> {
     }
 }
 
+/// What counts of the list at `path`: nothing of one that is none. One that cannot be read does not say that nothing is
+/// installed.
+pub fn read_what_counts(path: &Path) -> Result<PublishedList, NoList> {
+    match read_published(path) {
+        Err(NoList::Unreadable) => Err(NoList::Unreadable),
+        listed => Ok(listed.unwrap_or_default()),
+    }
+}
+
 #[cfg(test)]
 mod tests;

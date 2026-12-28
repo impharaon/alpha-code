@@ -18,6 +18,8 @@ struct Memory {
     reads: Cell<usize>,
     writes: Cell<usize>,
     write_fails: bool,
+    /// Another program holds the last-good document: it can be replaced, and not read.
+    is_held: Cell<bool>,
 }
 
 impl Memory {
@@ -33,6 +35,7 @@ impl Memory {
             reads: Cell::default(),
             writes: Cell::default(),
             write_fails: false,
+            is_held: Cell::default(),
         }
     }
 
@@ -62,6 +65,9 @@ impl EngineConfigStore for Memory {
 
     fn read_last_good(&self) -> Result<RawReadOutcome, StorageFailure> {
         self.reads.set(self.reads.get() + 1);
+        if self.is_held.get() {
+            return Err(StorageFailure::Other);
+        }
         Ok(self.last_good.borrow().clone().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
     }
 
@@ -258,6 +264,29 @@ fn what_was_decided_on_a_page_counts_also_when_the_file_of_the_user_cannot_be_re
     store.write_fails = true;
     let report = project_user_engine_config(&store, Some(&page("seven")));
     assert_eq!(report.outcome, ProjectionOutcome::WriteFailed(MutationFailure::definite(StorageFailure::StorageFull)));
+}
+
+/// While the file of the user is not one, the last document alone has what they wrote. One that cannot be read either is
+/// not taken for one without it: nothing is written over it, and nobody is told that the engine got it.
+#[test]
+fn what_the_user_wrote_outlives_a_last_good_that_cannot_be_read_for_a_moment() {
+    let of_page = layers(&json!({}), &json!({ "agents": { "build": { "disable": true } } }));
+    let first = Memory::user(r#"{ "commands": { "foo": { "template": "go" } } }"#);
+    project_user_engine_config(&first, Some(&of_page));
+    let good = first.last_good.take().unwrap();
+
+    let store = Memory::user(r#"{ "commands": "#).seeded(&good);
+    store.is_held.set(true);
+    let held = project_user_engine_config(&store, Some(&of_page)).outcome;
+    let is_as_it_was = store.last_good.borrow().as_deref() == Some(&good[..]);
+    store.is_held.set(false);
+    let after = project_user_engine_config(&store, Some(&of_page)).outcome;
+    assert_eq!(
+        (matches!(held, ProjectionOutcome::WriteFailed(_)), is_as_it_was, read(&store)["commands"]["foo"].clone()),
+        (true, true, json!({ "template": "go" })),
+        "{held:?}"
+    );
+    assert!(matches!(after, ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Present, .. }), "{after:?}");
 }
 
 #[test]

@@ -686,6 +686,8 @@ pub struct DraftView {
     pub diff: Vec<UnifiedDiffHunkView>,
     /// The file holds no text any more, so nobody can say what a save changes.
     pub incomparable: bool,
+    /// What somebody else made of it, which [`DraftStep::Overwrite`] writes over: that version, and no later one.
+    pub outside: Option<RevisionToken>,
 }
 
 /// One row of [`DRAFT_KEY`].
@@ -1047,6 +1049,7 @@ impl FeatureAction {
     pub const fn depends_on(&self) -> &'static [DrawnFor] {
         match self {
             Self::SelectTab(_) | Self::ChooseDirectory => &[],
+            Self::OverwriteFile { .. } => &[DrawnFor::Folder, DrawnFor::Version],
             Self::SwitchDirectory
             | Self::KeepDirectory
             | Self::OpenDirectory { .. }
@@ -1066,7 +1069,6 @@ impl FeatureAction {
             | Self::InsertLine { .. }
             | Self::RemoveLine { .. }
             | Self::SaveFile { .. }
-            | Self::OverwriteFile { .. }
             | Self::DiscardFile { .. }
             | Self::NewTerminal
             | Self::SelectTerminal { .. }

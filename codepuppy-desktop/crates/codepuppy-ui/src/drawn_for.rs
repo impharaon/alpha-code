@@ -13,4 +13,6 @@ pub enum DrawnFor {
     Folder,
     /// The chat the window is in.
     Chat,
+    /// What somebody else wrote into the edited file meanwhile, where the page says so.
+    Version,
 }

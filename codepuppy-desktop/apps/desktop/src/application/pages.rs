@@ -81,6 +81,10 @@ impl HostCore {
                 drawn.draft.as_ref().map(|chat| &chat.workspace) == state.chat.as_ref().map(|chat| &chat.workspace)
             }
             DrawnFor::Chat => drawn.draft == self.draft_key(window),
+            DrawnFor::Version => {
+                let edited = drawn.workspace.as_ref().and_then(|page| page.props.draft.as_ref());
+                edited.is_none_or(|edited| edited.outside == self.written_outside(window, &edited.path))
+            }
         }
     }
 

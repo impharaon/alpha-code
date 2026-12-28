@@ -1343,6 +1343,13 @@ impl HostCore {
         Ok(Some(feature_workspace::ViewProps { typed, ..drawn.props.clone() }))
     }
 
+    /// What somebody else wrote into `path`, which `window` edits, as far as the page says so.
+    pub(super) fn written_outside(&self, window: WindowId, path: &str) -> Option<RevisionToken> {
+        let directory = self.windows.get(&window)?.chat.as_ref()?.directory.clone();
+        let file = DraftKey { directory, path: path.to_owned() };
+        self.workspace.service.with_work(window, |work| work.drafts.get(&file)?.outside())
+    }
+
     /// Where the file on `page`, which was pressed, is listed there. The row of a file is known by its name, so the
     /// press on it goes with the row to the frame that was drawn since and brings the place it has in that one.
     fn file_as_pressed(&self, window: WindowId, page: &feature_workspace::ViewProps, index: usize) -> Option<usize> {
@@ -6020,5 +6027,31 @@ mod tests {
             (folder.read("a.txt").as_str(), folder.read("b.txt").as_str(), dirty(&page)),
             ("one mine mine\n", "outside b\n", vec![String::from("b.txt")]),
         );
+    }
+
+    /// Somebody wrote the file once more since the page said what it holds, and the first of two presses finds that
+    /// out: the second one was made on the page of the version before.
+    #[test]
+    fn a_press_writes_over_the_version_of_the_file_that_was_drawn_and_over_no_later_one() {
+        let folder = Folder::new("pressed-version", &[("a.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("printf 'first\\n' >a.txt");
+        page.press("workspace/file-save");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileChangedOutside.key()]);
+        page.outside("printf 'second\\n' >a.txt");
+        let (x, y) = page.rt.find("workspace/file-overwrite").unwrap();
+        page.host
+            .workspace_action(page.window, WorkspaceAction::OverwriteFile { path: String::from("a.txt") })
+            .unwrap();
+        settle(&page.host);
+        page.rt.pointer_down(x, y);
+        page.rt.pointer_up(x, y);
+        page.rt.frame(1.0 / 60.0);
+        draw(&mut page.rt);
+        assert_eq!(folder.read("a.txt"), "second\n", "nobody was shown that it says so by now");
+
+        page.press("workspace/file-overwrite");
+        assert_eq!(folder.read("a.txt"), "one mine\n");
     }
 }

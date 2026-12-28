@@ -448,6 +448,7 @@ pub fn show_work(
             problem: draft.error().map(draft_problem),
             diff: parts.unwrap_or_default().into_iter().map(changed_part).collect(),
             incomparable,
+            outside: draft.outside(),
         }
     });
 }

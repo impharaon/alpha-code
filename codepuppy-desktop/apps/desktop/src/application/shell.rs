@@ -8,7 +8,7 @@ use codepuppy_storage::AppStateFileStore;
 use codepuppy_ui::Columns;
 use codepuppy_ui::components::Toast;
 use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
-use codepuppy_workspace::{SidebarLayoutV1, ZoomStep};
+use codepuppy_workspace::{InterfaceLanguage, SidebarLayoutV1, ZoomStep};
 
 use super::*;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
@@ -118,8 +118,8 @@ pub(super) enum ShellEffect {
         window: WindowId,
         text: String,
     },
-    /// The stored arrangement was read: the windows are as wide as they were.
-    Arranged,
+    /// The stored arrangement was read: the windows are as wide as they were, and speak the language that was picked.
+    Arranged(Option<InterfaceLanguage>),
     /// A window says beside its page that something went well.
     Say(WindowId, Message),
 }
@@ -199,7 +199,8 @@ impl HostCore {
                 self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: true })
             }
             ShellEffect::Say(window, message) => self.say_done(window, message),
-            ShellEffect::Arranged => {
+            ShellEffect::Arranged(language) => {
+                self.language_read(language);
                 for state in self.windows.values_mut() {
                     arrange_columns(&self.shell.layout, &mut state.columns);
                 }
@@ -213,7 +214,7 @@ impl HostCore {
     pub(super) fn arrangement_cleared(&mut self) {
         self.shell.cleared();
         self.trails_begin_here();
-        self.shell_effect(ShellEffect::Arranged).ok();
+        self.shell_effect(ShellEffect::Arranged(None)).ok();
     }
 
     /// No window has a way back or forward any more: it begins where each is.
@@ -332,10 +333,10 @@ impl HostCore {
         let store = self.shell.app_state.clone();
         let read = move || -> Settle<ShellScope> {
             // One that cannot be read is the first one, and stays as it is on the disk.
-            let stored = store.read().map(|document| document.state().sidebar).unwrap_or_default();
+            let stored = store.read().map(|document| document.state()).unwrap_or_default();
             Box::new(move |own, _, effects| {
-                own.arranged(stored);
-                effects.look_again(ShellEffect::Arranged);
+                own.arranged(stored.sidebar);
+                effects.look_again(ShellEffect::Arranged(stored.language));
                 None
             })
         };

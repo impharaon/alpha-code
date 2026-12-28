@@ -756,7 +756,7 @@ export const IPC: Record<string, Binding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["credentials_of", "EngineConnectors", "AuthorizationRequest", "mcpServers"],
+    seen: ["credentials_of", "EngineConnectors", "AuthorizationRequest", "mcpServers", "OWN_CONNECTOR_ADD"],
     absent: ["McpTask", "mcp_task"],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:

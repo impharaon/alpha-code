@@ -82,14 +82,13 @@ impl HostCore {
     }
 
     fn chat_mark(&self, session: &SessionId) -> ChatMark {
-        use codepuppy_session::ExecutionStatus::{Running, Stopping};
         let timeline = self.conversation.snapshot().timeline(session);
-        let messages = timeline.map(|timeline| timeline.messages()).unwrap_or_default();
+        let (messages, last) = timeline.map(|timeline| timeline.extent()).unwrap_or_default();
         ChatMark {
             generation: self.server.generation(),
-            messages: messages.len(),
-            last: messages.last().map(|message| message.id.clone()),
-            is_running: timeline.is_some_and(|timeline| matches!(timeline.status(), Running { .. } | Stopping)),
+            messages,
+            last: last.cloned(),
+            is_running: timeline.is_some_and(|timeline| timeline.is_at_work()),
         }
     }
 
@@ -111,7 +110,8 @@ impl HostCore {
                 || self.draft_key(window).is_some_and(|key| !self.conversation.snapshot().comments_of(&key).is_empty());
             let Some(chat) = state.chat.clone() else { continue };
             let Some(session) = chat.session else { continue };
-            let is_over = || state.shows(Surface::Conversation) && !self.chat_mark(&session).is_running;
+            let is_at_work = || self.conversation.snapshot().timeline(&session).is_some_and(|chat| chat.is_at_work());
+            let is_over = || state.shows(Surface::Conversation) && !is_at_work();
             if page.is_none() && !has_comments() && !is_over() {
                 continue;
             }

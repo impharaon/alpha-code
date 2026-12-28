@@ -16,6 +16,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -23,15 +25,16 @@ mod wave2;
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use candidate::*;
-use codepuppy_automation::RunPhase;
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    AccountId, ApprovalScope, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId, SessionId,
+    AccountId, ApprovalScope, AutomationId, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId,
+    SessionId,
 };
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -47,7 +50,7 @@ use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::SavedAt;
 use codepuppy_session::LastAgent;
-use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime};
@@ -1660,6 +1663,180 @@ fn a_run_that_waited_for_a_command_ends_with_its_engine() {
         let runs = runs_of(host_of(rt));
         runs.len() == 2 && runs.iter().all(|run| run.phase.is_terminal())
     });
+    run.quits();
+}
+
+/// What the engine of this repository runs before anything of its own: while the file `loses` is there, it does what it
+/// is asked, but from the switch of a prompt that waits on no answer finds its way back. The file `asked` has a line for
+/// every request it heard, and says of each whether its answer was lost.
+const LOSES_ANSWERS: &str = r#"
+import { appendFileSync, existsSync } from "node:fs"
+import { Server } from "node:http"
+
+let silent = false
+const emit = Server.prototype.emit
+Server.prototype.emit = function (event, ...rest) {
+  if (event !== "request") return emit.call(this, event, ...rest)
+  const [request, answer] = rest
+  silent = existsSync(loses) && (silent || (request.method === "PATCH" && request.url.includes("/inbox/")))
+  appendFileSync(asked, `${silent ? "lost" : "heard"} ${request.method} ${request.url}\n`)
+  if (silent) {
+    answer.writeHead = () => answer
+    answer.write = () => true
+    answer.end = () => (request.socket.destroy(), answer)
+  }
+  return emit.call(this, event, ...rest)
+}
+"#;
+
+/// The way between the application and its engine, on which answers can be lost.
+struct WayBack {
+    loses: PathBuf,
+    asked: PathBuf,
+}
+
+impl WayBack {
+    /// Of every engine `machine` starts from now on.
+    fn of(machine: &Machine) -> Self {
+        let entry = &machine.install.entry;
+        let [loses, asked, program] = ["loses", "asked.txt", "way-back.ts"].map(|name| entry.with_file_name(name));
+        let begin = format!("const [loses, asked] = {}\n", json!([loses, asked]));
+        write(&program, format!("{LOSES_ANSWERS}\n{begin}").as_bytes());
+        let engine = std::fs::read_to_string(entry).unwrap();
+        write(entry, format!("import {}\n{engine}", json!(program)).as_bytes());
+        Self { loses, asked }
+    }
+
+    /// What the engine was asked since the last run was due, of what begins as one of `with`.
+    fn lines(&self, with: &[&str]) -> Vec<String> {
+        let asked = std::fs::read_to_string(&self.asked).unwrap_or_default();
+        let lines = asked.lines().filter(|line| with.iter().any(|begin| line.starts_with(begin)));
+        lines.map(str::to_owned).collect()
+    }
+
+    /// How many requests that begin with `line` and name `session` the engine heard, or answered to nobody.
+    fn count(&self, line: &str, session: &SessionId) -> usize {
+        self.lines(&[line]).iter().filter(|asked| asked.contains(session.as_str())).count()
+    }
+
+    /// The next run is due. The engine is told to begin it and does, and nobody hears of that however often the
+    /// application wakes up and looks. Returns what is on record.
+    fn loses_the_receipt(&self, run: &mut Run<'_>) -> RunRecord {
+        std::fs::remove_file(&self.asked).ok();
+        write(&self.loses, b"");
+        let (host, clock) = (run.host.clone(), Arc::clone(&run.machine.world.clock));
+        let before = runs_of(&host).len();
+        clock.advance_millis(5 * 60_000);
+        run.wait("the lost receipt", |_| {
+            clock.advance_millis(10);
+            host.poll_automation_schedule();
+            let runs = runs_of(&host);
+            runs.len() == before + 1 && self.count("lost PATCH", &runs[before].staged.session_id) == 1
+        });
+        let session = runs_of(&host)[before].staged.session_id.clone();
+        let is_sent_again = || self.lines(&["lost POST /api/session", "lost PATCH /api/session"]).len() > 1;
+        run.wait("some more looks at it", |_| {
+            host.on_system_wake();
+            is_sent_again() || self.count("lost GET", &session) >= 5
+        });
+        assert!(!is_sent_again(), "{:?}", self.lines(&["lost POST", "lost PATCH"]));
+        let kept = runs_of(&host);
+        assert_eq!((kept.len(), &kept[before].phase), (before + 1, &RunPhase::Staged), "nobody knows that it began");
+        kept[before].clone()
+    }
+
+    /// The engine was asked for `kept` once and told once to begin it, and it is still the run it was.
+    fn has_begun_once(&self, run: &Run<'_>, kept: &RunRecord) -> RunRecord {
+        let session = &kept.staged.session_id;
+        let sent = ["lost PATCH", "heard PATCH"].map(|line| self.count(line, session)).iter().sum::<usize>();
+        assert_eq!((self.count("heard POST", session), self.count("lost POST", session), sent), (1, 0, 1));
+        let runs = runs_of(&run.host);
+        let [now] = runs.iter().filter(|now| now.slot == kept.slot).collect::<Vec<_>>()[..] else {
+            panic!("one run of a time: {runs:?}")
+        };
+        assert_eq!((&now.run_id, &now.staged), (&kept.run_id, &kept.staged));
+        now.clone()
+    }
+}
+
+/// AC-11: the engine begins a run that is due, and the answer that says so is lost on its way back. However often the
+/// application wakes up then, the run is on record as sent and nothing is sent again. Once the engine is heard again it
+/// is found under its own id and comes to its end. So it is after the next start of the application: the run that came to
+/// its end meanwhile has its result, which is there to read, and one the application left behind in the middle says that
+/// it was not finished. The model is asked once for each.
+#[test]
+fn a_run_whose_receipt_was_lost_is_looked_up_and_runs_once_also_across_a_restart() {
+    let machine = machine("run-receipt");
+    let way = WayBack::of(&machine);
+    let mut run = Run::start(&machine);
+    run.begins();
+    let clock = Arc::clone(&machine.world.clock);
+    let task = AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: String::from("sum up the day"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 5 },
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: clock.now_utc(),
+        next_due: None,
+    };
+    run.host.upsert_automation(task).unwrap();
+    let polls = |rt: &Runtime<WindowShell>, at: usize| {
+        clock.advance_millis(10);
+        host_of(rt).poll_automation_schedule();
+        runs_of(host_of(rt))[at].phase.clone()
+    };
+
+    // The application goes on, and so does the engine.
+    let held = machine.gateway.holds_next();
+    let first = way.loses_the_receipt(&mut run);
+    std::fs::remove_file(&way.loses).unwrap();
+    run.wait("that it runs", |rt| matches!(polls(rt, 0), RunPhase::Running { .. }));
+    held.say("a good day");
+    held.end();
+    run.wait("its end", |rt| polls(rt, 0).is_terminal());
+    assert!(matches!(way.has_begun_once(&run, &first).phase, RunPhase::Succeeded { .. }));
+    assert_eq!(told(&machine), [["sum up the day"]]);
+
+    // The engine comes to the end of the next one while nobody hears it. That is all that is known as the application
+    // ends.
+    let held = machine.gateway.holds_next();
+    let second = way.loses_the_receipt(&mut run);
+    held.say("a long day");
+    held.end();
+    std::fs::remove_file(&way.loses).unwrap();
+    let engine = run.engine.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+    let deadline = Instant::now() + ENGINE_PATIENCE;
+    while engine.fetch_history_snapshot(&second.staged.session_id).unwrap().execution != HistoryExecution::Idle {
+        assert!(Instant::now() < deadline, "its turn has no end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(runs_of(&run.host)[1].phase, RunPhase::Staged);
+    run.quits();
+
+    let mut run = Run::start(&machine);
+    run.wait("what became of it", |rt| polls(rt, 1).is_terminal());
+    assert!(matches!(way.has_begun_once(&run, &second).phase, RunPhase::Succeeded { .. }));
+    go(&mut run.rt, Surface::Automations);
+    show_automation(&mut run.rt, "brief");
+    assert_eq!(text_of(&run.rt, "automation/run-0-result").as_deref(), Some("a long day"));
+    press(&mut run.rt, "automation/result#0");
+    run.wait("the result", |rt| rail::reads(rt).as_deref() == Some("a long day"));
+    assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (2, 2));
+
+    // The application ends in the middle of the last one.
+    let held = machine.gateway.holds_next();
+    let third = way.loses_the_receipt(&mut run);
+    held.say("half a day");
+    std::fs::remove_file(&way.loses).unwrap();
+    run.quits();
+    drop(held);
+    let mut run = Run::start(&machine);
+    run.wait("what became of it", |rt| polls(rt, 2).is_terminal());
+    let ended = way.has_begun_once(&run, &third).phase;
+    assert_eq!(ended, RunPhase::Failed { reason: RunFailureReason::EngineGone });
+    assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (3, 3));
     run.quits();
 }
 

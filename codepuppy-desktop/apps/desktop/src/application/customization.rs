@@ -2147,7 +2147,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::super::input::tests::system_ended;
+    use super::super::input::tests::{run_tool, system_ended};
     use super::*;
     use crate::application::extensions_host::{
         CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
@@ -6339,21 +6339,29 @@ mod tests {
         assert_no_plaintext_below(&desk.root, "FAKE-typed");
         assert!(!desk.published().to_string().contains("FAKE-"), "the snapshot names it and no more");
         drop(rt);
+        let held = |rt: &Runtime<WindowShell>| -> Vec<String> {
+            let held = host(rt).core.borrow().extensions.lock().package_credentials().held();
+            held.into_iter().map(|credential| credential.value.expose_secret().clone()).collect()
+        };
+
+        // Its file cannot be read for a moment as the app starts. That is said, and the next look has the key.
+        let allow = |mode: &str| run_tool("/bin/chmod", &[mode, &sealed.to_string_lossy()], &desk.root);
+        allow("000");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        let unread = (held(&rt), props_of(&rt).ledger);
+        allow("600");
+        assert_eq!(unread, (Vec::new(), Reading::Failed));
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "there is one");
+        assert_eq!((held(&rt), props_of(&rt).ledger), (vec![String::from("FAKE-typed")], Reading::Known));
+        drop(rt);
 
         // It is there after a start, still delivered to the engine, and gone with the package.
         let mut rt = desk.start();
         press(&mut rt, "app/customize-connectors");
-        let after_restart: Vec<String> = host(&rt)
-            .core
-            .borrow()
-            .extensions
-            .lock()
-            .package_credentials()
-            .held()
-            .into_iter()
-            .map(|c| c.value.expose_secret().clone())
-            .collect();
-        assert_eq!(after_restart, vec![String::from("FAKE-typed")]);
+        assert_eq!(held(&rt), ["FAKE-typed"]);
         open_installed(&mut rt);
         press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));

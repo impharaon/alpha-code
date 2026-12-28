@@ -3,12 +3,13 @@
 //! One [`PackageSecrets`] holds the single state of every committed, enabled package's secret
 //! reference: waiting to be opened ([`SecretState::ToOpen`]), opened and authenticated
 //! ([`SecretState::Open`]), waiting on an unavailable key store
-//! ([`SecretState::WaitingForKeyStore`]), or unreadable/unsealed ([`SecretState::Unreadable`]).
+//! ([`SecretState::WaitingForKeyStore`]) or on a file that cannot be read for now
+//! ([`SecretState::Closed`]), or unreadable/unsealed ([`SecretState::Unreadable`]).
 //!
 //! Rules enforced here:
 //! * The same reference keeps what was already opened.
-//! * A key-store outage replaces nothing by less: opened entries stay open, and waiting entries
-//!   stay eligible for the next [`PackageSecrets::plan`].
+//! * A key-store outage or a closed file replaces nothing by less: opened entries stay open, and those
+//!   that wait stay eligible for the next [`PackageSecrets::plan`].
 //! * An outcome for a reference that changed or was turned off meanwhile is dropped.
 //! * A package that is switched off is neither tracked nor planned.
 //! * One look plans every pending or waiting reference in a single batch so the key store is
@@ -57,19 +58,24 @@ pub enum SecretState {
     Open(PackageCredential),
     /// Key store did not answer; retries on the next look while preserving already-opened entries.
     WaitingForKeyStore,
+    /// Its file could not be read for now. It is there, and the next look reads it again.
+    Closed,
     /// Path refused, missing, unsealed, or failed authentication; not retried until reference changes.
     Unreadable,
 }
 
-/// Outcome of opening one [`PackageSecrets::plan`] batch against storage and the key store.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SecretOutcome {
-    /// The key store answered (or no well-formed sealed envelope needed it): each planned need
-    /// either opened and authenticated or was unreadable.
-    Completed { opened: Vec<(SecretNeed, PackageCredential)>, unreadable: Vec<SecretNeed> },
-    /// The key store did not answer: well-formed sealed entries wait for the next look while any
-    /// entry that failed path checks before touching the key store is unreadable.
-    KeyStoreUnavailable { waiting: Vec<SecretNeed>, unreadable: Vec<SecretNeed> },
+/// Outcome of opening one [`PackageSecrets::plan`] batch against storage and the key store: where each planned need is
+/// now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecretOutcome {
+    /// Read, opened and authenticated.
+    pub opened: Vec<(SecretNeed, PackageCredential)>,
+    /// Refused by its path, not there, or not sealed for what it is asked for.
+    pub unreadable: Vec<SecretNeed>,
+    /// Its file could not be read for now.
+    pub closed: Vec<SecretNeed>,
+    /// Well-formed and sealed, and the key store did not answer.
+    pub waiting: Vec<SecretNeed>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,10 +102,11 @@ impl<'a> PackageSecretView<'a> {
         self.entries?.get(entry).map(|held| &held.state)
     }
 
-    /// Whether the page renders `entry` as hidden (opened or waiting on an unavailable key
-    /// store) rather than missing.
+    /// Whether the page renders `entry` as hidden (opened, or there and not to be had for now) rather
+    /// than missing.
     pub fn is_hidden(&self, entry: &str) -> bool {
-        matches!(self.state(entry), Some(SecretState::Open(_) | SecretState::WaitingForKeyStore))
+        use SecretState::{Closed, Open, WaitingForKeyStore};
+        matches!(self.state(entry), Some(Open(_) | WaitingForKeyStore | Closed))
     }
 
     /// Secret ids that are opened and ready for connectors and the engine.
@@ -153,13 +160,13 @@ impl PackageSecrets {
         self.entries = next;
     }
 
-    /// Returns every enabled secret reference that still needs opening (never opened or waiting on
-    /// an unavailable key store) as one batch, so a look touches the key store at most once.
+    /// Returns every enabled secret reference that still needs opening (never opened, waiting on an
+    /// unavailable key store or on its file) as one batch, so a look touches the key store at most once.
     pub fn plan(&self) -> Vec<SecretNeed> {
         let mut items = Vec::new();
         for (key, entries) in &self.entries {
             for (entry, held) in entries {
-                if matches!(held.state, SecretState::ToOpen | SecretState::WaitingForKeyStore) {
+                if matches!(held.state, SecretState::ToOpen | SecretState::WaitingForKeyStore | SecretState::Closed) {
                     items.push(SecretNeed {
                         key: key.clone(),
                         entry: entry.clone(),
@@ -176,7 +183,7 @@ impl PackageSecrets {
     /// Answers for packages that were turned off or references that changed meanwhile are dropped.
     /// An already-opened entry for the same reference is never replaced by a lesser state.
     pub fn settle(&mut self, outcome: SecretOutcome) {
-        let mut transition = |need: &SecretNeed, next: SecretState| {
+        let mut transition = |need: SecretNeed, next: SecretState| {
             let Some(entry) = self
                 .entries
                 .get_mut(&need.key)
@@ -190,24 +197,11 @@ impl PackageSecrets {
             }
             entry.state = next;
         };
-        match outcome {
-            SecretOutcome::Completed { opened, unreadable } => {
-                for (need, credential) in opened {
-                    transition(&need, SecretState::Open(credential));
-                }
-                for need in unreadable {
-                    transition(&need, SecretState::Unreadable);
-                }
-            }
-            SecretOutcome::KeyStoreUnavailable { waiting, unreadable } => {
-                for need in unreadable {
-                    transition(&need, SecretState::Unreadable);
-                }
-                for need in waiting {
-                    transition(&need, SecretState::WaitingForKeyStore);
-                }
-            }
-        }
+        let SecretOutcome { opened, unreadable, closed, waiting } = outcome;
+        opened.into_iter().for_each(|(need, credential)| transition(need, SecretState::Open(credential)));
+        unreadable.into_iter().for_each(|need| transition(need, SecretState::Unreadable));
+        closed.into_iter().for_each(|need| transition(need, SecretState::Closed));
+        waiting.into_iter().for_each(|need| transition(need, SecretState::WaitingForKeyStore));
     }
 
     /// State view of one package's secrets.
@@ -217,10 +211,16 @@ impl PackageSecrets {
 
     /// Whether any enabled package secret is currently waiting on an unavailable key store.
     pub fn has_waiting(&self) -> bool {
-        self.entries
-            .values()
-            .flat_map(BTreeMap::values)
-            .any(|entry| matches!(entry.state, SecretState::WaitingForKeyStore))
+        self.has(&SecretState::WaitingForKeyStore)
+    }
+
+    /// Whether the file of any enabled package secret could not be read for now.
+    pub fn has_closed(&self) -> bool {
+        self.has(&SecretState::Closed)
+    }
+
+    fn has(&self, state: &SecretState) -> bool {
+        self.entries.values().flat_map(BTreeMap::values).any(|entry| entry.state == *state)
     }
 }
 
@@ -267,10 +267,7 @@ mod tests {
         assert_eq!(batch, vec![need(&alpha, "token", "{file:/store/a/tx1/token}")]);
 
         let opened = cred("{file:/store/a/tx1/token}", "a", "FAKE-val-1");
-        secrets.settle(SecretOutcome::Completed {
-            opened: vec![(batch[0].clone(), opened.clone())],
-            unreadable: Vec::new(),
-        });
+        secrets.settle(SecretOutcome { opened: vec![(batch[0].clone(), opened.clone())], ..Default::default() });
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::Open(opened.clone())));
         assert!(secrets.of(&alpha).is_hidden("token"));
         assert!(secrets.plan().is_empty(), "already-opened reference must not be planned again");
@@ -300,10 +297,7 @@ mod tests {
         secrets.follow([CommittedSecrets { key: alpha.clone(), is_on: true, refs: &refs_a }]);
         let alpha_need = need(&alpha, "token", "{file:/store/a/tx1/token}");
         let alpha_cred = cred("{file:/store/a/tx1/token}", "a", "FAKE-alpha");
-        secrets.settle(SecretOutcome::Completed {
-            opened: vec![(alpha_need.clone(), alpha_cred.clone())],
-            unreadable: Vec::new(),
-        });
+        secrets.settle(SecretOutcome { opened: vec![(alpha_need.clone(), alpha_cred.clone())], ..Default::default() });
 
         // Beta turns on while key store is unavailable: only beta's entries are planned.
         secrets.follow([
@@ -317,9 +311,10 @@ mod tests {
         let beta_need = need(&beta, "token", "{file:/store/b/tx1/token}");
         let bad_need = need(&beta, "bad", "{file:/elsewhere/bad}");
         // Even if an outage outcome also named alpha, alpha stays Open (never replaced by less).
-        secrets.settle(SecretOutcome::KeyStoreUnavailable {
+        secrets.settle(SecretOutcome {
             waiting: vec![alpha_need, beta_need.clone()],
             unreadable: vec![bad_need],
+            ..Default::default()
         });
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::Open(alpha_cred.clone())));
         assert_eq!(secrets.of(&beta).state("token"), Some(&SecretState::WaitingForKeyStore));
@@ -343,8 +338,7 @@ mod tests {
 
         // Key store returns: beta opens and outage clears.
         let beta_cred = cred("{file:/store/b/tx1/token}", "b", "FAKE-beta");
-        secrets
-            .settle(SecretOutcome::Completed { opened: vec![(beta_need, beta_cred.clone())], unreadable: Vec::new() });
+        secrets.settle(SecretOutcome { opened: vec![(beta_need, beta_cred.clone())], ..Default::default() });
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::Open(alpha_cred)));
         assert_eq!(secrets.of(&beta).state("token"), Some(&SecretState::Open(beta_cred)));
         assert!(!secrets.has_waiting());
@@ -373,15 +367,16 @@ mod tests {
             CommittedSecrets { key: beta.clone(), is_on: false, refs: &refs_b },
         ]);
 
-        // Stale Completed and KeyStoreUnavailable outcomes for old refs are completely dropped.
-        secrets.settle(SecretOutcome::Completed {
+        // Stale outcomes for old refs are completely dropped, whatever they say.
+        secrets.settle(SecretOutcome {
             opened: vec![
                 (stale_a.clone(), cred("{file:/store/a/tx1/token}", "a", "FAKE-stale-a")),
                 (stale_b.clone(), cred("{file:/store/b/tx1/token}", "b", "FAKE-stale-b")),
             ],
-            unreadable: Vec::new(),
+            ..Default::default()
         });
-        secrets.settle(SecretOutcome::KeyStoreUnavailable { waiting: vec![stale_a], unreadable: vec![stale_b] });
+        let (closed, waiting) = (vec![stale_a.clone()], vec![stale_a]);
+        secrets.settle(SecretOutcome { waiting, closed, unreadable: vec![stale_b], ..Default::default() });
 
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::ToOpen));
         assert!(secrets.of(&beta).is_empty());
@@ -406,9 +401,9 @@ mod tests {
 
         // Switching alpha off drops its opened credential and clears any waiting state.
         let alpha_need = need(&alpha, "token", "{file:/store/a/tx1/token}");
-        secrets.settle(SecretOutcome::Completed {
+        secrets.settle(SecretOutcome {
             opened: vec![(alpha_need, cred("{file:/store/a/tx1/token}", "a", "FAKE-alpha"))],
-            unreadable: Vec::new(),
+            ..Default::default()
         });
         assert_eq!(secrets.of(&alpha).open_credentials().count(), 1);
         secrets.follow([
@@ -439,14 +434,13 @@ mod tests {
         let batch = secrets.plan();
         assert_eq!(batch.len(), 4, "all four entries across both scopes are returned in one batch");
 
-        // Opening one and marking the rest waiting still yields one batch of the remaining three.
+        // Opening one while the rest waits for its file or for the key store yields one batch of the remaining three.
         let mut rest = batch.clone();
         let first = rest.remove(0);
-        secrets.settle(SecretOutcome::Completed {
-            opened: vec![(first.clone(), cred(&first.reference, "g", "FAKE-1"))],
-            unreadable: Vec::new(),
-        });
-        secrets.settle(SecretOutcome::KeyStoreUnavailable { waiting: rest.clone(), unreadable: Vec::new() });
+        let opened = vec![(first.clone(), cred(&first.reference, "g", "FAKE-1"))];
+        let closed = vec![rest.remove(0)];
+        secrets.settle(SecretOutcome { opened, closed, waiting: rest, ..Default::default() });
+        assert!(secrets.has_closed() && secrets.has_waiting());
         let retry_batch = secrets.plan();
         assert_eq!(retry_batch.len(), 3);
         assert!(!retry_batch.contains(&first));
@@ -461,7 +455,7 @@ mod tests {
 
         secrets.follow([CommittedSecrets { key: alpha.clone(), is_on: true, refs: &refs_bad }]);
         let bad = need(&alpha, "token", "{file:/store/a/tx1/unsealed}");
-        secrets.settle(SecretOutcome::Completed { opened: Vec::new(), unreadable: vec![bad] });
+        secrets.settle(SecretOutcome { unreadable: vec![bad], ..Default::default() });
 
         assert_eq!(secrets.of(&alpha).state("token"), Some(&SecretState::Unreadable));
         assert!(!secrets.of(&alpha).is_hidden("token"));

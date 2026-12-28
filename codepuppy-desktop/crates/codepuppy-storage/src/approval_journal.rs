@@ -135,7 +135,7 @@ mod tests {
         };
         let fingerprint = PermissionFingerprint::new(Sha256Digest::from_bytes([9; 32]));
         let decision = Decision { id: DecisionId::new(id).unwrap(), allows, fingerprint, fence };
-        UnconfirmedDecision { decision, written }
+        UnconfirmedDecision::new(decision, written)
     }
 
     /// A tool the user had switched off.
@@ -199,9 +199,10 @@ mod tests {
         let made = [
             (once.clone(), unconfirmed("dec-1", Some(ApprovalScope::Once), PolicyWriteDelta::default())),
             (no, unconfirmed("dec-2", None, PolicyWriteDelta::default())),
-            (always, unconfirmed("dec-3", Some(ApprovalScope::User), everything())),
+            (always.clone(), unconfirmed("dec-3", Some(ApprovalScope::User), everything())),
         ];
         let mut made = UnconfirmedDecisions::from(made);
+        made.get_mut(&always).unwrap().is_carried_out = true;
         journal.record(&made).unwrap();
         assert!(root.0.join("state").join("fence").join("decisions.json").is_file());
         let writes = hardening.restricted();

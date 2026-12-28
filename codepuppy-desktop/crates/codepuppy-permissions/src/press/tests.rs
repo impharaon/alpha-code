@@ -81,6 +81,8 @@ enum Act {
     Word(usize),
     /// The call was stopped, which it does not say.
     Stop(usize),
+    /// The call was carried out, if the engine let it through, and its chat shows that.
+    Ran(usize),
     /// What is left of requests that are over is taken back.
     Settle(Trouble),
     /// The user changes the rule in the settings: to this, or they take it away.
@@ -101,7 +103,10 @@ enum Act {
 
 impl Act {
     fn is_on(self, card: usize) -> bool {
-        matches!(self, Self::Press(at, ..) | Self::TimeOut(at) | Self::Word(at) | Self::Stop(at) if at == card)
+        let (Self::Press(at, ..) | Self::TimeOut(at) | Self::Word(at) | Self::Stop(at) | Self::Ran(at)) = self else {
+            return false;
+        };
+        at == card
     }
 }
 
@@ -473,6 +478,11 @@ fn card(at: usize) -> ApprovalRequestId {
     request(["per_1", "per_2"][at])
 }
 
+/// The call that asks for `card(at)`.
+fn part(at: usize) -> PartId {
+    PartId::new(format!("tool:call_{at}")).unwrap()
+}
+
 fn of_generation(generation: u64) -> EpochFence {
     EpochFence { engine_generation: EngineGeneration::new(generation), ..fence(1) }
 }
@@ -618,6 +628,7 @@ impl Moment {
                 receipt.map(drop)
             }
         };
+        self.service.is_asked_by(&request, &SessionId::new("ses_1").unwrap(), Some(&part(at)));
         // A narrower answer counts as far as it came with taking back what an earlier one left.
         let left = self.service.snapshot().changes.get(&request);
         let has_no_rule = left.is_none_or(|left| !left.record.written.has_additions());
@@ -659,6 +670,13 @@ impl Moment {
                 assert!(!self.service.is_in_doubt(&card(at)), "{took:?}: the engine said it");
             }
             Act::Stop(at) => self.world.facts().calls[at].is_over = true,
+            Act::Ran(at) => {
+                if self.world.facts().calls[at].is_carried_out() {
+                    self.service.carried_out(|_, call| *call == part(at));
+                }
+                let change = self.service.snapshot().changes.get(&card(at));
+                self.world.facts().calls[at].is_heard |= change.is_some_and(|change| change.record.is_carried_out);
+            }
             Act::Settle(trouble) => {
                 self.world.facts().trouble = trouble;
                 self.service.settle_ended(&self.world, &self.world);
@@ -698,9 +716,10 @@ impl Moment {
                     facts.closed.extend(written);
                     let Facts { calls, closed, .. } = &mut *facts;
                     for (at, call) in calls.iter_mut().enumerate() {
-                        // Of an answer that is still on record nobody knows any more whether the engine took it: the user
-                        // is asked again rather than never.
-                        call.took = call.took.filter(|_| !closed.contains_key(&card(at)));
+                        // Of an answer that is still on record nobody knows any more whether the engine took it, unless its
+                        // call was carried out: the user is asked again rather than never.
+                        let left = closed.get(&card(at));
+                        call.took = call.took.filter(|_| left.is_none_or(|left| left.is_carried_out));
                         call.is_kept_open = false;
                     }
                     (facts.is_next_run, facts.trouble) = (true, trouble);
@@ -811,7 +830,7 @@ fn acts(kind: Kind) -> Vec<Act> {
     acts.extend([Nothing, WriteStuck].map(Act::NextStarts));
     acts.extend([Nothing, WriteStuck].iter().chain(fence).map(|trouble| Act::Settle(*trouble)));
     for at in [0, 1] {
-        acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at)]);
+        acts.extend([Act::TimeOut(at), Act::Word(at), Act::Stop(at), Act::Ran(at)]);
         for (answer, troubles) in [
             (Answer::Once, &[WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends][..]),
             (Answer::Always, &[Write, WriteUnseen, WriteStuck, Refused, ReplyUnseen, ReplyLost, Ends]),

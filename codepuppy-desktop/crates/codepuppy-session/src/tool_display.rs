@@ -402,6 +402,12 @@ impl ToolDisplaySnapshotV1 {
         }
     }
 
+    /// Whether it was carried out as the user allowed it. One that may go on although something it asked for was refused
+    /// does not say so.
+    pub(crate) fn has_run_as_allowed(&self) -> bool {
+        self.status == ToolCallStatus::Completed && self.asks_first()
+    }
+
     /// A later report of the same call. Identity, origin, authority and location stay as first
     /// written (only Code Puppy mints provenance, once); status, risk and text follow the report
     /// under the same redaction. One that vouches for nothing has no text of its own and takes back

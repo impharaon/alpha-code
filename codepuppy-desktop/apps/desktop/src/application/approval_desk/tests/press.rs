@@ -156,7 +156,7 @@ impl World {
         let request = ApprovalRequestId::new(id).unwrap();
         self.desk.ask(request.clone(), session("ses_a"), facts, id.to_owned(), host_fence(), &self.clock).unwrap();
         self.desk.bind_origin(&request, Some(origin()));
-        self.desk.bind_remember(&request, remember);
+        self.desk.note(&request, |card| card.remember = remember);
         self.desk.get(&request).unwrap().presented()
     }
 

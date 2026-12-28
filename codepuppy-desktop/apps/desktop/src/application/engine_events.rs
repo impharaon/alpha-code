@@ -569,6 +569,10 @@ impl HostCore {
             self.engine_reported(generation, report);
         }
         self.submit_engine_reads(engine);
+        if !self.approvals.is_behind() {
+            // Which calls were carried out counts once their engine is gone, so the desk hears it before that.
+            self.follow_desk();
+        }
         self.tell_desk();
     }
 
@@ -1118,9 +1122,8 @@ impl HostCore {
         let whose = self.conversation.whose(card, &facts, &asked.metadata["authority"]);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
-            desk.bind_origin(&request, origin);
-            desk.bind_remember(&request, Some(remember));
             desk.note(&request, |pending| {
+                (pending.origin, pending.remember) = (origin, Some(remember));
                 (pending.call, pending.whose) = (call, whose);
                 (pending.installs, pending.declared_risk) = (installs, declared_risk);
             });
@@ -5123,8 +5126,8 @@ mod tests {
 
     /// What became of a call is not what became of the answer: one that was let through can fail, and a program goes
     /// on after one of its calls was refused. The engine says which it was, whatever comes before that: the end of the
-    /// call, or a look that finds nobody waiting. The user is not asked twice. Without its word nobody ever knows, so what
-    /// was written goes with that engine.
+    /// call, or a look that finds nobody waiting. The user is not asked twice. Without its word it is known once that engine
+    /// is gone: a call that was carried out had been let through, and what was written for one that failed goes.
     #[test]
     fn an_answer_nobody_confirmed_stands_or_falls_with_the_engines_own_word() {
         #[derive(Clone, Copy, Debug)]
@@ -5214,9 +5217,11 @@ mod tests {
         for (command, ends) in &left {
             goes(command, *ends, false, &[Look, End]);
         }
-        assert_eq!(left.each_ref().map(|(command, _)| is_stored(command)), [true, true], "nobody knows yet");
+        let stored = || left.each_ref().map(|(command, _)| is_stored(command));
+        assert_eq!(stored(), [true, true], "nobody knows yet");
         engine.breaks();
-        until(&host, "the user is asked again", || !left.iter().any(|(command, _)| is_stored(command)));
+        until(&host, "both are settled", || host.core.borrow().approvals.view().snapshot.changes.is_empty());
+        assert_eq!(stored(), [false, true], "only the one that was carried out had been let through");
     }
 
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all

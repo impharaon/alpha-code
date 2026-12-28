@@ -9,13 +9,15 @@
 //! It ends in one of two ways. The engine took an answer: everything stays, whatever becomes of another card. Nobody
 //! took one: exactly this is taken back, and only then the card goes. A reply whose outcome is not known is neither, for
 //! as long as the engine that asked runs and says nothing: what it says of the answer decides, however late
-//! ([`PermissionsService::withdraw`]), and nobody confirms one any more once it is gone. How the call ended says nothing
-//! of it: one that was let through can fail, and one can go on although this answer never arrived.
+//! ([`PermissionsService::withdraw`]). Once it is gone nobody can say it any more. Then a call that was carried out says
+//! that its answer was taken, for it would not have run without one ([`PermissionsService::carried_out`]); that is in the
+//! record, so the next run knows it too. One that failed or was broken off says nothing: it may have been let through, and
+//! the user is asked again rather than never.
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId, PermissionFingerprint,
+    ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId, PartId, PermissionFingerprint, SessionId,
 };
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use serde::{Deserialize, Serialize};
@@ -142,10 +144,18 @@ pub struct Decision {
 
 /// A decision nobody confirmed yet, with everything it writes for good: the one record of both, as the disk has it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnconfirmedDecision {
     pub decision: Decision,
     pub written: PolicyWriteDelta,
+    /// The call that asked was carried out after this answer. It holds for as long as the engine does not say otherwise.
+    pub is_carried_out: bool,
+}
+
+impl UnconfirmedDecision {
+    pub const fn new(decision: Decision, written: PolicyWriteDelta) -> Self {
+        Self { decision, written, is_carried_out: false }
+    }
 }
 
 /// Those there are, by the request each is about.
@@ -185,11 +195,13 @@ pub struct PressChange {
     /// That is so of the decision itself: no other one is made before it is known.
     pub(crate) is_awaited: bool,
     standing: Standing,
+    /// The call that waits for the answer, and its chat.
+    asked_by: Option<(SessionId, PartId)>,
 }
 
 impl PressChange {
     const fn of(record: UnconfirmedDecision) -> Self {
-        Self { record, opened: None, sent: None, is_awaited: false, standing: Standing::Open }
+        Self { record, opened: None, sent: None, is_awaited: false, standing: Standing::Open, asked_by: None }
     }
 
     fn has_something(&self) -> bool {
@@ -199,6 +211,11 @@ impl PressChange {
     /// Whether it makes a difference to anything whether the engine took the answer.
     fn matters(&self) -> bool {
         self.opened.is_some() || self.record.written != PolicyWriteDelta::default()
+    }
+
+    /// Whether the engine may have taken the very answer this is about.
+    fn may_be_taken(&self) -> bool {
+        self.standing != Standing::NotTaken && self.sent.is_some() && self.sent == self.record.decision.allows
     }
 
     /// Whether this is to be taken back: nobody waits for the request, and the engine took no answer.
@@ -240,19 +257,25 @@ impl PermissionsService {
         service
     }
 
-    /// Takes in what an earlier run left unconfirmed, as far as it can be read. What that wrote for good nobody took:
-    /// whoever could have went with it. What it only answered is given again, the same answer under the same id, if the
-    /// same engine still asks.
+    /// Takes in what an earlier run left unconfirmed, as far as it can be read. What that wrote for good stays where its
+    /// call was carried out; else nobody took it: whoever could have went with it. What it only answered is given again,
+    /// the same answer under the same id, if the same engine still asks.
     fn look(&mut self, ports: &dyn Ports) {
         let found = ports.look();
         self.snapshot.is_disk_closed = found.is_closed;
+        let mut ran = Vec::new();
         for (request, record) in found.read {
+            if self.snapshot.changes.contains_key(&request) {
+                continue;
+            }
+            ran.extend(record.is_carried_out.then(|| request.clone()));
             let is_for_good = record.decision.allows.as_ref().is_some_and(is_persistent);
             let is_awaited = !is_for_good && record.decision.fence == self.fence;
             let standing = if is_awaited { Standing::Open } else { Standing::NotTaken };
             let left = PressChange { is_awaited, standing, ..PressChange::of(record) };
-            self.snapshot.changes.entry(request).or_insert(left);
+            self.snapshot.changes.insert(request, left);
         }
+        ran.iter().for_each(|request| self.settle(request));
     }
 
     /// Nobody waits for `request` any more: it was answered, here or elsewhere, or its deadline passed. It can no
@@ -289,6 +312,31 @@ impl PermissionsService {
             change.opened = None;
         }
         change.standing = Standing::NotTaken;
+        // No later run may take it for one that was.
+        self.snapshot.is_disk_behind |= std::mem::take(&mut change.record.is_carried_out);
+    }
+
+    /// `call` of `session` waits for the answer to `request`.
+    pub fn is_asked_by(&mut self, request: &ApprovalRequestId, session: &SessionId, call: Option<&PartId>) {
+        if let Some(change) = self.snapshot.changes.get_mut(request) {
+            change.asked_by = call.map(|call| (session.clone(), call.clone()));
+        }
+    }
+
+    /// Notes of every answer nobody confirmed whether the call that waited for it was carried out, which `has_run` says of
+    /// one that does nothing unless it is allowed. Whether that is news of any.
+    pub fn carried_out(&mut self, has_run: impl Fn(&SessionId, &PartId) -> bool) -> bool {
+        let has_run =
+            |asked_by: &Option<(_, _)>| asked_by.as_ref().is_some_and(|(session, call)| has_run(session, call));
+        let mut is_any = false;
+        for change in self.snapshot.changes.values_mut() {
+            let is_open = !change.record.is_carried_out && change.matters() && change.may_be_taken();
+            if is_open && has_run(&change.asked_by) {
+                (change.record.is_carried_out, is_any) = (true, true);
+            }
+        }
+        self.snapshot.is_disk_behind |= is_any;
+        is_any
     }
 
     /// The engine that asked `request` is gone, and its card with it: no answer reaches anybody, which is what this says.
@@ -327,10 +375,14 @@ impl PermissionsService {
         }
     }
 
-    /// The engine that could have taken an answer is gone, and with it everybody who waits.
+    /// The engine that could have taken an answer is gone, and with it everybody who waits. It took those whose calls were
+    /// carried out.
     pub(crate) fn nobody_answers_any_more(&mut self) {
         self.snapshot.pending.clear();
         self.snapshot.directory_writes.clear();
+        let ran = self.snapshot.changes.iter().filter(|(_, change)| change.record.is_carried_out);
+        let ran: Vec<_> = ran.map(|(request, _)| request.clone()).collect();
+        ran.iter().for_each(|request| self.settle(request));
         let known = self.snapshot.changes.len();
         self.snapshot.changes.retain(|_, change| change.has_something());
         self.snapshot.is_disk_behind |= self.snapshot.changes.len() < known;
@@ -425,7 +477,7 @@ impl PermissionsService {
         let earlier = self.snapshot.changes.get(request);
         let mut written = earlier.map(|earlier| earlier.record.written.clone()).unwrap_or_default();
         written.merge(added.clone());
-        self.put_on_record(request, UnconfirmedDecision { decision: decision.clone(), written }, ports)?;
+        self.put_on_record(request, UnconfirmedDecision::new(decision.clone(), written), ports)?;
         Ok(added)
     }
 

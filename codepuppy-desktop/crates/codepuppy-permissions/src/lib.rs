@@ -434,7 +434,7 @@ impl PermissionsService {
                 }
                 self.take_back(request, false, ports, folders)?;
                 let decision = Decision { id: decision.clone(), allows: None, fingerprint, fence: fence.clone() };
-                let record = UnconfirmedDecision { decision, written: PolicyWriteDelta::default() };
+                let record = UnconfirmedDecision::new(decision, PolicyWriteDelta::default());
                 self.put_on_record(request, record, ports)?;
                 fence.clone()
             }

@@ -1349,7 +1349,11 @@ pub(super) struct LiveFence {
 }
 
 impl LiveFence {
+    /// What its engine may write goes on record before there is one: any of its tools brings something there, and that is
+    /// still there when nothing of it is open any more.
     fn new(inputs: FenceInputs, base_writable: Vec<CanonicalDirectory>) -> Self {
+        // A folder that is not there now is open again in the next fence that finds it.
+        free_places::record(&inputs.layout, inputs.folders.iter().chain(&base_writable));
         Self { inputs, base_writable, opened: Mutex::default() }
     }
 
@@ -1389,7 +1393,7 @@ impl LiveFence {
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
     /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open. A folder that is not
     /// there is made first: nobody in the fence may make what lies on the way to it.
-    fn open(
+    pub(super) fn open(
         &self,
         wanted: &[CanonicalDirectory],
         in_force: &Mutex<Option<WriteFence>>,
@@ -1421,6 +1425,7 @@ impl LiveFence {
         // One that is not there now is kept, and open again in the next fence that finds it.
         let granted =
             pending.minimal().iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        free_places::record(&self.inputs.layout, pending.minimal().iter().chain(&writes.writable));
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.finish_open(pending, FenceRevisionOutcome::Applied);

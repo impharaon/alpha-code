@@ -69,7 +69,7 @@ impl OpenPlace {
 }
 
 /// What whoever runs in one fence writes without a question: the folders it was opened, and the free places.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OpenWrites<'a> {
     pub writable: &'a [CanonicalDirectory],
     pub free: &'a [OpenPlace],

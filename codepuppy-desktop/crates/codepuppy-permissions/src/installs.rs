@@ -220,18 +220,38 @@ impl Changeable<'_> {
     }
 }
 
-/// The commands those of `connectors` install an add-on with, word for word, that are a program of this computer
-/// (`declaredAddonCommands`). `connectors` are those that are on, each as its package declares it. They run outside of
-/// the fence beside those the engine names.
-pub fn declared_commands<'a>(connectors: impl IntoIterator<Item = &'a Value>) -> Vec<Vec<String>> {
-    connectors.into_iter().filter_map(declared_command).collect()
+/// The add-on an extension has for an application of this computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredAddon {
+    /// What installs it, word for word.
+    pub command: Vec<String>,
+    /// The name of the application, when the extension says which one it is for.
+    pub application: Option<String>,
+    /// What the application and the connector that works with it are called, that name among them.
+    pub names: Vec<String>,
+    /// The identifier of its bundle.
+    pub identifier: Option<String>,
 }
 
-fn declared_command(connector: &Value) -> Option<Vec<String>> {
+/// The add-ons those of `connectors` have whose command is a program of this computer (`declaredAddonCommands`).
+/// `connectors` are those that are on, each as its package declares it. Their commands run outside of the fence beside
+/// those the engine names.
+pub fn declared_addons<'a>(connectors: impl IntoIterator<Item = &'a Value>) -> Vec<DeclaredAddon> {
+    connectors.into_iter().filter_map(declared_addon).collect()
+}
+
+fn declared_addon(connector: &Value) -> Option<DeclaredAddon> {
     let is_local = connector.get("transport")? == "stdio";
     let words = connector.pointer("/setup/addon/command")?.as_array().filter(|_| is_local)?;
     let words: Option<Vec<_>> = words.iter().map(|word| word.as_str().map(str::to_owned)).collect();
-    words.filter(|words| !words.is_empty())
+    let command = words.filter(|words| !words.is_empty())?;
+    let said = |at: &str| connector.pointer(at).and_then(Value::as_str).map(str::to_owned);
+    let bundle = said("/setup/app/bundle").map(|bundle| bundle.trim_end_matches(".app").to_owned());
+    let application = bundle.or_else(|| said("/setup/app/name")).or_else(|| said("/localApp/name"));
+    let named = ["/setup/app/name", "/setup/app/brewCask", "/localApp/name", "/sourceName"].map(said);
+    let names = application.iter().cloned().chain(named.into_iter().flatten()).collect();
+    let identifier = said("/appEndpoints/bundleId").or_else(|| said("/localApp/bundleId"));
+    Some(DeclaredAddon { command, application, names, identifier })
 }
 
 #[cfg(test)]
@@ -424,11 +444,40 @@ mod tests {
     #[test]
     fn a_connector_declares_a_command_only_where_it_is_a_program_of_this_computer() {
         let entry = |transport: &str, words: Value| json!({ "kind": "mcp", "transport": transport, "setup": { "addon": { "command": words } } });
-        let row = |connector: Value| declared_commands([&connector]).pop();
-        let words = vec![String::from("uvx"), String::from("a b")];
-        assert_eq!(row(entry("stdio", json!(["uvx", "a b"]))), Some(words));
+        let row = |connector: Value| declared_addons([&connector]).pop();
+        let command = vec![String::from("uvx"), String::from("a b")];
+        assert_eq!(
+            row(entry("stdio", json!(["uvx", "a b"]))),
+            Some(DeclaredAddon { command, ..DeclaredAddon::default() })
+        );
         assert_eq!(row(entry("http", json!(["uvx"]))), None);
         assert_eq!(row(entry("stdio", json!([]))), None);
         assert_eq!(row(json!({ "kind": "mcp", "transport": "stdio" })), None);
+    }
+
+    /// `ConnectorSetup` and `ConnectorApp` of `packages/codepuppy-kernel/src/plugin-package.ts`.
+    #[test]
+    fn an_add_on_is_for_the_application_its_connector_names() {
+        let row = |more: Value| {
+            let mut connector = json!({ "transport": "stdio", "setup": { "addon": { "command": ["x"] } } });
+            for (name, value) in more.as_object().unwrap() {
+                match (value.as_object(), connector[name].as_object_mut()) {
+                    (Some(more), Some(own)) => own.extend(more.clone()),
+                    _ => connector[name] = value.clone(),
+                }
+            }
+            let DeclaredAddon { application, names, identifier, .. } = declared_addons([&connector]).pop().unwrap();
+            (application, names, identifier)
+        };
+        let owned = |text: &str| Some(text.to_owned());
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let app = json!({ "name": "Sketchpad Pro", "bundle": "Sketchpad.app", "brewCask": "sketchpad" });
+        let declared =
+            json!({ "setup": { "app": app }, "sourceName": "pads", "appEndpoints": { "bundleId": "com.pads.sketch" } });
+        let all = names(&["Sketchpad", "Sketchpad Pro", "sketchpad", "pads"]);
+        assert_eq!(row(declared), (owned("Sketchpad"), all, owned("com.pads.sketch")));
+        let local = json!({ "localApp": { "name": "Drawing", "bundleId": "org.drawing" }, "sourceName": "draws" });
+        assert_eq!(row(local), (owned("Drawing"), names(&["Drawing", "Drawing", "draws"]), owned("org.drawing")));
+        assert_eq!(row(json!({ "sourceName": "draws" })), (None, names(&["draws"]), None));
     }
 }

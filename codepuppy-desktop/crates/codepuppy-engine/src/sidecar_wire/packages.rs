@@ -490,7 +490,7 @@ struct PackageManagerLease {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct InstallOutcome {
-    manager: &'static str,
+    manager: String,
     /// Where its programs are.
     folder: PathBuf,
     /// Whether the user may write there.

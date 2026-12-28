@@ -47,6 +47,8 @@ impl Installs {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Held {
     Folder(&'static str),
+    /// Several, with a space between their names.
+    Folders(&'static str),
     File(&'static str),
     /// What lies in the folder itself.
     Entries,
@@ -54,17 +56,23 @@ pub(super) enum Held {
 }
 
 impl Held {
-    /// This place of `folder`.
-    pub fn of(self, folder: &str) -> OpenPlace {
-        let folder = folder.trim_end_matches('/');
-        let at = |name: &str| if name.is_empty() { folder.to_owned() } else { format!("{folder}/{name}") };
+    /// What this is of `folder`.
+    pub fn of(self, folder: &str) -> Vec<OpenPlace> {
+        let at = |name: &str| within(folder, name);
         match self {
-            Self::Folder(name) => OpenPlace::Folder(at(name)),
-            Self::File(name) => OpenPlace::File(at(name)),
-            Self::Entries => OpenPlace::Entries(at("")),
-            Self::NamePrefix(name) => OpenPlace::NamePrefix(at(name)),
+            Self::Folder(name) => vec![OpenPlace::Folder(at(name))],
+            Self::Folders(names) => names.split(' ').map(|name| OpenPlace::Folder(at(name))).collect(),
+            Self::File(name) => vec![OpenPlace::File(at(name))],
+            Self::Entries => vec![OpenPlace::Entries(at(""))],
+            Self::NamePrefix(name) => vec![OpenPlace::NamePrefix(at(name))],
         }
     }
+}
+
+/// What is called `name` in `folder`: without a name the folder itself.
+pub(super) fn within(folder: &str, name: &str) -> String {
+    let folder = folder.trim_end_matches('/');
+    if name.is_empty() { folder.to_owned() } else { format!("{folder}/{name}") }
 }
 
 /// What tells where a manager installs. The second of two names is what lies in the folder it tells.
@@ -467,15 +475,18 @@ const GEM: Manager = Manager {
         "--clear-sources",
     ],
     targets: &[
-        whole(
-            &[
+        Target {
+            told: &[
                 Told::Option("--install-dir", ""),
                 Told::Option("-i", ""),
                 Told::With("--user-install", &["env", "gempath"], ""),
                 Told::Itself(&["env", "gemdir"], ""),
             ],
-            &[],
-        ),
+            // `Gem::REPOSITORY_SUBDIRECTORIES`: the folder itself may be the home of the user, which nobody opens.
+            holds: &[Held::Folders("build_info cache doc extensions gems plugins specifications")],
+            also: &[],
+            programs: &[],
+        },
         whole(
             &[
                 Told::Option("--bindir", ""),
@@ -633,16 +644,15 @@ const IN_BUN: [Held; 2] = [Held::Folder("install/global"), Held::Folder("bin")];
 /// installation the user agreed to.
 pub fn usual_places(homes: &ToolHomes) -> Vec<FreeWrite> {
     let ToolHomes { home, config, bun, prefixes, .. } = homes;
-    let below = |folder: &str, name: &str| format!("{}/{name}", folder.trim_end_matches('/'));
-    let of = |folder: String, holds: &'static [Held]| holds.iter().map(move |held| held.of(&folder));
+    let of = |folder: String, holds: &'static [Held]| holds.iter().flat_map(move |held| held.of(&folder));
     let mut places: Vec<OpenPlace> = of(bun.clone(), &IN_BUN).collect();
     let usual = MANAGERS.into_iter().flat_map(|manager| manager.usual);
-    places.extend(usual.flat_map(|(folder, holds)| of(below(home, folder), holds)));
+    places.extend(usual.flat_map(|(folder, holds)| of(within(home, folder), holds)));
     places.extend(prefixes.iter().flat_map(|prefix| of(prefix.clone(), PREFIX)));
-    let versions = VERSIONS.map(|(folder, holds)| (below(home, folder), holds));
-    let versions = versions.into_iter().chain([(below(config, "nvm/versions/node"), &IN_PREFIX[..])]);
+    let versions = VERSIONS.map(|(folder, holds)| (within(home, folder), holds));
+    let versions = versions.into_iter().chain([(within(config, "nvm/versions/node"), &IN_PREFIX[..])]);
     let versions = versions.map(|(versions, holds)| FreeWrite::EachVersion { versions, holds });
-    let managers = VERSION_MANAGERS.into_iter().flat_map(|(folder, holds)| of(below(home, folder), holds));
+    let managers = VERSION_MANAGERS.into_iter().flat_map(|(folder, holds)| of(within(home, folder), holds));
     let managers = managers.map(|place| FreeWrite::IfThere(place.path().to_owned()));
     places.into_iter().map(FreeWrite::Place).chain(managers).chain(versions).collect()
 }

@@ -45,6 +45,13 @@ pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
     locations(layout).change(|known| known.let_write(places)).is_ok_and(|(_, is_kept)| is_kept)
 }
 
+/// Puts on record that everything in a fence may write `folders` from now on. Nobody is refused one because that is not
+/// kept: it is tried again with the next one, and before the next command of a shell.
+pub(super) fn record<'a>(layout: &ResolvedDataLayout, folders: impl IntoIterator<Item = &'a CanonicalDirectory>) {
+    let places: Vec<_> = folders.into_iter().map(|folder| OpenPlace::Folder(folder.as_str().to_owned())).collect();
+    open(layout, &places);
+}
+
 /// The places of the tools of one user, which are being looked for.
 pub(super) struct ToolPlaces {
     homes: ToolHomes,

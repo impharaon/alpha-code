@@ -91,7 +91,9 @@ mod tests {
         assert_eq!((small.size, small.picture.width, small.picture.height), ((40, 30), 80, 60));
         let middle = &small.picture.rgba[80 * 4 * 30..];
         let seen = [10, 30, 50, 70].map(|across| &middle[across * 4..][..4]);
-        assert_eq!(seen, [&[208, 32, 32, 255], &[0, 0, 255, 255], &[0; 4], &[0; 4]]);
+        assert_eq!(seen[..2], [&[208, 32, 32, 255], &[0, 0, 255, 255]]);
+        // The system draws a red cross where a picture is missing.
+        assert!(!seen[2..].contains(&seen[1]), "what is on the disk or in the network is not in it: {seen:?}");
         assert_eq!(server.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock, "nobody was asked for one");
     }
 

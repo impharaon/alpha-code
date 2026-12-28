@@ -34,8 +34,8 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_session::{ChatLeft, ChatNews, ChatWaits, EngineControl};
 use codepuppy_ui::components::{
-    AttachedPicture, AttachmentChip, Component, PictureDialog, TurnStep, TurnStepState, menu_item_key, offer_row_key,
-    palette_row_key, queued_menu_key,
+    AttachedPicture, AttachmentChip, Component, ComposerSurface, PictureDialog, TurnStep, TurnStepState, menu_item_key,
+    offer_row_key, palette_row_key, queued_menu_key,
 };
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::system::png_of;
@@ -2041,7 +2041,8 @@ fn a_drawing_is_seen_and_goes_along_as_text() {
     std::fs::write(&path, drawing("viewBox='0 0 40 30'")).unwrap();
     attach(&mut rt, &path);
     until(&mut rt, "the small drawing", |rt| seen(rt, &format!("{ATTACHED_FILES}#0")) == Some((40, 30)));
-    assert!(node(&rt, "conversation/composer:route").is_none(), "no picture goes to the model");
+    let page = host.page(id_of(&rt)).unwrap();
+    assert_eq!(page.component::<ComposerSurface>(COMPOSER).unwrap().route, None, "no picture goes to the model");
     let session = sent(&world, &mut rt, "look at this");
     let [file] = <[String; 1]>::try_from(sent_files(&rt)).unwrap();
     assert_eq!(seen(&rt, &file), Some((40, 30)));

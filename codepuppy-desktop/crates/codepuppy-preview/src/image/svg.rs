@@ -16,9 +16,11 @@ const LONGEST_SIDE: f64 = 4096.0;
 /// The most pixels a pixel of it is drawn with: nobody shows it larger than it is, and the rooms are those of a screen
 /// that has two for one.
 const LARGEST_SCALE: f64 = 2.0;
+/// What the system leaves out without a word: text that is written as a page, the heads of arrows, and text along a line.
+const LEFT_OUT: [&str; 3] = ["foreignObject", "marker", "textPath"];
 
 /// The document `source`, which says it is `size` large, as `draw` draws it for the `rooms`. `None` when nothing of it is
-/// to be seen.
+/// to be seen, or not all of it.
 pub(super) fn small(
     source: &[u8],
     size: Option<(u32, u32)>,
@@ -26,6 +28,10 @@ pub(super) fn small(
     draw: DrawSvg,
 ) -> Option<SmallPicture> {
     let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
+    let is_left_out = |event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name));
+    if Xml::new(document).any(is_left_out) {
+        return None;
+    }
     let drawn = draw(&resized(document, size, drawn_size(size, rooms))?)?;
     let picture = pixels_of(&drawn, &CancellationToken::default())?;
     let is_seen = picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0);
@@ -150,6 +156,8 @@ mod tests {
         for (what, document) in [
             ("there is nothing in it to be seen", "<svg width='400' height='300'><g id='nothing'/></svg>"),
             ("the system cannot draw it", "<svg width='400' height='300'><broken></svg>"),
+            ("it draws it without its words", "<svg width='400' height='300'><s:foreignObject/></svg>"),
+            ("or its arrows", "<svg width='400' height='300'><defs><marker id='arrow'/></defs></svg>"),
             ("it is none", "<html></html>"),
         ] {
             assert_eq!(look(document), None, "{what}");

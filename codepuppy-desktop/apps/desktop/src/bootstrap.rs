@@ -439,7 +439,7 @@ fn window_of(host: &DesktopHost, ownership: RootOwnership) -> App<WindowShell> {
     let mut window = host.open_window(FIRST_PAGE);
     // Nobody waits for it: a start of an engine tries again.
     window.once_drawn(move || {
-        end_engines_left_behind(&ownership);
+        let _ = end_engines_left_behind(&ownership);
     });
     window.app(WINDOW_TITLE)
 }

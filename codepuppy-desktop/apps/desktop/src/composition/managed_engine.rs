@@ -79,9 +79,9 @@ use codepuppy_platform::package_managers::{Destination, Variables, helper_beside
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
 use codepuppy_platform::{
-    CurlFileFetcher, FenceTarget, FileFetchPort, HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup,
-    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, make_directory, own_executable, own_folder,
-    packaged_resources, prepare_channel_root, user_home, user_proxy,
+    CurlFileFetcher, EndState, FenceTarget, FileFetchPort, HomebrewInstallation, HostTarget, LoginShell,
+    PackageManagerSetup, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, make_directory,
+    own_executable, own_folder, packaged_resources, prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
@@ -780,9 +780,8 @@ impl KnownEngine {
     }
 }
 
-/// Ends the engines a process that died left on the data root of `ownership`. `false` when one may still run.
-/// It takes as long as they have to end.
-pub(crate) fn end_engines_left_behind(ownership: &RootOwnership) -> bool {
+/// Ends the engines a process that died left on the data root of `ownership`. It takes as long as they have to end.
+pub(crate) fn end_engines_left_behind(ownership: &RootOwnership) -> EndState {
     ownership.end_left_behind(ManagedLimits::DEFAULT.drain)
 }
 
@@ -2373,7 +2372,7 @@ impl ManagedEngineActivator {
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
         self.desk.tell_nothing_installed();
-        if !self.desk.ownership.end_left_behind(self.config.limits.drain) {
+        if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
         let Plan { spec, mut known, fence } = self.plan(start)?;

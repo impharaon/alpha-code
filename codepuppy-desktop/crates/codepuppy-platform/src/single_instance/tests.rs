@@ -697,11 +697,12 @@ fn a_process_that_died_leaves_the_root_and_nothing_that_runs() {
     // Whoever dies before it asked leaves the note to the one after it.
     drop(instance);
     let ownership = claim_root(&root).unwrap().unwrap();
-    assert!(ownership.end_left_behind(LONG));
+    assert_eq!(ownership.end_left_behind(LONG), EndState::Ended);
     assert!(!runs(), "what the process that died had started still runs");
     ownership.child_started(child);
     drop(ownership);
-    assert!(claim_root(&root).unwrap().unwrap().end_left_behind(Duration::ZERO), "it has gone");
+    let next = claim_root(&root).unwrap().unwrap();
+    assert_eq!(next.end_left_behind(Duration::ZERO), EndState::Ended, "it has gone");
 }
 
 /// A look that failed has not found that nothing runs.
@@ -711,15 +712,18 @@ fn what_nobody_noted_ends_though_the_system_does_not_say_at_first_what_runs() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let scratch = Scratch::new("unsaid");
     let ownership = claim_root(&scratch.root()).unwrap().unwrap();
-    assert!(!ownership.end_those_of(Duration::ZERO, || None), "nobody knows whether one still runs");
+    let unsaid = ownership.end_those_of(Duration::ZERO, || None);
+    assert_eq!(unsaid, EndState::Unknown, "nobody knows whether one still runs");
     let mut left = std::process::Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
     let mut says = [None, None, Some(vec![StartedProcess::now(left.id())])].into_iter();
     let have_gone = ownership.end_those_of(LONG, || says.next().unwrap());
     let ended = left.try_wait().unwrap();
     left.kill().ok();
     left.wait().unwrap();
-    assert!(have_gone && ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
-    assert!(ownership.end_those_of(Duration::ZERO, || panic!("it was said")), "there is nothing left");
+    assert_eq!(have_gone, EndState::Ended);
+    assert!(ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
+    let nothing = ownership.end_those_of(Duration::ZERO, || panic!("it was said"));
+    assert_eq!(nothing, EndState::Ended, "there is nothing left");
 }
 
 /// Without a held lock or an open listening door (for example when the instance folder is unwritable

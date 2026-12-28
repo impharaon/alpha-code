@@ -90,7 +90,8 @@ pub use packaging::{
 };
 pub use preview_read::PlatformPreviewReader;
 pub use process::{
-    ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
+    EndState, ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError,
+    SupervisedId,
 };
 pub use proxy::{
     EgressDecision, EgressDecisionPort, EgressOutcome, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict,

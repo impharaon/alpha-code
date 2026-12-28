@@ -343,7 +343,7 @@ impl EnginePackageManagers {
             let engine = Arc::clone(&self.0);
             thread::spawn(move || {
                 let _running = Running(&engine);
-                shell.end(run::GRACE);
+                let _ = shell.end(run::GRACE);
             });
         }
     }

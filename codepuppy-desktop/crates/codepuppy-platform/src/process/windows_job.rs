@@ -18,7 +18,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{DRAIN_POLL, ProcessBirth, ProcessStamp, TreeSignal};
+use super::{DRAIN_POLL, EndState, ProcessBirth, ProcessStamp, TreeSignal};
 
 type Handle = *mut c_void;
 type Bool = i32;
@@ -245,6 +245,15 @@ fn resume_process_threads(pid: u32) -> io::Result<()> {
     if resumed { Ok(()) } else { Err(io::Error::other("initial thread of child was not found")) }
 }
 
+/// What a process id in the list of a job stands for by the time it is looked at.
+enum Member {
+    Runs(OwnedHandle),
+    /// It ended: nothing has the id, or something outside the job.
+    Gone,
+    /// The system did not say. It may be a window of the user.
+    Unknown,
+}
+
 /// Unnamed Win32 Job Object holding a [`ManagedChild`](super::ManagedChild) and every process it starts.
 pub(super) struct WindowsJob {
     job: OwnedHandle,
@@ -317,13 +326,28 @@ impl WindowsJob {
         (ok != 0).then_some(info.active_processes)
     }
 
-    fn open_in_job(&self, pid: u32, access: u32) -> Option<OwnedHandle> {
+    fn member(&self, pid: u32, access: u32) -> Member {
         // SAFETY: opens `pid` so holding the handle pins identity across job and start-time checks.
         let raw = unsafe { OpenProcess(access, 0, pid) };
-        let handle = (!raw.is_null()).then(|| OwnedHandle(raw))?;
+        if raw.is_null() {
+            let has_ended = io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+            return if has_ended { Member::Gone } else { Member::Unknown };
+        }
+        let handle = OwnedHandle(raw);
         let mut in_job: Bool = 0;
         // SAFETY: both `handle.0` and `self.job.0` are valid Win32 handles.
-        (unsafe { IsProcessInJob(handle.0, self.job.0, &mut in_job) } != 0 && in_job != 0).then_some(handle)
+        if unsafe { IsProcessInJob(handle.0, self.job.0, &mut in_job) } == 0 {
+            return Member::Unknown;
+        }
+        if in_job != 0 { Member::Runs(handle) } else { Member::Gone }
+    }
+
+    /// The leader, unless its id is another one's by now.
+    fn leader(&self, access: u32) -> Option<OwnedHandle> {
+        match self.member(self.leader_pid, access) {
+            Member::Runs(leader) => (creation_ticks(leader.0) == Some(self.leader_creation)).then_some(leader),
+            Member::Gone | Member::Unknown => None,
+        }
     }
 
     fn job_pids(&self) -> Option<Vec<u32>> {
@@ -354,27 +378,35 @@ impl WindowsJob {
         None
     }
 
-    /// Live headless members of this job, or `None` when the job or window list could not be read.
-    /// Clears `KILL_ON_JOB_CLOSE` whenever any live member owns a visible window or the window list
-    /// could not be read so closing the job handle never kills an unverified user window.
+    /// Live headless members of this job, or `None` when the job, one of its members or the window list could not
+    /// be read. Clears `KILL_ON_JOB_CLOSE` then, as it does where a live member owns a visible window: closing the
+    /// job handle never ends a window of the user, nor what may be one.
     fn headless_members(&self) -> Option<Vec<u32>> {
-        if self.active_processes()? == 0 {
-            return Some(Vec::new());
-        }
-        let Some(visible) = visible_window_pids() else {
+        let headless = self.members_by_window().and_then(|(headless, windowed)| {
+            let is_free = windowed.is_empty() || set_job_limit_flags(self.job.0, 0).is_ok();
+            is_free.then_some(headless)
+        });
+        if headless.is_none() {
             let _ = set_job_limit_flags(self.job.0, 0);
-            return None;
-        };
-        let live: Vec<u32> = self
-            .job_pids()?
-            .into_iter()
-            .filter(|&p| self.open_in_job(p, PROCESS_QUERY_LIMITED_INFORMATION).is_some())
-            .collect();
-        let (headless, windowed): (Vec<u32>, Vec<u32>) = live.into_iter().partition(|p| !visible.contains(p));
-        if !windowed.is_empty() {
-            set_job_limit_flags(self.job.0, 0).ok()?;
         }
-        Some(headless)
+        headless
+    }
+
+    /// The live members of this job without and with a visible window. `None` when that is not known of every one.
+    fn members_by_window(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        if self.active_processes()? == 0 {
+            return Some((Vec::new(), Vec::new()));
+        }
+        let visible = visible_window_pids()?;
+        let mut live = Vec::new();
+        for pid in self.job_pids()? {
+            match self.member(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                Member::Runs(_) => live.push(pid),
+                Member::Gone => {}
+                Member::Unknown => return None,
+            }
+        }
+        Some(live.into_iter().partition(|pid| !visible.contains(pid)))
     }
 
     pub(super) fn is_left(&self) -> bool {
@@ -390,9 +422,7 @@ impl WindowsJob {
             let _ = set_job_limit_flags(self.job.0, 0);
             return Ok(());
         }
-        if let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
-            && creation_ticks(h.0) == Some(self.leader_creation)
-        {
+        if let Some(h) = self.leader(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) {
             // SAFETY: `h.0` is verified in this job with matching creation ticks and confirmed headless.
             if unsafe { TerminateProcess(h.0, 1) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -413,8 +443,7 @@ impl WindowsJob {
                 return TreeSignal::Failed;
             };
             if !visible.contains(&self.leader_pid)
-                && let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION)
-                && creation_ticks(h.0) == Some(self.leader_creation)
+                && let Some(_leader) = self.leader(PROCESS_QUERY_LIMITED_INFORMATION)
             {
                 // SAFETY: `self.leader_pid` leads its own console group and is verified in this job.
                 let _ = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.leader_pid) };
@@ -430,7 +459,7 @@ impl WindowsJob {
                 return done(killed);
             }
             for pid in headless {
-                if let Some(h) = self.open_in_job(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+                if let Member::Runs(h) = self.member(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
                     && creation_ticks(h.0).is_some_and(|t| t >= self.leader_creation)
                     && unsafe { TerminateProcess(h.0, 1) } != 0
                 {
@@ -484,11 +513,14 @@ pub(super) fn process_stamp(pid: u32) -> Option<ProcessStamp> {
     }
 }
 
-pub(super) fn leftover_is_running(pid: u32, expected: ProcessStamp) -> Option<bool> {
+pub(super) fn leftover_state(pid: u32, expected: ProcessStamp) -> EndState {
     match process_birth(pid) {
-        ProcessBirth::Ended => Some(false),
-        ProcessBirth::Running(ticks) => Some(expected.matches(ProcessStamp { abstime: Some(ticks), start_us: ticks })),
-        ProcessBirth::Unknown => None,
+        ProcessBirth::Running(ticks) if expected.matches(ProcessStamp { abstime: Some(ticks), start_us: ticks }) => {
+            EndState::StillThere
+        }
+        // Its id is another one's now.
+        ProcessBirth::Running(_) | ProcessBirth::Ended => EndState::Ended,
+        ProcessBirth::Unknown => EndState::Unknown,
     }
 }
 

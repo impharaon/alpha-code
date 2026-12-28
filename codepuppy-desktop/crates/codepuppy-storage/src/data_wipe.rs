@@ -14,7 +14,8 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_workspace::{ClearLevel, WipeAuthorization};
 
 use crate::account_store::{key_of, over_note};
-use crate::io::WriteHardening;
+use crate::io::{WriteHardening, is_gone};
+use crate::kept::places_of;
 use crate::layout::relative_path;
 
 /// Outcome of an opened-root wipe performed by [`RootWipePort`].
@@ -121,10 +122,15 @@ impl DataRootWiper {
         bytes_in(&self.root)
     }
 
-    /// Whether the database of the engine is in the data root itself; `None` as long as there is none. One behind a
-    /// link is not of this application, whatever is in it.
+    /// Whether there is no data root any more, which nobody can say of one he cannot look at.
+    pub fn is_root_gone(&self) -> bool {
+        is_gone(&self.root)
+    }
+
+    /// Whether the database of the engine is in the data root itself, or may be where nobody can look; `None` as long
+    /// as there is none. One behind a link is not of this application, whatever is in it.
     pub fn holds_engine_database(&self) -> Option<bool> {
-        let database = self.engine_database.as_deref().filter(|database| self.root.join(database).exists())?;
+        let database = self.engine_database.as_deref().filter(|database| self.may_be_there(database))?;
         Some(!database.ancestors().any(|part| part != Path::new("") && is_link(&self.root.join(part))))
     }
 
@@ -136,7 +142,13 @@ impl DataRootWiper {
 
     /// Removes the file of the credential `slot`. A clear of either level may do it.
     pub fn wipe_credential(&self, _: &WipeAuthorization, slot: CredentialSlot) -> Persisted {
-        self.wipe_of_credentials(Path::new(relative_path(key_of(slot)))).map_err(|error| {
+        let file = Path::new(relative_path(key_of(slot)));
+        // Keys lie beside their file while that cannot be read.
+        let beside = places_of(file).skip(1).filter(|_| slot == CredentialSlot::ByokKeys);
+        let beside = beside.filter(|place| self.may_be_there(place));
+        let files = std::iter::once(file.to_path_buf()).chain(beside);
+        let ended = files.map(|file| self.wipe_of_credentials(&file)).fold(Ok(()), Result::and);
+        ended.map_err(|error| {
             MutationFailure::definite(match error {
                 DataWipeError::ForeignRoot => StorageFailure::OutsideDataRoot,
                 _ => StorageFailure::Other,
@@ -155,8 +167,7 @@ impl DataRootWiper {
     }
 
     fn may_be_there(&self, relative: &Path) -> bool {
-        let found = fs::symlink_metadata(self.root.join(relative));
-        !found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        !is_gone(&self.root.join(relative))
     }
 
     /// Whether what stayed at `left` has something of `whole`: it is in it, is one of the logs a database has beside

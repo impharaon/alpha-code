@@ -182,7 +182,7 @@ fn an_undone_edit_brings_back_nothing_that_was_sent_since() {
             edits(&mut sessions, &chat, 11, "msg_3");
             if is_next_run {
                 sessions.keep_drafts();
-                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
                 sessions = begin(Some("msg_3"));
                 sessions.apply(Command::UnsentRead { texts }).unwrap();
                 for key in [&there, &chat] {
@@ -357,7 +357,7 @@ fn what_waited_for_an_edit_is_there_again_once_the_message_went_out() {
 fn what_waits_for_an_edit_is_there_in_the_next_run() {
     let key = key(1, Some("ses_1"));
     let next_run = |sessions: &SessionService, checkpoint| {
-        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
         let mut next = begin(checkpoint);
         next.apply(Command::UnsentRead { texts }).unwrap();
         next.apply(Command::ChatShown { key: key.clone() }).unwrap();

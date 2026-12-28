@@ -44,7 +44,7 @@ const HEARS_WITHIN: Duration = Duration::from_millis(100);
 /// A container whose output has ended is about to be gone.
 const ENDS_WITHIN: Duration = Duration::from_secs(10);
 /// How long this app stays for what it made.
-const GONE_WITHIN: Duration = Duration::from_secs(5);
+pub(super) const GONE_WITHIN: Duration = Duration::from_secs(5);
 /// How much of what a container complained of is told, as of any other connector.
 const TOLD_CHARACTERS: usize = 1_000;
 /// No message of a connector has this byte in it, so a line with it is the host's own.

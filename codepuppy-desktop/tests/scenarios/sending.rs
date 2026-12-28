@@ -33,7 +33,7 @@ use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfi
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
-use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome};
+use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome, UnsentTexts};
 use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
@@ -1628,7 +1628,7 @@ fn relocated_queued_message_is_persisted_before_withdraw_and_survives_kill_at_al
         setup.outside.engine.take_folder_back();
         poll_until(&setup.host, "withdraw entered", |_| cancel_gate.entered() >= 1);
 
-        let on_disk = root.compose().unsent_texts.read();
+        let on_disk = UnsentTexts::decode(&std::fs::read(&store_path).unwrap()).unwrap();
         let msg_a = codepuppy_contracts::entities::MessageId::new(setup.item_a.as_str()).unwrap();
         let msg_b = codepuppy_contracts::entities::MessageId::new(setup.item_b.as_str()).unwrap();
         assert!(
@@ -1728,7 +1728,8 @@ fn relocated_queued_message_is_persisted_before_withdraw_and_survives_kill_at_al
         // Rule 1 (Finding 778): while admitted into gen 2's inbox (before delivered as user message), still on disk!
         let msg_a = codepuppy_contracts::entities::MessageId::new(setup.item_a.as_str()).unwrap();
         let msg_b = codepuppy_contracts::entities::MessageId::new(setup.item_b.as_str()).unwrap();
-        let before_delivered = root.compose().unsent_texts.read();
+        let on_disk = || UnsentTexts::decode(&std::fs::read(&store_path).unwrap()).unwrap();
+        let before_delivered = on_disk();
         assert!(before_delivered.has_outgoing(&msg_a) && before_delivered.has_outgoing(&msg_b));
 
         // Once delivered as user messages of their chats, they leave the unsent store on disk.
@@ -1759,7 +1760,7 @@ fn relocated_queued_message_is_persisted_before_withdraw_and_survives_kill_at_al
         }
         setup.host.flush_background();
         poll_until(&setup.host, "delivered messages cleared from unsent store on disk", |_| {
-            let d = root.compose().unsent_texts.read();
+            let d = on_disk();
             !d.has_outgoing(&msg_a) && !d.has_outgoing(&msg_b)
         });
         let after_gen2_bytes = std::fs::read(&store_path).ok();

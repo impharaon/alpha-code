@@ -495,13 +495,13 @@ struct Document {
 }
 
 impl UnsentTexts {
-    /// What the document `bytes` keeps. One of another version, or that cannot be read, keeps nothing.
-    pub fn decode(bytes: &[u8]) -> Self {
+    /// What the document `bytes` keeps; `None` when they are no document of this build.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, outgoing, commands, goes_on, last, models, .. } = read.unwrap_or_default();
+        let Document { pressed, mut drafts, outgoing, commands, goes_on, last, models, .. } = read?;
         drafts.retain(|_, kept| !kept.written.is_blank());
         let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        Self { pressed, drafts, outgoing, commands, goes_on, last, models, deleted: BTreeSet::new() }
+        Some(Self { pressed, drafts, outgoing, commands, goes_on, last, models, deleted: BTreeSet::new() })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1268,7 +1268,8 @@ impl SessionService {
 
     /// `texts` were kept by an earlier run: its drafts and its messages are there as they were. No window has one of
     /// those drafts until it shows the chat ([`Self::chat_shown`]), and what becomes of a message
-    /// [`crate::outgoing::plan_outgoing_steps`] says. What was typed in this run already is newer.
+    /// [`crate::outgoing::plan_outgoing_steps`] says. What was typed in this run already is newer, and so is what was
+    /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
         let UnsentTexts { pressed, drafts, outgoing, commands, goes_on, last, models, .. } = texts;
@@ -1288,10 +1289,12 @@ impl SessionService {
         let last = drafts.iter().map(|(id, kept)| id.0.max(kept.typed)).max().unwrap_or_default();
         self.typed.go_on_from(last, &mut self.snapshot.unsent);
         self.snapshot.aside.values_mut().for_each(|aside| aside.goes_on_from(last));
-        // The windows of that run are closed, and none of this one is one of them.
+        // A window that showed a chat without the draft it has here goes on with that as if it showed it now.
+        self.shown.shown.retain(|key| !drafts.values().any(|kept| kept.key.session == key.session));
+        // The windows of that run are closed, and none of this one is one of them, nor of another that was read.
         let mut windows: BTreeMap<WindowId, WindowId> = BTreeMap::new();
         let mut closed = |key: &mut DraftKey| {
-            let next = WindowId::new(u64::MAX - windows.len() as u64);
+            let next = WindowId::new(u64::MAX - self.closed.len() as u64);
             key.window = *windows.entry(key.window).or_insert(next);
             self.closed.insert(key.window);
         };

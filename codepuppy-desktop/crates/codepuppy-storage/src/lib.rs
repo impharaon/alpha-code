@@ -14,6 +14,7 @@ pub mod domain_stores;
 pub mod engine_inputs;
 pub mod engine_paths;
 pub mod io;
+pub mod kept;
 pub mod layout;
 pub mod memory_store;
 pub mod packages_db;
@@ -44,12 +45,12 @@ pub use data_clear::{ClearGate, ClearLeftBehind, ClearPart, ClearWriterGuard, Cl
 pub use data_wipe::{DataRootWiper, DataWipeError, RootWipeOutcome, RootWipePort, WipeReport};
 pub use domain_stores::{
     AutomationRunFile, AutomationsFileStore, CloudStateFileStore, CustomProvidersDocumentError,
-    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, UnsavedFilesStore,
-    UnsentTextsFileStore,
+    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores,
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
 pub use io::{FileMark, WriteHardening, classify, read_raw, write_durable, written_at};
+pub use kept::{Found, Kept, Look, UnsavedFilesStore, UnsentTextsFileStore, WholeStore, Write, WritePace};
 pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
 pub use packages_db::{

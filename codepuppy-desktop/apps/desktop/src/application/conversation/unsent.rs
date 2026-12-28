@@ -2,28 +2,15 @@
 
 use std::sync::mpsc::{self, Receiver};
 
-use codepuppy_storage::UnsentTextsFileStore;
+use codepuppy_storage::{Found, Kept, UnsentTextsFileStore};
 
 use super::*;
-use crate::application::kept::Kept;
-
-pub(super) struct KeptTexts {
-    store: UnsentTextsFileStore,
-    texts: Kept<UnsentTexts>,
-}
-
-impl KeptTexts {
-    pub(super) fn is_uncertain(&mut self) {
-        self.texts.is_uncertain();
-    }
-}
 
 impl ConversationScope {
     pub(in crate::application) fn start(store: UnsentTextsFileStore, is_staged: bool) -> Self {
-        let kept = KeptTexts { store, texts: Kept::default() };
         let mut scope = Self {
             session: SessionService::new(),
-            kept,
+            kept: Kept::new(store),
             trusted: None,
             controls: Vec::new(),
             host_sends: BTreeMap::new(),
@@ -33,39 +20,44 @@ impl ConversationScope {
             unsent_by_session: BTreeMap::new(),
             became: Vec::new(),
         };
-        if !is_staged {
-            scope.unsent_known(scope.kept.store.read());
+        if let Some(look) = scope.kept.look().filter(|_| !is_staged) {
+            scope.unsent_found(look.run());
         }
         scope
     }
 
-    pub(super) fn unsent_known(&mut self, texts: UnsentTexts) {
-        self.kept.texts.known(texts.clone());
-        self.session.apply(codepuppy_session::Command::UnsentRead { texts }).ok();
+    /// Takes in what a look `found`. Returns whether there was something to take in.
+    fn unsent_found(&mut self, found: Found<UnsentTexts>) -> bool {
+        let read = self.kept.found(found);
+        let has_some = !read.is_empty();
+        for texts in read {
+            self.session.apply(codepuppy_session::Command::UnsentRead { texts }).ok();
+        }
+        has_some
     }
 
     pub(in crate::application) fn unsent_is_due(&mut self) {
-        self.kept.texts.is_due();
+        self.kept.is_due();
     }
 }
 
 impl HostCore {
     pub(in crate::application) fn read_unsent(&mut self) -> Result<(), TaskSubmitError> {
-        let store = self.conversation.kept.store.clone();
+        let Some(look) = self.conversation.kept.look() else { return Ok(()) };
         let read = Job::on(LaneName::Host, move || -> Settle<ConversationScope> {
-            let texts = store.read();
-            Box::new(move |_, _, ef| {
-                ef.raise(ConversationEffect::UnsentRead(texts));
+            let found = look.run();
+            Box::new(move |own, _, ef| {
+                own.unsent_found(found).then(|| ef.raise(ConversationEffect::UnsentRead));
                 None
             })
-        })
-        .within(&[])
-        .lost_untold();
-        self.queue(read.if_lost(|_, _, ef| ef.raise(ConversationEffect::UnsentRead(UnsentTexts::default()))))
+        });
+        let read = read.within(&[]).lost_untold().draws_what_it_says().by_itself();
+        self.queue(read.if_lost(|own, _, _| own.kept.not_looked()))?;
+        self.conversation.kept.looks(self.kernel.clock.monotonic());
+        Ok(())
     }
 
-    pub(super) fn unsent_texts_read(&mut self, texts: UnsentTexts) {
-        self.conversation.unsent_known(texts);
+    pub(super) fn unsent_texts_read(&mut self) {
         self.windows.ids().into_iter().for_each(|w| self.show_unsent(w));
         self.follow_waiting_sends();
         self.kernel.redraw();
@@ -78,6 +70,10 @@ impl HostCore {
     }
 
     pub(in crate::application) fn store_unsent(&mut self) -> bool {
+        if self.conversation.kept.is_to_look(self.kernel.clock.monotonic()) {
+            // One the lane does not take now is offered with the next poll.
+            self.read_unsent().ok();
+        }
         self.commit_unsent_on_host(None).is_ok_and(|(_, queued)| queued)
     }
 
@@ -88,20 +84,19 @@ impl HostCore {
     ) -> Result<(Option<Receiver<bool>>, bool), ()> {
         let now = self.kernel.clock.monotonic();
         self.conversation.session.keep_drafts();
-        let texts = &self.conversation.session.snapshot().unsent;
-        if step.is_some() && self.conversation.kept.texts.has_stored(texts)
-            || step.is_none() && !self.conversation.kept.texts.is_to_write(now, |s| s == texts)
-        {
+        let ConversationScope { session, kept, .. } = &self.conversation;
+        let texts = &session.snapshot().unsent;
+        if step.is_some() && kept.has_stored(texts) || step.is_none() && !kept.is_to_write(now, |s| s == texts) {
             return Ok((None, false));
         }
-        let (store, texts) = (self.conversation.kept.store.clone(), texts.clone());
+        let write = kept.write(texts.clone()).ok_or(())?;
         let (tx, rx) = mpsc::sync_channel(1);
         let (tx_l, s_ok, s_l) = (tx.clone(), step.clone(), step.clone());
         let job = Job::on(LaneName::Host, move || -> Settle<ConversationScope> {
-            let ok = store.commit(&texts).is_ok();
+            let ok = write.run();
             let _ = tx.send(ok);
             Box::new(move |own, _, ef| {
-                own.kept.texts.ended(now, ok.then_some(texts));
+                own.kept.ended(now, ok.then_some(write));
                 s_ok.into_iter().for_each(|(id, t, ms)| own.session.settle_outgoing_save(&id, t, ok, ms));
                 ok.then(|| own.session.wake_outgoing_backoff());
                 (ok || step.is_some()).then(|| ef.look_again(ConversationEffect::PumpOutgoing));
@@ -114,11 +109,11 @@ impl HostCore {
         .by_itself()
         .if_lost(move |own, _, _| {
             let _ = tx_l.send(false);
-            own.kept.texts.not_begun();
+            own.kept.not_begun();
             s_l.into_iter().for_each(|(id, t, ms)| own.session.settle_outgoing_save(&id, t, false, ms));
         });
         self.queue(job).map_err(|_| ())?;
-        self.conversation.kept.texts.begins();
+        self.conversation.kept.begins();
         Ok((Some(rx), true))
     }
 }

@@ -10,6 +10,7 @@ use std::fmt;
 use codepuppy_contracts::entities::CloudAuthMode;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::storage::Unread;
 use serde::{Deserialize, Serialize};
 
 /// Platform access purposes (`TokenClaimsV1.purpose` for `token_use: platform_access`).
@@ -352,6 +353,8 @@ pub struct ByokKeyTable {
     services: BTreeMap<ServiceAt, Redacted<String>>,
     /// Staged service keys awaiting endpoint-document commit, keyed by operation id.
     staged: BTreeMap<u64, StagedServiceKey>,
+    /// Where the store has more keys, which it could not read. This table says nothing of those.
+    unread: Unread,
 }
 
 /// The trimmed key; an empty one is refused.
@@ -408,6 +411,27 @@ impl ByokKeyTable {
                 None => drop(self.services.remove(&service)),
             }
         }
+    }
+
+    /// The same keys, of a store that could not read what is `unread`.
+    #[must_use]
+    pub const fn with_unread(mut self, unread: Unread) -> Self {
+        self.unread = unread;
+        self
+    }
+
+    /// Where keys are stored that are not in this table, because nobody could read them. Whoever writes the table
+    /// leaves them there.
+    pub const fn unread(&self) -> Unread {
+        self.unread
+    }
+
+    /// Takes the keys of `older` this table has none for, and what `older` says is unread: it was read later.
+    pub fn takes_beneath(&mut self, mut older: Self) {
+        older.providers.append(&mut self.providers);
+        older.services.append(&mut self.services);
+        older.staged.append(&mut self.staged);
+        *self = older;
     }
 
     /// Whether the active (committed) provider and service credentials equal `other`'s.

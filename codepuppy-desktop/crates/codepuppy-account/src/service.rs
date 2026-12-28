@@ -325,6 +325,15 @@ impl State {
         }
     }
 
+    /// Takes in what is `stored` beneath the keys that are known: some of it could not be read before.
+    fn take_more_keys(&mut self, stored: ByokKeyTable) {
+        let before = self.byok.clone();
+        self.byok.takes_beneath(stored);
+        if !self.byok.active_eq(&before) {
+            self.revision = self.revision.next();
+        }
+    }
+
     /// Makes `secrets` those of the environment file. One no provider is called with changes nothing for models.
     fn take_env_secrets(&mut self, secrets: AllowedEnvSecrets) {
         let before = std::mem::replace(&mut self.env_secrets, secrets);
@@ -1258,25 +1267,30 @@ impl AccountService {
         self.state().byok_known
     }
 
-    /// Ensures stored provider and service keys have been read into memory.
-    /// Fails with [`DomainError::CredentialStore`] while the key store is locked or unreadable,
+    /// Ensures stored provider and service keys have been read into memory, and looks again at those nobody could
+    /// open before. Fails with [`DomainError::CredentialStore`] while the key store is locked or unreadable,
     /// so callers never treat an unread key store as having no key.
     pub fn ensure_keys_known(&self) -> Result<(), DomainError> {
-        if self.state().byok_known {
+        let (is_known, before) = {
+            let state = self.state();
+            (state.byok_known, state.byok.clone())
+        };
+        if is_known && before.unread().is_none() {
             return Ok(());
         }
-        let stored = self
-            .stored_keys
-            .get()
-            .map(|read| read(self.ports.as_ref()))
-            .transpose()
-            .map_err(|failure| DomainError::CredentialStore(MutationFailure::definite(failure)))?;
+        let stored = self.stored_keys.get().map(|read| read(self.ports.as_ref())).transpose();
         let mut state = self.state();
-        if !state.byok_known
-            && let Some(table) = stored
-        {
-            state.take_stored_keys(table);
-            state.byok_known = true;
+        match stored {
+            // The keys that are known do not wait for the others, which stay where they are.
+            Err(_) if state.byok_known => {}
+            Err(failure) => return Err(DomainError::CredentialStore(MutationFailure::definite(failure))),
+            Ok(Some(table)) if !state.byok_known => {
+                state.take_stored_keys(table);
+                state.byok_known = true;
+            }
+            // One that was changed or cleared since was read too early.
+            Ok(Some(table)) if is_known && state.byok == before => state.take_more_keys(table),
+            Ok(_) => {}
         }
         Ok(())
     }

@@ -1415,6 +1415,50 @@ fn who_signed_out_stays_signed_out_in_later_runs_although_the_stored_sign_in_cou
     assert_eq!(is_in(&host), (AuthState::SignedIn, Some(String::from("acct_a"))));
 }
 
+/// What says that the stored sign-in is over cannot be read as the application starts: it is closed just then, or
+/// damaged. Nobody is signed in again by that. The page says that the sign-in cannot be read, and nothing of it goes
+/// before it is known what became of it.
+#[cfg(unix)]
+#[test]
+fn who_signed_out_is_not_signed_in_again_by_a_start_that_cannot_read_that() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("w1-signed-out-unread", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let stored = composition.layout.path(LayoutKey::Auth).to_path_buf();
+    let note = composition.layout.path(LayoutKey::State).join("signed-out.json");
+    let allow = |path: &std::path::Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let start = || {
+        let host = connected(&composition, &Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+        let rt = runtime(host.open_window(Surface::Account), false);
+        host.poll_background();
+        host.flush_background();
+        let account = host.account_snapshot().unwrap();
+        drop(rt);
+        (account.auth_state, account.account, host.unreadable_credentials())
+    };
+
+    let rt = signed_in(&composition, &Arc::new(Website::default()), false);
+    allow(stored.parent().unwrap(), 0o500);
+    let epoch = host_of(&rt).account_snapshot().unwrap().epoch;
+    let pressed = host_of(&rt).account_action(rt.state.window(), feature_account::FeatureAction::SignOut { epoch });
+    assert_eq!(pressed, Err(codepuppy_desktop::HostError::OperationRefused(Message::AccountSignInLeft)));
+    drop(rt);
+    allow(stored.parent().unwrap(), 0o700);
+    let (sign_in, says) = (fs::read(&stored).unwrap(), fs::read(&note).unwrap());
+
+    let out = |unreadable: &[LayoutKey]| (AuthState::SignedOut, None, unreadable.to_vec());
+    allow(&note, 0o000);
+    assert_eq!(start(), out(&[LayoutKey::Auth]), "it is closed");
+    allow(&note, 0o600);
+    fs::write(&note, b"{").unwrap();
+    assert_eq!(start(), out(&[LayoutKey::Auth]), "it is damaged");
+    assert_eq!((fs::read(&stored).unwrap(), fs::read(&note).unwrap()), (sign_in, b"{".to_vec()));
+
+    fs::write(&note, says).unwrap();
+    assert_eq!(start(), out(&[]));
+    assert!(!stored.exists(), "it is known to be over, so it is gone");
+}
+
 /// The same with everything cleared: what says that the sign-in is over goes no sooner than the sign-in, so the
 /// application may end wherever the clear is.
 #[cfg(unix)]
@@ -1658,6 +1702,107 @@ fn a_clear_of_the_credentials_leaves_the_sign_ins_an_engine_keeps_behind_a_link(
     assert_eq!((host.job_error(window), world.engine.state().sign_ins.len()), (told, 1));
     assert_eq!(fs::read(&theirs).unwrap(), b"of somebody else");
     world.nothing_left_this_computer();
+}
+
+/// The folder an engine keeps its sign-ins in is closed as the user clears the credentials. That nobody can see them
+/// does not say that there are none.
+#[cfg(unix)]
+#[test]
+fn a_clear_of_the_credentials_takes_no_sign_ins_it_cannot_see_for_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("w1-clear-unseen");
+    let host = world.start();
+    let window = host.open_window(Surface::Settings).window();
+    let database = world.engine.state().database.clone();
+    let folder = database.parent().unwrap();
+    fs::create_dir_all(folder).unwrap();
+    fs::write(&database, b"").unwrap();
+    world.engine.state().sign_ins.insert(String::from("cred_notes"), String::from("mcp_notes"));
+    let allow = |mode| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    production::poll_until(&host, "the clear", |host| {
+        matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+    });
+    allow(0o700);
+    let connectors = codepuppy_desktop::application::ClearLeftBehind { connectors: true, ..Default::default() };
+    let is_told = host.job_error(window) == Some(codepuppy_desktop::HostError::ClearStayed(connectors));
+    let left = world.engine.state().sign_ins.len();
+    assert_eq!((left, is_told), if left == 0 { (0, false) } else { (1, true) }, "{:?}", host.job_error(window));
+    world.nothing_left_this_computer();
+}
+
+/// A key store that gives nothing back for a while, as the one of a system that fails just then: it says of what it
+/// holds what it says of what is damaged.
+#[derive(Default)]
+struct OpensNothing(AtomicBool);
+
+impl CredentialSealer for OpensNothing {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        ReversibleSealer.seal(plaintext)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        if self.0.load(Ordering::SeqCst) { Err(SealError::Unreadable) } else { ReversibleSealer.open(sealed) }
+    }
+}
+
+/// The stored keys are there and nobody can open them, as the application starts and when it looks again. A key that is
+/// saved costs none of them, whether they can be opened by then or only in a later run.
+#[test]
+fn a_key_saved_after_the_stored_ones_could_not_be_opened_costs_no_other() {
+    let (old, new, last) = (("deepseek", "sk-w1-old"), ("zhipuai", "sk-w1-new"), ("minimax", "sk-w1-last"));
+    for opens_again in [true, false] {
+        let root = TempRoot::new("w1-byok-unopened", BuildChannel::Dev);
+        let sealer = Arc::new(OpensNothing::default());
+        let start = || {
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
+            let link = Arc::new(AccountLink::default());
+            let host = linked(&composition.with_package_sealer(sealer.clone()), &link);
+            (link, host)
+        };
+        let (link, host) = start();
+        link.save_byok_key(provider(old.0), secret(old.1)).unwrap();
+        drop(host);
+
+        sealer.0.store(true, Ordering::SeqCst);
+        let (link, host) = start();
+        link.save_byok_key(provider(new.0), secret(" ")).unwrap_err();
+        assert_eq!((given(&link, &host), host.unreadable_credentials()), (keys(&[]), vec![LayoutKey::ByokKeys]));
+        sealer.0.store(!opens_again, Ordering::SeqCst);
+        link.save_byok_key(provider(new.0), secret(new.1)).unwrap();
+        assert_eq!(given(&link, &host), if opens_again { keys(&[old, new]) } else { keys(&[new]) });
+        drop(host);
+        if !opens_again {
+            // Nor can the one that was saved then be opened by the next run.
+            let (link, host) = start();
+            link.save_byok_key(provider(last.0), secret(last.1)).unwrap();
+            assert_eq!(given(&link, &host), keys(&[last]));
+        }
+
+        sealer.0.store(false, Ordering::SeqCst);
+        let all = if opens_again { vec![old, new] } else { vec![old, last, new] };
+        let (link, host) = start();
+        assert_eq!(given(&link, &host), keys(&all));
+        // A key that is removed then is not in what is beside them either.
+        link.remove_byok_key(provider(old.0)).unwrap();
+        drop(host);
+        let (link, host) = start();
+        assert_eq!(given(&link, &host), keys(&all[1..]));
+        drop(host);
+        // They are cleared while they lie in two files again.
+        sealer.0.store(true, Ordering::SeqCst);
+        let (link, host) = start();
+        link.save_byok_key(provider(old.0), secret(old.1)).unwrap();
+        host.clear_as_asked(host.open_window(Surface::Settings).window(), ClearLevel::Credentials).unwrap();
+        production::poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+        drop(host);
+        sealer.0.store(false, Ordering::SeqCst);
+        let (link, host) = start();
+        assert_eq!(given(&link, &host), keys(&[]), "nothing of them is left");
+    }
 }
 
 /// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would

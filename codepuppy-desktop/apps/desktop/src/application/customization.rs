@@ -6139,38 +6139,71 @@ mod tests {
         assert!(!on_record(&desk, &offer.key()));
     }
 
-    /// `mcp-2026-skills-and-tasks`, ADR-054#mcp: consent is for one content, given by the user, and kept.
-    #[test]
-    fn a_connectors_skill_is_used_only_as_the_user_agreed_to_it() {
-        let desk = Desk::new("skill-consent");
-        let mut rt = desk.start();
-        // As `skillConsentHost` of `packages/core/src/skill` asks: the list of a server names every file.
-        let skill = json!({ "scope": { "kind": "global" }, "serverKey": "docs", "uri": "skill://a" });
-        let file = |body: &[u8]| json!([{ "uri": "skill://a/SKILL.md", "digest": Sha256Digest::hash_bytes(body).to_prefixed(), "size": body.len() }]);
-        let entry = |body: &[u8]| json!({ "uri": "skill://a", "frontmatter": { "name": "写作", "description": "怎样写" }, "resources": file(body) });
-        let command = |command: Value| {
-            SidecarInbound::SkillConsent(Box::new(SkillConsentRequest {
-                command: Some(serde_json::from_value(command).unwrap()),
-            }))
-        };
-        let observe = |body: &[u8]| {
-            command(
-                json!({ "action": "observe", "ref": skill, "serverName": "Docs", "observation": { "entry": entry(body) } }),
-            )
-        };
-        let read = || command(json!({ "action": "read", "ref": skill, "serverName": "Docs" }));
-        let consent = |rt: &Runtime<WindowShell>, asked| match ask(rt, asked) {
+    /// What an engine asks about the skill called `name`, as `skillConsentHost` of `packages/core/src/skill` does.
+    fn about_skill(name: &str, mut command: Value) -> SidecarInbound {
+        let uri = format!("skill://{name}");
+        command["ref"] = json!({ "scope": { "kind": "global" }, "serverKey": "docs", "uri": uri });
+        command["serverName"] = "Docs".into();
+        let command = Some(serde_json::from_value(command).unwrap());
+        SidecarInbound::SkillConsent(Box::new(SkillConsentRequest { command }))
+    }
+
+    /// Its connector lists it with `body`: the list of a server names every file.
+    fn skill_seen(name: &str, body: &[u8]) -> SidecarInbound {
+        let (uri, digest) = (format!("skill://{name}"), Sha256Digest::hash_bytes(body).to_prefixed());
+        let files = json!([{ "uri": format!("{uri}/SKILL.md"), "digest": digest, "size": body.len() }]);
+        let entry = json!({ "uri": uri, "frontmatter": { "name": name, "description": "怎样写" }, "resources": files });
+        about_skill(name, json!({ "action": "observe", "observation": { "entry": entry } }))
+    }
+
+    /// How the consent stands an engine is told of for `asked`.
+    fn skill_consent(rt: &Runtime<WindowShell>, asked: SidecarInbound) -> String {
+        match ask(rt, asked) {
             HostReply::SkillConsent(told) => {
                 let told = serde_json::to_value(told).unwrap();
                 told["reply"]["consent"]["state"].as_str().unwrap_or_else(|| panic!("{told}")).to_owned()
             }
             other => panic!("{other:?}"),
-        };
-        let prompt = |rt: &Runtime<WindowShell>| -> Vec<String> {
-            let page = page(rt);
-            let rows = (0..4).filter_map(|at| page.component::<SettingRow>(&format!("customization/skill{at}")));
-            rows.map(|row| format!("{} · {}", told(&row.title), told(row.description.as_ref().unwrap()))).collect()
-        };
+        }
+    }
+
+    /// The skills the page asks the user about.
+    fn asked_skills(rt: &Runtime<WindowShell>) -> Vec<String> {
+        let page = page(rt);
+        let rows = (0..4).filter_map(|at| page.component::<SettingRow>(&format!("customization/skill{at}")));
+        rows.map(|row| format!("{} · {}", told(&row.title), told(row.description.as_ref().unwrap()))).collect()
+    }
+
+    /// With everything the application kept go the questions about skills: neither does one wait for the user any more,
+    /// nor did they put one off. Whatever is seen after that is new.
+    #[test]
+    fn nothing_of_the_questions_about_skills_outlives_a_data_clear() {
+        let desk = Desk::new("skill-clear");
+        let mut rt = desk.start();
+        for name in ["写作", "画图"] {
+            assert_eq!(skill_consent(&rt, skill_seen(name, b"one")), "unapproved");
+        }
+        settle(&mut rt);
+        press(&mut rt, "customization/skill1:later");
+        assert_eq!(asked_skills(&rt), ["写作 · Docs · 怎样写"]);
+
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
+        until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
+        settle(&mut rt);
+        let left = asked_skills(&rt);
+        assert_eq!(skill_consent(&rt, skill_seen("画图", b"one")), "unapproved");
+        settle(&mut rt);
+        assert_eq!((left, asked_skills(&rt)), (Vec::new(), vec![String::from("画图 · Docs · 怎样写")]));
+    }
+
+    /// `mcp-2026-skills-and-tasks`, ADR-054#mcp: consent is for one content, given by the user, and kept.
+    #[test]
+    fn a_connectors_skill_is_used_only_as_the_user_agreed_to_it() {
+        let desk = Desk::new("skill-consent");
+        let mut rt = desk.start();
+        let observe = |body: &[u8]| skill_seen("写作", body);
+        let read = || about_skill("写作", json!({ "action": "read" }));
+        let (consent, prompt) = (skill_consent, asked_skills);
 
         assert_eq!(consent(&rt, observe(b"one")), "unapproved");
         settle(&mut rt);
@@ -6328,6 +6361,59 @@ mod tests {
         choose(&mut rt, Message::CustomizationRemove);
         assert_eq!((error(&rt), imported(&desk), on()), (None, Vec::new(), Vec::new()));
         assert_eq!(read_raw(&sealed).unwrap(), RawReadOutcome::Missing);
+    }
+
+    /// The user entered a key for one server. A file that has another server under its name by now, at another address or
+    /// started by another command, does not get it: the key is asked for again, and the one that was entered is gone.
+    /// Whatever else changes in the file costs no key.
+    #[test]
+    fn a_key_that_was_entered_for_one_server_is_given_to_no_other_of_its_name() {
+        let at = |address: &str, note: &str| json!({ "url": address, "headers": { "X-Api-Key": "FAKE-in-the-file" }, "note": note });
+        let by = |package: &str, note: &str| json!({ "command": "npx", "args": ["-y", package], "env": { "NOTES_TOKEN": "FAKE-in-the-file" }, "note": note });
+        let signs_in = |address: &str, note: &str| {
+            let oauth =
+                json!({ "clientId": "app", "clientSecret": "FAKE-in-the-file", "authorizationServerUrl": address });
+            json!({ "url": "https://notes.example/mcp", "oauth": oauth, "note": note })
+        };
+        let (a, b) = ("https://a.example/mcp", "https://b.example/mcp");
+        for (at_place, [first, noted, second]) in [
+            [at(a, "one"), at(a, "two"), at(b, "two")],
+            [by("@a/notes", "one"), by("@a/notes", "two"), by("@b/notes", "two")],
+            [signs_in(a, "one"), signs_in(a, "two"), signs_in(b, "two")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let desk = Desk::new(&format!("import-other-server-{at_place}"));
+            let mut rt = desk.start();
+            press(&mut rt, "app/customize-connectors");
+            let import = |rt: &mut Runtime<WindowShell>, server: &Value| {
+                let file = json!({ "mcpServers": { "notes": server } }).to_string();
+                import_file(rt, &desk.root.join("other-tool/mcp.json"), file.as_bytes());
+                press(rt, "customization/consent:allow");
+                assert_eq!((error(rt), imported(&desk).len()), (None, 1), "{server}");
+            };
+            let held = |rt: &Runtime<WindowShell>| -> Vec<String> {
+                let held = host(rt).core.borrow().extensions.lock().package_credentials().held();
+                held.into_iter().map(|credential| credential.value.expose_secret().clone()).collect()
+            };
+            let asks = |rt: &mut Runtime<WindowShell>| {
+                open_installed(rt);
+                press(rt, "customization/detail-options");
+                field(rt, option_input(0)).unwrap()
+            };
+
+            import(&mut rt, &first);
+            assert_eq!(asks(&mut rt), "");
+            type_text(&mut rt, option_input(0), "FAKE-typed");
+            press(&mut rt, OPTIONS_SAVE);
+            assert_eq!((error(&rt), held(&rt)), (None, vec![String::from("FAKE-typed")]));
+            import(&mut rt, &noted);
+            assert_eq!(held(&rt), ["FAKE-typed"], "it is the same server");
+            import(&mut rt, &second);
+            assert_eq!(held(&rt), Vec::<String>::new(), "{second}");
+            assert_eq!(asks(&mut rt), "", "there is none for this one yet");
+        }
     }
 
     /// The recorded skill and agent of `testdata/local-imports.json`.

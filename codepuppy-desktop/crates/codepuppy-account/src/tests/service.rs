@@ -1,7 +1,9 @@
 //! The account state machine: PKCE sign-in, the account-epoch fence and single-flight renewal
 //! (AC-13), plus credential storage semantics.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, Barrier};
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
@@ -9,7 +11,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure, Unread};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
@@ -761,6 +763,64 @@ fn ep06_a_restore_that_comes_after_an_edit_brings_back_no_key_the_edit_or_a_clea
     h.service.apply(remove()).unwrap_err();
     h.service.restore_signed_in(read_earlier());
     assert_eq!(h.service.byok_key(&provider).unwrap().expose_secret(), "sk-raw-old");
+}
+
+type KeyLook = Box<dyn FnOnce() -> Result<ByokKeyTable, StorageFailure>>;
+
+std::thread_local! {
+    /// What the store answers this thread, look by look.
+    static KEY_LOOKS: RefCell<VecDeque<KeyLook>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Some keys were there and could not be opened. Every change of a key looks at them again, and is done without them
+/// too. What is known by then is newer, and what was changed since a look began stands.
+#[test]
+fn keys_that_could_not_be_opened_come_beneath_what_is_known_as_soon_as_they_can() {
+    let [first, second, third] = ["deepseek", "minimax", "zhipuai"].map(|id| ProviderId::new(id).unwrap());
+    let table = |keys: &[(&ProviderId, &str)], unread: Unread| {
+        let mut byok = ByokKeyTable::default();
+        keys.iter().for_each(|(provider, key)| byok.set((*provider).clone(), secret(key)).unwrap());
+        byok.with_unread(unread)
+    };
+    let look = |looks: KeyLook| KEY_LOOKS.with(|all| all.borrow_mut().push_back(looks));
+    let set =
+        |provider: &ProviderId, key: &str| Command::SetByokKey { provider: provider.clone(), api_key: secret(key) };
+    let closed = Unread::default().with(0);
+    let h = Rc::new(harness());
+    h.service.read_stored_keys_with(|_| {
+        let next = KEY_LOOKS.with(|all| all.borrow_mut().pop_front()).expect("nothing is left to look at");
+        next()
+    });
+    let known = || [&first, &second, &third].map(|of| h.service.byok_key(of).map(|key| key.expose_secret().clone()));
+    let some = |key: &str| Some(String::from(key));
+    h.service.restore_signed_in(RestoredAccount {
+        byok: table(&[(&second, "sk-raw-second")], closed),
+        ..RestoredAccount::default()
+    });
+
+    look(Box::new(|| Err(StorageFailure::PermissionDenied)));
+    h.service.apply(set(&third, "sk-raw-third")).unwrap();
+    assert_eq!(known(), [None, some("sk-raw-second"), some("sk-raw-third")]);
+
+    // While one looks, the second key is removed.
+    let (meanwhile, removes) = (Rc::clone(&h), Command::RemoveByokKey { provider: second.clone() });
+    let read = table(&[(&first, "sk-raw-first"), (&second, "sk-raw-second")], Unread::default());
+    look(Box::new(move || {
+        meanwhile.service.apply(removes).unwrap();
+        Ok(read)
+    }));
+    look(Box::new(|| Err(StorageFailure::PermissionDenied)));
+    h.service.apply(set(&third, "sk-raw-third")).unwrap();
+    assert_eq!(known(), [None, None, some("sk-raw-third")], "it was removed");
+
+    let read = table(&[(&first, "sk-raw-first"), (&third, "sk-raw-older")], Unread::default());
+    look(Box::new(move || Ok(read)));
+    let before = h.service.byok_status().revision;
+    h.service.apply(set(&second, "sk-raw-again")).unwrap();
+    assert_eq!(known(), [some("sk-raw-first"), some("sk-raw-again"), some("sk-raw-third")]);
+    assert!(h.service.byok_status().revision > before);
+    // There is nothing left that nobody looked at.
+    h.service.apply(set(&second, "sk-raw-second")).unwrap();
 }
 
 /// The registered authority gap `l1r-telemetry-credential`: "telemetry never carries the credential".

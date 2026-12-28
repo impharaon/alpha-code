@@ -102,7 +102,10 @@ pub(super) struct WorkspaceScope {
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
     /// What is in no file yet, for the next run.
-    kept: unsaved::KeptFiles,
+    kept: codepuppy_storage::Kept<codepuppy_workspace::UnsavedFiles>,
+    /// The writes of the folder opened last and of the projects ([`HostCore::store_folders`]). What is not there yet they
+    /// say themselves.
+    folder_writes: codepuppy_storage::WritePace,
 }
 
 /// The preview domain and the effects its adapters still have to carry out.
@@ -379,7 +382,8 @@ impl WorkspaceScope {
             answers: answers::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
-            kept: unsaved::KeptFiles::start(unsaved),
+            kept: codepuppy_storage::Kept::new(unsaved),
+            folder_writes: codepuppy_storage::WritePace::default(),
         }
     }
 
@@ -789,8 +793,8 @@ impl HostCore {
     /// opened or closed, which its engines are made from.
     pub(super) fn store_folders(&mut self) -> bool {
         let now = self.kernel.clock.monotonic();
-        let WorkspaceScope { service, projects, app_state, kept, .. } = &mut self.workspace;
-        if !kept.folders.is_to_write(now, |()| !service.owes_folder() && !projects.owes()) {
+        let WorkspaceScope { service, projects, app_state, folder_writes, .. } = &mut self.workspace;
+        if !folder_writes.is_free(now) || !service.owes_folder() && !projects.owes() {
             return false;
         }
         let (service, projects, store) = (Arc::clone(service), projects.clone(), app_state.clone());
@@ -804,16 +808,16 @@ impl HostCore {
                 if let Some(Ok(state)) = last {
                     own.folders.know(state.recent_workspaces);
                 }
-                own.kept.folders.ended(now, is_stored.then_some(()));
+                own.folder_writes.ended(now, is_stored);
                 None
             })
         };
         // One the lane has no room for is offered with the next poll.
         let write = folder_job(write).lost_untold().by_itself();
-        if self.submit(write.if_lost(|own, _, _| own.kept.folders.not_begun())).is_err() {
+        if self.submit(write.if_lost(|own, _, _| own.folder_writes.not_begun())).is_err() {
             return false;
         }
-        self.workspace.kept.folders.begins();
+        self.workspace.folder_writes.begins();
         true
     }
 
@@ -2238,7 +2242,8 @@ mod tests {
     use std::time::Instant;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+    use codepuppy_contracts::ports::ManualClock;
+    use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Ime, Mods, Runtime};
@@ -4116,6 +4121,64 @@ mod tests {
             let mut page = start();
             draw(&mut page.rt);
             assert_eq!(marked(&page), [""; 0], "it is saved");
+        }
+    }
+
+    /// The document of what was not saved is closed as the application starts, by another program that has it just then.
+    /// What is typed costs none of what it holds, whether it can be read in that run or in a later one.
+    #[test]
+    fn what_is_typed_while_the_unsaved_texts_cannot_be_read_costs_none_of_them() {
+        for (is_open_again, order) in [
+            (true, StartOrder::AfterFirstFrame),
+            (false, StartOrder::AfterFirstFrame),
+            (true, StartOrder::default()),
+            (false, StartOrder::default()),
+        ] {
+            let data = Arc::new(Folder::new("unsaved-closed-data", &[]));
+            let folder = Folder::new("unsaved-closed", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
+            let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_798_085_106_000)));
+            let start = || {
+                let host = host_over(&data, Some(&folder), |environment| {
+                    environment.start = order;
+                    environment.clock = clock.clone();
+                });
+                let mut page = Editing::in_a_window(3200.0, &folder, host);
+                draw(&mut page.rt);
+                page
+            };
+            let kept = data.0.join("root/state/unsaved-files.json");
+            let allow = |mode: &str| run_tool("/bin/chmod", &[mode, kept.to_str().unwrap()], Path::new("/"));
+            let typed = |page: &mut Editing, path: &str| {
+                page.open(path);
+                props(&page.host, page.window).draft.map(|draft| draft.lines[0].1.clone())
+            };
+
+            let mut page = start();
+            page.edit("a.txt");
+            page.host.shutdown(LONG);
+            drop(page);
+
+            allow("000");
+            let mut page = start();
+            assert_eq!(typed(&mut page, "a.txt"), None, "nobody can say what was typed here");
+            page.edit("b.txt");
+            if is_open_again {
+                allow("600");
+                clock.advance_millis(5_000);
+                draw(&mut page.rt);
+                assert_eq!(typed(&mut page, "a.txt").as_deref(), Some("one mine"), "{order:?}");
+            }
+            page.host.shutdown(LONG);
+            drop(page);
+            allow("600");
+
+            for again in ["the next run", "the run after that"] {
+                let mut page = start();
+                let found = ["a.txt", "b.txt"].map(|path| typed(&mut page, path).unwrap_or_default());
+                assert_eq!(found, ["one mine", "b mine"], "{again}, read again before: {is_open_again}, {order:?}");
+                page.host.shutdown(LONG);
+            }
+            assert_eq!((folder.read("a.txt").as_str(), folder.read("b.txt").as_str()), ("one\n", "b\n"));
         }
     }
 

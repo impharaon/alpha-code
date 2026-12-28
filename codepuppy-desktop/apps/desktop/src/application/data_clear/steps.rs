@@ -175,6 +175,7 @@ pub(super) fn run_wipe(step: WipeStep<Running>, root: &ClearedRoot, writes: &Wri
             PassStep::ForgetKept => {
                 crate::composition::local::clear_cached_shell_env();
                 root.app_state.forget_pending();
+                root.extensions().forget_skills();
                 PassFact::Went(true)
             }
             PassStep::ReadAgain => {
@@ -276,7 +277,7 @@ impl ClearedRoot {
     /// other. The wiper looks again at the handle it opens.
     fn is_owned(&self) -> bool {
         let root = self.wiper.root();
-        self.ownership.as_ref().is_none_or(|owner| owner.is_of(root)) || !root.exists()
+        self.ownership.as_ref().is_none_or(|owner| owner.is_of(root)) || self.wiper.is_root_gone()
     }
 
     fn read_again(&self, level: ClearLevel) -> Shown {

@@ -14,11 +14,12 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_engine::sidecar_wire::{
-    DeferredDocumentCheck, DocumentAnswer, DocumentBootstrap, DocumentCaller, DocumentEnvironment, DocumentNotice,
-    DocumentPlace, DocumentPythonEnvironment, DocumentRequest, DocumentRuntimeStage, DocumentRuntimeState,
-    DocumentUserFile, LauncherPlatform, PinnedArchive, RenderFault, UserFilesQuestion,
+    DocumentAnswer, DocumentBootstrap, DocumentCaller, DocumentEnvironment, DocumentNotice, DocumentPlace,
+    DocumentPythonEnvironment, DocumentRequest, DocumentRuntimeStage, DocumentRuntimeState, DocumentUserFile,
+    LauncherPlatform, PinnedArchive, RenderFault, UserFilesQuestion,
 };
 use codepuppy_extensions::published::{NoList, PublishedPackage};
+use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::fs_identity::digest_contained_file;
 use codepuppy_platform::own_files;
@@ -27,6 +28,7 @@ use codepuppy_storage::runtime_snapshot::read_published;
 use serde::Deserialize;
 use serde_json::Value;
 
+use self::checks::KeptCheck;
 use self::office::Trial;
 pub(super) use self::office::{UnpackedOffice, unpacked_office};
 use self::projection::Projection;
@@ -277,6 +279,8 @@ pub(super) type Tells = Box<dyn Fn(DocumentNotice) + Send + Sync>;
 /// The documents of one engine, from before it runs until it is gone.
 pub(super) struct Documents {
     kit: DocumentKit,
+    /// Whose engine it is.
+    account: AccountPartition,
     generation: EngineGeneration,
     in_use: Arc<InUse>,
     tells: OnceLock<Tells>,
@@ -300,7 +304,7 @@ struct Now {
     projections: BTreeMap<DocumentPlace, Projection>,
     projected: Option<Used>,
     /// The checks that wait for it or were gone on with; `None` before they were read.
-    checks: Option<BTreeMap<String, DeferredDocumentCheck>>,
+    checks: Option<BTreeMap<String, KeptCheck>>,
     /// The folders whose chats go on with a check, and the checks the engine was told of and has not answered.
     goes_on: BTreeSet<DocumentPlace>,
     told: BTreeSet<String>,
@@ -308,7 +312,7 @@ struct Now {
 }
 
 impl Documents {
-    pub fn new(kit: DocumentKit, generation: EngineGeneration, in_use: Arc<InUse>) -> Self {
+    pub fn new(kit: DocumentKit, account: AccountPartition, generation: EngineGeneration, in_use: Arc<InUse>) -> Self {
         let now = Now {
             office: DocumentRuntimeState::preparing(DocumentRuntimeStage::Download),
             said: 0,
@@ -323,7 +327,7 @@ impl Documents {
             told: BTreeSet::new(),
             is_closed: false,
         };
-        Self { kit, generation, in_use, tells: OnceLock::new(), now: Mutex::new(now), moved: Condvar::new() }
+        Self { kit, account, generation, in_use, tells: OnceLock::new(), now: Mutex::new(now), moved: Condvar::new() }
     }
 
     /// What the engine is told of it as it starts.

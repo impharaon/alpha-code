@@ -57,6 +57,18 @@ pub fn read_raw(path: &Path) -> Result<RawReadOutcome, StorageFailure> {
     Ok(RawReadOutcome::Bytes(bytes))
 }
 
+/// Whether nothing is at `path` for certain. A look that is refused does not say that, nor does a link on the way that
+/// leads nowhere for now, as to a disk that is not connected.
+pub fn is_gone(path: &Path) -> bool {
+    let is_there = |path: &Path| fs::symlink_metadata(path).map(|_| ());
+    match is_there(path) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        _ => return false,
+    }
+    let mut above = path.ancestors().skip(1).filter(|above| !above.as_os_str().is_empty());
+    above.find(|above| is_there(above).is_ok()).is_none_or(Path::exists)
+}
+
 /// What changes about a file whenever it is written: when that was and how long it is, or that it is not there. It is
 /// looked at without being read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

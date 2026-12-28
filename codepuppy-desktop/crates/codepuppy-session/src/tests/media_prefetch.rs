@@ -560,7 +560,7 @@ fn a_clip_that_may_be_another_one_goes_out_with_its_transcript() {
         let (said, _) = has.sends(&chat);
         has.sessions.note_files_read(&said, &version_of(0x21, 0x03));
         has.is_refused(&said);
-        let texts = UnsentTexts::decode(&has.sessions.snapshot().unsent.encode());
+        let texts = UnsentTexts::decode(&has.sessions.snapshot().unsent.encode()).unwrap();
         has.sessions = SessionService::new();
         has.sessions.apply(Command::UnsentRead { texts }).unwrap();
         has.shows(&chat);

@@ -106,10 +106,10 @@ impl UnsavedFiles {
         serde_json::to_vec(&Document { v: VERSION, files: self.0.clone() }).unwrap_or_default()
     }
 
-    /// The files `bytes` keep; none when that is no document of this build.
-    pub fn decode(bytes: &[u8]) -> Self {
+    /// The files `bytes` keep; `None` when they are no document of this build.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
         let document = serde_json::from_slice::<Document>(bytes).ok().filter(|document| document.v == VERSION);
-        document.map(|document| Self(document.files)).unwrap_or_default()
+        document.map(|document| Self(document.files))
     }
 }
 
@@ -130,7 +130,7 @@ mod tests {
     fn next_run(draft: &FileDraft) -> FileDraft {
         let key = key("a.txt");
         let files = UnsavedFiles::of(std::iter::once((&key, draft)));
-        let read = UnsavedFiles::decode(&files.encode());
+        let read = UnsavedFiles::decode(&files.encode()).unwrap();
         assert!(read.are(std::iter::once((&key, draft))) && !read.are(std::iter::empty()));
         let (of, draft) = read.into_drafts().next().unwrap();
         assert_eq!(of, key);
@@ -166,9 +166,9 @@ mod tests {
     }
 
     #[test]
-    fn what_is_no_document_of_this_build_keeps_nothing() {
+    fn what_is_no_document_of_this_build_is_none() {
         for bytes in ["", "{}", r#"{"v":2,"files":[]}"#, r#"{"v":1,"files":[{"path":"a"}]}"#] {
-            assert_eq!(UnsavedFiles::decode(bytes.as_bytes()), UnsavedFiles::default(), "{bytes}");
+            assert_eq!(UnsavedFiles::decode(bytes.as_bytes()), None, "{bytes}");
         }
         assert_eq!(
             format!("{:?}", UnsavedFiles::of(std::iter::once((&key("a"), &opened("secret"))))),

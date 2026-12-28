@@ -425,7 +425,7 @@ fn a_command_is_written_down_with_what_it_is_known_by_before_it_goes_out() {
             assert_eq!((again.unclear.len(), again.looked()), (0, None), "it goes as if it was never sent");
             continue;
         }
-        let written = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let written = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
         sessions.settle_outgoing_save(&id, Some(engine), true, 0);
         assert_eq!(next(&sessions), send);
         assert_eq!(sessions.snapshot().prepared(&id).unwrap().looked(), Some(Looked::Kept(&look)));
@@ -515,7 +515,7 @@ fn what_another_command_makes_is_no_sign_of_one_that_never_went_out() {
         sessions.settle_outgoing_save(id, Some(on), true, 0);
     };
     let next_run = |sessions: &SessionService| {
-        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
         let mut next = SessionService::new();
         next.apply(Command::UnsentRead { texts }).unwrap();
         next

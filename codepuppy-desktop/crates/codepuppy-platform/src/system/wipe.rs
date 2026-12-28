@@ -103,9 +103,13 @@ mod imp {
     const DT_UNKNOWN: u8 = 0;
     const DT_DIR: u8 = 4;
 
+    /// `readdir`: the next entry of a folder that is read, or null.
+    #[cfg(target_os = "macos")]
+    pub(super) type NextEntry = unsafe extern "C" fn(*mut c_void) -> *const Dirent;
+
     #[cfg(target_os = "macos")]
     #[repr(C)]
-    struct Dirent {
+    pub(super) struct Dirent {
         d_ino: u64,
         d_seekoff: u64,
         d_reclen: u16,
@@ -127,6 +131,8 @@ mod imp {
         fn readdir(dirp: *mut c_void) -> *const Dirent;
         #[cfg(target_os = "macos")]
         fn closedir(dirp: *mut c_void) -> c_int;
+        #[cfg(target_os = "macos")]
+        pub(super) fn __error() -> *mut c_int;
     }
 
     fn open_verified_root(
@@ -173,6 +179,12 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     fn list_dir_fd(fd: RawFd) -> io::Result<Vec<(CString, PathBuf, u8)>> {
+        entries_by(fd, readdir)
+    }
+
+    /// The entries of the folder `fd` as `next` gives them.
+    #[cfg(target_os = "macos")]
+    pub(super) fn entries_by(fd: RawFd, next: NextEntry) -> io::Result<Vec<(CString, PathBuf, u8)>> {
         // SAFETY: `dup` duplicates a valid open directory descriptor owned by the caller.
         let dup_fd = unsafe { dup(fd) };
         if dup_fd < 0 {
@@ -190,9 +202,17 @@ mod imp {
         }
         let mut entries = Vec::new();
         loop {
+            // SAFETY: the place of `errno` of this thread. The end of the folder leaves it as it is.
+            unsafe { *__error() = 0 };
             // SAFETY: `dirp` is exclusively owned by this function and closed before returning.
-            let entry_ptr = unsafe { readdir(dirp) };
+            let entry_ptr = unsafe { next(dirp) };
             if entry_ptr.is_null() {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(0) {
+                    // SAFETY: `dirp` was opened by `fdopendir` and is closed exactly once.
+                    unsafe { closedir(dirp) };
+                    return Err(error);
+                }
                 break;
             }
             // SAFETY: `readdir` returned a valid non-null pointer into `dirp`'s buffer.
@@ -515,6 +535,27 @@ mod tests {
         assert_eq!(wipe_owned_subpath(&inside, Path::new("linked"), None), gone);
         assert!(fs::symlink_metadata(inside.join("linked")).is_err());
         assert_eq!(fs::read(elsewhere.join("kept.txt")).unwrap(), b"of somebody else");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A disk that fails while a folder is read gives no entry, as at its end. That is not a folder that has none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_folder_that_fails_while_it_is_read_is_no_empty_one() {
+        use std::os::unix::io::AsRawFd;
+
+        const EIO: i32 = 5;
+        unsafe extern "C" fn fails(_: *mut std::ffi::c_void) -> *const imp::Dirent {
+            // SAFETY: the place of `errno` of this thread.
+            unsafe { *imp::__error() = EIO };
+            std::ptr::null()
+        }
+        let root = std::env::temp_dir().join(format!("cp-wipe-fails-{}", std::process::id()));
+        fs::create_dir_all(root.join("left")).unwrap();
+        let folder = fs::File::open(&root).unwrap();
+        let read = imp::entries_by(folder.as_raw_fd(), fails).map(|entries| entries.len());
+        assert_eq!(read.map_err(|error| error.raw_os_error()), Err(Some(EIO)));
         fs::remove_dir_all(&root).unwrap();
     }
 

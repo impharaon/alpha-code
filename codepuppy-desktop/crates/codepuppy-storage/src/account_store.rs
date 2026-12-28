@@ -10,7 +10,7 @@
 //! - The last login discovery is an ordinary, rebuildable cache (`{"schema_version":1,...}`).
 //!
 //! Every write is atomic with a file and a directory sync. Reads change nothing: an unreadable
-//! file is reported, never renamed, repaired or deleted.
+//! file is reported, never renamed, repaired or deleted, and keys nobody can open are never written over.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,10 +29,11 @@ use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure, Unread};
 use serde_json::{Map, Value, json};
 
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
+use crate::kept::WholeDocument;
 use crate::layout::relative_path;
 
 /// Version of the sealed credential envelope.
@@ -75,7 +76,7 @@ pub struct CredentialFileStore {
     auth: PathBuf,
     over: PathBuf,
     pkce: PathBuf,
-    byok: PathBuf,
+    byok: WholeDocument,
     env: PathBuf,
     discovery: PathBuf,
     hardening: Arc<dyn WriteHardening>,
@@ -98,7 +99,10 @@ impl CredentialFileStore {
             auth: layout.path(key_of(CredentialSlot::Auth)).to_path_buf(),
             over: layout.path(LayoutKey::State).join(OVER_FILE),
             pkce: layout.path(key_of(CredentialSlot::Pkce)).to_path_buf(),
-            byok: layout.path(key_of(CredentialSlot::ByokKeys)).to_path_buf(),
+            byok: WholeDocument::new(
+                layout.path(key_of(CredentialSlot::ByokKeys)).to_path_buf(),
+                Arc::clone(&hardening),
+            ),
             env: layout.path(key_of(CredentialSlot::EnvAllowlist)).to_path_buf(),
             discovery: layout.path(LayoutKey::DiscoveredEndpoints).to_path_buf(),
             hardening,
@@ -110,7 +114,7 @@ impl CredentialFileStore {
         match slot {
             CredentialSlot::Auth => &self.auth,
             CredentialSlot::Pkce => &self.pkce,
-            CredentialSlot::ByokKeys => &self.byok,
+            CredentialSlot::ByokKeys => self.byok.path(),
             CredentialSlot::EnvAllowlist => &self.env,
         }
     }
@@ -152,14 +156,25 @@ impl CredentialFileStore {
         Some(stored)
     }
 
-    /// The stored provider keys, for a change that writes all of them. A file nobody can open holds none, as when a start
-    /// restores them; one that cannot be read, or not without the key store, may hold some.
+    fn opened_keys(&self, bytes: &[u8]) -> Result<ByokKeyTable, StorageFailure> {
+        let opened = self.opened(bytes).map_err(|error| match error {
+            SealError::Unavailable => StorageFailure::KeyStoreUnavailable,
+            SealError::Unreadable => StorageFailure::Unreadable,
+        })?;
+        decode_byok(&opened).ok_or(StorageFailure::Unreadable)
+    }
+
+    /// The stored provider keys, for a change that writes all of them. What nobody can open holds keys all the same:
+    /// the table [says so](ByokKeyTable::unread), and they stay where they are. What cannot be read, or not without the
+    /// key store, is waited for.
     pub fn read_keys(&self) -> Result<ByokKeyTable, StorageFailure> {
-        let RawReadOutcome::Bytes(bytes) = read_raw(&self.byok)? else { return Ok(ByokKeyTable::default()) };
-        match self.opened(&bytes) {
-            Err(SealError::Unavailable) => Err(StorageFailure::KeyStoreUnavailable),
-            opened => Ok(opened.ok().as_ref().and_then(decode_byok).unwrap_or_default()),
+        let found = self.byok.look(Unread::ALL, |bytes| self.opened_keys(bytes));
+        if let Some(failure) = found.closed {
+            return Err(failure);
         }
+        let mut keys = ByokKeyTable::default();
+        found.documents.into_iter().for_each(|older| keys.takes_beneath(older));
+        Ok(keys.with_unread(found.unread))
     }
 
     /// Reads every credential file once. Nothing is created, renamed, repaired or deleted.
@@ -175,11 +190,12 @@ impl CredentialFileStore {
         };
         let auth_raw = read_raw(&self.auth);
         let pkce = read(LayoutKey::Pkce, &self.pkce);
-        let byok = read(LayoutKey::ByokKeys, &self.byok);
         let env = read(LayoutKey::EnvFile, &self.env);
         let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
         let over = self.read_over();
+        let is_over_unread = over.is_err();
+        let over = over.unwrap_or_default();
         let mut restored =
             RestoredAccount { over_before: over.as_ref().map(|note| note.epoch), ..RestoredAccount::default() };
         match auth_raw {
@@ -214,6 +230,12 @@ impl CredentialFileStore {
                 });
                 restored.auth_is_over = covered;
                 match decoded {
+                    // Whether this sign-in is over stands where nobody can read it: it is taken up by nobody, and
+                    // stays until that is known.
+                    Some(stored) if is_over_unread => {
+                        restored.over_before = Some(stored.epoch.next());
+                        unreadable(LayoutKey::Auth);
+                    }
                     Some(stored) => restored.auth = Some(stored),
                     None if !covered => unreadable(LayoutKey::Auth),
                     None => {}
@@ -226,12 +248,12 @@ impl CredentialFileStore {
                 None => unreadable(LayoutKey::Pkce),
             }
         }
-        if let Some(bytes) = byok {
-            match self.opened(&bytes).ok().as_ref().and_then(decode_byok) {
-                Some(keys) => restored.byok = keys,
-                None => unreadable(LayoutKey::ByokKeys),
-            }
+        let keys = self.read_keys();
+        if keys.as_ref().map_or(true, |keys| !keys.unread().is_none()) {
+            unreadable(LayoutKey::ByokKeys);
         }
+        // Without an answer nothing is known of them: whoever changes one looks again.
+        restored.byok = keys.unwrap_or_default();
         if let Some(bytes) = env {
             match std::str::from_utf8(&bytes) {
                 Ok(text) => restored.env_secrets = decode_env(text),
@@ -248,10 +270,13 @@ impl CredentialFileStore {
         report
     }
 
-    fn read_over(&self) -> Option<OverNote> {
-        match read_raw(&self.over).ok()? {
-            RawReadOutcome::Bytes(bytes) => decode_over(&bytes),
-            RawReadOutcome::Missing => None,
+    /// What is noted about a sign-in that is over; an empty note is about none.
+    fn read_over(&self) -> Result<Option<OverNote>, StorageFailure> {
+        match read_raw(&self.over)? {
+            RawReadOutcome::Bytes(bytes) if !bytes.is_empty() => {
+                decode_over(&bytes).map(Some).ok_or(StorageFailure::Unreadable)
+            }
+            RawReadOutcome::Bytes(_) | RawReadOutcome::Missing => Ok(None),
         }
     }
 
@@ -283,7 +308,9 @@ impl Ports for CredentialFileStore {
             CredentialRecord::Auth { epoch, identity, edition, table } => {
                 self.sealed_with(Some(epoch), &encode_auth(epoch, identity, edition, table))?
             }
-            CredentialRecord::ByokKeys(keys) => self.sealed(&encode_byok(keys))?,
+            CredentialRecord::ByokKeys(keys) => {
+                return self.byok.commit(keys.unread(), &self.sealed(&encode_byok(keys))?);
+            }
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
         };
         write_durable(self.path(slot), &bytes, slot.confidentiality(), self.hardening.as_ref())?;
@@ -292,6 +319,9 @@ impl Ports for CredentialFileStore {
     }
 
     fn clear(&self, slot: CredentialSlot) -> Persisted {
+        if slot == CredentialSlot::ByokKeys {
+            return self.byok.remove_all();
+        }
         self.remove(self.path(slot))?;
         self.forget_note(slot);
         Ok(())

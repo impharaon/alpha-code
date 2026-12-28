@@ -13,16 +13,25 @@ use codepuppy_engine::sidecar_wire::{
     CheckAdmission, CheckRecord, DeferredCheckState, DeferredDocumentCheck, DocumentArtifact, DocumentCaller,
     DocumentCheckReport, DocumentNotice, DocumentPlace, DocumentRenderRequest, FormulaError,
 };
+use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::fs_identity::digest_contained_file;
 use codepuppy_platform::own_files;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{Asking, Documents, Now, WORK, below, own_folder, put_json, said};
 
 /// Where the checks are that wait, below the folder of the documents.
 const CHECKS: &str = "checks";
+
+/// A check as it is kept. It is of the account whose engine asked for it: going on with it costs a turn.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct KeptCheck {
+    account: AccountPartition,
+    #[serde(flatten)]
+    check: DeferredDocumentCheck,
+}
 
 /// What a render was asked for, and by which chat.
 #[derive(Deserialize)]
@@ -161,12 +170,12 @@ fn covers(report: &DocumentCheckReport, pages: usize) -> Result<(), String> {
 
 impl Now {
     /// The checks that were kept, read once. One nobody can read is left alone.
-    fn checks(&mut self, folder: &Path) -> &mut BTreeMap<String, DeferredDocumentCheck> {
+    fn checks(&mut self, folder: &Path) -> &mut BTreeMap<String, KeptCheck> {
         self.checks.get_or_insert_with(|| {
             let of = |own_files::Entry { name, is_file }| {
                 let id = name.strip_suffix(".json")?;
-                let check = is_file.then(|| read::<DeferredDocumentCheck>(folder, &name).ok()).flatten()?;
-                (check.id == id && check.check().is_ok()).then(|| (check.id.clone(), check))
+                let kept = is_file.then(|| read::<KeptCheck>(folder, &name).ok()).flatten()?;
+                (kept.check.id == id && kept.check.check().is_ok()).then(|| (kept.check.id.clone(), kept))
             };
             own_files::entries(folder).into_iter().filter_map(of).collect()
         })
@@ -176,13 +185,23 @@ impl Now {
     pub(super) fn stop_going_on(&mut self, location: &DocumentPlace) {
         self.goes_on.remove(location);
         let Self { told, checks, .. } = self;
-        let is_there = |id: &String| checks.as_ref()?.get(id).map(|check| check.location == *location);
+        let is_there = |id: &String| checks.as_ref()?.get(id).map(|kept| kept.check.location == *location);
         told.retain(|id| is_there(id) != Some(true));
     }
 }
 
-fn save(folder: &Path, check: &DeferredDocumentCheck) -> Result<(), String> {
-    put_json(folder, &format!("{}.json", check.id), check)
+impl KeptCheck {
+    /// Keeps what became of it, on the disk first.
+    fn becomes(&mut self, folder: &Path, check: DeferredDocumentCheck) -> Result<(), String> {
+        let next = Self { check, ..self.clone() };
+        next.save(folder)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn save(&self, folder: &Path) -> Result<(), String> {
+        put_json(folder, &format!("{}.json", self.check.id), self)
+    }
 }
 
 impl Documents {
@@ -214,15 +233,17 @@ impl Documents {
             let mut now = self.now();
             let checks = now.checks(&kept);
             match checks.get(&check.id) {
-                Some(known) if known.caller() != caller => {
+                Some(known) if known.check.caller() != caller => {
                     return Err(String::from("deferred document owner changed"));
                 }
                 // It goes on under the one name the chat knows it by.
-                Some(_) => return Ok(()),
-                None => {
+                Some(known) if known.account == self.account => return Ok(()),
+                // Whoever asks for it last has it, and pays for it.
+                Some(_) | None => {
                     let check = DeferredDocumentCheck { state: DeferredCheckState::WaitingRuntime, ..check.clone() };
-                    save(&kept, &check)?;
-                    checks.insert(check.id.clone(), check);
+                    let check = KeptCheck { account: self.account.clone(), check };
+                    check.save(&kept)?;
+                    checks.insert(check.check.id.clone(), check);
                 }
             }
         }
@@ -230,19 +251,22 @@ impl Documents {
         Ok(())
     }
 
-    /// Tells the chats that are open of the checks that waited, or has the office program brought here for them.
+    /// Tells the chats that are open of the checks that waited for this account, or has the office program brought here
+    /// for them.
     pub fn go_on_with_checks(self: &Arc<Self>) {
-        let Ok(folder) = self.check_folder() else { return };
         let (mut due, mut waiting) = (Vec::new(), BTreeSet::new());
         {
             let mut now = self.now();
             if now.is_closed {
                 return;
             }
+            let Ok(folder) = self.check_folder() else { return };
             let is_ready = now.office.is_ready();
             now.checks(&folder);
             let Now { checks, goes_on, told, .. } = &mut *now;
-            for check in checks.iter_mut().flat_map(BTreeMap::values_mut) {
+            let own = |kept: &&mut KeptCheck| kept.account == self.account;
+            for kept in checks.iter_mut().flat_map(BTreeMap::values_mut).filter(own) {
+                let check = &kept.check;
                 let is_open = matches!(check.state, DeferredCheckState::WaitingRuntime | DeferredCheckState::Admitting);
                 if !is_open || !goes_on.contains(&check.location) || told.contains(&check.id) {
                     continue;
@@ -252,9 +276,8 @@ impl Documents {
                     continue;
                 }
                 let told_of = DeferredDocumentCheck { state: DeferredCheckState::Admitting, ..check.clone() };
-                if save(&folder, &told_of).is_ok() {
-                    told.insert(check.id.clone());
-                    *check = told_of.clone();
+                if kept.becomes(&folder, told_of.clone()).is_ok() {
+                    told.insert(told_of.id.clone());
                     due.push(told_of);
                 }
             }
@@ -272,9 +295,12 @@ impl Documents {
         let Ok(folder) = self.check_folder() else { return };
         let mut now = self.now();
         let Now { checks, told, .. } = &mut *now;
-        let check = checks.as_mut().and_then(|checks| checks.get_mut(admission.check_id()));
-        let check = check.filter(|check| check.location == *location && check.state == DeferredCheckState::Admitting);
-        let Some(check) = check.filter(|check| told.remove(&check.id)) else { return };
+        let kept = checks.as_mut().and_then(|checks| checks.get_mut(admission.check_id()));
+        let is_told = |KeptCheck { check, .. }: &&mut KeptCheck| {
+            check.location == *location && check.state == DeferredCheckState::Admitting && told.remove(&check.id)
+        };
+        let Some(kept) = kept.filter(is_told) else { return };
+        let check = &kept.check;
         let state = match admission {
             // The chat is gone, and with it whoever wanted to know.
             CheckAdmission::SessionMissing { .. } => DeferredCheckState::Complete,
@@ -291,9 +317,7 @@ impl Documents {
             CheckAdmission::Admitted { .. } | CheckAdmission::Conflict { .. } => return,
         };
         let next = DeferredDocumentCheck { state, ..check.clone() };
-        if save(&folder, &next).is_ok() {
-            *check = next;
-        }
+        kept.becomes(&folder, next).ok();
     }
 
     /// Keeps what the model says it saw, once it is known that it was shown that.
@@ -331,14 +355,12 @@ impl Documents {
             }
         }
         put_json(&job, "check.json", report)?;
-        let kept = self.check_folder()?;
+        let folder = self.check_folder()?;
         let mut now = self.now();
-        if let Some(check) = now.checks(&kept).get_mut(check_id) {
+        now.checks(&folder).get_mut(check_id).map_or(Ok(()), |kept| {
+            let check = kept.check.clone();
             let state = if report.is_final { DeferredCheckState::Complete } else { check.state };
-            let next = DeferredDocumentCheck { state, report: Some(report.clone()), ..check.clone() };
-            save(&kept, &next)?;
-            *check = next;
-        }
-        Ok(())
+            kept.becomes(&folder, DeferredDocumentCheck { state, report: Some(report.clone()), ..check })
+        })
     }
 }

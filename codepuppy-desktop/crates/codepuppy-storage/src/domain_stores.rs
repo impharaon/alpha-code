@@ -1,6 +1,5 @@
 //! Owner-only, atomically replaced documents of the remaining controlled paths: the engine's runtime
-//! snapshot, custom providers, policy documents, automation definitions and runs, cloud state, the texts
-//! that were not sent and what was typed in files and not saved.
+//! snapshot, custom providers, policy documents, automation definitions and runs, and cloud state.
 //! Reads never create, rename or repair anything; each commit is one [`write_durable`]. The stores own
 //! paths and durability; a document's encoding is the domain's, except the published wire documents this
 //! crate checks for the engine and the published reader (the runtime snapshot, custom providers).
@@ -14,8 +13,6 @@ use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
 use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_session::UnsentTexts;
-use codepuppy_workspace::UnsavedFiles;
 
 use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvidersInvalid};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
@@ -450,68 +447,6 @@ impl codepuppy_automation::AutomationStoragePort for AutomationsFileStore {
     }
 }
 
-/// The document of the unsent texts inside the data root's state.
-const UNSENT_TEXTS_FILE: &str = "drafts.json";
-
-/// The texts that were typed in the chats and not sent. A data clear takes them with the rest.
-#[derive(Clone, Debug)]
-pub struct UnsentTextsFileStore {
-    file: DocumentFile,
-}
-
-impl UnsentTextsFileStore {
-    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { file: DocumentFile::new(&layout.path(LayoutKey::State).join(UNSENT_TEXTS_FILE), hardening) }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.file.path
-    }
-
-    /// The texts as they are kept. There are none where nothing can be read.
-    pub fn read(&self) -> UnsentTexts {
-        match self.file.read() {
-            Ok(RawReadOutcome::Bytes(bytes)) => UnsentTexts::decode(&bytes),
-            Ok(RawReadOutcome::Missing) | Err(_) => UnsentTexts::default(),
-        }
-    }
-
-    pub fn commit(&self, texts: &UnsentTexts) -> Result<(), MutationFailure<StorageFailure>> {
-        self.file.commit(&texts.encode())
-    }
-}
-
-/// The document of the unsaved files inside the data root's state.
-const UNSAVED_FILES_FILE: &str = "unsaved-files.json";
-
-/// What was typed in files and is not in them. A data clear takes it with the rest.
-#[derive(Clone, Debug)]
-pub struct UnsavedFilesStore {
-    file: DocumentFile,
-}
-
-impl UnsavedFilesStore {
-    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { file: DocumentFile::new(&layout.path(LayoutKey::State).join(UNSAVED_FILES_FILE), hardening) }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.file.path
-    }
-
-    /// The files as they are kept. There are none where nothing can be read.
-    pub fn read(&self) -> UnsavedFiles {
-        match self.file.read() {
-            Ok(RawReadOutcome::Bytes(bytes)) => UnsavedFiles::decode(&bytes),
-            Ok(RawReadOutcome::Missing) | Err(_) => UnsavedFiles::default(),
-        }
-    }
-
-    pub fn commit(&self, files: &UnsavedFiles) -> Result<(), MutationFailure<StorageFailure>> {
-        self.file.commit(&files.encode())
-    }
-}
-
 /// Cloud-owned state (D3): pending runs and the chat archive cursor live in the cloud state directory,
 /// never in the application lifecycle file.
 #[derive(Clone)]
@@ -566,38 +501,6 @@ mod tests {
     use crate::test_support::root;
 
     const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
-
-    #[test]
-    fn unsaved_files_are_kept_for_their_owner_and_read_without_making_anything() {
-        let (root, layout, hardening) = root("stores-unsaved");
-        let store = UnsavedFilesStore::new(&layout, hardening.clone());
-        assert_eq!(store.read(), UnsavedFiles::default());
-        assert!(!root.0.exists(), "reading makes nothing");
-        let files = UnsavedFiles::decode(
-            br#"{"v":1,"files":[{"directory":"/repo","path":"a.txt","base":"one\n","text":"mine\n","line":0}]}"#,
-        );
-        assert_ne!(files, UnsavedFiles::default());
-        store.commit(&files).unwrap();
-        assert_eq!((store.path(), store.read()), (root.0.join("state").join("unsaved-files.json").as_path(), files));
-        assert!(hardening.restricted() > 0);
-    }
-
-    #[test]
-    fn unsent_texts_are_kept_for_their_owner_and_read_without_making_anything() {
-        let (root, layout, hardening) = root("stores-unsent");
-        let store = UnsentTextsFileStore::new(&layout, hardening.clone());
-        assert_eq!(store.read(), UnsentTexts::default());
-        assert!(!root.0.exists(), "reading makes nothing");
-        let texts = UnsentTexts::decode(
-            br#"{"v":9,"pressed":3,"drafts":{"1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"a new idea"}}}"#,
-        );
-        assert_eq!(texts.of(None), Some("a new idea"));
-        store.commit(&texts).unwrap();
-        assert_eq!(store.path(), root.0.join("state").join("drafts.json"));
-        assert_eq!((store.read(), hardening.restricted() > 0), (texts, true));
-        fs::write(store.path(), b"{").unwrap();
-        assert_eq!(store.read(), UnsentTexts::default());
-    }
 
     #[test]
     fn the_runtime_snapshot_is_published_from_committed_ledger_state() {

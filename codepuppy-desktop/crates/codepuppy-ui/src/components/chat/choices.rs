@@ -4,7 +4,7 @@
 use rune::{Align, El, FocusGroupAxis, HasPopup, Key, KeyHandler, Mods, TxHandler, col, el, row};
 
 use super::super::button::Button;
-use super::super::draw::{Draw, Mark, outlined, popup_ground};
+use super::super::draw::{Draw, Mark, outlined, popup_ground, wrapping_row};
 use super::super::item::{Chosen, ListKey, item_key};
 use super::super::layout::{TextSize, Weight};
 use super::super::popup::{Hung, Place, popup_body, popup_key};
@@ -252,7 +252,11 @@ impl ChoiceMenu {
         let quiet =
             |words: &ChoiceLabel| draw.line(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
         let note = choice.note.as_ref().map(|words| quiet(words).grow(1.0));
-        let aside = choice.aside.as_ref().map(|words| quiet(words).shrink_by(0.0));
+        let aside = choice.aside.as_ref().map(|words| match is_model {
+            // All of it is there to read: what it costs, and why it cannot be chosen.
+            true => draw.label(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted).max_w_full(),
+            false => quiet(words).shrink_by(0.0),
+        });
         let said = [Some(&choice.label), choice.dot.as_ref(), choice.aside.as_ref()].into_iter().flatten();
         let said: Vec<String> = said.map(|words| draw.say(words)).collect();
         // Short names are as wide as each other, so that what they do stands in one column.
@@ -269,13 +273,18 @@ impl ChoiceMenu {
             .no_focus_ring()
             .focus_highlight(palette.muted_background.color())
             .hover_group()
-            .children(mark.map(|mark| mark.shrink_by(0.0)))
-            .child(name.child(words).children(detail).children(id))
-            .children(note)
-            .children(dot)
-            .children(aside.map(|aside| row().grow(1.0).justify_end().child(aside)));
+            .children(mark.map(|mark| mark.shrink_by(0.0)));
+        let name = name.child(words).children(detail).children(id);
+        line = if is_model {
+            // Where both have no room on one line, what is at its end goes under the name.
+            let name = draw.beside_buttons(row()).items_center().gap(8.0).child(name).children(dot);
+            line.child(wrapping_row().grow(1.0).shrink().gaps(2.0, 8.0).child(name).children(note).children(aside))
+        } else {
+            let aside = aside.map(|aside| row().grow(1.0).justify_end().child(aside));
+            line.child(name).children(note).children(dot).children(aside)
+        };
         line = match (is_model, choice.detail.is_some()) {
-            (true, _) => line.items_center().min_h(44.0),
+            (true, _) => line.items_center().min_h(44.0).py(5.0),
             (false, true) => line.items_start().py(7.0),
             (false, false) => line.items_center().min_h(34.0),
         };

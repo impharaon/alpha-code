@@ -56,17 +56,22 @@ fn tiers(chosen: usize, is_under: bool, is_open: bool) -> Node {
 /// The panel with the models.
 fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
     let rows = [
-        ("DeepSeek V4 Flash", "deepseek-v4-flash", "deepseek", "0.2x"),
-        ("Claude Opus 5", "claude-opus-5", "anthropic", "5x"),
-        ("GPT-5.6", "gpt-5.6", "openai", "3x"),
-        ("Qwen 4 Max", "qwen-4-max", "qwen", "1x"),
+        ("DeepSeek V4 Flash", "deepseek-v4-flash", "deepseek", "输入 0.2× · 输出 0.2×"),
+        ("Claude Opus 5", "claude-opus-5", "anthropic", "输入 5× · 输出 12.5×"),
+        ("GPT-5.6", "gpt-5.6", "openai", "输入 3× · 输出 3×"),
+        ("Qwen 4 Max", "qwen-4-max", "qwen", "输入 1× · 输出 1×"),
     ];
     let row = |(name, id, vendor, price): (&str, &str, &str, &str)| {
         let mark = ChoiceMark::Vendor(Mark::Provider(vendor.to_owned()));
         ChoiceEntry::from(ChoiceRow::new(say(name)).mark(mark).id(id).dot(say("推理")).aside(say(price)))
     };
     let title = ChoiceEntry::Title(say("Code Puppy 模型").into(), None);
-    let locked = ChoiceRow::new(say("Gemini 3 Pro")).id("gemini-3-pro").muted(true).aside(say("需登录")).press(GO);
+    // The most a row has to say at its end.
+    let locked = ChoiceRow::new(say("Gemini 3 Pro"))
+        .id("gemini-3-pro")
+        .muted(true)
+        .aside(say("余额不足 · 输入 12.5× · 输出 12.5×"))
+        .press(GO);
     let again = |key: &'static str, words: &str| {
         PanelNotice::new(key, Tone::Neutral, say(words)).action(format!("{key}-again"), say("重试"), GO)
     };

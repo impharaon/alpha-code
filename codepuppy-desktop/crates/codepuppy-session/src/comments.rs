@@ -72,9 +72,9 @@ impl Claim {
         &self.taken
     }
 
-    /// It without what went along with `other`.
+    /// It without what went along with `other`. One that was rewritten since did not.
     pub(crate) fn without(&self, other: &Claim) -> Claim {
-        let is_there = |comment: &ReviewComment| other.is_sure && other.taken.iter().any(|sent| sent.id == comment.id);
+        let is_there = |one: &ReviewComment| other.is_sure && other.taken.iter().any(|sent| sent.is_same_revision(one));
         Claim { taken: self.taken.iter().filter(|comment| !is_there(comment)).cloned().collect(), ..self.clone() }
     }
 
@@ -256,9 +256,7 @@ impl Snapshot {
 
     /// The comments of `claim` are over the composer of `key` no more, except what was changed since.
     pub(crate) fn without_comments_of(&mut self, key: &DraftKey, claim: &Claim) {
-        let is_taken = |comment: &ReviewComment| {
-            claim.taken.iter().any(|taken| (taken.id, taken.revision) == (comment.id, comment.revision))
-        };
+        let is_taken = |comment: &ReviewComment| claim.taken.iter().any(|taken| taken.is_same_revision(comment));
         self.change_comments(key, |comments| comments.retain(|comment| !is_taken(comment)));
     }
 

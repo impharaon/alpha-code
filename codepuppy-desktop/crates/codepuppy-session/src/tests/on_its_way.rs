@@ -683,6 +683,111 @@ fn what_nobody_knows_of_is_asked_for_before_it_is_said_again() {
     assert_eq!(sessions.snapshot().submissions.len(), 0);
 }
 
+/// What arrived takes along what it carried and nothing else: a comment that was rewritten since, or a file that was
+/// attached since, is still to be said. That holds whenever the engine is heard of.
+#[test]
+fn what_arrived_takes_along_only_what_it_carried() {
+    use super::timeline::{history, message, mid};
+
+    let chat = key(1, Some("ses_1"));
+    let carried = |sent: &PromptSubmissionSnapshot| {
+        let (mut notes, mut files) = (Vec::new(), Vec::new());
+        for part in &sent.parts {
+            match part {
+                PromptPartSnapshotV1::Text { text } => {
+                    notes.extend(crate::comments::said(text).1.into_iter().map(|comment| comment.note));
+                }
+                PromptPartSnapshotV1::File { url, .. } => files.push(url.clone()),
+                _ => {}
+            }
+        }
+        (sent.text.clone(), notes, files)
+    };
+    let right = Some((String::new(), vec![String::from("one, but better")], vec![String::from("file:///b")]));
+    let mut wrong = Vec::new();
+    for heard in [
+        "as the next one asks for it",
+        "while the next one waits",
+        "once the next one is back",
+        "before anything is sent again",
+        "as the chat is read",
+        "as the chat is read in the next run",
+        "as the chat is read, taken back before",
+    ] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let engine = Keeping { is_mute: true.into(), ..Keeping::default() };
+        types(&mut sessions, &chat, "look");
+        attach(&mut sessions, &chat, "a");
+        let one = sessions.comment(&chat, super::identity::commented_line("src/a.rs"), String::from("one"));
+        sessions.comment(&chat, super::identity::commented_line("src/b.rs"), String::from("two"));
+        let sent = press(&mut sessions, &chat, &ids);
+        let (submission, first) = (sent.submission().clone(), sent.submission().message_id.clone());
+        sessions.begin_prompt_submission(sent);
+        let unknown = crate::service::send_prepared(&engine, &submission, None);
+        if heard == "as the chat is read, taken back before" {
+            sessions.finish_outgoing_return_to_draft(&first);
+        } else {
+            sessions.settle_prompt_submission(&first, unknown).unwrap();
+        }
+        assert_eq!((shown(&sessions, &chat).as_str(), sessions.snapshot().comments_of(&chat).len()), ("look", 2));
+        sessions.rewrite_comment(&chat, one, String::from("one, but better"));
+        attach(&mut sessions, &chat, "b");
+        *engine.is_mute.lock().unwrap() = false;
+
+        let arrives = |sessions: &mut SessionService| {
+            let admission = PromptAdmission::Admitted;
+            sessions.apply(Command::AdmissionSettled { message_id: first.clone(), admission }).unwrap();
+        };
+        let is_read = |sessions: &mut SessionService| {
+            let said = message(first.as_str(), MessageRole::User, Vec::new());
+            assert_eq!(said.id, mid(first.as_str()));
+            sessions.apply_history(session("ses_1"), history(1, 1, vec![said], HistoryExecution::Idle)).unwrap();
+        };
+        let pressed = |sessions: &mut SessionService| {
+            let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).ok()?;
+            Some(carried(sent.submission()))
+        };
+        let left = match heard {
+            "as the next one asks for it" => {
+                send(&mut sessions, &engine, &ids);
+                engine.sent.lock().unwrap().get(1).map(carried)
+            }
+            "while the next one waits" => {
+                let next = press(&mut sessions, &chat, &ids).submission().message_id.clone();
+                arrives(&mut sessions);
+                sessions.snapshot().outgoing.get(&next).map(|rec| carried(&rec.submission))
+            }
+            "once the next one is back" => {
+                let next = press(&mut sessions, &chat, &ids);
+                let id = next.submission().message_id.clone();
+                sessions.begin_prompt_submission(next);
+                arrives(&mut sessions);
+                sessions.settle_prompt_submission(&id, definite(DefiniteSendError::Conflict).into()).ok();
+                pressed(&mut sessions)
+            }
+            "before anything is sent again" => {
+                arrives(&mut sessions);
+                pressed(&mut sessions)
+            }
+            "as the chat is read" | "as the chat is read, taken back before" => {
+                is_read(&mut sessions);
+                pressed(&mut sessions)
+            }
+            _ => {
+                sessions.keep_drafts();
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                sessions = SessionService::new();
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+                is_read(&mut sessions);
+                pressed(&mut sessions)
+            }
+        };
+        wrong.extend((left != right).then(|| format!("{heard}: left {left:?} right {right:?}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Another engine is to get the first message while a later one that was made of it is a draft again. The user removes
 /// the first: that is no word about what is in the composer, which stays as it is until the first arrives after all.
 #[test]

@@ -11,6 +11,7 @@ use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Locale, Message, Node, UiIntent, nodes};
 
 mod builtin;
+mod calls;
 mod card;
 pub mod cloud_task;
 mod detail;
@@ -22,6 +23,7 @@ mod own_connector;
 mod prompt;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
+pub use calls::{CALLS_AGAIN, CALLS_MORE, CallView, CallsPress, CallsView};
 pub use card::{installed_key, offer_key, part_key};
 pub use field::NumberedField;
 pub use foreign::{
@@ -525,6 +527,8 @@ pub struct ViewProps {
     pub is_checking: bool,
     /// The tab of the page that is shown.
     pub tab: usize,
+    /// The calls of the connectors of the package that is shown, while the page is turned to them.
+    pub calls: Option<CallsView>,
     /// More about the part that is shown.
     pub part: PartText,
     pub dialog: Option<PageDialog>,
@@ -579,6 +583,8 @@ pub enum FeatureAction {
     /// Shows a package, a part of one, or the list again.
     Show(Shown),
     ShowTab(usize),
+    /// A press on the calls of the connectors of the package that is shown.
+    Calls(CallsPress),
     ClearSearch,
     /// Opens the dialog, for the options after showing their package.
     Open(PageDialog),
@@ -663,6 +669,7 @@ impl FeatureAction {
             Self::SelectChannel(_)
             | Self::Show(_)
             | Self::ShowTab(_)
+            | Self::Calls(_)
             | Self::ClearSearch
             | Self::Open(_)
             | Self::OpenOptions(_)
@@ -713,11 +720,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => pressed(props, id),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
-    own.or_else(|| options::intent_action(props, intent))
-        .or_else(|| own_connector::intent_action(props, intent))
-        .or_else(|| foreign::intent_action(props, intent))
-        .or_else(|| builtin::intent_action(props, intent))
-        .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
+    own.or_else(|| match intent {
+        UiIntent::Command(id) => calls::pressed(props, id),
+        _ => None,
+    })
+    .or_else(|| options::intent_action(props, intent))
+    .or_else(|| own_connector::intent_action(props, intent))
+    .or_else(|| foreign::intent_action(props, intent))
+    .or_else(|| builtin::intent_action(props, intent))
+    .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }
 
 fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {
@@ -727,6 +738,7 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
     let everywhere = |package: &PackageId| ItemRef { id: package.clone(), scope: InstallScope::Global };
     let is = |status| move |package: &&InstalledPackage| package.status == status;
     Some(match listbox {
+        TABS_KEY if detail::is_of_calls(props, index) => FeatureAction::Calls(CallsPress::Show),
         TABS_KEY => FeatureAction::ShowTab(index),
         INSTALLED_OPEN => FeatureAction::Show(Shown::Package(item()?)),
         INSTALLED_SWITCH => {

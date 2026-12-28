@@ -46,6 +46,7 @@
 //! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
+//! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -55,6 +56,7 @@ pub mod admission;
 pub mod archive;
 pub mod assistant;
 pub mod builtin;
+pub mod call_log;
 pub mod catalog;
 pub mod catalog_shelf;
 pub mod catalog_trust;

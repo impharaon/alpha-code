@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
-use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
+use codepuppy_engine::{ConnectorCalls, EngineApproval, EngineConnectionHandle};
+use codepuppy_extensions::call_log::{CallLog, CallTurn, CallsOf};
 use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, CatalogSummary};
 use codepuppy_extensions::chat_install::{AllowedInstalls, InstallCard};
 use codepuppy_extensions::conversion::ConvertedPlugin;
@@ -30,8 +31,8 @@ use codepuppy_ui::components::{Toast, ToastLook};
 use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
-    BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
-    OptionValue, OwnConnectorField, PageDialog, Reading, Shown, SkillRef, option_field,
+    BUILTIN_TEXT_KEY, BuiltinChange, CallsPress, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind,
+    OptionRow, OptionValue, OwnConnectorField, PageDialog, Reading, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
@@ -42,6 +43,7 @@ use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
 use crate::bindings::sidebar::PackageList;
+use crate::composition::engine::EngineDemand;
 use crate::windows::PageTextField;
 
 mod project_trust;
@@ -155,6 +157,8 @@ pub struct CustomizationWindow {
     shown: Shown,
     /// The tab of the page that is shown.
     tab: usize,
+    /// The calls of the connectors of the package that is shown, while the page is turned to them.
+    calls: CallLog<ConnectorCalls>,
     /// What the window searches for.
     search: String,
     dialog: Option<PageDialog>,
@@ -195,6 +199,9 @@ impl WindowPart for CustomizationWindow {
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
+            if left.calls.is_open() {
+                self.calls.open();
+            }
             (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
             self.foreign = left.foreign;
             self.builtin_text = left.builtin_text;
@@ -235,6 +242,10 @@ impl CustomizationWindow {
 
     pub const fn tab(&self) -> usize {
         self.tab
+    }
+
+    pub const fn calls(&self) -> &CallLog<ConnectorCalls> {
+        &self.calls
     }
 
     pub const fn dialog(&self) -> Option<PageDialog> {
@@ -278,6 +289,7 @@ impl CustomizationWindow {
     fn show(&mut self, shown: Shown) {
         let before = self.selected().cloned();
         (self.shown, self.tab, self.dialog) = (shown, 0, None);
+        self.calls.close();
         if self.selected() != before.as_ref() {
             self.option_drafts.clear();
         }
@@ -393,6 +405,8 @@ pub(super) enum ExtensionsEffect {
     AnswerJoined,
     /// The user's own configuration may say something else now, and the engines that run are to work by it.
     FollowConfiguration,
+    /// A page has some of the calls it is turned to, and may be short of others.
+    ReadCalls,
     /// The active account changed: waiting install cards of earlier accounts go at once, and the
     /// departed account is remembered so it is told once when it returns.
     AccountChanged {
@@ -1295,6 +1309,7 @@ impl HostCore {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
+            ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration => {
                 // A lane that is full is asked again when the document is read again.
                 self.submit(self.extensions.view_job(ExtensionsHost::follow_configuration, |_, ()| None))?;
@@ -1905,6 +1920,31 @@ impl HostCore {
         result
     }
 
+    /// Has every window that is turned to the calls of a package's connectors read on in those of what it shows now.
+    pub(super) fn follow_calls(&mut self) {
+        for window in self.windows.ids() {
+            let Some(state) = self.windows.get(&window) else { continue };
+            let page = state.parts.extensions();
+            if !page.calls.is_open() {
+                continue;
+            }
+            let shown = page.selected().filter(|_| state.shows(Surface::Customization));
+            let package = shown.and_then(|item| self.extensions.view.package(&item.id, &item.scope));
+            let of = package.map(|row| CallsOf {
+                account: self.fence().account_epoch,
+                project: state.chat.as_ref().map(|chat| chat.directory.clone()),
+                connectors: row.package.connectors(),
+            });
+            let turn = self.own::<ExtensionsScope>().window(window).and_then(|page| page.calls.turn(of));
+            let Some(turn) = turn else { continue };
+            let number = turn.number;
+            let is_taken = self.submit(calls_job(window, self.server.engine().cloned(), turn)).is_ok();
+            if !is_taken && let Some(page) = self.own::<ExtensionsScope>().window(window) {
+                page.calls.lost(number);
+            }
+        }
+    }
+
     /// The page of `window` as it is now, whichever page it shows.
     pub(super) fn customization_page(&self, window: WindowId) -> Option<feature_customization::ViewProps> {
         Some(self.customization_props(window, self.windows.get(&window)?))
@@ -1923,12 +1963,43 @@ impl HostCore {
             asked: self.extensions.view.consents.get(&window),
             is_signed_in: self.account.signed_in().is_some(),
             is_checking: self.is_checking_catalog(),
+            clock: (self.kernel.clock.now_utc(), self.shell.zone()),
             locale: self.kernel.locale,
         };
         let mut props = customization_binding::props(&facts, state.parts.extensions());
         props.cloud_tasks = self.cloud_task_views(window);
         props
     }
+}
+
+/// Takes `turn` of reading the calls `window` is turned to. Without an engine there is nobody to ask.
+fn calls_job(
+    window: WindowId,
+    engine: Option<Arc<LazyEngine>>,
+    turn: CallTurn<ConnectorCalls>,
+) -> Job<ExtensionsScope> {
+    let CallTurn { number, of, reader, newest, mut answers } = turn;
+    let read = move || -> Settle<ExtensionsScope> {
+        let mut reader = reader.unwrap_or_else(|| ConnectorCalls::new(of.project, of.connectors));
+        let read = |engine: &EngineConnectionHandle| reader.read(engine, newest, || answers.next().is_some()).is_ok();
+        let demand = EngineDemand::user("customization.calls");
+        let is_answered = engine.and_then(|engine| engine.on_connection(demand, read)).unwrap_or(false);
+        Box::new(move |own, _, effects| {
+            if let Some(page) = own.window(window) {
+                page.calls.ended(number, reader, is_answered);
+            }
+            own.redraw(window);
+            effects.look_again(ExtensionsEffect::ReadCalls);
+            None
+        })
+    };
+    let read = Job::on(LaneName::Engine, read).asked_in(window).within(&[Scope::Account, Scope::Window]);
+    read.draws_what_it_says().lost_untold().if_lost(move |own, _, _| {
+        if let Some(page) = own.window(window) {
+            page.calls.lost(number);
+        }
+        own.redraw(window);
+    })
 }
 
 /// What the catalog has that is new for the packages installed for every project and for `project`.
@@ -2003,7 +2074,18 @@ impl DesktopHost {
                 page.show(shown);
                 core.reread_unread();
             }
-            CustomizationAction::ShowTab(tab) => page.tab = tab,
+            CustomizationAction::ShowTab(tab) => {
+                page.tab = tab;
+                page.calls.close();
+            }
+            CustomizationAction::Calls(press) => {
+                match press {
+                    CallsPress::Show => page.calls.open(),
+                    CallsPress::More => page.calls.more(),
+                    CallsPress::Again => page.calls.again(),
+                }
+                core.follow_calls();
+            }
             CustomizationAction::ClearSearch => page.search.clear(),
             CustomizationAction::Open(dialog) => {
                 page.open(dialog);
@@ -2371,14 +2453,15 @@ mod tests {
     use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ApprovalTarget, Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea,
+        ApprovalTarget, Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, Tabs, TextArea,
         TextField, Toasts, menu_item_key, open_key,
     };
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_ui::list_item_key;
     use feature_customization::{
-        ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, ForeignPhase, ForeignRowStatus,
-        IMPORT_KEY, OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, option_input, option_switch,
+        ADD_KEY, BUILTIN_SAVE_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY,
+        ForeignPhase, ForeignRowStatus, IMPORT_KEY, OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY,
+        option_input, option_switch,
     };
     use serde_json::{Value, json};
 
@@ -3388,6 +3471,63 @@ mod tests {
         install_first(rt);
         assert_eq!((error(rt), notice(rt)), (None, added()));
         open_installed(rt);
+    }
+
+    /// The last tab of a package with a connector asks the engine for its calls each time the page turns to it, and not
+    /// for a page that turned to something else. Without an engine it says that they cannot be read, until the user asks
+    /// again.
+    #[test]
+    fn the_calls_of_a_connector_are_read_each_time_the_page_turns_to_them() {
+        let desk = Desk::new("calls");
+        desk.web.publish(1, &[Offer::connector(false)]);
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let shown = page(&rt);
+        let labels: Vec<_> =
+            shown.component::<Tabs>(TABS_KEY).unwrap().items.iter().map(|tab| told(&tab.label)).collect();
+        let called = [Message::CustomizationConnectors, Message::CustomizationCalls].map(|word| told(&word.into()));
+        assert_eq!(labels, called);
+        let [first, last] = [0, 1].map(|at| list_item_key(TABS_KEY, at));
+        let hold = |rt: &Runtime<WindowShell>| host(rt).core.borrow_mut().hold_lane(LaneName::Engine);
+        let calls = |rt: &Runtime<WindowShell>| props_of(rt).calls;
+        let reading = Some(CallsView { is_reading: true, ..CallsView::default() });
+        let unread = Some(CallsView { is_unread: true, has_more: true, ..CallsView::default() });
+
+        assert_eq!(calls(&rt), None, "nobody turned to them");
+        let release = hold(&rt);
+        press_only(&mut rt, &last);
+        assert_eq!(calls(&rt), reading);
+        drop(release);
+        settle(&mut rt);
+        assert_eq!(calls(&rt), unread, "there is no engine that could say");
+        let release = hold(&rt);
+        press_only(&mut rt, CALLS_AGAIN);
+        assert_eq!(calls(&rt), reading);
+        drop(release);
+        settle(&mut rt);
+        assert_eq!(calls(&rt), unread, "as often as the user asks");
+
+        for goes_back in [false, true] {
+            press_only(&mut rt, &first);
+            let release = hold(&rt);
+            press_only(&mut rt, &last);
+            assert_eq!(calls(&rt), reading, "anew");
+            if goes_back {
+                host(&rt).customization_action(rt.state.window(), CustomizationAction::Show(Shown::List)).unwrap();
+            } else {
+                press_only(&mut rt, &first);
+            }
+            assert_eq!(calls(&rt), None);
+            drop(release);
+            settle(&mut rt);
+            assert_eq!(calls(&rt), None, "what comes of it afterwards is not for the page any more");
+        }
+
+        // A window that is given back what it showed is turned to them once more.
+        let (mut left, mut back) = (CustomizationWindow::default(), CustomizationWindow::default());
+        left.calls.open();
+        back.take_back(left, true);
+        assert!(back.calls.is_open());
     }
 
     // ── AC-14 ───────────────────────────────────────────────────────────────────────────────────

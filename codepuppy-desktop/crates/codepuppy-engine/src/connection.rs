@@ -43,7 +43,7 @@ mod records;
 mod tool_rules;
 mod user_files;
 
-pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
+pub use self::connector_calls::ConnectorCalls;
 pub use self::connector_tools::ConnectorTool;
 pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,

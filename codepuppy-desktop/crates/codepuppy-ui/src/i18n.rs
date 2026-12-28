@@ -1777,6 +1777,20 @@ messages! {
     CustomizationToolQuestion = "customization.tool.question" { zh: "向你提问", en: "Ask you questions" }
     CustomizationToolAgent = "customization.tool.agent" { zh: "调用子助手", en: "Use other agents" }
     CustomizationToolSkill = "customization.tool.skill" { zh: "使用技能", en: "Use skills" }
+    CustomizationCalls = "customization.calls" { zh: "调用记录", en: "Calls" }
+    CustomizationCallTime = "customization.call.time" { zh: "时间", en: "Time" }
+    CustomizationCallResult = "customization.call.result" { zh: "结果", en: "Result" }
+    CustomizationCallTook = "customization.call.took" { zh: "用时", en: "Duration" }
+    CustomizationCallDone = "customization.call.done" { zh: "成功", en: "Succeeded" }
+    CustomizationCallFailed = "customization.call.failed" { zh: "失败", en: "Failed" }
+    CustomizationCallRunning = "customization.call.running" { zh: "进行中", en: "Running" }
+    CustomizationCallsNone = "customization.calls.none" { zh: "还没有调用过", en: "No calls yet" }
+    CustomizationCallsUnread = "customization.calls.unread" {
+        zh: "没能读取调用记录，请重试。",
+        en: "Couldn’t read the calls. Try again."
+    }
+    CustomizationCallsRecent = "customization.calls.recent" { zh: "最近 {} 次", en: "Latest {}" }
+    CustomizationCallsMore = "customization.calls.more" { zh: "显示更多", en: "Show more" }
     CustomizationFiles = "customization.part.files" { zh: "附带文件", en: "Files" }
     CustomizationFile = "customization.part.file" { zh: "文件", en: "File" }
     CustomizationTool = "customization.part.tool" { zh: "工具", en: "Tool" }
@@ -3812,6 +3826,20 @@ impl I18nCatalog {
         }
     }
 
+    /// How long something short took: to the tenth of a second until it is a minute.
+    pub fn took(&self, millis: u64) -> String {
+        let tenths = millis.saturating_add(50) / 100;
+        let seconds = millis.saturating_add(500) / 1000;
+        match (self.locale, tenths < 600, tenths % 10) {
+            (Locale::ZhCn, true, 0) => format!("{} 秒", tenths / 10),
+            (Locale::ZhCn, true, tenth) => format!("{}.{tenth} 秒", tenths / 10),
+            (Locale::ZhCn, false, _) => format!("{} 分 {} 秒", seconds / 60, seconds % 60),
+            (Locale::EnUs, true, 0) => format!("{} s", tenths / 10),
+            (Locale::EnUs, true, tenth) => format!("{}.{tenth} s", tenths / 10),
+            (Locale::EnUs, false, _) => format!("{} min {} s", seconds / 60, seconds % 60),
+        }
+    }
+
     /// How long something took, in whole seconds.
     pub fn duration(&self, millis: i64) -> String {
         let seconds = millis.max(0) / 1000;
@@ -4132,6 +4160,16 @@ mod tests {
             [(-1, "0 秒", "0s"), (59_999, "59 秒", "59s"), (125_400, "2 分 5 秒", "2m 5s")]
         {
             assert_eq!([zh.duration(millis), en.duration(millis)], [chinese, english]);
+        }
+        for (millis, chinese, english) in [
+            (49, "0 秒", "0 s"),
+            (1_250, "1.3 秒", "1.3 s"),
+            (2_000, "2 秒", "2 s"),
+            (59_949, "59.9 秒", "59.9 s"),
+            (59_950, "1 分 0 秒", "1 min 0 s"),
+            (125_400, "2 分 5 秒", "2 min 5 s"),
+        ] {
+            assert_eq!([zh.took(millis), en.took(millis)], [chinese, english], "{millis}");
         }
     }
 

@@ -143,6 +143,11 @@ impl ShellScope {
         &self.layout
     }
 
+    /// The clock on the wall.
+    pub(super) const fn zone(&self) -> &LocalZone {
+        &self.zone
+    }
+
     /// How many minutes the clock on the wall is ahead of UTC at `at`: in summer an hour more than in winter.
     pub(super) fn offset_at(&self, at: UtcTimestamp) -> i16 {
         self.zone.offset_minutes(at)

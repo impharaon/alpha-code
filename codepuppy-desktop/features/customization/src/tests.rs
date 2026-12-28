@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow, Text, TextArea,
-    TextField, clear_key, menu_item_key, open_key,
+    Button, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow,
+    Status, Text, TextArea, TextField, clear_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, render_node};
@@ -287,6 +287,11 @@ fn every_state_validates_and_resolves_in_both_locales() {
     cases.extend([offer_shown("package:cloud", Some("cloud:research")), offer_shown("package:cloud", None)]);
     cases.extend([part_shown("skill:提交", true), part_shown("agent:审查员", false)]);
     cases.extend((0..3).map(|tab| ViewProps { tab, ..showing(Shown::Package(item("package:kit"))) }));
+    for rows in [Vec::new(), three_calls()] {
+        for (is_reading, is_unread) in [(false, false), (true, false), (false, true)] {
+            cases.push(calls(CallsView { rows: rows.clone(), has_more: true, is_reading, is_unread }));
+        }
+    }
     for reading in [Reading::Loading, Reading::Failed] {
         cases.push(ViewProps { ledger: reading, catalog: reading, ..ViewProps::default() });
     }
@@ -817,6 +822,83 @@ fn the_page_of_an_agent_says_how_it_runs_and_what_it_may_use() {
     assert!(!absent(&rt, "customization/part-skill0"));
     let plain = runtime(part_shown("agent:审查员", false));
     assert_eq!(says(&plain, "customization/detail-model").1, "模型：跟随当前对话");
+}
+
+/// What stands under the last tab of the page of the package of [`kit`].
+fn calls(view: CallsView) -> ViewProps {
+    ViewProps { calls: Some(view), ..showing(Shown::Package(item("package:kit"))) }
+}
+
+/// Three calls, one of each end.
+fn three_calls() -> Vec<CallView> {
+    let call = |at: &str, tool: &str, went, took: &str| CallView {
+        at: at.to_owned(),
+        tool: tool.to_owned(),
+        went,
+        took: took.to_owned(),
+    };
+    vec![
+        call("今天 09:30", "search", (Message::CustomizationCallRunning, Status::Running), ""),
+        call("昨天 18:02", "read", (Message::CustomizationCallDone, Status::Success), "1.2 秒"),
+        call("12-20 08:00", "read", (Message::CustomizationCallFailed, Status::Error), "2 分 5 秒"),
+    ]
+}
+
+/// The last tab of a package with a connector: which of its tools were called, how that went and how long it took.
+#[test]
+fn a_package_with_a_connector_has_the_calls_of_its_tools_under_the_last_tab() {
+    let tab = |index| list_item_key(TABS_KEY, index);
+    let mut rt = runtime(showing(Shown::Package(item("package:kit"))));
+    assert_eq!(says(&rt, &tab(3)).1, "调用记录");
+    assert_eq!(press(&mut rt, &tab(1)), Some(FeatureAction::ShowTab(1)));
+    assert_eq!(press(&mut rt, &tab(3)), Some(FeatureAction::Calls(CallsPress::Show)));
+    assert!(absent(&rt, "customization/calls"), "the page is not turned to them");
+    // Without a connector there is nothing that could be called.
+    let own = ItemRef { scope: InstallScope::Project { project_id: project() }, ..item("package:own") };
+    let plain = runtime(showing(Shown::Package(own)));
+    assert!(!absent(&plain, &tab(0)) && absent(&plain, &tab(1)));
+
+    let three = CallsView { rows: three_calls(), has_more: true, ..CallsView::default() };
+    let mut rt = runtime(calls(three.clone()));
+    assert_eq!(a11y(&rt, &tab(3)).is_selected(), Some(true));
+    let read = [
+        "时间 工具 结果 用时",
+        "今天 09:30 search 进行中",
+        "昨天 18:02 read 成功 1.2 秒",
+        "12-20 08:00 read 失败 2 分 5 秒",
+    ];
+    assert_eq!(rows(&rt), read);
+    let page = view(&rt.state.props);
+    assert_eq!(
+        page.component::<DataTable>("customization/calls").unwrap().footer,
+        Some(String::from("最近 3 次").into())
+    );
+    assert_eq!(press(&mut rt, CALLS_MORE), Some(FeatureAction::Calls(CallsPress::More)));
+
+    let more = |calls_now: CallsView| view(&calls(calls_now)).component::<Button>(CALLS_MORE).map(|more| more.is_busy);
+    assert_eq!(more(three.clone()), Some(false));
+    assert_eq!(more(CallsView { is_reading: true, ..three.clone() }), Some(true));
+    assert_eq!(more(CallsView { has_more: false, ..three }), None, "these are all");
+}
+
+/// What the page says while there is none to show, and that what was read stays when the rest could not be.
+#[test]
+fn calls_that_are_read_that_there_are_none_of_and_that_cannot_be_read_are_told_apart() {
+    let there = |view: &CallsView| {
+        let rt = runtime(calls(view.clone()));
+        ["reading", "none", "unread", "again", "more"].map(|name| !absent(&rt, &format!("customization/calls-{name}")))
+    };
+    let [none, some] = [Vec::new(), three_calls()].map(|rows| CallsView { rows, ..CallsView::default() });
+    assert_eq!(there(&CallsView { is_reading: true, ..none.clone() }), [true, false, false, false, false]);
+    assert_eq!(there(&none), [false, true, false, false, false]);
+    let unread = CallsView { is_unread: true, ..none };
+    assert_eq!(there(&unread), [false, false, true, true, false]);
+    let short = CallsView { is_unread: true, has_more: true, ..some };
+    assert_eq!(there(&short), [false, false, true, true, false], "the way on is the button beside the reason");
+    let mut rt = runtime(calls(short));
+    assert_eq!(rows(&rt).len(), 4, "what was read stays");
+    assert_eq!(says(&rt, "customization/calls-unread").1, "没能读取调用记录，请重试。");
+    assert_eq!(press(&mut rt, CALLS_AGAIN), Some(FeatureAction::Calls(CallsPress::Again)));
 }
 
 /// The connectors say that nothing is installed, the packages only when the catalog has nothing either.

@@ -59,7 +59,7 @@ use codepuppy_platform::SystemHttpClient;
 use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
-use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{ApprovalTarget, StatusMark, Tabs, Text, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, ElementInfo, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
@@ -68,7 +68,7 @@ use feature_conversation::{
     COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF, EXPORT_MARKDOWN, EXPORTED, HELD,
     INFO_BUTTON, INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
-use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, TABS_KEY};
 use feature_settings::allowed::ALLOWED;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use packages::repo;
@@ -1293,6 +1293,17 @@ fn card_of(name: &str) -> String {
     format!("{PACKAGES}package:{name}")
 }
 
+/// The calls of a connector the page has, the newest first: which tool, and how it went.
+fn called(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let Some(table) = node(rt, "customization/calls") else { return Vec::new() };
+    let row = |at: usize| {
+        let tool = format!("{}:words1", list_item_key("customization/calls", at));
+        let went = table.component::<StatusMark>(&format!("customization/call{at}"))?.label.clone()?;
+        Some((words_of(&table.component::<Text>(&tool)?.words), words_of(&went)))
+    };
+    (0..).map_while(row).collect()
+}
+
 impl<'a> Run<'a> {
     /// The user talks to the model and installs [`notes`], whose code they are asked about.
     fn begins_with_notes(&mut self) {
@@ -1323,6 +1334,13 @@ impl<'a> Run<'a> {
     fn shows_package(&mut self, name: &str) {
         self.shows_packages();
         press(&mut self.rt, &card_of(name));
+    }
+
+    /// Turns the page of the package that is shown to the calls of its connector, its last tab.
+    fn turns_to_the_calls(&mut self) {
+        let page = self.host.page(id_of(&self.rt)).unwrap();
+        let last = page.component::<Tabs>(TABS_KEY).unwrap().items.len() - 1;
+        press(&mut self.rt, &list_item_key(TABS_KEY, last));
     }
 
     /// Switches `package:<name>` on, or off when it is on.
@@ -1580,6 +1598,10 @@ fn what_is_on_this_computer_is_installed_and_works_without_a_network() {
         assert!(machine.egress_dialer.set(Arc::new(DirectDialer::default())).is_ok());
         let mut run = Run::starts_again(machine, &session);
         assert_eq!((run.gets(), servers()), (of_notes.to_vec(), 1), "what was installed before");
+        run.shows_package("notes");
+        run.turns_to_the_calls();
+        let done = (String::from("reach"), words_of(&Message::CustomizationCallDone.into()));
+        run.wait("its calls, that of before this start with them", |rt| called(rt) == [done.clone(), done.clone()]);
         run.shows_packages();
         run.installs("Filing");
         let failed = said(&run.rt, Message::CustomizationConnectorFailed);

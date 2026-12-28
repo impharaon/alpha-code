@@ -34,10 +34,10 @@ pub use client::{
     HandshakeError, NotSentReason,
 };
 pub use connection::{
-    CallEnd, ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCall, ConnectorCalls, ConnectorSignIn,
-    ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
-    EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, Lineage,
-    LocalConnector, OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
+    ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCalls, ConnectorSignIn, ConnectorState,
+    ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport, EngineConnectionHandle,
+    EngineConnections, EngineConnector, EngineReadError, EngineTraffic, Lineage, LocalConnector, OpenError,
+    SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use managed::{

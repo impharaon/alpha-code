@@ -3,10 +3,12 @@
 //! Center page. The ledger, its recovery and admission belong to the extensions host; this binding
 //! decides nothing.
 
+use codepuppy_automation::LocalZone;
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
+use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
 use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
 use codepuppy_extensions::connector_verdict::Verdict;
@@ -24,16 +26,18 @@ use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
 use codepuppy_storage::packages_db::LedgerPackage;
-use codepuppy_ui::components::ToastLook;
+use codepuppy_ui::components::{Status, ToastLook};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
-    CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
-    InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind, PartText, PartView,
-    ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, CallView, CallsView, ConnectorNeed, ConnectorView,
+    ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
+    InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
+    PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
+    ToolRule, ViewProps,
 };
 
+use super::automation::past_label;
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
@@ -166,6 +170,8 @@ pub struct Known<'a> {
     pub asked: Option<&'a ConsentView>,
     pub is_signed_in: bool,
     pub is_checking: bool,
+    /// The time, and what the clock on the wall makes of it.
+    pub clock: (UtcTimestamp, &'a LocalZone),
     pub locale: Locale,
 }
 
@@ -493,6 +499,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         is_signed_in: known.is_signed_in,
         is_checking: known.is_checking,
         tab: window.tab(),
+        calls: window.calls().is_open().then(|| calls(&say, known, window)),
         part,
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
@@ -506,6 +513,31 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         requested,
         skills: view.skills.iter().filter_map(prompt).collect(),
         cloud_tasks: Vec::new(),
+    }
+}
+
+/// The calls `window` is turned to.
+fn calls(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> CallsView {
+    let (now, zone) = known.clock;
+    let row = |call: &ConnectorCall| {
+        let (word, status, took) = match call.end {
+            CallEnd::Running => (Message::CustomizationCallRunning, Status::Running, None),
+            CallEnd::Done(took) => (Message::CustomizationCallDone, Status::Success, took),
+            CallEnd::Failed(took) => (Message::CustomizationCallFailed, Status::Error, took),
+        };
+        CallView {
+            at: past_label(call.at, now, zone, known.locale),
+            tool: call.tool.clone(),
+            went: (word, status),
+            took: took.map(|took| say.took(took)).unwrap_or_default(),
+        }
+    };
+    let log = window.calls();
+    CallsView {
+        rows: log.calls().iter().map(row).collect(),
+        has_more: log.has_more(),
+        is_reading: log.is_reading(),
+        is_unread: log.is_unread(),
     }
 }
 

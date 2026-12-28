@@ -203,26 +203,54 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
         children.extend(cloud_task::forms(&props.cloud_tasks));
         return Some(children);
     }
-    let count = |channel| about.parts.iter().filter(|part| part.kind.channel() == channel).count();
-    let mut labels = Vec::new();
-    let connectors = count(CustomizationChannel::Connectors);
-    if connectors > 0 {
-        let mut rows = connector_rows(props, at, package);
-        rows.extend(cloud_task::forms(&props.cloud_tasks));
-        labels.push((Message::CustomizationConnectors, Some(connectors), rows));
-    }
-    for (channel, kind) in
-        [(CustomizationChannel::Skills, PartKind::Skill), (CustomizationChannel::Agents, PartKind::Agent)]
-    {
-        if count(channel) > 0 {
-            let rows = part_rows(props, at, package, kind, channel.message());
-            labels.push((channel.message(), Some(count(channel)), rows));
+    let labels = package_tabs(package).into_iter().map(|(tab, count)| match tab {
+        PackageTab::Of(channel) => {
+            let label = channel.message();
+            let rows = match channel {
+                CustomizationChannel::Skills => part_rows(props, at, package, PartKind::Skill, label),
+                CustomizationChannel::Agents => part_rows(props, at, package, PartKind::Agent, label),
+                CustomizationChannel::Connectors | CustomizationChannel::Packages => connector_rows(props, at, package)
+                    .into_iter()
+                    .chain(cloud_task::forms(&props.cloud_tasks))
+                    .collect(),
+            };
+            (label, Some(count), rows)
         }
-    }
+        PackageTab::Calls => {
+            let shown = props.calls.as_ref().map(|calls| calls::panel(&say, calls)).unwrap_or_default();
+            (Message::CustomizationCalls, None, shown)
+        }
+    });
+    let labels: Vec<_> = labels.collect();
     if !labels.is_empty() {
-        children.extend(tabs(&say.filled(Message::CustomizationManageNamed, &about.name), labels, props.tab));
+        let chosen = if props.calls.is_some() { labels.len() - 1 } else { props.tab };
+        children.extend(tabs(&say.filled(Message::CustomizationManageNamed, &about.name), labels, chosen));
     }
     Some(children)
+}
+
+/// A tab of the page of an installed package.
+enum PackageTab {
+    /// What of it this channel lists.
+    Of(CustomizationChannel),
+    /// The calls of its connectors.
+    Calls,
+}
+
+/// The tabs of the page of `package` in their order, each with how many it lists.
+fn package_tabs(package: &InstalledPackage) -> Vec<(PackageTab, usize)> {
+    let of = [CustomizationChannel::Connectors, CustomizationChannel::Skills, CustomizationChannel::Agents];
+    let count = |channel| package.about.parts.iter().filter(|part| part.kind.channel() == channel).count();
+    let listed =
+        of.map(|channel| (PackageTab::Of(channel), count(channel))).into_iter().filter(|(_, count)| *count > 0);
+    listed.chain(package.has_connector().then_some((PackageTab::Calls, 0))).collect()
+}
+
+/// Whether the tab at `index` of the page that is shown is that of the calls.
+pub(crate) fn is_of_calls(props: &ViewProps, index: usize) -> bool {
+    let package = props.package().filter(|_| matches!(props.shown, Shown::Package(_)));
+    let tab = package.and_then(|(_, package)| package_tabs(package).into_iter().nth(index));
+    matches!(tab, Some((PackageTab::Calls, _)))
 }
 
 /// What the released client calls the built-in tool `name` (`builtinToolTitle`).

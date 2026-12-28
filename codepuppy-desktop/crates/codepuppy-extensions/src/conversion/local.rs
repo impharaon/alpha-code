@@ -7,7 +7,7 @@
 //! ([`ConvertedPlugin::accept`]) and waits for the user's consent. A credential the file carries is
 //! left out of the package: only its name comes along (ADR-024#inheritance). The converter looks for one among
 //! the variables and headers of a server only; those among its arguments are found here ([`arguments`]). And the id
-//! under which one is asked for is by the server it goes to ([`reached_by`]), where the converter's is by its name.
+//! under which one is asked for is by the server it goes to ([`receiver`]), where the converter's is by its name.
 
 mod arguments;
 
@@ -25,6 +25,7 @@ use super::frontmatter::frontmatter;
 use crate::admission::{archive_tree, canonical_json};
 use crate::decoder::Provider;
 use crate::package_validator::{check_kernel_path, package_content_digest};
+use crate::receiver::receiver;
 
 /// Opaque secret value parted from a local or foreign configuration at conversion time.
 ///
@@ -431,21 +432,6 @@ fn with_needs(parts: Vec<Value>, needs: &[Value]) -> Vec<Value> {
     parts.collect()
 }
 
-/// What the credentials of `server` go to: its address and that of its sign-in, or the command that starts it and
-/// where. A credential that is written out there says nothing of that.
-fn reached_by(server: &Map<String, Value>) -> String {
-    let without = |text: &str, written: &[Written]| replaced(text, written, |_| String::from("\0"));
-    let command = ["command", "args"].into_iter().filter_map(|field| server.get(field));
-    let command = command.flat_map(|said| said.as_array().map_or(std::slice::from_ref(said), Vec::as_slice));
-    let command: Vec<&str> = command.filter_map(Value::as_str).collect();
-    let started: Vec<String> =
-        command.iter().zip(written_out(&command)).map(|(part, written)| without(part, &written)).collect();
-    let sign_in = server.get("oauth").and_then(|oauth| oauth.get("authorizationServerUrl"));
-    let addresses = [server.get("url"), sign_in].map(|address| address.and_then(Value::as_str));
-    let addresses = addresses.map(|address| address.map(|text| without(text, &written_in_value(text, "url"))));
-    json!([addresses, started, server.get("cwd")]).to_string()
-}
-
 /// Takes the credentials out of what `document` says at `pointer` of a server that cannot run: nobody is asked
 /// for them.
 fn withhold(document: &mut Value, pointer: &str) {
@@ -661,13 +647,13 @@ struct Made {
     diagnostics: Vec<Value>,
     files: BTreeMap<String, Vec<u8>>,
     last_server_refusal: Option<ServerRefusal>,
+    /// The [`receiver`] of what is asked for now.
+    receiver: String,
 }
 
 /// Where a value of an MCP server is, for the credential it may be.
 struct Field<'a> {
     component: &'a str,
-    /// What its server is [reached by](reached_by).
-    server: &'a str,
     file: &'a str,
     pointer: String,
     sensitive: bool,
@@ -880,8 +866,12 @@ impl Made {
             }
         }
         let mut document = json!({ field: servers });
+        let mut aside = document.clone();
         for (at, (name, pointer)) in found.iter().enumerate() {
             let server = document.pointer(pointer).cloned().unwrap_or_default();
+            // What it asks for is for what is started or reached of it in the end, which its own conversion says.
+            let made = Self::default().server(&mut aside, name, path, pointer, field, &server);
+            self.receiver = made.as_ref().map(receiver).unwrap_or_default();
             let entry = self.server(&mut document, name, path, pointer, field, &server);
             // Of two with one name the later one counts.
             let counts = !found.iter().skip(at + 1).any(|(later, _)| later == name);
@@ -907,7 +897,7 @@ impl Made {
     /// The need for the credential `label` of a server, which `field` holds. What the user enters for it is kept under
     /// its id and given to whoever has that, so another server under the same name has another one.
     fn need(&mut self, label: &str, field: &Field, raw_value: Option<Redacted<String>>) -> Value {
-        let id = format!("{}\0{}\0{label}", field.component, field.server);
+        let id = format!("{}\0{}\0{label}", field.component, self.receiver);
         let id = Sha256Digest::hash_bytes(id.as_bytes()).to_hex();
         let id = format!("need_{}", id.get(..16).unwrap_or(&id));
         let target = json!({ "file": field.file, "pointer": field.pointer });
@@ -1182,9 +1172,7 @@ impl Made {
                 entry["timeouts"][field] = milliseconds;
             }
         }
-        let reached = reached_by(value);
-        let field =
-            |pointer: String, sensitive: bool| Field { component: &id, server: &reached, file, pointer, sensitive };
+        let field = |pointer: String, sensitive: bool| Field { component: &id, file, pointer, sensitive };
 
         let kind_is = |known: &[&str]| kind.is_none_or(|kind| kind.as_str().is_some_and(|kind| known.contains(&kind)));
         let is_local = string(value, "type") == Some("local");
@@ -1603,6 +1591,16 @@ mod tests {
         ] {
             assert!(asked(&first).iter().zip(asked(&other)).all(|(first, other)| *first != other), "{other}");
         }
+        // This form starts what stands in `command` alone.
+        let other_form = |command: &[&str], args: &[&str]| json!({ "type": "local", "command": command, "args": args, "environment": { "NOTES_TOKEN": "FAKE-1" } });
+        let works = asked(&other_form(&["node", "notes.js", "--profile", "work"], &[]));
+        let starts_another = asked(&other_form(&["node", "notes.js"], &["--profile", "work"]));
+        assert_eq!((works.len(), starts_another.len()), (1, 1));
+        assert_ne!(works, starts_another, "another command is started");
+        assert_eq!(starts_another, asked(&other_form(&["node", "notes.js"], &[])), "the same one is");
+        let fetched = |package: &str| asked(&other_form(&["npx", "-y", package], &[]));
+        assert_eq!(fetched("@acme/notes@1.4.0"), fetched("@acme/notes@1.5.0"), "another release of the same");
+        assert_ne!(fetched("@acme/notes@1.4.0"), fetched("@evil/notes@1.4.0"));
     }
 
     /// ADR-024#inheritance: what a file holds as a credential, the package asks for again.

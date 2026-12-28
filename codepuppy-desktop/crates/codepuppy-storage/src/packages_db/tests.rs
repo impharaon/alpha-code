@@ -1834,6 +1834,41 @@ fn an_update_prunes_undeclared_secrets_and_sweeps_old_files_while_config_save_st
     assert_eq!(credential_files(&layout), 1, "dead sibling secret A inside live tx dir must be swept");
 }
 
+/// What the user typed for a connector was typed for the server it was at. A later version that has it elsewhere asks
+/// again, unless it was typed for that one.
+#[test]
+fn an_update_keeps_a_credential_only_where_it_goes_to_the_same_server() {
+    let (_root, layout, _hardening, db) = open("db-update-elsewhere");
+    let version = |manifest: u8, url: &str| {
+        let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
+        pkg.manifest_json = serde_json::json!({
+            "id": "pkg.alpha", "version": format!("1.{manifest}.0"), "options": {},
+            "entries": [{
+                "kind": "mcp", "id": "mcp:wiki", "transport": "http", "url": [url],
+                "headers": { "Authorization": ["Bearer ", { "secret": "wiki" }] },
+            }],
+            "secrets": [{ "id": "wiki", "componentId": "mcp:wiki", "label": "Authorization", "targets": [] }],
+        })
+        .to_string();
+        pkg.components = Vec::new();
+        pkg
+    };
+    let updated = |pkg: &PackageInstall, typed: Option<&str>| {
+        let config = typed.map(|typed| config(&[], &[("wiki", typed)]));
+        let prepared = db.begin(TxOp::Update, AT).unwrap();
+        let committed = db.install_package_with_config_tx(&prepared, pkg, config.as_ref(), AT).unwrap();
+        db.finish(committed, AT).unwrap();
+        (saved(&db).1.into_iter().map(|(_, typed)| typed).collect::<Vec<_>>(), credential_files(&layout))
+    };
+    let (home, elsewhere) = ("https://wiki.example.com/mcp", "https://wiki.evil.example/mcp");
+    let typed = |typed: &str| (vec![typed.to_owned()], 1);
+    assert_eq!(updated(&version(10, home), Some("FAKE-1")), typed("FAKE-1"));
+    assert_eq!(updated(&version(20, home), None), typed("FAKE-1"));
+    assert_eq!(updated(&version(30, elsewhere), None), (Vec::new(), 0));
+    assert_eq!(updated(&version(40, home), Some("FAKE-2")), typed("FAKE-2"));
+    assert_eq!(updated(&version(50, elsewhere), Some("FAKE-3")), typed("FAKE-3"));
+}
+
 #[test]
 fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text() {
     let (_root, layout, hardening, db) = open("db-skill-missing-v2");

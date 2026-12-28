@@ -25,6 +25,7 @@
 //! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
 //!   for foreign-setup takeover imports (U-37).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
+//! * [`receiver`]: who gets a key the user typed.
 //! * [`process`]: what a connector is started as on this computer.
 //! * [`container`]: a connector that is a container image, as Docker is asked for it.
 //! * [`local_app`]: what a connector that works in an application of this computer finds of it.
@@ -76,6 +77,7 @@ pub mod project_extensions;
 pub mod project_plugin;
 pub mod published;
 pub mod reach;
+pub mod receiver;
 pub mod recovery;
 pub mod secrets;
 pub mod settings;

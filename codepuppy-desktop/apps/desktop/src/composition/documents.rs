@@ -34,6 +34,7 @@ use self::checks::KeptCheck;
 use self::office::Trial;
 pub(super) use self::office::{UnpackedOffice, unpacked_office};
 use self::projection::Projection;
+pub use self::slides::SlideKit;
 use super::pinned_files::{PinnedFile, PinnedFiles};
 use super::services::Services;
 use crate::runtime::lock;
@@ -41,6 +42,7 @@ use crate::runtime::lock;
 mod checks;
 mod office;
 mod projection;
+mod slides;
 
 const ASSETS: &str = "document-assets";
 const SCRIPTS: &str = "document-runtime";

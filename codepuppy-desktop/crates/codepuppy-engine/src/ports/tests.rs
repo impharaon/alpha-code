@@ -11,7 +11,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::ReasoningVariantId;
 use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AGENT};
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_models::RegisteredFor;
 use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
@@ -961,7 +961,7 @@ fn a_stop_leaves_alone_what_an_engine_that_is_gone_left() {
         _ => no_content(),
     });
     let engine = external(&server);
-    engine.look_for_left_work();
+    engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
     assert_eq!(engine.control(&interrupt()), Ok(()));
     assert_eq!(writes(&server), [stopped("ses_1")]);
 }
@@ -1653,7 +1653,7 @@ fn a_run_that_waited_for_work_of_an_engine_that_is_gone_was_cut_off() {
             _ => engine(request),
         });
         let engine = external(&server);
-        engine.look_for_left_work();
+        engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
         engine.probe(&staged())
     };
     let turn = TurnId::new("msg_1").unwrap();
@@ -2319,12 +2319,16 @@ fn a_chat_says_how_full_it_is_and_gives_all_of_it_out() {
 struct LeftChat {
     /// What it lists as running of its background work.
     work: Vec<Value>,
-    /// Its last turn has no end, and two of its calls were at work.
+    /// Its last turn has no end, and two of its calls were at work. The next turn gives them up.
     is_open: bool,
     is_active: bool,
     takes_no_note: bool,
     inbox: Vec<Value>,
     notes: Vec<Value>,
+    /// What it does not say now: a part of the address of the reads that fail.
+    does_not_say: Option<&'static str>,
+    /// How much was said since in later turns.
+    said_since: usize,
 }
 
 fn left_chat(chat: &Arc<Mutex<LeftChat>>) -> LoopbackServer {
@@ -2333,6 +2337,9 @@ fn left_chat(chat: &Arc<Mutex<LeftChat>>) -> LoopbackServer {
         let mut chat = chat.lock().unwrap();
         let line = request.line();
         match line.split('?').next().unwrap() {
+            asked if chat.does_not_say.is_some_and(|what| asked.starts_with("GET ") && asked.ends_with(what)) => {
+                error(503, "ServiceUnavailableError")
+            }
             "GET /api/session/ses_1" => {
                 let time = if chat.is_open { json!({ "busy": 5, "idle": 3 }) } else { json!({ "busy": 5, "idle": 6 }) };
                 ok(json!({ "id": "ses_1", "time": time }))
@@ -2344,9 +2351,25 @@ fn left_chat(chat: &Arc<Mutex<LeftChat>>) -> LoopbackServer {
                 let call = |id: &str, name: &str, status: &str| json!({ "type": "tool", "id": id, "name": name, "state": { "status": status, "input": {} } });
                 let ended = [call("call_0", "read", "completed"), call("call_1", "edit", "streaming")];
                 let begun = [call("call_2", "shell", "running"), call("call_3", "write", "running")];
-                let calls: Vec<Value> =
-                    if chat.is_open { ended.into_iter().chain(begun).collect() } else { ended.into() };
-                ok(json!([{ "id": "msg_a1", "type": "assistant", "content": calls }]))
+                // As the next turn leaves them (`settleStaleToolCalls`, `packages/core/src/session/runner/llm.ts`).
+                let given_up = begun.clone().map(|mut call| {
+                    let said = format!("Tool execution interrupted: {}", call["name"].as_str().unwrap());
+                    call["state"] =
+                        json!({ "status": "error", "input": {}, "error": { "type": "aborted", "message": said } });
+                    call["time"] = json!({ "created": 6, "ran": 6, "completed": 100 });
+                    call
+                });
+                let now = if chat.is_open { begun } else { given_up.clone() };
+                let calls: Vec<Value> = ended.into_iter().chain(now).collect();
+                let answer = |id: &str, at: usize, calls: &[Value]| json!({ "id": id, "type": "assistant", "time": { "created": at }, "content": calls });
+                let since = (0..chat.said_since).rev().map(|at| answer(&format!("msg_b{at}"), 100 + at, &[]));
+                // One of a turn before, of which the chat heard then.
+                let before = (chat.said_since > 0).then(|| answer("msg_a0", 2, &given_up));
+                let said: Vec<_> = since.chain([answer("msg_a1", 6, &calls)]).chain(before).collect();
+                let from = line.split("cursor=").nth(1).map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+                let next = (from + 20 < said.len()).then(|| (from + 20).to_string());
+                let page: Vec<_> = said.into_iter().skip(from).take(20).collect();
+                Reply::Json(200, json!({ "data": page, "cursor": { "next": next } }))
             }
             "POST /api/session/ses_1/synthetic" if chat.takes_no_note => error(500, "UnknownError"),
             "POST /api/session/ses_1/synthetic" => {
@@ -2391,7 +2414,7 @@ fn what_an_engine_left_is_told_with_the_next_message() {
     let chat = Arc::new(Mutex::new(left));
     let server = left_chat(&chat);
     let engine = external(&server);
-    engine.look_for_left_work();
+    engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
     let note = "POST /api/session/ses_1/synthetic";
     let prompt = "POST /api/session/ses_1/prompt";
     assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
@@ -2423,6 +2446,67 @@ fn what_an_engine_left_is_told_with_the_next_message() {
     assert_eq!(chat.lock().unwrap().notes.len(), 3);
 }
 
+/// An engine that does not list its work as it starts is asked again by whoever wants to know. What it dates before
+/// its start was left all the same, and what it began itself since was not.
+#[test]
+fn what_was_left_is_told_from_what_runs_also_when_it_is_listed_late() {
+    use codepuppy_session::timeline::HistoryExecution;
+    let mut begun_here = left_subagent();
+    (begun_here["id"], begun_here["childSessionID"], begun_here["time"]["started"]) =
+        (json!("ses_9"), json!("ses_9"), json!(5_000));
+    let work = vec![left_subagent(), begun_here];
+    let left = LeftChat { work, does_not_say: Some("/job"), ..LeftChat::default() };
+    let chat = Arc::new(Mutex::new(left));
+    let server = left_chat(&chat);
+    let engine = external(&server);
+    engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
+    let session = SessionId::new("ses_1").unwrap();
+    let execution = || engine.fetch_history_snapshot(&session).unwrap().execution;
+    let unread = execution();
+    chat.lock().unwrap().does_not_say = None;
+    let read = execution();
+    let background = crate::connection::history::read_background(&engine.handle, &session).unwrap();
+    assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+    let told: Vec<_> = chat.lock().unwrap().notes.iter().map(|note| note["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(
+        (unread == HistoryExecution::Idle, read, (background.runs, background.is_cut_off), told),
+        (false, HistoryExecution::CutOff, (true, true), vec![String::from("msg_left_8_ses_2")])
+    );
+}
+
+/// The message of the user goes out whatever the chat could be told. The turn it begins gives up what the last one left,
+/// and then nothing says any more that there is something to tell: the chat is owed it until it hears it, however much
+/// was said since.
+#[test]
+fn what_a_chat_could_not_be_told_is_told_with_a_later_message() {
+    for (name, takes_no_note, does_not_say) in [
+        ("no note is taken", true, None),
+        ("what was said is unread", false, Some("/message")),
+        ("whether it runs is unread", false, Some("/active")),
+    ] {
+        let left =
+            LeftChat { work: vec![left_subagent()], is_open: true, takes_no_note, does_not_say, ..LeftChat::default() };
+        let chat = Arc::new(Mutex::new(left));
+        let server = left_chat(&chat);
+        let engine = external(&server);
+        engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted, "{name}");
+        assert_eq!((sent_last(&server).0, chat.lock().unwrap().notes.len()), (json!("queue"), 0), "{name}");
+        {
+            let mut chat = chat.lock().unwrap();
+            (chat.takes_no_note, chat.does_not_say, chat.is_open, chat.said_since) = (false, None, false, 30);
+        }
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted, "{name}");
+        let told: Vec<_> =
+            chat.lock().unwrap().notes.iter().map(|note| note["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(
+            (sent_last(&server).0, told.as_slice()),
+            (json!("steer"), ["msg_left_8_ses_2", "msg_left_a1"].map(str::to_owned).as_slice()),
+            "{name}"
+        );
+    }
+}
+
 /// What the user sent before goes out first, so it is what the notes go along with. A chat that works hears nothing
 /// now, and an engine that takes no note still gets the message.
 #[test]
@@ -2430,7 +2514,7 @@ fn a_note_on_what_was_left_neither_overtakes_nor_holds_back_a_message() {
     let sends = |chat: LeftChat| {
         let server = left_chat(&Arc::new(Mutex::new(chat)));
         let engine = external(&server);
-        engine.look_for_left_work();
+        engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
         assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
         sent_last(&server)
     };
@@ -2469,7 +2553,7 @@ fn whatever_goes_on_first_in_a_chat_an_engine_left_tells_what_became_of_its_work
         let chat = Arc::new(Mutex::new(chat));
         let server = left_chat(&chat);
         let engine = external(&server);
-        engine.look_for_left_work();
+        engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
         (chat, server, engine)
     };
     let (session, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/repo").unwrap());
@@ -2514,7 +2598,7 @@ fn a_chat_that_waits_for_work_of_an_engine_that_is_gone_was_cut_off() {
             _ => ok(json!({})),
         });
         let engine = external(&server);
-        engine.look_for_left_work();
+        engine.look_for_left_work(UtcTimestamp::from_epoch_millis(1_000));
         engine.fetch_history_snapshot(&SessionId::new("ses_1").unwrap()).unwrap().execution
     };
     assert_eq!(execution(left_subagent(), None, false), HistoryExecution::CutOff);

@@ -36,7 +36,7 @@ const FEW: &str = "10";
 /// (`packages/ui-mac/src/main/automation-scheduler.ts`); its list leaves them out by it.
 const UNATTENDED_TITLE: &str = "⏱ 自动化";
 /// Most pages read before the listing is taken for one that never ends.
-const MAX_PAGES: usize = 5_000;
+pub(super) const MAX_PAGES: usize = 5_000;
 
 /// How long an engine may take to open a folder.
 const OPENS_WITHIN: Duration = Duration::from_secs(5);
@@ -311,6 +311,7 @@ pub(crate) fn read_helpers_at_work(
     connection: &EngineConnectionHandle,
     session: &SessionId,
 ) -> Result<Vec<AtWork>, EngineReadError> {
+    connection.know_left_work()?;
     let jobs = read_list(connection, &running_jobs(session).query("kind", "subagent"))?;
     // Nobody works any more at what an earlier engine left.
     let jobs = jobs.iter().filter(|job| !connection.is_left(job));
@@ -357,6 +358,7 @@ pub(crate) fn read_background(
     connection: &EngineConnectionHandle,
     session: &SessionId,
 ) -> Result<Background, EngineReadError> {
+    connection.know_left_work()?;
     let listed = read_list(connection, &running_jobs(session))?;
     let (left, runs): (Vec<_>, Vec<_>) = listed.iter().partition(|work| connection.is_left(work));
     Ok(Background { runs: !runs.is_empty(), is_cut_off: left.into_iter().any(is_awaited) })
@@ -467,10 +469,13 @@ pub(super) fn open_turn(info: &Value) -> Option<u64> {
 /// Whether the last turn of `session` ended with an engine that is gone: `info` knows no end of it, and this engine
 /// does not run it. An engine notes the end of a turn before it calls the session inactive, so one that ended or
 /// began while this was read is told apart by a second look.
-pub(crate) fn was_cut_off(connection: &EngineConnectionHandle, session: &SessionId, info: &Value) -> bool {
-    let Some(began) = open_turn(info) else { return false };
-    matches!(read_active(connection, session), Ok(false))
-        && read_info(connection, session).is_ok_and(|info| open_turn(&info) == Some(began))
+pub(crate) fn was_cut_off(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    info: &Value,
+) -> Result<bool, EngineReadError> {
+    let Some(began) = open_turn(info) else { return Ok(false) };
+    Ok(!read_active(connection, session)? && open_turn(&read_info(connection, session)?) == Some(began))
 }
 
 pub(super) fn fetch(
@@ -483,24 +488,29 @@ pub(super) fn fetch(
     let mut stored = read_all_messages(connection, session)?;
     let last = last_prompt(&stored, &inbox);
     // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
-    let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
-    let checkpoint = match (&last, &info) {
+    let described = (last.is_some() || !running).then(|| read_info(connection, session));
+    let info = described.as_ref().and_then(|info| info.as_ref().ok());
+    let checkpoint = match (&last, info) {
         // Nobody said anything that could be taken back.
         (None, _) => Some(HistoryCheckpoint::End),
         (Some(_), Some(info)) => Some(checkpoint(info).map_or(HistoryCheckpoint::End, HistoryCheckpoint::Before)),
         (Some(_), None) => None,
     };
-    let last_model = last.as_ref().zip(info.as_ref()).and_then(|((message_id, _), info)| model_of(message_id, info));
+    let last_model = last.as_ref().zip(info).and_then(|((message_id, _), info)| model_of(message_id, info));
     let last_agent = last.and_then(|(message_id, agent)| {
         let agent = match agent {
-            None => text(info.as_ref()?, "agent").map(str::to_owned),
+            None => text(info?, "agent").map(str::to_owned),
             named => named,
         };
         Some(LastAgent { message_id, agent })
     });
-    let has_no_end = |info: &Value| was_cut_off(connection, session, info);
-    let is_cut_off = !running && (info.as_ref().is_some_and(has_no_end) || connection.waits_in_vain(session, &stored));
-    if is_cut_off {
+    let is_cut_off = match &described {
+        Some(described) if !running => described.as_ref().map_err(|unread| *unread).and_then(|info| {
+            Ok(was_cut_off(connection, session, info)? || connection.waits_in_vain(session, &stored)?)
+        }),
+        _ => Ok(false),
+    };
+    if is_cut_off == Ok(true) {
         end_calls(&mut stored);
     }
 
@@ -517,10 +527,12 @@ pub(super) fn fetch(
         .collect();
     let execution = if running {
         HistoryExecution::Running { turn_id }
-    } else if is_cut_off {
-        HistoryExecution::CutOff
     } else {
-        HistoryExecution::Idle
+        match is_cut_off {
+            Ok(true) => HistoryExecution::CutOff,
+            Ok(false) => HistoryExecution::Idle,
+            Err(_) => HistoryExecution::Unread,
+        }
     };
     let generation = connection.generation();
     Ok(HistorySnapshot { generation, seq, messages, execution, inbox, checkpoint, last_agent, last_model })

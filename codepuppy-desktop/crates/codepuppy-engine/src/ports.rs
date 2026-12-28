@@ -564,7 +564,8 @@ impl EngineConnectionHandle {
                 }
             })?;
             let is_switched = self.select(session, &info, submission).map_err(definite)?;
-            // What it does not hear of now keeps no message back. One of the user that waits already goes first.
+            // What it does not hear of now it is owed, which keeps no message back. One of the user that waits already goes
+            // first.
             if let Some(waiting) = self.tell_of_left_work(session, &info).unwrap_or_default() {
                 match next_of_user(&waiting) {
                     Some(first) => drop(self.set_delivery(session, first, PromptDelivery::Steer)),
@@ -793,7 +794,8 @@ impl EngineConnectionHandle {
             Ok(switched) => switched,
             Err(failure) => return failure,
         };
-        // Whoever is told of what was left rests, so there is nothing to end, and the message goes out with that.
+        // Whoever is told of what was left rests, so there is nothing to end, and the message goes out with that. What it
+        // could not be told it is owed.
         let told = self.tell_of_left_work(session, &info).unwrap_or_default();
         let along = told.map(|_| self.set_delivery(session, item.as_str(), PromptDelivery::Steer));
         let sent = match along {
@@ -821,12 +823,10 @@ impl EngineConnectionHandle {
             Ok(switched) => switched,
             Err(failure) => return failure,
         };
+        // What the chat is not told with one that waits, or while nobody knows whether one does, it hears with a later one.
+        self.keep_left_turn(session, &info);
         let waiting = read_inbox(self, session).unwrap_or_default();
         let next = next_of_user(&waiting).filter(|_| matches!(self.tell_of_left_work(session, &info), Ok(Some(_))));
-        if next.is_none() {
-            // What cannot be kept is no reason not to make room.
-            self.keep_left_work(session, &info).ok();
-        }
         let summed = self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})));
         if is_switched && !matches!(summed, Effect::Done(_)) {
             self.take_back_agent(session, &info);

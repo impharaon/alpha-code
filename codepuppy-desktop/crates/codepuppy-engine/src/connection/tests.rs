@@ -289,6 +289,43 @@ fn a_line_of_subagents_is_followed_to_its_end_however_long_it_is() {
     assert_eq!((ends, writes), (vec![(LAST, "ses_0"), (1, "ses_round")], vec![String::from("/work/report.docx")]));
 }
 
+/// The session says when its last turn began and ended. While it says nothing nobody knows whether that came to its end,
+/// and it does not rest like one that did. Whether somebody asked for the turn is no matter.
+#[test]
+fn a_turn_nobody_can_say_the_end_of_is_not_told_as_one_that_ended() {
+    // How often the session does not say how it is, whether it was asked anything, and what is told of it.
+    for (name, unread, is_asked, is_cut_off) in [
+        ("nobody could say", [true, true], true, false),
+        ("the second look found nothing", [false, true], true, false),
+        ("nobody asked for it", [false, false], false, true),
+    ] {
+        let looks = AtomicUsize::new(0);
+        let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap_or_default() {
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            "/api/session/ses_1/inbox" => Reply::Json(200, json!({ "data": [] })),
+            "/api/session/ses_1/message" => {
+                let answer =
+                    json!({ "id": "msg_2", "type": "assistant", "content": [{ "type": "text", "text": "so" }] });
+                let asked = json!({ "id": "msg_1", "type": "user", "text": "wait" });
+                let said = if is_asked { json!([answer, asked]) } else { json!([answer]) };
+                Reply::Json(200, json!({ "data": said, "cursor": {} }))
+            }
+            "/api/session/ses_1" if unread[looks.fetch_add(1, Ordering::SeqCst).min(1)] => {
+                error(503, "ServiceUnavailableError")
+            }
+            "/api/session/ses_1" => {
+                Reply::Json(200, json!({ "data": { "id": "ses_1", "time": { "busy": 20, "idle": 10 } } }))
+            }
+            _ => error(404, "SessionNotFoundError"),
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        let told = (snapshot.execution == HistoryExecution::Idle, snapshot.execution == HistoryExecution::CutOff);
+        assert_eq!((told, snapshot.messages.is_empty()), ((false, is_cut_off), false), "{name}");
+    }
+}
+
 /// The session says whether the chat was taken back. While it says nothing the messages are good all the same, and that it
 /// was not taken back is not what they say.
 #[test]

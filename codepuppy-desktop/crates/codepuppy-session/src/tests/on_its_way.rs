@@ -1294,6 +1294,40 @@ fn a_message_from_beside_the_composer_widens_nothing_that_comes_after_it() {
     assert_eq!(sends(&mut sessions, went()), Some(PermissionTier::ReadOnly));
 }
 
+/// The user presses that the last turn is to go on while something else is in the composer. That stays, and what goes out
+/// is what is chosen there; when it does not go out nothing of it is left.
+#[test]
+fn a_turn_goes_on_beside_what_is_in_the_composer() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    says(&mut sessions, &chat, "half a thought");
+    let composer = |sessions: &SessionService| {
+        let snapshot = sessions.snapshot();
+        (snapshot.drafts.get(&chat).cloned(), snapshot.tier(&chat), snapshot.set_aside(&chat).len())
+    };
+    let had = composer(&sessions);
+    sessions.lift_to_go_on(&chat, "继续", None);
+    sessions.lower();
+    assert_eq!(composer(&sessions), had, "it could not go out");
+
+    sessions.lift_to_go_on(&chat, "继续", None);
+    let sent = press(&mut sessions, &chat, &ids);
+    sessions.lower();
+    let submission = sent.submission().clone();
+    assert_eq!((submission.text.as_str(), submission.parts), ("继续", vec![PromptPartSnapshotV1::GoesOn]));
+    assert_eq!(submission.tier, Some(PermissionTier::ReadOnly));
+    sessions.begin_prompt_submission(sent);
+    assert_eq!(composer(&sessions), had);
+    let on_its_way = sessions.snapshot().on_its_way(&chat);
+    assert!(on_its_way.len() == 1 && on_its_way[0].said.only_goes_on());
+
+    // Whoever writes the same word says it.
+    let mention = Mention { written: String::from("继续"), of: Mentioned::GoesOn };
+    let mine = Draft { text: String::from("继续"), ..Draft::default() };
+    let more = Draft { text: String::from("继续 吧"), mentions: vec![mention], ..Draft::default() };
+    assert!(!mine.only_goes_on() && !more.only_goes_on());
+}
+
 /// What was set aside in a new chat is seen in every other one once the window it was written in is closed.
 #[test]
 fn what_is_set_aside_in_a_new_chat_outlives_its_window() {

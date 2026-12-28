@@ -140,6 +140,10 @@ pub(crate) fn reasoning_payload(text: &str, time: Span) -> PartPayload {
     PartPayload::Reasoning(ReasoningPart { summary: text.to_owned(), time })
 }
 
+/// What the metadata of a message says that the user did not write but pressed that the last turn is to go on, as the
+/// released client marks it (`CONTINUE_METADATA_KEY`).
+pub(crate) const GOES_ON: &str = "codepuppyContinue";
+
 /// The error of a turn or step, unless it only says that the user stopped it.
 pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
     let error = error?;

@@ -346,6 +346,8 @@ pub enum Mentioned {
     Called {
         kind: CallKind,
     },
+    /// Nothing that was picked: the user pressed that the last turn is to go on, and this is all the text says.
+    GoesOn,
 }
 
 /// Which of `mentions` the reader of `text` sees in it, each with where. A name counts where it stands whole:
@@ -357,6 +359,8 @@ pub fn mentioned_in<'a>(text: &str, mentions: &'a [Mention]) -> Vec<(usize, &'a 
         matches!(mention.of, Mentioned::Called { .. }) && name.is_some() && mention.written.strip_prefix('/') == name
     };
     let called = mentions.iter().rfind(is_called).map(|mention| (text.len() - text.trim_start().len(), mention));
+    let goes_on = mentions.iter().find(|mention| mention.of == Mentioned::GoesOn && mention.written == text);
+    let called = called.or(goes_on.map(|mention| (0, mention)));
     let mut places: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut from = 0;
     while let Some(at) = text[from..].find('@').map(|at| from + at) {
@@ -405,6 +409,7 @@ pub fn mention_parts(text: &str, mentions: &[Mention]) -> Vec<PromptPartSnapshot
                 filename: Some(name.clone()),
             },
             Mentioned::Called { kind } => PromptPartSnapshotV1::Call { kind: *kind },
+            Mentioned::GoesOn => PromptPartSnapshotV1::GoesOn,
         }
     };
     mentioned_in(text, mentions).into_iter().map(part).collect()

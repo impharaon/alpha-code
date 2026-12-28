@@ -84,6 +84,8 @@ pub enum PromptPartSnapshotV1 {
     Call {
         kind: CallKind,
     },
+    /// The user pressed that the last turn is to go on. The text says so to the model, and nobody wrote it.
+    GoesOn,
 }
 
 /// What a message calls by the name after its `/`.

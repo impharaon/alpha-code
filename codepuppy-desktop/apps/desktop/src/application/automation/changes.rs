@@ -2,9 +2,10 @@
 //! turn comes, so there is one at a time for each automation, whichever window asks for it (`oneAtATime` of the
 //! released `automation-ipc.ts`).
 
-use codepuppy_automation::{AutomationChangeQueue, AutomationTask, TaskOptions};
-use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory};
+use codepuppy_automation::{AutomationChangeQueue, AutomationTask, ChangeOrigin, CloudWish, TaskOptions};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory};
 
+use super::in_cloud::cloud_owner;
 use super::page::{Change, Press};
 use super::*;
 
@@ -52,35 +53,51 @@ impl Changes {
     pub(super) fn ended(&mut self, window: WindowId, press: &Press) {
         self.0.finish(&(window, press.clone()));
     }
+}
 
-    pub(super) fn asked_under(&self, window: WindowId, press: &Press) -> Option<AccountEpoch> {
-        self.0.epoch_of(&(window, press.clone()))
-    }
+pub(super) fn change_origin(account: &AccountScope) -> ChangeOrigin {
+    ChangeOrigin { owner: cloud_owner(account), epoch: account.epoch() }
+}
+
+pub(super) fn is_origin_current(account: &AccountScope, origin: &ChangeOrigin) -> bool {
+    account.is_still(origin.epoch) && account.signed_in().as_ref() == origin.account()
 }
 
 impl HostCore {
     pub(super) fn in_turn(&mut self, window: WindowId, wish: Wish) -> Result<(), HostError> {
         let key = (window, wish.press());
         let target = wish.of();
-        let Some(wish) = self.automation.changes.0.start_or_queue(key, target, self.account.epoch(), wish) else {
+        let origin = change_origin(&self.account);
+        let Some((origin, wish)) = self.automation.changes.0.start_or_queue(key, target, origin, wish) else {
             return Ok(());
         };
-        self.begin_change(window, wish)
+        self.begin_change(window, origin, wish)
     }
 
-    fn begin_change(&mut self, window: WindowId, wish: Wish) -> Result<(), HostError> {
+    fn begin_change(&mut self, window: WindowId, origin: ChangeOrigin, wish: Wish) -> Result<(), HostError> {
+        let ignore = || Arc::new(|_: &mut Own<'_, AutomationScope>, r: Result<(), HostError>| r.err());
         match wish {
-            Wish::Make(making) => self.make_where_it_starts(window, *making),
-            Wish::Save { id, change, ticket } => self.save(window, id, change, ticket),
-            Wish::Turn { id, enabled } => self.turn_where_it_is(window, id, enabled),
-            Wish::Pause(paused) => self.pause_on_both_sides(window, paused),
-            Wish::Remove(id) => self.remove_where_it_is(window, id),
+            Wish::Make(making) => self.make_where_it_starts(window, origin, *making),
+            Wish::Save { id, change, ticket } => self.save(window, origin, id, change, ticket),
+            Wish::Turn { id, enabled } => self.run_cloud_wish(
+                window,
+                origin,
+                Press::Enable(id.clone()),
+                CloudWish::Turn { id, enabled },
+                ignore(),
+            ),
+            Wish::Pause(paused) => {
+                self.run_cloud_wish(window, origin, Press::PauseAll, CloudWish::PauseAll(paused), ignore())
+            }
+            Wish::Remove(id) => {
+                self.run_cloud_wish(window, origin, Press::Remove(id.clone()), CloudWish::Remove(id), ignore())
+            }
         }
     }
 
     pub(in crate::application) fn begin_waiting_changes(&mut self) {
-        while let Some(((window, press), wish)) = self.automation.changes.0.take_ready() {
-            let begun = self.begin_change(window, wish);
+        while let Some(((window, press), origin, wish)) = self.automation.changes.0.take_ready() {
+            let begun = self.begin_change(window, origin, wish);
             if let Err(error) = self.own::<AutomationScope>().has_begun(window, &press, begun) {
                 self.windows.tell(window, error);
             }

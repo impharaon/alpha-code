@@ -1,7 +1,7 @@
 //! What the pages say of the tasks: one pass over the runs, one order of what is true, and equal times that keep theirs.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     AccountId, AutomationRunId, CanonicalDirectory, CloudJobId, CloudScheduleId, MessageId, PreviewResourceRef,
@@ -95,6 +95,7 @@ fn cloud_run(of: &str, job: &str, minutes: i64, state: CloudJobState) -> CloudRu
         pending_files: 0,
         awaits_files: false,
         awaits_folder: false,
+        files_listed: false,
     }
 }
 
@@ -296,26 +297,39 @@ fn open_cloud_wishes_decide_what_the_summary_offers_once() {
         Some(crate::CloudTaskWish::Remove { jobs: vec![CloudJobId::new("job_1").unwrap()] });
     let entries = vec![home, removing, in_cloud("stays"), task("local")];
 
-    // 1. Open pause-all wish (`paused: false, pause_wish: Some(true)`): shown as paused everywhere, BringHome shown as local.
+    // 1. Open pause-all wish (`paused: false, pause_wishes[acct_a]: true`): shown as paused for acct_a, untouched for acct_b.
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
     let harness = Harness::at(START);
     let doc = AutomationsDocument {
         paused: false,
-        pause_wish: Some(true),
+        pause_wishes: BTreeMap::from([(acct_a.clone(), true)]),
         tasks: entries.clone(),
         ..AutomationsDocument::default()
     };
     harness.storage.put(&serde_json::to_vec(&doc).unwrap());
     let service = AutomationService::load(&harness.storage).unwrap();
-    let summary = service.summary();
-    assert_eq!((service.paused(), service.is_effectively_paused(), service.shown_paused()), (false, true, true));
+    let summary = service.summary_for(Some(&acct_a));
+    assert_eq!(
+        (
+            service.paused(),
+            service.is_effectively_paused_for(Some(&acct_a)),
+            service.shown_paused_for(Some(&acct_a)),
+            service.is_effectively_paused_for(Some(&acct_b)),
+            service.shown_paused_for(Some(&acct_b)),
+        ),
+        (false, true, true, false, false)
+    );
     assert_eq!((summary.is_paused, summary.is_pausing, summary.in_cloud), (true, true, 2));
     assert_eq!((service.shown_in_cloud(&automation("home")), summary.tasks[0].is_in_cloud), (false, false));
     assert!(summary.tasks[0].is_bringing_home && summary.tasks[0].is_paused);
     assert!(summary.tasks[1].is_removing && summary.tasks[1].next_run(at(START)).is_none());
     assert!(summary.tasks[2].is_in_cloud && summary.tasks[2].is_paused);
     assert!(!summary.tasks[3].is_in_cloud && summary.tasks[3].is_paused);
+    let summary_b = service.summary_for(Some(&acct_b));
+    assert!(!summary_b.is_paused && !summary_b.is_pausing && !summary_b.tasks[3].is_paused);
 
-    // 2. Open resume-all wish (`paused: true, pause_wish: Some(false)`): execution still held, summary shows unpaused.
+    // 2. Open resume-all wish (`paused: true, pause_wishes[acct_a]: false`): execution still held, summary shows unpaused for acct_a.
     let mut paused_entries = entries;
     for entry in &mut paused_entries {
         if let Some(place) = &mut entry.cloud {
@@ -324,14 +338,17 @@ fn open_cloud_wishes_decide_what_the_summary_offers_once() {
     }
     let doc = AutomationsDocument {
         paused: true,
-        pause_wish: Some(false),
+        pause_wishes: BTreeMap::from([(acct_a.clone(), false)]),
         tasks: paused_entries,
         ..AutomationsDocument::default()
     };
     harness.storage.put(&serde_json::to_vec(&doc).unwrap());
     let service = AutomationService::load(&harness.storage).unwrap();
-    let summary = service.summary();
-    assert_eq!((service.paused(), service.is_effectively_paused(), service.shown_paused()), (true, true, false));
+    let summary = service.summary_for(Some(&acct_a));
+    assert_eq!(
+        (service.paused(), service.is_effectively_paused_for(Some(&acct_a)), service.shown_paused_for(Some(&acct_a))),
+        (true, true, false)
+    );
     assert_eq!((summary.is_paused, summary.is_pausing), (false, true));
     assert!(!summary.tasks[0].is_paused && !summary.tasks[2].is_paused && !summary.tasks[3].is_paused);
 }
@@ -384,18 +401,27 @@ fn pending_task_wish_reads_moving_bringing_home_removing_and_pause_once_with_no_
     assert_eq!(summary.tasks[1].standing(), TaskStanding::Wish(PendingTaskWish::BringingHome));
     assert_eq!(summary.tasks[2].standing(), TaskStanding::Wish(PendingTaskWish::Removing));
 
-    // Open pause-all (`Some(true)`) and resume-all (`Some(false)`) also hide any unkept next time.
-    let doc_pausing = AutomationsDocument { pause_wish: Some(true), tasks: vec![plain.clone()], ..doc.clone() };
+    // Open pause-all (`Some(true)`) and resume-all (`Some(false)`) also hide any unkept next time for that account.
+    let doc_pausing = AutomationsDocument {
+        pause_wishes: BTreeMap::from([(acct.clone(), true)]),
+        tasks: vec![plain.clone()],
+        ..doc.clone()
+    };
     harness.storage.put(&serde_json::to_vec(&doc_pausing).unwrap());
-    let s_pausing = AutomationService::load(&harness.storage).unwrap().summary();
+    let s_pausing = AutomationService::load(&harness.storage).unwrap().summary_for(Some(&acct));
     assert_eq!(
         (s_pausing.tasks[0].open_wish, s_pausing.tasks[0].next_run(at(START))),
         (Some(PendingTaskWish::Pausing), None)
     );
 
-    let doc_resuming = AutomationsDocument { paused: true, pause_wish: Some(false), tasks: vec![plain], ..doc };
+    let doc_resuming = AutomationsDocument {
+        paused: true,
+        pause_wishes: BTreeMap::from([(acct.clone(), false)]),
+        tasks: vec![plain],
+        ..doc
+    };
     harness.storage.put(&serde_json::to_vec(&doc_resuming).unwrap());
-    let s_resuming = AutomationService::load(&harness.storage).unwrap().summary();
+    let s_resuming = AutomationService::load(&harness.storage).unwrap().summary_for(Some(&acct));
     assert_eq!(
         (s_resuming.tasks[0].open_wish, s_resuming.tasks[0].standing(), s_resuming.tasks[0].next_run(at(START))),
         (Some(PendingTaskWish::Resuming), TaskStanding::Wish(PendingTaskWish::Resuming), None)

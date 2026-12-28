@@ -49,6 +49,7 @@ fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
         pending_files: 0,
         awaits_files: false,
         awaits_folder: false,
+        files_listed: false,
     }
 }
 
@@ -213,15 +214,15 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     assert_eq!(service.cloud_history(&id).collect::<Vec<_>>(), [&first, &second]);
     assert_eq!(service.cloud_runs_since(&account("acct_a"), now), at(START + 1), "that one goes on");
 
-    // One whose files are not here yet is asked for again, for as long as the cloud may still have them.
+    // One whose files are not here yet is asked for again and never passed over, however much time or history follows.
     let ended = CloudRun { awaits_files: true, ..run("job_2", START + 1, CloudJobState::Completed) };
     service.record_cloud_runs(vec![run("job_4", START + 2, CloudJobState::Failed), ended], &harness.ctx()).unwrap();
     assert_eq!(service.cloud_runs_since(&account("acct_a"), now), at(START + 1));
     let later = at(START + 1 + 7 * 24 * 3_600_000 + 1);
     assert_eq!(
         service.cloud_runs_since(&account("acct_a"), later),
-        at(START + 2),
-        "it does not hold up the later ones for ever"
+        at(START + 1),
+        "cloud_runs_since never passes an unsettled run waiting for its files or folder"
     );
 
     // One that ended stays as it ended.
@@ -275,7 +276,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
     // 1. begin_cloud_wish persists PendingCloudSchedule BEFORE POST leaves; Unclear keeps it, CertainlyNotMade clears it.
     let BeginCloudWish::Open(open) =
-        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+        service.begin_cloud_wish(wish.clone(), Some(owner()), Some(&account("acct_a")), true, &harness.ctx()).unwrap()
     else {
         panic!("expected Open");
     };
@@ -323,7 +324,7 @@ fn cloud_wish_lifecycle_persists_creation_classifies_unheard_and_stale_epoch_and
 
     // 2. Made arriving under stale epoch (`is_current: false`) records schedule id on pending entry instead of attaching.
     let BeginCloudWish::Open(open_2) =
-        service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), &harness.ctx()).unwrap()
+        service.begin_cloud_wish(wish, Some(owner()), Some(&account("acct_a")), true, &harness.ctx()).unwrap()
     else {
         panic!("expected Open");
     };
@@ -420,7 +421,7 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
     // PauseAll must exclude tasks with open Remove/BringHome wishes from `turns`, and settling PauseAll
     // (or updating a place via `move_task`) must never wipe an open wish on that schedule.
     let BeginCloudWish::Open(open) =
-        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap()
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap()
     else {
         panic!("expected Open PauseAll");
     };
@@ -428,6 +429,7 @@ fn d_2_pause_all_preserves_open_remove_and_bring_home_wishes() {
     let turned_ids: Vec<_> = turns.iter().map(|t| t.id.clone()).collect();
     let (res, _) = service.settle_cloud_wish(
         CloudWishAnswer::PauseAll {
+            account: acct.clone(),
             paused: true,
             places: vec![
                 (rem_id.clone(), CloudPlace { enabled: false, ..place("sch_rem") }),
@@ -491,7 +493,7 @@ fn f_1_moving_plan_to_cloud_holds_local_execution_across_restart_and_applies_mis
     let mut attempts = Vec::new();
     for id in [&moved_id, &skip_refused_id, &catch_refused_id] {
         let crate::BeginCloudWish::Open(open) = service
-            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), true, &harness.ctx())
             .unwrap()
         else {
             panic!("expected Open");
@@ -583,7 +585,7 @@ fn plan_5_orphan_teardown_settles_due_slot_atomically_and_marks_unknown_as_serve
             )
             .unwrap();
         let BeginCloudWish::Open(open) = service
-            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), &harness.ctx())
+            .begin_cloud_wish(CloudWish::MoveToCloud(id.clone()), Some(owner()), Some(&acct), true, &harness.ctx())
             .unwrap()
         else {
             panic!("expected Open");
@@ -649,15 +651,15 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
         )
         .unwrap();
 
-    // 1. PauseAll(true) opens `pause_wish = Some(true)` while local `place.enabled` is still `true` (answer lost).
+    // 1. PauseAll(true) opens `pause_wishes[acct] = true` while local `place.enabled` is still `true` (answer lost).
     let begun_pause =
-        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), &harness.ctx()).unwrap();
+        service.begin_cloud_wish(CloudWish::PauseAll(true), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap();
     assert!(matches!(begun_pause, BeginCloudWish::Open(_)));
-    assert_eq!(service.pause_wish(), Some(true));
+    assert_eq!(service.pause_wish_of(&acct), Some(true));
 
-    // 2. Reversing with PauseAll(false) while `pause_wish` is open MUST still send `on: true` and persist `Some(false)`.
+    // 2. Reversing with PauseAll(false) while `pause_wishes[acct]` is open MUST still send `on: true` and persist `Some(false)`.
     let begun_resume =
-        service.begin_cloud_wish(CloudWish::PauseAll(false), Some(owner()), Some(&acct), &harness.ctx()).unwrap();
+        service.begin_cloud_wish(CloudWish::PauseAll(false), Some(owner()), Some(&acct), true, &harness.ctx()).unwrap();
     let turns = match begun_resume {
         BeginCloudWish::Open(open) => match open.action {
             OpenCloudWishAction::PauseAll { paused: false, turns } => turns,
@@ -666,7 +668,7 @@ fn plan_6_pause_all_while_wish_open_always_sends_and_keeps_wish_on_disk() {
         other => panic!("expected OpenCloudWish, got {other:?}"),
     };
     let reloaded = AutomationService::load(&harness.storage).unwrap();
-    assert_eq!((turns.len(), turns[0].on, reloaded.pause_wish()), (1, true, Some(false)));
+    assert_eq!((turns.len(), turns[0].on, reloaded.pause_wish_of(&acct)), (1, true, Some(false)));
 }
 
 #[test]
@@ -851,6 +853,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             CloudWish::MoveToCloud(plan_id.clone()),
                             Some(cloud_owner.clone()),
                             Some(&acct),
+                            true,
                             &harness.ctx(),
                         )
                         .unwrap()
@@ -883,6 +886,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             CloudWish::MoveToCloud(plan_id.clone()),
                             Some(cloud_owner.clone()),
                             Some(&acct),
+                            true,
                             &harness.ctx(),
                         )
                         .unwrap()
@@ -915,6 +919,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                             CloudWish::MoveToCloud(plan_id.clone()),
                             Some(cloud_owner.clone()),
                             Some(&acct),
+                            true,
                             &harness.ctx(),
                         )
                         .unwrap()
@@ -954,6 +959,7 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                         CloudWish::Turn { id: plan_id.clone(), enabled: want },
                         Some(cloud_owner.clone()),
                         Some(&acct),
+                        true,
                         &harness.ctx(),
                     )
                     .unwrap()
@@ -970,10 +976,16 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                 }
             }
             Act::Pause => {
-                let want = !st.service.shown_paused();
+                let want = !st.service.shown_paused_for(Some(&acct));
                 if let BeginCloudWish::Open(open) = st
                     .service
-                    .begin_cloud_wish(CloudWish::PauseAll(want), Some(cloud_owner.clone()), Some(&acct), &harness.ctx())
+                    .begin_cloud_wish(
+                        CloudWish::PauseAll(want),
+                        Some(cloud_owner.clone()),
+                        Some(&acct),
+                        true,
+                        &harness.ctx(),
+                    )
                     .unwrap()
                     && let OpenCloudWishAction::PauseAll { paused, turns } = open.action
                 {
@@ -994,7 +1006,13 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
                     }
                     st.cloud.maybe_fire();
                     let (res, _) = st.service.settle_cloud_wish(
-                        CloudWishAnswer::PauseAll { paused, places, settled: Some((paused, true)), elsewhere: None },
+                        CloudWishAnswer::PauseAll {
+                            account: acct.clone(),
+                            paused,
+                            places,
+                            settled: Some((paused, true)),
+                            elsewhere: None,
+                        },
                         true,
                         &harness.ctx(),
                     );
@@ -1128,4 +1146,48 @@ fn walk_every_order_up_to_five_acts_never_pays_twice_or_loses_paid_result() {
     let mut seq = Vec::with_capacity(5);
     dfs(&init, &mut seq, &mut checked, &apply_act, &verify_end);
     assert_eq!(checked, 7 + 49 + 343 + 2_401 + 16_807);
+}
+
+#[test]
+fn unsettled_paid_runs_survive_history_pruning_and_first_list_failure() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    let acct = account("acct_a");
+
+    // Item 167: 404 before `files_listed` keeps the completed run unsettled (`awaits_files = true, missing = 0`).
+    let waiting = run("job_unsettled_0", START, CloudJobState::Completed)
+        .with_completed_answer(Some(String::from("Paid answer")), None)
+        .with_file_list_failure(true);
+    assert_eq!(
+        (waiting.is_settled(), waiting.awaits_files, waiting.files_listed, waiting.missing),
+        (false, true, false, 0),
+    );
+
+    // Item 86: 105 later settled runs evict oldest settled runs down to 100 while preserving `job_unsettled_0`.
+    let mut batch = vec![waiting];
+    for idx in 1..=105_i64 {
+        batch.push(run(&format!("job_settled_{idx}"), START + idx, CloudJobState::Completed));
+    }
+    service.record_cloud_runs(batch, &harness.ctx()).unwrap();
+    let later = at(START + 14 * 24 * 3_600_000);
+    assert_eq!(
+        (
+            service.cloud_run(&CloudJobId::new("job_unsettled_0").unwrap()).is_some(),
+            service.cloud_run(&CloudJobId::new("job_settled_5").unwrap()).is_none(),
+            service.cloud_run(&CloudJobId::new("job_settled_6").unwrap()).is_some(),
+            service.cloud_history(&id).count(),
+            service.cloud_runs_since(&acct, later),
+        ),
+        (true, true, true, crate::runner::MAX_HISTORY_PER_AUTOMATION + 1, at(START)),
+    );
+
+    // Once listed (`files_listed = true`) with 1 pending file, a later 404 settles the run with `missing = 1`.
+    let listed_then_gone = service
+        .cloud_run(&CloudJobId::new("job_unsettled_0").unwrap())
+        .unwrap()
+        .clone()
+        .with_saved_files(1, Vec::new(), 0, true, true)
+        .with_file_list_failure(true);
+    assert_eq!((listed_then_gone.is_settled(), listed_then_gone.missing), (true, 1));
 }

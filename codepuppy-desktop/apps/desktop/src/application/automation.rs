@@ -1254,6 +1254,8 @@ mod tests {
         loss: Mutex<Option<Loss>>,
         /// Lookups still to go unanswered.
         unreachable: AtomicUsize,
+        /// Transient `report_text` read failures after `probe` already saw `Completed`.
+        fail_report_reads: AtomicUsize,
         stages: AtomicUsize,
         steers: AtomicUsize,
         probes: AtomicUsize,
@@ -1480,8 +1482,13 @@ mod tests {
             self.inbox(None).map_or(gone, |inbox| inbox.probe(staged))
         }
 
-        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
-            self.inbox(None).ok()?.answer.lock().unwrap().clone()
+        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Result<Option<String>, AmbiguousCause> {
+            let inbox = self.inbox(None).map_err(|_| AmbiguousCause::Transport)?;
+            if inbox.fail_report_reads.load(Ordering::SeqCst) > 0 {
+                inbox.fail_report_reads.fetch_sub(1, Ordering::SeqCst);
+                return Err(AmbiguousCause::Transport);
+            }
+            Ok(inbox.answer.lock().unwrap().clone())
         }
     }
 
@@ -3435,6 +3442,34 @@ mod tests {
         assert!(!has(&mut rt, ASK) && !reads(&mut rt, &said(Message::AutomationModelUnavailable)));
         assert_eq!(asked(&world).len(), 1, "it is not asked twice");
         nothing_is_left(&world, &host);
+    }
+
+    #[test]
+    fn doubt_131_paid_schedule_question_read_failure_keeps_chat_and_rereads_answer() {
+        let world = World::new("model-read-retry-131");
+        let host = world.start();
+        let (_, mut rt) = unclear(&host);
+        press(&mut rt, ASK);
+        rest(&host);
+
+        world.engines.inbox.say(
+            "{\"name\":\"检查部署\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"30 11 * * *\"},\"prompt\":\"检查部署是否正常\"}",
+        );
+        // Paid turn finished (`Completed`), and reading its answer fails once (`fail_report_reads = 1`).
+        world.engines.inbox.fail_report_reads.store(1, Ordering::SeqCst);
+        answers(&world, &host, done());
+        let failed_on_first_read = reads(&mut rt, &said(Message::AutomationModelUnavailable));
+        let removed_before_read = world.engines.inbox.removed.lock().unwrap().len();
+
+        // Next 1s poll re-reads the completed answer, fills in the schedule, and only then removes the temporary chat.
+        world.clock.advance_millis(1_100);
+        rest(&host);
+        let parsed = reads(&mut rt, "已识别为 每天 11:30");
+        let removed_after_read = world.engines.inbox.removed.lock().unwrap().len();
+
+        assert_eq!((failed_on_first_read, removed_before_read, parsed, removed_after_read), (false, 0, true, 1),);
+        nothing_is_left(&world, &host);
+        host.shutdown(PATIENCE);
     }
 
     /// Nobody waits any more: the model is stopped, and what it says is not used.
@@ -6333,8 +6368,9 @@ mod tests {
         world.inbox().finish(&x_run, completed());
         world.pass(FOLLOW_EVERY);
         rest(&host);
+        let acct = AccountId::new("acct_a").unwrap();
         let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
-        assert_eq!((loaded.pause_wish(), world.inbox().counts().0), (Some(true), 1));
+        assert_eq!((loaded.pause_wish_of(&acct), world.inbox().counts().0), (Some(true), 1));
         host.shutdown(PATIENCE);
     }
 
@@ -6699,13 +6735,14 @@ mod tests {
         let pausing =
             (summary_next(&host, &local_id), drawn(&mut rt, "automation/next-run"), side_detail(&host, &local_id));
 
-        // Force paused: true + open resume wish `pause_wish: Some(false)` with unknown cloud answer.
+        // Force paused: true + open resume wish `pause_wishes[acct_a]: false` with unknown cloud answer.
+        let acct = AccountId::new("acct_a").unwrap();
         host.core
             .borrow_mut()
             .automation_inline(|h, ids, clock| {
                 h.in_ledger(ids, clock, |s, c| {
                     s.set_paused(true, c)?;
-                    s.begin_pause_wish(false, c)
+                    s.begin_pause_wish_for(&acct, false, true, c)
                 })
             })
             .unwrap();
@@ -6856,9 +6893,13 @@ mod tests {
                 cloud.fail_next_schedules.store(1, Ordering::SeqCst);
             }));
         }
+        let acct = AccountId::new("acct_a").unwrap();
         host.core.borrow_mut().pause_automations(window, true).unwrap();
         rest(&host);
-        assert_eq!(codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish(), Some(true));
+        assert_eq!(
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish_of(&acct),
+            Some(true)
+        );
         let patches_before_resume = world.cloud.schedule_changes.load(Ordering::SeqCst);
 
         // 2. Before background `look()`, user presses PauseAll(false) ("resume all"); first attempt is lost
@@ -6873,9 +6914,9 @@ mod tests {
         rest(&host);
         let patches_sent_on_resume = world.cloud.schedule_changes.load(Ordering::SeqCst) - patches_before_resume;
         let wish_on_disk_while_unconfirmed =
-            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish();
+            codepuppy_automation::AutomationService::load(&world.disk).unwrap().pause_wish_of(&acct);
 
-        // 3. Network recovers and background `look()` runs: `pause_wish = Some(false)` switches server back to
+        // 3. Network recovers and background `look()` runs: `pause_wishes[acct]` switches server back to
         // `enabled = true` and settles cleanly.
         world.cloud.schedule_change_ambiguous.store(false, Ordering::SeqCst);
         {
@@ -6897,7 +6938,7 @@ mod tests {
         let enabled_after_look = reloaded.cloud_place(&cloud_id).unwrap().enabled;
 
         assert_eq!(
-            (patches_sent_on_resume, wish_on_disk_while_unconfirmed, enabled_after_look, reloaded.pause_wish()),
+            (patches_sent_on_resume, wish_on_disk_while_unconfirmed, enabled_after_look, reloaded.pause_wish_of(&acct),),
             (1, Some(false), true, None)
         );
         host.shutdown(PATIENCE);

@@ -402,8 +402,8 @@ impl AutomationEnginePort for ModelEngine {
         }
     }
 
-    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
-        self.answer.lock().unwrap().clone()
+    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Result<Option<String>, AmbiguousCause> {
+        Ok(self.answer.lock().unwrap().clone())
     }
 }
 

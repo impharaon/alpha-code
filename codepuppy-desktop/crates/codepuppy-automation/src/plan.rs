@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, StagedPromptRef};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, AutomationId, CanonicalDirectory, StagedPromptRef};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
@@ -257,11 +257,24 @@ impl NewTaskDraft {
     }
 }
 
+/// Sign-in identity and epoch under which a plan change was pressed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeOrigin {
+    pub owner: Option<crate::CloudOwner>,
+    pub epoch: AccountEpoch,
+}
+
+impl ChangeOrigin {
+    pub fn account(&self) -> Option<&AccountId> {
+        self.owner.as_ref().map(|owner| &owner.account)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedChange<K> {
     key: K,
     target: Option<AutomationId>,
-    epoch: AccountEpoch,
+    origin: ChangeOrigin,
 }
 
 impl<K> QueuedChange<K> {
@@ -270,7 +283,8 @@ impl<K> QueuedChange<K> {
     }
 }
 
-/// Serializes per-automation mutations against one another and against global pause-all mutations (`oneAtATime`).
+/// Serializes per-automation mutations against one another and against global pause-all mutations (`oneAtATime`),
+/// preserving the originating account and epoch of every queued press.
 #[derive(Clone, Debug)]
 pub struct AutomationChangeQueue<K, W> {
     begun: Vec<QueuedChange<K>>,
@@ -289,15 +303,21 @@ impl<K: PartialEq, W> AutomationChangeQueue<K, W> {
         self.begun.iter().chain(earlier).any(|other| other.conflicts(item))
     }
 
-    /// Either marks `key` as begun immediately (`Ok(())`) or queues `wish` behind conflicting work (`Err(())`).
-    pub fn start_or_queue(&mut self, key: K, target: Option<AutomationId>, epoch: AccountEpoch, wish: W) -> Option<W> {
-        let item = QueuedChange { key, target, epoch };
+    /// Either marks `key` as begun immediately (`Some`) or queues `wish` with its `origin` (`None`).
+    pub fn start_or_queue(
+        &mut self,
+        key: K,
+        target: Option<AutomationId>,
+        origin: ChangeOrigin,
+        wish: W,
+    ) -> Option<(ChangeOrigin, W)> {
+        let item = QueuedChange { key, target, origin: origin.clone() };
         if self.has_to_wait(&item, self.waiting.len()) {
             self.waiting.push_back((item, wish));
             None
         } else {
             self.begun.push(item);
-            Some(wish)
+            Some((origin, wish))
         }
     }
 
@@ -305,20 +325,20 @@ impl<K: PartialEq, W> AutomationChangeQueue<K, W> {
         self.begun.retain(|item| &item.key != key);
     }
 
-    pub fn epoch_of(&self, key: &K) -> Option<AccountEpoch> {
-        self.begun.iter().find(|item| &item.key == key).map(|item| item.epoch)
+    pub fn origin_of(&self, key: &K) -> Option<&ChangeOrigin> {
+        self.begun.iter().find(|item| &item.key == key).map(|item| &item.origin)
     }
 
-    /// Promotes and returns the next waiting item that no longer conflicts with any begun or earlier item.
-    pub fn take_ready(&mut self) -> Option<(K, W)>
+    /// Promotes and returns the next waiting item with the account/epoch it was pressed under.
+    pub fn take_ready(&mut self) -> Option<(K, ChangeOrigin, W)>
     where
         K: Clone,
     {
         let idx = self.waiting.iter().enumerate().position(|(at, (item, _))| !self.has_to_wait(item, at))?;
         let (item, wish) = self.waiting.remove(idx)?;
-        let key = item.key.clone();
+        let (key, origin) = (item.key.clone(), item.origin.clone());
         self.begun.push(item);
-        Some((key, wish))
+        Some((key, origin, wish))
     }
 }
 
@@ -481,11 +501,12 @@ pub struct PendingScheduleQuestion {
     pub looked: MonotonicInstant,
     pub heard: MonotonicInstant,
     pub is_looked_up: bool,
+    pub completed: bool,
 }
 
 impl PendingScheduleQuestion {
     pub const fn new(staged: StagedPromptRef, now: MonotonicInstant) -> Self {
-        Self { staged, looked: now, heard: now, is_looked_up: false }
+        Self { staged, looked: now, heard: now, is_looked_up: false, completed: false }
     }
 
     pub fn take_due(&mut self, now: MonotonicInstant) -> bool {
@@ -510,8 +531,13 @@ impl PendingScheduleQuestion {
                 self.heard = now;
                 None
             }
+            QuestionAnswer::Unread => {
+                (self.completed, self.heard) = (true, now);
+                None
+            }
             QuestionAnswer::Unheard
-                if u128::from(now.saturating_elapsed_since(self.heard)) < QUESTION_SILENT_FOR.as_nanos() =>
+                if self.completed
+                    || u128::from(now.saturating_elapsed_since(self.heard)) < QUESTION_SILENT_FOR.as_nanos() =>
             {
                 None
             }

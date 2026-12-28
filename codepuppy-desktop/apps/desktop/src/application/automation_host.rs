@@ -21,11 +21,11 @@ use std::time::Duration;
 
 pub(crate) use codepuppy_automation::QuestionAnswer as Answer;
 use codepuppy_automation::{
-    AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DisconnectedEngine, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone,
-    ModelPayer, Question, Ran, RecoveredRun, RunFailureReason, RunPhase, RunRecord, RunWaitReason, ScheduleCadence,
-    SchedulePollStep, Snapshot, StageRequest, StagedProbe, StartFacts, Summary, TaskEdit, TaskOptions, TurnOutcome,
-    UnattendedRun, UnattendedRunsPort, UnattendedToldCache,
+    AUTOMATIC_AGENT, AccountSummaries, AutomationContext, AutomationEnginePort, AutomationService,
+    AutomationStoragePort, AutomationTask, BeginOutcome, DisconnectedEngine, DomainError, DueWork, EndedRun,
+    EngineRefusal, LinkedCloudJob, LocalZone, ModelPayer, Question, Ran, RecoveredRun, RunFailureReason, RunPhase,
+    RunRecord, RunWaitReason, ScheduleCadence, SchedulePollStep, Snapshot, StageRequest, StagedProbe, StartFacts,
+    Summary, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort, UnattendedToldCache,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef,
@@ -458,8 +458,7 @@ thread_local! {
 #[derive(Clone, Debug)]
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
-    /// What the pages of every window say of it, made once with the copy.
-    summary: Arc<Summary>,
+    summaries: AccountSummaries,
     questions: Vec<StagedPromptRef>,
     is_read: bool,
     recovered: Vec<RecoveredRun>,
@@ -571,7 +570,7 @@ impl AutomationHost {
     /// A copy of the current state for readers.
     pub fn view(&self) -> AutomationView {
         AutomationView {
-            summary: Arc::new(self.service.as_ref().map(AutomationService::summary).unwrap_or_default()),
+            summaries: self.service.as_ref().map(AccountSummaries::of).unwrap_or_default(),
             service: self.service.clone(),
             questions: self.questions.iter().map(|question| question.staged.clone()).collect(),
             is_read: self.is_read,
@@ -905,9 +904,10 @@ impl AutomationView {
         self.service.as_ref().ok()
     }
 
-    /// What the pages say of the automations, or `None` while the ledger is unreadable.
+    /// What the pages say of the automations for the currently signed-in account, or `None` while unreadable.
     pub(crate) fn summary(&self) -> Option<&Summary> {
-        self.service.as_ref().ok().map(|_| &*self.summary)
+        let service = self.service.as_ref().ok()?;
+        Some(self.summaries.for_account(service, self.watch.watched().facts.account.as_ref()))
     }
 
     /// All the runs of a task, the newest first, for the table that lists them. What else is said of them is in
@@ -994,7 +994,8 @@ impl AutomationView {
         let Ok(service) = &self.service else { return true };
         let Some(zone) = self.zone.as_ref() else { return false };
         let account = self.watch.watched().facts.account.clone();
-        !service.has_unfinished() && service.due_at_for(clock, zone, account.as_ref()) == DueWork::Nothing
+        !service.has_unfinished_for(account.as_ref(), true)
+            && service.due_at_for(clock, zone, account.as_ref()) == DueWork::Nothing
     }
 
     /// Whether a run that was sent has not ended.

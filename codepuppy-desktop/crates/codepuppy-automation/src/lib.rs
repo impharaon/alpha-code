@@ -31,8 +31,8 @@ pub mod words;
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{
-    AutomationChangeQueue, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure, Repeat,
-    RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions,
+    AutomationChangeQueue, ChangeOrigin, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure,
+    Repeat, RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions,
     cloud_cron, limits, upcoming, upcoming_in_cloud,
 };
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
@@ -48,7 +48,9 @@ pub use runner::{
     run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
-pub use summary::{Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
+pub use summary::{
+    AccountSummaries, Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary,
+};
 pub use words::{
     ModelSaid, Said, SaidTime, derive_task_text, hear_schedule_sentence, model_schedule_prompt, parse_model_schedule,
     read_schedule,
@@ -325,6 +327,8 @@ impl Question {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuestionAnswer {
     Said(String),
+    /// The model turn is known to have completed, and reading its answer text failed this time.
+    Unread,
     Blocked,
     Failed,
     Pending,
@@ -384,9 +388,14 @@ pub trait AutomationEnginePort: Send + Sync {
     fn remove(&self, _staged: &StagedPromptRef) -> bool {
         false
     }
-    /// The text of the report a turn of the item ended with; `None` when it is no message or nobody can tell.
-    fn report_text(&self, _staged: &StagedPromptRef, _report: &PreviewResourceRef) -> Option<String> {
-        None
+    /// The text of the report a turn of the item ended with: `Ok(Some(text))` when read,
+    /// `Ok(None)` when confirmed empty/absent, or `Err(cause)` when reading failed this time.
+    fn report_text(
+        &self,
+        _staged: &StagedPromptRef,
+        _report: &PreviewResourceRef,
+    ) -> Result<Option<String>, AmbiguousCause> {
+        Ok(None)
     }
 }
 
@@ -414,6 +423,10 @@ impl AutomationEnginePort for DisconnectedEngine {
 
     fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
         StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
+    }
+
+    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Result<Option<String>, AmbiguousCause> {
+        Err(AmbiguousCause::Transport)
     }
 }
 

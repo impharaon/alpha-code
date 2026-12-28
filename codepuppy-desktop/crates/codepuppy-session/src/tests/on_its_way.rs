@@ -834,7 +834,7 @@ fn a_message_that_is_removed_leaves_the_assistant_of_what_was_written_since() {
                 }
                 _ => {}
             }
-            for before in &before {
+            if let Some(before) = &before {
                 let refused = definite(DefiniteSendError::Conflict).into();
                 sessions.settle_prompt_submission(before, refused).unwrap();
                 assert_eq!(shown(&sessions, &chat), "zero");

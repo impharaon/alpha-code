@@ -109,7 +109,8 @@ impl FinishedTurn {
     /// is no answer, and a prompt that says nothing no question. `sent` says what a file was as it was sent.
     fn of(
         [user, assistant]: [&TimelineMessage; 2],
-        (model, sent): (&EngineModelRef, &dyn Fn(&str) -> Option<FileVersion>),
+        model: &EngineModelRef,
+        sent: &dyn Fn(&str) -> Option<FileVersion>,
         completed_at: UtcTimestamp,
     ) -> Option<Self> {
         let message = |message: &TimelineMessage| {
@@ -1109,7 +1110,7 @@ impl HostCore {
             let Some(message) = snapshot.sent_as(session, &user.id) else { continue };
             let sent = |url: &str| snapshot.sent_file(message, url);
             if let Some((epoch, model)) = held.sent.remove(message)
-                && let Some(turn) = FinishedTurn::of([user, assistant], (&model, &sent), completed_at)
+                && let Some(turn) = FinishedTurn::of([user, assistant], &model, &sent, completed_at)
             {
                 let (session, assistant) = (session.clone(), assistant.id.clone());
                 held.due.push(QueuedTurn { epoch, session, assistant, turn });

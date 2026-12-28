@@ -1056,6 +1056,8 @@ pub enum Command {
     AccountChanged(Option<AccountId>),
     /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that.
     AccountIs(Option<AccountId>),
+    /// The sign-in is there and could not be read, so it is not known who that is.
+    AccountUnread,
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,

@@ -47,8 +47,8 @@ use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use entrypoints::*;
 use feature_conversation::FeatureAction as ConversationAction;
 use feature_conversation::{
-    COMPOSER, CUT_OFF, HELD, OUT_OF_REACH, QUEUE, READ_AGAIN, RECONCILING, REJECTED, RESTART_ENGINE, SEND, STOP,
-    elicitation_page,
+    COMPOSER, CUT_OFF, HELD, HELD_SIGN_IN, OUT_OF_REACH, QUEUE, READ_AGAIN, RECONCILING, REJECTED, RESTART_ENGINE,
+    SEND, STOP, elicitation_page,
 };
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::poll_until;
@@ -1406,6 +1406,73 @@ fn what_waited_as_the_application_ended_goes_on_for_the_account_that_sent_it_alo
         assert!(last("DELETE") < last("/prompt"), "{name}: {served:?}");
         assert_eq!([LEFT, "mine"].map(|text| world.engine.prompts_of(text)), [1, 1], "{name}");
         assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        world.nothing_left_this_computer();
+    }
+}
+
+/// `and the plan?` waits in the queue of the engine as the application ends, and in the next run nobody can read who is
+/// signed in. That is not nobody: the message waits there still, no engine is asked for it, and the page says why and
+/// has the way to sign in. As soon as the sign-in can be read it goes on by itself. Where the key store kept it to
+/// itself the user signs in: the message goes on for its own account, and for another one it is back in the input.
+#[test]
+fn what_waited_as_the_application_ended_waits_on_while_nobody_can_read_who_is_signed_in() {
+    const LEFT: &str = "and the plan?";
+    for (name, next) in [("unread-late", None), ("unread-own", Some("acct_a")), ("unread-other", Some("acct_b"))] {
+        let mut talk = Talk::begun(name);
+        fill(&mut talk.rt, COMPOSER, LEFT);
+        key(&mut talk.rt, Key::Enter, Mods::NONE);
+        until(&mut talk.rt, "the queue", |rt| {
+            waiting(rt) == [LEFT]
+                && talk.world.engine.prompts_of(LEFT) == 1
+                && host_of(rt).pending_background_jobs() == 0
+        });
+        let Talk { world, host, rt, session } = talk;
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        let served = world.engine.state().served.len();
+        let stored = world.root.compose().layout.path(LayoutKey::Auth).to_path_buf();
+        let aside = stored.with_extension("aside");
+        match next {
+            // Something else stands in its place for a while.
+            None => {
+                std::fs::rename(&stored, &aside).unwrap();
+                std::fs::create_dir(&stored).unwrap();
+            }
+            Some(_) => world.keys.locked.store(true, Ordering::SeqCst),
+        }
+
+        let host = world.start();
+        let mut rt = window(&host);
+        host.open_chat_session(id_of(&rt), Some(SessionId::new(session.as_str()).unwrap())).unwrap();
+        goes_on_for(&world, &mut rt, 60);
+        // In the chat until an engine says that it has it, and then above the input.
+        let page = |rt: &Runtime<WindowShell>| (shows(rt, LEFT) || waiting(rt) == [LEFT], value(rt, COMPOSER));
+        let is_told = |rt: &Runtime<WindowShell>| says(rt, HELD) == Some(said(rt, Message::ModelsPurseUnread).as_str());
+        assert_eq!(page(&rt), (true, String::new()), "{name}: {:?}", drawn(&rt));
+        assert!(is_told(&rt) && element(&rt, HELD_SIGN_IN).is_some(), "{name}: {:?}", drawn(&rt));
+        let is_there = |world: &World| world.engine.state().chats[&session].inbox.len();
+        assert_eq!(is_there(&world), 1, "{name}");
+
+        match next {
+            None => {
+                std::fs::remove_dir(&stored).unwrap();
+                std::fs::rename(&aside, &stored).unwrap();
+            }
+            Some(next) => {
+                world.keys.locked.store(false, Ordering::SeqCst);
+                sign_in(&world, &mut rt, HELD_SIGN_IN, next);
+            }
+        }
+        goes_on_for(&world, &mut rt, 60);
+        let is_theirs = next != Some("acct_b");
+        let expected = if is_theirs { (vec![LEFT.to_owned()], String::new()) } else { (vec![], LEFT.to_owned()) };
+        assert_eq!((waiting(&rt), value(&rt, COMPOSER)), expected, "{name}: {:?}", drawn(&rt));
+        assert!(!is_told(&rt) && element(&rt, HELD_SIGN_IN).is_none(), "{name}: {:?}", drawn(&rt));
+        assert_eq!((is_there(&world), world.engine.prompts_of(LEFT)), (usize::from(is_theirs), 1), "{name}");
+        let served = world.engine.state().served.split_off(served);
+        assert_eq!(served.iter().any(|line| line.contains("DELETE")), !is_theirs, "{name}: {served:?}");
         host.shutdown(PATIENCE);
         drop((rt, host));
         world.nothing_left_this_computer();

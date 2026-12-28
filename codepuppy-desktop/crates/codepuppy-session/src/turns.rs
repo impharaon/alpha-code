@@ -19,6 +19,9 @@ pub enum SendWaits {
     Before,
     /// The next message or press of the user in its chat. Nobody does anything for it until then.
     User,
+    /// That the sign-in is read, or the user signs in: an earlier run sent it, or one before it. It goes on by itself
+    /// then, if it is of that account.
+    Account,
 }
 
 /// One such press, or another one that was made behind it in its chat, until the engine answered it.
@@ -62,7 +65,11 @@ impl Snapshot {
 
     /// What the first message that waits here in the chat of `key` waits for. `None` when none waits.
     pub fn waits_in(&self, key: &DraftKey, has_way: bool) -> Option<SendWaits> {
-        let rec = self.outgoing.values().find(|rec| rec.place.is_here() && rec.belongs_to_chat(key))?;
+        let mut of_chat = self.outgoing.values().filter(|rec| rec.belongs_to_chat(key));
+        if of_chat.clone().any(OutgoingRecord::waits_for_account) {
+            return Some(SendWaits::Account);
+        }
+        let rec = of_chat.find(|rec| rec.place.is_here())?;
         Some(match rec.waits_for_user() {
             true => SendWaits::User,
             false if self.has_to_follow(rec, has_way) => SendWaits::Before,
@@ -106,7 +113,10 @@ impl SessionService {
         // What another account left in a chat goes on with whatever begins there.
         let is_held = |asked: &TurnAsked| {
             let chat = asked.control.place_in().filter(|_| asked.control.goes_on_in().is_some());
+            let is_of_unread =
+                |rec: &OutgoingRecord| rec.keeps_its_chat() && rec.submission.session_id.as_ref() == chat;
             chat.is_some_and(|chat| engines.left.contains_key(chat))
+                || chat.is_some() && outgoing.values().any(is_of_unread)
         };
         let mut chats = BTreeSet::new();
         let next = turns.iter_mut().find(|asked| {

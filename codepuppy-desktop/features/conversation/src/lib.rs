@@ -108,6 +108,8 @@ const CHOOSE_FILES_COMMAND: &str = "conversation.attachment.choose";
 pub const OFFERS: &str = "conversation/offers";
 /// Says that the message waits, for the engine or for a command, and goes out by itself.
 pub const HELD: &str = "conversation/held";
+/// Signs in, for the last message waits for that.
+pub const HELD_SIGN_IN: &str = "conversation/held-sign-in";
 /// Says that it is not known whether the last message arrived.
 pub const RECONCILING: &str = "conversation/reconciling";
 /// Says that the engine did not take the last message.
@@ -198,6 +200,9 @@ pub enum SubmissionState {
     /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
     /// that is held.
     Follows,
+    /// The message waits for the sign-in, which could not be read, and goes out by itself once that is. It is taken back
+    /// and followed like one that is held.
+    AwaitsAccount,
     /// The message waits for the user, and nothing goes on with it by itself: it goes out with the next one. It is taken
     /// back while there is nothing else to send.
     Rests,
@@ -888,7 +893,7 @@ impl ViewProps {
 
     /// Whether a message waits to be sent, and goes out by itself.
     const fn waits(&self) -> bool {
-        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
+        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows | SubmissionState::AwaitsAccount)
     }
 
     const fn running(&self) -> bool {
@@ -1355,6 +1360,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             Command::ConversationStop => props.can_stop().then_some(FeatureAction::Stop),
             Command::ConversationReconcile => {
                 (props.submission == SubmissionState::Reconciling).then_some(FeatureAction::ReconcileNow)
+            }
+            Command::AccountSignIn => {
+                (props.submission == SubmissionState::AwaitsAccount).then_some(FeatureAction::Page(PageAction::SignIn))
             }
             Command::ApprovalAllowOnce => {
                 props.approval.as_ref().map(|_| FeatureAction::AnswerApproval(ApprovalAnswer::AllowOnce))

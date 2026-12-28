@@ -54,6 +54,8 @@ pub enum SendNotice {
     Held,
     /// It waits for the end of a command.
     Follows,
+    /// It waits for the sign-in, which could not be read.
+    AwaitsAccount,
     /// The send was stopped before the transport: the models domain has no executable target.
     Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
@@ -157,6 +159,9 @@ fn notice_node(notice: SendNotice, misses_key: bool) -> Node {
     match notice {
         SendNotice::Held => Node::Notice { key: "models/send-held", message: Message::ConversationHeld.key() },
         SendNotice::Follows => Node::Notice { key: "models/send-held", message: Message::ConversationFollows.key() },
+        SendNotice::AwaitsAccount => {
+            Node::Notice { key: "models/send-held", message: Message::ModelsPurseUnread.key() }
+        }
         SendNotice::Blocked(reason) => {
             Node::Alert { key: "models/send-blocked", message: Message::send_block(reason, misses_key).key() }
         }

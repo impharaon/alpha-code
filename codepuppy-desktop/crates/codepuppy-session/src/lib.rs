@@ -847,6 +847,16 @@ impl Snapshot {
         })
     }
 
+    /// Whether `call` of `session` was carried out, which it only is once the user allowed what it asked for.
+    pub fn has_run_as_allowed(&self, session: &SessionId, call: &PartId) -> bool {
+        let messages = self.timeline(session).map(SessionTimeline::messages).unwrap_or_default();
+        let mut parts = messages.iter().rev().flat_map(|message| &message.parts);
+        parts.find(|part| part.id == *call).is_some_and(|part| match &part.content {
+            timeline::PartContent::ToolCall(call) => call.display.has_run_as_allowed(),
+            _ => false,
+        })
+    }
+
     /// Where `viewport` is scrolled; a window that never scrolled follows the tail.
     pub fn scroll_anchor(&self, viewport: &ViewportKey) -> ScrollAnchor {
         self.viewports.get(viewport).cloned().unwrap_or_default()

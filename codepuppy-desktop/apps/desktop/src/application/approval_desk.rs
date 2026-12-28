@@ -355,6 +355,11 @@ impl ApprovalDesk {
         self.drop_ended();
     }
 
+    /// Notes which calls were carried out that waited for an answer nobody confirmed. Whether that is news of any.
+    pub fn carried_out(&mut self, has_run: impl Fn(&SessionId, &PartId) -> bool) -> bool {
+        self.service.carried_out(has_run)
+    }
+
     /// Whether anybody waits for the answer to `pending`. If its deadline passed, its client left or its engine is gone,
     /// nothing may be remembered for it: the card goes, and the policy stays as it is. The card of a connection stays
     /// while something is still to be taken back.
@@ -392,22 +397,13 @@ impl ApprovalDesk {
 
     /// Records where the pending `request` came from.
     pub fn bind_origin(&mut self, request: &ApprovalRequestId, origin: Option<ApprovalOrigin>) {
-        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
-            pending.origin = origin;
-        }
+        self.note(request, |pending| pending.origin = origin);
     }
 
     /// Notes on the pending `request` what else is known of it.
     pub fn note(&mut self, request: &ApprovalRequestId, note: impl FnOnce(&mut PendingApproval)) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             note(pending);
-        }
-    }
-
-    /// Records what the pending `request` itself carries for "always allow" (`save` and `metadata.policy`).
-    pub fn bind_remember(&mut self, request: &ApprovalRequestId, remember: Option<RememberBasis>) {
-        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
-            pending.remember = remember;
         }
     }
 
@@ -529,6 +525,7 @@ impl ApprovalDesk {
             // The engine was not told, so nothing may act on it.
             self.computer_use.revoke(lease);
         }
+        self.service.is_asked_by(&pending.request, &pending.session, pending.call.as_ref());
         self.drop_ended();
         if result.is_err() {
             // Whoever asked may have gone meanwhile, and then nobody is left to answer again.
@@ -1952,20 +1949,15 @@ mod tests {
             let request = ApprovalRequestId::new(id).unwrap();
             desk.ask(request.clone(), session("ses_a"), facts, canonical.to_owned(), host_fence(), &clock).unwrap();
             desk.bind_origin(&request, Some(origin.clone()));
-            desk.bind_remember(
-                &request,
-                Some(RememberBasis {
-                    action: canonical.to_owned(),
-                    save: Vec::new(),
-                    policy: Some(PolicyBasis {
-                        by_policy,
-                        canonical: Some(canonical.to_owned()),
-                        binding_digest: dig.map(str::to_owned),
-                        directory: Some(String::from("/work/repo")),
-                    }),
-                    access: None,
-                }),
-            );
+            let policy = PolicyBasis {
+                by_policy,
+                canonical: Some(canonical.to_owned()),
+                binding_digest: dig.map(str::to_owned),
+                directory: Some(String::from("/work/repo")),
+            };
+            let (action, save) = (canonical.to_owned(), Vec::new());
+            let remember = RememberBasis { action, save, policy: Some(policy), access: None };
+            desk.note(&request, |card| card.remember = Some(remember));
             desk.pending().last().unwrap().presented()
         };
         let always = || ApprovalChoice::Always { project: origin.project.clone(), workspace_key: "wsp_1".to_owned() };

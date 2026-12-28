@@ -669,15 +669,16 @@ impl HostCore {
     }
 
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
-    /// of those that no longer wait, asks for no answer again whose card is gone, and answers what the user allowed for
-    /// longer already.
-    fn follow_desk(&mut self) {
+    /// of those that no longer wait, passes on which calls were carried out, asks for no answer again whose card is gone,
+    /// and answers what the user allowed for longer already.
+    pub(super) fn follow_desk(&mut self) {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let (view, answered) = {
             let Some(mut desk) = self.desk_at_once() else { return };
-            let changed = desk.follow_held(&shown, &fence, clock.as_ref());
+            let changed = desk.follow_held(&shown, &fence, clock.as_ref())
+                | desk.carried_out(|session, call| self.conversation.snapshot().has_run_as_allowed(session, call));
             let is_new = |(target, _): &(PresentedApproval, _)| !self.approvals.answered.contains(&target.request);
             let view = changed.then(|| ApprovalsView::of(&desk));
             (view, desk.answered_before(clock.as_ref()).find(is_new))
@@ -1730,6 +1731,117 @@ pub(super) mod tests {
         assert_eq!(*replies.0.lock().unwrap(), ["apr_1"]);
         assert_eq!(listed(&host, page), ["cargo test"]);
         assert_eq!((host.job_error(page), host.job_error(chat)), (None, None));
+    }
+
+    /// The engine says nothing to an answer for good, then that nobody waits for it, and ends without another word. A call
+    /// that was carried out had been let through, so its rule stays, also in the next run. Of one that failed nobody knows,
+    /// nor of a script, which goes on when something it asks for is refused.
+    #[test]
+    fn a_rule_stays_when_its_call_was_carried_out_although_nobody_confirmed_the_answer() {
+        use codepuppy_contracts::entities::{MessageId, RiskClassification, ToolAuthority, ToolLocation};
+        use codepuppy_session::timeline::{EventSeq, LiveEvent, MessageRole, PartPayload, TimelineEvent};
+        use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
+
+        struct Silent;
+        impl ApprovalReplyPort for Silent {
+            fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+                let correlation_id = request.as_str().to_owned();
+                Err(MutationFailure::Ambiguous {
+                    correlation_id,
+                    cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+                })
+            }
+
+            fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+                panic!("{} was refused", request.as_str());
+            }
+        }
+
+        for is_next_run in [false, true] {
+            let folder = repository(&format!("unconfirmed-{is_next_run}"));
+            let layout = DataRootLayout {
+                channel: BuildChannel::Dev,
+                root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+            };
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let mut environment = HostEnvironment::system(|_| None);
+            environment.approvals = Some(Arc::new(Silent));
+            let config = crate::bootstrap::launch_config(Some(Path::new(folder.as_str()))).unwrap();
+            let host = composition.desktop_host(config, environment);
+            let window = host.open_window(Surface::Conversation).window();
+            let session = SessionId::new("ses_1").unwrap();
+            host.core.borrow_mut().windows.get_mut(&window).unwrap().chat.as_mut().unwrap().session =
+                Some(session.clone());
+            let (saved_in, policy) = {
+                let core = host.core.borrow();
+                (core.rule_partitions(window)().unwrap().of_project, core.approvals.policy.clone())
+            };
+            let allowed = || -> Vec<String> {
+                policy.rules().unwrap().grants_in(&saved_in).into_iter().map(|grant| grant.resource.clone()).collect()
+            };
+            let (message_id, mut seq) = (MessageId::new("msg_1").unwrap(), 0);
+            let mut says = |event| {
+                seq += 1;
+                let generation = host.core.borrow().server.generation();
+                host.session_live_event(session.clone(), LiveEvent { generation, seq: EventSeq::new(seq), event });
+            };
+            let (role, turn_id) = (MessageRole::Assistant, None);
+            says(TimelineEvent::ExecutionStarted { turn_id: None });
+            says(TimelineEvent::MessageStarted { message_id: message_id.clone(), role, turn_id });
+
+            let mut written = Vec::new();
+            let calls = [
+                ("cargo bench", "builtin:shell", ToolCallStatus::Error),
+                ("cargo doc", "builtin:execute", ToolCallStatus::Completed),
+                ("cargo test", "builtin:shell", ToolCallStatus::Completed),
+            ];
+            for (command, tool, status) in calls {
+                written.push(command.to_owned());
+                let (request, call) = (ApprovalRequestId::new(command).unwrap(), PartId::new(command).unwrap());
+                ask(&host, &session, command);
+                host.core.borrow().approvals.lock().note(&request, |pending| pending.call = Some(call.clone()));
+                let unconfirmed = ApprovalError::from(codepuppy_permissions::DomainError::ReplyUnconfirmed);
+                assert_eq!(host.answer_approval(window, ApprovalAnswer::AllowAlways), Err(unconfirmed.into()));
+                assert_eq!((host.pending_approvals().len(), allowed()), (1, written.clone()), "it can be sent again");
+                let over = move |desk: &mut ApprovalDesk| {
+                    desk.settled_by_engine(&request, None);
+                    Ok(())
+                };
+                host.core.borrow_mut().submit_desk_work(Box::new(over)).unwrap();
+                host.flush_background();
+                assert_eq!((host.pending_approvals(), allowed()), (vec![], written.clone()), "nobody knows yet");
+                says(TimelineEvent::PartUpserted {
+                    message_id: message_id.clone(),
+                    part_id: call,
+                    part: PartPayload::ToolCall(ReportedToolCall {
+                        canonical_id: CanonicalToolId::new(tool).unwrap(),
+                        origin: ToolOrigin::Builtin,
+                        claimed_authority: ToolAuthority::NotAsserted,
+                        location: ToolLocation::Local,
+                        risk: RiskClassification::Mid,
+                        status,
+                        title: String::from("shell"),
+                        summary: command.to_owned(),
+                        facts: CallFacts::default(),
+                    }),
+                });
+                host.poll_background();
+                host.flush_background();
+                assert_eq!(allowed(), written, "{command}: the engine may still say it");
+            }
+            if is_next_run {
+                // It has only what the disk says.
+                drop(host);
+                let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+                let next = crate::desktop_host(&composition, Some(Path::new(folder.as_str()))).unwrap();
+                next.flush_background();
+            } else {
+                let next = EngineGeneration::new(host.core.borrow().server.generation().get() + 1);
+                host.core.borrow_mut().advance_engine_generation(next);
+                host.flush_background();
+            }
+            assert_eq!(allowed(), ["cargo test"], "in the next run: {is_next_run}");
+        }
     }
 
     /// The names a rule was granted under stay with it. What the disk says of the project as the rule is

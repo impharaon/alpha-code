@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ProjectId};
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PartId, ProjectId, SessionId};
 use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest, UtcTimestamp};
 
@@ -580,6 +580,53 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
     }
 }
 
+/// The engine takes the answer or does not, and nobody hears it. What it says in the end counts, also after its call was
+/// carried out. When it is gone without a word a call that was carried out says that it took it, here and in the next run,
+/// which knows only what the disk has. A refusal is on the disk even where the rule cannot be taken back yet.
+#[test]
+fn a_call_that_was_carried_out_speaks_for_an_engine_that_is_gone_without_a_word() {
+    let (session, call) = (SessionId::new("ses_1").unwrap(), PartId::new("tool:call_1").unwrap());
+    for has_run in [false, true] {
+        for word in [None, Some(true), Some(false)] {
+            for (is_next_run, is_stuck) in [(false, false), (true, false), (true, true)] {
+                let (ports, clock) = (Recorder::with(Fault::ReplyAmbiguous), clock());
+                let mut service = shown(&ports, &clock);
+                assert_eq!(
+                    decide(&mut service, &ports, &clock, project(), "dec_1"),
+                    Err(DomainError::ReplyUnconfirmed)
+                );
+                service.is_asked_by(&request("per_1"), &session, Some(&call));
+                service.withdraw(&request("per_1"), None);
+                let told = service.carried_out(|from, asked| has_run && (from, asked) == (&session, &call));
+                assert_eq!(told, has_run);
+                assert!(!service.carried_out(|_, _| has_run), "it is known");
+                assert!(!service.settle_ended(&ports, &NoFolders), "that engine may still say it");
+                let is_on_disk = ports.journal.lock().unwrap()[&request("per_1")].is_carried_out;
+                assert_eq!((is_on_disk, ports.remembers(&project())), (has_run, true));
+
+                if is_stuck {
+                    ports.becomes(Fault::PersistAmbiguousAndStuck);
+                }
+                if word.is_some() {
+                    service.withdraw(&request("per_1"), word);
+                    service.settle_ended(&ports, &NoFolders);
+                }
+                ports.heal();
+                if is_next_run {
+                    service = PermissionsService::resume(fence(1), &ports);
+                } else {
+                    service.handle(Command::FenceAdvanced(fence(2)), &ports, &clock).unwrap();
+                }
+                service.settle_ended(&ports, &NoFolders);
+                let case = format!("ran: {has_run}, said: {word:?}, next run: {is_next_run}, stuck: {is_stuck}");
+                let left = (ports.remembers(&project()), ports.journal.lock().unwrap().len());
+                assert_eq!(left, (word.unwrap_or(has_run), 0), "{case}");
+                assert_eq!(service.snapshot(), &Snapshot::default(), "{case}");
+            }
+        }
+    }
+}
+
 /// The deadline passed after a rule was saved and could not be taken back: the card goes once it is.
 #[test]
 fn a_card_whose_rule_still_stands_goes_only_when_that_is_taken_back() {
@@ -615,7 +662,7 @@ fn only_the_same_answer_repeats_an_unsettled_decision_and_no_other_is_taken_unti
         let ports = Recorder::default();
         let earlier =
             Decision { id: decision("dec_0"), allows: made.clone(), fingerprint: fingerprint(1), fence: fence(1) };
-        let left = UnconfirmedDecision { decision: earlier, written: PolicyWriteDelta::default() };
+        let left = UnconfirmedDecision::new(earlier, PolicyWriteDelta::default());
         *ports.journal.lock().unwrap() = [(request("per_1"), left)].into();
         let mut service = PermissionsService::resume(fence(1), &ports);
         let asked = Command::Asked {

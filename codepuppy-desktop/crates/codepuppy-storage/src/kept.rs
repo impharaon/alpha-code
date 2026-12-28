@@ -42,6 +42,11 @@ impl WholeDocument {
         Self { path, hardening }
     }
 
+    /// The records of the file commits that did not end, beside the other documents of the state.
+    pub(crate) fn file_commits(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self::new(layout.path(LayoutKey::State).join("file-commits.json"), hardening)
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -79,6 +84,16 @@ impl WholeDocument {
         DocumentFile::new(&place_of(&self.path, next), Arc::clone(&self.hardening)).commit(bytes)?;
         // Until these are gone the document is not written: what they still have would come back.
         self.remove(|place| place != next && !unread.has(place))
+    }
+
+    /// Removes what was read of the document. What is `unread` stays.
+    pub(crate) fn remove_read(&self, unread: Unread) -> Result<(), MutationFailure<StorageFailure>> {
+        self.remove(|place| !unread.has(place))
+    }
+
+    /// Whether something lies in one of its places.
+    pub(crate) fn is_there(&self) -> bool {
+        places_of(&self.path).any(|place| place.exists())
     }
 
     /// Removes the document, what could not be read of it too.

@@ -3,18 +3,20 @@
 //!
 //! All decision rules live in `codepuppy_workspace::commit`. Pending commit records live ONLY in
 //! `<data root>/state/file-commits.json` (never in the user's folder) and are made durable before
-//! any temporary file is created in the project directory.
+//! any temporary file is created in the project directory. Records that cannot be read are not none: they stay,
+//! what is recorded meanwhile lies beside them, and they are followed once they can be read.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken, Sha256Hasher};
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+use codepuppy_contracts::storage::{StorageFailure, Unread};
 use codepuppy_workspace::{
     COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_WINBAK_PREFIX, Closes, CommitJournal, CommitKind, CommitOps,
     CommitOutcome, CommitRecord, CommitSlot, CommitSource, ExchangeResult, ExpectedTarget, FileCommitRequest,
@@ -23,10 +25,9 @@ use codepuppy_workspace::{
     commit_target, is_protected_path, recover_commit,
 };
 
-use crate::io::{WriteHardening, classify, read_raw, write_durable};
+use crate::io::{WriteHardening, classify};
+use crate::kept::{Found, WholeDocument};
 
-/// Durable journal of in-flight workspace file commits, stored beside `unsaved-files.json` in `state/`.
-const FILE_COMMITS_FILE: &str = "file-commits.json";
 const MAX_SYMLINK_HOPS: usize = 40;
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// Above 64 MiB Git uses a metadata stamp until [`commit_target`] explicitly requests a streaming digest.
@@ -36,11 +37,19 @@ const UNCERTAIN_EXCHANGE_MARKER: &str = "file-commit-uncertain";
 /// Gives the second file the permissions of the first, and refuses when nobody may write that one.
 pub type KeepPermissions = fn(&Path, &Path) -> io::Result<()>;
 
-#[derive(Default)]
 struct RecordBook {
+    /// Counted on from the time of the start, so that no record that cannot be read now has the name of a later one.
     next_id: u64,
     in_flight: HashSet<String>,
     active_targets: HashSet<(CanonicalDirectory, String)>,
+}
+
+impl Default for RecordBook {
+    fn default() -> Self {
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let next_id = u64::try_from(started).unwrap_or_default();
+        Self { next_id, in_flight: HashSet::new(), active_targets: HashSet::new() }
+    }
 }
 
 type SharedRecordBook = (Arc<Mutex<RecordBook>>, Arc<Condvar>);
@@ -57,7 +66,7 @@ fn shared_record_book(record_file: &Path) -> SharedRecordBook {
 /// Sole executor for [`commit_target`] and [`recover_commit`]. Clones share the single data-root journal lock.
 #[derive(Clone)]
 pub struct WorkspaceFileStore {
-    record_file: PathBuf,
+    journal: WholeDocument,
     book: Arc<Mutex<RecordBook>>,
     book_ready: Arc<Condvar>,
     hardening: Arc<dyn WriteHardening>,
@@ -66,7 +75,7 @@ pub struct WorkspaceFileStore {
 
 impl std::fmt::Debug for WorkspaceFileStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkspaceFileStore").field("record_file", &self.record_file).finish_non_exhaustive()
+        f.debug_struct("WorkspaceFileStore").field("record_file", &self.record_file()).finish_non_exhaustive()
     }
 }
 
@@ -111,7 +120,7 @@ impl WorkspaceFileStore {
         hardening: Arc<dyn WriteHardening>,
         keep_permissions: KeepPermissions,
     ) -> Self {
-        Self::in_record_file(layout.path(LayoutKey::State).join(FILE_COMMITS_FILE), hardening, keep_permissions)
+        Self::over(WholeDocument::file_commits(layout, Arc::clone(&hardening)), hardening, keep_permissions)
     }
 
     /// Explicit record-file constructor for isolated tests and integration harnesses.
@@ -120,8 +129,13 @@ impl WorkspaceFileStore {
         hardening: Arc<dyn WriteHardening>,
         keep_permissions: KeepPermissions,
     ) -> Self {
-        let (book, book_ready) = shared_record_book(&record_file);
-        Self { record_file, book, book_ready, hardening, keep_permissions }
+        Self::over(WholeDocument::new(record_file, Arc::clone(&hardening)), hardening, keep_permissions)
+    }
+
+    /// The store whose commits `journal` records.
+    fn over(journal: WholeDocument, hardening: Arc<dyn WriteHardening>, keep_permissions: KeepPermissions) -> Self {
+        let (book, book_ready) = shared_record_book(journal.path());
+        Self { journal, book, book_ready, hardening, keep_permissions }
     }
 
     fn acquire_target(
@@ -156,35 +170,33 @@ impl WorkspaceFileStore {
     }
 
     pub fn record_file(&self) -> &Path {
-        &self.record_file
+        self.journal.path()
     }
 
-    fn read_journal(&self) -> Vec<CommitRecord> {
-        match read_raw(&self.record_file) {
-            Ok(RawReadOutcome::Bytes(bytes)) => CommitJournal::decode(&bytes).map_or_else(Vec::new, |j| j.records),
-            _ => Vec::new(),
-        }
+    /// Whether a commit was recorded that did not end, as far as anyone can tell.
+    pub(crate) fn has_records(&self) -> bool {
+        self.journal.is_there()
     }
 
-    fn persist_journal(&self, records: Vec<CommitRecord>) -> Result<(), FileFailure> {
-        if records.is_empty() {
-            match fs::remove_file(&self.record_file) {
-                Ok(()) => {
-                    if let Some(parent) = self.record_file.parent() {
-                        let _ = self.hardening.sync_directory(parent);
-                    }
-                    return Ok(());
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(FileFailure::from(classify(&err))),
-            }
-        }
-        let encoded = CommitJournal::new(records).encode();
-        write_durable(&self.record_file, &encoded, Confidentiality::OwnerOnly, self.hardening.as_ref()).map_err(|err| {
-            match err {
-                MutationFailure::Definite { error } => FileFailure::from(error),
-                MutationFailure::Ambiguous { .. } => FileFailure::Device,
-            }
+    /// The records that can be read, each once, and what cannot be.
+    fn read_journal(&self) -> Found<CommitRecord> {
+        let open = |bytes: &[u8]| CommitJournal::decode(bytes).ok_or(StorageFailure::Unreadable);
+        let Found { documents, unread, closed } = self.journal.look(Unread::ALL, open);
+        let mut known = HashSet::new();
+        let records = documents.into_iter().flat_map(|journal| journal.records);
+        Found { documents: records.filter(|record| known.insert(record.id.clone())).collect(), unread, closed }
+    }
+
+    /// Makes `records` all there are beside what is `unread`.
+    fn persist_journal(&self, records: Vec<CommitRecord>, unread: Unread) -> Result<(), FileFailure> {
+        let written = if records.is_empty() {
+            self.journal.remove_read(unread)
+        } else {
+            self.journal.commit(unread, &CommitJournal::new(records).encode())
+        };
+        written.map_err(|failure| match failure {
+            MutationFailure::Definite { error } => FileFailure::from(error),
+            MutationFailure::Ambiguous { .. } => FileFailure::Device,
         })
     }
 
@@ -203,7 +215,7 @@ impl WorkspaceFileStore {
         files: &dyn FolderFilesPort,
     ) -> Result<CommitRecord, FileFailure> {
         let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut records = self.read_journal();
+        let Found { documents: mut records, unread, .. } = self.read_journal();
         let existing_ids: HashSet<String> = records.iter().map(|r| r.id.clone()).collect();
         let mut chosen = None;
         for _ in 0..64 {
@@ -237,7 +249,7 @@ impl WorkspaceFileStore {
             was_mountpoint: is_mountpoint(Path::new(root.as_str()), files) == Some(true),
         };
         records.push(record.clone());
-        self.persist_journal(records)?;
+        self.persist_journal(records, unread)?;
         book.in_flight.insert(id.clone());
         guard.record_id = Some(id);
         Ok(record)
@@ -245,21 +257,21 @@ impl WorkspaceFileStore {
 
     fn set_record_desired(&self, id: &str, desired: RevisionToken) -> Result<(), FileFailure> {
         let _book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut records = self.read_journal();
+        let Found { documents: mut records, unread, closed } = self.read_journal();
         if let Some(rec) = records.iter_mut().find(|r| r.id == id) {
             rec.desired = Some(desired);
-            self.persist_journal(records)?;
+            return self.persist_journal(records, unread);
         }
-        Ok(())
+        closed.map_or(Ok(()), |failure| Err(FileFailure::from(failure)))
     }
 
     fn remove_record(&self, id: &str) {
         let _book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut records = self.read_journal();
+        let Found { documents: mut records, unread, .. } = self.read_journal();
         let before = records.len();
         records.retain(|r| r.id != id);
         if records.len() != before {
-            let _ = self.persist_journal(records);
+            let _ = self.persist_journal(records, unread);
         }
     }
 
@@ -289,6 +301,7 @@ impl WorkspaceFileStore {
 
         let pending_for_file: Vec<CommitRecord> = self
             .read_journal()
+            .documents
             .into_iter()
             .filter(|rec| rec.root == *request.root && (rec.path == request.place || rec.path == resolved_rel))
             .collect();
@@ -455,15 +468,16 @@ impl WorkspaceFileStore {
         closes: Closes<'_>,
         wait: bool,
     ) -> Vec<RecoveryVerdict> {
-        let candidates: Vec<CommitRecord> =
-            self.read_journal().into_iter().filter(|rec| only_root.is_none_or(|root| rec.root == *root)).collect();
-        let mut verdicts = Vec::new();
+        let Found { documents: mut candidates, closed, .. } = self.read_journal();
+        candidates.retain(|rec| only_root.is_none_or(|root| rec.root == *root));
+        // What they say of a file is not known, so nothing is certain of any.
+        let mut verdicts: Vec<_> = closed.map(|_| RecoveryVerdict::LeftUncertain).into_iter().collect();
         for record in candidates {
             let Some(_guard) = self.acquire_target(&record.root, &record.path, Some(record.id.clone()), wait) else {
                 continue;
             };
             // Another thread we waited on may have already completed and removed this record.
-            if !self.read_journal().iter().any(|r| r.id == record.id) {
+            if !self.read_journal().documents.iter().any(|r| r.id == record.id) {
                 continue;
             }
             match self.recover_one(&record, files, closes) {
@@ -864,7 +878,7 @@ mod tests {
     use codepuppy_workspace::UnprovenWindow;
 
     use super::*;
-    use crate::test_support::{Counting, root};
+    use crate::test_support::{Counting, out_of_reach, root};
 
     fn open_all(_: &CanonicalDirectory) -> bool {
         false
@@ -1348,7 +1362,7 @@ mod tests {
                 was_mountpoint: true,
             };
             let clean = store_in(&layout2, Arc::new(Counting::default()), |_, _| Ok(()));
-            clean.persist_journal(vec![record]).unwrap();
+            clean.persist_journal(vec![record], Unread::default()).unwrap();
             assert_eq!(clean.recover_pending(&NoPlatformFacts, &open_all), vec![RecoveryVerdict::ConflictRecovered]);
             assert_eq!(fs::read_to_string(exfat.mount.join("a.txt")).unwrap(), "theirs-full");
             let own_left: Vec<_> = fs::read_dir(&exfat.mount)
@@ -1425,7 +1439,7 @@ mod tests {
                 was_mountpoint: false,
             },
         ];
-        store.persist_journal(forged_records).unwrap();
+        store.persist_journal(forged_records, Unread::default()).unwrap();
         assert!(store.recover_pending(&NoPlatformFacts, &open_all).is_empty());
 
         let touched_outside =
@@ -1502,7 +1516,7 @@ mod tests {
             was_mountpoint: false,
         };
         let store = store_in(&layout, Arc::new(Counting::default()), |_, _| Ok(()));
-        store.persist_journal(vec![ex_record]).unwrap();
+        store.persist_journal(vec![ex_record], Unread::default()).unwrap();
 
         exfat.detach();
         let next_start = store_in(&layout, Arc::new(Counting::default()), |_, _| Ok(()));
@@ -1564,17 +1578,20 @@ mod tests {
         fs::write(mount_real.join(".codepuppy-stage-d1b"), "mine-root").unwrap();
         fs::write(mount_real.join(".codepuppy-aside-d1b"), "original-at-mount").unwrap();
         next_start
-            .persist_journal(vec![CommitRecord {
-                id: String::from("d1b"),
-                root: mount_root.clone(),
-                path: String::from("root.txt"),
-                kind: CommitKind::Save,
-                staged_name: String::from(".codepuppy-stage-d1b"),
-                aside_name: String::from(".codepuppy-aside-d1b"),
-                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-at-mount"), None),
-                desired: Some(RevisionToken::of_bytes(b"mine-root")),
-                was_mountpoint: true,
-            }])
+            .persist_journal(
+                vec![CommitRecord {
+                    id: String::from("d1b"),
+                    root: mount_root.clone(),
+                    path: String::from("root.txt"),
+                    kind: CommitKind::Save,
+                    staged_name: String::from(".codepuppy-stage-d1b"),
+                    aside_name: String::from(".codepuppy-aside-d1b"),
+                    expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-at-mount"), None),
+                    desired: Some(RevisionToken::of_bytes(b"mine-root")),
+                    was_mountpoint: true,
+                }],
+                Unread::default(),
+            )
             .unwrap();
         exfat.detach();
         mount_facts.attached.store(false, Ordering::SeqCst);
@@ -1609,7 +1626,7 @@ mod tests {
             desired: Some(RevisionToken::of_bytes(b"mine2")),
             was_mountpoint: false,
         };
-        next_start.persist_journal(vec![ren_record]).unwrap();
+        next_start.persist_journal(vec![ren_record], Unread::default()).unwrap();
         fs::rename(&renamed_real, &away).unwrap();
         let _ = next_start.recover_pending(&NoPlatformFacts, &open_all);
         assert!(next_start.record_file().exists(), "record must stay while folder is renamed away");
@@ -1634,7 +1651,7 @@ mod tests {
             desired: Some(RevisionToken::of_bytes(b"new")),
             was_mountpoint: false,
         };
-        next_start.persist_journal(vec![dead_record]).unwrap();
+        next_start.persist_journal(vec![dead_record], Unread::default()).unwrap();
         let other = scratch.0.join("other-project");
         fs::create_dir_all(&other).unwrap();
         let other_root = CanonicalDirectory::new(fs::canonicalize(&other).unwrap().to_str().unwrap()).unwrap();
@@ -1663,17 +1680,20 @@ mod tests {
         let (_, layout_u, _) = root("workspace-files-unclear-data");
         let stuck_store = store_in(&layout_u, Arc::new(FailDirSync(unclear_real.clone())), |_, _| Ok(()));
         stuck_store
-            .persist_journal(vec![CommitRecord {
-                id: String::from("d4"),
-                root: unclear_root.clone(),
-                path: String::from("stuck.txt"),
-                kind: CommitKind::Save,
-                staged_name: String::from(".codepuppy-stage-d4"),
-                aside_name: String::from(".codepuppy-aside-d4"),
-                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"orig"), None),
-                desired: Some(RevisionToken::of_bytes(b"mine")),
-                was_mountpoint: false,
-            }])
+            .persist_journal(
+                vec![CommitRecord {
+                    id: String::from("d4"),
+                    root: unclear_root.clone(),
+                    path: String::from("stuck.txt"),
+                    kind: CommitKind::Save,
+                    staged_name: String::from(".codepuppy-stage-d4"),
+                    aside_name: String::from(".codepuppy-aside-d4"),
+                    expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"orig"), None),
+                    desired: Some(RevisionToken::of_bytes(b"mine")),
+                    was_mountpoint: false,
+                }],
+                Unread::default(),
+            )
             .unwrap();
         let mut req = FileCommitRequest {
             root: &unclear_root,
@@ -1732,17 +1752,20 @@ mod tests {
         });
         let wait_store = store_in(&layout_w, Arc::clone(&gate) as Arc<dyn WriteHardening>, |_, _| Ok(()));
         wait_store
-            .persist_journal(vec![CommitRecord {
-                id: String::from("d5"),
-                root: wait_root.clone(),
-                path: String::from("shared.txt"),
-                kind: CommitKind::Save,
-                staged_name: String::from(".codepuppy-stage-d5"),
-                aside_name: String::from(".codepuppy-aside-d5"),
-                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"recovered-orig"), None),
-                desired: Some(RevisionToken::of_bytes(b"old-mine")),
-                was_mountpoint: false,
-            }])
+            .persist_journal(
+                vec![CommitRecord {
+                    id: String::from("d5"),
+                    root: wait_root.clone(),
+                    path: String::from("shared.txt"),
+                    kind: CommitKind::Save,
+                    staged_name: String::from(".codepuppy-stage-d5"),
+                    aside_name: String::from(".codepuppy-aside-d5"),
+                    expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"recovered-orig"), None),
+                    desired: Some(RevisionToken::of_bytes(b"old-mine")),
+                    was_mountpoint: false,
+                }],
+                Unread::default(),
+            )
             .unwrap();
         let rec_store = wait_store.clone();
         let rec_root = wait_root.clone();
@@ -1906,5 +1929,93 @@ mod tests {
             assert_eq!(fs::read(&ce4).unwrap(), next);
             prev = next;
         }
+    }
+
+    /// The record of a save that was cut off is all that says where the file of the user is. While it cannot be read
+    /// other files are saved as ever, and once it can be it is followed.
+    #[test]
+    fn records_that_cannot_be_read_for_now_are_never_written_over_and_are_followed_later() {
+        let (scratch, layout, _) = root("workspace-files-closed-records");
+        let work = scratch.0.join("project");
+        fs::create_dir_all(&work).unwrap();
+        let folder = CanonicalDirectory::new(work.to_str().unwrap()).unwrap();
+        let file = work.join("a.txt");
+        fs::write(&file, "one").unwrap();
+        let hardening =
+            Arc::new(KilledAfterExchange { kill_once: std::sync::atomic::AtomicBool::new(true), write_theirs: true });
+        let store = store_in(&layout, hardening as Arc<dyn WriteHardening>, |_, _| Ok(()));
+        let cut_off = || store.replace(&folder, "a.txt", Some(b"one"), b"mine").unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(cut_off)).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine", "what they wrote meanwhile lies beside it");
+        let records = store.record_file().to_path_buf();
+        let was = fs::read(&records).unwrap();
+
+        let open = out_of_reach(&records);
+        let next_start = store_in(&layout, Arc::new(SwapHardening), |_, _| Ok(()));
+        assert_eq!(next_start.recover_pending(&NoPlatformFacts, &open_all), vec![RecoveryVerdict::LeftUncertain]);
+        for text in ["other", "other again"] {
+            let before = fs::read(work.join("b.txt")).ok();
+            next_start.replace(&folder, "b.txt", before.as_deref(), text.as_bytes()).unwrap();
+        }
+        open();
+        assert_eq!(fs::read(&records).unwrap(), was, "nobody wrote over what nobody could read");
+        let verdicts = next_start.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
+        assert_eq!(verdicts, vec![RecoveryVerdict::ConflictRecovered]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 2, "a.txt and b.txt");
+        assert_eq!(fs::read_dir(records.parent().unwrap()).unwrap().count(), 0, "no record is left");
+    }
+
+    /// Two saves are cut off, the second one while nobody can read the record of the first. Both are followed.
+    #[test]
+    fn a_save_that_is_cut_off_beside_closed_records_is_followed_with_them() {
+        let (scratch, layout, _) = root("workspace-files-two-records");
+        // Another process counts its saves from the start again.
+        let next_run = |hardening: Arc<dyn WriteHardening>| {
+            let records = scratch.0.join("state").join("file-commits.json");
+            RECORD_BOOKS.lock().unwrap().remove(&records);
+            store_in(&layout, hardening, |_, _| Ok(()))
+        };
+        let cut_off = |project: &str| {
+            let work = scratch.0.join(project);
+            fs::create_dir_all(&work).unwrap();
+            let folder = CanonicalDirectory::new(work.to_str().unwrap()).unwrap();
+            fs::write(work.join("a.txt"), "one").unwrap();
+            let hardening =
+                KilledAfterExchange { kill_once: std::sync::atomic::AtomicBool::new(true), write_theirs: true };
+            let store = next_run(Arc::new(hardening));
+            let save = || store.replace(&folder, "a.txt", Some(b"one"), b"mine").unwrap();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(save)).is_err());
+            store.record_file().to_path_buf()
+        };
+        let records = cut_off("one");
+        let open = out_of_reach(&records);
+        cut_off("other");
+        open();
+        let next_start = next_run(Arc::new(SwapHardening));
+        let followed = next_start.recover_pending(&NoPlatformFacts, &open_all);
+        assert_eq!(followed, vec![RecoveryVerdict::ConflictRecovered; 2]);
+        for project in ["one", "other"].map(|project| scratch.0.join(project)) {
+            assert_eq!(fs::read_to_string(project.join("a.txt")).unwrap(), "theirs", "{project:?}");
+            assert_eq!(fs::read_dir(&project).unwrap().count(), 1);
+        }
+        assert_eq!(fs::read_dir(records.parent().unwrap()).unwrap().count(), 0);
+    }
+
+    /// What is no list of records, now or later, stays as it is, and every save goes on.
+    #[test]
+    fn a_damaged_list_of_records_stays_and_the_next_one_lies_beside_it() {
+        let (scratch, layout, hardening) = root("workspace-files-damaged-records");
+        let work = scratch.0.join("project");
+        fs::create_dir_all(&work).unwrap();
+        let folder = CanonicalDirectory::new(work.to_str().unwrap()).unwrap();
+        let store = store_in(&layout, hardening as Arc<dyn WriteHardening>, |_, _| Ok(()));
+        fs::create_dir_all(store.record_file().parent().unwrap()).unwrap();
+        fs::write(store.record_file(), "{\"v\":1,\"records\":[{").unwrap();
+        assert_eq!(store.replace(&folder, "a.txt", None, b"mine"), Ok(()));
+        assert_eq!(store.replace(&folder, "a.txt", Some(b"mine"), b"mine too"), Ok(()));
+        assert_eq!(fs::read_to_string(store.record_file()).unwrap(), "{\"v\":1,\"records\":[{");
+        assert_eq!(fs::read_dir(store.record_file().parent().unwrap()).unwrap().count(), 1);
+        assert!(store.recover_pending(&NoPlatformFacts, &open_all).is_empty(), "nothing is waited for");
     }
 }

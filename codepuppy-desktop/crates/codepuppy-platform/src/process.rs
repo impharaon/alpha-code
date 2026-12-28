@@ -496,13 +496,14 @@ impl SpawnedUnixTree {
     /// Sends `SIGTERM` to every live group/member (or only unasked groups when `only_unasked`) and
     /// stamps `asked_groups` immediately AFTER each group's request has been sent.
     fn ask_groups(&mut self, only_unasked: bool) -> TreeSignal {
-        let (rows, host_pgid, live_proven, proven_stamps) = {
+        let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
             let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
             let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
                 return TreeSignal::Failed;
             };
             let stamps = Self::proven_stamps(&descent);
-            (rows, host_pgid, live_proven, stamps)
+            let groups = descent.groups.clone();
+            (rows, host_pgid, live_proven, stamps, groups)
         };
         if live_proven.is_empty() {
             return TreeSignal::Gone;
@@ -518,8 +519,9 @@ impl SpawnedUnixTree {
             if only_unasked && self.asked_groups.contains_key(&pgid) {
                 continue;
             }
-            if let Some(group_res) =
-                unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
+            if owned_groups.contains_key(&pgid)
+                && let Some(group_res) =
+                    unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
             {
                 match group_res {
                     TreeSignal::Delivered => delivered = true,
@@ -551,13 +553,14 @@ impl SpawnedUnixTree {
         let deadline = Instant::now() + timeout;
         let mut ever_delivered = false;
         loop {
-            let (rows, host_pgid, live_proven, proven_stamps) = {
+            let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
                 let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
                     return TreeSignal::Failed;
                 };
                 let stamps = Self::proven_stamps(&descent);
-                (rows, host_pgid, live_proven, stamps)
+                let groups = descent.groups.clone();
+                (rows, host_pgid, live_proven, stamps, groups)
             };
             if live_proven.is_empty() {
                 return if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone };
@@ -568,7 +571,9 @@ impl SpawnedUnixTree {
                 by_group.entry(member.pgid).or_default().push(*member);
             }
             for (pgid, members) in by_group {
-                if let Some(res) = unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
+                if owned_groups.contains_key(&pgid)
+                    && let Some(res) =
+                        unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
                 {
                     match res {
                         TreeSignal::Delivered => ever_delivered = true,
@@ -1047,13 +1052,14 @@ impl TrackedGroup {
     fn ask(&self) -> TreeSignal {
         #[cfg(unix)]
         {
-            let (rows, host_pgid, live_proven, proven_stamps) = {
+            let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
                 let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
                     return TreeSignal::Failed;
                 };
                 let stamps = SpawnedUnixTree::proven_stamps(&descent);
-                (rows, host_pgid, live_proven, stamps)
+                let groups = descent.groups.clone();
+                (rows, host_pgid, live_proven, stamps, groups)
             };
             if live_proven.is_empty() {
                 return TreeSignal::Gone;
@@ -1064,6 +1070,10 @@ impl TrackedGroup {
             }
             let (mut delivered, mut failed) = (false, false);
             for (pgid, members) in by_group {
+                if !owned_groups.contains_key(&pgid) {
+                    failed = true;
+                    continue;
+                }
                 if let Some(res) =
                     unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
                 {
@@ -1105,13 +1115,14 @@ impl TrackedGroup {
             let deadline = Instant::now() + timeout;
             let mut ever_delivered = false;
             loop {
-                let (rows, host_pgid, live_proven, proven_stamps) = {
+                let (rows, host_pgid, live_proven, proven_stamps, owned_groups) = {
                     let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
                     let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
                         return TreeSignal::Failed;
                     };
                     let stamps = SpawnedUnixTree::proven_stamps(&descent);
-                    (rows, host_pgid, live_proven, stamps)
+                    let groups = descent.groups.clone();
+                    (rows, host_pgid, live_proven, stamps, groups)
                 };
                 if live_proven.is_empty() {
                     return if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone };
@@ -1121,6 +1132,9 @@ impl TrackedGroup {
                     by_group.entry(member.pgid).or_default().push(*member);
                 }
                 for (pgid, members) in by_group {
+                    if !owned_groups.contains_key(&pgid) {
+                        return TreeSignal::Failed;
+                    }
                     if let Some(res) =
                         unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
                     {

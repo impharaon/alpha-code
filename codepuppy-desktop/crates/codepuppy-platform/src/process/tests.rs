@@ -829,6 +829,21 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
     let _ = stranger.kill();
     let _ = stranger.wait();
 
+    // A process recorded by id+stamp that leads no process group of its own is seen as running,
+    // yet never signalled inside an unowned/ambient process group.
+    let mut non_leader = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let non_leader_group = TrackedGroup::of(non_leader.id()).expect("non-leader stamp");
+    assert_eq!(
+        (
+            non_leader_group.is_running(),
+            non_leader_group.end(Duration::from_millis(20)),
+            non_leader.try_wait().unwrap()
+        ),
+        (Some(true), false, None),
+    );
+    let _ = non_leader.kill();
+    let _ = non_leader.wait();
+
     let mut owned = Command::new("/bin/sh")
         .args(["-c", "trap '' TERM; sleep 60 & echo $!; wait"])
         .process_group(0)

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
@@ -377,17 +377,12 @@ struct LeftBehind(std::process::Child);
 impl LeftBehind {
     /// One that nobody can end: it leads no tree of its own, and it is a tree that is ended.
     fn that_stays(root: &TempRoot) -> Self {
-        use std::os::unix::fs::MetadataExt;
         fs::create_dir_all(&root.path).unwrap();
         let engine = std::process::Command::new("/bin/sleep").arg("600").spawn().unwrap();
         // The note a process keeps of what it started, for the next one on this data root.
-        let of = codepuppy_platform::directory_identity(&root.path).unwrap();
-        let name = codepuppy_platform::crypto::sha256(format!("{}:{}", of.device, of.inode).as_bytes()).to_hex();
-        let notes = PathBuf::from(format!("/tmp/codepuppy-{}", fs::metadata(&root.path).unwrap().uid()));
-        fs::create_dir_all(&notes).unwrap();
-        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
-        let noted = format!(r#"[{{"pid":{},"startedMs":{started}}}]"#, engine.id());
-        fs::write(notes.join(format!("{}.children", &name[..32])), noted).unwrap();
+        let earlier = codepuppy_platform::claim_root(&root.path).unwrap().unwrap();
+        earlier.child_started(engine.id());
+        drop(earlier);
         Self(engine)
     }
 

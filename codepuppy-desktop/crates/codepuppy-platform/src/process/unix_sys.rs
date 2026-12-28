@@ -18,6 +18,7 @@ const SIGKILL: c_int = 9;
 const ESRCH: i32 = 3;
 
 unsafe extern "C" {
+    fn getpgrp() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
 }
 
@@ -93,6 +94,10 @@ pub(super) fn signal_verified_group_if_pure(
         return Some(TreeSignal::Gone);
     }
     let pgid_i32 = i32::try_from(pgid).ok()?;
+    // SAFETY: `getpgrp()` takes no arguments and returns this process's own process group id.
+    if pgid_i32 <= 1 || pgid_i32 == unsafe { getpgrp() } {
+        return None;
+    }
     let sig = if force { SIGKILL } else { SIGTERM };
     // SAFETY: `pgid_i32 > 1`, is neither this process nor its group, every member in `snapshot`
     // is proven ours, and `anchor` was re-verified in `pgid` immediately above.

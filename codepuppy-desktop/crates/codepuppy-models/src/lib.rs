@@ -57,7 +57,7 @@ pub use resolve::{
     model_traits, model_variants, preferred_model_ref, preflight_block_reason, resolve_default_model, saved_default,
     selection_verdict, send_verdict, uses_platform_quota,
 };
-pub use service::{AccountFacts, CatalogFacts, DEFAULT_PLATFORM_MODEL, ModelsService, StoredModels};
+pub use service::{AccountFacts, CatalogFacts, DEFAULT_PLATFORM_MODEL, ModelsService, PlatformAccess, StoredModels};
 pub use variants::{
     ReasoningScalar, ReasoningScalarKind, ReasoningVariant, VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS,
     VariantError, VariantOptions, VariantTable, resolve_active_variant, sanitize_variant_options,

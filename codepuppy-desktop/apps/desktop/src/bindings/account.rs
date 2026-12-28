@@ -178,6 +178,11 @@ fn not_refreshed<T>(reading: &Reading<T>, locale: Locale) -> Option<ChoiceLabel>
     }))
 }
 
+/// What the account of `epoch` has.
+pub(crate) fn loaded_overview(reads: &AccountReads, epoch: AccountEpoch, locale: Locale) -> Loaded<OverviewView> {
+    loaded(&reads.shown(Some(epoch)).overview, locale, |said| overview(said, locale))
+}
+
 fn overview(said: &Said<AccountOverview>, locale: Locale) -> OverviewView {
     let plan = said.what.plan.as_ref();
     OverviewView { balance: format_money(&said.what.balance), plan: plan.map(|plan| plan_view(plan, said, locale)) }

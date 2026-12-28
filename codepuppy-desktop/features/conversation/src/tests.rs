@@ -1626,8 +1626,9 @@ fn models_open() -> ModelsView {
             ModelRowView::Model(model(ModelSource::Platform, "flash", None)),
             ModelRowView::Model(model(ModelSource::Platform, "max", Some(SelectedInvalidReason::NeedsCredit))),
         ],
-        needs_login: true,
+        purse: PurseView::SignedOut,
         price_basis: Some(text("以 flash 为基准")),
+        ..ModelListView::default()
     };
     let chosen = Some(model(ModelSource::Platform, "flash", None));
     ModelsView { chosen, efforts: efforts(), list: Some(list), ..ModelsView::default() }
@@ -1664,7 +1665,7 @@ fn the_model_of_the_next_message_is_chosen_in_the_composer() {
     });
     let flash = PageAction::SelectModel(model(ModelSource::Platform, "flash", None).key);
     let key = PageAction::EnterKey(ProviderId::new("zhipuai").unwrap());
-    assert_eq!(wants, [flash, PageAction::OpenAccount, key]);
+    assert_eq!(wants, [flash, PageAction::TopUp, key]);
     let sign_in = press(&mut rt, "conversation/models-sign-in").unwrap();
     assert_eq!(page_action(&open, sign_in), Some(PageAction::SignIn));
     let add = press(&mut rt, "conversation/models-more#0").unwrap();
@@ -1682,6 +1683,77 @@ fn the_model_of_the_next_message_is_chosen_in_the_composer() {
         &runtime(&ViewProps { models: ModelsView { list: Some(list), ..models_open() }, ..open }),
         "own · mine"
     ));
+}
+
+/// Over the models stands what those of the platform are paid from, with what helps where that is not known.
+#[test]
+fn the_open_list_says_what_pays_for_its_models() {
+    let words = |words: &str| words.to_owned();
+    let read_account = ("conversation/models-read-account", PageAction::ReadAccount);
+    let sign_in = ("conversation/models-sign-in", PageAction::SignIn);
+    let stands = [
+        (PurseView::Reading, A11yRole::Status, "正在读取账户状态…", None),
+        (PurseView::Unread, A11yRole::Alert, "账户信息读取失败", Some(read_account.clone())),
+        (PurseView::SignedOut, A11yRole::Status, "登录解锁 Code Puppy 模型", Some(sign_in.clone())),
+        (PurseView::Empty, A11yRole::Status, "余额不足 · 充值后解锁代理", None),
+        (PurseView::Plan(words("Pro 会员 · 剩余 5 额度")), A11yRole::Status, "Pro 会员 · 剩余 5 额度", None),
+        (PurseView::Balance(words("钱包余额 ¥3.00")), A11yRole::Status, "钱包余额 ¥3.00", None),
+    ];
+    for (purse, role, says, helps) in stands {
+        let mut props = ViewProps { models: models_open(), ..chat(answered()) };
+        props.models.list.as_mut().unwrap().purse = purse;
+        let mut rt = runtime(&props);
+        let line = read(&rt, "conversation/models-purse");
+        assert_eq!((line.role(), line.label()), (role, Some(says)));
+        for (key, _) in [&read_account, &sign_in] {
+            assert_eq!(
+                find(&rt, key).is_some(),
+                helps.as_ref().is_some_and(|(helps, _)| helps == key),
+                "{says}: {key}"
+            );
+        }
+        if let Some((key, asks)) = helps {
+            let pressed = press(&mut rt, key).unwrap();
+            assert_eq!(page_action(&props, pressed), Some(asks));
+        }
+    }
+}
+
+/// Models that could not be listed are missed where they would stand, and an old list says under it from when it is.
+/// Each of these places asks for the lists again.
+#[test]
+fn the_open_list_says_what_is_missing_from_it_and_how_old_it_is() {
+    let mut props = ViewProps { models: models_open(), ..chat(answered()) };
+    let old = "当前使用 今天 09:12 同步的清单 · 服务器出错";
+    let list = props.models.list.as_mut().unwrap();
+    *list = ModelListView {
+        rows: list.rows.drain(..).filter(|row| matches!(row, ModelRowView::NeedsKey(_))).collect(),
+        is_unfetched: true,
+        unlisted: vec![ModelSource::Platform, ModelSource::Byok],
+        outdated: Some(text(old)),
+        ..ModelListView::default()
+    };
+    let mut rt = runtime(&props);
+    assert!(shows(&rt, "平台模型清单尚未获取") && shows(&rt, "连上网络后会自动获取。自带密钥的模型照常可用。"));
+    assert_eq!(read(&rt, "conversation/models-outdated").label(), Some(old));
+    for place in ["platform", "own", "outdated"] {
+        let pressed = press(&mut rt, &format!("conversation/models-{place}-again")).unwrap();
+        assert_eq!(page_action(&props, pressed), Some(PageAction::ReadLists), "{place}");
+    }
+    // What stands among the rows is none of them.
+    let first = press(&mut rt, &format!("{MODELS}#0")).unwrap();
+    assert_eq!(page_action(&props, first), Some(PageAction::EnterKey(ProviderId::new("zhipuai").unwrap())));
+
+    // A search that finds nothing says that as well.
+    let list = props.models.list.as_mut().unwrap();
+    (list.query, list.rows) = (text("opus"), Vec::new());
+    let rt = runtime(&props);
+    assert!(shows(&rt, "无匹配模型") && shows(&rt, "平台模型清单尚未获取"));
+    // All of it is there: nothing is said of the lists.
+    let whole = ViewProps { models: models_open(), ..props };
+    let rt = runtime(&whole);
+    let said = ["暂时取不到", "平台模型清单尚未获取", "无匹配模型"].map(|words| shows(&rt, words));
+    assert_eq!((said, find(&rt, "conversation/models-outdated").is_some()), ([false; 3], false));
 }
 
 #[test]

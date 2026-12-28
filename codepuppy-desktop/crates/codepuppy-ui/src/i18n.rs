@@ -2684,6 +2684,20 @@ messages! {
     ModelsListGone = "models.list.gone" { zh: "当前不可用", en: "Currently unavailable" }
     ModelsListNoPrice = "models.list.no-price" { zh: "计价信息暂不可用", en: "Pricing unavailable" }
     ModelsListBasis = "models.list.basis" { zh: "价格倍数以 {} 为基准", en: "Price multiples relative to {}" }
+    ModelsListUnlisted = "models.list.unlisted" { zh: "暂时取不到", en: "Unavailable" }
+    ModelsListUnfetched = "models.list.unfetched" { zh: "平台模型清单尚未获取", en: "Platform models not loaded yet" }
+    ModelsListUnfetchedHint = "models.list.unfetched.hint" {
+        zh: "连上网络后会自动获取。自带密钥的模型照常可用。",
+        en: "They load automatically once you’re online. Your own-key models still work."
+    }
+    ModelsPurseReading = "models.purse.reading" { zh: "正在读取账户状态…", en: "Reading account status…" }
+    ModelsPurseUnread = "models.purse.unread" { zh: "账户信息读取失败", en: "Account status could not be read" }
+    ModelsPurseEmpty = "models.purse.empty" {
+        zh: "余额不足 · 充值后解锁代理",
+        en: "Insufficient balance · recharge to unlock proxy models"
+    }
+    ModelsPurseBalance = "models.purse.balance" { zh: "钱包余额 {} · 按量扣费", en: "Wallet balance {} · usage based" }
+    ModelsPursePlan = "models.purse.plan" { zh: "{} 会员", en: "{} member" }
 
     // What stands in a chat, in the words of the released client.
     ConversationToEnd = "conversation.to-end" { zh: "回到底部", en: "Back to bottom" }

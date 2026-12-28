@@ -9,9 +9,10 @@ use codepuppy_ui::components::{
     Button, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote,
     ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine,
     Item, Mark, Markdown, MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow,
-    OptionPills, PanelSide, PictureDialog, PicturePlace, PictureRoute, ProducedFile, QuestionBubble, QuestionCard,
-    QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack, StepDetail, StepIcon,
-    StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key,
+    OptionPills, PanelNotice, PanelSide, PictureDialog, PicturePlace, PictureRoute, ProducedFile, QuestionBubble,
+    QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack,
+    StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
+    offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, Tone, nodes};
 
@@ -66,7 +67,23 @@ fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
     };
     let title = ChoiceEntry::Title(say("Code Puppy 模型").into(), None);
     let locked = ChoiceRow::new(say("Gemini 3 Pro")).id("gemini-3-pro").muted(true).aside(say("需登录")).press(GO);
-    let entries = std::iter::once(title).chain(rows.map(row)).chain([locked.into()]);
+    let again = |key: &'static str, words: &str| {
+        PanelNotice::new(key, Tone::Neutral, say(words)).action(format!("{key}-again"), say("重试"), GO)
+    };
+    let lacks = [
+        ChoiceEntry::Empty(
+            say("平台模型清单尚未获取").into(),
+            say("连上网络后会自动获取。自带密钥的模型照常可用。").into(),
+        ),
+        ChoiceEntry::Lacking(say("自带密钥的模型").into(), again("gallery/own", "暂时取不到").into()),
+    ];
+    let entries = std::iter::once(title).chain(rows.map(row)).chain([locked.into()]).chain(lacks);
+    let purse = if is_under {
+        let purse = PanelNotice::new("gallery/purse", Tone::Danger, say("账户信息读取失败"));
+        purse.action("gallery/purse-again", say("重试"), GO)
+    } else {
+        PanelNotice::new("gallery/purse", Tone::Success, say("专业版 会员 · 剩余 5,800 额度 · 明天 09:00 重置"))
+    };
     let chip = ComposerChip::new("gallery/model", say(rows[chosen].0))
         .vendor(Mark::Provider(rows[chosen].2.to_owned()))
         .cut()
@@ -76,14 +93,20 @@ fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
         .under(is_under)
         .side(PanelSide::End)
         .least(374)
-        .head(nodes![SearchField::new("gallery/model-search", say("搜索模型 / 供应商"), String::new()).in_panel()])
+        .head(nodes![
+            SearchField::new("gallery/model-search", say("搜索模型 / 供应商"), String::new()).in_panel(),
+            purse,
+        ])
         .children(nodes![ChoiceMenu::new("gallery/models", say("模型"), entries, chosen)])
-        .foot(nodes![ChoiceMenu::new(
-            "gallery/models-more",
-            say("更多"),
-            [ChoiceRow::action(say("＋ 添加供应商 / 接入其它服务"), GO)],
-            None
-        )]);
+        .foot(nodes![
+            ChoiceMenu::new(
+                "gallery/models-more",
+                say("更多"),
+                [ChoiceRow::action(say("＋ 添加供应商 / 接入其它服务"), GO)],
+                None
+            ),
+            again("gallery/outdated", "当前使用 12月27日 09:12 同步的清单 · 网络连接失败").foot(),
+        ]);
     if is_open { panel.open(true, GO).into() } else { panel.into() }
 }
 

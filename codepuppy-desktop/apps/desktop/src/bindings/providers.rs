@@ -220,6 +220,24 @@ fn price(multiplier: PricingMultiplier) -> PriceView {
     PriceView { shown, tenths: i64::from(multiplier.input_tenths) }
 }
 
+/// Why a list did not come.
+pub(super) const fn why_unlisted(why: ListFailure) -> Message {
+    match why {
+        ListFailure::Network => Message::ProvidersReasonNetwork,
+        ListFailure::Server => Message::ProvidersReasonServer,
+        ListFailure::NeedsUpdate => Message::ProvidersReasonUpdate,
+    }
+}
+
+/// That the list of the platform in use is the one of `at`, on a clock that is `offset` minutes ahead of UTC.
+pub(super) fn kept_since(at: UtcTimestamp, now: UtcTimestamp, offset: i16, catalog: &I18nCatalog) -> String {
+    let (then, now) = (WallTime::at(at, offset), WallTime::at(now, offset));
+    let is_today = (then.year, then.month, then.day) == (now.year, now.month, now.day);
+    let day = (!is_today).then_some((then.month, then.day));
+    let when = catalog.moment(day, &format!("{:02}:{:02}", then.hour, then.minute));
+    catalog.filled(Message::ProvidersPlatformKept, &when)
+}
+
 /// What the platform offers, with what the window searches in it.
 pub fn platform(facts: &ProvidersFacts<'_>, query: &str, catalog: &I18nCatalog) -> PlatformProps {
     let list = facts.lists.platform_list.as_deref();
@@ -239,19 +257,9 @@ pub fn platform(facts: &ProvidersFacts<'_>, query: &str, catalog: &I18nCatalog) 
         list.models.iter().map(row).collect()
     });
     let trouble = facts.platform_trouble.map(|(why, is_asking)| {
-        let reason = match why {
-            ListFailure::Network => Message::ProvidersReasonNetwork,
-            ListFailure::Server => Message::ProvidersReasonServer,
-            ListFailure::NeedsUpdate => Message::ProvidersReasonUpdate,
-        };
-        let kept = facts.platform_at.filter(|_| models.is_some()).map(|at| {
-            let (then, now) = (WallTime::at(at, facts.offset), WallTime::at(facts.now, facts.offset));
-            let is_today = (then.year, then.month, then.day) == (now.year, now.month, now.day);
-            let day = (!is_today).then_some((then.month, then.day));
-            let when = catalog.moment(day, &format!("{:02}:{:02}", then.hour, then.minute));
-            ChoiceLabel::Text(catalog.filled(Message::ProvidersPlatformKept, &when))
-        });
-        ListTrouble { says: kept.unwrap_or_else(|| reason.into()), is_asking }
+        let kept = facts.platform_at.filter(|_| models.is_some());
+        let kept = kept.map(|at| ChoiceLabel::Text(kept_since(at, facts.now, facts.offset, catalog)));
+        ListTrouble { says: kept.unwrap_or_else(|| why_unlisted(why).into()), is_asking }
     });
     PlatformProps {
         query: query.to_owned(),

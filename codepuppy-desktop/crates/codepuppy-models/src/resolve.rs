@@ -223,21 +223,31 @@ fn left_the_platform(model_id: &ModelId, catalog: Option<&ModelCatalog>) -> bool
     !listed.is_empty() && !listed.iter().any(|model| &model.id == model_id)
 }
 
+/// Why an account can use no model of the platform at all. Without a plan only a balance known to be negative refuses;
+/// one not read yet does not.
+pub(crate) const fn account_refusal(
+    logged_in: bool,
+    account_usable: bool,
+    is_verified: bool,
+) -> Option<SelectedInvalidReason> {
+    match (logged_in, account_usable || !is_verified) {
+        (false, _) => Some(SelectedInvalidReason::NeedsLogin),
+        (true, false) => Some(SelectedInvalidReason::NeedsCredit),
+        (true, true) => None,
+    }
+}
+
 /// Level 1: is the current selection usable? Only definite negative facts revoke it.
 pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) -> SelectedVerdict {
     if is_platform(&selected.provider_id, ctx.platform_provider_id.as_ref()) {
-        if !ctx.logged_in {
-            return Err(SelectedInvalidReason::NeedsLogin);
-        }
-        // No payment brings back a model the platform took down.
-        if left_the_platform(&selected.model_id, ctx.catalog.as_ref()) {
-            return Err(SelectedInvalidReason::ProviderGone);
-        }
-        // Without a plan only a balance known to be negative refuses; one not read yet does not.
-        if !ctx.account_usable && ctx.account_verified != Some(false) {
-            return Err(SelectedInvalidReason::NeedsCredit);
-        }
-        return Ok(());
+        return match account_refusal(ctx.logged_in, ctx.account_usable, ctx.account_verified != Some(false)) {
+            Some(SelectedInvalidReason::NeedsLogin) => Err(SelectedInvalidReason::NeedsLogin),
+            // No payment brings back a model the platform took down.
+            _ if left_the_platform(&selected.model_id, ctx.catalog.as_ref()) => {
+                Err(SelectedInvalidReason::ProviderGone)
+            }
+            refusal => refusal.map_or(Ok(()), Err),
+        };
     }
     if ctx.local_keyed_byok_providers.contains(&selected.provider_id) {
         return Ok(());

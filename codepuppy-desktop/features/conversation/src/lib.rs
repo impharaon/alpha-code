@@ -43,7 +43,7 @@ pub use elicitation::{
 pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
-    ProviderView,
+    ProviderView, PurseView,
 };
 pub use record::tools;
 pub use turns::{item_key, turn_key};
@@ -934,7 +934,11 @@ pub enum PageAction {
     /// Get the models that wait for that.
     SignIn,
     /// Get the models that wait for money.
-    OpenAccount,
+    TopUp,
+    /// Ask again what the account has.
+    ReadAccount,
+    /// Ask again which models there are.
+    ReadLists,
     TogglePlan,
     /// Begin the next chat in this folder.
     OpenFolder(CanonicalDirectory),
@@ -964,7 +968,9 @@ impl PageAction {
             | Self::AddProvider
             | Self::EnterKey(_)
             | Self::SignIn
-            | Self::OpenAccount
+            | Self::TopUp
+            | Self::ReadAccount
+            | Self::ReadLists
             | Self::OpenFolder(_)
             | Self::ChooseFolder
             | Self::OpenPlugins

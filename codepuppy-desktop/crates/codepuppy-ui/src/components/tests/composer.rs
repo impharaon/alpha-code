@@ -2,6 +2,7 @@
 
 use super::super::item::item_key;
 use super::*;
+use crate::theme::Tone;
 
 const TEXT: &str = "test/text";
 const TIER: &str = "test/tier";
@@ -468,6 +469,61 @@ fn a_choice_that_stands_back_is_pressed_for_what_helps_to_get_it() {
     assert!(element(&rt, "test/models#1").opacity < element(&rt, "test/models#0").opacity);
     press_at(&mut rt, "test/models#1");
     assert_eq!(sent(&mut rt), vec![UiIntent::Command("sample.sign-in")]);
+}
+
+/// How things stand is read over the rows, what there is to know of the list under them, and what rows still lack
+/// where they would be. Each of them has its own way to go on.
+#[test]
+fn a_panel_says_what_its_rows_do_not_and_how_to_go_on() {
+    let notice = |key: &'static str, tone, words, press: &'static str| {
+        PanelNotice::new(key, tone, text(words)).action(format!("{key}-again"), text("重试"), press)
+    };
+    let search = SearchField::new("test/search", text("搜索模型"), String::new()).in_panel();
+    let rows = [
+        ChoiceEntry::Empty(text("平台模型清单尚未获取").into(), text("连上网络后会自动获取。").into()),
+        ChoiceEntry::Lacking(
+            text("自带密钥的模型").into(),
+            notice("test/own", Tone::Neutral, "暂时取不到", "sample.own").into(),
+        ),
+        ChoiceRow::new(text("Opus")).into(),
+    ];
+    let more = ChoiceMenu::new("test/models-more", text("更多"), [ChoiceRow::action(text("添加供应商"), GO)], None);
+    let panel = ComposerPanel::new(ComposerChip::new("test/model", text("Opus")).arrow(), TEXT)
+        .side(PanelSide::End)
+        .least(360)
+        .head(nodes![search, notice("test/purse", Tone::Danger, "账户信息读取失败", "sample.account")])
+        .children(nodes![ChoiceMenu::new("test/models", text("模型"), rows, 0)])
+        .foot(nodes![more, notice("test/old", Tone::Neutral, "当前使用昨天同步的清单", "sample.lists").foot()])
+        .open(true, "sample.close");
+    let mut rt = window(page(composer(false).tools_end(nodes![panel])));
+
+    let [purse, old] = ["test/purse", "test/old"].map(|key| read(&rt, key));
+    assert_eq!((purse.role(), purse.label()), (A11yRole::Alert, Some("账户信息读取失败")));
+    assert_eq!((old.role(), old.label()), (A11yRole::Status, Some("当前使用昨天同步的清单")));
+    let place = |words: &str| {
+        let shown = rt.elements().into_iter().find(|info| info.text.as_deref() == Some(words));
+        shown.unwrap_or_else(|| panic!("{words} is not there")).rect
+    };
+    let words = [
+        "账户信息读取失败",
+        "平台模型清单尚未获取",
+        "连上网络后会自动获取。",
+        "自带密钥的模型",
+        "添加供应商",
+        "当前使用昨天同步的清单",
+    ];
+    let tops = words.map(|words| place(words)[1]);
+    assert!(tops.is_sorted() && tops[0] > edges(&rt, "test/search")[3], "{tops:?}");
+    let (title, said) = (place("自带密钥的模型"), place("暂时取不到"));
+    assert!(said[0] > title[0] + title[2] && said[1] < title[1] + title[3], "it stands at the end of the name");
+
+    for key in ["test/purse-again", "test/own-again", "test/old-again"] {
+        press_at(&mut rt, key);
+    }
+    assert_eq!(sent(&mut rt), ["sample.account", "sample.own", "sample.lists"].map(UiIntent::Command));
+    // The rows are counted as if nothing stood between them.
+    press_at(&mut rt, "test/models#0");
+    assert_eq!(sent(&mut rt), [choose("test/models", 0)]);
 }
 
 #[test]

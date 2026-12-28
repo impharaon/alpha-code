@@ -506,6 +506,15 @@ pub enum NoticeLook {
     Unsent,
 }
 
+/// A button that is only words, in a line of them: its key, what it says and what it sends.
+pub(super) fn words_button(draw: &Draw<'_>, (key, words, press): &(NodeKey, ChoiceLabel, UiIntent), ink: Swatch) -> El {
+    let words = draw.say(words);
+    let button = row().key(&**key).role(Role::Button.aria()).label(words.clone()).focusable(true);
+    let button = button.radius(3.0).child(draw.line(words, TextSize::Caption, Weight::Strong, ink));
+    let button = button.focus_ring(focus::WIDTH, focus::GAP, draw.palette().focus_ring.color());
+    button.press_on_return().on_press(draw.press(*press))
+}
+
 /// One line in the composer, between the text and the controls: what is waited for, or what is in the way of
 /// sending. At most one stands there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -594,13 +603,10 @@ impl Part for ComposerNotice {
         let ink = if self.look == NoticeLook::Quiet && self.detail.is_none() { quiet } else { ink };
         let line = |words: &ChoiceLabel, size, weight, ink| draw.words(draw.say(words), size, weight, ink);
         let detail = self.detail.as_ref().map(|words| line(words, TextSize::Caption, Weight::Regular, quiet));
-        let action = self.action.as_ref().map(|(key, words, press)| {
-            let words = draw.say(words);
-            let button = row().key(&**key).role(Role::Button.aria()).label(words.clone()).focusable(true);
-            let button = button.radius(3.0).child(draw.line(words, TextSize::Caption, Weight::Strong, link));
-            let button = button.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
-            around(key, row().grow(1.0).justify_end().child(button.press_on_return().on_press(draw.press(*press))))
-        });
+        let action = self
+            .action
+            .as_ref()
+            .map(|action| around(&action.0, row().grow(1.0).justify_end().child(words_button(draw, action, link))));
         let ring = self.is_busy.then(|| draw.loader(11.0, palette.text_secondary));
         let mut notice = row()
             .key(&*self.key)

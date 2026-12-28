@@ -16,7 +16,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
 use codepuppy_models::service::CatalogFacts;
-use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
+use codepuppy_models::{ListFailure, ModelChoice, Payer, PlatformAccess, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_permissions::{FolderAccess, can_remember_request, remembers_all_project_edits};
@@ -39,18 +39,19 @@ use codepuppy_session::{
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
+use feature_account::{Loaded, OverviewView};
 use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ContextDetailView,
     ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView, ElicitationOptionView,
     ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView, ModelListView, ModelRowView,
-    ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView, ProviderView, QueuedPromptView,
-    SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView,
-    TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps, WaitsFor,
+    ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView, ProviderView, PurseView,
+    QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView,
+    TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
-use crate::bindings::models as models_binding;
+use crate::bindings::{models as models_binding, providers as providers_binding};
 
 mod files;
 
@@ -1021,15 +1022,42 @@ fn model_view(choice: &ModelChoice) -> ModelView {
     }
 }
 
-/// The open list with what `query` leaves of it, and what each costs by the `lists`. Of the `providers` those without a
-/// key stand where their models would. What needs an account is not listed without one: the page says so instead.
-pub fn models_list(
-    models: &ModelsSnapshot,
-    lists: &CatalogFacts,
-    providers: &[ByokProviderRow],
-    query: &str,
-    catalog: &I18nCatalog,
-) -> ModelListView {
+/// What the models of the platform are paid from: why the account has no `access` to them, else what it `has`.
+pub fn purse_view(access: Option<PlatformAccess>, has: Loaded<OverviewView>, catalog: &I18nCatalog) -> PurseView {
+    match (access, has) {
+        (Some(PlatformAccess::NeedsLogin), _) => PurseView::SignedOut,
+        (Some(PlatformAccess::NeedsCredit), _) => PurseView::Empty,
+        (None, _) | (_, Loaded::Loading) => PurseView::Reading,
+        (_, Loaded::Failed(_)) => PurseView::Unread,
+        (_, Loaded::Ready(OverviewView { plan: Some(plan), .. })) => {
+            let plan_name = catalog.filled(Message::ModelsPursePlan, &plan.name);
+            PurseView::Plan([plan_name, plan.week.left, plan.week.reset].join(" · "))
+        }
+        (_, Loaded::Ready(OverviewView { balance, plan: None })) => {
+            PurseView::Balance(catalog.filled(Message::ModelsPurseBalance, &balance))
+        }
+    }
+}
+
+/// What the open list of the models is made of.
+pub struct ModelListFacts<'a> {
+    pub models: &'a ModelsSnapshot,
+    pub lists: &'a CatalogFacts,
+    pub providers: &'a [ByokProviderRow],
+    pub purse: PurseView,
+    /// Whose models could not be listed as they are now.
+    pub unlisted: Vec<ModelSource>,
+    /// From when the list of the platform is and why there is no newer one, where that is worth a word.
+    pub outdated: Option<(UtcTimestamp, ListFailure)>,
+    pub now: UtcTimestamp,
+    /// How many minutes the clock on the wall is ahead of UTC.
+    pub offset: i16,
+}
+
+/// The open list with what `query` leaves of it, and what each costs by the lists. Of the providers those without a key
+/// stand where their models would. What needs an account is not listed without one: the page says so instead.
+pub fn models_list(facts: ModelListFacts<'_>, query: &str, catalog: &I18nCatalog) -> ModelListView {
+    let ModelListFacts { models, lists, providers, purse, unlisted, outdated, now, offset } = facts;
     let offered = lists.platform_list.as_deref();
     let price = |choice: &ModelChoice| match offered?.pricing.multipliers.get(&choice.key.model_id) {
         _ if choice.key.source != ModelSource::Platform => None,
@@ -1068,11 +1096,18 @@ pub fn models_list(
         };
         providers.iter().position(|provider| provider.provider_id.as_str() == id.strip_suffix("-byok").unwrap_or(id))
     });
+    let outdated = outdated.map(|(since, why)| {
+        let since = providers_binding::kept_since(since, now, offset, catalog);
+        format!("{since} · {}", catalog.text(providers_binding::why_unlisted(why)))
+    });
     ModelListView {
         query: query.to_owned(),
         rows,
-        needs_login: models.choices.iter().any(needs_login),
         price_basis: offered.map(|list| catalog.filled(Message::ModelsListBasis, list.price_basis())),
+        is_unfetched: offered.is_none() && purse != PurseView::SignedOut,
+        purse,
+        unlisted,
+        outdated,
     }
 }
 
@@ -1186,6 +1221,7 @@ mod tests {
     use codepuppy_session::tool_display::TrustedBindingSet;
     use codepuppy_session::{InboxEvent, QueuedPrompt};
     use codepuppy_ui::{ChoiceLabel, Locale};
+    use feature_account::{PlanView, QuotaView};
     use serde_json::{Value, json};
 
     use super::*;
@@ -1196,6 +1232,31 @@ mod tests {
 
     const fn from(began: i64) -> Span {
         Span { began: Some(at(began)), ended: None }
+    }
+
+    /// A membership is told with what is left of it, not as if there were always enough.
+    #[test]
+    fn the_purse_says_what_stands_against_the_account_before_what_it_has() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let week = QuotaView {
+            used: 1_000,
+            limit: 1_000,
+            left: String::from("剩余 0 额度"),
+            reset: String::from("12 月 26 日重置"),
+        };
+        let pro = PlanView { name: String::from("Pro"), week };
+        let has = |plan| Loaded::Ready(OverviewView { balance: String::from("¥3.00"), plan });
+        let says = |access, has| purse_view(Some(access), has, &catalog);
+        let plan = String::from("Pro 会员 · 剩余 0 额度 · 12 月 26 日重置");
+        let balance = String::from("钱包余额 ¥3.00 · 按量扣费");
+        assert_eq!(says(PlatformAccess::Open, has(Some(pro))), PurseView::Plan(plan));
+        assert_eq!(says(PlatformAccess::Open, has(None)), PurseView::Balance(balance));
+        assert_eq!(says(PlatformAccess::NeedsCredit, has(None)), PurseView::Empty);
+        assert_eq!(says(PlatformAccess::NeedsLogin, Loaded::Loading), PurseView::SignedOut);
+        assert_eq!(says(PlatformAccess::Open, Loaded::Loading), PurseView::Reading);
+        let failed = Loaded::Failed(ChoiceLabel::Text(String::new()));
+        assert_eq!(says(PlatformAccess::Open, failed), PurseView::Unread);
+        assert_eq!(purse_view(None, has(None), &catalog), PurseView::Reading, "nobody knows yet who is signed in");
     }
 
     /// The chat `ses_1` with a message for each of `facts`, asked where nobody is said to have written it.

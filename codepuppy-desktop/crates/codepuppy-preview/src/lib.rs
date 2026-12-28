@@ -35,9 +35,10 @@ mod read;
 mod service;
 mod sheet;
 mod slides;
+mod view_book;
 
 pub use answer::{answer_block, answer_language};
-pub use connector_icon::{ConnectorIcon, GivenIcons};
+pub use connector_icon::{ConnectorIcon, GivenIcons, IconBook};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
     view_in,
@@ -63,7 +64,8 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
-pub use slides::{DrawnSlides, SlidesJob, SlidesPort};
+pub use slides::{DrawnSlides, SlidesJob, SlidesPort, is_slides_folder};
+pub use view_book::{EndedView, Opening, ShownView, Speaker, ViewBook, ViewSource};
 
 use std::sync::Arc;
 

@@ -2359,6 +2359,7 @@ mod tests {
     use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
+    use codepuppy_preview::ShownView;
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Ime, Mods, Runtime};
     use codepuppy_workspace::{
@@ -2367,7 +2368,6 @@ mod tests {
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
     use super::*;
-    use crate::application::connector_apps::ShownView;
 
     /// Terminals that run nothing; `ends` is how each release goes and `left` what a shutdown leaves.
     struct Terminals {

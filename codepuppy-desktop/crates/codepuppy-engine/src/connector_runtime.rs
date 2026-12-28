@@ -3,7 +3,8 @@
 //! connector has for a result with what these ask for, and the end of a connection. The engine keeps the tasks itself
 //! and takes them up again by their id after a restart; here is only what it told of them last.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::EngineGeneration;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -258,7 +259,7 @@ impl AskedConnector {
     }
 
     /// The answer, or `None` when `limit` passed first. Never on the thread that reads what the engine sends.
-    pub fn wait(&self, limit: std::time::Duration) -> Option<Result<JsonDocument, ConnectorFault>> {
+    pub fn wait(&self, limit: Duration) -> Option<Result<JsonDocument, ConnectorFault>> {
         #[derive(Deserialize)]
         struct Reply {
             ok: bool,
@@ -283,6 +284,34 @@ impl AskedConnector {
     }
 }
 
+/// How often who waits for an answer looks whether it is still wanted.
+pub const LOOKS: Duration = Duration::from_millis(500);
+/// How many [`LOOKS`] pass before each time a new engine is asked about a connector: it gets those of the user only after
+/// it began.
+const PATIENCE: [u32; 5] = [0, 1, 2, 4, 8];
+/// For how long an engine is a new one.
+const NEW: Duration = Duration::from_secs(15);
+
+/// The engine that runs, and since when it is known to.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KnownEngine(Option<(EngineGeneration, Instant)>);
+
+impl KnownEngine {
+    /// `runs` is the one that runs at `now`.
+    pub fn is(&mut self, runs: Option<EngineGeneration>, now: Instant) {
+        if self.0.map(|(of, _)| of) != runs {
+            self.0 = runs.map(|runs| (runs, now));
+        }
+    }
+
+    /// How many [`LOOKS`] pass before the engine of `generation` is asked at `now` what brought nothing `asked` times.
+    /// `None` when that is its answer: it is not new any more, or was asked for long enough.
+    pub fn asks(&self, generation: EngineGeneration, asked: usize, now: Instant) -> Option<u32> {
+        let is_new = self.0.is_none_or(|(of, since)| of != generation || now.saturating_duration_since(since) < NEW);
+        PATIENCE.get(asked).copied().filter(|_| asked == 0 || is_new)
+    }
+}
+
 /// How often an engine is asked to end a task before the user hears that it does not work: a connector that does not
 /// take it looks like one that is away for a moment.
 const MOST_ASKS: u32 = 5;
@@ -303,14 +332,20 @@ struct KnownTask {
 
 /// The tasks of every chat, as they were told of last, and which of them the user wants ended.
 #[derive(Default)]
-pub struct TaskBook(BTreeMap<String, KnownTask>);
+pub struct TaskBook {
+    tasks: BTreeMap<String, KnownTask>,
+    /// The engines that were asked for the tasks of a chat.
+    read: BTreeSet<(EngineGeneration, String)>,
+    /// The connectors that were to run for a task of theirs, by the engine and the engine's name for them.
+    reached: BTreeSet<(EngineGeneration, String)>,
+}
 
 impl TaskBook {
     /// The engine of `generation` tells of `task`. Returns whether that is news: a list asked for earlier may come
     /// after what happened since.
     pub fn put(&mut self, generation: EngineGeneration, task: ConnectorTask) -> bool {
         let id = task.owner.id();
-        let known = self.0.get(&id);
+        let known = self.tasks.get(&id);
         if known.is_some_and(|known| {
             (generation, task.revision) < (known.generation, known.task.revision)
                 || (generation == known.generation && task == known.task)
@@ -333,30 +368,43 @@ impl TaskBook {
             },
             None => KnownTask { generation, task, end: TaskEnd::Settled, is_due: true, is_asked: false, failed: 0 },
         };
-        self.0.insert(id, next);
+        self.tasks.insert(id, next);
         true
     }
 
     /// Whether the engine of `generation` told of the task `id`.
     pub fn is_of(&self, id: &str, generation: EngineGeneration) -> bool {
-        self.0.get(id).is_some_and(|known| known.generation == generation)
+        self.tasks.get(id).is_some_and(|known| known.generation == generation)
+    }
+
+    /// The engine to ask for the tasks of the chat `session`: the one that `runs`, once.
+    pub fn reads(&mut self, session: &str, runs: Option<EngineGeneration>) -> Option<EngineGeneration> {
+        runs.filter(|runs| once(&mut self.read, *runs, session))
+    }
+
+    /// Whether the connector of `task` is to run for it now: the engine of `generation` has the task and no connection to
+    /// the connector, which was not asked for yet. A new engine starts a connector only when it is used, and does not
+    /// take the task for a use: without this the user would hear nothing of it before the assistant calls that connector
+    /// again. One the user turned off stays off.
+    pub fn reaches(&mut self, generation: EngineGeneration, task: &ConnectorTask) -> bool {
+        task.is_out_of_reach() && once(&mut self.reached, generation, &task.owner.server_key)
     }
 
     /// Whether the task `id` was out of reach last ([`ConnectorTask::is_out_of_reach`]).
     pub fn is_out_of_reach(&self, id: &str) -> bool {
-        self.0.get(id).is_some_and(|known| known.task.is_out_of_reach())
+        self.tasks.get(id).is_some_and(|known| known.task.is_out_of_reach())
     }
 
     /// The tasks of the chat `session`.
     pub fn of(&self, session: &str) -> Vec<ConnectorTask> {
-        let of_it = self.0.values().filter(|known| known.task.owner.session == session);
+        let of_it = self.tasks.values().filter(|known| known.task.owner.session == session);
         of_it.map(|known| ConnectorTask { end: known.end, ..known.task.clone() }).collect()
     }
 
     /// The user wants the task `id` ended: whose it is. That stands until its connector knows ([`Self::end_due`]).
     /// `None` for one that is over, or that they want ended already.
     pub fn end(&mut self, id: &str) -> Option<TaskOwner> {
-        let known = self.0.get_mut(id)?;
+        let known = self.tasks.get_mut(id)?;
         if known.end == TaskEnd::Wanted || known.task.cancel_requested || known.task.status.is_over() {
             return None;
         }
@@ -367,7 +415,7 @@ impl TaskBook {
     /// Whose the task `id` is and the engine to ask, if that is to be asked now to end it: the user wants that, and it
     /// was not asked since the connector could be reached last.
     pub fn end_due(&mut self, id: &str) -> Option<(EngineGeneration, TaskOwner)> {
-        let known = self.0.get_mut(id)?;
+        let known = self.tasks.get_mut(id)?;
         if known.end != TaskEnd::Wanted || !known.is_due || known.is_asked {
             return None;
         }
@@ -378,7 +426,7 @@ impl TaskBook {
     /// The engine answered what [`Self::end_due`] was asked for: whether it told the connector. Where it could not, the
     /// wish stands until the connector is back.
     pub fn end_answered(&mut self, id: &str, is_told: bool) {
-        let Some(known) = self.0.get_mut(id) else { return };
+        let Some(known) = self.tasks.get_mut(id) else { return };
         known.is_asked = false;
         if is_told {
             (known.end, known.task.cancel_requested) = (TaskEnd::Settled, true);
@@ -392,10 +440,16 @@ impl TaskBook {
 
     /// Nobody can tell the connector that the task `id` is to end.
     pub fn end_failed(&mut self, id: &str) {
-        if let Some(known) = self.0.get_mut(id).filter(|known| known.end == TaskEnd::Wanted) {
+        if let Some(known) = self.tasks.get_mut(id).filter(|known| known.end == TaskEnd::Wanted) {
             known.end = TaskEnd::Failed;
         }
     }
+}
+
+/// Whether the engine of `generation` was not asked about `what` yet. Of the engines before it nothing is kept.
+fn once(asked: &mut BTreeSet<(EngineGeneration, String)>, generation: EngineGeneration, what: &str) -> bool {
+    asked.retain(|(of, _)| *of == generation);
+    asked.insert((generation, what.to_owned()))
 }
 
 #[cfg(test)]
@@ -475,6 +529,48 @@ mod tests {
         let mut task = view("t1", "ses_1", revision);
         task["transport"] = json!(transport);
         told(task)
+    }
+
+    /// A new engine gets the connectors of the user only after it began: what brought nothing is asked again after 0, 1,
+    /// 2, 4 and 8 looks. One that runs for a while means what it says.
+    #[test]
+    fn a_new_engine_is_asked_again_for_a_while_and_one_that_is_not_new_once() {
+        let (engine, start) = (EngineGeneration::new(1), Instant::now());
+        let mut known = KnownEngine::default();
+        let waits = |known: &KnownEngine, now: Instant| -> Vec<u32> {
+            (0..7).map_while(|asked| known.asks(engine, asked, now)).collect()
+        };
+        let (all, once) = (vec![0, 1, 2, 4, 8], vec![0]);
+        assert_eq!(waits(&known, start), all, "nobody has seen it yet");
+        known.is(Some(engine), start);
+        assert_eq!(waits(&known, start), all);
+        known.is(Some(engine), start + NEW);
+        assert_eq!(waits(&known, start + NEW), once, "it is the same one");
+        known.is(None, start + NEW);
+        known.is(Some(engine), start + NEW);
+        assert_eq!(waits(&known, start + NEW), all);
+        known.is(Some(engine.next()), start);
+        assert_eq!(waits(&known, start + NEW), all, "another one runs, and this one is on its way");
+    }
+
+    #[test]
+    fn an_engine_is_asked_once_for_the_tasks_of_a_chat_and_once_for_a_connector_that_is_away() {
+        let (first, next) = (EngineGeneration::new(1), EngineGeneration::new(2));
+        let mut book = TaskBook::default();
+        assert_eq!(book.reads("ses_1", None), None);
+        assert_eq!([(); 2].map(|()| book.reads("ses_1", Some(first))), [Some(first), None]);
+        assert_eq!(book.reads("ses_2", Some(first)), Some(first));
+        assert_eq!(book.reads("ses_1", Some(next)), Some(next), "the next one has them as well");
+
+        assert!(!book.reaches(first, &seen(1, "connected")));
+        let away = seen(2, "reconnecting");
+        assert_eq!([(); 2].map(|()| book.reaches(first, &away)), [true, false]);
+        let mut other = view("t2", "ses_2", 1);
+        other["transport"] = json!("reconnecting");
+        assert!(!book.reaches(first, &told(other.clone())), "another task of the same connector");
+        other["owner"]["serverKey"] = json!("other");
+        assert!(book.reaches(first, &told(other)));
+        assert!(book.reaches(next, &away));
     }
 
     #[test]

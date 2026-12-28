@@ -151,7 +151,10 @@ fn a_text_typed_while_the_kept_ones_cannot_be_read_costs_none_of_them() {
             until(&mut rt, "what was typed before", |rt| value(rt, COMPOSER) == "half a thought");
         }
         quit(host, vec![rt]);
-        allow(0o600);
+        // What was read again is in the place of the file it was in.
+        if !is_open_again {
+            allow(0o600);
+        }
 
         for again in ["the next run", "the run after that"] {
             let host = world.start();

@@ -26,6 +26,8 @@ mod support;
 mod wave2;
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,6 +55,8 @@ use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::SavedAt;
+use codepuppy_platform::SystemHttpClient;
+use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
@@ -1445,6 +1449,94 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
     run.shows_packages();
     assert!(node(&run.rt, &card_of("notes")).is_none());
     run.quits();
+}
+
+// ── a computer without a network ─────────────────────────────────────────────────────────────
+
+/// Tells the program that runs a case of this part that it is kept on this computer.
+const NO_NETWORK: &str = "CODEPUPPY_CASE_WITHOUT_NETWORK";
+/// Nothing reaches another computer, and no name of one is known.
+const THIS_COMPUTER: &str = r#"
+    (version 1)
+    (allow default)
+    (deny network-outbound (remote ip))
+    (allow network-outbound (remote ip "localhost:*"))
+    (deny network-outbound (literal "/private/var/run/mDNSResponder"))
+"#;
+
+/// Runs `case` over a computer without a network, in a program of its own: the system keeps that and whatever it starts
+/// on this computer. Two programs are let out, which no fence lets run in another: the one that lists the processes,
+/// and a packaged engine, whose own fence leaves it one port of this computer.
+fn without_a_network(name: &str, case: impl FnOnce(&Machine)) {
+    if std::env::var_os(NO_NETWORK).is_some() {
+        let elsewhere = SocketAddr::from(([192, 0, 2, 1], 443));
+        let refused = TcpStream::connect_timeout(&elsewhere, PATIENCE).err().map(|error| error.kind());
+        assert_eq!(refused, Some(ErrorKind::PermissionDenied), "this computer has a network");
+        return case(&machine(name));
+    }
+    let place = TempRoot::new(&format!("{name}-engine"), BuildChannel::Dev);
+    let (install, source) = engine_of(&place.path);
+    let mut fence = String::from(THIS_COMPUTER);
+    let packaged = (source == "candidate").then(|| runtime_of(&install).canonicalize().unwrap());
+    for program in [PathBuf::from("/bin/ps")].into_iter().chain(packaged) {
+        fence.push_str(&format!("(allow process-exec* (literal {}) (with no-sandbox))\n", json!(program)));
+    }
+    let mut program = Command::new("/usr/bin/sandbox-exec");
+    program.args(["-p", &fence]).arg(std::env::current_exe().unwrap()).args([name, "--exact", "--nocapture"]);
+    assert!(program.env(NO_NETWORK, "").status().unwrap().success(), "{name}");
+}
+
+/// AC-14: without a network everything that is on this computer works and is switched as with one, also after another
+/// start, and what lies on its disk is installed. What would have to be fetched says so, and nothing of it is there.
+#[test]
+fn what_is_on_this_computer_is_installed_and_works_without_a_network() {
+    without_a_network("what_is_on_this_computer_is_installed_and_works_without_a_network", |machine| {
+        let (publisher, platform) = (Publisher::new(), &machine.world.platform);
+        assert!(machine.catalog.set(publisher.catalog()).is_ok());
+        publisher.publishes(platform, &[&notes(machine), &filing()]);
+        let (all, of_notes, other) = (&BROUGHT[..], &BROUGHT[..4], &BROUGHT[4..]);
+        // The servers of the connector that run.
+        let servers = || {
+            let own = processes_with("/server.mjs");
+            own.into_iter().filter(|line| line.contains(machine.world.root.path.to_str().unwrap())).count()
+        };
+
+        let mut run = Run::start(machine);
+        run.begins_with_notes();
+        assert_eq!((run.gets(), servers()), (of_notes.to_vec(), 1));
+        let session = run.session();
+        run.quits();
+
+        // Nobody stands in any more for what is elsewhere: the application asks the way it does for a user.
+        platform.state().offline = true;
+        assert!(machine.http.set(Arc::new(SystemHttpClient::default())).is_ok());
+        assert!(machine.egress_dialer.set(Arc::new(DirectDialer::default())).is_ok());
+        let mut run = Run::starts_again(machine, &session);
+        assert_eq!((run.gets(), servers()), (of_notes.to_vec(), 1), "what was installed before");
+        run.shows_packages();
+        run.installs("Filing");
+        let failed = said(&run.rt, Message::CustomizationConnectorFailed);
+        assert_eq!(label_of(&run.rt, WINDOW_ERROR_KEY), Some(failed));
+        assert!(node(&run.rt, &card_of("filing")).is_none());
+        assert_eq!(run.gets(), of_notes, "what cannot be fetched");
+        let (_, _, says) = skill("filing");
+        let file = machine.world.root.path.join("from-a-friend/filing/SKILL.md");
+        write(&file, says.as_bytes());
+        run.shows_packages();
+        import_from(&mut run.rt, file.to_str().unwrap());
+        press(&mut run.rt, "customization/consent:allow");
+        assert_eq!(run.gets(), all, "what lies on the disk");
+        run.switches("notes");
+        assert_eq!((run.gets(), servers()), (other.to_vec(), 0));
+        run.quits();
+
+        let mut run = Run::starts_again(machine, &session);
+        assert_eq!((run.gets(), servers()), (other.to_vec(), 0), "as it was left");
+        run.switches("notes");
+        assert_eq!((run.gets(), servers()), (all.to_vec(), 1));
+        run.quits();
+        assert_eq!(servers(), 0);
+    });
 }
 
 /// What the engine says of a summary without its headings.

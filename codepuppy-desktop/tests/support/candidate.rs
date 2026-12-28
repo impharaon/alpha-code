@@ -28,6 +28,7 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::composition::own_tools::own_tools;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+use codepuppy_platform::HttpExchangePort;
 use codepuppy_platform::proxy::{EgressDialer, EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
 use codepuppy_ui::Locale;
@@ -798,6 +799,8 @@ pub struct Machine {
     pub around: OnceLock<Around>,
     /// Optional egress dialer override for scenarios that test DNS/proxy/addressing rules locally.
     pub egress_dialer: OnceLock<Arc<dyn EgressDialer>>,
+    /// How the application asks other computers in place of the network of the test.
+    pub http: OnceLock<Arc<dyn HttpExchangePort>>,
     /// The catalog it takes in place of the published one, with who vouches for that.
     pub catalog: OnceLock<CatalogSource>,
 }
@@ -843,6 +846,7 @@ impl Machine {
             driver: OnceLock::new(),
             around: OnceLock::new(),
             egress_dialer: OnceLock::new(),
+            http: OnceLock::new(),
             catalog: OnceLock::new(),
         }
     }
@@ -913,7 +917,7 @@ impl Machine {
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),
             secrets: Arc::new(CountingSecrets::default()),
             key_store: world.keys.clone(),
-            http: world.network.clone(),
+            http: self.http.get().cloned().unwrap_or_else(|| world.network.clone()),
             browser: world.browser.clone(),
             engine: Some(activator.clone()),
             egress_listener: Some(Arc::new(BehindGateway {
@@ -1103,10 +1107,14 @@ pub fn engine_of(folder: &Path) -> (EngineInstall, &'static str) {
 /// The processes of this computer that run the engine of `install`, each by its number and its command line: one that
 /// took the place of another is told from it.
 pub fn processes_of(install: &EngineInstall) -> Vec<String> {
+    processes_with(install.entry.to_str().unwrap())
+}
+
+/// The processes of this computer with `text` on their command line, each by its number and that.
+pub fn processes_with(text: &str) -> Vec<String> {
     let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
-    let entry = install.entry.to_str().unwrap().to_owned();
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    listed.lines().filter(|line| line.contains(&entry)).map(str::to_owned).collect()
+    listed.lines().filter(|line| line.contains(text)).map(str::to_owned).collect()
 }
 
 /// The engine of this repository, started from its sources by `bun`. Its files are put into `app`.

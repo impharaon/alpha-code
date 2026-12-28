@@ -12,8 +12,8 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use crate::failure;
 use crate::turns::{item_key, mark, written};
 use crate::{
-    LINKS, STEPS, SubagentModelView, TASKS, TaskStateView, TaskView, TimeView, TimelineItemView, TimelineRowView,
-    ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
+    CONNECTOR_TASKS, LINKS, STEPS, SubagentModelView, TaskStateView, TaskView, TimeView, TimelineItemView,
+    TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, VIEWS, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -352,7 +352,7 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
 fn tasks((row, card): Call<'_>, are_over: bool, catalog: &I18nCatalog) -> impl Iterator<Item = Node> {
     let (key, mark) = (item_key(&row.part), mark(&row.part));
     let tasks = card.tasks.iter().enumerate().filter(move |(_, task)| task.state.is_over() == are_over);
-    tasks.map(move |(at, task)| task_card(&format!("{key}:task-{at}"), task, (TASKS, mark + at), catalog))
+    tasks.map(move |(at, task)| task_card(&format!("{key}:task-{at}"), task, (CONNECTOR_TASKS, mark + at), catalog))
 }
 
 /// What stands under the line of a call: what came of the tasks it went on with, and what opens the views of connectors.

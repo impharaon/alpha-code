@@ -68,6 +68,21 @@ fn one_package_for_two_projects_is_two_installs() {
 }
 
 #[test]
+fn a_card_was_about_the_definition_it_names_by_its_digest() {
+    let of = |definition: &str| InstallSubject {
+        id: PackageId::new("package:notes").unwrap(),
+        digest: sha256(definition.as_bytes()),
+        project: None,
+    };
+    let (this, other) = (of("as offered"), of("changed since"));
+    for shown in [None, Some(this.digest.to_hex()), Some(this.digest.to_prefixed())] {
+        assert!(this.was_shown(shown.as_deref()), "{shown:?}");
+        assert_eq!(other.was_shown(shown.as_deref()), shown.is_none(), "{shown:?}");
+    }
+    assert!(!this.was_shown(Some("")));
+}
+
+#[test]
 fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
     let subject = |digest: &str| InstallSubject {
         id: PackageId::new("package:notes").unwrap(),

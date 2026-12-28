@@ -1672,8 +1672,8 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。页面只能装到全部项目，装到单个项目要从对话里发起。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
-      "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
+      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
+      "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接。有意和 0.3.10 不同的一处：它更新一个已装的目录连接器时可以改成“只在当前项目”，原生端更新时不问装到哪里。理由有两条：0.3.10 从目录安装时也不给这个选择，只在更新时才出现；只想装到一个项目，对助手说“只在这个项目”就行。"
     },
     {
       "id": "ipc.local-import",
@@ -1760,6 +1760,7 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/process.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/container.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/local_app.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/own_connector.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connection/connectors.rs",
         "codepuppy-desktop/apps/desktop/src/composition/connectors.rs",
         "codepuppy-desktop/apps/desktop/src/composition/containers.rs",
@@ -1774,7 +1775,8 @@
         "ConnectionState",
         "LocalProcess",
         "PinnedImage",
-        "NeededApp"
+        "NeededApp",
+        "OwnConnector"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
@@ -1782,12 +1784,13 @@
         "codepuppy-desktop/tests/integration/engine_connectors.rs::the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credential",
         "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connection_test_is_what_the_engine_that_runs_the_connector_says",
         "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connector_works_only_when_the_application_it_works_in_can_be_reached",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_the_user_types_is_added_by_one_press_and_given_its_keys",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_credentials_of_packages_and_account_reach_the_engine_in_one_table_and_follow_every_change"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动；用容器启动的和连接本机应用的在打包应用里用替身走过，没有用真实的 Docker 和真实应用走过。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
+      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。自己的连接器在连接器页填名称、命令或地址和密钥就能加，移除和别的扩展一样。等待中的登录没有取消按钮。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动；用容器启动的和连接本机应用的在打包应用里用替身走过，没有用真实的 Docker 和真实应用走过。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
       "justification": "登录由宿主自己发起并等待，没有页面要回报结果。",
       "absentInNative": ["McpTask", "mcp_task"]
     },

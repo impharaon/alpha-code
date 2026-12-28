@@ -468,10 +468,19 @@ fn a_slow_file_and_a_slow_download_hold_up_no_decision_no_plan_and_no_change_of_
         ..CustomizationServices::default()
     });
     let host = start_host(&composition, signed_out_config(), &world);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        wait_until(what, || {
+            host.poll_background();
+            done()
+        });
+    };
     host.upsert_automation(hourly("auto-beside")).unwrap();
     let mut rt = runtime(host.open_window(Surface::Account), false);
     world.gateway.will_grant(grant("a", Edition::Cn, None));
+    // Every start looks into the catalog once by itself. This one finds no network, before the case begins.
+    network.0.release(1);
     browser_sign_in(&mut rt, &world.gateway, "account/sign-in", "code-a");
+    until("the look of the start", &|| network.0.entered() == 1);
     let epoch = host.account_snapshot().unwrap().epoch;
     let window = host.open_window(Surface::Conversation).window();
     let session = SessionId::new("ses_beside").unwrap();
@@ -483,13 +492,7 @@ fn a_slow_file_and_a_slow_download_hold_up_no_decision_no_plan_and_no_change_of_
     host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("note.md") }).unwrap();
     host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
     files.gate.wait_entered(1);
-    let until = |what: &str, done: &dyn Fn() -> bool| {
-        wait_until(what, || {
-            host.poll_background();
-            done()
-        });
-    };
-    until("the download", &|| network.0.entered() == 1);
+    until("the download", &|| network.0.entered() == 2);
 
     // Both are under way for as long as this takes.
     let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));

@@ -160,7 +160,7 @@ pub enum CatalogReadingState {
     Failed,
 }
 
-/// Pure freshness state machine for periodic catalog refresh when the Customization page opens.
+/// When the published catalog is asked again without anybody pressing for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CatalogFreshness {
     last: Option<(MonotonicInstant, bool)>,
@@ -175,13 +175,13 @@ impl CatalogFreshness {
         self.last = None;
     }
 
-    /// Whether a catalog refresh is due when the page is open (`was_open` = already open on the
-    /// prior turn): first open always fetches; reopening after failure or after [`CATALOG_KEPT_NANOS`]
-    /// fetches again.
-    pub fn is_due(&self, was_open: bool, now: MonotonicInstant) -> bool {
+    /// Whether the catalog is to be asked now. Every run asks once, whatever page is open: what was taken back while the
+    /// application was closed is known from then on. Later it is asked for whoever comes to see it (`is_opened`), when
+    /// the last answer did not hold or is older than [`CATALOG_KEPT_NANOS`], and not for a page that stays open.
+    pub fn is_due(&self, is_opened: bool, now: MonotonicInstant) -> bool {
         match self.last {
             None => true,
-            Some((at, is_good)) => !was_open && (!is_good || now.saturating_elapsed_since(at) > CATALOG_KEPT_NANOS),
+            Some((at, is_good)) => is_opened && (!is_good || now.saturating_elapsed_since(at) > CATALOG_KEPT_NANOS),
         }
     }
 

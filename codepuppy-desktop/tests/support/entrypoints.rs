@@ -806,10 +806,11 @@ impl Platform {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
     }
 
-    /// Every request in order but those for the list of the providers: every start asks for it, whoever is
-    /// signed in.
+    /// Every request in order but those for the list of the providers and the catalog of the extensions: every start
+    /// asks for them, whoever is signed in.
     pub fn asked_on_purpose(&self) -> Vec<(String, Option<String>)> {
-        self.state().asked.iter().filter(|(line, _)| line != PROVIDER_LIST_LINE).cloned().collect()
+        let is_of_a_start = |line: &str| line == PROVIDER_LIST_LINE || line.starts_with("GET /catalog/");
+        self.state().asked.iter().filter(|(line, _)| !is_of_a_start(line)).cloned().collect()
     }
 
     /// Whose credentials the requests for `line` carried.
@@ -2746,6 +2747,13 @@ pub fn choose_only(rt: &mut Runtime<WindowShell>, key: &str, message: Message) {
 pub fn package_status(rt: &Runtime<WindowShell>) -> Option<String> {
     let page = host_of(rt).page(id_of(rt)).unwrap();
     page.component::<StatusMark>("customization/detail-status")?.label.as_ref().map(words_of)
+}
+
+/// What the list says under the name of the package `id`, which is installed for every project.
+pub fn row_says(host: &DesktopHost, window: WindowId, id: &PackageId) -> Option<String> {
+    let item = ItemRef { id: id.clone(), scope: InstallScope::Global };
+    let page = host.page(window).unwrap();
+    page.component::<DirectoryRow>(&installed_key(&item))?.description.as_ref().map(words_of)
 }
 
 /// What the page of the extensions answers a press with.

@@ -180,26 +180,24 @@ fn refused_id(corpus: &Value, envelope: &Value) -> PackageId {
 }
 
 #[test]
-fn catalog_freshness_refreshes_on_first_open_after_failure_and_after_ten_minutes_only() {
+fn every_run_asks_the_catalog_once_and_a_page_that_opens_after_a_failure_or_ten_minutes() {
     let ten_minutes_nanos: u64 = 10 * 60 * 1_000_000_000;
     let t0 = MonotonicInstant::from_nanos(1_000);
     let mut freshness = CatalogFreshness::default();
     assert_eq!(freshness.reading(false), CatalogReadingState::Loading);
     assert_eq!(freshness.reading(true), CatalogReadingState::Known);
-    assert!(freshness.is_due(false, t0));
+    assert!(freshness.is_due(false, t0), "a run asks once, though no page is opened");
     assert!(freshness.is_due(true, t0));
 
     freshness.record(t0, true);
+    assert!(!freshness.is_due(false, t0));
     assert_eq!(freshness.reading(false), CatalogReadingState::Loading);
     let at_boundary = false;
     let past_boundary = true;
-    assert_eq!(freshness.is_due(false, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos)), at_boundary);
+    assert_eq!(freshness.is_due(true, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos)), at_boundary);
+    assert_eq!(freshness.is_due(true, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos + 1)), past_boundary);
     assert_eq!(
         freshness.is_due(false, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos + 1)),
-        past_boundary
-    );
-    assert_eq!(
-        freshness.is_due(true, MonotonicInstant::from_nanos(t0.nanos() + ten_minutes_nanos + 1)),
         at_boundary,
         "staying on an already-open page must not auto-refetch"
     );
@@ -207,8 +205,8 @@ fn catalog_freshness_refreshes_on_first_open_after_failure_and_after_ten_minutes
     freshness.record(t0, false);
     assert_eq!(freshness.reading(false), CatalogReadingState::Failed);
     assert_eq!(freshness.reading(true), CatalogReadingState::Known);
-    assert!(freshness.is_due(false, t0), "reopening after a failed check retries immediately");
-    assert!(!freshness.is_due(true, t0));
+    assert!(freshness.is_due(true, t0), "reopening after a failed check retries immediately");
+    assert!(!freshness.is_due(false, t0));
 
     freshness.reset();
     assert!(freshness.is_due(false, t0));

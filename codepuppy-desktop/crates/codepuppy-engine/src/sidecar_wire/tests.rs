@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::pipe_frame::CONTROL_ENVELOPE_VERSION;
+use codepuppy_extensions::language_service::LanguageState;
 use serde_json::{Value, json};
 
 use super::*;
@@ -1066,4 +1067,37 @@ fn a_folder_the_engine_opened_is_said_by_the_engines_name_for_it_and_waits_for_n
     assert_eq!(ready.method(), None);
     assert!(said(json!({ "type": kind })).is_err());
     assert!(said(json!({ "type": "ready", "directory": "/work/site" })).is_err());
+}
+
+/// `buildPackageLanguageStatus` of the same file.
+#[test]
+fn how_a_language_service_does_is_said_of_a_package_as_it_was_read_and_waits_for_no_answer() {
+    let (kind, digest) = ("codepuppy.package.lsp.status", Sha256Digest::hash_bytes(b"definition"));
+    let text = String::from;
+    let states = [
+        ("enabled", None, LanguageState::On),
+        ("dependency-missing", Some("pyright-langserver"), LanguageState::NoProgram(text("pyright-langserver"))),
+        ("start-error", Some("exit 1, api_key=abc"), LanguageState::NotStarted(text("exit 1, api_key=[REDACTED]"))),
+        ("protocol-error", Some("invalid message"), LanguageState::NotUnderstood(text("invalid message"))),
+        ("diagnostics-ready", None, LanguageState::Works),
+    ];
+    let message = |state: &str, detail: Option<&str>| {
+        let mut message = json!({
+            "type": kind, "packageId": "acme:py", "entryId": "lsp:py", "sourceName": "py", "treeDigest": digest.to_prefixed(),
+            "state": state,
+        });
+        message.as_object_mut().unwrap().extend(detail.map(|detail| (text("detail"), json!(detail))));
+        message
+    };
+    let sent: Vec<_> = states.iter().map(|(state, detail, _)| message(state, *detail)).collect();
+    let read = sent.iter().map(|sent| ("parseCodePuppySidecarInbound", sent.clone())).collect::<Vec<_>>();
+    assert_eq!(parsed_by(&read), sent, "the engine says it in no other way");
+    for ((.., state), sent) in states.into_iter().zip(sent) {
+        let taken = decode_inbound(&inbound(1, 7, kind, sent)).unwrap().message;
+        let package = PackageId::new("acme:py").unwrap();
+        let report = LanguageReport { package, digest, entry: text("lsp:py"), name: text("py"), state };
+        assert_eq!(taken, SidecarInbound::LanguageService(report));
+        assert_eq!(taken.method(), None);
+    }
+    assert!(decode_inbound(&inbound(1, 7, kind, message("asleep", None))).is_err());
 }

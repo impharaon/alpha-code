@@ -1255,6 +1255,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     host.shutdown(PATIENCE);
     drop((rt, host));
     let earlier = world.engine.start_count();
+    let looks = || world.platform.count("GET /catalog/v2/channels/trust.json");
+    let looked = looks();
 
     // An hour later the operating system starts the application for its schedule, without a window.
     world.clock.advance_millis(3_600_000);
@@ -1271,6 +1273,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     }
     assert_eq!((sent(), runs_of(&host).len()), (1, 1), "one slot, one run");
     assert_eq!(world.engine.start_count() - earlier, 1, "one primary engine");
+    assert_eq!(looks(), looked, "nobody is there who wants to know what extensions there are");
     world.engine.say(&session, "今天有三件事");
     world.engine.end_turn(&session);
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));

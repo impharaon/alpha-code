@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -59,6 +60,7 @@ use codepuppy_engine::{
     prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::published::PublishedList;
@@ -466,6 +468,8 @@ struct KnownEngine {
     egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
     opened: Mutex<VecDeque<String>>,
+    /// What it said of language services that the host has not taken in yet, the oldest first.
+    languages: Mutex<VecDeque<LanguageReport>>,
     /// The platform's endpoint it was started for.
     endpoint: Option<EndpointUrl>,
     /// The keys of providers it was started with, as [`told_apart`]. They are part of what it loaded then.
@@ -1017,6 +1021,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::FenceRevised(_)
         | SidecarInbound::FolderReady(_)
         | SidecarInbound::Connectors(_)
+        | SidecarInbound::LanguageService(_)
         | SidecarInbound::LaunchChanged(_)
         | SidecarInbound::LaunchEnded { .. }
         | SidecarInbound::PinnedFileCancelled { .. }
@@ -1168,6 +1173,17 @@ impl SidecarHost for EngineDesk {
                 (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
                     lock(&engine.opened).push_back(ready.directory);
+                }
+                (SidecarInbound::LanguageService(report), Some(engine)) => {
+                    // In line here, so that nothing older is taken in after it.
+                    lock(&engine.languages).push_back(report);
+                    let tell = |(engine, (answers, admitted)): (Arc<KnownEngine>, (SidecarAnswers, _))| {
+                        let said = iter::from_fn(|| lock(&engine.languages).pop_front());
+                        answers.language_services(&admitted, engine.generation, said);
+                    };
+                    if let Some(answers) = self.admitted() {
+                        aside((engine, answers), tell).ok();
+                    }
                 }
                 (SidecarInbound::Reloaded(report), Some(engine)) => match (report.request, report.outcome) {
                     (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => self.loaded(&engine, change),
@@ -2078,6 +2094,7 @@ impl ManagedEngineActivator {
             work: Mutex::default(),
             egress: self.egress.get().and_then(|egress| egress.desk()),
             opened: Mutex::default(),
+            languages: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { loads: given.connectors, last: given, revision: 0, receipt: None }),
@@ -2808,6 +2825,7 @@ pub(crate) mod tests {
             work: Mutex::default(),
             egress: None,
             opened: Mutex::default(),
+            languages: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
             handed: Mutex::new(Handed {

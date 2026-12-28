@@ -18,8 +18,11 @@ use codepuppy_extensions::foreign::{
 use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
 };
+use codepuppy_extensions::language_service::LanguageState;
+use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
+use codepuppy_models::BaseUrlRejection;
 use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::i18n::I18nCatalog;
@@ -27,8 +30,8 @@ use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
     AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
     CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
-    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, ProjectTrust, Reach, Reading, RuleView,
-    RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind, PartText, PartView,
+    ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
@@ -291,6 +294,22 @@ fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&
     }
 }
 
+/// How each language service of a package does, in the words of the released client.
+fn services(say: &I18nCatalog, services: &[(String, LanguageState)]) -> Option<String> {
+    let each = services.iter().map(|(name, state)| {
+        let words = match state {
+            LanguageState::On => say.text(Message::CustomizationLanguageOn).to_owned(),
+            LanguageState::NoProgram(program) => say.filled(Message::CustomizationLanguageNoProgram, program),
+            LanguageState::NotStarted(why) => say.filled(Message::CustomizationLanguageNotStarted, why),
+            LanguageState::NotUnderstood(why) => say.filled(Message::CustomizationLanguageNotUnderstood, why),
+            LanguageState::Works => say.text(Message::CustomizationLanguageWorks).to_owned(),
+        };
+        format!("{name} · {words}")
+    });
+    let and = if say.locale() == Locale::ZhCn { "；" } else { "; " };
+    (!services.is_empty()).then(|| each.collect::<Vec<_>>().join(and))
+}
+
 fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow) -> InstalledPackage {
     let package = &row.package;
     let language = language(known.locale);
@@ -305,6 +324,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
         status: status(row.standing.state()),
+        services: services(&I18nCatalog::new(known.locale), &row.services),
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,
@@ -476,6 +496,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         part,
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
+        own_connector: own_connector(window),
         foreign: foreign_import_view(&say, known, window),
         options,
         project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),
@@ -486,6 +507,44 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         skills: view.skills.iter().filter_map(prompt).collect(),
         cloud_tasks: Vec::new(),
     }
+}
+
+/// What `window` typed of a connector of the user's own.
+fn own_connector(window: &CustomizationWindow) -> OwnConnectorView {
+    let typed = window.own_connector();
+    OwnConnectorView {
+        is_remote: typed.is_remote,
+        name: typed.name.clone(),
+        command: typed.command.clone(),
+        address: typed.address.clone(),
+        settings: typed.settings.clone(),
+        secrets: typed.shown_secrets(),
+        refused: window.own_refused().map(own_refusal),
+        is_busy: window.adds_own(),
+    }
+}
+
+/// The field that keeps it from being added, and why.
+const fn own_refusal(refusal: OwnConnectorRefusal<BaseUrlRejection>) -> (OwnConnectorField, Message) {
+    let field = match refusal {
+        OwnConnectorRefusal::Name => OwnConnectorField::Name,
+        OwnConnectorRefusal::Command => OwnConnectorField::Command,
+        OwnConnectorRefusal::Settings => OwnConnectorField::Settings,
+        OwnConnectorRefusal::Secrets => OwnConnectorField::Secrets,
+        OwnConnectorRefusal::Address(why) => {
+            let why = match why {
+                BaseUrlRejection::InvalidUrl | BaseUrlRejection::EmbeddedCredentials => {
+                    Message::CustomizationOwnAddressInvalid
+                }
+                BaseUrlRejection::NotHttps => Message::CustomizationOwnAddressHttps,
+                BaseUrlRejection::Loopback => Message::CustomizationOwnAddressLocal,
+                BaseUrlRejection::HostShape => Message::CustomizationOwnAddressHost,
+                BaseUrlRejection::Port => Message::CustomizationOwnAddressPort,
+            };
+            return (OwnConnectorField::Address, why);
+        }
+    };
+    (field, Message::CustomizationOwnRefused)
 }
 
 fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceLabel {

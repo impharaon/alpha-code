@@ -195,6 +195,11 @@ impl RuntimeEntry {
     pub const fn live(&self) -> bool {
         self.enabled && !self.tripped
     }
+
+    /// The text its definition has in `field`.
+    pub fn text(&self, field: &str) -> Option<&str> {
+        self.entry.get(field).and_then(Value::as_str)
+    }
 }
 
 /// Where the engine loads a host plugin entry from.

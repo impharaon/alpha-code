@@ -4,12 +4,19 @@
 //! plugin-install,extension-status-projection}.ts`). The engine drops a whole answer for one member it does not know,
 //! and nothing in one says more than that: no path, no value of a key and no words of a service.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::assistant::{Found, InstallPlan, PackageKind, Publisher, Reaches};
-use codepuppy_extensions::chat_install::ChatInstallFailure;
+use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, Told};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::governance::InstallSubject;
+use codepuppy_extensions::settings::SettingKind;
 use codepuppy_extensions::standing::{ConnectorWait, Held, Standing, Works};
+use codepuppy_extensions::wants::{Want, Wanted};
+use codepuppy_storage::{RuntimeEntry, RuntimePackage};
 use serde::{Deserialize, Serialize};
 
 use super::{HubStatusItem, InstallSubjectFailure, JsonDocument, StatusObservation};
@@ -42,6 +49,14 @@ pub enum PackagePlace {
     OpencodeNpm,
     McpRegistry,
 }
+
+/// Those besides the catalog. This application looks in none of them.
+const ELSEWHERE: [PackagePlace; 4] = [
+    PackagePlace::ClaudeMarketplace,
+    PackagePlace::CodexMarketplace,
+    PackagePlace::OpencodeNpm,
+    PackagePlace::McpRegistry,
+];
 
 /// Why one of them says nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -142,6 +157,35 @@ pub struct SearchResult {
     pub candidates: Vec<Candidate>,
 }
 
+impl SearchResult {
+    /// What the search `search_id` for `query` `found` in the catalog; `None` where there is none to look in. `is_on`
+    /// says of a package whether it is on, where it is installed. That nobody looked anywhere else is said as well, so
+    /// that what is only there is not taken for missing.
+    pub fn of_catalog(
+        search_id: String,
+        query: String,
+        found: Option<Vec<Found>>,
+        is_on: impl Fn(&PackageId) -> Option<bool>,
+    ) -> Self {
+        let failed = |source, reason, detail: &str| PlaceAsked::Failed { source, reason, detail: detail.to_owned() };
+        let catalog = found.as_ref().map_or_else(
+            || failed(PackagePlace::Catalog, PlaceFault::Format, "Customization catalog is unavailable"),
+            |found| PlaceAsked::Ok { source: PackagePlace::Catalog, matched: found.len(), skipped: 0 },
+        );
+        let elsewhere = ELSEWHERE.map(|place| failed(place, PlaceFault::Network, "This app does not search there"));
+        let candidates = found.into_iter().flatten().map(|found| {
+            let installed = is_on(&found.id);
+            Candidate::of(found, installed)
+        });
+        Self {
+            search_id,
+            query,
+            candidates: candidates.collect(),
+            sources: [catalog].into_iter().chain(elsewhere).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum SourcesSearchReply {
@@ -229,6 +273,15 @@ pub enum HubInstallSubjectReply {
     Failed { ok: bool, code: InstallSubjectFailure },
 }
 
+impl From<ChatInstallFailure> for InstallSubjectFailure {
+    fn from(failure: ChatInstallFailure) -> Self {
+        match failure {
+            ChatInstallFailure::UnknownId => Self::UnknownEntry,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 impl HubInstallSubjectReply {
     pub fn shown(plan: InstallPlan, definition: &Sha256Digest) -> Self {
         Self::Shown { ok: true, subject: Box::new(plan.into()), reference_digest: definition.to_prefixed() }
@@ -253,6 +306,20 @@ pub struct InstalledPart {
     pub kind: &'static str,
     pub host_name: String,
     pub source_name: String,
+}
+
+impl InstalledPart {
+    /// Those of the installed `package` the engine has a name for.
+    pub fn all_of(package: &RuntimePackage) -> Vec<Self> {
+        let parts = package.entries.iter().filter_map(|entry| {
+            Some(Self {
+                kind: LedgerEntryKind::of_word(entry.text("kind")?)?.word(),
+                host_name: entry.host_name.clone()?,
+                source_name: entry.text("sourceName")?.to_owned(),
+            })
+        });
+        parts.collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -295,6 +362,20 @@ pub struct HubRequestRecord {
 }
 
 impl HubRequestRecord {
+    /// How the install goes that a tool asked for as `request`. `parts` are those of what is installed.
+    pub fn of<Q, E: InstallFailure + Clone>(
+        request: String,
+        install: &ChatInstall<Q, E>,
+        parts: impl FnOnce(&InstallSubject) -> Vec<InstalledPart>,
+    ) -> Self {
+        let record = Self::submitted(request, install.name.clone());
+        match install.goes.told() {
+            Told::OnItsWay => record,
+            Told::Installed { subject, was_there } => record.installed(&subject.id, parts(subject), was_there),
+            Told::Failed(failure, detail) => record.failed(failure, detail),
+        }
+    }
+
     /// The install of the package called `name` that a tool asked for as `request` is under way.
     pub const fn submitted(request: String, name: String) -> Self {
         Self { request_id: request, stage: "submitted", display_name: name, package_id: None, outcome: None }
@@ -389,7 +470,47 @@ pub struct PackageAuthorizationReply {
     result: AuthorizationResult,
 }
 
+/// What a package as a whole is called where a part of it is meant.
+const WHOLE: &str = "$package";
+
+impl AuthorizationItem {
+    /// What the installed `package`, which the user knows as `name`, wants.
+    fn of(want: Want, package: &RuntimePackage, name: &str) -> Self {
+        let Want { part, id, label, is_there, what } = want;
+        let entry = package.entries.iter().find(|entry| part.is_some() && entry.text("id") == part.as_deref());
+        let service_name = entry.and_then(|entry| entry.host_name.as_deref()).unwrap_or(name).to_owned();
+        let component_id = part.unwrap_or_else(|| WHOLE.to_owned());
+        let by = |prerequisite_id| WantedBy { component_id, prerequisite_id, service_name, label };
+        match what {
+            Wanted::SignIn => {
+                let status = if is_there { "connected" } else { "needs_auth" };
+                Self::McpOauth { by: by(id), authenticated: is_there, status }
+            }
+            Wanted::Key => Self::Secret { by: by(id), saved: is_there },
+            Wanted::Option { kind, help, required, sensitive } => Self::Option {
+                by: by(format!("{}#option:{id}", package.package_id)),
+                key: id,
+                value: match kind {
+                    SettingKind::Text => "string",
+                    SettingKind::Number => "number",
+                    SettingKind::Switch => "boolean",
+                },
+                description: help,
+                required,
+                sensitive,
+                configured: is_there,
+            },
+        }
+    }
+}
+
 impl PackageAuthorizationReply {
+    /// What the installed `package`, which the user knows as `name`, `wants` of them.
+    pub fn of(package: &RuntimePackage, name: &str, wants: Vec<Want>) -> Self {
+        let items = wants.into_iter().map(|want| AuthorizationItem::of(want, package, name));
+        Self::known(package.package_id.clone(), items.collect())
+    }
+
     pub const fn known(package_id: String, items: Vec<AuthorizationItem>) -> Self {
         Self { result: AuthorizationResult::Known { ok: true, package_id, items } }
     }
@@ -413,6 +534,13 @@ pub struct HubDiagnosticsRequest {
 pub struct MissingKey {
     pub id: String,
     pub label: String,
+}
+
+impl MissingKey {
+    /// All of `keys`, which are the names by the ids.
+    pub fn all_of(keys: BTreeMap<String, String>) -> Vec<Self> {
+        keys.into_iter().map(|(id, label)| Self { id, label }).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -484,6 +612,27 @@ pub struct PartDiagnosis {
     pub name: String,
     #[serde(flatten)]
     pub is: Readiness,
+}
+
+impl PartDiagnosis {
+    /// That of `entry`, which `is` so far; `None` for one of a kind a diagnosis does not know (`COMPONENT_KINDS` of
+    /// `extension-status-projection.ts`).
+    pub fn of(entry: &RuntimeEntry, is: Readiness) -> Option<Self> {
+        use LedgerEntryKind as Kind;
+        let kind = Kind::of_word(entry.text("kind")?)?;
+        let is_known = match kind {
+            Kind::Skill | Kind::Agent | Kind::Command | Kind::Mcp | Kind::Cloud | Kind::HostPlugin => true,
+            Kind::Hook | Kind::Lsp | Kind::Monitor | Kind::OutputStyle => false,
+        };
+        let name = entry.text("sourceName")?;
+        is_known.then_some(Self {
+            component_id: entry.text("id")?.to_owned(),
+            kind: kind.word(),
+            enabled: entry.enabled,
+            name: entry.host_name.as_deref().unwrap_or(name).to_owned(),
+            is,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

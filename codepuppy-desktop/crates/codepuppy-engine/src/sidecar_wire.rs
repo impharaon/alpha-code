@@ -42,6 +42,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
+use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_models::suggestion_counts;
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_platform::HostTarget;
@@ -108,7 +109,7 @@ use execution::{
     EgressNoticeMessage, FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage,
     NetworkSnapshotBody, ToolPolicyWriteBody,
 };
-use packages::{PackageManagerBody, SkillConsentBody};
+use packages::{LanguageStatusBody, PackageManagerBody, SkillConsentBody};
 
 /// Envelope kinds of every message of the families.
 pub mod kind {
@@ -188,6 +189,7 @@ pub mod kind {
     pub const SKILL_CONSENT_REQUEST: &str = "codepuppy.skill-consent.request";
     pub const SKILL_CONSENT_REPLY: &str = "codepuppy.skill-consent.reply";
     pub const PACKAGE_LSP_OPEN: &str = "codepuppy.package.lsp.open";
+    pub const PACKAGE_LSP_STATUS: &str = "codepuppy.package.lsp.status";
     pub const PACKAGE_LOCATION_READY: &str = "codepuppy.package.location.ready";
     pub const VIDEO_UNDERSTAND: &str = "codepuppy.video.understand";
     pub const VIDEO_UNDERSTAND_REPLY: &str = "codepuppy.video.understand.reply";
@@ -1785,6 +1787,8 @@ pub enum SidecarInbound {
     FenceRevised(FenceRevisionAnswer),
     /// The engine has opened a folder and works in it: its packages' connectors can be added there.
     FolderReady(FolderReady),
+    /// How a language service of a package does.
+    LanguageService(LanguageReport),
     Unfence(UnfenceRequest),
     NetworkActivity(NetworkActivityReport),
     ToolPolicyWrite(ToolPolicyWriteRequest),
@@ -1840,7 +1844,8 @@ impl SidecarInbound {
             | Self::Reloaded(_)
             | Self::FenceRevised(_)
             | Self::FolderReady(_)
-            | Self::Connectors(_) => return None,
+            | Self::Connectors(_)
+            | Self::LanguageService(_) => return None,
         })
     }
 }
@@ -1996,6 +2001,9 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
                 event: ConnectorNews,
             }
             SidecarInbound::Connectors(Box::new(uncorrelated::<ConnectorEventBody>(control)?.event))
+        }
+        kind::PACKAGE_LSP_STATUS => {
+            SidecarInbound::LanguageService(uncorrelated::<LanguageStatusBody>(control)?.into())
         }
         kind::UNFENCE => SidecarInbound::Unfence(uncorrelated(control)?),
         kind::NETWORK_ACTIVITY => SidecarInbound::NetworkActivity(family2::<NetworkActivityBody>(control)?.into()),

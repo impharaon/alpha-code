@@ -376,6 +376,9 @@ impl DesktopHost {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
             }
             PageTextField::Import => core.own::<ExtensionsScope>().type_import(window, text),
+            PageTextField::OwnConnector(field) => {
+                core.own::<ExtensionsScope>().type_own_connector(window, field, text);
+            }
             PageTextField::Builtin => core.own::<ExtensionsScope>().type_builtin(window, text),
             PageTextField::PackageSearch => core.own::<ExtensionsScope>().type_search(window, text),
             PageTextField::Option { field, .. } => core.own::<ExtensionsScope>().type_option(window, field, text),

@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::definition::PackageDefinition;
 use crate::key::PackageKey;
 
 /// Project trust for project-scoped packages; global packages need none.
@@ -35,6 +36,19 @@ pub struct InstallSubject {
     pub id: PackageId,
     pub digest: Sha256Digest,
     pub project: Option<CanonicalDirectory>,
+}
+
+impl InstallSubject {
+    /// That of an install of `definition` for `project`, or for all of them.
+    pub fn of(definition: &PackageDefinition, project: Option<&CanonicalDirectory>) -> Self {
+        Self { id: definition.id.clone(), digest: definition.digest, project: project.cloned() }
+    }
+
+    /// Whether a card was about this that calls the definition it is about `shown`, with the name of the hash before
+    /// it or without. One that says nothing of it says nothing against it.
+    pub fn was_shown(&self, shown: Option<&str>) -> bool {
+        shown.is_none_or(|shown| shown == self.digest.to_hex() || shown == self.digest.to_prefixed())
+    }
 }
 
 /// Whether a waiting card or running install still belongs to the active account.

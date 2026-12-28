@@ -202,6 +202,16 @@ fn a_new_ledger_has_exactly_the_fifteen_tables_in_wal_with_enforced_keys() {
 }
 
 #[test]
+fn a_scope_of_the_ledger_has_the_folder_of_its_project_and_none_without_one() {
+    let LedgerScope::Project { project: shop, path } = project() else { panic!() };
+    for scope in [LedgerScope::Global, project()] {
+        assert_eq!(LedgerScope::of(scope.install_scope(), scope.project_path().cloned()), Some(scope));
+    }
+    assert_eq!(LedgerScope::of(InstallScope::Global, Some(path)), None);
+    assert_eq!(LedgerScope::of(InstallScope::Project { project_id: shop }, None), None);
+}
+
+#[test]
 fn changes_are_refused_until_recovery_has_run() {
     let (_root, layout, hardening) = root("db-not-recovered");
     let db = PackagesDb::open(&layout, hardening).unwrap();

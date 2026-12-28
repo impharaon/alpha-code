@@ -725,7 +725,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["customization/request", "CatalogSource"],
-    says: { gap: "目录验签", justification: "状态直接从领域快照取" },
+    says: { gap: "目录验签", justification: "只在当前项目" },
     published:
       /^(ext-hub-.+|ext-remote-catalog|ext-install-(package|catalog)|extensions-install|ext-package-(installed|detail)|ext-seed-browse|ext-curation-blob|ext-check-package-updates)$/,
   },
@@ -756,7 +756,7 @@ export const IPC: Record<string, Binding> = {
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
-    seen: ["credentials_of", "EngineConnectors", "AuthorizationRequest", "mcpServers"],
+    seen: ["credentials_of", "EngineConnectors", "AuthorizationRequest", "mcpServers", "OWN_CONNECTOR_ADD"],
     absent: ["McpTask", "mcp_task"],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:

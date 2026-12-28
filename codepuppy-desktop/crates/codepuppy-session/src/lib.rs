@@ -937,8 +937,10 @@ pub enum Command {
     SetTrustedToolBindings {
         bindings: TrustedBindingSet,
     },
-    /// The engine event stream dropped; every timeline waits for a history snapshot.
+    /// The engine event stream dropped; every timeline waits for a history snapshot. The engine may be there all the same.
     StreamDisconnected,
+    /// The engine is gone, and its stream with it: it will not tell the end of a turn that a go-back waits for.
+    EngineGone,
     /// The engine ended while the user was still asked about these calls of `session`.
     EndUnanswered {
         session: SessionId,

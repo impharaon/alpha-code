@@ -141,6 +141,27 @@ fn a_broken_stream_reopens_after_its_cursor_and_reports_the_gap() {
     assert_eq!(requests[1].header("last-event-id"), Some("41"), "the stream's own id wins over the event's");
 }
 
+/// Nobody knows what an event said that is no JSON. It is missing like one that never came, and the stream goes on.
+#[test]
+fn an_event_that_cannot_be_read_is_a_gap() {
+    let (server, feeds) = event_server(1);
+    let subscription = subscription(&server);
+    let stream = subscription.subscribe();
+    send(&feeds[0], "evt_1", "server.connected", json!({}));
+    feeds[0].send(String::from("data: {\"id\":\"evt_2\",\"type\":\"permission.asked\",\"da\n\n")).unwrap();
+    send(&feeds[0], "evt_3", "model.updated", json!({}));
+    let heard: Vec<_> = (0..3).filter_map(|_| stream.recv_timeout(Duration::from_secs(2))).collect();
+    let cursor = EventCursor::new("evt_1");
+    assert_eq!(
+        heard,
+        [
+            EngineLiveNotification::Connected,
+            EngineLiveNotification::GapDetected { cursor },
+            EngineLiveNotification::ModelsChanged
+        ]
+    );
+}
+
 #[test]
 fn stopping_breaks_a_waiting_read_and_closes_every_subscriber() {
     let (server, feeds) = event_server(1);

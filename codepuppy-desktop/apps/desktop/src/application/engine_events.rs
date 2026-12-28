@@ -19,7 +19,7 @@ use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{FolderAccess, PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
-use codepuppy_session::{ChatListing, LiveEngine};
+use codepuppy_session::{ChatListing, Command as SessionCommand, LiveEngine};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::{ApprovalsView, DeskWork};
@@ -495,7 +495,7 @@ impl HostCore {
             engine.left_a_chat();
         }
         if is_lost || left_a_chat {
-            self.stream_changed(codepuppy_session::Command::StreamDisconnected);
+            self.stream_changed(SessionCommand::EngineGone);
             let news = &mut self.server.news;
             news.left_open.extend(news.histories.forget_all());
             news.left_open.extend(news.opened.keys().cloned());
@@ -520,7 +520,7 @@ impl HostCore {
     /// later: only the desk knows.
     fn end_unanswered(&mut self) {
         for (session, calls) in self.approvals.view().unanswered() {
-            self.stream_moved(codepuppy_session::Command::EndUnanswered { session, calls });
+            self.stream_moved(SessionCommand::EndUnanswered { session, calls });
         }
     }
 
@@ -572,6 +572,24 @@ impl HostCore {
         self.tell_desk();
     }
 
+    /// The engine of `generation` talks, and what it said before may not have been heard: what the timelines hold is of
+    /// then, so each waits for its history.
+    fn look_up_all(&mut self, generation: EngineGeneration) {
+        self.stream_changed(SessionCommand::StreamReconnected { generation });
+        // Questions may have come and gone while nobody listened.
+        let asked: Vec<_> = self.server.news.questions.values().cloned().collect();
+        let open: Vec<_> = self.open_folders().collect();
+        // Those of a run nobody attends are taken back, whether or not a window shows its project.
+        let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
+        let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
+        let news = &mut self.server.news;
+        news.question_folders.want_each(due);
+        // So may subagents, and what one waits for is said once.
+        news.lines.want(None);
+        // Also one of which no timeline is here yet.
+        news.histories.want_each(news.left_open.iter().cloned());
+    }
+
     fn engine_reported(&mut self, generation: EngineGeneration, report: EngineLiveNotification) {
         match report {
             EngineLiveNotification::SessionEvent { session, event, .. } => {
@@ -581,27 +599,17 @@ impl HostCore {
                     self.server.news.histories.want(session);
                 }
             }
-            // What the timelines hold is of an earlier stream: each waits for its history.
-            EngineLiveNotification::Connected => {
-                self.stream_changed(codepuppy_session::Command::StreamReconnected { generation });
-                // Questions may have come and gone while nobody listened.
-                let asked: Vec<_> = self.server.news.questions.values().cloned().collect();
-                let open: Vec<_> = self.open_folders().collect();
-                // Those of a run nobody attends are taken back, whether or not a window shows its project.
-                let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
-                let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
-                let news = &mut self.server.news;
-                news.question_folders.want_each(due);
-                // So may subagents, and what one waits for is said once.
-                news.lines.want(None);
-                // Also one of which no timeline is here yet.
-                news.histories.want_each(news.left_open.iter().cloned());
+            EngineLiveNotification::Connected => self.look_up_all(generation),
+            // Whatever else the engine says may be among what was missed.
+            EngineLiveNotification::GapDetected { .. } => {
+                self.look_up_all(generation);
+                self.server.news.models.want(());
+                self.server.chats_changed();
+                self.connectors_changed();
+                self.workspace.service().views_unknown();
             }
-            EngineLiveNotification::Disconnected { .. }
-            | EngineLiveNotification::GapDetected { .. }
-            | EngineLiveNotification::Closed { .. } => {
-                self.stream_changed(codepuppy_session::Command::StreamDisconnected);
-            }
+            EngineLiveNotification::Disconnected { .. } => self.stream_changed(SessionCommand::StreamDisconnected),
+            EngineLiveNotification::Closed { .. } => self.stream_changed(SessionCommand::EngineGone),
             EngineLiveNotification::HistoryRequired { session } => self.server.news.histories.want(session),
             EngineLiveNotification::HelperStarted(helper) => self.helper_found(helper),
             EngineLiveNotification::ApprovalAsked(asked) => {
@@ -668,7 +676,7 @@ impl HostCore {
 
     /// The stream broke or came back: events may be missing, so the history of every session that
     /// now waits for it is read, also of one whose earlier read is still under way.
-    fn stream_changed(&mut self, change: codepuppy_session::Command) {
+    fn stream_changed(&mut self, change: SessionCommand) {
         let waiting = self.stream_moved(change);
         self.server.news.histories.want_each(waiting);
     }
@@ -2535,6 +2543,31 @@ mod tests {
             let cards: Vec<_> = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
             assert_eq!(cards, card, "{asks}");
         }
+    }
+
+    /// Events are missing, and the stream goes on: whatever may have been said in them is looked up, not the chats alone.
+    #[test]
+    fn what_was_said_in_a_gap_is_looked_up() {
+        let (host, engine, window) = chat("gap");
+        *engine.chats.lock().unwrap() = Some(vec![kept(&host, window, "ses_1", Some("之前"), 10)]);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ChatsChanged);
+        settle(&host);
+        let directory = host.chat(window).unwrap().directory;
+        *engine.waits.lock().unwrap() =
+            vec![EngineElicitation { prompt: question("frm_1", "global"), directory: Ok(directory.clone()) }];
+        *engine.chats.lock().unwrap() = Some(vec![kept(&host, window, "ses_1", Some("之后"), 20)]);
+        engine.lines.lock().unwrap().push(line("ses_child", "ses_1", true));
+        engine.histories.lock().unwrap().extend([Ok(history(9)), Ok(history(9))]);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::GapDetected { cursor: None });
+        settle(&host);
+        let core = host.core.borrow();
+        let snapshot = core.conversation.snapshot();
+        let title = snapshot.chats_in(&directory, "").first().and_then(|chat| chat.title.clone());
+        let status = snapshot.timeline(&session("ses_1")).map(|chat| chat.status().clone());
+        assert_eq!(
+            (waiting_questions(&host), title.as_deref(), snapshot.helper(&session("ses_child")).is_some(), status),
+            (vec![String::from("frm_1")], Some("之后"), true, Some(codepuppy_session::ExecutionStatus::Idle))
+        );
     }
 
     /// T17: the engine watches the folders that are open, and is told that they are; none is started for it.

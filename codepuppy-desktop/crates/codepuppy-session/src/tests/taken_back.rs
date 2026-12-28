@@ -260,9 +260,12 @@ fn a_message_the_engine_was_at_first_comes_back_nowhere() {
         engine.goes_on(&mut sessions);
         assert_eq!((has(&sessions, &chat), aside(&sessions, &chat)), (of(since, &[], &[]), Vec::new()));
         assert!(engine.let_go.is_empty() && !sessions.snapshot().has_a_next_step());
-        // A press that comes too late asks for nothing.
+        // A press that comes too late changes nothing. The engine is asked once more only if it did not say so by itself.
         sessions.take_back_waiting(&chat, &item, dir());
-        assert_eq!((has(&sessions, &chat).0.as_str(), sessions.snapshot().has_a_next_step()), (since, false));
+        assert_eq!(sessions.snapshot().has_a_next_step(), !is_heard_first);
+        engine.goes_on(&mut sessions);
+        assert_eq!((has(&sessions, &chat), aside(&sessions, &chat)), (of(since, &[], &[]), Vec::new()));
+        assert!(engine.let_go.is_empty() && !sessions.snapshot().has_a_next_step());
     }
 }
 
@@ -459,7 +462,7 @@ fn what_nobody_here_sent_comes_back_as_the_engine_has_it() {
         PromptPartSnapshotV1::Text { text } => Some(text.as_str()),
         _ => None,
     });
-    let text = ["said"].into_iter().chain(texts).collect::<Vec<_>>().join("\n\n");
+    let text = ["said"].into_iter().chain(texts).collect::<Vec<_>>().join("\n");
     let mut sessions = SessionService::new();
     let item = engine.takes_in(&mut sessions, "msg_of_another", &text);
     assert!(sessions.snapshot().outgoing.is_empty());
@@ -529,32 +532,38 @@ fn what_is_taken_back_goes_whatever_keeps_a_message_from_going_out() {
     }
 }
 
-/// The last press counts while the engine has the message still: it goes out now, or it is nowhere.
+/// The last press counts while the engine has the message still: it goes out now, or it is nowhere. One that is stopped
+/// after it was to go out is no longer one the user goes on writing.
 #[test]
 fn another_press_on_it_counts_instead() {
     let chat = key(1, Some("ses_1"));
-    for press in ["now", "remove", "stop"] {
+    for press in ["now", "now, and stop", "remove", "stop"] {
         let (mut sessions, ids, mut engine) = (SessionService::new(), SequentialIdMint::default(), Engine::default());
         writes(&mut sessions, &chat, "said");
         let item = engine.gets(&mut sessions, &ids, &chat);
         writes(&mut sessions, &chat, "since");
         sessions.take_back_waiting(&chat, &item, dir());
         match press {
-            "now" => {
+            "now" | "now, and stop" => {
                 let now = Command::SendNow { key: chat.clone(), directory: dir(), item: item.clone() };
                 sessions.apply(now).unwrap();
+                if press == "now, and stop" {
+                    engine.goes_on(&mut sessions);
+                    sessions.stop_waiting_in(&chat);
+                }
             }
             "remove" => assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None)),
             _ => _ = sessions.set_outgoing_wish(&MessageId::new(item.as_str()).unwrap(), OutgoingWish::BackToDraft),
         }
         engine.goes_on(&mut sessions);
-        let (text, waits) = match press {
-            "now" => ("since", 1),
-            "remove" => ("since", 0),
-            _ => ("since\n\nsaid", 0),
+        let (text, is_beside, waits) = match press {
+            "now" => ("since", &[][..], 1),
+            "now, and stop" => ("since", &["said"][..], 0),
+            "remove" => ("since", &[][..], 0),
+            _ => ("since\n\nsaid", &[][..], 0),
         };
         assert_eq!((has(&sessions, &chat).0.as_str(), engine.queue.len()), (text, waits), "{press}");
-        assert_eq!(aside(&sessions, &chat), Vec::<String>::new(), "{press}");
+        assert_eq!(aside(&sessions, &chat), is_beside, "{press}");
     }
 }
 

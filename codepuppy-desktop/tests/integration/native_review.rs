@@ -724,3 +724,32 @@ fn what_is_typed_on_a_line_outlives_the_application() {
     assert_eq!(chips(&rt)[0].0, "main.rs:2 · \"old，再看一遍\"");
     assert_eq!(world.engine.prompts(), sent, "nobody sent it");
 }
+
+/// A comment goes with a message while its text is open, and the user did not change it: it does not come back, whether
+/// they go on with another line, close it or say that it is good as it is.
+#[test]
+fn a_comment_that_went_out_as_it_was_does_not_come_back_from_the_field_it_was_open_in() {
+    for way_out in ["another line", "saved", "closed"] {
+        let world = World::new("review-comment-unchanged");
+        repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+        let (host, mut rt) = window(&world, Some("site"));
+        let session = commented(&world, &mut rt, "acct_review_unchanged");
+        change_comment(&mut rt);
+        let sent = world.engine.prompts();
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "the message", |rt| world.engine.prompts() > sent && chips(rt).is_empty());
+        assert!(posted(&world).contains("note: old\n"));
+        match way_out {
+            "another line" => press(&mut rt, &way(3, ChangeSide::Old)),
+            "saved" => press(&mut rt, SAVE),
+            _ => {
+                host.close_window(rt.state.window());
+                rt = opened(host.open_window(Surface::Conversation).headless(WIDE, Env::new(false, 2.0)));
+                open_chat(&world, &rt, "/site", &session);
+                until(&mut rt, "the chat", |rt| drawn(rt).iter().any(|(_, text)| text == "change the site"));
+            }
+        }
+        refresh(&mut rt);
+        assert_eq!(chips(&rt), Vec::new(), "{way_out}");
+    }
+}

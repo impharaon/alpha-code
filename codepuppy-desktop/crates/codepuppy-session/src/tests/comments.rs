@@ -487,3 +487,19 @@ fn what_is_being_written_is_with_its_line_when_the_window_is_gone() {
         assert_eq!((typed_in(&sessions, &chat), notes(&sessions, &chat)), (None, kept));
     }
 }
+
+/// A comment goes with a message while it is open. What was not changed in it is no new comment, and what was is one.
+#[test]
+fn words_that_went_out_as_they_were_do_not_come_back() {
+    let ids = SequentialIdMint::default();
+    for (typed, kept) in [("one", vec![]), (" one\n", vec![]), ("one, but better", vec!["one, but better"])] {
+        let (mut sessions, chat) = (SessionService::new(), key(1, Some("ses_1")));
+        let of = line("a.ts", ChangeSide::New, 1, true, "x");
+        let one = sessions.comment(&chat, of.clone(), String::from("one"));
+        sessions.begin_comment(chat.clone(), of.clone(), Some(one));
+        sessions.type_comment(chat.window, typed.to_owned());
+        send(&mut sessions, &chat, &ids, PromptAdmission::Admitted.into());
+        sessions.put_comment_down(chat.window);
+        assert_eq!(notes(&sessions, &chat), kept, "{typed:?}");
+    }
+}

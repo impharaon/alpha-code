@@ -356,7 +356,7 @@ impl SessionService {
     pub fn put_comment_down(&mut self, window: WindowId) -> Option<CommentWriting> {
         let writing = self.give_up_comment(window)?;
         let note = writing.text.trim();
-        if note.is_empty() {
+        if note.is_empty() || writing.began.as_ref().is_some_and(|began| began.note == note) {
             return Some(writing);
         }
         let there = self.snapshot.comments_of(&writing.draft).iter().find(|comment| Some(comment.id) == writing.of());

@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Program, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::layout::BuildChannel;
@@ -210,7 +211,7 @@ fn an_export_goes_where_the_user_says_and_is_shown_there() {
     assert_eq!(desktop.says(), refused(Message::ChatsNothingToCopy));
     assert!(desktop.rt.file_dialog().is_none(), "nobody is asked where nothing is to go");
 
-    let _engine = desktop.keeps_a_chat();
+    let engine = desktop.keeps_a_chat();
     desktop.runs(Command::ExportChats);
     let (kind, options) = desktop.rt.file_dialog().expect("the window of the system");
     assert_eq!((kind, options.title.as_str()), (FileDialogKind::Save, "导出会话数据库"));
@@ -222,7 +223,7 @@ fn an_export_goes_where_the_user_says_and_is_shown_there() {
     desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
     desktop.settles();
     assert_eq!(chats_in(&place), "第一条对话\n");
-    assert_eq!(*desktop.folders.shown.lock().unwrap(), [place]);
+    assert_eq!(*desktop.folders.shown.lock().unwrap(), std::slice::from_ref(&place));
     assert!(desktop.backups().is_empty(), "it is no backup");
 
     // Closed without a place.
@@ -230,6 +231,15 @@ fn an_export_goes_where_the_user_says_and_is_shown_there() {
     desktop.rt.resolve_file_dialog(None).unwrap();
     desktop.settles();
     assert_eq!((desktop.says(), desktop.folders.shown.lock().unwrap().len()), (None, 1));
+
+    // The chats were gone before the user said where, in the place of the first export.
+    desktop.runs(Command::ExportChats);
+    drop(engine);
+    fs::remove_file(desktop.database()).unwrap();
+    desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    desktop.settles();
+    assert_eq!(desktop.says(), refused(Message::ChatsNothingToCopy));
+    assert_eq!(chats_in(&place), "第一条对话\n");
 }
 
 /// The user agreed to replace what the dialog showed them, and nothing that came there since.
@@ -264,6 +274,38 @@ fn an_export_leaves_what_another_program_put_there_meanwhile() {
     assert_eq!((desktop.says(), chats_in(&place)), (None, String::from("第一条对话\n")));
 }
 
+/// Another program saves under the very name the copy is about to take, as soon as something stands there.
+#[test]
+fn what_another_program_saves_at_the_moment_of_an_export_is_not_replaced() {
+    let mut desktop = Desktop::new("chats-same-moment");
+    let _engine = desktop.keeps_a_chat();
+    let place = desktop.outside.folder.path.join("chats.db");
+    let theirs = place.with_extension("new");
+    let mut gone = 0;
+    for _ in 0..200 {
+        fs::remove_file(&place).ok();
+        fs::write(&theirs, "theirs").unwrap();
+        desktop.runs(Command::ExportChats);
+        let other = std::thread::spawn({
+            let (place, theirs) = (place.clone(), theirs.clone());
+            move || {
+                let until = Instant::now() + Duration::from_secs(10);
+                while !place.exists() {
+                    assert!(Instant::now() < until, "nothing came to the place");
+                }
+                fs::rename(theirs, place).unwrap();
+            }
+        });
+        desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
+        desktop.settles();
+        other.join().unwrap();
+        gone += usize::from(fs::read(&place).unwrap() != b"theirs");
+    }
+    assert_eq!(gone, 0, "of 200 files of the other program");
+    let left = fs::read_dir(&desktop.outside.folder.path).unwrap().count();
+    assert_eq!(left, 1, "nothing it began is left");
+}
+
 /// A copy of a damaged database would be believed.
 #[test]
 fn a_copy_that_is_not_whole_is_not_kept_and_said() {
@@ -273,12 +315,16 @@ fn a_copy_that_is_not_whole_is_not_kept_and_said() {
     desktop.runs(Command::BackUpChats);
     assert_eq!((desktop.says(), desktop.backups()), (refused(Message::ChatsNotBackedUp), Vec::new()));
 
-    desktop.runs(Command::ExportChats);
     let place = desktop.outside.folder.path.join("chats.db");
-    desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
-    desktop.settles();
-    assert_eq!(desktop.says(), refused(Message::ChatsNotExported));
-    assert!(!place.exists() && desktop.folders.shown.lock().unwrap().is_empty());
+    for there in [None, Some("what the user has there")] {
+        there.into_iter().for_each(|there| fs::write(&place, there).unwrap());
+        desktop.runs(Command::ExportChats);
+        desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
+        desktop.settles();
+        assert_eq!(desktop.says(), refused(Message::ChatsNotExported), "{there:?}");
+        assert_eq!(fs::read_to_string(&place).ok().as_deref(), there);
+        assert!(desktop.folders.shown.lock().unwrap().is_empty(), "{there:?}");
+    }
 }
 
 #[test]

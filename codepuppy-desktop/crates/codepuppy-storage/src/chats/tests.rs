@@ -154,10 +154,8 @@ fn copies_that_were_not_all_told_are_neither_counted_removed_nor_put_back() {
 }
 
 #[test]
-fn a_copy_that_is_not_whole_is_not_kept_and_replaces_nothing() {
+fn a_copy_that_is_not_whole_is_not_kept() {
     let (root, database, _) = chats("chats-not-whole", &["1"]);
-    let target = root.0.join("mine.db");
-    fs::write(&target, "what the user has there").unwrap();
     // A disk that lost some of it in the middle.
     let engine = Connection::open(&database.database).unwrap();
     engine.execute_batch("CREATE TABLE message (text TEXT)").unwrap();
@@ -171,13 +169,11 @@ fn a_copy_that_is_not_whole_is_not_kept_and_replaces_nothing() {
     bytes[middle..middle + 20_000].fill(0xAB);
     fs::write(&database.database, bytes).unwrap();
     assert_eq!(database.standing(Some(&known(&["1"]))), ChatsStanding::Usable, "its beginning can be read");
-    assert_eq!(database.export(&target, || Ok(true)), Err(ChatsError::NotWhole));
     assert_eq!(database.back_up(at(0)), Err(ChatsError::NotWhole));
-    assert_eq!(
-        (fs::read_to_string(&target).unwrap().as_str(), names(database.backups()).len()),
-        ("what the user has there", 0)
-    );
-    assert_eq!(names(&root.0), ["mine.db", "opencode", "state"]);
+    assert_eq!(names(database.backups()).len(), 0);
+    let place = root.0.join("mine.db");
+    fs::write(&place, "").unwrap();
+    assert_eq!(database.copy_into(&place), Err(ChatsError::NotWhole));
 
     // SQLite copies this one as if nothing were wrong with it.
     let (_root, database, _) = chats("chats-not-sound", &["1"]);
@@ -189,24 +185,20 @@ fn a_copy_that_is_not_whole_is_not_kept_and_replaces_nothing() {
     assert_eq!(database.back_up(at(0)), Err(ChatsError::NotWhole));
     assert_eq!(names(database.backups()).len(), 0);
 
-    let (_root, database, _) = chats("chats-export", &["1"]);
-    fs::write(&target, "what the user has there").unwrap();
-    database.export(&target, || Ok(true)).unwrap();
-    assert_eq!(sessions(&target), ["ses_a"]);
-    // Another program was faster at a place that was free, and one beside it is nothing of this copy.
-    fs::write(&target, "theirs").unwrap();
-    fs::write(root.0.join("mine.db.tmp"), "theirs too").unwrap();
-    assert_eq!(database.export(&target, || Ok(false)), Err(ChatsError::Taken));
-    let read = |name: &str| fs::read_to_string(root.0.join(name)).unwrap();
-    assert_eq!((read("mine.db"), read("mine.db.tmp")), ("theirs".into(), "theirs too".into()));
-    // Or it put its own in the place of what the user was asked about, while the copy was made.
-    assert_eq!(database.export(&target, || Err(ChatsError::Taken)), Err(ChatsError::Taken));
-    assert_eq!((read("mine.db").as_str(), names(&root.0).len()), ("theirs", 4));
-    fs::remove_file(&target).unwrap();
-    database.export(&target, || Ok(false)).unwrap();
-    assert_eq!((sessions(&target), names(&root.0).len()), (vec![String::from("ses_a")], 4), "nothing else is left");
+    // Whoever takes a copy says where it goes: into a file that is still empty, and into nothing else.
+    let (root, database, _) = chats("chats-copy-into", &["1"]);
+    let place = root.0.join("mine.db");
+    for there in ["", "what the user has there"] {
+        fs::write(&place, there).unwrap();
+        let copied = database.copy_into(&place);
+        assert_eq!(copied.is_ok(), there.is_empty(), "{copied:?}");
+        if copied.is_ok() {
+            assert_eq!(sessions(&place), ["ses_a"]);
+        }
+    }
+    assert_eq!(fs::read_to_string(&place).unwrap(), "what the user has there");
     fs::remove_file(&database.database).unwrap();
-    assert_eq!(database.export(&target, || Ok(true)), Err(ChatsError::Nothing));
+    assert_eq!(database.copy_into(&place), Err(ChatsError::Nothing));
 }
 
 /// What the engine wrote after the copy stands in the log beside it and must not come back into the copy.

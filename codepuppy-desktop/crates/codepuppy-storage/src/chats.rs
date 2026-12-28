@@ -3,7 +3,7 @@
 //! those of the released client (`packages/ui-mac/src/main/db-safety.ts`).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::system::SystemFailure;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::Deserialize;
 
@@ -63,6 +64,12 @@ pub enum ChatsError {
     Taken,
     #[error(transparent)]
     Storage(#[from] StorageFailure),
+}
+
+impl From<SystemFailure> for ChatsError {
+    fn from(failure: SystemFailure) -> Self {
+        if failure == SystemFailure::Taken { Self::Taken } else { Self::NotWhole }
+    }
 }
 
 fn io_error(error: &std::io::Error) -> ChatsError {
@@ -181,8 +188,19 @@ impl ChatsDatabase {
         // One whole list decides both: which number the new copy gets and which copies go.
         let mut copies = self.copies()?;
         let count = copies.last().map_or(0, |(count, _)| *count).saturating_add(1);
-        let copy = self.backups_folder()?.join(format!("{PREFIX}{}-{count}{SUFFIX}", stamp(at)?));
-        self.copy_to(&copy, true, || Ok(true))?;
+        let name = format!("{PREFIX}{}-{count}{SUFFIX}", stamp(at)?);
+        // It is named as a copy only when it passed its check.
+        let unfinished = self.backups_folder()?.join(format!(".codepuppy-{}-{name}.tmp", std::process::id()));
+        let copy = self.backups.join(name);
+        remove(&unfinished)?;
+        let named = self.copy_into(&unfinished).and_then(|()| {
+            let restricted = self.hardening.restrict_to_owner(&unfinished);
+            restricted.and_then(|()| fs::rename(&unfinished, &copy)).map_err(|error| io_error(&error))
+        });
+        if let Err(why) = named {
+            remove(&unfinished).ok();
+            return Err(why);
+        }
         copies.push((count, copy.clone()));
         for (_, old) in copies.iter().rev().skip(KEEP) {
             remove(old)?;
@@ -191,51 +209,12 @@ impl ChatsDatabase {
         Ok(copy)
     }
 
-    /// Copies it to `target`, which the user chose. Whether the copy `replaces` what is there is asked once it is whole,
-    /// which may take a while.
-    pub fn export(&self, target: &Path, replaces: impl FnOnce() -> Result<bool, ChatsError>) -> Result<(), ChatsError> {
-        self.copy_to(target, false, replaces)
-    }
-
-    /// Writes a whole copy to `target`: SQLite writes it beside, under a name nobody else uses, and it takes the
-    /// place only when it passes its check.
-    fn copy_to(
-        &self,
-        target: &Path,
-        is_own: bool,
-        replaces: impl FnOnce() -> Result<bool, ChatsError>,
-    ) -> Result<(), ChatsError> {
+    /// Writes a whole copy into `target`, where no file is yet or an empty one. What is there after an error is no copy,
+    /// and whoever chose the place takes it away.
+    pub fn copy_into(&self, target: &Path) -> Result<(), ChatsError> {
         if !self.exists() {
             return Err(ChatsError::Nothing);
         }
-        let name = target.file_name().unwrap_or_default().to_string_lossy();
-        let unfinished = target.with_file_name(format!(".codepuppy-{}-{name}.tmp", std::process::id()));
-        remove(&unfinished)?;
-        let copied = self.copy_whole(&unfinished).and_then(|()| {
-            if is_own {
-                self.hardening.restrict_to_owner(&unfinished).map_err(|error| io_error(&error))?;
-            }
-            let may_replace = replaces()?;
-            if !may_replace {
-                // A rename asks nobody, so the name is taken first.
-                File::create_new(target).map_err(|error| match error.kind() {
-                    ErrorKind::AlreadyExists => ChatsError::Taken,
-                    _ => io_error(&error),
-                })?;
-            }
-            let named = fs::rename(&unfinished, target).map_err(|error| io_error(&error));
-            if named.is_err() && !may_replace {
-                remove(target).ok();
-            }
-            named
-        });
-        if copied.is_err() {
-            remove(&unfinished).ok();
-        }
-        copied
-    }
-
-    fn copy_whole(&self, target: &Path) -> Result<(), ChatsError> {
         let path = target.to_str().ok_or(StorageFailure::Other)?;
         let source = open(&self.database).map_err(|_| ChatsError::NotWhole)?;
         source.busy_timeout(Duration::from_secs(5)).map_err(|_| ChatsError::NotWhole)?;

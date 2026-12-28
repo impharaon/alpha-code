@@ -4,13 +4,14 @@
 //!
 //! A start is held from before anything is made for it until nothing of it is left. Whoever gives it back only
 //! says so: the thread that made its containers is the one that takes them away, once Docker answered the last
-//! request to make one, so that none appears behind its back. What a process of this app could not take away any
-//! more is found by its labels the first time Docker answers the next one.
+//! request to make one, so that none appears behind its back. What Docker did not take away it is asked for again
+//! at the next occasion; what a process of this app could not have taken away any more is found by its labels the
+//! first time Docker answers the next one.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::docker::{
     AttachedContainer, ContainerInput, ContainerOutput, DockerAnswer, DockerEngine, docker_places, socket_at,
 };
-use codepuppy_platform::process::owner_presence;
+use codepuppy_platform::process::{EndState, LetGo, owner_presence};
 use codepuppy_platform::proxy::proxy_address;
 use codepuppy_platform::running_programs::this_process;
 use serde::Serialize;
@@ -115,18 +116,21 @@ pub(super) struct ContainerSurroundings<'a> {
 /// One start.
 #[derive(Default)]
 struct Held {
-    is_given_back: AtomicBool,
+    /// Since when nobody wants it any more.
+    given_back: OnceLock<Instant>,
+    /// Something of it may run: it is gone once that was taken away.
+    is_made: AtomicBool,
     /// Where its container reads, once it runs.
     input: Mutex<Option<ContainerInput>>,
 }
 
 impl Held {
     fn is_wanted(&self) -> bool {
-        !self.is_given_back.load(Ordering::SeqCst)
+        self.given_back.get().is_none()
     }
 
     fn give_back(&self) {
-        self.is_given_back.store(true, Ordering::SeqCst);
+        self.given_back.set(Instant::now()).ok();
         if let Some(input) = &*lock(&self.input) {
             input.cut();
         }
@@ -174,8 +178,8 @@ pub(super) struct Containers {
     has_answered: AtomicBool,
     /// What is left of earlier processes was looked for, or is being looked for.
     is_swept: AtomicBool,
-    /// What a Docker that was gone could not take away any more.
-    left: Mutex<Vec<ContainerRun>>,
+    /// What Docker did not take away when it was asked to.
+    left: Arc<LetGo>,
     held: Mutex<Vec<(LaunchIdentity, Arc<Held>)>>,
     /// One of them is gone.
     fewer: Condvar,
@@ -195,7 +199,7 @@ impl Containers {
             has_answered: AtomicBool::new(false),
             // Where no process can be told from a later one of its number, one that runs would lose its own.
             is_swept: AtomicBool::new(born.is_none()),
-            left: Mutex::default(),
+            left: Arc::default(),
             held: Mutex::default(),
             fewer: Condvar::new(),
         })
@@ -220,10 +224,19 @@ impl Containers {
         lock(&self.held).iter().filter(|(identity, _)| is_it(identity)).for_each(|(_, start)| start.give_back());
     }
 
-    /// Waits until nothing of those `is_it` picks is left, for as long as this app stays for that.
-    pub fn wait_gone(&self, is_it: impl Fn(&LaunchIdentity) -> bool) {
-        let is_left = |held: &mut Vec<(LaunchIdentity, _)>| held.iter().any(|(identity, _)| is_it(identity));
-        drop(self.fewer.wait_timeout_while(lock(&self.held), GONE_WITHIN, is_left));
+    /// Waits until nothing of those `is_it` picks is left, for as long as this app stays for what was given back.
+    pub fn wait_gone(&self, is_it: impl Fn(&LaunchIdentity) -> bool) -> EndState {
+        self.left.tell_aside();
+        let mut held = lock(&self.held);
+        loop {
+            let ours = held.iter().filter(|(identity, _)| is_it(identity));
+            let Some(last) = ours.map(|(_, start)| start.given_back.get()).max() else { return EndState::Ended };
+            let left = last.map_or(Duration::ZERO, |since| GONE_WITHIN.saturating_sub(since.elapsed()));
+            if left.is_zero() {
+                return EndState::StillThere;
+            }
+            held = self.fewer.wait_timeout(held, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
     }
 
     fn is_gone(&self, start: &Arc<Held>) {
@@ -244,7 +257,9 @@ impl Containers {
         let last = lock(&self.held).iter().rfind(|(of, _)| of == identity).map(|(_, start)| Arc::clone(start));
         let held = last.ok_or_else(given_back)?;
         self.run(&held, asked, around).map_err(|why| {
-            self.is_gone(&held);
+            if !held.is_made.load(Ordering::SeqCst) {
+                self.is_gone(&held);
+            }
             match why {
                 NotMade::GivenBack => given_back(),
                 NotMade::Failed(failure) => failure,
@@ -266,6 +281,7 @@ impl Containers {
         let attempt: String = attempt.expose_secret().chars().take(32).collect();
         let run = ContainerRun { attempt, owner: self.owner };
         let docker = self.ready(held, around)?;
+        held.is_made.store(true, Ordering::SeqCst);
         let ended = Making { docker: &docker, held, run: &run }.connector(&image, asked, around).and_then(|running| {
             let pipe = (around.opens)().ok_or_else(|| NotMade::unknown("the engine takes no container"))?;
             Ok((running, pipe))
@@ -273,7 +289,7 @@ impl Containers {
         let (running, pipe) = match ended {
             Ok(made) => made,
             Err(why) => {
-                self.take_away(&docker, run);
+                self.take_away(docker, run, Arc::clone(held));
                 return Err(why);
             }
         };
@@ -282,8 +298,7 @@ impl Containers {
         let (of, held) = (Arc::clone(self), Arc::clone(held));
         thread::spawn(move || {
             hand_on(&docker, &held, running, &*pipe);
-            of.take_away(&docker, run);
-            of.is_gone(&held);
+            of.take_away(docker, run, held);
         });
         Ok((started, channel))
     }
@@ -361,36 +376,36 @@ impl Containers {
             let why = "Docker listens where commands of the assistant may write";
             return Err(NotMade::unknown(format!("{why}: {}", place.display())));
         }
-        let is_installed = || {
-            let copies = self.plan.applications.installed(DOCKER_APP, DOCKER_NAME);
-            copies.iter().any(|bundle| !may_write(bundle))
-        };
+        let is_installed = || self.plan.applications.is_installed(DOCKER_APP, DOCKER_NAME, |bundle| !may_write(bundle));
         Ok((DockerState::of(docker.is_some(), !own.is_empty(), is_installed), docker))
     }
 
-    /// Takes away what was made for one start, now or as soon as Docker answers again.
-    fn take_away(&self, docker: &DockerEngine, run: ContainerRun) {
-        if !clear(docker, &run.whats_left(), |made| made) {
-            lock(&self.left).push(run);
-        }
+    /// Takes away what was made for the start `held`, now or when Docker is asked the next time. The start is over then,
+    /// or once the Docker it ran in quit: what that keeps of it runs no more.
+    fn take_away(self: &Arc<Self>, docker: DockerEngine, run: ContainerRun, held: Arc<Held>) {
+        let of = Arc::clone(self);
+        let ends = move || {
+            let is_away = clear(&docker, &run.whats_left(), |made| made);
+            if is_away || docker.state() == EndState::Ended {
+                of.is_gone(&held);
+            }
+            if is_away { EndState::Ended } else { EndState::StillThere }
+        };
+        let _ = self.left.tell(&self.left.add(ends));
     }
 
     /// Takes away what could not be before, and what processes left behind that are gone, which is looked for
     /// once in the life of this one.
     fn sweep(self: &Arc<Self>, docker: &DockerEngine) {
-        let left = std::mem::take(&mut *lock(&self.left));
-        let is_swept = self.is_swept.swap(true, Ordering::SeqCst);
-        if is_swept && left.is_empty() {
+        self.left.tell_aside();
+        if self.is_swept.swap(true, Ordering::SeqCst) {
             return;
         }
         let (of, docker) = (Arc::clone(self), docker.clone());
         thread::spawn(move || {
-            left.into_iter().for_each(|run| of.take_away(&docker, run));
-            if !is_swept {
-                let is_done =
-                    clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &owner_presence));
-                of.is_swept.store(is_done, Ordering::SeqCst);
-            }
+            let is_done =
+                clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &owner_presence));
+            of.is_swept.store(is_done, Ordering::SeqCst);
         });
     }
 }

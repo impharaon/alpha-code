@@ -53,6 +53,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, Regist
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::tool_inventory::ToolInventory;
 use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
+use codepuppy_platform::EndState;
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -316,6 +317,11 @@ pub trait EngineActivatorPort: Send + Sync {
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure>;
     /// Stops an engine this process started and everything it started, within `within_ms`.
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
+    /// Whether everything has ended that the engines set going which it stopped, also after it [said](StopReport::Outlived)
+    /// that something had not. That is told so again. Never on the UI thread.
+    fn left_over(&self) -> EndState {
+        EndState::Ended
+    }
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
     /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
@@ -478,7 +484,7 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
         let registered = ports.registration.snapshot();
         if self.generations.has_ended(ports.generation) {
             let released =
-                self.activator.deactivate_engine(ports.instance, SUPERSEDED_GRACE_MS) == StopReport::Released;
+                self.activator.deactivate_engine(ports.instance, SUPERSEDED_GRACE_MS) != StopReport::Unconfirmed;
             self.generations.let_go(ports.generation);
             return Err(if released {
                 StartFailure::clean("engine-exited")
@@ -1128,6 +1134,11 @@ impl LazyEngine {
         // The composition hands them over once.
         self.generations.answers.set(answers.clone()).ok();
         self.activator.answer_with(answers);
+    }
+
+    /// [`EngineActivatorPort::left_over`].
+    pub(crate) fn left_over(&self) -> EndState {
+        self.activator.left_over()
     }
 
     pub const fn registry(&self) -> &HostResources {

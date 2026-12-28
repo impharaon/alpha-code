@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_platform::{RootOwnership, SystemClock};
+use codepuppy_platform::{EndState, RootOwnership, SystemClock};
 use codepuppy_storage::chats::{ChatsDatabase, ChatsError, ChatsStanding, EngineMigrations};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
@@ -61,7 +61,8 @@ impl ChatsOfThisStart {
     /// Whether the newest copy is in the place of the chats now. No engine has them open: one a process that
     /// died left behind ends first.
     pub(crate) fn restore(&self) -> bool {
-        end_engines_left_behind(&self.ownership) && self.database.restore_newest(self.clock.now_utc()).is_ok()
+        end_engines_left_behind(&self.ownership) == EndState::Ended
+            && self.database.restore_newest(self.clock.now_utc()).is_ok()
     }
 
     /// Whether there is a copy of the chats as they are now.

@@ -278,7 +278,15 @@ mod launchd {
         fs::set_permissions(&agents, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(refused, Err(SystemFailure::NotPermitted));
 
-        assert_eq!(fs::read(wakes.file(&wakes.label(&first.name))).unwrap(), written);
+        // Nobody could put back one that cannot be read.
+        let file = wakes.file(&wakes.label(&first.name));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let unread = refusing(&computer, false).register(&computer.job(at(4, 18)));
+        let is_there = file.exists();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).ok();
+        assert_eq!((unread, is_there), (Err(SystemFailure::NotPermitted), true));
+
+        assert_eq!(fs::read(&file).unwrap(), written);
         assert!(system().contains("\"Minute\" => 17"), "{}", system());
     }
 

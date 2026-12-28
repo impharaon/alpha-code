@@ -36,7 +36,7 @@ pub use http::{
 };
 pub use probe::{ModelApi, ProbeFailure, ProbeTarget, ServiceProbe};
 pub use upload::UploadSourcePort;
-pub use user_proxy::{UserProxy, user_proxy};
+pub use user_proxy::{ProxyUnread, UserProxy, user_proxy};
 
 /// Why the outcome of a request that may have reached the server is not known.
 pub(crate) const fn ambiguity(failure: TransportFailure) -> AmbiguousCause {

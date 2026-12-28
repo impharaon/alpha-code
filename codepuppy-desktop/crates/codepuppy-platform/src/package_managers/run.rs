@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{Engine, Granted, Launch, NodeState, PackageStop, PlannedCommand};
 use crate::crypto::{decode_base64, encode_base64, sha256};
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::{EndState, ManagedChild, ProcessSpec, TrackedGroup};
 use crate::proxy::{Chunk, close_with, head_end, read_some, write_all};
 
 /// How long a package manager, and everything it started, has to end once it is asked to.
@@ -409,8 +409,26 @@ impl Drop for Alone<'_> {
     }
 }
 
+/// Something that was told to end and is not known to have.
+pub(super) enum Left {
+    Shell(TrackedGroup),
+    Program(ManagedChild),
+}
+
+impl Left {
+    fn end(&mut self) -> EndState {
+        match self {
+            Self::Shell(shell) => shell.end(GRACE),
+            Self::Program(program) => {
+                program.stop_tree(GRACE);
+                program.end_state()
+            }
+        }
+    }
+}
+
 /// One process of `Ledger::running`.
-pub(super) struct Running<'a>(pub &'a Engine);
+struct Running<'a>(&'a Engine);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -420,6 +438,18 @@ impl Drop for Running<'_> {
 }
 
 impl Engine {
+    /// Tells `left`, which `Ledger::running` counts, to end, off this thread. What does not is kept to be told again.
+    pub(super) fn end(self: &Arc<Self>, mut left: Left) {
+        let engine = Arc::clone(self);
+        thread::spawn(move || {
+            let _running = Running(&engine);
+            let state = left.end();
+            if state != EndState::Ended {
+                engine.ledger().left.push((left, state));
+            }
+        });
+    }
+
     /// Runs what `granted` stands for, once.
     fn serve(
         &self,
@@ -527,7 +557,11 @@ impl Engine {
                 run.stop(PackageStop::Cancelled);
             }
             let ended = run.supervise(&mut child);
-            // Nothing of it runs any more, whether or not the helper hears it.
+            let state = child.end_state();
+            if state != EndState::Ended {
+                self.ledger().left.push((Left::Program(child), state));
+            }
+            // It ended or is kept as what did not, whether or not the helper hears it.
             drop(running);
             answer.end(&match ended {
                 Ok(status) => {

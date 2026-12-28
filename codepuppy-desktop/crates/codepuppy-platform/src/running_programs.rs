@@ -9,7 +9,8 @@ use std::io;
 use codepuppy_extensions::local_app::RunningProgram;
 
 /// What runs now, as one look finds it. Where a program listens is asked of those only that `matters` picks by
-/// their file; the others are listed without. A program that ends meanwhile is left out.
+/// their file; the others are listed without. A program that ends meanwhile is left out, and one the system does not say
+/// it all of is marked as that.
 pub fn running_programs(matters: impl Fn(&str) -> bool) -> io::Result<Vec<RunningProgram>> {
     #[cfg(target_os = "macos")]
     return macos::running(&matters);
@@ -49,6 +50,7 @@ mod macos {
 
     use super::libproc::{self, Record};
     use crate::fence::unsafe_character;
+    use crate::process::{ProcessBirth, process_birth};
 
     /// More than any chain of parents is long. One read while it changes might lead back to itself.
     const LONGEST_CHAIN: usize = 256;
@@ -104,24 +106,27 @@ mod macos {
     }
 
     /// This process, as others are held against it.
-    struct Own {
+    pub(super) struct Own {
         id: i32,
         born_at: u64,
         work: Option<u64>,
     }
 
     impl Own {
-        fn now() -> io::Result<Self> {
+        pub fn now() -> io::Result<Self> {
             let id = i32::try_from(std::process::id()).map_err(io::Error::other)?;
             let born_at = born_at(id).ok_or_else(|| io::Error::other("this process is not listed"))?;
             Ok(Self { id, born_at, work: work_of(id) })
         }
 
-        /// Whether `id` is this process or was started by it, however long ago.
-        fn started(&self, mut id: i32) -> bool {
-            if self.work.is_some() && work_of(id) == self.work {
-                return true;
-            }
+        /// Whether `id` is this process or was started by it, however long ago. `None` when the system does not say
+        /// what its work is counted to: its parents alone cannot rule it out, since they may be gone.
+        fn started(&self, id: i32) -> Option<bool> {
+            let is_our_work = self.work.zip(work_of(id)).map(|(ours, its)| ours == its);
+            if self.is_above(id) { Some(true) } else { is_our_work }
+        }
+
+        fn is_above(&self, mut id: i32) -> bool {
             for _ in 0..LONGEST_CHAIN {
                 if id == self.id {
                     return born_at(id) == Some(self.born_at);
@@ -131,6 +136,16 @@ mod macos {
             }
             false
         }
+
+        /// `program`, which the process `id` runs, with whose it is and where it listens. `None` when it ended
+        /// meanwhile.
+        pub fn look_at(&self, id: i32, mut program: RunningProgram) -> Option<RunningProgram> {
+            let is_ours = self.started(id);
+            program.is_ours = is_ours == Some(true);
+            program.is_unclear = !listens(id, &mut program) || is_ours.is_none();
+            let has_ended = || matches!(process_birth(id.unsigned_abs()), ProcessBirth::Ended);
+            (!program.is_unclear || !has_ended()).then_some(program)
+        }
     }
 
     pub(super) fn running(matters: &dyn Fn(&str) -> bool) -> io::Result<Vec<RunningProgram>> {
@@ -138,19 +153,16 @@ mod macos {
         let listed = libproc::processes()?.into_iter().filter(|id| *id > 0);
         let running = listed.filter_map(|id| {
             let executable = libproc::executable(id)?;
-            let mut program = RunningProgram { executable, ..RunningProgram::default() };
-            if matters(&program.executable) {
-                program.is_ours = own.started(id);
-                listens(id, &mut program);
-            }
-            Some(program)
+            let program = RunningProgram { executable, ..RunningProgram::default() };
+            if matters(&program.executable) { own.look_at(id, program) } else { Some(program) }
         });
         Ok(running.collect())
     }
 
-    /// Notes in `program` where the process `id` listens.
-    fn listens(id: i32, program: &mut RunningProgram) {
-        for file in libproc::open_files(id).as_chunks::<OPEN_FILE_BYTES>().0 {
+    /// Notes in `program` where the process `id` listens. `false` when the system does not say.
+    fn listens(id: i32, program: &mut RunningProgram) -> bool {
+        let Some(open) = libproc::open_files(id) else { return false };
+        for file in open.as_chunks::<OPEN_FILE_BYTES>().0 {
             let (Some(number), Some(IS_SOCKET)) = (u32_at(file, 0), u32_at(file, 4)) else { continue };
             let Some(socket) = i32::try_from(number).ok().and_then(|number| libproc::socket(id, number)) else {
                 continue;
@@ -159,6 +171,7 @@ mod macos {
             let place = path_of(&socket).and_then(|path| real_socket(Path::new(&path)));
             program.sockets.extend(place.filter(|path| !program.sockets.contains(path)));
         }
+        true
     }
 
     /// The port of `socket` that this computer reaches it at, when it listens.

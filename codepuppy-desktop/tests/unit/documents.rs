@@ -23,6 +23,7 @@ use super::super::containers::GONE_WITHIN;
 use super::super::managed_engine::tests::EndingEngine;
 use super::super::pinned_files::PINNED_FILES_MANIFEST;
 use super::*;
+use crate::runtime::StopReport;
 
 const PIN: &str = "libreoffice/darwin-arm64/26.8.3";
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -385,7 +386,7 @@ fn nothing_goes_on_for_an_engine_that_is_gone() {
     assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
     let job = PathBuf::from(engine.is_to_try().job_root);
     assert!(host.exists() && job.exists());
-    engine.documents.close();
+    assert_eq!(engine.documents.close(), EndState::Ended);
     assert!(!host.exists() && !job.exists());
     assert!(engine.told.try_recv().is_err());
     assert!(engine.environment(bench.caller()).is_err());
@@ -520,7 +521,7 @@ fn a_check_that_waited_goes_on_in_its_chat_once() {
     assert_eq!(engine.defers(&check), DocumentAnswer::Done);
     assert_eq!(kept()["state"], "waiting-runtime");
     // Nobody goes on with it here, and the application ends.
-    engine.documents.close();
+    assert_eq!(engine.documents.close(), EndState::Ended);
 
     let engine = bench.engine(8);
     engine.goes_on_in(&check.location);
@@ -554,7 +555,7 @@ fn a_check_that_waited_goes_on_only_for_the_account_that_asked_for_it() {
     let kept = || fs::read_to_string(bench.data("document-runtime").join("checks/check_1.json")).unwrap();
     let first = bench.engine(7);
     assert_eq!(first.defers(&check), DocumentAnswer::Done);
-    first.documents.close();
+    assert_eq!(first.documents.close(), EndState::Ended);
     let waits = kept();
 
     // Another account signed in, opened the same folder and makes documents itself.
@@ -565,7 +566,7 @@ fn a_check_that_waited_goes_on_only_for_the_account_that_asked_for_it() {
     other.has_it_work(&place);
     other.documents.go_on_with_checks();
     assert_eq!((other.told.try_recv().ok(), kept()), (None, waits));
-    other.documents.close();
+    assert_eq!(other.documents.close(), EndState::Ended);
 
     let told = DocumentNotice::CheckReady(Box::new(DeferredDocumentCheck {
         state: DeferredCheckState::Admitting,
@@ -575,7 +576,7 @@ fn a_check_that_waited_goes_on_only_for_the_account_that_asked_for_it() {
     back.goes_on_in(&check.location);
     back.has_it_work(&place);
     assert_eq!(back.hears(), told);
-    back.documents.close();
+    assert_eq!(back.documents.close(), EndState::Ended);
 
     let other = bench.engine_of("acct_b", 10, 1_000);
     assert_eq!(other.defers(&check), DocumentAnswer::Done);
@@ -584,9 +585,18 @@ fn a_check_that_waited_goes_on_only_for_the_account_that_asked_for_it() {
     assert_eq!(other.hears(), told);
 }
 
-/// An engine crashed as its office program was found to work. Whoever saw that still waits for a container of it when a
-/// data clear has it end. It counts as gone once all of it is: what went on for it until then leaves nothing in the
-/// folder the next engine makes its documents in.
+/// Waits until `is_so`.
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let until = Instant::now() + PATIENCE;
+    while !is_so() {
+        assert!(Instant::now() < until, "{what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An engine crashed as its office program was found to work, and a container of it does not go. It makes room for the
+/// next one all the same, and a data clear is told that it is there until it has gone: what went on for the engine
+/// until then leaves nothing in the folder the next one makes its documents in.
 #[test]
 fn an_engine_that_crashed_is_gone_only_when_nothing_goes_on_for_it() {
     let bench = Bench::new(b"image");
@@ -599,35 +609,55 @@ fn an_engine_that_crashed_is_gone_only_when_nothing_goes_on_for_it() {
     engine.goes_on_in(&check.location);
     assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
     engine.tried(&engine.is_to_try(), "%PDF-1.7");
-    let until = Instant::now() + PATIENCE;
-    let waits = |what: &str| {
-        assert!(Instant::now() < until, "{what}");
-        thread::sleep(Duration::from_millis(2));
-    };
-    while !engine.documents.now().office.is_ready() {
-        waits("the trial");
-    }
+    until("the trial", || engine.documents.now().office.is_ready());
     // Its documents are about to say so, and then to go on with the check.
     let broke = Instant::now();
     let sees = ending.breaks();
-    assert!(ending.is_released());
+    let stopped = ending.stops();
     let waited = broke.elapsed();
+    let still = ending.left_over();
+    ending.container_goes();
+    assert_eq!((stopped, still, ending.left_over()), (StopReport::Outlived, EndState::StillThere, EndState::Ended));
+    // Whoever saw that and whoever has it end wait for it at the same time.
+    assert!((GONE_WITHIN..GONE_WITHIN * 2).contains(&waited), "its container was waited for {waited:?}");
 
     let documents = bench.data("document-runtime");
     fs::remove_dir_all(&documents).unwrap();
     bench.kit();
     assert_eq!(engine.hears_state(), ready(&place));
     // What it was about to do is done once it is told of the check, or nobody has the documents any more.
-    while Arc::strong_count(&engine.documents) > 1 && engine.told.try_recv().is_err() {
-        waits("the end of what went on");
-    }
+    until("the end of what went on", || Arc::strong_count(&engine.documents) == 1 || engine.told.try_recv().is_ok());
     assert_eq!(
         names(&documents),
         Vec::<String>::new(),
         "{:?}",
         fs::read_to_string(documents.join("checks/check_1.json"))
     );
-    assert!(waited >= GONE_WITHIN, "its container was waited for no more after {waited:?}");
+    sees.join().unwrap();
+}
+
+/// What is brought here for an engine stands still for longer than this app waits for it, just before it makes the
+/// folder it tries the program in. Until it has ended the data root may not be emptied: it would write into the next.
+#[test]
+fn an_office_program_that_is_still_brought_here_is_not_put_away() {
+    let bench = Bench::new(b"image");
+    bench.has_office();
+    let engine = bench.engine(7);
+    let ending = EndingEngine::new(&bench.root.join("data"), Arc::clone(&engine.documents));
+    engine.closes(&bench.place("project"), "first");
+    engine.documents.need_office(&bench.place("project"));
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    let stands = lock(&bench.in_use.0);
+    engine.opens(&bench.place("project"), "second");
+    let jobs = bench.data("document-runtime").join("jobs");
+    until("the folder of the trials", || jobs.is_dir());
+    ending.container_goes();
+    let sees = ending.breaks();
+    let (stopped, still) = (ending.stops(), ending.left_over());
+    drop(stands);
+    until("the end of it", || ending.left_over() == EndState::Ended);
+    assert_eq!((stopped, still), (StopReport::Outlived, EndState::StillThere));
+    assert_eq!(names(&jobs), Vec::<String>::new());
     sees.join().unwrap();
 }
 

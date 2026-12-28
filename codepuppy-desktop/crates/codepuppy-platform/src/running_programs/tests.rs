@@ -21,9 +21,10 @@ fn an_application_of_the_user_is_found_where_it_listens_and_what_a_command_start
     let state = |known: &Applications| {
         let running = running_programs(|executable| bundle_of(executable).is_some()).unwrap();
         let mine = |bundle: &str| {
-            !bundle.contains("/writable/") && known.identifier(Path::new(bundle)).as_deref() == Some(&*identifier)
+            let named = known.identifier(Path::new(bundle)).ok()?;
+            Some(!bundle.contains("/writable/") && named.as_deref() == Some(&*identifier))
         };
-        (state_of(&running, &[], mine, || true), running)
+        (state_of(&running, &[], mine, || Some(true)).unwrap(), running)
     };
     let known = Applications::only_in(apps.folder.join("Applications"));
     // Only the assistant ran its program so far.
@@ -67,14 +68,42 @@ fn an_installed_application_is_the_one_its_own_description_names() {
     let apps = LocalApps::new("find");
     let identifier = LocalApps::identifier("find");
     let known = Applications::only_in(apps.folder.join("Applications"));
-    assert_eq!(known.installed(&identifier, "Played"), Vec::<std::path::PathBuf>::new());
+    let is_there = |identifier: &str, name: &str| known.is_installed(identifier, name, |_| true);
+    assert_eq!(is_there(&identifier, "Played"), Some(false));
     let bundle = apps.bundle("Applications", "Played", &identifier);
-    assert_eq!(known.installed(&identifier, "Played"), std::slice::from_ref(&bundle));
-    assert!(known.installed(&identifier, "Another").is_empty());
-    assert!(known.installed("app.codepuppy.test.other", "Played").is_empty());
-    assert!(known.installed("x\" || kMDItemCFBundleIdentifier != \"", "Played").is_empty());
+    assert_eq!(known.is_installed(&identifier, "Played", |found| found == bundle), Some(true));
+    assert_eq!(known.is_installed(&identifier, "Played", |_| false), Some(false));
+    assert_eq!(is_there(&identifier, "Another"), Some(false));
+    assert_eq!(is_there("app.codepuppy.test.other", "Played"), Some(false));
+    assert_eq!(is_there("x\" || kMDItemCFBundleIdentifier != \"", "Played"), Some(false));
     // Another application took its place.
     std::thread::sleep(std::time::Duration::from_millis(20));
     apps.bundle("Applications", "Played", "app.codepuppy.test.other");
-    assert_eq!(known.identifier(&bundle).as_deref(), Some("app.codepuppy.test.other"));
+    assert_eq!(known.identifier(&bundle).unwrap().as_deref(), Some("app.codepuppy.test.other"));
+}
+
+/// What could not be read this time is asked for the next time, and is not said to be missing meanwhile.
+#[test]
+fn an_application_whose_description_could_not_be_read_is_not_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let apps = LocalApps::new("unread");
+    let identifier = LocalApps::identifier("unread");
+    let known = Applications::only_in(apps.folder.join("Applications"));
+    let bundle = apps.bundle("Applications", "Played", &identifier);
+    let described = bundle.join("Contents/Info.plist");
+    let mode = |mode| std::fs::set_permissions(&described, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let closed = known.is_installed(&identifier, "Played", |_| true);
+    mode(0o600);
+    assert_eq!((closed, known.is_installed(&identifier, "Played", |_| true)), (None, Some(true)));
+}
+
+/// The first process of the system tells this user neither whose it is nor what it has open.
+#[test]
+fn a_program_the_system_does_not_say_it_all_of_is_neither_let_to_nor_said_to_be_silent() {
+    let executable = String::from("/Applications/Played.app/Contents/MacOS/played");
+    let own = macos::Own::now().unwrap();
+    let seen = own.look_at(1, RunningProgram { executable, ..RunningProgram::default() }).unwrap();
+    assert_eq!((seen.is_ours, state_of(&[seen], &[], |_| Some(true), || Some(true))), (false, None));
 }

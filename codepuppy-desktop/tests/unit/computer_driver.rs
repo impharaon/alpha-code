@@ -64,7 +64,7 @@ struct Bench {
 impl Drop for Bench {
     fn drop(&mut self) {
         let granted: Vec<_> = lock(&self.host.now).granted.keys().cloned().collect();
-        self.host.take_back(&granted).wait();
+        assert_eq!(self.host.take_back(&granted).tell_all(), EndState::Ended);
         fs::remove_dir_all(&self.place).ok();
     }
 }
@@ -184,10 +184,10 @@ fn nothing_runs_before_the_first_call_and_nothing_after_the_last_start_is_taken_
     // The service of another folder is still there when the first one ends.
     let second = start_of("2");
     assert_eq!(Bench::granted(&bench.host, &second).0, bench.socket);
-    bench.host.take_back([&bench.identity]).wait();
+    assert_eq!(bench.host.take_back([&bench.identity]).tell_all(), EndState::Ended);
     assert_eq!((bench.running(), folder.exists()), (3, true));
     assert_eq!(bench.calls("a", "click"), refused("unauthorized", "invalid computer-use token"));
-    bench.host.take_back([&second]).wait();
+    assert_eq!(bench.host.take_back([&second]).tell_all(), EndState::Ended);
     assert_eq!((bench.running(), folder.exists()), (0, false));
 }
 

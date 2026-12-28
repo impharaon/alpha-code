@@ -318,7 +318,11 @@ impl ScheduledWakePort for LaunchdWakes {
         let file = self.file(&label);
         // The system tells the user of every job that is loaded, so one that is there stays.
         let is_there = self.loaded(&label)?.is_some_and(|there| there.contains(&mark));
-        let before = fs::read(&file).ok();
+        // What was there is put back when the system refuses the new one, so it has to be known first.
+        let before = match fs::read(&file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            before => Some(before?),
+        };
         if before.as_deref() != Some(written.as_bytes()) {
             write_down(&file, written.as_bytes())?;
         }

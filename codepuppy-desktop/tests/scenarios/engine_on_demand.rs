@@ -823,7 +823,7 @@ impl EngineActivatorPort for CommandEngineActivator {
                 Ok(ports)
             }
             Err(failure) => Err(match self.stop(id, FAILED_START_GRACE_MS) {
-                StopReport::Released => failure,
+                StopReport::Released | StopReport::Outlived => failure,
                 StopReport::Unconfirmed => StartFailure { cleaned_up: false, ..failure },
             }),
         }

@@ -621,7 +621,7 @@ impl WorkspaceGit {
         }
         let listed = self.read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         let mut budget = NEW_FILE_BYTES;
-        for path in records(&listed).map(str::to_owned) {
+        for path in records(&listed).flatten().map(str::to_owned) {
             // A folder with a repository of its own is listed with a trailing separator.
             if path.ends_with('/') {
                 continue;
@@ -630,13 +630,15 @@ impl WorkspaceGit {
                 unread_files -= 1;
                 self.seen(&path, &mut unread)
             } else {
-                (self.seen(&path, &mut 0).0, Vec::new())
+                self.seen(&path, &mut 0)
             };
-            let content = if content.len() as u64 > budget { Vec::new() } else { content };
-            budget -= content.len() as u64;
-            let ends = content.iter().filter(|byte| **byte == b'\n').count();
-            let lines = ends + usize::from(content.last().is_some_and(|last| *last != b'\n'));
-            let additions = if content.contains(&0) { 0 } else { u32::try_from(lines).unwrap_or(u32::MAX) };
+            let content = content.filter(|content| content.len() as u64 <= budget);
+            budget -= content.as_ref().map_or(0, |content| content.len() as u64);
+            let additions = content.map(|content| {
+                let ends = content.iter().filter(|byte| **byte == b'\n').count();
+                let lines = ends + usize::from(content.last().is_some_and(|last| *last != b'\n'));
+                if content.contains(&0) { 0 } else { u32::try_from(lines).unwrap_or(u32::MAX) }
+            });
             let change = GitChange { path: path.clone(), kind: GitChangeKind::Added, additions, deletions: 0, seen };
             found.insert(path, change);
         }
@@ -1022,46 +1024,47 @@ impl WorkspaceGit {
         Some((sub_git, oid))
     }
 
-    /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git;
-    /// anything whose version cannot be compared safely gets [`uncomparable_git_revision`].
-    fn seen(&self, path: &str, unread: &mut u64) -> (Option<RevisionToken>, Vec<u8>) {
+    /// What lies at `path` now, and its bytes when they were read, which they are while `unread` lasts. A link counts
+    /// as what it says, as for git; anything whose version cannot be compared safely gets
+    /// [`uncomparable_git_revision`].
+    fn seen(&self, path: &str, unread: &mut u64) -> (Option<RevisionToken>, Option<Vec<u8>>) {
         let place = self.place(path);
         let stat = match place.symlink_metadata() {
             Ok(stat) => stat,
-            Err(err) if err.kind() == ErrorKind::NotFound => return (None, Vec::new()),
-            Err(_) => return (Some(uncomparable_git_revision()), Vec::new()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return (None, None),
+            Err(_) => return (Some(uncomparable_git_revision()), None),
         };
         // A repository of its own.
         if stat.is_dir() {
             let rev = self
                 .submodule_commit(&place)
                 .map_or_else(uncomparable_git_revision, |(_, oid)| git_submodule_revision(&oid));
-            return (Some(rev), Vec::new());
+            return (Some(rev), None);
         }
         if stat.file_type().is_symlink() {
             let Ok(target) = place.read_link() else {
-                return (Some(uncomparable_git_revision()), Vec::new());
+                return (Some(uncomparable_git_revision()), None);
             };
             let says = target.into_os_string().into_encoded_bytes();
-            return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), says);
+            return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), Some(says));
         }
         if !stat.is_file() {
-            return (Some(uncomparable_git_revision()), Vec::new());
+            return (Some(uncomparable_git_revision()), None);
         }
         if *unread > 0 && stat.len() <= *unread {
             #[cfg(test)]
             TEST_SEEN_OPENS.with(|count| count.set(count.get() + 1));
             let Ok(bytes) = read_pinned_file(&self.root, path, *unread) else {
-                return (Some(uncomparable_git_revision()), Vec::new());
+                return (Some(uncomparable_git_revision()), None);
             };
             *unread -= bytes.len() as u64;
-            return (Some(RevisionToken::of_bytes(&bytes)), bytes);
+            return (Some(RevisionToken::of_bytes(&bytes)), Some(bytes));
         }
         if !has_ctime_stamp() {
-            return (Some(uncomparable_git_revision()), Vec::new());
+            return (Some(uncomparable_git_revision()), None);
         }
         let rev = stat_revision(&place, &stat).ok().map_or_else(uncomparable_git_revision, RevisionToken::from_digest);
-        (Some(rev), Vec::new())
+        (Some(rev), None)
     }
 
     /// `relative` once it is sure to name something inside the workspace. The file may be missing or
@@ -1297,12 +1300,9 @@ fn installed_git() -> Option<PathBuf> {
         .find(|git| git.is_file())
 }
 
-/// The records of a `-z` listing; one that is not UTF-8 names no path the contracts can carry.
-fn records(printed: &[u8]) -> impl Iterator<Item = &str> {
-    printed
-        .split(|byte| *byte == 0)
-        .filter_map(|record| std::str::from_utf8(record).ok())
-        .filter(|text| !text.is_empty())
+/// The records of a `-z` listing. `None` for one that is not UTF-8: it names no path the contracts can carry.
+fn records(printed: &[u8]) -> impl Iterator<Item = Option<&str>> {
+    printed.split(|byte| *byte == 0).filter(|record| !record.is_empty()).map(|record| std::str::from_utf8(record).ok())
 }
 
 /// The files of `git diff --raw -z --no-renames`: `:mode mode id id STATUS`, then the path, for each.
@@ -1311,12 +1311,13 @@ fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
     let mut records = records(printed);
     while let Some(raw) = records.next() {
         let Some(path) = records.next() else { break };
+        let (Some(raw), Some(path)) = (raw, path) else { continue };
         let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
             Some('A') => GitChangeKind::Added,
             Some('D') => GitChangeKind::Deleted,
             _ => GitChangeKind::Modified,
         };
-        let change = GitChange { path: path.to_owned(), kind, additions: 0, deletions: 0, seen: None };
+        let change = GitChange { path: path.to_owned(), kind, additions: Some(0), deletions: 0, seen: None };
         // A conflicted file is reported a second time.
         found.entry(path.to_owned()).or_insert(change);
     }
@@ -1326,12 +1327,12 @@ fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
 /// Enters what `git diff --numstat -z --no-renames` says about the files in `found`: `added TAB deleted TAB path`
 /// for each, with `-` for bytes that are no text.
 fn count_lines(found: &mut BTreeMap<String, GitChange>, printed: &[u8]) {
-    for record in records(printed) {
+    for record in records(printed).flatten() {
         let mut fields = record.splitn(3, '\t');
         let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
         let (additions, deletions) = (count(), count());
         if let Some(change) = fields.next().and_then(|path| found.get_mut(path)) {
-            (change.additions, change.deletions) = (additions, deletions);
+            (change.additions, change.deletions) = (Some(additions), deletions);
         }
     }
 }

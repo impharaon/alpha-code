@@ -13,7 +13,7 @@ use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::foreign::{
-    ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind,
+    ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind, Unread,
 };
 use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
@@ -488,6 +488,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
 fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceLabel {
     match reason {
         UnimportableReason::FileTooLarge { .. } => Message::CustomizationForeignReasonTooLarge.into(),
+        UnimportableReason::Unread(Unread::NoPermission) => Message::WorkspaceFileNoPermission.into(),
+        UnimportableReason::Unread(Unread::Device) => Message::WorkspaceDiskFailed.into(),
         UnimportableReason::InvalidUtf8 => Message::CustomizationForeignReasonUtf8.into(),
         UnimportableReason::InvalidJson => Message::CustomizationForeignReasonJson.into(),
         UnimportableReason::InvalidToml => Message::CustomizationForeignReasonToml.into(),

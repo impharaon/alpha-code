@@ -204,8 +204,9 @@ mod imp {
         let Ok(len) = c_int::try_from(BSDINFO_BYTES) else {
             return ProcessBirth::Unknown;
         };
+        // With 1 for the third the kernel describes one that ended and was not reaped as well; `kill` finds that too.
         // SAFETY: `aligned` is 8-byte aligned and holds at least `BSDINFO_BYTES` writable bytes.
-        let written = unsafe { proc_pidinfo(id, PROC_PIDTBSDINFO, 0, aligned.as_mut_ptr().cast(), len) };
+        let written = unsafe { proc_pidinfo(id, PROC_PIDTBSDINFO, 1, aligned.as_mut_ptr().cast(), len) };
         if usize::try_from(written).ok() == Some(BSDINFO_BYTES) {
             let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(BSDINFO_BYTES).collect();
             if u32_at(&raw, OFFSET_STATUS) == Some(SZOMB) {
@@ -318,55 +319,6 @@ mod imp {
         env_region.split(|&b| b == 0).any(|entry| entry == expected_entry)
     }
 
-    pub(in crate::process) fn command_contains(pid: u32, needle: &str) -> bool {
-        if needle.is_empty() {
-            return false;
-        }
-        let Ok(id) = c_int::try_from(pid) else {
-            return false;
-        };
-        let mib = [CTL_KERN, KERN_PROCARGS2, id];
-        let mut size: usize = 0;
-        // SAFETY: queries required buffer length for `KERN_PROCARGS2`.
-        if unsafe { sysctl(mib.as_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null(), 0) } != 0 || size < 5 {
-            return false;
-        }
-        let alloc = size.saturating_add(4096).min(MAX_PROCARGS_BYTES);
-        let mut buf = vec![0u8; alloc];
-        let mut actual = buf.len();
-        // SAFETY: `buf` is valid for `actual` writable bytes.
-        if unsafe { sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut actual, std::ptr::null(), 0) } != 0 {
-            return false;
-        }
-        let Some(data) = buf.get(..actual).filter(|d| d.len() >= 5) else {
-            return false;
-        };
-        let Some(argc_bytes) = data.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
-            return false;
-        };
-        let Ok(argc) = usize::try_from(i32::from_ne_bytes(argc_bytes)) else {
-            return false;
-        };
-        let Some(exec_end) = data.get(4..).and_then(|rest| rest.iter().position(|&b| b == 0)).map(|p| 4 + p) else {
-            return false;
-        };
-        let mut pos = exec_end + 1;
-        while data.get(pos) == Some(&0) {
-            pos += 1;
-        }
-        let want = needle.as_bytes();
-        for _ in 0..argc {
-            let Some(rel_end) = data.get(pos..).and_then(|rest| rest.iter().position(|&b| b == 0)) else {
-                return false;
-            };
-            if data.get(pos..pos + rel_end).is_some_and(|arg| arg.windows(want.len()).any(|w| w == want)) {
-                return true;
-            }
-            pos = pos + rel_end + 1;
-        }
-        false
-    }
-
     pub(in crate::process) fn boot_id() -> Option<String> {
         const KERN_BOOTTIME: c_int = 21;
         let mib = [CTL_KERN, KERN_BOOTTIME];
@@ -464,16 +416,6 @@ mod imp {
             .is_some_and(|bytes| bytes.split(|&b| b == 0).any(|entry| entry == expected_entry))
     }
 
-    pub(in crate::process) fn command_contains(pid: u32, needle: &str) -> bool {
-        if needle.is_empty() {
-            return false;
-        }
-        let want = needle.as_bytes();
-        fs::read(format!("/proc/{pid}/cmdline"))
-            .ok()
-            .is_some_and(|bytes| bytes.split(|&b| b == 0).any(|arg| arg.windows(want.len()).any(|w| w == want)))
-    }
-
     pub(in crate::process) fn boot_id() -> Option<String> {
         fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .ok()
@@ -503,13 +445,9 @@ mod imp {
         false
     }
 
-    pub(in crate::process) fn command_contains(_pid: u32, _needle: &str) -> bool {
-        false
-    }
-
     pub(in crate::process) fn boot_id() -> Option<String> {
         None
     }
 }
 
-pub(super) use imp::{boot_id, command_contains, has_tree_mark, process_birth, process_of, processes};
+pub(super) use imp::{boot_id, has_tree_mark, process_birth, process_of, processes};

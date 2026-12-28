@@ -24,6 +24,8 @@ const SETTINGS_WITHIN: Duration = Duration::from_secs(1);
 const SETTINGS_CAP: usize = 64 * 1024;
 /// How long what it said is used: a program that opens many connections at once asks for each.
 const SETTINGS_KEPT: Duration = Duration::from_secs(1);
+/// How soon it is asked again when it did not say it.
+const SETTINGS_AGAIN: Duration = Duration::from_millis(50);
 /// Where a network that only says "find the proxy yourself" keeps its script.
 const DISCOVERED_SCRIPT: &str = "http://wpad/wpad.dat";
 /// What a script is asked about for a program that can be told one proxy only.
@@ -46,15 +48,22 @@ pub struct UserProxy {
 /// The proxy the variables of the user name, as a terminal of theirs has them; without any, the one
 /// the user set up in macOS, or the one the script of their network names. `None` when there is none, or
 /// SOCKS alone, which programs do not agree about. It may take a moment.
-pub fn user_proxy() -> Option<UserProxy> {
-    of_variables(variable).or_else(|| {
-        let (tell, told) = mpsc::sync_channel(1);
-        // Nobody listens any more after that.
-        let ask = move || tell.send(THIS_COMPUTER.for_programs()).ok();
-        thread::Builder::new().name("user-proxy".into()).spawn(ask).ok()?;
-        told.recv_timeout(USUAL_WITHIN).ok()?
-    })
+pub fn user_proxy() -> Result<Option<UserProxy>, ProxyUnread> {
+    if let Some(proxy) = of_variables(variable) {
+        return Ok(Some(proxy));
+    }
+    let (tell, told) = mpsc::sync_channel(1);
+    // Nobody listens any more after that.
+    let ask = move || tell.send(THIS_COMPUTER.for_programs()).ok();
+    thread::Builder::new().name("user-proxy".into()).spawn(ask).map_err(|_| ProxyUnread)?;
+    told.recv_timeout(USUAL_WITHIN).unwrap_or(Ok(None))
 }
+
+/// macOS did not say which proxy is set up, and has not since this application was opened. That is not to have none:
+/// the user would be connected past the one they have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the network settings of this computer could not be read")]
+pub struct ProxyUnread;
 
 fn variable(name: &str) -> Option<String> {
     user_variable(name)?.into_string().ok()
@@ -70,10 +79,10 @@ fn of_variables(read: impl Fn(&str) -> Option<String>) -> Option<UserProxy> {
     Some(UserProxy { url: Redacted::new(url), bypass })
 }
 
-/// What macOS prints of its settings; `None` on another system.
+/// What macOS prints of its settings, `None` when it does not; nothing on another system.
 fn print_settings() -> Option<String> {
     if host_target() != HostTarget::MacOs {
-        return None;
+        return Some(String::new());
     }
     let tool = ToolRun {
         program: Path::new(SETTINGS_TOOL),
@@ -342,8 +351,8 @@ fn address(target: &EgressTarget) -> String {
 /// The ways of the user into the network.
 #[derive(Default)]
 pub(crate) struct UserRoutes {
-    /// Settings that count whatever is set up on this computer, as `scutil --proxy` prints them. For tests.
-    fixed: Option<String>,
+    /// Says the settings that count whatever is set up on this computer, as `scutil --proxy` prints them. For tests.
+    played: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     /// What is set up on this computer, as it was read last.
     printed: Mutex<Option<(Instant, String)>>,
     scripts: ProxyScripts,
@@ -356,19 +365,26 @@ impl UserRoutes {
 
     #[cfg(test)]
     pub(crate) fn fixed(printed: String) -> Arc<Self> {
-        Arc::new(Self { fixed: Some(printed), ..Self::default() })
+        Self::played(move || Some(printed.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn played(says: impl Fn() -> Option<String> + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { played: Some(Box::new(says)), ..Self::default() })
     }
 
     /// The ways to `target` as the user has set them up now, in the order they are tried: with the variables
     /// a terminal of theirs has, else with the settings of macOS.
-    pub(crate) fn to(&self, target: &EgressTarget, within: Duration) -> Vec<Route> {
+    pub(crate) fn to(&self, target: &EgressTarget, within: Duration) -> Result<Vec<Route>, ProxyUnread> {
         if is_near(&target.host) {
-            return vec![Route::Direct];
+            return Ok(vec![Route::Direct]);
         }
-        match of_variables(variable).filter(|_| self.fixed.is_none()) {
-            Some(proxy) => vec![way_past(&proxy, target)],
-            None => self.set_up(&self.settings(), target, within),
+        if let Some(proxy) = of_variables(variable).filter(|_| self.played.is_none()) {
+            return Ok(vec![way_past(&proxy, target)]);
         }
+        let until = Instant::now() + within;
+        let settings = self.settings(within)?;
+        Ok(self.set_up(&settings, target, until.saturating_duration_since(Instant::now())))
     }
 
     /// What `settings` say: a script of the network, or else the proxy for encrypted connections, SOCKS where
@@ -386,8 +402,8 @@ impl UserRoutes {
     }
 
     /// The one proxy a program can be told.
-    fn for_programs(&self) -> Option<UserProxy> {
-        let settings = self.settings();
+    fn for_programs(&self) -> Result<Option<UserProxy>, ProxyUnread> {
+        let settings = self.settings(SETTINGS_WITHIN)?;
         let scripted = USUAL_HOSTS.iter().filter(|_| !settings.scripts.is_empty()).flat_map(|host| {
             let host = EgressHost::Name((*host).to_owned());
             self.set_up(&settings, &EgressTarget { host, port: HTTPS_PORT }, USUAL_WITHIN)
@@ -397,20 +413,32 @@ impl UserRoutes {
             Route::Direct => None,
         });
         let set_up = [&settings.https, &settings.http].into_iter().flatten().filter_map(ProxyServer::url);
-        let url = if settings.scripts.is_empty() { set_up.into_iter().next() } else { scripted.into_iter().next() }?;
-        Some(UserProxy { url: Redacted::new(url), bypass: settings.bypass() })
+        let url = if settings.scripts.is_empty() { set_up.into_iter().next() } else { scripted.into_iter().next() };
+        Ok(url.map(|url| UserProxy { url: Redacted::new(url), bypass: settings.bypass() }))
     }
 
-    fn settings(&self) -> Settings {
-        if let Some(fixed) = &self.fixed {
-            return Settings::of(fixed);
+    /// Those in force now. As long as macOS never said any it is asked again, for as long as `within`.
+    fn settings(&self, within: Duration) -> Result<Settings, ProxyUnread> {
+        let until = Instant::now() + within;
+        loop {
+            if let Some(printed) = self.said() {
+                return Ok(Settings::of(&printed));
+            }
+            if Instant::now() + SETTINGS_AGAIN >= until {
+                return Err(ProxyUnread);
+            }
+            thread::sleep(SETTINGS_AGAIN);
         }
+    }
+
+    fn said(&self) -> Option<String> {
         let mut printed = self.printed.lock().unwrap_or_else(PoisonError::into_inner);
         if printed.as_ref().is_none_or(|(at, _)| at.elapsed() >= SETTINGS_KEPT) {
             // Where macOS does not say it this time, what it said before is as good as it gets.
-            *printed = print_settings().map(|now| (Instant::now(), now)).or_else(|| printed.take());
+            let now = self.played.as_ref().map_or_else(print_settings, |says| says());
+            *printed = now.map(|now| (Instant::now(), now)).or_else(|| printed.take());
         }
-        printed.as_ref().map(|(_, printed)| Settings::of(printed)).unwrap_or_default()
+        printed.as_ref().map(|(_, printed)| printed.clone())
     }
 }
 
@@ -470,7 +498,7 @@ mod tests {
 
     /// Where the settings `printed` lead to `host`.
     fn way(printed: &str, host: &str) -> Vec<Route> {
-        UserRoutes::fixed(printed.to_owned()).to(&target(host, 443), Duration::from_secs(10))
+        UserRoutes::fixed(printed.to_owned()).to(&target(host, 443), Duration::from_secs(10)).unwrap()
     }
 
     #[test]
@@ -478,7 +506,7 @@ mod tests {
         let bypass =
             ["127.0.0.1", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "localhost", ".local", ".crashlytics.com"];
         let bypass = bypass.map(str::to_owned).to_vec();
-        let of_settings = |printed: &str| UserRoutes::fixed(printed.to_owned()).for_programs();
+        let of_settings = |printed: &str| UserRoutes::fixed(printed.to_owned()).for_programs().unwrap();
         assert_eq!(shown(of_settings(PRINTED)), Some((String::from("http://127.0.0.1:7897"), bypass.clone())));
         let switched_off =
             PRINTED.replace("HTTPSEnable : 1", "HTTPSEnable : 0").replace("HTTPPort : 7897", "HTTPPort : 8080");
@@ -625,7 +653,7 @@ mod tests {
         let within = Duration::from_secs(10);
         let server = TestServer::start(vec![Reply::Status(200, SCRIPT)]);
         let routes = UserRoutes::fixed(settings(server.port));
-        let to = |host: &str, port| routes.to(&target(host, port), within);
+        let to = |host: &str, port| routes.to(&target(host, port), within).unwrap();
         let usual = [through(ProxyKind::Https, "p.test", 1), through(ProxyKind::Http, "q.test", 80)];
         assert_eq!(to("api.example.com", 443), usual, "all it says, and nothing of this computer is in its reach");
         assert_eq!(to("api.example.com", 443), usual);
@@ -633,7 +661,7 @@ mod tests {
         assert_eq!(to("broken.example.com", 443), [Route::Direct]);
         let at_port = [through(ProxyKind::Http, "p.test", 2), through(ProxyKind::Socks5, "::1", 3), Route::Direct];
         assert_eq!(to("port.example.com", 8443), at_port);
-        assert_eq!(routes.for_programs().unwrap().url.expose_secret(), "https://p.test:1");
+        assert_eq!(routes.for_programs().unwrap().unwrap().url.expose_secret(), "https://p.test:1");
         let fetched = server.drain();
         let fetched: Vec<_> = fetched.iter().map(|request| request.request_line()).collect();
         assert_eq!(fetched, ["GET /proxy.pac HTTP/1.1"]);
@@ -642,7 +670,7 @@ mod tests {
         let manual = [through(ProxyKind::Socks5, "s.test", 9)];
         for reply in [Reply::Status(404, SCRIPT), Reply::Status(200, "function {"), Reply::Close] {
             let server = TestServer::start(vec![reply]);
-            let to = UserRoutes::fixed(settings(server.port)).to(&target("api.example.com", 443), within);
+            let to = UserRoutes::fixed(settings(server.port)).to(&target("api.example.com", 443), within).unwrap();
             assert_eq!(to, manual);
         }
     }

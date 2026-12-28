@@ -408,6 +408,9 @@ impl StartFailure {
 pub enum StopReport {
     /// The instance and everything it started are gone.
     Released,
+    /// The instance is gone, and another may take its place. Something it started is not known to be: the driver keeps
+    /// that until it is, and says so whenever it is asked.
+    Outlived,
     /// The driver cannot confirm that; the instance must be assumed to be alive.
     Unconfirmed,
 }

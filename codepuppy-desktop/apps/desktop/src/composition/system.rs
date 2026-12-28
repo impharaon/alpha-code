@@ -116,7 +116,7 @@ fn started_with() -> Vec<OsString> {
 fn command_line(program: &Path) -> Option<Arc<dyn CommandLinePort>> {
     let home = user_home().ok().filter(|_| host_target() == HostTarget::MacOs)?;
     let folder = home.join(".local").join("bin");
-    Some(Arc::new(CommandLineTool::new(program, folder, move || search_path(&home).unwrap_or_default())))
+    Some(Arc::new(CommandLineTool::new(program, folder, move || search_path(&home))))
 }
 
 fn downloads() -> Option<PathBuf> {

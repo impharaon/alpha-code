@@ -378,6 +378,24 @@ fn a_leader_that_already_exited_still_asks_its_leftover_child_before_killing_it(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The system did not describe the leader as it was started. What that started later goes with it all the same.
+#[cfg(unix)]
+#[test]
+fn what_a_leader_started_ends_with_it_though_the_leader_could_not_be_looked_up_at_first() {
+    let script = "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!; wait";
+    let mut child =
+        ManagedChild::spawn(&ProcessSpec::new("/bin/sh", std::env::temp_dir()).arg("-c").arg(script)).unwrap();
+    let leader_pid = child.pid();
+    let _guard = KillGroup(leader_pid);
+    // As `UnixDescent::new` leaves it then.
+    *child.tracker.descent.lock().unwrap() = UnixDescent { leader_pid, ..UnixDescent::default() };
+    let mut line = String::new();
+    BufReader::new(child.take_stdout().unwrap()).read_line(&mut line).unwrap();
+    let started: u32 = line.trim().parse().unwrap();
+    let outcome = child.stop(Duration::from_secs(3));
+    assert_eq!((outcome.end_state(), gone_within(started, Duration::from_secs(3))), (EndState::Ended, true));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_detached_child_and_grandchild_end_with_their_leader_without_touching_others() {
@@ -806,6 +824,12 @@ fn owner_presence_distinguishes_running_ended_and_could_not_be_asked() {
 
     let mut short = Command::new("/usr/bin/true").spawn().unwrap();
     let exited_pid = short.id();
+    // It has ended before anybody asks how.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while matches!(process_birth(exited_pid), ProcessBirth::Running(_)) && Instant::now() < deadline {
+        thread::sleep(DRAIN_POLL);
+    }
+    assert_eq!(process_birth(exited_pid), ProcessBirth::Ended);
     let _ = short.wait();
     assert_eq!(owner_presence(ContainerOwner { process: exited_pid, born: 5 }), OwnerPresence::Ended);
 }
@@ -816,7 +840,7 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
     use std::os::unix::process::CommandExt;
 
     let mut stranger = Command::new("/bin/sh").args(["-c", "trap '' TERM; sleep 60"]).process_group(0).spawn().unwrap();
-    let stranger_stamp = process_stamp(stranger.id()).expect("stranger stamp");
+    let StampLook::Runs(stranger_stamp) = process_stamp(stranger.id()) else { panic!("stranger stamp") };
     let stale_group = TrackedGroup::from_recorded(
         stranger.id(),
         ProcessStamp {
@@ -824,7 +848,7 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
             start_us: stranger_stamp.start_us.saturating_sub(1),
         },
     );
-    assert!(stale_group.end(Duration::from_millis(50)));
+    assert_eq!(stale_group.end(Duration::from_millis(50)), EndState::Ended);
     assert_eq!(stranger.try_wait().unwrap(), None, "reused group id with newer birth stamp must not be hit");
     let _ = stranger.kill();
     let _ = stranger.wait();
@@ -834,12 +858,8 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
     let mut non_leader = Command::new("/bin/sleep").arg("60").spawn().unwrap();
     let non_leader_group = TrackedGroup::of(non_leader.id()).expect("non-leader stamp");
     assert_eq!(
-        (
-            non_leader_group.is_running(),
-            non_leader_group.end(Duration::from_millis(20)),
-            non_leader.try_wait().unwrap()
-        ),
-        (Some(true), false, None),
+        (non_leader_group.state(), non_leader_group.end(Duration::from_millis(20)), non_leader.try_wait().unwrap()),
+        (EndState::StillThere, EndState::StillThere, None),
     );
     let _ = non_leader.kill();
     let _ = non_leader.wait();
@@ -856,7 +876,7 @@ fn tracked_group_rechecks_exact_birth_stamp_before_every_signal() {
     let _guard = KillGroup(owned.id());
     let group = TrackedGroup::of(owned.id()).expect("owned group");
     let reaped = thread::spawn(move || owned.wait().unwrap());
-    assert!(group.end(Duration::from_millis(80)));
+    assert_eq!(group.end(Duration::from_millis(80)), EndState::Ended);
     let _ = reaped.join().unwrap();
     assert_eq!(process_birth(child_pid), ProcessBirth::Ended);
 }

@@ -509,7 +509,25 @@ fn act(
 
 fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
     let changes = git.changes().unwrap().into_iter();
-    changes.map(|change| (change.path, change.kind, change.additions, change.deletions)).collect()
+    changes.map(|change| (change.path, change.kind, change.additions.unwrap(), change.deletions)).collect()
+}
+
+/// The contracts carry no path that is not UTF-8. That one is left out, and those after it are listed as they are.
+#[test]
+fn a_path_that_is_no_text_leaves_the_other_changes_as_they_are() {
+    let (_scratch, git) = repository("no-text", &[("a.txt", "a\n"), ("b.txt", "b\n"), ("z.txt", "z\n")]);
+    let blob = String::from_utf8(git.run(&["rev-parse", ":a.txt"], GIT_READ_TIMEOUT).unwrap().1).unwrap();
+    // No file of that name can lie in a folder of a Mac; the index has one from another computer.
+    let entry = [format!("100644 {}\ta", blob.trim()).as_bytes(), b"\xff.txt\0"].concat();
+    let mut index = std::process::Command::new("git");
+    let index = index.args(["update-index", "--add", "-z", "--index-info"]).current_dir(git.root.as_str());
+    let mut index = index.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut index.stdin.take().unwrap(), &entry).unwrap();
+    assert!(index.wait().unwrap().success());
+    std::fs::write(Path::new(git.root.as_str()).join("b.txt"), "2\n").unwrap();
+    std::fs::remove_file(Path::new(git.root.as_str()).join("z.txt")).unwrap();
+    let changed = [("b.txt", GitChangeKind::Modified, 1, 1), ("z.txt", GitChangeKind::Deleted, 0, 1)];
+    assert_eq!(listed(&git), changed.map(|(path, kind, added, deleted)| (path.to_owned(), kind, added, deleted)));
 }
 
 #[test]
@@ -841,10 +859,10 @@ fn repro_20000_untracked_files_budget_caps_opens_and_does_not_block_other_action
         "20,000 untracked files must not open every file past budget: opens={opens}, other_file_action_waited_ms={}",
         waited.as_millis()
     );
-    // An unread file beyond the budget keeps its name, unread page mark (+0 -0), and drawn-list
-    // stat_revision stamp: untouched can be staged, externally modified after listing is rejected.
+    // An unread file beyond the budget keeps its name and its drawn-list stat_revision stamp: untouched can be staged,
+    // externally modified after listing is rejected. Its lines were not counted, which is not to have none.
     let beyond = listed.iter().find(|c| c.path == "u/f19999.txt").unwrap();
-    assert_eq!((beyond.kind, beyond.additions, beyond.deletions), (GitChangeKind::Added, 0, 0));
+    assert_eq!((beyond.kind, beyond.additions, beyond.deletions), (GitChangeKind::Added, None, 0));
     git.stage(&beyond.path, beyond.seen.as_ref()).unwrap();
     let changed_beyond = listed.iter().find(|c| c.path == "u/f19998.txt").unwrap();
     put(&scratch, &changed_beyond.path, "written-later\n");

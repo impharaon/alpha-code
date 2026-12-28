@@ -7,7 +7,7 @@ use std::time::Instant;
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_engine::EngineConnectionHandle;
 use codepuppy_platform::system::log_files::LogPort;
-use codepuppy_platform::{RootOwnership, WalletOwner};
+use codepuppy_platform::{EndState, RootOwnership, WalletOwner};
 use codepuppy_storage::data_clear::{PassFact, PassStep};
 use codepuppy_storage::{ClearGate, ClearWriterKind, DataWipeError};
 use codepuppy_workspace::WipeAuthorization;
@@ -72,8 +72,8 @@ impl Running {
         let has_ended = match kind {
             ClearWriterKind::Engine => {
                 let engine = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, until));
-                let left_behind = self.ownership.as_ref().is_none_or(end_engines_left_behind);
-                self.has_answered(until) && engine && left_behind
+                let left_behind = self.ownership.as_ref().map_or(EndState::Ended, end_engines_left_behind);
+                self.has_answered(until) && engine && left_behind == EndState::Ended
             }
             ClearWriterKind::Terminal => self.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0),
             ClearWriterKind::Download => self.runtimes.as_ref().is_none_or(|runtimes| runtimes.stop_and_wait(left())),
@@ -103,7 +103,7 @@ fn engine_ended(engine: &LazyEngine, until: Instant) -> bool {
         {
             registry.retire(&key, running.generation);
         }
-        if registry.is_dormant(ResourceKind::Engine) {
+        if registry.is_dormant(ResourceKind::Engine) && engine.left_over() == EndState::Ended {
             return true;
         }
         if Instant::now() >= until {

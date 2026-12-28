@@ -596,7 +596,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         changes: Some(vec![ChangedFileView {
             path: String::from("src/report.rs"),
             kind: ChangeKind::Modified,
-            additions: 1,
+            additions: Some(1),
             deletions: 1,
             seen: None,
         }]),

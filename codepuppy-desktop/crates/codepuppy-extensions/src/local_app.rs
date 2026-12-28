@@ -5,7 +5,7 @@
 //! lies in the bundle, unless this app started it itself or commands of an engine could have written the bundle:
 //! then the connector would be let to whatever somebody put there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -38,6 +38,8 @@ pub struct RunningProgram {
     pub executable: String,
     /// It is this process, or was started by it.
     pub is_ours: bool,
+    /// The system did not say all of it: whose it is, or where it listens.
+    pub is_unclear: bool,
     pub ports: Vec<u16>,
     pub sockets: Vec<String>,
 }
@@ -94,29 +96,40 @@ pub fn bundle_of(executable: &str) -> Option<&str> {
 }
 
 /// How it is with one application while `running` runs. `is_it` tells whether a bundle is the application, and
-/// `is_installed` whether it is anywhere on this computer. `expected` are the ports the connector always goes to;
-/// it is not helped then by a socket the application has for itself.
+/// `is_installed` whether it is anywhere on this computer, each `None` when that could not be read. `expected` are the
+/// ports the connector always goes to; it is not helped then by a socket the application has for itself. `None` when
+/// what could not be read may be the application: it is let to nothing then, and nothing is said to be missing.
 pub fn state_of(
     running: &[RunningProgram],
     expected: &[u16],
-    is_it: impl Fn(&str) -> bool,
-    is_installed: impl FnOnce() -> bool,
-) -> AppState {
-    let is_of_it = |program: &&RunningProgram| !program.is_ours && bundle_of(&program.executable).is_some_and(&is_it);
-    let mut own = running.iter().filter(is_of_it).peekable();
-    if own.peek().is_none() {
-        return if is_installed() { AppState::Closed } else { AppState::Missing };
-    }
-    let mut now = AppPlacesNow::default();
-    for program in own {
-        now.ports.extend(program.ports.iter().filter(|port| **port != 0));
-        now.sockets.extend(program.sockets.iter().cloned());
+    is_it: impl Fn(&str) -> Option<bool>,
+    is_installed: impl FnOnce() -> Option<bool>,
+) -> Option<AppState> {
+    let mut known = BTreeMap::new();
+    let (mut is_open, mut is_unclear, mut now) = (false, false, AppPlacesNow::default());
+    for program in running.iter().filter(|program| !program.is_ours) {
+        let Some(bundle) = bundle_of(&program.executable) else { continue };
+        match *known.entry(bundle).or_insert_with(|| is_it(bundle)) {
+            Some(true) if !program.is_unclear => {
+                is_open = true;
+                now.ports.extend(program.ports.iter().filter(|port| **port != 0));
+                now.sockets.extend(program.sockets.iter().cloned());
+            }
+            Some(false) => {}
+            Some(true) | None => is_unclear = true,
+        }
     }
     if !now.ports.is_empty() || (expected.is_empty() && !now.sockets.is_empty()) {
-        return AppState::Listens(now);
+        return Some(AppState::Listens(now));
+    }
+    if is_unclear {
+        return None;
+    }
+    if !is_open {
+        return is_installed().map(|is_here| if is_here { AppState::Closed } else { AppState::Missing });
     }
     let is_taken = |port: &&u16| running.iter().any(|program| program.ports.contains(port));
-    expected.iter().find(is_taken).map_or(AppState::Silent, |port| AppState::Displaced { port: *port })
+    Some(expected.iter().find(is_taken).map_or(AppState::Silent, |port| AppState::Displaced { port: *port }))
 }
 
 #[cfg(test)]
@@ -166,7 +179,7 @@ mod tests {
     #[test]
     fn an_application_is_reached_where_it_listens_itself_and_what_is_missing_is_told_apart() {
         let state = |running: &[RunningProgram], expected: &[u16], is_installed: bool| {
-            state_of(running, expected, |bundle| bundle == APP, || is_installed)
+            state_of(running, expected, |bundle| Some(bundle == APP), || Some(is_installed)).unwrap()
         };
         let own = |ports: &[u16]| program(&format!("{APP}/Contents/MacOS/drawing"), ports);
         let listens = |ports: &[u16]| {
@@ -192,5 +205,18 @@ mod tests {
             state(&[at_a_socket], &[], true),
             AppState::Listens(AppPlacesNow { ports: BTreeSet::new(), sockets })
         );
+    }
+
+    /// Where the system did not say it, the application is let to nothing, and is not said to be closed or missing.
+    #[test]
+    fn what_could_not_be_read_is_not_said_to_be_missing_and_opens_nothing() {
+        let own = program(&format!("{APP}/Contents/MacOS/drawing"), &[5]);
+        let unclear = RunningProgram { is_unclear: true, ..own.clone() };
+        let (is_it, installed) = (|bundle: &str| Some(bundle == APP), || Some(true));
+        assert_eq!(state_of(std::slice::from_ref(&unclear), &[], is_it, installed), None);
+        let listens = AppState::Listens(AppPlacesNow { ports: BTreeSet::from([5]), sockets: BTreeSet::new() });
+        assert_eq!(state_of(&[unclear, own.clone()], &[], is_it, installed), Some(listens));
+        assert_eq!(state_of(&[own], &[], |_| None, installed), None, "which application it is");
+        assert_eq!(state_of(&[], &[], is_it, || None), None, "whether it is on this computer");
     }
 }

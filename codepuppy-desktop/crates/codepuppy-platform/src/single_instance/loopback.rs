@@ -40,6 +40,15 @@ impl LoopbackDoor {
         Ok(())
     }
 
+    /// The file called `kept`, to be locked. One that this user may only read is locked as well as any: a process
+    /// that could not would have nothing left that only one of two can have.
+    fn lock_file(&self, kept: &str) -> Option<File> {
+        self.ready().ok()?;
+        let path = self.folder.join(format!("{}.{kept}", self.name));
+        let made = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path);
+        made.or_else(|_| File::open(&path)).ok()
+    }
+
     /// The note: the port and the secret, with a space between them.
     pub(super) fn note(&self) -> PathBuf {
         self.folder.join(format!("{}.door", self.name))
@@ -52,11 +61,11 @@ impl Door for LoopbackDoor {
 
     fn lock_target(&self) -> io::Result<Option<File>> {
         // Not every system can lock a directory.
-        let path = self.folder.join(format!("{}.lock", self.name));
-        let kept = self
-            .ready()
-            .and_then(|()| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path));
-        Ok(kept.ok())
+        Ok(self.lock_file("lock"))
+    }
+
+    fn stand_in(&self) -> Option<File> {
+        self.lock_file("door.lock")
     }
 
     fn open(&self) -> io::Result<(TcpListener, Vec<u8>)> {

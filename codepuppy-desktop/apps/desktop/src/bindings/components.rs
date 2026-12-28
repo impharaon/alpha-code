@@ -95,9 +95,11 @@ pub fn command_line_view(entry: Option<&CommandLineEntry>, say: &I18nCatalog) ->
         Some(CommandLineEntry::Found(Err(_))) => (ComponentState::Failed, taken("~/.local/bin/codepuppy"), None),
         Some(CommandLineEntry::Found(Ok(found))) => match found {
             CommandLineState::Ready { file, on_path } => {
-                let words =
-                    if *on_path { Message::SettingsCommandLineOpens } else { Message::SettingsCommandLineNotOnPath };
-                (ComponentState::Ready, Some(say.filled(words, &file.display().to_string())), None)
+                let words = |is_on| {
+                    if is_on { Message::SettingsCommandLineOpens } else { Message::SettingsCommandLineNotOnPath }
+                };
+                let detail = on_path.map(|is_on| say.filled(words(is_on), &file.display().to_string()));
+                (ComponentState::Ready, detail, None)
             }
             CommandLineState::Missing => (ComponentState::Missing, None, Some(ComponentAction::Install)),
             CommandLineState::Broken => {

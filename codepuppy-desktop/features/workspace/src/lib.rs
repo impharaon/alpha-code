@@ -311,7 +311,8 @@ impl ChangeKind {
 pub struct ChangedFileView {
     pub path: String,
     pub kind: ChangeKind,
-    pub additions: u32,
+    /// `None` when they were not counted.
+    pub additions: Option<u32>,
     pub deletions: u32,
     /// What the file held then, `None` when there was none.
     pub seen: Option<RevisionToken>,

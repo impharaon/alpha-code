@@ -103,7 +103,7 @@ impl CurlFileFetcher {
         config.push_str(&format!("max-filesize = {}\nwrite-out = \"%{{http_code}} %{{url_effective}}\"\n", file.bytes));
         if file.url.is_loopback() {
             config.push_str("noproxy = \"*\"\n");
-        } else if let Some(proxy) = user_proxy() {
+        } else if let Some(proxy) = user_proxy().map_err(|_| FileFetchFailure::Unreachable)? {
             config.push_str(&format!("proxy = {}\n", value(proxy.url.expose_secret())?));
             config.push_str(&format!("noproxy = {}\n", value(&proxy.bypass.join(","))?));
         }

@@ -21,8 +21,9 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{ComputerHostGrant, LaunchIdentity};
 use codepuppy_platform::crypto::{OsSecretSource, constant_time_eq, mint_token};
 use codepuppy_platform::line_server::{Asker, LineServer};
+use codepuppy_platform::process::LetGo;
 use codepuppy_platform::rpc_child::{RpcChild, let_it_talk};
-use codepuppy_platform::{ManagedChild, ProcessSpec, bundle_identifier};
+use codepuppy_platform::{EndState, ManagedChild, ProcessSpec, bundle_identifier};
 use codepuppy_storage::read_raw;
 use codepuppy_ui::system::ScreenAccess;
 use serde::Deserialize;
@@ -115,8 +116,9 @@ pub(super) struct ComputerDriver {
     is_on: Box<dyn Fn() -> bool + Send + Sync>,
     shows: Option<ShowsAccess>,
     now: Mutex<Now>,
-    /// Held while a driver starts or ends: the next one starts once the last is gone.
-    turn: Arc<Mutex<()>>,
+    /// The drivers and sessions nobody uses any more. It has the turn while a driver starts: that is once the last was
+    /// told to end.
+    over: Arc<LetGo>,
 }
 
 #[derive(Default)]
@@ -182,33 +184,13 @@ impl Heard {
     }
 }
 
-/// What is left to end, which takes a moment: a driver is asked before it is made to.
-#[must_use]
-pub(super) struct Ending(Option<Arc<Driver>>, Arc<Mutex<()>>);
-
-impl Ending {
-    pub fn wait(self) {
-        if let Some(driver) = self.0 {
-            let _turn = lock(&self.1);
-            driver.end();
-        }
-    }
-
-    /// Ends it on a thread of its own.
-    pub fn aside(self) {
-        if self.0.is_some() {
-            thread::spawn(|| self.wait());
-        }
-    }
-}
-
 impl ComputerDriver {
     pub fn new(
         plan: DriverPlan,
         is_on: impl Fn() -> bool + Send + Sync + 'static,
         shows: Option<ShowsAccess>,
     ) -> Arc<Self> {
-        Arc::new(Self { plan, is_on: Box::new(is_on), shows, now: Mutex::default(), turn: Arc::default() })
+        Arc::new(Self { plan, is_on: Box::new(is_on), shows, now: Mutex::default(), over: Arc::default() })
     }
 
     /// Lets the start `identity` of the service call the driver, until it is [taken back](Self::take_back).
@@ -229,19 +211,23 @@ impl ComputerDriver {
         Ok(grant)
     }
 
-    /// Takes back what the starts `identities` were granted. Without the last of them the driver ends.
-    pub fn take_back<'a>(&self, identities: impl IntoIterator<Item = &'a LaunchIdentity>) -> Ending {
+    /// Takes back what the starts `identities` were granted. Without the last of them the driver is to be told to end,
+    /// with what is returned, which takes a moment: it is asked before it is made to.
+    #[must_use]
+    pub fn take_back<'a>(&self, identities: impl IntoIterator<Item = &'a LaunchIdentity>) -> &Arc<LetGo> {
         let mut now = lock(&self.now);
         for identity in identities {
             now.granted.remove(identity);
         }
         let nobody = now.granted.is_empty();
-        let left = now.driver.take_if(|_| nobody);
+        if let Some(driver) = now.driver.take_if(|_| nobody) {
+            self.over.add(move || driver.end());
+        }
         // Its folder goes with it, once nobody holds what a call that is answered needs.
         let server = now.server.take_if(|_| nobody);
         drop(now);
         drop(server);
-        Ending(left, Arc::clone(&self.turn))
+        &self.over
     }
 
     fn is_granted(&self, token: &str) -> bool {
@@ -358,7 +344,7 @@ impl ComputerDriver {
 
     /// The session called `of` with the driver, both started where they do not run.
     fn session(&self, of: &str) -> Result<Session, String> {
-        let _turn = lock(&self.turn);
+        let _turn = self.over.turn();
         let running = {
             let mut now = lock(&self.now);
             let asks_again = now.asks_again;
@@ -368,7 +354,7 @@ impl ComputerDriver {
             now.asks_again &= over.is_none();
             drop(now);
             if let Some(over) = over {
-                over.end();
+                self.lets_go(move || over.end());
             }
             lock(&self.now).driver.clone()
         };
@@ -376,7 +362,9 @@ impl ComputerDriver {
             Some(driver) => driver,
             None => self.start()?,
         };
-        driver.end_idle();
+        for session in driver.idle() {
+            self.lets_go(move || session.end());
+        }
         let known = lock(&driver.sessions).get(of).filter(|session| session.asked.answers()).cloned();
         let asked = match known {
             Some(known) => known.asked,
@@ -422,7 +410,8 @@ impl ComputerDriver {
                 return Err(String::from("cua-driver exited before it was ready"));
             }
             if Instant::now() >= deadline {
-                process.stop(ENDS_WITHIN);
+                let process = Mutex::new(process);
+                self.lets_go(move || lock(&process).stop(ENDS_WITHIN).end_state());
                 return Err(String::from("cua-driver did not open its endpoint in time"));
             }
             thread::sleep(Duration::from_millis(50));
@@ -432,7 +421,7 @@ impl ComputerDriver {
         let mut now = lock(&self.now);
         if now.granted.is_empty() {
             drop(now);
-            driver.end();
+            self.lets_go(move || driver.end());
             return Err(gone());
         }
         now.driver = Some(Arc::clone(&driver));
@@ -447,7 +436,19 @@ impl ComputerDriver {
                 sessions.remove(of);
             }
         }
-        session.asked.stop(ENDS_WITHIN);
+        let session = session.clone();
+        self.lets_go(move || session.end());
+    }
+
+    /// Ends what nobody uses any more. What has not ended then is told so again as the last start is taken back.
+    fn lets_go(&self, ends: impl Fn() -> EndState + Send + Sync + 'static) {
+        let _ = self.over.tell(&self.over.add(ends));
+    }
+}
+
+impl Session {
+    fn end(&self) -> EndState {
+        self.asked.stop(ENDS_WITHIN).end_state()
     }
 }
 
@@ -456,26 +457,22 @@ impl Driver {
         matches!(lock(&self.process).try_status(), Ok(None))
     }
 
-    fn end_idle(&self) {
-        let idle: Vec<_> = {
-            let mut sessions = lock(&self.sessions);
-            // One that works on an answer is held by whoever waits for it.
-            let (idle, kept) = std::mem::take(&mut *sessions).into_iter().partition(|(_, session)| {
-                session.used.elapsed() >= KEPT_IDLE && Arc::strong_count(&session.asked) == 1
-            });
-            *sessions = kept;
-            BTreeMap::into_values(idle).collect()
-        };
-        for session in idle {
-            session.asked.stop(ENDS_WITHIN);
-        }
+    /// The sessions nobody used for a while. They are its no more.
+    fn idle(&self) -> impl Iterator<Item = Session> {
+        let mut sessions = lock(&self.sessions);
+        // One that works on an answer is held by whoever waits for it.
+        let (idle, kept) = std::mem::take(&mut *sessions)
+            .into_iter()
+            .partition(|(_, session)| session.used.elapsed() >= KEPT_IDLE && Arc::strong_count(&session.asked) == 1);
+        *sessions = kept;
+        BTreeMap::into_values(idle)
     }
 
-    fn end(&self) {
-        for session in std::mem::take(&mut *lock(&self.sessions)).into_values() {
-            session.asked.stop(ENDS_WITHIN);
-        }
-        lock(&self.process).stop(ENDS_WITHIN);
+    fn end(&self) -> EndState {
+        // Those that have ended already say so at once.
+        let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        let sessions = sessions.iter().map(Session::end).fold(EndState::Ended, EndState::and);
+        lock(&self.process).stop(ENDS_WITHIN).end_state().and(sessions)
     }
 }
 

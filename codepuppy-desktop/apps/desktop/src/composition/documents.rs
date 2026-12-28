@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::layout::LayoutKey;
@@ -23,6 +24,7 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::fs_identity::digest_contained_file;
 use codepuppy_platform::own_files;
+use codepuppy_platform::process::EndState;
 use codepuppy_storage::relative_path;
 use codepuppy_storage::runtime_snapshot::read_published;
 use serde::Deserialize;
@@ -309,6 +311,8 @@ struct Now {
     goes_on: BTreeSet<DocumentPlace>,
     told: BTreeSet<String>,
     is_closed: bool,
+    /// Until when that is waited for which is brought here as this is closed.
+    put_away_by: Option<Instant>,
 }
 
 impl Documents {
@@ -326,6 +330,7 @@ impl Documents {
             goes_on: BTreeSet::new(),
             told: BTreeSet::new(),
             is_closed: false,
+            put_away_by: None,
         };
         Self { kit, account, generation, in_use, tells: OnceLock::new(), now: Mutex::new(now), moved: Condvar::new() }
     }
@@ -473,18 +478,19 @@ impl Documents {
         host.map(|host| DocumentPythonEnvironment { host }).ok_or_else(|| String::from("no projection was made"))
     }
 
-    /// The engine is gone: nothing goes on for it. Waits until what was being brought here was put away.
-    pub fn close(&self) {
+    /// The engine is gone: nothing goes on for it. Waits until what was being brought here was put away, for as long as
+    /// that may take since this was said first. Until it is, it may still write where the documents are made.
+    pub fn close(&self) -> EndState {
         let mut now = self.now();
         now.is_closed = true;
+        let until = *now.put_away_by.get_or_insert_with(|| Instant::now() + office::PUT_AWAY_WITHIN);
         self.moved.notify_all();
-        let mut now = self
-            .moved
-            .wait_timeout_while(now, office::PUT_AWAY_WITHIN, |now| now.is_brought)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+        let left = until.saturating_duration_since(Instant::now());
+        let waited = self.moved.wait_timeout_while(now, left, |now| now.is_brought);
+        let mut now = waited.unwrap_or_else(PoisonError::into_inner).0;
         now.projections.clear();
         now.projected = None;
+        if now.is_brought { EndState::StillThere } else { EndState::Ended }
     }
 }
 

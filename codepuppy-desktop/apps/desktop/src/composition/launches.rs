@@ -17,6 +17,7 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_platform::addon_runners::AddonRunners;
+use codepuppy_platform::process::EndState;
 use codepuppy_platform::programs::locate_program;
 use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
 
@@ -165,7 +166,7 @@ impl Launches {
             }
             LaunchHolding::ComputerHost => {
                 if lock(&self.drives).remove(identity) {
-                    self.computer.take_back([identity]).aside();
+                    self.computer.take_back([identity]).tell_aside();
                 }
             }
             LaunchHolding::Container => {
@@ -225,20 +226,26 @@ impl Launches {
         }
     }
 
-    /// The engine is gone: nobody waits for anything.
-    pub fn close(&self) {
-        for flag in lock(&self.wanted).drain().map(|(_, flag)| flag) {
-            flag.store(false, Ordering::SeqCst);
-        }
+    /// The engine is gone: nobody waits for anything. Ends what it has in hand and waits for that, each for as long as
+    /// this app stays for it since it was told so first. What has not ended then is known here until it has.
+    pub fn close(&self) -> EndState {
+        // Whoever has one brought here has its flag as well, and lets go of it when that ends.
+        let is_brought = |flag: &Arc<AtomicBool>| Arc::strong_count(flag) > 1;
+        let files = {
+            let mut wanted = lock(&self.wanted);
+            wanted.values().for_each(|flag| flag.store(false, Ordering::SeqCst));
+            wanted.retain(|_, flag| is_brought(flag));
+            if wanted.is_empty() { EndState::Ended } else { EndState::StillThere }
+        };
         for (_, leaving) in lock(&self.leaving).drain() {
             self.leaves_no_more(&leaving);
         }
         // Also those that were given back and are not gone yet.
-        let contained = std::mem::take(&mut *lock(&self.contained));
+        let contained = lock(&self.contained).clone();
         self.reach.containers.give_back(|of| contained.contains(of));
         let drives = std::mem::take(&mut *lock(&self.drives));
-        self.computer.take_back(&drives).wait();
-        self.reach.containers.wait_gone(|of| contained.contains(of));
+        let driver = self.computer.take_back(&drives).tell_all();
+        files.and(driver).and(self.reach.containers.wait_gone(|of| contained.contains(of)))
     }
 
     /// Answers what the start of a connector asks.

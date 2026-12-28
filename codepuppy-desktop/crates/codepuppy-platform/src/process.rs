@@ -38,12 +38,14 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::ServerOwner;
 use serde::{Deserialize, Serialize};
 
+mod end_state;
 mod left_behind;
 #[cfg(unix)]
 mod unix_sys;
 #[cfg(windows)]
 mod windows_job;
 
+pub use end_state::{EndState, Ends, LetGo};
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
@@ -162,19 +164,29 @@ impl ProcessStamp {
     }
 }
 
-pub(crate) fn process_stamp(pid: u32) -> Option<ProcessStamp> {
+/// What the system says of the process that runs under one id.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StampLook {
+    Runs(ProcessStamp),
+    /// Nothing runs under it.
+    Gone,
+    /// It did not say, or not all of it.
+    Unsaid,
+}
+
+/// Looks up the exact birth stamp of `pid`, keeping one that could not be read distinct from one that has ended.
+pub(crate) fn process_stamp(pid: u32) -> StampLook {
     #[cfg(unix)]
-    {
-        unix_sys::process_of(pid).map(|info| info.stamp)
-    }
+    let stamp = unix_sys::process_of(pid).map(|info| info.stamp);
     #[cfg(windows)]
-    {
-        windows_job::process_stamp(pid)
-    }
+    let stamp = windows_job::process_stamp(pid);
     #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        None
+    let stamp = None::<ProcessStamp>;
+    // Without its ticks it would match no later look at the same process.
+    match stamp.filter(|stamp| stamp.abstime.is_some()) {
+        Some(stamp) => StampLook::Runs(stamp),
+        None if process_birth(pid) == ProcessBirth::Ended => StampLook::Gone,
+        None => StampLook::Unsaid,
     }
 }
 
@@ -249,6 +261,16 @@ pub enum StopOutcome {
     Unreaped,
 }
 
+impl StopOutcome {
+    /// Whether the child and everything it started have ended.
+    pub const fn end_state(self) -> EndState {
+        match self {
+            Self::AlreadyExited(_) | Self::Drained(_) | Self::Killed => EndState::Ended,
+            Self::Unreaped => EndState::Unknown,
+        }
+    }
+}
+
 /// What signalling a process tree did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TreeSignal {
@@ -304,14 +326,18 @@ impl UnixDescent {
             groups: BTreeMap::new(),
         };
         if let Some(info) = unix_sys::process_of(leader_pid) {
-            descent.leader_stamp = Some(info.stamp);
-            descent.leader_started_key = info.started_key;
-            descent.members.insert(info.pid, info);
-            if info.pgid == info.pid && info.pgid > 1 {
-                descent.groups.insert(info.pgid, info.stamp);
-            }
+            descent.is_led_by(info);
         }
         descent
+    }
+
+    fn is_led_by(&mut self, leader: unix_sys::UnixProcess) {
+        self.leader_stamp = Some(leader.stamp);
+        self.leader_started_key = leader.started_key;
+        self.members.insert(leader.pid, leader);
+        if leader.pgid == leader.pid && leader.pgid > 1 {
+            self.groups.insert(leader.pgid, leader.stamp);
+        }
     }
 
     fn from_recorded(leader_pid: u32, stamp: ProcessStamp) -> Self {
@@ -610,7 +636,19 @@ impl SpawnedUnixTree {
 #[cfg(unix)]
 impl ProcessTree for SpawnedUnixTree {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+        if descent.leader_stamp.is_some() {
+            return self.child.try_wait();
+        }
+        // The system did not say who it is as it was started. Its number is nobody else's until it was waited for.
+        if let Some(leader) = unix_sys::process_of(descent.leader_pid) {
+            descent.is_led_by(leader);
+        }
+        let ended = self.child.try_wait()?;
+        if ended.is_some() && descent.leader_stamp.is_none() {
+            descent.leader_pid = 0;
+        }
+        Ok(ended)
     }
 
     fn kill_leader(&mut self) -> io::Result<()> {
@@ -813,7 +851,7 @@ impl ManagedChild {
     }
 
     /// Like [`Self::try_status`] for a child that others may outlive for good reasons: what it left behind is asked
-    /// to end first, and killed after `grace` only.
+    /// to end first, and killed after `grace` only. [`Self::end_state`] says whether that is so.
     pub(crate) fn finished(&mut self, grace: Duration) -> io::Result<Option<ExitStatus>> {
         let Some(status) = self.tree.try_wait()? else { return Ok(None) };
         self.exited = Some(status);
@@ -822,9 +860,19 @@ impl ManagedChild {
     }
 
     /// Like [`Self::stop`], but `grace` is that of the whole tree: it does not end with the leader.
+    /// [`Self::end_state`] says whether it did.
     pub(crate) fn stop_tree(&mut self, grace: Duration) {
         drop(self.stdin.take());
         self.clear(grace);
+    }
+
+    /// Whether the child and everything it started were seen to end. Looks at nothing itself.
+    pub(crate) const fn end_state(&self) -> EndState {
+        match (&self.exited, self.tree_ended) {
+            (None, _) => EndState::StillThere,
+            (Some(_), false) => EndState::Unknown,
+            (Some(_), true) => EndState::Ended,
+        }
     }
 
     /// Asks everything of the tree to end and kills what is left of it after `grace` (counted
@@ -1026,27 +1074,25 @@ impl TrackedGroup {
         }
     }
 
-    /// `Some(true)` if any verified member runs, `Some(false)` if confirmed gone, `None` if the
-    /// system could not be asked.
-    pub(crate) fn is_running(&self) -> Option<bool> {
+    /// Whether a verified member still runs.
+    pub(crate) fn state(&self) -> EndState {
         #[cfg(unix)]
         {
             let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
-            let (_, _, live_proven) = descent.refresh()?;
-            Some(!live_proven.is_empty())
+            match descent.refresh() {
+                Some((_, _, live_proven)) if live_proven.is_empty() => EndState::Ended,
+                Some(_) => EndState::StillThere,
+                None => EndState::Unknown,
+            }
         }
         #[cfg(windows)]
         {
-            windows_job::leftover_is_running(self.leader.0, self.leader.1)
+            windows_job::leftover_state(self.leader.0, self.leader.1)
         }
         #[cfg(not(any(unix, windows)))]
         {
-            None
+            EndState::Unknown
         }
-    }
-
-    pub(crate) fn is_gone(&self) -> bool {
-        self.is_running() == Some(false)
     }
 
     fn ask(&self) -> TreeSignal {
@@ -1153,7 +1199,7 @@ impl TrackedGroup {
                     }
                 }
                 if Instant::now() >= deadline {
-                    return if self.is_gone() {
+                    return if self.state() == EndState::Ended {
                         if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone }
                     } else {
                         TreeSignal::Failed
@@ -1176,33 +1222,37 @@ impl TrackedGroup {
 
     /// Asks the verified group to end, waits up to `grace` counted after the request was sent, and
     /// forces any remaining verified members.
-    pub(crate) fn end(&self, grace: Duration) -> bool {
-        if self.is_gone() {
-            return true;
-        }
-        self.ask();
-        let deadline = Instant::now() + grace;
-        loop {
-            if self.is_gone() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(DRAIN_POLL);
-        }
-        self.force(SIGNAL_TIMEOUT);
-        let reap_deadline = Instant::now() + REAP_TIMEOUT;
-        loop {
-            if self.is_gone() {
-                return true;
-            }
-            if Instant::now() >= reap_deadline {
-                return false;
-            }
-            thread::sleep(DRAIN_POLL);
-        }
+    pub(crate) fn end(&self, grace: Duration) -> EndState {
+        end_groups(std::slice::from_ref(self), grace)
     }
+}
+
+/// Ends all of `groups` as [`TrackedGroup::end`] does one, in the time of one.
+fn end_groups(groups: &[TrackedGroup], grace: Duration) -> EndState {
+    let state = || groups.iter().map(TrackedGroup::state).fold(EndState::Ended, EndState::and);
+    let settles = |within: Duration| {
+        let deadline = Instant::now() + within;
+        loop {
+            let state = state();
+            if state == EndState::Ended || Instant::now() >= deadline {
+                return state;
+            }
+            thread::sleep(DRAIN_POLL);
+        }
+    };
+    if state() == EndState::Ended {
+        return EndState::Ended;
+    }
+    for group in groups {
+        group.ask();
+    }
+    if settles(grace) == EndState::Ended {
+        return EndState::Ended;
+    }
+    for group in groups {
+        group.force(SIGNAL_TIMEOUT);
+    }
+    settles(REAP_TIMEOUT)
 }
 
 /// Identifier of one supervised server.

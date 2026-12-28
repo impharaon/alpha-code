@@ -35,7 +35,6 @@ use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
@@ -44,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
 use crate::network::UserProxy;
-use crate::process::TrackedGroup;
+use crate::process::{EndState, TrackedGroup};
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
 pub use asked::ShellCommand;
 use claims::{ClaimService, Peer, ProcessIdentity};
@@ -54,7 +53,7 @@ pub use homebrew::HomebrewInstallation;
 pub use homes::{HOMEBREW, cargo_home, seek_places, tool_homes, tool_variables};
 pub use managers::told_by_the_user;
 use managers::{Manager, PUTS_ON_THE_PATH, is_run_by_the_application};
-use run::{Run, Running};
+use run::{Left, Run};
 
 /// How the helper begins the request for its command.
 pub(crate) const PROCESS_REQUEST: &[u8] = b"POST /codepuppy/package-manager/process HTTP/1.1\r\n";
@@ -347,27 +346,25 @@ impl EnginePackageManagers {
         ended.into_values().for_each(|execution| execution.stop(reason));
         self.0.changed.notify_all();
         drop(service);
-        for shell in shells {
-            let engine = Arc::clone(&self.0);
-            thread::spawn(move || {
-                let _running = Running(&engine);
-                shell.end(run::GRACE);
-            });
-        }
+        shells.into_iter().for_each(|shell| self.0.end(Left::Shell(shell)));
     }
 
-    /// Whether everything that was started has ended, which is waited for until `within` has passed.
-    pub fn has_ended(&self, within: Duration) -> bool {
+    /// Whether everything that was started has ended, which is waited for until `within` has passed. What was told to
+    /// end before and did not is told again.
+    pub fn has_ended(&self, within: Duration) -> EndState {
         let deadline = Instant::now() + within;
         let mut ledger = self.0.ledger();
+        let left = std::mem::take(&mut ledger.left);
+        ledger.running += left.len();
+        left.into_iter().for_each(|(left, _)| self.0.end(left));
         while ledger.running > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                return EndState::StillThere;
             }
             ledger = self.0.changed.wait_timeout(ledger, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        true
+        ledger.left.iter().map(|(_, state)| *state).fold(EndState::Ended, EndState::and)
     }
 }
 
@@ -418,6 +415,8 @@ struct Ledger {
     authorizations: BTreeMap<Sha256Digest, Granted>,
     /// How many processes run.
     running: usize,
+    /// Those that were told to end and are not known to have.
+    left: Vec<(Left, EndState)>,
 }
 
 #[derive(Clone)]

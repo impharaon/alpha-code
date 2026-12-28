@@ -293,7 +293,7 @@ impl FolderGitPort for MemoryFolder {
             Some(GitChange {
                 path: path.clone(),
                 kind,
-                additions,
+                additions: Some(additions),
                 deletions,
                 seen: now.map(|now| RevisionToken::of_bytes(now)),
             })

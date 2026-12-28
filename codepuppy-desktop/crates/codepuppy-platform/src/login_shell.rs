@@ -60,7 +60,7 @@ pub fn user_variable(name: &str) -> Option<OsString> {
 }
 
 /// The folders a new terminal of the user whose home is `home` looks for programs in, as their shell says it now;
-/// `None` when it adds none to those of the system or does not say. Used on a lane.
+/// `None` when it does not say. Used on a lane.
 pub fn search_path(home: &Path) -> Option<String> {
     LoginShell::of_the_user(home)?.search_path()
 }
@@ -177,7 +177,9 @@ impl LoginShell {
     }
 
     fn search_path(self) -> Option<String> {
-        self.fenced(WRITES_NOTHING, None).ask(|| true)?.0.remove("PATH")
+        let mut exports = self.fenced(WRITES_NOTHING, None).ask(|| true)?;
+        // One that adds none leaves those it was given.
+        Some(exports.0.remove("PATH").unwrap_or_else(|| PATH_OF_THE_SYSTEM.to_owned()))
     }
 
     /// What it exports: as the shell of a terminal that reads all of its files, or else as one that reads those
@@ -318,6 +320,9 @@ mod tests {
         assert!(said.starts_with(&format!("{}/.local/bin:", home.0.display())), "{said}");
         assert!(!home.0.join("written").exists(), "a file was written");
         assert_eq!(home.made("exit 1").search_path(), None);
+        write(home.0.join(".zshrc"), "").unwrap();
+        let none_added = home.shell("/bin/zsh", &[]).search_path().unwrap();
+        assert!(PATH_OF_THE_SYSTEM.split(':').all(|folder| none_added.split(':').any(|said| said == folder)));
     }
 
     #[test]

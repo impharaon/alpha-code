@@ -18,6 +18,7 @@ use codepuppy_permissions::installs::{
     opened_for_run,
 };
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
+use codepuppy_platform::EndState;
 use codepuppy_platform::package_managers::{
     Called, Destination, EnginePackageManagers, Landed, PackageStop, PlannedKind, ShellCommand,
 };
@@ -280,7 +281,7 @@ impl PackageCommands {
         self.managers.close(PackageStop::EngineDisconnected);
     }
 
-    pub fn have_ended(&self, within: Duration) -> bool {
+    pub fn have_ended(&self, within: Duration) -> EndState {
         self.managers.has_ended(within)
     }
 }

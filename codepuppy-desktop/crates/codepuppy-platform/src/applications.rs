@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use crate::subprocess::{ToolRun, run};
 use crate::{HostTarget, host_target};
@@ -43,65 +43,75 @@ impl Applications {
         Self { folders: vec![folder], is_indexed: false, known: Mutex::default() }
     }
 
-    /// The identifier `bundle` has. `None` for what is no application.
-    pub fn identifier(&self, bundle: &Path) -> Option<String> {
-        let written = fs::metadata(description(bundle)).and_then(|file| file.modified()).ok()?;
+    /// The identifier `bundle` has. `None` for what is no application; an error when what it says of itself could not
+    /// be read, which is not remembered.
+    pub fn identifier(&self, bundle: &Path) -> io::Result<Option<String>> {
+        let description = bundle.join("Contents").join("Info.plist");
+        let written = match fs::metadata(&description).and_then(|file| file.modified()) {
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            written => written?,
+        };
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner).get(bundle).cloned();
         if let Some((_, identifier)) = known.filter(|(at, _)| *at == written) {
-            return identifier;
+            return Ok(identifier);
         }
-        let identifier = value(bundle, "CFBundleIdentifier");
+        let identifier = value(fs::read(&description)?, "CFBundleIdentifier")?;
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         known.insert(bundle.to_owned(), (written, identifier.clone()));
-        identifier
+        Ok(identifier)
     }
 
-    /// The copies of the application `identifier` on this computer. `name` is what its file may be called where
-    /// the index does not know of it.
-    pub fn installed(&self, identifier: &str, name: &str) -> Vec<PathBuf> {
+    /// Whether a copy of the application `identifier` that `counts` is on this computer. `name` is what its file may be
+    /// called where the index does not know of it. `None` when none was found and not everything could be read.
+    pub fn is_installed(&self, identifier: &str, name: &str, counts: impl Fn(&Path) -> bool) -> Option<bool> {
         let plain = |byte: u8| byte.is_ascii_alphanumeric() || b".-".contains(&byte);
         if host_target() != HostTarget::MacOs || !identifier.bytes().all(plain) {
-            return Vec::new();
+            return Some(false);
         }
-        let mut places = if self.is_indexed { indexed(identifier) } else { Vec::new() };
+        let indexed = if self.is_indexed { indexed(identifier) } else { Ok(Vec::new()) };
+        let mut is_all_read = indexed.is_ok();
         let file = format!("{name}.app");
-        places.extend(self.folders.iter().map(|folder| folder.join(&file)));
-        let mut found: Vec<PathBuf> = Vec::new();
-        for place in places {
-            if !found.contains(&place) && self.identifier(&place).as_deref() == Some(identifier) {
-                found.push(place);
+        let usual = self.folders.iter().map(|folder| folder.join(&file));
+        for place in indexed.unwrap_or_default().into_iter().chain(usual) {
+            match self.identifier(&place) {
+                Ok(found) if found.as_deref() == Some(identifier) && counts(&place) => return Some(true),
+                Ok(_) => {}
+                Err(_) => is_all_read = false,
             }
         }
-        found
+        is_all_read.then_some(false)
     }
 
     /// Opens the application `identifier` behind what the user looks at. `false` when the system did not.
     pub fn open_behind(identifier: &str) -> bool {
-        host_target() == HostTarget::MacOs && ran(OPENER, &["-g", "-b", identifier], OPENS_WITHIN).is_some()
+        let opened = || ran(OPENER, &["-g", "-b", identifier], Vec::new(), OPENS_WITHIN);
+        host_target() == HostTarget::MacOs && matches!(opened(), Ok(Some(_)))
     }
 }
 
-fn description(bundle: &Path) -> PathBuf {
-    bundle.join("Contents").join("Info.plist")
+/// What the property list `described` has for `key`.
+fn value(described: Vec<u8>, key: &str) -> io::Result<Option<String>> {
+    let printed = ran(PROPERTY_LISTS, &["-extract", key, "raw", "-o", "-", "-"], described, TOLD_WITHIN)?;
+    Ok(printed.map(|printed| printed.trim().to_owned()).filter(|value| !value.is_empty()))
 }
 
-fn value(bundle: &Path, key: &str) -> Option<String> {
-    let printed =
-        ran(PROPERTY_LISTS, &["-extract", key, "raw", "-o", "-", description(bundle).to_str()?], TOLD_WITHIN)?;
-    Some(printed.trim().to_owned()).filter(|value| !value.is_empty())
+fn indexed(identifier: &str) -> io::Result<Vec<PathBuf>> {
+    let asked = format!("kMDItemCFBundleIdentifier == \"{identifier}\"");
+    let printed = ran(SPOTLIGHT, &[&asked], Vec::new(), TOLD_WITHIN)?;
+    let printed = printed.ok_or_else(|| io::Error::other("the index was not searched"))?;
+    Ok(printed.lines().map(str::trim).filter(|line| line.ends_with(".app")).map(PathBuf::from).collect())
 }
 
-fn indexed(identifier: &str) -> Vec<PathBuf> {
-    let printed = ran(SPOTLIGHT, &[&format!("kMDItemCFBundleIdentifier == \"{identifier}\"")], TOLD_WITHIN);
-    let printed = printed.unwrap_or_default();
-    printed.lines().map(str::trim).filter(|line| line.ends_with(".app")).map(PathBuf::from).collect()
-}
-
-/// What `program` prints, when it did what it was asked.
-fn ran(program: &str, args: &[&str], within: Duration) -> Option<String> {
+/// What `program` prints of what it was `given`, `None` when it said that it cannot do what it was asked. An error when
+/// it did not come to say anything.
+fn ran(program: &str, args: &[&str], given: Vec<u8>, within: Duration) -> io::Result<Option<String>> {
     let args = args.iter().map(OsString::from).collect();
-    let tool =
-        ToolRun { program: Path::new(program), args, stdin: Vec::new(), timeout: within, stdout_cap: PRINTED_CAP };
-    let ended = run(tool).ok().filter(|ended| ended.status.success())?;
-    String::from_utf8(ended.stdout).ok()
+    let tool = ToolRun { program: Path::new(program), args, stdin: given, timeout: within, stdout_cap: PRINTED_CAP };
+    let ended = run(tool).map_err(|error| io::Error::other(format!("{error:?}")))?;
+    if ended.truncated || ended.status.code().is_none() {
+        return Err(io::Error::other("it did not say all of it"));
+    }
+    Ok(ended.status.success().then_some(ended.stdout).and_then(|printed| String::from_utf8(printed).ok()))
 }

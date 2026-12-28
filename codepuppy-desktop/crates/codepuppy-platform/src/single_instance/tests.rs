@@ -337,6 +337,8 @@ impl<D: Door> Door for Lockless<D> {
 fn a_system_without_locks_still_has_a_process() {
     let scratch = Scratch::new("lockless");
     let door = || Lockless(LoopbackDoor::within(&scratch.0.join("doors"), "test"));
+    #[cfg(unix)]
+    forbid(&scratch.0.join("doors"), "test.door.lock", 0o000);
     let instance = first(through(door(), &HandedLaunch::default(), LONG));
     unanswered(through(door(), &link("codepuppy://one"), SHORT));
     drop(instance);
@@ -549,6 +551,46 @@ fn one_of_many_that_start_at_once_has_a_root_without_locks() {
     }
 }
 
+/// Keeps a file called `name` in `folder` that this user may do with what `mode` says.
+#[cfg(unix)]
+fn forbid(folder: &Path, name: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(folder).unwrap();
+    let path = folder.join(name);
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A lock that somebody took the right to write from, or any, still has one process of those that start at the same
+/// moment: all of them knock before one could answer, and each would get a port of its own.
+#[cfg(unix)]
+#[test]
+fn one_of_many_that_start_at_once_has_a_root_whose_lock_cannot_be_written() {
+    for mode in [0o400, 0o000] {
+        let scratch = Scratch::new("unwritable-lock");
+        let doors = scratch.0.join("doors");
+        forbid(&doors, "test.lock", mode);
+        for round in 0..40 {
+            let at_once = std::sync::Barrier::new(8);
+            let places: Vec<_> = std::thread::scope(|scope| {
+                let start = || {
+                    let door = Arc::new(LoopbackDoor::within(&doors, "test"));
+                    at_once.wait();
+                    place(&door)
+                };
+                let starts: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
+                starts.into_iter().map(|start| start.join().unwrap()).collect()
+            });
+            let free = places.iter().filter(|place| matches!(place, Ok(Place::Free(_)))).count();
+            if free != 1 {
+                // Each of them would wait for the door of another one to shut.
+                places.into_iter().for_each(std::mem::forget);
+                panic!("{free} of eight have it in round {round} with {mode:o}");
+            }
+        }
+    }
+}
+
 /// Two shells of one user may name a temporary directory each. The processes started in them find each other,
 /// and the next one finds what a process that died noted.
 #[cfg(unix)]
@@ -655,11 +697,12 @@ fn a_process_that_died_leaves_the_root_and_nothing_that_runs() {
     // Whoever dies before it asked leaves the note to the one after it.
     drop(instance);
     let ownership = claim_root(&root).unwrap().unwrap();
-    assert!(ownership.end_left_behind(LONG));
+    assert_eq!(ownership.end_left_behind(LONG), EndState::Ended);
     assert!(!runs(), "what the process that died had started still runs");
     ownership.child_started(child);
     drop(ownership);
-    assert!(claim_root(&root).unwrap().unwrap().end_left_behind(Duration::ZERO), "it has gone");
+    let next = claim_root(&root).unwrap().unwrap();
+    assert_eq!(next.end_left_behind(Duration::ZERO), EndState::Ended, "it has gone");
 }
 
 /// A look that failed has not found that nothing runs.
@@ -669,15 +712,18 @@ fn what_nobody_noted_ends_though_the_system_does_not_say_at_first_what_runs() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let scratch = Scratch::new("unsaid");
     let ownership = claim_root(&scratch.root()).unwrap().unwrap();
-    assert!(!ownership.end_those_of(Duration::ZERO, || None), "nobody knows whether one still runs");
+    let unsaid = ownership.end_those_of(Duration::ZERO, || None);
+    assert_eq!(unsaid, EndState::Unknown, "nobody knows whether one still runs");
     let mut left = std::process::Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
     let mut says = [None, None, Some(vec![StartedProcess::now(left.id())])].into_iter();
     let have_gone = ownership.end_those_of(LONG, || says.next().unwrap());
     let ended = left.try_wait().unwrap();
     left.kill().ok();
     left.wait().unwrap();
-    assert!(have_gone && ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
-    assert!(ownership.end_those_of(Duration::ZERO, || panic!("it was said")), "there is nothing left");
+    assert_eq!(have_gone, EndState::Ended);
+    assert!(ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
+    let nothing = ownership.end_those_of(Duration::ZERO, || panic!("it was said"));
+    assert_eq!(nothing, EndState::Ended, "there is nothing left");
 }
 
 /// Without a held lock or an open listening door (for example when the instance folder is unwritable

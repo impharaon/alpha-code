@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use codepuppy_extensions::container::DockerCall;
 
+use crate::process::EndState;
+
 /// The version of the interface everything here is written for.
 const VERSION: &str = "/v1.44";
 /// Links from a place Docker listens at to the socket itself.
@@ -63,6 +65,18 @@ impl DockerEngine {
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Whether anybody still listens there. What ran in a Docker that quit has ended with it.
+    pub fn state(&self) -> EndState {
+        #[cfg(unix)]
+        return match std::os::unix::net::UnixStream::connect(&self.socket).map_err(|error| error.kind()) {
+            Ok(_) => EndState::StillThere,
+            Err(io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => EndState::Ended,
+            Err(_) => EndState::Unknown,
+        };
+        #[cfg(not(unix))]
+        EndState::Ended
     }
 
     /// Asks for `call`. It takes as long as Docker does, and ends once `goes_on` says no, which is asked again and

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -589,20 +590,27 @@ pub fn may_write(path: &Path) -> bool {
 /// The programs in a folder, each by which file it is and when it was put there.
 type Programs = BTreeMap<OsString, (Option<(u64, u64)>, Option<SystemTime>)>;
 
-fn programs_in(folder: &Path) -> Programs {
-    let there = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    let programs = there.filter_map(|program| {
-        let file = program.metadata().ok()?;
-        Some((program.file_name(), (identity_of(&program.path(), &file).ok(), file.modified().ok())))
+/// Those in `folder`, none where it is not there.
+fn programs_in(folder: &Path) -> io::Result<Programs> {
+    let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let there = match std::fs::read_dir(folder) {
+        Err(error) if is_gone(&error) => return Ok(Programs::new()),
+        there => there?,
+    };
+    let programs = there.map(|program| {
+        let program = program?;
+        let file = program.metadata()?;
+        Ok((program.file_name(), (identity_of(&program.path(), &file).ok(), file.modified().ok())))
     });
-    programs.collect()
+    // One that went away meanwhile is none of them.
+    programs.filter(|program| !program.as_ref().is_err_and(is_gone)).collect()
 }
 
 /// An installation that runs, and what lay where it goes.
 pub(super) struct Awaited {
     destination: Destination,
-    /// By its folders of programs.
-    before: Vec<Programs>,
+    /// By its folders of programs, `None` for one nobody could look into.
+    before: Vec<Option<Programs>>,
     is_kept: bool,
 }
 
@@ -611,12 +619,12 @@ impl Awaited {
     pub fn begin<'a>(destination: Destination, mut taken: impl Iterator<Item = &'a PlannedCommand>) -> Self {
         // One that opens no folder needs this process to run it.
         let is_kept = destination.writes.is_empty() && !taken.any(|command| destination.is_of(command));
-        let before = destination.programs.iter().map(|folder| programs_in(folder)).collect();
+        let before = destination.programs.iter().map(|folder| programs_in(folder).ok()).collect();
         Self { before, destination, is_kept }
     }
 
     /// What came of it, now that its command has ended. `variables` are those the shells have. `None` for one that
-    /// brings no programs.
+    /// brings no programs, and where nobody can tell.
     pub fn landed(self, variables: &Variables) -> Option<Landed> {
         let Self { destination, before, is_kept } = self;
         if destination.work == Work::Changes {
@@ -624,32 +632,37 @@ impl Awaited {
         }
         // One that was there already is no news, but the answer all the same.
         let is_asked = |name: &OsString| destination.packages.iter().any(|package| program_of(package) == *name);
-        let new_in = |(folder, before): (&PathBuf, &Programs)| {
-            let there = programs_in(folder).into_iter();
-            let now = there.filter(|(name, file)| before.get(name) != Some(file) || is_asked(name));
+        // `None` where nobody can tell.
+        let new_in = |(folder, before): (&PathBuf, &Option<Programs>)| {
+            let there = programs_in(folder).ok()?.into_iter();
+            let now = there.filter(|(name, file)| {
+                before.as_ref().is_some_and(|before| before.get(name) != Some(file)) || is_asked(name)
+            });
             let names = now.filter_map(|(name, _)| name.into_string().ok()).filter(|name| !name.starts_with('.'));
             // An installation that failed may leave a link behind that leads nowhere.
-            names.filter(|name| first_executable(&format!("./{name}"), folder, variables).is_some()).collect::<Vec<_>>()
+            let names = names.filter(|name| first_executable(&format!("./{name}"), folder, variables).is_some());
+            let names: Vec<_> = names.collect();
+            (before.is_some() || !names.is_empty()).then_some(names)
         };
-        let mut looked = destination.programs.iter().zip(&before).map(|of| (of.0, new_in(of)));
-        let first = looked.next()?;
-        let (folder, names) =
-            if first.1.is_empty() { looked.find(|(_, names)| !names.is_empty()) } else { None }.unwrap_or(first);
+        let looked: Vec<_> = destination.programs.iter().zip(&before).map(|of| (of.0, new_in(of))).collect();
+        let news = looked.iter().find(|(_, names)| names.as_ref().is_some_and(|names| !names.is_empty()));
+        let is_told = looked.iter().all(|(_, names)| names.is_some());
+        let (folder, names) = news.or_else(|| looked.first().filter(|_| is_told))?;
         let own = canonical_path(folder).ok();
         // A version manager calls it for the shell by a program of its own, which has the same name.
         let is_a_shim = |at: &Path| at.file_name().is_some_and(|name| name == SHIMS);
-        let programs = names.into_iter().map(|name| {
-            let called = match first_executable(&name, folder, variables) {
+        let programs = names.iter().flatten().map(|name| {
+            let called = match first_executable(name, folder, variables) {
                 Some(found) if found.parent().is_some_and(|at| is_a_shim(at) || canonical_path(at).ok() == own) => {
                     Called::ByItsName
                 }
                 Some(other) => Called::AnotherOne(other),
                 None => Called::ByItsPath,
             };
-            (name, called)
+            (name.clone(), called)
         });
         let programs: Vec<_> = programs.collect();
-        let folder = folder.clone();
+        let folder = (*folder).clone();
         Some(Landed { is_kept: is_kept && programs.is_empty(), folder, programs, destination })
     }
 }

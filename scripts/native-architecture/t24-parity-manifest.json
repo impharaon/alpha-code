@@ -13,12 +13,13 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
-        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one"
+        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_configuration_without_effect_is_named_on_home_and_opened"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。首页没有工作区标签。"
+      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。全局配置没有生效，或者有一部分被忽略时，首页写出原因。首页没有工作区标签。"
     },
     {
       "id": "route.directory",
@@ -133,23 +134,23 @@
     },
     {
       "id": "overlay.onboarding",
-      "nativeOwnerCrate": "codepuppy-platform",
+      "nativeOwnerCrate": "feature-account",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
-        "codepuppy-desktop/features/workspace/src/lib.rs",
-        "codepuppy-desktop/crates/codepuppy-platform/src/data_root.rs"
+        "codepuppy-desktop/features/account/src/guide.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/welcome.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/welcome.rs"
       ],
-      "requiredSymbols": ["restore_last_folder", "WorkspaceChoose", "launch_config", "prepare_channel_root"],
+      "requiredSymbols": ["GuideAction", "Welcome", "leave_guide"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one",
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs::a_window_without_a_folder_stays_without_one_until_a_real_folder_is_opened",
-        "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::every_channel_starts_on_a_clean_owner_only_root_of_its_own"
+        "codepuppy-desktop/tests/scenarios/shell.rs::somebody_new_is_led_to_the_models_until_they_go_on",
+        "codepuppy-desktop/tests/scenarios/shell.rs::whoever_skips_the_guide_is_at_home",
+        "codepuppy-desktop/features/account/src/tests.rs::the_guide_says_how_far_it_is_and_its_button_does_what_comes_next",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/welcome.rs::who_was_here_or_may_have_been_is_not_somebody_new"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::every_channel_starts_on_a_clean_owner_only_root_of_its_own",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::somebody_new_is_led_to_the_models_until_they_go_on",
       "evidenceLevel": "④",
-      "status": "justified-not-applicable",
-      "justification": "U-15 不迁移旧版数据，每个渠道从干净的数据根开始，所以没有旧数据要引导。原生的首次启动由各页的空状态承担：没有文件夹就不开对话，页面给出打开文件夹的入口。数据里保留的 `onboarding_completed` 字段没有页面读取。"
+      "status": "partial-with-gap",
+      "gap": "第一次打开时有三步引导：登录、选择模型、打开第一个项目，写出走到哪一步；可以跳过，跳过或继续以后不再出现。还不知道有没有登录，或者状态文件读不出来时不出现。候选包上还没有走过，只走过测试引擎（④）。"
     },
     {
       "id": "overlay.extensions",
@@ -222,12 +223,19 @@
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::files_come_from_the_dialog_and_from_the_clipboard",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::the_keys_of_the_composer_do_what_they_did",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_waits_for_the_answer_or_steers_it",
-        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_chat_is_measured_summed_up_and_written_into_a_file"
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_chat_is_measured_summed_up_and_written_into_a_file",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_picture_that_goes_along_is_seen_small_and_large",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_picture_that_moves_and_a_photo_taken_on_its_side_are_there_to_see",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_drawing_is_seen_and_goes_along_as_text",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_document_nobody_read_says_so_and_is_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_waiting_message_is_written_on_in_the_composer_and_sent_as_it_is_then",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_that_waits_is_written_on_and_told_as_it_is_then",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_message_that_waits_for_an_engine_that_does_not_get_ready_goes_out_with_the_next"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用，模型和文件夹就在输入框里选。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
+      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用，模型和文件夹就在输入框里选。附上的图片能看到缩略图和大图，发出后每个附件写明有没有读成，没读成可以重新读取；SVG 按图显示，发给模型的是它的文字。排队的消息可以立即发送、退回输入框接着改，或者移除。引擎迟迟不来时写出已等多久，并能当场重启引擎。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
     },
     {
       "id": "overlay.model-picker",
@@ -242,12 +250,14 @@
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice",
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::two_windows_pick_their_own_model_and_each_sends_on_the_one_it_shows",
         "codepuppy-desktop/features/models/src/picker/tests.rs::search_matches_name_reference_and_group_name_in_either_language",
-        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_composer_offers_the_models_and_the_providers_that_need_a_key"
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_composer_offers_the_models_and_the_providers_that_need_a_key",
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_list_of_the_composer_says_what_pays_and_leads_to_where_one_pays",
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_list_of_the_composer_says_what_it_lacks_and_how_old_it_is"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "选择器在对话的输入框里和模型页都能打开，模型页只有命令能到。候选包上只走过模型页的，输入框里的只走过测试引擎（④）。列表里还没有价格倍数，内置供应商只有代号。"
+      "gap": "选择器在对话的输入框里和模型页都能打开，模型页只有命令能到。候选包上只走过模型页的，输入框里的只走过测试引擎（④）。列表写出每个模型的价格倍数和供应商名称，顶部写出用什么付费、缺了哪份清单。"
     },
     {
       "id": "inline.timeline",
@@ -314,12 +324,13 @@
         "codepuppy-desktop/tests/scenarios/own_updates.rs::the_page_of_the_runtimes_has_the_version_and_the_same_check",
         "codepuppy-desktop/features/settings/src/full/tests.rs::every_section_validates_resolves_and_renders_accessibly",
         "codepuppy-desktop/features/settings/src/full/tests.rs::every_part_of_the_computer_says_how_it_stands_and_what_can_be_done",
-        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_sound_is_tried_before_it_is_kept"
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_sound_is_tried_before_it_is_kept",
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::what_no_extension_needs_is_freed_where_the_page_says_how_much_is_kept"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，也有文档转换组件、本地语音识别模型和命令行工具三行，能下载、停止和重试。通知开关、「显示自定义助手」和「更新后显示版本说明」都起作用，提示音能试听。没有存储占用。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，也有文档转换组件、本地语音识别模型和命令行工具三行，能下载、停止和重试。通知开关、「显示自定义助手」和「更新后显示版本说明」都起作用，提示音能试听。「存储与记忆」写出本机存了多少，并能回收没有扩展再用的内容。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",

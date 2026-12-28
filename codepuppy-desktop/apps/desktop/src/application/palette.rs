@@ -8,7 +8,9 @@ use feature_customization::Shown;
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use super::*;
-use crate::bindings::palette::{self as palette_binding, PALETTE, PaletteEntry, PalettePress, PaletteTarget};
+use crate::bindings::palette::{
+    self as palette_binding, PALETTE, PaletteEntry, PalettePress, PaletteRows, PaletteTarget,
+};
 use crate::composition::engine::EngineDemand;
 use crate::shell::SystemAsk;
 
@@ -57,6 +59,13 @@ impl PaletteWindow {
         self.open.as_ref().map(|open| open.query.as_str())
     }
 
+    /// Where its rows lead now.
+    pub(crate) fn rows(&self) -> Option<PaletteRows> {
+        let OpenPalette { query, rows, active, .. } = self.open.as_ref()?;
+        let targets = rows.iter().map(|(_, target)| target.clone()).collect();
+        Some(PaletteRows { query: query.clone(), targets, active: *active })
+    }
+
     pub(super) fn view(&self) -> Option<Node> {
         let open = self.open.as_ref()?;
         let state = match &open.files {
@@ -94,10 +103,11 @@ impl HostCore {
         Ok(())
     }
 
-    fn close_palette(&mut self, window: WindowId) -> Option<OpenPalette> {
-        let open = self.own::<PaletteScope>().window(window)?.open.take();
+    fn close_palette(&mut self, window: WindowId) {
+        if let Some(part) = self.own::<PaletteScope>().window(window) {
+            part.open = None;
+        }
         self.windows.redraw(window);
-        open
     }
 
     pub(super) fn type_palette(&mut self, window: WindowId, query: String) {
@@ -228,15 +238,17 @@ impl DesktopHost {
         let Some(press) = palette_binding::press(intent) else { return Ok(()) };
         let target = {
             let mut core = self.core.borrow_mut();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            let (rows, drawn) = (state.parts.palette().rows(), state.pressed(|drawn| drawn.palette.as_ref()).cloned());
             let mut own = core.own::<PaletteScope>();
             let Some(open) = own.window(window).and_then(|part| part.open.as_mut()) else { return Ok(()) };
             match press {
                 PalettePress::Open(at) => {
-                    let at = at.unwrap_or(open.active);
-                    if open.rows.get(at).is_none() {
-                        return Ok(());
+                    let target = rows.and_then(|rows| rows.pressed(drawn.as_ref(), at).cloned());
+                    if target.is_some() {
+                        core.close_palette(window);
                     }
-                    core.close_palette(window).map(|mut open| open.rows.swap_remove(at).1)
+                    target
                 }
                 PalettePress::Move(step) => {
                     open.active = moved(open.active, step, open.rows.len());

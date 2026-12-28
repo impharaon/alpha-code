@@ -509,6 +509,41 @@ fn the_search_goes_anywhere_from_every_page() {
     world.nothing_left_this_computer();
 }
 
+/// Another window deletes a chat while the search is open here. A press and Return open what the row showed.
+#[test]
+fn a_row_of_the_search_opens_what_it_showed() {
+    let (world, (shop, _), _roots) = world_with_projects("shell-search-shown", 4);
+    let host = world.start();
+    let mut there = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut there, "the chats", |rt| element(rt, &chat("ses_shop3")).is_some());
+    for with_return in [false, true] {
+        let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
+        search(&mut rt, "shop");
+        until(&mut rt, "the chats", |rt| found(rt).iter().filter(|name| name.starts_with("Shop ")).count() > 2);
+        if with_return {
+            key(&mut rt, Key::Down, Mods::NONE);
+        }
+        refresh(&mut rt);
+        let shown = |at: usize| format!("ses_shop{}", found(&rt)[at].as_bytes()[5] as char);
+        let (gone, meant) = (shown(0), shown(1));
+        choose(&mut there, &actions(&gone), "Delete");
+        press(&mut there, CONFIRM_KEY);
+        until(&mut there, "the end of the chat", |rt| element(rt, &chat(&gone)).is_none());
+        // This window has drawn nothing since.
+        if with_return {
+            key(&mut rt, Key::Enter, Mods::NONE);
+        } else {
+            press(&mut rt, &found_row(1));
+        }
+        let chat = host.chat(id_of(&rt)).unwrap();
+        assert_eq!(
+            (chat.directory, chat.session),
+            (shop.clone(), SessionId::new(&meant).ok()),
+            "return: {with_return}"
+        );
+    }
+}
+
 /// A file of the folder opens beside the chat. When the folder cannot be searched, the search says so and asks
 /// again.
 #[test]

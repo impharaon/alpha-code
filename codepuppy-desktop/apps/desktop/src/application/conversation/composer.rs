@@ -237,9 +237,10 @@ impl DesktopHost {
         let offer = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let drawn = state.presented.as_ref().map(|presented| presented.offers.clone());
-            let lines = drawn.unwrap_or_else(|| core.open_offers(window).map(|open| open.lines()));
-            lines.and_then(|lines| lines.into_iter().nth(index))
+            match state.pressed(|drawn| Some(drawn)) {
+                Some(drawn) => drawn.offers.as_ref().and_then(|lines| lines.get(index)).cloned(),
+                None => core.open_offers(window).and_then(|open| open.lines().into_iter().nth(index)),
+            }
         };
         offer.map_or(Ok(()), |offer| self.pick_offer(window, &offer))
     }

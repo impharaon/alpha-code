@@ -926,6 +926,7 @@ impl DesktopHost {
                 props.sites.clone_from(&drawn.props.sites);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
                 props.problems.clone_from(&drawn.props.problems);
+                props.editors.clone_from(&drawn.props.editors);
             }
             let action = feature_settings::intent_action(&props, intent);
             let action = action.filter(|action| match action {

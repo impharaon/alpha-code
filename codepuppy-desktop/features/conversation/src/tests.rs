@@ -38,7 +38,7 @@ fn asked(id: &str, words: &str) -> TimelineRowView {
 
 /// A file that went with the message `id`.
 fn with_file(id: &str, name: &str, status: ChipStatus) -> TimelineRowView {
-    let item = TimelineItemView::Attachment(AttachmentChipView { name: text(name), status });
+    let item = TimelineItemView::Attachment(AttachmentChipView { url: text(name), name: text(name), status });
     let part = PartId::new(format!("{id}:file-0")).unwrap();
     TimelineRowView { part, message: message(id), is_users: true, begins_turn: false, item }
 }
@@ -185,8 +185,12 @@ fn waiting_for_approval() -> ViewProps {
         draft: text("再加一张图表"),
         preedit: Some(text("tu")),
         attachments: vec![
-            AttachmentChipView { name: text("访谈.mp3"), status: ChipStatus::Transcribing },
-            AttachmentChipView { name: text("数据.csv"), status: ChipStatus::Plain },
+            AttachmentChipView {
+                url: text("file:///访谈.mp3"),
+                name: text("访谈.mp3"),
+                status: ChipStatus::Transcribing,
+            },
+            AttachmentChipView { url: text("file:///数据.csv"), name: text("数据.csv"), status: ChipStatus::Plain },
         ],
         ..chat(rows)
     }
@@ -427,7 +431,10 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
 
 #[test]
 fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
-    let attachments = vec![AttachmentChipView { name: text("报价.csv"), status: ChipStatus::Plain }];
+    let attachments =
+        vec![AttachmentChipView {
+            url: text("file:///报价.csv"), name: text("报价.csv"), status: ChipStatus::Plain
+        }];
     let sending = SendingView {
         message: message("msg_new"),
         text: text("改成从配置读取"),
@@ -501,9 +508,17 @@ fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
 fn timed() -> ViewProps {
     let step = |part: &str, name: &str, about: &str, time| {
         let step = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
-        (row(part, TimelineItemView::Attachment(AttachmentChipView { name: text(""), status: ChipStatus::Plain })), {
-            ToolCardView { time, ..step }
-        })
+        (
+            row(
+                part,
+                TimelineItemView::Attachment(AttachmentChipView {
+                    url: text(""),
+                    name: text(""),
+                    status: ChipStatus::Plain,
+                }),
+            ),
+            { ToolCardView { time, ..step } },
+        )
     };
     let put = |(row, card)| TimelineRowView { item: TimelineItemView::ToolCard(card), ..row };
     let thought = |part: &str, words: &str, millis| {
@@ -1277,18 +1292,28 @@ fn every_attached_file_stands_in_the_composer_and_can_be_taken_away() {
     assert!(shows(&rt, "正在生成文字稿…"));
     let remove = format!("{}:remove", file(1));
     assert_eq!(label(&rt, &remove), "移除附件 数据.csv");
-    assert_eq!(does(&mut rt, &props, &remove), Some(FeatureAction::RemoveAttachment(1)));
+    assert_eq!(does(&mut rt, &props, &remove), Some(FeatureAction::RemoveAttachment(text("file:///数据.csv"))));
     assert_eq!(intent_action(&props, choose(ATTACHED_FILES, 2)), None);
 
     // However many there are, each has its button. One whose words could not be written is sent as it is.
-    let many =
-        (0..11).map(|index| AttachmentChipView { name: format!("录音{index}.mp3"), status: ChipStatus::Reading });
-    let failed = AttachmentChipView { name: text("录音.m4a"), status: ChipStatus::TranscriptFailed };
+    let many = (0..11).map(|index| AttachmentChipView {
+        url: format!("file:///录音{index}.mp3"),
+        name: format!("录音{index}.mp3"),
+        status: ChipStatus::Reading,
+    });
+    let failed = AttachmentChipView {
+        url: text("file:///录音.m4a"),
+        name: text("录音.m4a"),
+        status: ChipStatus::TranscriptFailed,
+    };
     let many = ViewProps { attachments: many.chain([failed]).collect(), ..chat(answered()) };
     let rt = runtime(&many);
     assert!(find(&rt, &format!("{}:remove", file(11))).is_some());
     assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::ConversationTranscriptFailed)));
-    assert_eq!(intent_action(&many, choose(ATTACHED_FILES, 11)), Some(FeatureAction::RemoveAttachment(11)));
+    assert_eq!(
+        intent_action(&many, choose(ATTACHED_FILES, 11)),
+        Some(FeatureAction::RemoveAttachment(text("file:///录音.m4a")))
+    );
 
     // What was written on lines of the changes stands under them, and leads there.
     let comment = |id, name: &str, is_outdated| CommentChipView { id: CommentId(id), name: text(name), is_outdated };

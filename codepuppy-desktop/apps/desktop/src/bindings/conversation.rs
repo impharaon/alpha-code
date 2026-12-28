@@ -386,6 +386,7 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
             TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, row.message.facts.model.as_ref(), calls))
         }
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
+            url: attachment.url.clone(),
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
             status: ChipStatus::Plain,
         }),
@@ -882,6 +883,7 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
 /// The files of `draft`, each with what `status` says about the one at an address.
 fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<AttachmentChipView> {
     let file = |file: &AttachmentRef| AttachmentChipView {
+        url: file.url.clone(),
         name: file.filename.clone().unwrap_or_else(|| file.url.clone()),
         status: status(&file.url),
     };

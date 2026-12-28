@@ -944,11 +944,11 @@ impl DesktopHost {
                     core.type_automation(window, feature_automation::TextInput::Sentence, template.sentence);
                 }
             }
-            AutomationAction::ShowTab(tab) => {
-                core.own::<AutomationScope>().on_shown_page(window, |page| page.tab = tab);
+            AutomationAction::ShowTab(id, tab) => {
+                core.own::<AutomationScope>().on_shown_page(window, &id, |page| page.tab = tab);
             }
-            AutomationAction::ShowAllRuns => {
-                core.own::<AutomationScope>().on_shown_page(window, |page| page.shows_all = true);
+            AutomationAction::ShowAllRuns(id) => {
+                core.own::<AutomationScope>().on_shown_page(window, &id, |page| page.shows_all = true);
             }
             AutomationAction::Create => begun = core.make_automation(window),
             AutomationAction::AskModel => begun = core.ask_model_when(window),
@@ -7229,6 +7229,95 @@ mod tests {
             ),
             (0, true, 1, true)
         );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn pressing_a_drawn_plan_or_limit_choice_after_options_shift_saves_the_drawn_value() {
+        let world = World::new("drawn-plan-limit-shift");
+        let host = world.start();
+        let id = AutomationId::new("auto_shift").unwrap();
+        host.upsert_automation(AutomationTask {
+            id: id.clone(),
+            name: String::from("shift"),
+            prompt: String::from("check"),
+            enabled: true,
+            schedule: ScheduleSpec::cron("15 8 * * *").unwrap(),
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor: world.clock.now_utc(),
+            next_due: None,
+        })
+        .unwrap();
+        host.core
+            .borrow_mut()
+            .automation_inline(|h, ids, clock| {
+                h.update(&id, TaskEdit { max_minutes: Some(20), ..TaskEdit::default() }, ids, clock)
+            })
+            .unwrap();
+
+        let (w1, mut rt1) = open(&host);
+        let (w2, mut rt2) = open(&host);
+        press(&mut rt1, "automation/tab#2");
+        press(&mut rt2, "automation/tab#2");
+
+        // Window 2 drew limits `[5, 10, 15, 20, 30, 45, ...]` (index 4 = 30 min) and clocks with `08:15`
+        // at index 17 (so index 19 = 09:00). Window 1 now saves standard 15 min and 08:00, removing 20 and 08:15.
+        select(&mut rt1, "automation/limit", 2);
+        select(&mut rt1, "automation/clock", 16);
+        rest(&host);
+        let _ = w1;
+
+        // Before Window 2 redraws, user chooses drawn index 4 (30 min) and drawn index 19 (09:00) in Window 2.
+        host.automation_intent(w2, UiIntent::Choose { listbox: "automation/limit", index: 4 }).unwrap();
+        host.automation_intent(w2, UiIntent::Choose { listbox: "automation/clock", index: 19 }).unwrap();
+        rest(&host);
+
+        let loaded = codepuppy_automation::AutomationService::load(&world.disk).unwrap();
+        let saved_limit = loaded.options(&id).max_minutes;
+        let saved_schedule = loaded.task(&id).unwrap().schedule.clone();
+        assert_eq!((saved_limit, saved_schedule), (30, ScheduleSpec::cron("0 9 * * *").unwrap()));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn run_selected_automation_command_binds_to_drawn_task_and_never_falls_back_to_another() {
+        let world = World::new("run-selected-drawn-id");
+        let host = world.start();
+        let id_a = AutomationId::new("auto_a").unwrap();
+        let id_b = AutomationId::new("auto_b").unwrap();
+        for (id, name) in [(&id_a, "first"), (&id_b, "second")] {
+            host.upsert_automation(AutomationTask {
+                id: id.clone(),
+                name: String::from(name),
+                prompt: String::from(name),
+                enabled: true,
+                schedule: ScheduleSpec::Interval { every_minutes: 60 },
+                catch_up: CatchUpPolicy::SkipMissed,
+                anchor: world.clock.now_utc(),
+                next_due: None,
+            })
+            .unwrap();
+        }
+
+        let (w1, mut rt1) = open(&host);
+        let (w2, _rt2) = open(&host);
+        host.core.borrow_mut().select_automation(w1, Some(id_a.clone()));
+        redraw(&mut rt1);
+
+        // Window 2 deletes `auto_a`. The shortcut was pressed in window 1 before it drew that, and is handed on before
+        // or after the frame that does.
+        host.automation_action(w2, AutomationAction::Delete(id_a)).unwrap();
+        rest(&host);
+        for is_drawn in [false, true] {
+            if is_drawn {
+                rt1.invalidate();
+                rt1.frame(1.0 / 60.0);
+            }
+            host.run_command(w1, Command::AutomationRunNow).unwrap();
+            rest(&host);
+            let gone = AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation);
+            assert_eq!((host.job_error(w1), runs(&host).len()), (Some(gone.into()), 0), "drawn: {is_drawn}");
+        }
         host.shutdown(PATIENCE);
     }
 }

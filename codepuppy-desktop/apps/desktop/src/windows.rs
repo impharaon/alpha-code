@@ -148,6 +148,8 @@ pub struct Presented {
     pub problems: Vec<ProblemView>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
+    /// Where the rows of the open search led: a press finds its own by position.
+    pub palette: Option<palette::PaletteRows>,
     /// What the rail beside the chat was drawn from while it was open.
     pub workspace: Option<PresentedWorkspace>,
     /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.

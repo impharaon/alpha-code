@@ -3,6 +3,7 @@
 //! [`view`] in and gives a press on it to [`action`]. What is typed goes to the field that
 //! [`cloud_task_field`] names.
 
+use codepuppy_contracts::entities::RequestId;
 use codepuppy_ui::components::{
     Align, Button, Ink, InlineNotice, Justify, KeyValueList, Select, SettingGroup, Stack, Text, TextArea, TextField,
     TextSize,
@@ -49,6 +50,13 @@ pub fn cloud_task_start(index: usize) -> String {
     format!("{START}#{index}")
 }
 
+/// One ability of the catalog that runs in the cloud.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CloudTaskId {
+    pub package: String,
+    pub entry: String,
+}
+
 /// How a field is filled in, with what is in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudTaskControl {
@@ -57,9 +65,9 @@ pub enum CloudTaskControl {
         value: String,
         rows: u8,
     },
-    /// One of `options`; `may_be_none` lets go of it again.
+    /// One of `options` `(value, label)`; `may_be_none` lets go of it again.
     Choice {
-        options: Vec<String>,
+        options: Vec<(String, String)>,
         chosen: Option<usize>,
         may_be_none: bool,
     },
@@ -67,6 +75,7 @@ pub enum CloudTaskControl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudTaskField {
+    pub name: String,
     pub label: ChoiceLabel,
     /// More about it.
     pub help: Option<String>,
@@ -155,6 +164,10 @@ pub enum CloudTaskStep {
 /// The form of one ability.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CloudTaskView {
+    /// Which catalog form this row is; `None` for a standalone cloud work row.
+    pub id: Option<CloudTaskId>,
+    /// Which request in the cloud ledger this row shows, if any.
+    pub request: Option<RequestId>,
     /// What the ability is called, on a page that has more than one.
     pub name: Option<ChoiceLabel>,
     /// What goes to the cloud, where the form itself says it.
@@ -187,30 +200,41 @@ impl CloudTaskView {
     }
 }
 
-/// What a press on a form asks for. `task` is the index of the form on its page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a press on a form asks for, bound to the task, request or option value that was drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloudTaskAction {
-    /// In the field at `field` of the page; `None` lets go of what was chosen.
+    /// In `field` of `task`; `None` lets go of what was chosen.
     Choose {
-        field: usize,
-        option: Option<usize>,
+        task: CloudTaskId,
+        field: String,
+        value: Option<String>,
     },
-    Start(usize),
-    Cancel(usize),
-    Dismiss(usize),
+    Start(CloudTaskId),
+    Cancel {
+        task: Option<CloudTaskId>,
+        request: RequestId,
+    },
+    Dismiss {
+        task: Option<CloudTaskId>,
+        request: RequestId,
+    },
     GoOn {
-        task: usize,
+        task: Option<CloudTaskId>,
+        request: Option<RequestId>,
         way: CloudTaskWay,
     },
-    CopyAnswer(usize),
+    CopyAnswer {
+        task: Option<CloudTaskId>,
+        request: RequestId,
+    },
     OpenFile {
-        task: usize,
-        file: usize,
+        request: RequestId,
+        file: String,
     },
 }
 
 fn field(key: &'static str, field: &CloudTaskField, is_open: bool) -> Vec<Node> {
-    let CloudTaskField { label, help, is_required, control } = field;
+    let CloudTaskField { label, help, is_required, control, .. } = field;
     let help = help.clone().map(ChoiceLabel::Text);
     let node = match control {
         CloudTaskControl::Line(value) => {
@@ -225,7 +249,8 @@ fn field(key: &'static str, field: &CloudTaskField, is_open: bool) -> Vec<Node> 
             let none = may_be_none.then(|| String::from("—"));
             let first = usize::from(*may_be_none);
             let chosen = chosen.map(|chosen| chosen + first);
-            let select = Select::new(key, label.clone(), none.into_iter().chain(options.iter().cloned()), chosen);
+            let labels = options.iter().map(|(_, label)| label.clone());
+            let select = Select::new(key, label.clone(), none.into_iter().chain(labels), chosen);
             let select = select.hint(help).enabled(is_open);
             if *is_required { select.required().into() } else { select.into() }
         }
@@ -307,7 +332,8 @@ fn made(index: usize, step: &CloudTaskStep) -> Vec<Node> {
     }
     let file = |(at, name): (usize, &String)| {
         let at = index * FILES + at;
-        Button::new(format!("{FILE}#{at}"), name.clone()).sm().press((FILE, at)).into()
+        let label = name.rsplit('/').next().unwrap_or(name).to_owned();
+        Button::new(format!("{FILE}#{at}"), label).sm().press((FILE, at)).into()
     };
     if !files.is_empty() {
         let files = files.iter().take(FILES).enumerate().map(file).collect();
@@ -378,26 +404,52 @@ pub fn forms(tasks: &[CloudTaskView]) -> Vec<Node> {
 /// What `intent` asks of `tasks`, the forms of the page.
 pub fn action(tasks: &[CloudTaskView], intent: UiIntent) -> Option<CloudTaskAction> {
     let UiIntent::Choose { listbox, index } = intent else { return None };
-    let is_shown = |task: usize| task < tasks.len();
     Some(match listbox {
-        START if is_shown(index) && !tasks[index].is_entry_only => CloudTaskAction::Start(index),
-        CANCEL if is_shown(index) => CloudTaskAction::Cancel(index),
-        DISMISS if is_shown(index) && tasks[index].can_dismiss => CloudTaskAction::Dismiss(index),
-        COPY if is_shown(index) => CloudTaskAction::CopyAnswer(index),
-        FILE if is_shown(index / FILES) => CloudTaskAction::OpenFile { task: index / FILES, file: index % FILES },
+        START => {
+            let task = tasks.get(index).filter(|task| !task.is_entry_only)?;
+            CloudTaskAction::Start(task.id.clone()?)
+        }
+        CANCEL => {
+            let task = tasks.get(index)?;
+            CloudTaskAction::Cancel { task: task.id.clone(), request: task.request.clone()? }
+        }
+        DISMISS => {
+            let task = tasks.get(index).filter(|task| task.can_dismiss)?;
+            CloudTaskAction::Dismiss { task: task.id.clone(), request: task.request.clone()? }
+        }
+        COPY => {
+            let task = tasks.get(index)?;
+            CloudTaskAction::CopyAnswer { task: task.id.clone(), request: task.request.clone()? }
+        }
+        FILE => {
+            let task = tasks.get(index / FILES)?;
+            let CloudTaskStep::Done { files, .. } = &task.step else { return None };
+            CloudTaskAction::OpenFile { request: task.request.clone()?, file: files.get(index % FILES)?.clone() }
+        }
         WAY_ON => {
             let task = tasks.get(index)?;
             let refused = task.verdict.as_ref().and_then(|verdict| verdict.refused.as_ref());
             // The refusal of the task itself stands in the place of what was said before it.
             let way = task.failure.as_ref().or(refused).and_then(|failure| failure.way)?;
-            CloudTaskAction::GoOn { task: index, way }
+            if way == CloudTaskWay::Retry && task.request.is_none() {
+                return None;
+            }
+            CloudTaskAction::GoOn { task: task.id.clone(), request: task.request.clone(), way }
         }
         key => {
             let field = cloud_task_field(key)?;
-            let shown = tasks.iter().flat_map(|task| &task.fields).nth(field)?;
-            let CloudTaskControl::Choice { may_be_none, .. } = shown.control else { return None };
-            let option = if may_be_none { index.checked_sub(1) } else { Some(index) };
-            CloudTaskAction::Choose { field, option }
+            let (task, shown) =
+                tasks.iter().flat_map(|task| task.fields.iter().map(move |field| (task, field))).nth(field)?;
+            let CloudTaskControl::Choice { options, may_be_none, .. } = &shown.control else { return None };
+            let value = if *may_be_none {
+                match index.checked_sub(1) {
+                    None => None,
+                    Some(at) => Some(options.get(at)?.0.clone()),
+                }
+            } else {
+                Some(options.get(index)?.0.clone())
+            };
+            CloudTaskAction::Choose { task: task.id.clone()?, field: shown.name.clone(), value }
         }
     })
 }

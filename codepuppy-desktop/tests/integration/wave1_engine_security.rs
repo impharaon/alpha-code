@@ -609,6 +609,29 @@ mod conversation {
         assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 1, "the file itself is still sent");
     }
 
+    /// Both clicks of a double click are on the file that was drawn there, not on the one that takes its place.
+    #[test]
+    fn a_double_click_takes_one_file_off_the_draft() {
+        let (root, folder) =
+            (TempRoot::new("c5-double", BuildChannel::Dev), TempRoot::new("c5-two", BuildChannel::Dev));
+        let host = start_host(&sealed_composition(&root), config(Locale::ZhCn), &World::new(clock()));
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        for name in ["wrong.txt", "notes.txt"] {
+            attach(&host, &mut rt, &file(&folder, name, b"plain"));
+        }
+        let (x, y) = rt.find(&format!("{ATTACHED_FILES}#0:remove")).unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        }
+        refresh(&mut rt);
+        let key = host.draft_key(rt.state.window()).unwrap();
+        let snapshot = host.session_snapshot();
+        let files = snapshot.drafts.get(&key).into_iter().flat_map(|draft| &draft.attachments);
+        let kept: Vec<&str> = files.map(|file| file.url.as_str()).collect();
+        assert!(matches!(&kept[..], [only] if only.ends_with("/notes.txt")), "{kept:?}");
+    }
+
     fn history(generation: codepuppy_contracts::entities::EngineGeneration, text: &str) -> HistorySnapshot {
         let part = HistoryPart {
             id: PartId::new("prt_1").unwrap(),

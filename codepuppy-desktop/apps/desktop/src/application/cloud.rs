@@ -3012,7 +3012,9 @@ pub(super) mod tests {
             let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
             let (host, _) = application("stopped", connected);
             let (window, folder) = (host.open_window(Surface::Conversation).window(), Folder::new("stopped"));
-            let remove = || host.conversation_action(window, ConversationAction::RemoveAttachment(0)).unwrap();
+            let url = crate::bindings::conversation::file_attachment(&folder.0.join("a.mp4")).url;
+            let remove =
+                || host.conversation_action(window, ConversationAction::RemoveAttachment(url.clone())).unwrap();
 
             // Before the answer there is nothing to stop, and nothing left to ask.
             let key = attach(&host, window, &folder, "a.mp4", CLIP);
@@ -3079,7 +3081,8 @@ pub(super) mod tests {
         assert_eq!(cloud.bodies(DISPATCH).len(), 1);
         for (at, (window, key)) in keys.iter().enumerate() {
             assert!(matches!(transcript(&host, key), Some(TranscriptPrefetchState::Transcribing { .. })), "{at}");
-            host.conversation_action(*window, ConversationAction::RemoveAttachment(0)).unwrap();
+            let url = crate::bindings::conversation::file_attachment(&folder.0.join("a.mp4")).url;
+            host.conversation_action(*window, ConversationAction::RemoveAttachment(url)).unwrap();
             settle(&host);
             clock.advance_millis(5_000);
             settle(&host);
@@ -5953,5 +5956,70 @@ pub(super) mod tests {
         assert_eq!(artifact_gets.load(Ordering::SeqCst), 1);
         assert_eq!(paid_generations.load(Ordering::SeqCst), 1);
         assert_eq!(read(&project.0.join("assets/once.png")), PNG);
+    }
+
+    #[test]
+    fn pressing_dismiss_on_a_stale_cloud_task_row_never_puts_aside_another_task() {
+        let next_job = AtomicUsize::new(0);
+        let cloud = Cloud::start(move |line| match line {
+            DISPATCH => {
+                let n = next_job.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = serde_json::json!({
+                    "job_id": format!("job_gone_{n}"),
+                    "status": "queued",
+                });
+                (202, serde_json::to_vec(&body).unwrap())
+            }
+            _ => (404, Vec::new()),
+        });
+        let store = Folder::new("stale-dismiss-store");
+        let (connected, epoch) = connected_store(&cloud, folder_store(&store.0), clock());
+        let (host, _) = application("stale-dismiss-1", (connected, epoch));
+        let engine = super::super::sidecar_answers::AskingEngine {
+            generation: EngineGeneration::new(1),
+            account_epoch: epoch,
+            fence: None,
+        };
+        let answers = host.sidecar_answers();
+        for (frame, tool, input) in [
+            (1, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#),
+            (2, CloudCallTool::CloudStatus, r#"{"job_id":"job_gone_1"}"#),
+            (3, CloudCallTool::CloudDispatch, r#"{"kind":"research"}"#),
+            (4, CloudCallTool::CloudStatus, r#"{"job_id":"job_gone_2"}"#),
+        ] {
+            let request = CloudCallRequest {
+                call: CloudCallContext {
+                    directory: store.0.to_str().unwrap().to_owned(),
+                    session_id: String::from("ses_stale_dismiss"),
+                    agent: String::from("build"),
+                    call_id: format!("call_{frame}"),
+                    message_id: String::from("msg_1"),
+                },
+                tool,
+                input: JsonDocument::from_json_text(input).unwrap(),
+            };
+            answers.answer_request(&engine, frame, &codepuppy_engine::SidecarInbound::CloudCall(request)).unwrap();
+        }
+        drop(host);
+
+        let (host, _) = application("stale-dismiss-2", connected_store(&cloud, folder_store(&store.0), clock()));
+        let mut w1 = open_customization_window(&host);
+        let mut w2 = open_customization_window(&host);
+        let w2_id = w2.state.window();
+        let before: Vec<_> = host.cloud_snapshot().unwrap().pending.into_iter().map(|run| run.request_id).collect();
+        assert_eq!(before.len(), 2, "both undelivered paid tasks start shown");
+
+        // Window 1 clears row 0 (the first task); before Window 2 redraws, Window 2 clicks its drawn row 0.
+        press_window(&mut w1, "cloud-task/dismiss#0");
+        let after_first: Vec<_> =
+            host.cloud_snapshot().unwrap().pending.into_iter().map(|run| run.request_id).collect();
+        assert_eq!(after_first.len(), 1);
+        let surviving = after_first[0].clone();
+
+        host.customization_intent(w2_id, UiIntent::Choose { listbox: "cloud-task/dismiss", index: 0 }).unwrap();
+        let after_stale_press: Vec<_> =
+            host.cloud_snapshot().unwrap().pending.into_iter().map(|run| run.request_id).collect();
+        let _ = &mut w2;
+        assert_eq!(after_stale_press, vec![surviving]);
     }
 }

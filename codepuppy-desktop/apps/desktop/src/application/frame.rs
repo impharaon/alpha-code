@@ -225,6 +225,7 @@ impl DesktopHost {
             return Frame::Closed { locale: core.kernel.locale, theme: look };
         };
         let summary = state.summary;
+        let palette = state.parts.palette().rows();
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size);
         let was_gone = state.presented.as_ref().is_some_and(|before| {
@@ -254,6 +255,7 @@ impl DesktopHost {
             sidebar: places.sidebar,
             problems: places.problems,
             offers,
+            palette,
             workspace: places.workspace,
             page: places.page,
         }));

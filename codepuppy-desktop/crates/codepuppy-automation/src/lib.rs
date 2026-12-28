@@ -31,7 +31,7 @@ pub mod words;
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{
-    AutomationChangeQueue, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, QuestionFailure, Repeat,
+    AutomationChangeQueue, NewTaskDraft, PendingScheduleQuestion, Plan, PlanField, PlanValue, QuestionFailure, Repeat,
     RowEditState, SavingState, TaskPageEdits, TaskSettingChange, WakeSchedule, WakeSlot, abandoned_questions,
     cloud_cron, limits, upcoming, upcoming_in_cloud,
 };

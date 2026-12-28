@@ -4,13 +4,13 @@
 use std::path::PathBuf;
 
 use codepuppy_automation::{
-    NewTaskDraft, PendingScheduleQuestion, PlanField, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
-    TaskSettingChange, TaskSummary, limits,
+    NewTaskDraft, PendingScheduleQuestion, RowEditState, SavingState, Summary, TaskOptions, TaskPageEdits,
+    TaskSettingChange, TaskSummary,
 };
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
-use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
+use feature_automation::{DetailTab, Row, Setting, TaskFilter, TextInput};
 
 use super::changes::{Making, Wish};
 use super::*;
@@ -235,16 +235,6 @@ impl AutomationWindow {
     }
 }
 
-const fn plan_field(part: PlanPart) -> PlanField {
-    match part {
-        PlanPart::Repeat => PlanField::Repeat,
-        PlanPart::Weekday => PlanField::Weekday,
-        PlanPart::Day => PlanField::Day,
-        PlanPart::Every => PlanField::Every,
-        PlanPart::Clock => PlanField::Clock,
-    }
-}
-
 /// Why something was not done, for the place it was asked for.
 pub(super) fn words(error: &HostError) -> ChoiceLabel {
     status_binding::window_error(error).into()
@@ -338,12 +328,11 @@ impl Own<'_, AutomationScope> {
         }
     }
 
-    /// Changes the page of the automation that `window` shows.
-    pub(super) fn on_shown_page(&mut self, window: WindowId, change: impl FnOnce(&mut TaskPage)) {
+    /// Changes the page of the automation `id`, which a press in `window` was made on and it still shows.
+    pub(super) fn on_shown_page(&mut self, window: WindowId, id: &AutomationId, change: impl FnOnce(&mut TaskPage)) {
         let Some((scope, part)) = self.both(window) else { return };
-        if let Page::Task(task) = part.shown(&scope.view) {
-            let id = task.id.clone();
-            change(part.page_mut(&id));
+        if matches!(part.shown(&scope.view), Page::Task(task) if task.id == *id) {
+            change(part.page_mut(id));
         }
     }
 
@@ -452,6 +441,13 @@ impl HostCore {
         }
     }
 
+    /// The automation a command in `window` is about: the one its page was drawn with. Where that page was never
+    /// drawn, the one it would show.
+    pub(in crate::application) fn pressed_automation(&self, window: WindowId) -> Option<AutomationId> {
+        let drawn = self.windows.get(&window)?.pressed(|drawn| drawn.page.as_ref()?.automations());
+        drawn.map_or_else(|| self.shown_automation(window), |drawn| drawn.automation().cloned())
+    }
+
     /// The automation the page of `window` shows.
     pub(in crate::application) fn shown_automation(&self, window: WindowId) -> Option<AutomationId> {
         match self.windows.get(&window)?.parts.automation().shown(self.automations()) {
@@ -548,7 +544,7 @@ impl HostCore {
             self.own::<AutomationScope>().on_page(window, |part| {
                 let new = part.new_task();
                 match setting {
-                    Setting::When(part, index) => new.choose(plan_field(part), index),
+                    Setting::When(choice) => new.choose(automation_binding::plan_value(choice)),
                     Setting::InCloud(in_cloud) => new.in_cloud = in_cloud,
                     Setting::Notify(notify) => new.notify = notify,
                     Setting::Project | Setting::Limit(_) => {}
@@ -563,15 +559,13 @@ impl HostCore {
         let now = self.kernel.clock.monotonic();
         let shown = automation_binding::Settings::of(service, &id, state.parts.automation().page(&id), now);
         let change = match setting {
-            Setting::When(part, index) => {
-                shown.plan.choose(plan_field(part), index).filter(|plan| *plan != shown.plan).map(Change::When)
+            Setting::When(choice) => {
+                let plan = shown.plan.choose(automation_binding::plan_value(choice));
+                plan.filter(|plan| *plan != shown.plan).map(Change::When)
             }
             Setting::InCloud(in_cloud) => (in_cloud != shown.in_cloud).then_some(Change::InCloud(in_cloud)),
             Setting::Notify(notify) => Some(Change::Notify(notify)),
-            Setting::Limit(index) => {
-                let limit = limits(shown.max_minutes).get(index).copied();
-                limit.filter(|limit| *limit != shown.max_minutes).map(Change::Limit)
-            }
+            Setting::Limit(limit) => (limit != shown.max_minutes).then_some(Change::Limit(limit)),
             Setting::Project => None,
         };
         change.map_or(Ok(()), |change| self.save_automation(window, id, change))

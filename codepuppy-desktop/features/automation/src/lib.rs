@@ -15,7 +15,7 @@ use codepuppy_ui::components::Status;
 use codepuppy_ui::{ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 pub use new::{NewView, Reading};
-pub use plan::{PlanPart, PlanView, Row, RowState, SettingsView};
+pub use plan::{PlanChoice, PlanRepeat, PlanView, Row, RowState, SettingsView};
 pub use side::{SideList, SideView, TaskFilter, TaskRow};
 pub use task::{CloudJobView, ContentView, DetailTab, RunRef, RunView, RunsView, TaskState, TaskView};
 
@@ -55,6 +55,13 @@ pub struct ViewProps {
     pub page: PageView,
 }
 
+impl ViewProps {
+    /// The automation the page is of.
+    pub fn automation(&self) -> Option<&AutomationId> {
+        if let PageView::Task(task) = &self.page { Some(&task.id) } else { None }
+    }
+}
+
 /// What stands in the middle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageView {
@@ -75,11 +82,23 @@ pub struct Toggle {
     pub is_busy: bool,
 }
 
-/// A choice from a list.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChoiceView {
-    pub offered: Vec<String>,
+/// A choice from a list, pairing each offered value with its displayed label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceView<T = String> {
+    pub offered: Vec<(T, String)>,
     pub chosen: Option<usize>,
+}
+
+impl<T> Default for ChoiceView<T> {
+    fn default() -> Self {
+        Self { offered: Vec::new(), chosen: None }
+    }
+}
+
+impl<T: Copy> ChoiceView<T> {
+    pub fn value(&self, index: usize) -> Option<T> {
+        self.offered.get(index).map(|(value, _)| *value)
+    }
 }
 
 /// A press on the page, in the words of the automations.
@@ -104,8 +123,8 @@ pub enum FeatureAction {
     FetchFiles(CloudJobId),
     /// Go to the chat of a run.
     OpenRunChat(AutomationRunId),
-    ShowTab(DetailTab),
-    ShowAllRuns,
+    ShowTab(AutomationId, DetailTab),
+    ShowAllRuns(AutomationId),
     /// Save the name as it is typed.
     SaveName(AutomationId),
     /// Save the instructions as they are typed.
@@ -125,15 +144,15 @@ pub enum FeatureAction {
     Delete(AutomationId),
 }
 
-/// One setting. An index is one into what the page offers.
+/// One setting, carrying the value of the option that was drawn when chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
-    When(PlanPart, usize),
+    When(PlanChoice),
     InCloud(bool),
     /// Choose the folder it works in.
     Project,
     Notify(bool),
-    Limit(usize),
+    Limit(u16),
 }
 
 /// How a run stands: a dot and its word.
@@ -157,10 +176,7 @@ pub fn view(props: &ViewProps) -> Node {
 /// What a press on what [`view`] drew from `props` means.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if intent.command() == Some(Command::AutomationRunNow) {
-        return match &props.page {
-            PageView::Task(task) => Some(FeatureAction::RunNow(task.id.clone())),
-            _ => None,
-        };
+        return props.automation().cloned().map(FeatureAction::RunNow);
     }
     match &props.page {
         PageView::New(new) => new::action(new, intent),

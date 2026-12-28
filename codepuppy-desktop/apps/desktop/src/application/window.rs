@@ -165,6 +165,7 @@ impl DesktopHost {
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
         core.end_typing(window);
+        core.hold_comment(window);
         core.windows.remove(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);

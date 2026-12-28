@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     ChangeSide, CommentId, CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot, SentComment,
@@ -24,15 +24,36 @@ pub struct ReviewComment {
     pub note: String,
 }
 
-/// A comment that is being written. The draft and the line are those it was begun on, whatever the window shows and
-/// the file becomes meanwhile.
+/// A comment that is being written: whose draft it is of, the line it was begun on, whatever the window shows and the
+/// file becomes meanwhile, the comment it began from as that was, and its text. The [`SessionService`] has the one of
+/// every window, and nobody else has any of it.
+///
+/// Whatever ends the writing, be it another line, a closed window or the end of the application, asks
+/// [one rule](SessionService::put_comment_down): words the user wrote are a comment of that draft from then on, and
+/// words that are as they were are nothing new, also when the comment they are from went with a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentWriting {
-    pub draft: DraftKey,
+    draft: DraftKey,
     pub line: CommentedLine,
-    /// The comment that gets this text; a new one is none yet.
-    pub of: Option<CommentId>,
+    /// The comment as it was when this was begun; a new one is none yet.
+    began: Option<ReviewComment>,
     pub text: String,
+}
+
+impl CommentWriting {
+    /// The comment that gets this text; a new one is none yet.
+    pub fn of(&self) -> Option<CommentId> {
+        self.began.as_ref().map(|comment| comment.id)
+    }
+
+    /// Whether it is about the changes of `session`.
+    pub fn is_in(&self, session: &SessionId) -> bool {
+        self.draft.session.as_ref() == Some(session)
+    }
+
+    fn is_of(&self, draft: &DraftKey, id: Option<CommentId>) -> bool {
+        self.draft == *draft && self.of() == id
+    }
 }
 
 /// How much of a comment its name says.
@@ -250,6 +271,11 @@ impl Snapshot {
         self.comments.get(key).map(Vec::as_slice).unwrap_or_default()
     }
 
+    /// The comment `window` writes.
+    pub fn writing_in(&self, window: WindowId) -> Option<&CommentWriting> {
+        self.writing.get(&window)
+    }
+
     /// The comments that go along with the next message from the draft of `key`, as the model reads them.
     /// `is_outdated` says which lines are of an older turn. `None` without any.
     pub fn comments_text(&self, key: &DraftKey, is_outdated: &dyn Fn(&CommentedLine) -> bool) -> Option<String> {
@@ -306,29 +332,55 @@ impl SessionService {
         self.keep_draft(key);
     }
 
-    /// What is to be written on `line` of the changes of `draft`: a new comment, or the one with the id `of` as it is.
-    pub fn begin_comment(&self, draft: DraftKey, line: CommentedLine, of: Option<CommentId>) -> CommentWriting {
-        let there = self.snapshot.comments_of(&draft).iter().find(|comment| Some(comment.id) == of);
-        CommentWriting { text: there.map(|comment| comment.note.clone()).unwrap_or_default(), draft, line, of }
+    /// The window of `draft` writes on `line` of the changes there: a new comment, or the one with the id `of`. What it
+    /// wrote before is put down, and the one it writes already goes on.
+    pub fn begin_comment(&mut self, draft: DraftKey, line: CommentedLine, of: Option<CommentId>) {
+        let before = self.snapshot.writing_in(draft.window);
+        if before.is_some_and(|before| before.is_of(&draft, of) && before.line == line) {
+            return;
+        }
+        self.put_comment_down(draft.window);
+        let began = self.snapshot.comments_of(&draft).iter().find(|comment| Some(comment.id) == of).cloned();
+        let text = began.as_ref().map(|comment| comment.note.clone()).unwrap_or_default();
+        self.snapshot.writing.insert(draft.window, CommentWriting { draft, line, began, text });
     }
 
-    /// What was typed is with its line from now on, as a new comment also when the one it changes went with a message
-    /// meanwhile. `false` without a word: it is no comment yet, and one that is there stays as it was.
-    pub fn put_comment_down(&mut self, writing: &CommentWriting) -> bool {
-        let CommentWriting { draft, line, of, text } = writing;
-        let note = text.trim().to_owned();
-        if note.is_empty() {
-            return false;
+    /// The comment `window` writes says `text` now.
+    pub fn type_comment(&mut self, window: WindowId, text: String) {
+        self.snapshot.writing.entry(window).and_modify(|writing| writing.text = text);
+    }
+
+    /// `window` writes its comment no more, and what the user wrote is with its line from now on: as a new comment also
+    /// when the one it changes went with a message meanwhile. Without a word it is none, and what is as it was when it
+    /// was begun changes nothing.
+    pub fn put_comment_down(&mut self, window: WindowId) -> Option<CommentWriting> {
+        let writing = self.give_up_comment(window)?;
+        let note = writing.text.trim();
+        if note.is_empty() || writing.began.as_ref().is_some_and(|began| began.note == note) {
+            return Some(writing);
         }
-        let there = self.snapshot.comments_of(draft).iter().find(|comment| Some(comment.id) == *of);
+        let there = self.snapshot.comments_of(&writing.draft).iter().find(|comment| Some(comment.id) == writing.of());
         match there.map(|comment| comment.id) {
-            Some(id) => self.rewrite_comment(draft, id, note),
-            None => drop(self.comment(draft, line.clone(), note)),
+            Some(id) => self.rewrite_comment(&writing.draft, id, note.to_owned()),
+            None => drop(self.comment(&writing.draft, writing.line.clone(), note.to_owned())),
         }
-        true
+        Some(writing)
     }
 
+    /// `window` writes its comment no more, and nothing becomes of it.
+    pub fn give_up_comment(&mut self, window: WindowId) -> Option<CommentWriting> {
+        self.snapshot.writing.remove(&window)
+    }
+
+    /// The application ends: [`Self::put_comment_down`] in every window.
+    pub fn put_comments_down(&mut self) {
+        let windows: Vec<WindowId> = self.snapshot.writing.keys().copied().collect();
+        windows.into_iter().for_each(|window| drop(self.put_comment_down(window)));
+    }
+
+    /// The user takes the comment `id` of the draft of `key` away, and with it what is being changed in it there.
     pub fn remove_comment(&mut self, key: &DraftKey, id: CommentId) {
+        self.snapshot.writing.retain(|_, writing| !writing.is_of(key, Some(id)));
         self.snapshot.change_comments(key, |comments| comments.retain(|comment| comment.id != id));
         self.keep_draft(key);
     }

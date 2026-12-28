@@ -195,11 +195,6 @@ impl WorkspacePart {
     pub(crate) const fn typed(&self) -> &str {
         self.typed.as_str()
     }
-
-    /// What the window writes about a line of the changes, while it does.
-    pub(crate) const fn writing(&self) -> Option<&codepuppy_session::CommentWriting> {
-        self.review.writing.as_ref()
-    }
 }
 
 /// The folder a window was attached to, or why it was not.

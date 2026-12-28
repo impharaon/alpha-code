@@ -650,6 +650,7 @@ impl SessionService {
 
     /// `window` is closed. What was written in it is a draft of its chat all the same.
     pub(crate) fn window_closed(&mut self, window: WindowId) {
+        self.put_comment_down(window);
         self.closed.insert(window);
         self.composing.retain(|key| key.window != window);
         self.snapshot.unsent.leaves_beside(window);

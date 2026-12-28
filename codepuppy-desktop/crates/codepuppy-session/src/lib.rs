@@ -476,6 +476,8 @@ pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
     /// What was written on lines of the changes and goes along with the next message, by the draft of that.
     comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
+    /// The comment each window writes.
+    writing: BTreeMap<WindowId, CommentWriting>,
     /// Every draft and every message on its way, as they outlive the application ([`SessionService::keep_drafts`]).
     pub unsent: UnsentTexts,
     /// The drafts whose place the text of an old message took.

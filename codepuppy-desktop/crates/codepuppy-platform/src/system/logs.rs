@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_workspace::FileReplacePort;
 use serde::Serialize;
 
 use super::files::CopyPlace;
@@ -79,13 +80,18 @@ pub fn with_export_known<R>(known: KnownPrivate, f: impl FnOnce() -> R) -> R {
 pub struct SystemLogArchive {
     scratch: PathBuf,
     clock: Arc<dyn ClockPort>,
+    store: Option<Arc<dyn FileReplacePort>>,
 }
 
 impl SystemLogArchive {
     /// `scratch` is a folder of the application alone, in which every export has one of its own. What is
     /// written there has been gone through already, and does not stay.
     pub fn new(scratch: PathBuf, clock: Arc<dyn ClockPort>) -> Self {
-        Self { scratch, clock }
+        Self { scratch, clock, store: None }
+    }
+
+    pub fn with_store(self, store: Arc<dyn FileReplacePort>) -> Self {
+        Self { store: Some(store), ..self }
     }
 
     /// Has the archive in `own`, a folder nobody else uses, before it is copied to `to`.
@@ -137,7 +143,7 @@ impl SystemLogArchive {
         fs::write(staged.join("manifest.json"), manifest.map_err(|_| SystemFailure::Unknown)?)?;
         let archive = own.join("packed.zip");
         archive_folder(&staged, &archive)?;
-        files::copy_to(&archive, to)?;
+        files::copy_to(&archive, to, self.store.as_deref())?;
         Ok(logs)
     }
 }

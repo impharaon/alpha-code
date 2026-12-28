@@ -701,18 +701,26 @@ impl AutomationHost {
         })
     }
 
-    /// Asks a model `question`. An engine that starts on demand is held by the caller already. One it could
-    /// not be asked leaves nothing behind.
+    /// Asks a model `question`, which `by` pressed for: nobody else pays for it. An engine that starts on demand is held
+    /// by the caller already. One it could not be asked leaves nothing behind.
     pub(crate) fn ask(
         &mut self,
         question: &Question,
+        by: Option<&AccountId>,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         let Question { staged, workspace_directory, .. } = question.clone();
         self.questions.push(UnattendedRun { staged, workspace_directory });
-        let asked = self.by_hand(ids, clock, |service, ctx| service.ask_question(question, ctx));
-        if asked.is_err() {
+        let mut is_theirs = false;
+        let asked = self.by_hand(ids, clock, |service, ctx| {
+            is_theirs = ctx.unattended.current_account().as_ref() == by;
+            if is_theirs { service.ask_question(question, ctx) } else { Err(DomainError::InvalidState) }
+        });
+        if !is_theirs {
+            // No engine heard of it.
+            self.questions.pop();
+        } else if asked.is_err() {
             self.end_question(&question.staged, ids, clock);
         }
         asked

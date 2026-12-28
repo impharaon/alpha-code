@@ -56,6 +56,7 @@ impl HostCore {
         )
         .map_err(|_| HostError::RandomSource)?;
         let (staged, sentence) = (question.staged.clone(), new.draft.sentence);
+        let by = self.pressed_by(window);
         if !self.own::<AutomationScope>().begins(window, &Press::Ask)? {
             return Ok(());
         }
@@ -63,7 +64,7 @@ impl HostCore {
         let job = AutomationJob {
             window: Some(window),
             press: Some(Press::Ask),
-            change: Box::new(move |host, ids, clock| host.ask(&question, ids, clock)),
+            change: Box::new(move |host, ids, clock| host.ask(&question, by.as_ref(), ids, clock)),
             settled: Box::new(move |own, _, result| {
                 let now = own.clock.monotonic();
                 if result.is_err() {

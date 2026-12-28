@@ -29,6 +29,7 @@ use feature_workspace::{
     ReviewShown, TextLaid, WorkspaceTab,
 };
 
+use super::connector_apps::ConnectorAppsPort;
 use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
@@ -116,6 +117,8 @@ struct PreviewScope {
     reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
     views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Asks the connectors for what they show in them.
+    apps: Option<Arc<dyn ConnectorAppsPort>>,
     /// Whether any pane had a native view when `views` was last brought up to date.
     had_views: bool,
 }
@@ -134,6 +137,7 @@ pub(super) struct WorkspaceStart {
     pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
     pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
+    pub(super) apps: Option<Arc<dyn ConnectorAppsPort>>,
 }
 
 /// The window-local choices of the workspace page.
@@ -303,6 +307,11 @@ impl Look {
 }
 
 impl WorkspaceScope {
+    /// Who asks the connectors of the engine, if anything here can.
+    pub(super) const fn connector_apps(&self) -> Option<&Arc<dyn ConnectorAppsPort>> {
+        self.previews.apps.as_ref()
+    }
+
     /// What hands files to other applications, if anything here can.
     pub(super) fn system_files(&self) -> Option<Arc<dyn codepuppy_platform::system::files::SystemFilesPort>> {
         self.folders.system()
@@ -344,6 +353,7 @@ impl WorkspaceScope {
             authority,
             reader,
             views,
+            apps,
         } = parts;
         let mut previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
         if let Some(views) = &views {
@@ -371,6 +381,7 @@ impl WorkspaceScope {
                 effects: Vec::new(),
                 reader,
                 views,
+                apps,
                 had_views: false,
             },
             answers: answers::AnswerBlocks::default(),

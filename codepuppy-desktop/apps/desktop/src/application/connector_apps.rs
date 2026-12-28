@@ -23,7 +23,7 @@ pub trait ConnectorAppsPort: Send + Sync {
 impl HostCore {
     /// The user ends the task `id` of the chat in `window`.
     pub(super) fn end_connector_task(&mut self, window: WindowId, id: &str) -> Result<(), HostError> {
-        if let Some(apps) = &self.connector_apps {
+        if let Some(apps) = self.workspace.connector_apps() {
             apps.end_task(id);
             self.windows.redraw(window);
         }
@@ -32,11 +32,11 @@ impl HostCore {
 
     /// The tasks connectors go on with in `chat`.
     pub(super) fn connector_tasks(&self, chat: &SessionId) -> Vec<ConnectorTask> {
-        self.connector_apps.as_ref().map(|apps| apps.tasks_of(chat)).unwrap_or_default()
+        self.workspace.connector_apps().map(|apps| apps.tasks_of(chat)).unwrap_or_default()
     }
 
     /// Takes in what happened at the connectors. Returns whether anything did.
     pub(super) fn follow_connector_apps(&mut self) -> bool {
-        self.connector_apps.as_ref().is_some_and(|apps| apps.take_news())
+        self.workspace.connector_apps().is_some_and(|apps| apps.take_news())
     }
 }

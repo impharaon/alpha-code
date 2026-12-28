@@ -287,8 +287,8 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
     };
     let is_over = task.state.is_over();
     let head: Node = match task.percent {
-        None if !is_over => Loader::new(format!("{key}:state"), words.clone()).into(),
-        _ => line("state", &words).into(),
+        None if !is_over => Loader::new(format!("{key}:words"), words.clone()).into(),
+        _ => line("words", &words).into(),
     };
     let cancel = (!is_over).then(|| {
         let is_cancelled = task.state == TaskStateView::Cancelling;

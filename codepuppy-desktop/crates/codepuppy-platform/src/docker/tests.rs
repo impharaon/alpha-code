@@ -90,17 +90,57 @@ fn an_answer_in_parts_is_whole_and_one_nobody_waits_for_ends() {
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
 }
 
-/// Docker takes in what it is asked and says nothing: that ends after a while, though whoever asked would wait. An image
-/// is on its way for as long as it takes.
+/// Docker takes longer than anybody expects, and says so when it is asked: whoever wants the answer gets it.
+#[test]
+fn docker_that_is_slow_is_waited_for_as_long_as_it_says_anything() {
+    let folder = Folder::new("slow");
+    let docker = PlayedDocker::at(&folder.socket(), calendar);
+    let engine = DockerEngine { patience: Duration::from_secs(1), ..DockerEngine::at(docker.socket.clone()) };
+    let connector = run().make_connector(&image(), &ContainerWords::default(), None);
+    let id = made_id(&engine.ask(&connector, ON).unwrap().body).unwrap();
+    std::thread::scope(|scope| {
+        docker.change(|state| state.holds = Some("/start"));
+        let started = scope.spawn(|| engine.ask(&DockerCall::start(&id), ON).map(|said| said.status));
+        while !started.is_finished() && docker.state().pings < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        docker.change(|state| state.holds = None);
+        assert_eq!(started.join().unwrap().map_err(|error| error.kind()), Ok(204));
+    });
+}
+
+/// It says nothing at all any more. Whoever no longer wants the answer does not wait to hear that.
+#[test]
+fn docker_that_says_nothing_at_all_is_not_waited_for_and_nobody_waits_who_wants_nothing_more() {
+    let folder = Folder::new("mute");
+    let docker = PlayedDocker::at(&folder.socket(), calendar);
+    docker.change(|state| state.holds = Some("/"));
+    for is_wanted_on in [true, false] {
+        let engine = DockerEngine { patience: Duration::from_secs(2), ..DockerEngine::at(docker.socket.clone()) };
+        let (is_wanted, pings) = (AtomicBool::new(true), docker.state().pings);
+        std::thread::scope(|scope| {
+            let made = scope.spawn(|| engine.ask(&run().make_network(), &|| is_wanted.load(Ordering::SeqCst)));
+            docker.until("it is asked whether it is there", |state| state.pings > pings);
+            let since = Instant::now();
+            is_wanted.store(is_wanted_on, Ordering::SeqCst);
+            assert_eq!(made.join().unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(is_wanted_on || since.elapsed() < engine.patience, "{:?}", since.elapsed());
+            assert_eq!(docker.state().pings, pings + 1);
+        });
+    }
+}
+
+/// Docker says nothing any more, and what it was asked to make comes later. An image is on its way for as long as it takes.
 #[test]
 fn a_request_docker_does_not_answer_ends_and_an_image_takes_its_time() {
     let folder = Folder::new("silent");
     let docker = PlayedDocker::at(&folder.socket(), calendar);
     let patience = Duration::from_millis(200);
     let engine = DockerEngine { patience, ..DockerEngine::at(docker.socket.clone()) };
-    docker.change(|state| state.holds = Some("create"));
+    docker.change(|state| state.holds = Some("/"));
     let made = engine.ask(&run().make_network(), ON).unwrap_err();
     assert_eq!(made.kind(), io::ErrorKind::TimedOut);
+    docker.change(|state| state.holds = Some("create"));
     std::thread::scope(|scope| {
         let fetched = scope.spawn(|| engine.ask(&image().fetch(), ON).unwrap().status);
         std::thread::sleep(patience * 4);

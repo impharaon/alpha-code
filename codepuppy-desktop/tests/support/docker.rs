@@ -36,6 +36,8 @@ pub struct Container {
 pub struct State {
     /// Every request but those for `/_ping`, by method and path.
     pub log: Vec<String>,
+    /// How often it was asked for that.
+    pub pings: u32,
     /// `repository@digest`.
     pub images: BTreeSet<String>,
     pub containers: BTreeMap<String, Container>,
@@ -110,7 +112,13 @@ impl PlayedDocker {
 impl PlayedDocker {
     /// The user quits it: what runs ends. The one they open later at the same place still has it all.
     pub fn quits(self) -> State {
-        let mut state = std::mem::take(&mut *self.state());
+        let mut state = {
+            let mut shared = self.state();
+            let state = std::mem::take(&mut *shared);
+            // Whoever hears that something ended gets no answer from it any more.
+            shared.ended = true;
+            state
+        };
         for stream in state.attached.drain(..) {
             hang_up(&stream);
         }
@@ -196,10 +204,12 @@ fn serve(mut stream: UnixStream, shared: &(Mutex<State>, Condvar), program: &Pro
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();
 
     let mut state = lock(shared);
-    if path != "/_ping" {
+    if path == "/_ping" {
+        state.pings += 1;
+    } else {
         state.log.push(format!("{method} {}", unescaped(path)));
-        shared.1.notify_all();
     }
+    shared.1.notify_all();
     state = shared.1.wait_while(state, |state| state.holds.is_some_and(|holds| path.contains(holds))).unwrap();
     let next_id = |state: &mut State, what: &str| {
         state.count += 1;

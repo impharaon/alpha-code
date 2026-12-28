@@ -2843,6 +2843,10 @@ messages! {
     }
     ConnectorTaskCancel = "connector.task.cancel" { zh: "取消", en: "Cancel" }
     ConnectorTaskCancelling = "connector.task.cancelling" { zh: "正在取消…", en: "Cancelling…" }
+    ConnectorTaskNotCancelled = "connector.task.not-cancelled" {
+        zh: "没能取消，请再试一次",
+        en: "Couldn’t cancel. Try again."
+    }
     ConnectorTaskDone = "connector.task.done" { zh: "已完成", en: "Done" }
     ConnectorTaskFailed = "connector.task.failed" { zh: "未能完成", en: "Couldn’t finish" }
     ConnectorTaskCancelled = "connector.task.cancelled" { zh: "已取消", en: "Cancelled" }

@@ -419,6 +419,7 @@ fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
             (_, TaskConnection::NeedsAuth) => TaskStateView::NeedsSignIn,
             (TaskStatus::Working, TaskConnection::Connected) => TaskStateView::Working,
         },
+        is_ending: task.cancel_requested,
         percent: task.presentation.percent.filter(|_| !task.status.is_over()),
         detail: match task.status {
             TaskStatus::Completed | TaskStatus::Cancelled => None,

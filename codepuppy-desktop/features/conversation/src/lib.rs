@@ -291,6 +291,8 @@ pub enum TaskStateView {
     NeedsSignIn,
     /// The user ended it, and the connector did not say yet that it is over.
     Cancelling,
+    /// The user wanted it ended, and nobody could tell the connector.
+    NotCancelled,
     Done,
     Failed,
     Cancelled,
@@ -309,6 +311,8 @@ pub struct TaskView {
     /// The tool whose call it goes on after.
     pub tool: String,
     pub state: TaskStateView,
+    /// The user wants it ended, whatever that waits for: they are not asked again.
+    pub is_ending: bool,
     /// How much of a hundred is done, where the connector says so.
     pub percent: Option<u8>,
     /// What the connector says of it.

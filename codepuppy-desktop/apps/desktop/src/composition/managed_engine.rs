@@ -107,7 +107,7 @@ use super::chats::database_of;
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
 use super::containers::{DockerPlan, LinePipe};
-use super::documents::{Asking, DocumentKit, Documents, InUse};
+use super::documents::{Asking, DocumentKit, Documents, InUse, SlideKit};
 use super::egress::EngineEgress;
 use super::engine::{
     AllowedInstallGrant, Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
@@ -2733,6 +2733,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         let resources = self.config.install.entry.parent()?;
         Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
+    }
+
+    fn slide_kit(&self) -> Option<SlideKit> {
+        Some(SlideKit::of(&self.files, self.config.install.entry.parent()?, &self.layout))
     }
 
     fn app_places(&self, instance: EngineInstanceId, connector: &str) -> AppPlaces {

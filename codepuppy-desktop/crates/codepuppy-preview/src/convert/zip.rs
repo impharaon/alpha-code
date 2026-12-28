@@ -65,6 +65,13 @@ impl<'a> Archive<'a> {
         self.entries.keys().copied()
     }
 
+    /// How many slides the archive has, if it is a presentation.
+    pub(super) fn slides(&self) -> usize {
+        let number = |name: &'a str| name.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml");
+        let is_number = |text: &str| !text.is_empty() && text.bytes().all(|digit| digit.is_ascii_digit());
+        self.names().filter_map(number).filter(|number| is_number(number)).count()
+    }
+
     /// Whether the archive lists `name`, readable or not.
     pub(super) fn has(&self, name: &str) -> bool {
         self.entries.contains_key(name)

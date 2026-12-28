@@ -9,19 +9,22 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::AccountId;
+use codepuppy_contracts::entities::{AccountId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+use codepuppy_engine::SlidesMade;
 use codepuppy_engine::sidecar_wire::{
     CheckAdmission, CheckRecord, ConnectorLaunchFailure, DeferredCheckState, DeferredDocumentCheck, DocumentArtifact,
     DocumentCheckReport, DocumentIssue, DocumentKind, DocumentRenderRequest, OfficeTrial, OfficeTrialFault,
     OfficeTrialOutcome, OfficeTrialReceipt, PinnedFileKey, UninspectedPage,
 };
+use codepuppy_preview::{CancellationToken, DrawnSlides, PreviewRequestId, SlidesJob};
 use codepuppy_storage::resolve_data_layout;
 use serde_json::json;
 
 use super::super::containers::GONE_WITHIN;
 use super::super::managed_engine::tests::EndingEngine;
 use super::super::pinned_files::PINNED_FILES_MANIFEST;
+use super::slides::Programs;
 use super::*;
 use crate::runtime::StopReport;
 
@@ -704,4 +707,72 @@ fn what_the_model_saw_counts_for_the_pages_it_was_shown() {
     assert!(!job.join("check.json").exists());
     assert_eq!(record(&report), "kept");
     assert_eq!(json_at(job.join("check.json")), serde_json::to_value(&report).unwrap());
+}
+
+/// The office program is never fetched for a preview, and the engine is not asked without it. What it says it made is
+/// looked at before it is shown, and drawn once for one presentation and one program.
+#[test]
+fn slides_are_drawn_with_the_office_program_that_is_there_and_kept() {
+    let bench = Bench::new(b"an image");
+    let platform = json!({ "schemaVersion": 1, "platform": "darwin-arm64", "pinSet": "0".repeat(64), "files": {} });
+    write(&bench.root.join("app/connector-launchers/runtime.json"), platform.to_string());
+    let layout = resolve_data_layout(&DataRootLayout {
+        channel: BuildChannel::Dev,
+        root: DataRoot::new(bench.root.join("data").to_str().unwrap()).unwrap(),
+    });
+    let kit = SlideKit::of(&bench.kit().files, &bench.root.join("app"), &layout.unwrap());
+    let job = |deck: &str| SlidesJob {
+        window: WindowId::new(1),
+        request: PreviewRequestId::new(1),
+        folder: CanonicalDirectory::new(bench.root.join("project").to_str().unwrap()).unwrap(),
+        file: bench.root.join("project/deck.pptx"),
+        source_digest: Sha256Digest::hash_bytes(deck.as_bytes()),
+        cancel: CancellationToken::new(),
+    };
+    let nobody = |_: &Programs| -> Option<SlidesMade> { panic!("nobody is asked") };
+    let jobs = bench.data("document-runtime/jobs");
+    let cache = bench.root.join("data/cache/office-preview");
+    let makes = |name: &str, pdf: &str, sha256: Sha256Digest| {
+        let folder = jobs.join(name);
+        write(&folder.join("out/deck.pdf"), pdf);
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        Some(SlidesMade { job_root: text(&folder), pdf_path: text(&folder.join("out/deck.pdf")), pdf_sha256: sha256 })
+    };
+    let of = |pdf: &str| Sha256Digest::hash_bytes(pdf.as_bytes());
+
+    assert_eq!(kit.slides(&job("a"), nobody), None, "it does not lie here");
+    let place = bench.has_office();
+    let gone = job("a");
+    gone.cancel.cancel();
+    assert_eq!(kit.slides(&gone, nobody), None);
+
+    write(&jobs.join("preview-old/render.json"), "of an application that is gone");
+    write(&jobs.join("verify-1/verify.json"), "of a trial");
+    let drawn = kit.slides(&job("a"), |programs| {
+        assert_eq!(programs.office, place.join("LibreOffice/Contents/MacOS/soffice"));
+        assert_eq!(programs.python, bench.root.join("app/office-runtime/bin/python3"));
+        assert_eq!(names(&jobs), ["verify-1"]);
+        makes("preview-1", "%PDF-1", of("%PDF-1"))
+    });
+    assert_eq!(drawn.as_ref().map(DrawnSlides::bytes), Some(b"%PDF-1".as_slice()));
+    assert_eq!((names(&jobs), names(&cache).len()), (vec![String::from("verify-1")], 1));
+    assert_eq!(kit.slides(&job("a"), nobody), drawn, "it is drawn once");
+    // What is kept is damaged: it is drawn again.
+    write(&cache.join(&names(&cache)[0]), "nothing");
+    assert_eq!(kit.slides(&job("a"), |_| makes("preview-2", "%PDF-2", of("%PDF-2"))).unwrap().bytes(), b"%PDF-2");
+
+    let elsewhere = SlidesMade {
+        job_root: jobs.join("preview-3").to_str().unwrap().to_owned(),
+        pdf_path: bench.root.join("project/private.pdf").to_str().unwrap().to_owned(),
+        pdf_sha256: write(&bench.root.join("project/private.pdf"), "%PDF-private"),
+    };
+    fs::create_dir_all(jobs.join("preview-3")).unwrap();
+    assert_eq!(kit.slides(&job("b"), |_| Some(elsewhere)), None, "a file of the user");
+    assert_eq!(kit.slides(&job("b"), |_| makes("preview-4", "%PDF-4", of("%PDF-5"))), None, "another one");
+    assert_eq!(kit.slides(&job("b"), |_| makes("preview-5", "<html>", of("<html>"))), None, "no PDF");
+    assert_eq!(kit.slides(&job("b"), |_| None), None);
+    assert_eq!((names(&jobs), names(&cache).len()), (vec![String::from("verify-1")], 1), "their folders go");
+    // A folder that is no such job stays where it is.
+    assert_eq!(kit.slides(&job("b"), |_| makes("verify-1", "%PDF-6", of("%PDF-6"))), None);
+    assert_eq!(names(&jobs), ["verify-1"]);
 }

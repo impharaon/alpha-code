@@ -3,7 +3,10 @@ use codepuppy_contracts::primitives::Sha256Digest;
 
 use super::*;
 use crate::PreviewRequestId;
+use crate::content::{ContentKind, TextForm};
+use crate::integrity::ExpectedIntegrity;
 use crate::office::OfficeLimits;
+use crate::read::{Kept, ReadCheck};
 
 /// Documents of the producers `samples/README.md` names.
 const PYTHON_DOCX: &[u8] = include_bytes!("../../samples/python-docx.docx");
@@ -442,4 +445,28 @@ fn a_part_that_cannot_be_unpacked_is_never_shown_as_an_empty_page() {
         assert_eq!(converted.advisories, [OfficeAdvisory::TextOnly], "{part}");
         assert!(converted.pages[0].text.contains("First bold & plain text"), "{part}");
     }
+}
+
+/// An office program takes too long for a large one, and for anything else there is nothing to draw.
+#[test]
+fn an_office_program_is_asked_to_draw_presentations_of_fewer_than_two_hundred_slides() {
+    let deck = |slides: usize| {
+        let names: Vec<String> = (1..=slides).map(|number| format!("ppt/slides/slide{number}.xml")).collect();
+        let others = ["ppt/slides/_rels/slide1.xml.rels", "ppt/slideLayouts/slideLayout1.xml", "ppt/slides/slide.xml"];
+        let names = names.iter().map(String::as_str).chain(others);
+        stored(&names.map(|name| (name, "<p/>")).collect::<Vec<_>>())
+    };
+    let is_drawn = |format, bytes: Vec<u8>| {
+        let kind = ContentKind::OfficeDocument { format };
+        let recorded = ExpectedIntegrity::default();
+        let check = ReadCheck::new(kind, TextForm::Lines, recorded, u64::MAX, CancellationToken::new()).unwrap();
+        match check.check(&[bytes]).unwrap().kept {
+            Kept::Document { has_few_slides, .. } => has_few_slides,
+            Kept::Text { .. } => panic!("a text"),
+        }
+    };
+    let pptx = OfficeFormat::Pptx;
+    assert!(is_drawn(pptx, PYTHON_PPTX.to_vec()) && is_drawn(pptx, deck(199)));
+    assert!(!is_drawn(pptx, deck(200)) && !is_drawn(pptx, deck(0)) && !is_drawn(pptx, b"no archive".to_vec()));
+    assert!(!is_drawn(OfficeFormat::Docx, deck(3)));
 }

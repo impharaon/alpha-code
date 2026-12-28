@@ -118,6 +118,8 @@ struct PreviewScope {
     reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
     views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Has an office program draw the slides they show; `None` leaves them as they are.
+    slides: Option<Arc<dyn codepuppy_preview::SlidesPort>>,
     /// Asks the connectors for what they show in them.
     apps: Option<Arc<dyn ConnectorAppsPort>>,
     /// Whether any pane had a native view when `views` was last brought up to date.
@@ -138,6 +140,7 @@ pub(super) struct WorkspaceStart {
     pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
     pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
+    pub(super) slides: Option<Arc<dyn codepuppy_preview::SlidesPort>>,
     pub(super) apps: Option<Arc<dyn ConnectorAppsPort>>,
 }
 
@@ -358,6 +361,7 @@ impl WorkspaceScope {
             authority,
             reader,
             views,
+            slides,
             apps,
         } = parts;
         let mut previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
@@ -386,6 +390,7 @@ impl WorkspaceScope {
                 effects: Vec::new(),
                 reader,
                 views,
+                slides,
                 apps,
                 had_views: false,
             },
@@ -1041,7 +1046,19 @@ impl HostCore {
                         failed.push(picture_of(job, None));
                     }
                 }
-                (other, _) => self.workspace.previews.effects.push(other.clone()),
+                (codepuppy_preview::Effect::DrawSlides(job), _) => {
+                    if self.draw_slides(job.clone()).is_err() {
+                        failed.push(slides_of(job, None));
+                    }
+                }
+                (other, _) => {
+                    if let (codepuppy_preview::Effect::CancelConversion { request, .. }, Some(slides)) =
+                        (other, &self.workspace.previews.slides)
+                    {
+                        slides.stop(*request);
+                    }
+                    self.workspace.previews.effects.push(other.clone());
+                }
             }
         }
         for next in failed {
@@ -1189,6 +1206,27 @@ impl HostCore {
             Job::on(LaneName::Files, decode)
                 .asked_in(window)
                 .within(&[])
+                .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(ended))),
+        )
+    }
+
+    /// Has the slides of `job` drawn on their own lane, as [`Self::convert_document`] has a document converted.
+    fn draw_slides(&mut self, job: codepuppy_preview::SlidesJob) -> Result<(), TaskSubmitError> {
+        let window = job.window;
+        let slides = self.workspace.previews.slides.clone();
+        let ended = slides_of(&job, None);
+        let draw = move || -> Settle<WorkspaceScope> {
+            let answer = slides_of(&job, slides.and_then(|slides| slides.draw(&job)));
+            Box::new(move |_, _, effects| {
+                effects.look_again(WorkspaceEffect::Preview(answer));
+                None
+            })
+        };
+        self.submit(
+            Job::on(LaneName::Slides, draw)
+                .asked_in(window)
+                .within(&[])
+                .lost_untold()
                 .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(ended))),
         )
     }
@@ -1988,6 +2026,14 @@ fn picture_of(
 ) -> codepuppy_preview::Command {
     let (window, request, source_digest) = (job.window, job.request, job.source_digest);
     codepuppy_preview::Command::PictureDecoded { window, request, source_digest, picture }
+}
+
+/// What becomes of `job`: the pages that were drawn, or that there are none.
+const fn slides_of(
+    job: &codepuppy_preview::SlidesJob,
+    pages: Option<codepuppy_preview::DrawnSlides>,
+) -> codepuppy_preview::Command {
+    codepuppy_preview::Command::SlidesDrawn { window: job.window, request: job.request, pages }
 }
 
 /// The text part of a message `resource` names, as the timeline of a session has it or as it was
@@ -5337,7 +5383,7 @@ mod tests {
         assert_eq!(shown(), [view_of("call_1")]);
     }
 
-    /// Views that show nothing. They lay out Word documents and say when a test wants them to.
+    /// Views that show nothing. They lay out documents, but no workbooks, and say when a test wants them to.
     #[derive(Default)]
     struct SilentViews {
         /// The size of the document on screen; `None` without one.
@@ -5353,7 +5399,8 @@ mod tests {
 
         fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
             use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat};
-            vec![PageFormat::Office(OfficeFormat::Docx), PageFormat::Media(MediaFormat::Mp4)]
+            let office = [OfficeFormat::Docx, OfficeFormat::Pptx, OfficeFormat::Pdf].map(PageFormat::Office);
+            office.into_iter().chain([PageFormat::Media(MediaFormat::Mp4)]).collect()
         }
 
         fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -5440,6 +5487,114 @@ mod tests {
         // What the views do not lay out at all is read as text without a word about it.
         open(&mut rt, "openpyxl.xlsx");
         assert!(rt.find("workspace/preview-pages").is_some() && !stands_in(&rt));
+    }
+
+    /// An office program that draws what a test gives it, when it does.
+    struct OfficeProgram {
+        makes: Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
+        asked: Mutex<Vec<codepuppy_preview::SlidesJob>>,
+        stopped: Mutex<Vec<codepuppy_preview::PreviewRequestId>>,
+    }
+
+    impl codepuppy_preview::SlidesPort for OfficeProgram {
+        fn draw(&self, job: &codepuppy_preview::SlidesJob) -> Option<codepuppy_preview::DrawnSlides> {
+            self.asked.lock().unwrap().push(job.clone());
+            self.makes.lock().unwrap().recv().unwrap().and_then(codepuppy_preview::DrawnSlides::of)
+        }
+
+        fn stop(&self, request: codepuppy_preview::PreviewRequestId) {
+            self.stopped.lock().unwrap().push(request);
+        }
+    }
+
+    /// Whoever opens a presentation sees it at once, and as the office program draws it as soon as it did. It is drawn
+    /// apart from everything else, for nobody who has gone on, and that it could not be is no news.
+    #[test]
+    fn a_presentation_is_shown_as_the_office_program_draws_it_once_it_did() {
+        use codepuppy_preview::{NativeTarget, OfficeFormat, PageFormat, PageZoom};
+        const LAYING_OUT: &str = "workspace/preview-laying-out";
+        let folder = Folder::new("slides", &[("notes.md", "# notes")]);
+        let deck = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/python-pptx.pptx");
+        run_tool("/bin/cp", &[deck, "deck.pptx"], &folder.0);
+        let (views, (made, makes)) = (Arc::new(SilentViews::default()), std::sync::mpsc::channel());
+        let office =
+            Arc::new(OfficeProgram { makes: Mutex::new(makes), asked: Mutex::default(), stopped: Mutex::default() });
+        let (ours, draws) = (Arc::clone(&views), Arc::clone(&office));
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_views = Some(ours);
+            environment.slides = Some(draws);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1000.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        let until = |rt: &mut Runtime<WindowShell>, what: &str, is_so: &dyn Fn(&Runtime<WindowShell>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !is_so(rt) {
+                assert!(Instant::now() < deadline, "{what}");
+                draw(rt);
+            }
+        };
+        let shown = || match host.preview_pane(window).unwrap().native.placement.map(|placed| placed.target) {
+            Some(NativeTarget::Document { digest, format: Some(PageFormat::Office(format)), .. }) => {
+                Some((digest, format))
+            }
+            _ => None,
+        };
+        let is_asked = |rt: &mut Runtime<WindowShell>, times: usize| {
+            until(rt, "the office program is asked", &|_| office.asked.lock().unwrap().len() == times);
+            // The place of the view is known once it was drawn.
+            draw(rt);
+            office.asked.lock().unwrap().last().unwrap().clone()
+        };
+        let ends = |rt: &mut Runtime<WindowShell>, document: Sha256Digest| {
+            views.ended.lock().unwrap().push((window, document, true));
+            draw(rt);
+            assert!(rt.find(LAYING_OUT).is_none());
+        };
+        let slides = PreviewPaneState::Ready {
+            format: feature_workspace::PreviewFormat::Office(feature_workspace::OfficeKindView::Pptx),
+            integrity: Some(feature_workspace::IntegrityBadge::Unverified),
+            body: PreviewBodyView::NativeSurface,
+        };
+        let bytes = include_bytes!("../../../../crates/codepuppy-preview/samples/python-pptx.pptx");
+        let (deck, pages) = (Sha256Digest::hash_bytes(bytes), b"%PDF-1.7 slides".to_vec());
+        let drawn = Sha256Digest::hash_bytes(&pages);
+
+        open_row(&mut rt, window, "deck.pptx");
+        let job = is_asked(&mut rt, 1);
+        assert_eq!((job.source_digest, job.file), (deck, folder.0.canonicalize().unwrap().join("deck.pptx")));
+        assert_eq!(shown(), Some((deck, OfficeFormat::Pptx)), "nobody waits for it");
+        ends(&mut rt, deck);
+        press_entry(&mut rt, feature_workspace::FILE_MENU_KEY, Message::WorkspacePreviewZoomIn);
+        draw(&mut rt);
+        assert_eq!(*views.shown.lock().unwrap(), Some(PageZoom::Percent(110)));
+        made.send(Some(pages)).unwrap();
+        until(&mut rt, "it is done", &|_| host.pending_background_jobs() == 0);
+        draw(&mut rt);
+        assert_eq!(shown(), Some((drawn, OfficeFormat::Pdf)));
+        assert_eq!(*views.shown.lock().unwrap(), Some(PageZoom::FitWidth));
+        assert!(rt.find(LAYING_OUT).is_some() && host.preview_document(&drawn).is_some());
+        ends(&mut rt, drawn);
+        assert_eq!(page_state(&host, window), slides);
+
+        // Whoever goes on leaves nobody at work, and other files are read meanwhile.
+        open_row(&mut rt, window, "deck.pptx");
+        let job = is_asked(&mut rt, 2);
+        open_row(&mut rt, window, "notes.md");
+        assert_eq!(*office.stopped.lock().unwrap(), [job.request]);
+        assert_eq!(shown_text(&host, window).as_deref(), Some("# notes"));
+        made.send(Some(b"%PDF-1.7 too late".to_vec())).unwrap();
+
+        // It could not draw them.
+        open_row(&mut rt, window, "deck.pptx");
+        is_asked(&mut rt, 3);
+        ends(&mut rt, deck);
+        made.send(None).unwrap();
+        until(&mut rt, "it is told", &|_| host.pending_background_jobs() == 0);
+        assert_eq!((shown(), page_state(&host, window)), (Some((deck, OfficeFormat::Pptx)), slides));
+        assert!(rt.find(LAYING_OUT).is_none());
     }
 
     /// A film is over once its page or its chat is left, and nothing of it is held. It is there again where the

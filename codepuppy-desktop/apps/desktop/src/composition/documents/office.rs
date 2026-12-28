@@ -16,6 +16,7 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_platform::assets::AssetFault;
 use codepuppy_platform::disk_image::copy_from_image;
 use codepuppy_platform::{contained_file, own_files};
+use codepuppy_preview::DrawnSlides;
 use serde_json::{Value, json};
 
 use super::super::pinned_files::{NotThere, PinnedFile};
@@ -25,7 +26,7 @@ use super::{DocumentKit, Documents, Now, Used, below, fresh_name, own_folder, pr
 const PROGRAMS: &str = "libreoffice";
 const STAGING: &str = ".staging-";
 /// Where it is tried out.
-const JOBS: &str = "jobs";
+pub(super) const JOBS: &str = "jobs";
 const JOB: &str = "verify-";
 /// What the image of it holds, and what that is called here. The system keeps a list of whatever is called an
 /// application, and offers the user what such a one opens.
@@ -114,6 +115,13 @@ fn record_in(place: &Path) -> io::Result<Option<Value>> {
     Ok(own_files::read_if_there(&place.join(RECORD))?.and_then(|record| serde_json::from_slice(&record).ok()))
 }
 
+impl UnpackedOffice {
+    /// The program to run, of the pinned one.
+    pub fn entry(&self) -> Option<PathBuf> {
+        if let Self::Whole(place) = self { Some(place.join(PROGRAM).join(ENTRY)) } else { None }
+    }
+}
+
 /// What lies unpacked where a data root makes its documents.
 pub(in super::super) enum UnpackedOffice {
     None,
@@ -134,6 +142,19 @@ pub(in super::super) fn unpacked_office(documents: &Path, pin: &PinnedFile) -> i
     let mut others = own_files::entries(&programs).into_iter().map(|entry| entry.name).filter(|v| *v != pin.version);
     let other = others.find(|version| matches!(record_in(&programs.join(version)), Ok(Some(_))));
     Ok(other.map_or(UnpackedOffice::None, UnpackedOffice::Other))
+}
+
+/// The PDF at `path` that a job in the real folder `job` made, if it is the one with `sha256`. What runs in the fence
+/// writes there as well.
+pub(super) fn made_pdf(job: &Path, path: &str, sha256: Sha256Digest) -> Result<Vec<u8>, String> {
+    let made = below(path, &job.to_string_lossy(), job).ok_or("PDF escaped its job")?;
+    let made = contained_file(job, made).map_err(said)?.file;
+    if own_files::bytes_of(&made) > DrawnSlides::MOST_BYTES {
+        return Err(String::from("PDF is too large"));
+    }
+    let bytes = own_files::read(&made).map_err(said)?;
+    let is_it = bytes.starts_with(b"%PDF-") && Sha256Digest::hash_bytes(&bytes) == sha256;
+    if is_it { Ok(bytes) } else { Err(String::from("PDF identity mismatch")) }
 }
 
 impl Documents {
@@ -337,12 +358,7 @@ impl Documents {
         if version != self.kit.office.version {
             return Err(refused("version mismatch"));
         }
-        let folder = job.folder.to_string_lossy();
-        let made = below(&pdf_path, &folder, &job.folder).ok_or_else(|| refused("PDF escaped its job"))?;
-        let bytes = contained_file(&job.folder, made).and_then(|made| own_files::read(&made.file)).map_err(said)?;
-        if !bytes.starts_with(b"%PDF-") || Sha256Digest::hash_bytes(&bytes) != pdf_sha256 {
-            return Err(refused("PDF identity mismatch"));
-        }
+        made_pdf(&job.folder, &pdf_path, pdf_sha256).map_err(|what| refused(&what))?;
         let entry = runtime.join(PROGRAM).join(ENTRY);
         if entry.is_file() { Ok(()) } else { Err(refused("found no program")) }
     }

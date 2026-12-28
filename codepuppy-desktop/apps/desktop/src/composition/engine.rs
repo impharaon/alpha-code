@@ -67,6 +67,7 @@ use codepuppy_workspace::{ChatWrites, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
+use super::documents::SlideKit;
 use super::egress::EngineEgress;
 use super::local::FENCE_REVISION;
 use super::projects::UserProjects;
@@ -389,6 +390,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// The large parts the installation of the engine fetches. An activator that runs no installation of its own
     /// has none.
     fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        None
+    }
+    /// What the installation of the engine draws slides with. An activator that runs no installation of its own
+    /// has nothing.
+    fn slide_kit(&self) -> Option<SlideKit> {
         None
     }
     /// What the installation of the engine has for `connector`. An activator that runs no installation of its
@@ -1386,6 +1392,11 @@ impl LazyEngine {
     /// The large parts the installation fetches.
     pub(crate) fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         self.activator.runtimes()
+    }
+
+    /// What the installation draws slides with.
+    pub(super) fn slide_kit(&self) -> Option<SlideKit> {
+        self.activator.slide_kit()
     }
 
     /// What the installation the engine of `generation` runs from has for `connector`.

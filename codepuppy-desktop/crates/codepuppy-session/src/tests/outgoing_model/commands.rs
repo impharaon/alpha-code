@@ -360,7 +360,7 @@ impl Commands {
     /// The next run, with what this one wrote down.
     fn restarted(mut self, fx: &Fixture) -> Self {
         self.sessions.keep_drafts();
-        let texts = UnsentTexts::decode(&self.sessions.snapshot().unsent.encode());
+        let texts = UnsentTexts::decode(&self.sessions.snapshot().unsent.encode()).unwrap();
         self.sessions = SessionService::new();
         self.sessions.apply(Command::UnsentRead { texts }).unwrap();
         self.opens(fx);

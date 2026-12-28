@@ -36,7 +36,7 @@ fn run_with(texts: UnsentTexts) -> SessionService {
 
 /// What the next run reads of what `sessions` keeps now.
 fn kept(sessions: &SessionService) -> UnsentTexts {
-    UnsentTexts::decode(&sessions.snapshot().unsent.encode())
+    UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap()
 }
 
 /// Whether there is no draft and no message in `texts`: only that something was sent once.
@@ -135,6 +135,39 @@ fn what_is_typed_before_the_texts_are_read_goes_first() {
     assert_eq!(shown(&mut sessions, &key(2, Some("ses_1"))), "newer");
     let next = kept(&sessions);
     assert_eq!((next.of(Some(&session("ses_1"))), next.of(Some(&session("ses_2")))), (Some("newer"), Some("two")));
+}
+
+/// What an earlier run kept could not be read as this one began. It comes later, beneath what another run kept since and
+/// what was typed by then, and a chat that was shown without its text has it.
+#[test]
+fn what_could_not_be_read_at_first_is_there_as_soon_as_it_is() {
+    let wrote = |texts: &[(Option<&str>, &str)]| {
+        let mut before = run_with(UnsentTexts::default());
+        texts.iter().for_each(|(chat, text)| write(&mut before, &key(1, *chat), text));
+        kept(&before)
+    };
+    let older = wrote(&[(None, "the first idea"), (Some("ses_1"), "half a thought"), (Some("ses_2"), "older")]);
+    let newer = wrote(&[(None, "the second idea"), (Some("ses_2"), "newer")]);
+
+    let mut sessions = run_with(newer);
+    assert_eq!(shown(&mut sessions, &key(1, Some("ses_1"))), "");
+    assert_eq!(shown(&mut sessions, &key(2, Some("ses_2"))), "newer");
+    assert_eq!(shown(&mut sessions, &key(3, None)), "the second idea");
+    write(&mut sessions, &key(4, Some("ses_3")), "typed now");
+    sessions.apply(Command::UnsentRead { texts: older }).unwrap();
+    assert_eq!(shown(&mut sessions, &key(1, Some("ses_1"))), "half a thought");
+    assert_eq!(shown(&mut sessions, &key(2, Some("ses_2"))), "newer");
+    assert_eq!(shown(&mut sessions, &key(3, None)), "the second idea");
+    assert_eq!(shown(&mut sessions, &key(4, Some("ses_3"))), "typed now");
+    assert_eq!(shown(&mut sessions, &key(5, None)), "the first idea");
+
+    // Both runs had a first window, and those are two.
+    let mut sessions = run_with(wrote(&[(None, "the second idea")]));
+    sessions.apply(Command::UnsentRead { texts: wrote(&[(None, "the first idea")]) }).unwrap();
+    let document: Value = serde_json::from_slice(&sessions.snapshot().unsent.encode()).unwrap();
+    let windows = document["drafts"].as_object().unwrap().values().map(|draft| draft["key"]["window"].to_string());
+    assert_eq!(windows.collect::<BTreeSet<_>>().len(), 2);
+    assert_eq!([6, 7].map(|window| shown(&mut sessions, &key(window, None))), ["the second idea", "the first idea"]);
 }
 
 /// A message on its way is no unsent text any more, and is one again when the engine did not take it or
@@ -512,7 +545,7 @@ fn a_text_that_is_there_again_still_mentions_what_was_picked_for_it() {
 }
 
 #[test]
-fn a_document_that_cannot_be_read_keeps_nothing() {
+fn a_document_that_cannot_be_read_is_none_and_not_one_that_keeps_nothing() {
     for damaged in [
         &b""[..],
         b"[]",
@@ -521,15 +554,16 @@ fn a_document_that_cannot_be_read_keeps_nothing() {
         b"{\"v\":8,\"drafts\":{}}",
         b"{\"v\":4,\"drafts\":{\"1\":{\"text\":\"x\"}}}",
     ] {
-        assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
+        assert_eq!(UnsentTexts::decode(damaged), None);
     }
     let read = UnsentTexts::decode(
         br#"{"v":9,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
-    );
+    )
+    .unwrap();
     assert_eq!((read.of(None), read.of(Some(&session("ses_1")))), (Some("x"), None));
-    assert_eq!(UnsentTexts::decode(&read.encode()), read);
+    assert_eq!(UnsentTexts::decode(&read.encode()).unwrap(), read);
 }
 
 // ── a restart after every act ───────────────────────────────────────────────────────────────

@@ -196,7 +196,7 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
     if let Some((_, doc, digest)) = alike.iter().find(|(known, ..)| known == unsent) {
         return (Arc::clone(doc), *digest);
     }
-    let decoded = UnsentTexts::decode(&unsent.encode());
+    let decoded = UnsentTexts::decode(&unsent.encode()).unwrap();
     let (mut outgoing, mut is_replaced) = ([None; MAX_IDS as usize], [false; MAX_IDS as usize]);
     for (id, p) in &decoded.outgoing {
         let intact = p.confirmed.text == MSG_TEXT

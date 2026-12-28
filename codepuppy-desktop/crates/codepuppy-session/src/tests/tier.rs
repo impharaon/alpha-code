@@ -351,7 +351,7 @@ fn a_message_read_from_the_disk_does_not_override_a_tier_chosen_in_this_run() {
     let (mut sessions, live) = (SessionService::new(), engine());
     choose(&mut sessions, &chat, PermissionTier::ReadOnly);
     send(&mut sessions, &chat, "chosen-now", &live, &ids);
-    sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&on_disk) }).unwrap();
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&on_disk).unwrap() }).unwrap();
     assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::ReadOnly));
     sessions.settle_reconcile_probe(&old_id, ReconcileOutcome::Accepted).unwrap();
     assert_eq!(
@@ -363,7 +363,7 @@ fn a_message_read_from_the_disk_does_not_override_a_tier_chosen_in_this_run() {
     let mut sessions = SessionService::new();
     choose(&mut sessions, &chat, PermissionTier::ReadOnly);
     assert!(sessions.compact_chat(&chat, dir()).is_some());
-    sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&on_disk) }).unwrap();
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&on_disk).unwrap() }).unwrap();
     sessions.settle_reconcile_probe(&old_id, ReconcileOutcome::Accepted).unwrap();
     sessions
         .apply(Command::CompactAnswered {
@@ -408,7 +408,7 @@ fn after_a_restart_a_chat_goes_on_in_the_tier_of_the_last_press() {
 
         for heard in [QueuedProbe::Absent, QueuedProbe::StillQueued, QueuedProbe::Delivered] {
             let mut sessions = SessionService::new();
-            sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&kept) }).unwrap();
+            sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&kept).unwrap() }).unwrap();
             let what = format!("{first:?}, then {last:?}, sent again: {is_sent_again}, {heard:?}");
             assert_eq!(sessions.snapshot().tier(&elsewhere), Some(expected), "{what}: nothing is read yet");
             let last_agent = LastAgent { message_id: new.clone(), agent: last.agent_name().map(str::to_owned) };
@@ -473,7 +473,7 @@ fn after_a_restart_the_history_says_which_message_was_the_last() {
         earlier.keep_drafts();
         let kept = earlier.snapshot().unsent.encode();
         let mut sessions = SessionService::new();
-        sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&kept) }).unwrap();
+        sessions.apply(Command::UnsentRead { texts: UnsentTexts::decode(&kept).unwrap() }).unwrap();
         let message_id = MessageId::new(&*last).unwrap();
         let history = HistorySnapshot {
             generation: EngineGeneration::new(2),
@@ -509,7 +509,7 @@ fn a_tier_that_was_left_does_not_come_back_with_the_clock() {
     let ids = |started: i64| TimestampedIdMint::new(1_798_000_000_000 + started, 7);
     let restarted = |sessions: &mut SessionService| {
         sessions.keep_drafts();
-        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
         let mut next = SessionService::new();
         next.apply(Command::UnsentRead { texts }).unwrap();
         next
@@ -546,7 +546,7 @@ fn what_is_sent_before_the_document_is_read_was_pressed_after_all_of_it() {
     let silent = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
     send(&mut earlier, &chat, "two", &silent, &ids);
     earlier.keep_drafts();
-    let kept = UnsentTexts::decode(&earlier.snapshot().unsent.encode());
+    let kept = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
 
     let mut sessions = SessionService::new();
     choose(&mut sessions, &chat, read);

@@ -490,7 +490,8 @@ fn what_the_engine_has_is_shown_until_the_engine_shows_it() {
     assert_eq!(shown(&sessions), [(String::from("said"), false)]);
 
     let mut next = SessionService::new();
-    next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&sessions.snapshot().unsent.encode()) }).unwrap();
+    next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap() })
+        .unwrap();
     next.apply(Command::ChatShown { key: chat.clone() }).unwrap();
     assert_eq!(shown(&next), [(String::from("said"), true)], "it is asked for first");
 
@@ -692,7 +693,7 @@ fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() 
     let next_run = |sessions: &SessionService| {
         let mut sessions = sessions.clone();
         sessions.keep_drafts();
-        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
         let mut next = SessionService::new();
         next.apply(Command::UnsentRead { texts }).unwrap();
         next.apply(Command::ChatShown { key: chat.clone() }).unwrap();
@@ -905,7 +906,8 @@ fn the_first_message_of_a_chat_that_was_not_begun_is_in_the_next_new_one() {
         before.keep_drafts();
 
         let mut next = SessionService::new();
-        next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&before.snapshot().unsent.encode()) }).unwrap();
+        next.apply(Command::UnsentRead { texts: UnsentTexts::decode(&before.snapshot().unsent.encode()).unwrap() })
+            .unwrap();
         let windows = [key(7, None), key(8, None), key(9, None)];
         for window in &windows {
             next.apply(Command::ChatShown { key: window.clone() }).unwrap();
@@ -1138,7 +1140,7 @@ fn a_message_from_beside_the_composer_chooses_nothing_for_its_chat() {
         assert_eq!((sent.tier, sent.model.clone()), (Some(open), Some(model("large"))), "it goes as it was sent");
         let restarted = |sessions: &SessionService| {
             let mut next = SessionService::new();
-            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
             next.apply(Command::UnsentRead { texts }).unwrap();
             next
         };
@@ -1268,7 +1270,7 @@ fn a_changed_message_asks_for_the_one_it_was_made_of() {
             let mut late = is_heard_late(&sessions);
             if is_next_run {
                 sessions.keep_drafts();
-                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
                 sessions = SessionService::new();
                 sessions.apply(Command::UnsentRead { texts }).unwrap();
                 late = is_heard_late(&sessions);
@@ -1360,7 +1362,7 @@ fn a_refused_message_that_is_set_aside_is_the_same_one_once_more() {
             }
             if is_next_run {
                 sessions.keep_drafts();
-                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
                 sessions = SessionService::new();
                 sessions.apply(Command::UnsentRead { texts }).unwrap();
                 sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();

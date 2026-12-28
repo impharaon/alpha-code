@@ -23,7 +23,6 @@ use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
 use self::sending::HostSend;
-use self::unsent::KeptTexts;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
@@ -43,7 +42,7 @@ mod unsent;
 pub(super) struct ConversationScope {
     session: SessionService,
     /// What was typed and not sent, as this computer keeps it.
-    kept: KeptTexts,
+    kept: codepuppy_storage::Kept<UnsentTexts>,
     /// The tool bindings the host last verified; they outlive a data clear.
     trusted: Option<TrustedBindingSet>,
     /// What the engine was asked about running turns, with what it answered.
@@ -167,8 +166,8 @@ pub(super) enum ConversationEffect {
     Drain,
     /// A message of the chat `key` was refused, and its draft holds another one by now.
     Refused { key: DraftKey, error: HostError },
-    /// What an earlier run kept of what was typed and not sent.
-    UnsentRead(UnsentTexts),
+    /// What an earlier run kept of what was typed and not sent is there.
+    UnsentRead,
     /// A search for files is over, and more may have been typed since.
     LookForFiles(WindowId),
     /// A message of a chat is edited: the files that went along with it are attached again.
@@ -281,7 +280,8 @@ impl ConversationScope {
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
         }
-        self.unsent_known(UnsentTexts::default());
+        self.kept.is_emptied();
+        self.session.apply(codepuppy_session::Command::UnsentRead { texts: UnsentTexts::default() }).ok();
         self.session.goes_on_since_clear(&mut before, written_since);
         self.host_sends.retain(|id, _| self.session.snapshot().outgoing.contains_key(id));
         LeftChats { session: before, usages, unsent, unsent_by_session }
@@ -539,7 +539,7 @@ impl HostCore {
             ConversationEffect::GiveUp(message) => self.give_up(&message),
             ConversationEffect::Drain => drop(self.drain_session_effects(None)),
             ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
-            ConversationEffect::UnsentRead(texts) => self.unsent_texts_read(texts),
+            ConversationEffect::UnsentRead => self.unsent_texts_read(),
             ConversationEffect::LookForFiles(window) => {
                 self.windows.redraw(window);
                 self.look_for_files(window);

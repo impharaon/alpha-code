@@ -118,6 +118,54 @@ fn a_text_that_was_not_sent_is_there_after_a_restart() {
     world.nothing_left_this_computer();
 }
 
+/// The document of what was not sent is closed as the application starts, by another program that has it just then. A
+/// message goes out all the same, and what is typed costs none of what the document holds, whether it can be read in
+/// that run or in a later one.
+#[cfg(unix)]
+#[test]
+fn a_text_typed_while_the_kept_ones_cannot_be_read_costs_none_of_them() {
+    use std::os::unix::fs::PermissionsExt;
+    for is_open_again in [true, false] {
+        let world = World::new("chat-drafts-closed");
+        let host = world.start();
+        let mut rt = window(&host);
+        ready_to_chat(&world, &mut rt, "acct_a");
+        let session = sent(&world, &mut rt, "the first message");
+        fill(&mut rt, COMPOSER, "half a thought");
+        quit(host, vec![rt]);
+
+        let allow = |mode| std::fs::set_permissions(kept_texts(&world), PermissionsExt::from_mode(mode)).unwrap();
+        allow(0o000);
+        let host = world.start();
+        let mut rt = window(&host);
+        go_back_to(&host, &mut rt, &session);
+        assert_eq!(value(&rt, COMPOSER), "", "nobody can say what was typed here");
+        press(&mut rt, NEW_CHAT_KEY);
+        sent(&world, &mut rt, "the next message");
+        press(&mut rt, NEW_CHAT_KEY);
+        fill(&mut rt, COMPOSER, "a new idea");
+        if is_open_again {
+            allow(0o600);
+            world.clock.advance_millis(5_000);
+            go_back_to(&host, &mut rt, &session);
+            until(&mut rt, "what was typed before", |rt| value(rt, COMPOSER) == "half a thought");
+        }
+        quit(host, vec![rt]);
+        allow(0o600);
+
+        for again in ["the next run", "the run after that"] {
+            let host = world.start();
+            let mut rt = window(&host);
+            assert_eq!(value(&rt, COMPOSER), "a new idea", "{again}, read again before: {is_open_again}");
+            go_back_to(&host, &mut rt, &session);
+            assert_eq!(value(&rt, COMPOSER), "half a thought", "{again}, read again before: {is_open_again}");
+            quit(host, vec![rt]);
+        }
+        assert_eq!(world.engine.prompts_of("the next message"), 1);
+        world.nothing_left_this_computer();
+    }
+}
+
 /// A second window that opens a chat has what was typed there, and what is typed in it later is its own.
 #[test]
 fn a_second_window_has_the_text_that_was_not_sent() {

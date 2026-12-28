@@ -2118,7 +2118,7 @@ fn a_command_is_not_known_by_what_another_one_left() {
             sessions.end_outgoing_send(id, Some(on), receipt, true);
         };
         let restarted = |sessions: &SessionService| {
-            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+            let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
             let mut sessions = SessionService::new();
             sessions.apply(Command::UnsentRead { texts }).unwrap();
             sessions

@@ -1753,7 +1753,7 @@ fn what_came_back_is_the_same_message_until_it_is_changed() {
                     let from = key(2, Some("ses_1"));
                     if place == "the next run" {
                         sessions.keep_drafts();
-                        let texts = crate::unsent::UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+                        let texts = crate::unsent::UnsentTexts::decode(&sessions.snapshot().unsent.encode()).unwrap();
                         sessions = SessionService::new();
                         sessions.apply(Command::UnsentRead { texts }).unwrap();
                     }

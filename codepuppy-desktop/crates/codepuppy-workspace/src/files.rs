@@ -1023,7 +1023,7 @@ mod tests {
 
         // App killed while save is in flight: UnsavedFiles persists it; next run restores Unconfirmed!
         let stored = UnsavedFiles::of(work.drafts.iter());
-        let decoded = UnsavedFiles::decode(&stored.encode());
+        let decoded = UnsavedFiles::decode(&stored.encode()).unwrap();
         assert!(decoded.are(work.drafts.iter()));
         let (restored_key, restored_draft) = decoded.into_drafts().next().unwrap();
         assert_eq!(restored_key, key);
@@ -1067,7 +1067,7 @@ mod tests {
         *fake.state.lock().unwrap() = Some((b"one\n".to_vec(), ObjectIdentity { volume: 2, object: 10 }));
 
         // Run 2: reopen draft from UnsavedFiles and plain-save (knowingly = false).
-        let (restored_key, restored_draft) = UnsavedFiles::decode(&persisted).into_drafts().next().unwrap();
+        let (restored_key, restored_draft) = UnsavedFiles::decode(&persisted).unwrap().into_drafts().next().unwrap();
         let mut next_work = WindowWork { drafts: [(restored_key, restored_draft)].into(), ..WindowWork::default() };
         let save = next_work.start_save(&key, false).unwrap();
         let outcome = disk.save(&save, &open_all);

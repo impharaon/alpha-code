@@ -221,7 +221,12 @@ pub trait SidecarHost: Send + Sync {
     /// The engine of `generation` measured a model step. An engine without that ability never does.
     fn step_measured(&self, _generation: EngineGeneration, _step: PermissionStep) {}
 
-    /// The engine ended or broke its pipe after it had been ready. Its connection is closed.
+    /// The engine of `generation` ended or broke its pipe after it had been ready. Whoever would use it hears so before
+    /// its event stream says that it closed, and before what is left of it was ended, which takes a while: what the user
+    /// does from then on is for the next engine. It is only noted here, for the connection is still to be closed.
+    fn engine_ends(&self, generation: EngineGeneration);
+
+    /// The engine that [ended](Self::engine_ends) is put away, as far as it could be. Its connection is closed.
     fn engine_lost(&self, lost: EngineLost);
 }
 
@@ -445,6 +450,7 @@ impl Running {
         if !self.step(RuntimeEvent::Fault) {
             return;
         }
+        host.engine_ends(self.generation);
         self.step(RuntimeEvent::Drain);
         // At once: the port may be another program's by now, and the password must not reach it.
         let unconfirmed = self

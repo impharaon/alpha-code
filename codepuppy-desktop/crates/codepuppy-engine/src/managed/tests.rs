@@ -100,6 +100,9 @@ struct Host {
     beats: Mutex<Vec<EngineHeartbeat>>,
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
+    /// What an engine says, and whether its stream had closed by the time it is known to have ended.
+    events: Mutex<Option<EngineEventStream>>,
+    ended: Mutex<Vec<(EngineGeneration, bool)>>,
     lost: Mutex<Vec<EngineLost>>,
     printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
@@ -180,9 +183,20 @@ impl SidecarHost for Host {
         lock(&self.steps).push((generation, step));
     }
 
+    fn engine_ends(&self, generation: EngineGeneration) {
+        let has_closed = lock(&self.events).as_ref().is_some_and(closes);
+        lock(&self.ended).push((generation, has_closed));
+    }
+
     fn engine_lost(&self, lost: EngineLost) {
         lock(&self.lost).push(lost);
     }
+}
+
+/// Whether `events` says by now that it closed.
+fn closes(events: &EngineEventStream) -> bool {
+    let is_closed = |said| matches!(said, EngineLiveNotification::Closed { .. });
+    std::iter::from_fn(|| events.recv_timeout(Duration::ZERO)).any(is_closed)
 }
 
 struct Bench {
@@ -934,7 +948,8 @@ fn a_stopped_engine_is_gone_and_its_open_requests_are_not_confirmed() {
     eventually("the stream says so", || {
         matches!(events.recv_timeout(SOON), Some(EngineLiveNotification::Closed { .. })) || events.is_ended()
     });
-    assert!(lock(&bench.host.lost).is_empty(), "a stop that was asked for is no loss");
+    let heard = (lock(&bench.host.ended).len(), lock(&bench.host.lost).len());
+    assert_eq!(heard, (0, 0), "a stop that was asked for is no loss");
     assert_eq!(bench.supervisor.stop(EnginePurpose::Interactive), Some(report), "stopping again changes nothing");
 }
 
@@ -1033,11 +1048,15 @@ fn an_answer_is_handed_over_once_it_is_in_the_pipe_and_not_before() {
 fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     let bench = Bench::new("crash");
     let started = bench.start();
+    *lock(&bench.host.events) = Some(started.connection.subscribe());
     assert!(started.connection.send(&EngineRequest::get(&["test", "exit"])).is_err());
     eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
     let lost = lock(&bench.host.lost).pop().unwrap();
     assert!(matches!(lost.report.process, StopOutcome::AlreadyExited(status) if status.code() == Some(3)), "{lost:?}");
     assert!(lost.output.contains(&String::from("printed")), "{lost:?}");
+    let ended = std::mem::take(&mut *lock(&bench.host.ended));
+    assert_eq!(ended, [(EngineGeneration::new(1), false)], "it is known before its stream says that it closed");
+    assert!(lock(&bench.host.events).as_ref().is_some_and(closes));
     assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
     assert!(bench.connections.is_empty(), "nothing reconnects to a port that may be another program's by now");
     assert!(!group_runs(started.process.pid()));
@@ -1662,6 +1681,7 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
     struct NoStreams;
     impl SidecarHost for NoStreams {
         fn receive(&self, _: SidecarCall) {}
+        fn engine_ends(&self, _: EngineGeneration) {}
         fn engine_lost(&self, _: EngineLost) {}
     }
     let bench = Bench::new("named-stream");

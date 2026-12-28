@@ -407,7 +407,8 @@ pub trait EngineActivatorPort: Send + Sync {
     }
 }
 
-/// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
+/// Hears that the engine of a generation ended by itself, as soon as that is known. It only notes that: the activator
+/// has it still to put away, on the thread that calls.
 pub trait EngineLossWatcher: Send + Sync {
     fn engine_lost(&self, generation: EngineGeneration);
 }
@@ -593,14 +594,12 @@ impl Generations {
         end
     }
 
-    /// The engine of `generation` is gone by `fact`. Returns whether nobody wanted that: whoever used it hears of it.
-    fn lose(&self, generation: EngineGeneration, fact: Fact) -> bool {
-        let is_lost = self.note(fact).is_some_and(ended_by_itself);
-        if is_lost {
+    /// The engine of `generation` is gone by `fact`. If nobody wanted that, whoever used it hears of it.
+    fn lose(&self, generation: EngineGeneration, fact: Fact) {
+        if self.note(fact).is_some_and(ended_by_itself) {
             self.latest().take_if(|(held, _)| *held == generation);
             *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
         }
-        is_lost
     }
 
     /// The host looks after `instance`, the engine of `generation`.
@@ -727,8 +726,7 @@ impl Generations {
         self.latest().take_if(|(held, _)| *held == generation);
         if let Some(answers) = self.answers.get() {
             match gone.end {
-                // They heard of it as it did.
-                Some(End::Broke) => {}
+                Some(End::Broke) => answers.engine_broke(generation, TripReason::SidecarUnexpectedExit),
                 Some(End::Silent) => answers.engine_broke(generation, TripReason::HeartbeatStall),
                 Some(End::Planned | End::NotStarted) | None => answers.engine_let_go(generation),
             }
@@ -744,11 +742,7 @@ const fn ended_by_itself(end: End) -> bool {
 
 impl EngineLossWatcher for Generations {
     fn engine_lost(&self, generation: EngineGeneration) {
-        if self.lose(generation, Fact::Ended(generation))
-            && let Some(answers) = self.answers.get()
-        {
-            answers.engine_broke(generation, TripReason::SidecarUnexpectedExit);
-        }
+        self.lose(generation, Fact::Ended(generation));
     }
 }
 

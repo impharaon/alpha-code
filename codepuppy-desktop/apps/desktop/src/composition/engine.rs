@@ -74,8 +74,8 @@ use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
     AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
-    ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, ThreadExecutor,
-    WaiterId, WaiterPoll,
+    ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, TaskExecutor,
+    ThreadExecutor, WaiterId, WaiterPoll,
 };
 
 /// How long one request waits for the engine to become ready.
@@ -1004,8 +1004,20 @@ impl LazyEngine {
         ids: Arc<dyn IdMintPort>,
         diagnostics: Arc<RuntimeDiagnostics>,
     ) -> LazyEngine {
+        Self::run_by(Arc::new(ThreadExecutor), activator, site, clock, ids, diagnostics)
+    }
+
+    /// [`Self::new`], with `executor` for what starts and ends the engines.
+    pub(crate) fn run_by(
+        executor: Arc<dyn TaskExecutor>,
+        activator: Arc<dyn EngineActivatorPort>,
+        site: EngineSite,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdMintPort>,
+        diagnostics: Arc<RuntimeDiagnostics>,
+    ) -> LazyEngine {
         let (watch, noted) = (Arc::clone(&clock), Arc::clone(&diagnostics));
-        let registry = ResourceRegistry::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
+        let registry = ResourceRegistry::new(clock, Arc::clone(&ids), executor, diagnostics);
         let generations = Arc::new(Generations {
             next: AtomicU64::new(site.generation.get()),
             registered: Mutex::new(None),
@@ -1201,6 +1213,11 @@ impl LazyEngine {
 
     /// A chat ran on the engine that is gone, so another one is [brought back](Self::bring_back) however it ended.
     pub fn left_a_chat(&self) {
+        // Only an engine that ended is missed, and the thread that ends this one may not be at it yet.
+        let is_over = |state: &RuntimeState| !matches!(state, RuntimeState::Starting | RuntimeState::Ready);
+        if let Some((generation, _)) = self.latest().filter(|(_, state)| is_over(state)) {
+            self.generations.note(Fact::LetGo(generation));
+        }
         self.generations.note(Fact::Missed);
     }
 
@@ -2280,9 +2297,22 @@ impl LazyEngine {
         self.is_handed_out(&instances.get(generation)?.key).then(|| facts.clone())
     }
 
-    /// The generation of the interactive engine that runs now.
+    /// The generation of the interactive engine that runs now. One that was told to stop is none any more, also
+    /// before the thread that ends it is at it: nobody gets an answer from it.
     pub fn running_generation(&self) -> Option<EngineGeneration> {
-        self.generations.latest().as_ref().map(|(generation, _)| *generation)
+        self.latest().filter(|(_, state)| *state == RuntimeState::Ready).map(|(generation, _)| generation)
+    }
+
+    /// The engine that registered last and was not let go of yet, and how it is with that.
+    fn latest(&self) -> Option<(EngineGeneration, RuntimeState)> {
+        let generation = self.generations.latest().as_ref().map(|(generation, _)| *generation)?;
+        let (key, instance) = {
+            let instances = self.generations.instances();
+            let latest = instances.get(&generation)?;
+            (latest.key.clone(), latest.generation)
+        };
+        let view = self.registry.view(&key).filter(|view| view.generation == instance);
+        Some((generation, view.map_or(RuntimeState::Dormant, |view| view.state())))
     }
 
     /// The engine port of automation runs that start for `reason`.
@@ -2862,6 +2892,30 @@ mod tests {
         let nothing = |starts| Some((false, false, starts));
         assert_eq!(seen, Some([nothing(1), Some((true, true, 2)), nothing(2)]));
         assert_eq!(asks(), (true, true, 2));
+    }
+
+    /// The thread that ends an engine may come late. Whoever asks meanwhile which engine runs is not sent to that one, which
+    /// answers nobody any more.
+    #[test]
+    fn an_engine_that_was_told_to_stop_runs_no_more_before_its_end_has_begun() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = engines(&activator, "/test/told-to-stop");
+        let demand = EngineDemand::user("test");
+        let start = || engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
+        start().unwrap();
+        let first = engine.running_generation().unwrap();
+        let (key, instance) = {
+            let instances = engine.generations.instances();
+            (instances[&first].key.clone(), instances[&first].generation)
+        };
+        // Its end waits for this one.
+        let life = engine.generations.life();
+        assert!(engine.registry.retire(&key, instance));
+        let seen = (engine.is_running(demand.purpose), engine.running_generation());
+        drop(life);
+        assert_eq!(seen, (false, None));
+        start().unwrap();
+        assert!(engine.running_generation().is_some_and(|next| next > first));
     }
 
     #[test]

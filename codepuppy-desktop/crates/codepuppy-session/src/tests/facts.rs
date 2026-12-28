@@ -6,14 +6,15 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{FailureCause, PromptDelivery};
 
 use super::session;
 use super::timeline::{generation, live, mid, pid};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
-    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, TimelineEvent, TokenCount, TurnFacts, TurnPhase,
+    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TimelineEvent, TokenCount, TurnFacts,
+    TurnPhase,
 };
 use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
 
@@ -201,6 +202,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         time: span(1_000, 13_000),
         purpose: Some(String::from("列出文件 token=abc123")),
         error: Some(crate::tool_result::error("no such file\nsk-0123456789")),
+        cause: Some(Box::new(FailureCause::BrokeOff)),
         result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
@@ -240,7 +242,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     );
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
     assert_eq!(facts.error, Some(format!("no such file\nsk-{REDACTED}").as_str().into()));
-    assert_eq!(facts.result, said.result);
+    assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!(facts.subagent, said.subagent);
     let (about, facts) = shown(ToolOrigin::Mcp);
     assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
@@ -284,7 +286,7 @@ fn a_turn_says_what_it_is_at_until_it_is_over() {
     assert_eq!(now(&chat), None, "nobody knows");
     read(&mut chat, 12, Vec::new(), HistoryExecution::Running { turn_id: None });
     assert_eq!(now(&chat), None);
-    let retries = TurnPhase::Retries { attempt: 2, message: Some(String::from("overloaded")) };
+    let retries = TurnPhase::Retries { attempt: 2, cause: Some(FailureCause::BrokeOff) };
     hear(&mut chat, 13, phase(retries.clone(), 40));
     assert_eq!(now(&chat), Some((retries, 40)));
 
@@ -312,4 +314,34 @@ fn a_chat_that_was_cut_off_says_what_its_next_message_is_at() {
     assert_eq!(now(&chat), Some((TurnPhase::Admitted, 10)));
     hear(&mut chat, 6, TimelineEvent::Inbox(InboxEvent::Cancelled { id: id() }));
     assert_eq!(now(&chat), None, "it was taken back");
+}
+
+/// By whom an answer was stopped is only told as it happens. Reading the history again does not forget it.
+#[test]
+fn that_the_user_stopped_it_outlives_what_is_read_later() {
+    let stopped = |by_user| PartPayload::Stopped(StoppedPart { by_user });
+    let part = |by_user| HistoryPart { id: pid("msg_b:error"), payload: stopped(by_user) };
+    let stored = || {
+        let (time, turn_id) = (begun(), None);
+        vec![HistoryMessage {
+            id: mid("msg_b"),
+            role: MessageRole::Assistant,
+            turn_id,
+            facts: time,
+            parts: vec![part(false)],
+        }]
+    };
+    let by_user = |chat: &SessionTimeline| chat.message(&mid("msg_b")).unwrap().parts[0].content.clone();
+    let upsert = |by_user| TimelineEvent::PartUpserted {
+        message_id: mid("msg_b"),
+        part_id: pid("msg_b:error"),
+        part: stopped(by_user),
+    };
+    let mut chat = timeline();
+    hear(&mut chat, 1, upsert(false));
+    assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: false }));
+    hear(&mut chat, 2, upsert(true));
+    hear(&mut chat, 3, upsert(false));
+    read(&mut chat, 4, stored(), HistoryExecution::Idle);
+    assert_eq!(by_user(&chat), PartContent::Stopped(StoppedPart { by_user: true }));
 }

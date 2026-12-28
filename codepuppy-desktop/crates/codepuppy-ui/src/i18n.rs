@@ -2694,6 +2694,102 @@ messages! {
     ConversationCopyMessage = "conversation.copy.message" { zh: "复制消息", en: "Copy message" }
     ConversationCopyAnswer = "conversation.copy.answer" { zh: "复制回复", en: "Copy response" }
     ConversationTurnFailed = "conversation.turn.failed" { zh: "这轮回复没有完成", en: "This reply didn't finish" }
+    FailureMoney = "failure.money" { zh: "余额或会员不足", en: "Not enough balance or membership" }
+    FailurePlan = "failure.plan" { zh: "会员额度已用完。", en: "Your membership allowance is used up." }
+    FailurePlanUntil = "failure.plan.until" {
+        zh: "会员额度已用完，将于 {} 恢复",
+        en: "Your membership allowance is used up. It returns on {}."
+    }
+    FailurePlanWeekly = "failure.plan.weekly" {
+        zh: "7 天会员额度已用完。",
+        en: "The 7-day membership allowance is used up."
+    }
+    FailurePlanWeeklyUntil = "failure.plan.weekly.until" {
+        zh: "7 天会员额度已用完，将于 {} 恢复",
+        en: "The 7-day membership allowance is used up. It returns on {}."
+    }
+    FailureRouteStopped = "failure.route-stopped" {
+        zh: "这个模型的计费已暂停，待人工审核后再使用。这不是会员额度用完。",
+        en: "Billing for this model is paused pending review. This is not a membership allowance limit."
+    }
+    FailureSignIn = "failure.sign-in" { zh: "登录状态或 API 密钥无效", en: "Sign-in or key is invalid" }
+    FailureTooOften = "failure.too-often" { zh: "请求太频繁，稍后再试", en: "Too many requests, try again later" }
+    FailureChatFull = "failure.chat-full" { zh: "对话太长", en: "This conversation is too long" }
+    FailureAnswerFull = "failure.answer-full" { zh: "回答被截断", en: "The reply was cut off" }
+    FailureNotAnswered = "failure.not-answered" { zh: "审批已超时，未获批准", en: "Approval timed out — not granted" }
+    FailureNotAnsweredWhy = "failure.not-answered.why" {
+        zh: "这次调用在等待你批准时超时，已按安全策略拒绝（不会自动放行）。重新发起会再次询问；需要长期放行，请在权限规则中配置允许。",
+        en: "This call timed out waiting for your approval and was denied fail-closed (it is never auto-approved). Retry to be asked again; to allow it long-term, add a permission rule."
+    }
+    FailureKeptIn = "failure.kept-in" {
+        zh: "这台电脑上的网络策略拦下了这次请求 —— {} 不在本应用允许访问的地址名单里。不是模型服务的问题，也不是你的 API 密钥的问题；原样再发一次仍会被同一道策略拦下。",
+        en: "This computer's own network policy blocked the request — {} is not on the list of destinations this app is allowed to reach. The model service and your key are not at fault, and sending again will hit the same block."
+    }
+    FailureKeptInByUser = "failure.kept-in.user" { zh: "你拒绝了连接 {}。", en: "You denied the connection to {}." }
+    FailureKeptInNotPublic = "failure.kept-in.not-public" {
+        zh: "{} 不是公网地址，按规则不连接。",
+        en: "{} is not a public address, so it is not connected."
+    }
+    FailureKeptInNotAnswered = "failure.kept-in.not-answered" {
+        zh: "这次连接等待批准超时，可重新发起。",
+        en: "This connection timed out waiting for approval. You can try again."
+    }
+    FailureKeptInNotAsked = "failure.kept-in.not-asked" {
+        zh: "批准服务暂时不可用。",
+        en: "Connection approval is temporarily unavailable."
+    }
+    FailureHost = "failure.net.host" { zh: "对方服务器", en: "the server" }
+    FailureNetPolicy = "failure.net.policy" {
+        zh: "这台电脑的网络策略没有放行 {}，批准该地址后再试",
+        en: "This computer's network policy did not allow {}; approve the address and try again"
+    }
+    FailureNetDns = "failure.net.dns" {
+        zh: "解析不了 {}，检查网络或代理软件后重试",
+        en: "Couldn't resolve {}; check your network or proxy app and try again"
+    }
+    FailureNetTcp = "failure.net.tcp" { zh: "连不上 {}，稍后重试", en: "Couldn't reach {}; try again later" }
+    FailureNetConnectTimeout = "failure.net.connect-timeout" {
+        zh: "与 {} 建立连接超时，稍后重试",
+        en: "Connecting to {} timed out; try again later"
+    }
+    FailureNetTlsSilent = "failure.net.tls-silent" {
+        zh: "{} 的加密握手没有回应，切换网络或代理节点后重试",
+        en: "{} didn't answer the secure handshake; switch network or proxy node and try again"
+    }
+    FailureNetTlsFailed = "failure.net.tls-failed" {
+        zh: "与 {} 的加密握手失败，切换网络或代理节点后重试",
+        en: "The secure handshake with {} failed; switch network or proxy node and try again"
+    }
+    FailureNetTlsCertificate = "failure.net.tls-cert" {
+        zh: "{} 的证书校验失败，先检查系统时间和网络再继续",
+        en: "{}'s certificate couldn't be verified; check the system clock and your network before continuing"
+    }
+    FailureNetTimeout = "failure.net.timeout" {
+        zh: "等待 {} 超时，稍后重试",
+        en: "Waiting for {} timed out; try again later"
+    }
+    FailureNetBrokeOff = "failure.net.broke-off" { zh: "连接中途断开了", en: "The connection dropped partway" }
+    FailureBriefPolicy = "failure.brief.policy" { zh: "网络策略未放行", en: "Blocked by network policy" }
+    FailureBriefDns = "failure.brief.dns" { zh: "地址解析失败", en: "Couldn't resolve the address" }
+    FailureBriefTcp = "failure.brief.tcp" { zh: "连不上服务器", en: "Couldn't reach the server" }
+    FailureBriefConnectTimeout = "failure.brief.connect-timeout" { zh: "连接超时", en: "Connection timed out" }
+    FailureBriefTlsSilent = "failure.brief.tls-silent" {
+        zh: "加密握手没有回应",
+        en: "No answer to the secure handshake"
+    }
+    FailureBriefTlsFailed = "failure.brief.tls-failed" { zh: "加密握手失败", en: "Secure handshake failed" }
+    FailureBriefTlsCertificate = "failure.brief.tls-cert" { zh: "证书校验失败", en: "Certificate check failed" }
+    FailureBriefTimeout = "failure.brief.timeout" { zh: "等待响应超时", en: "Waiting for a response timed out" }
+    FailureBriefUnknown = "failure.brief.unknown" { zh: "上次请求没有成功", en: "The last request didn't go through" }
+    FailureChooseModel = "failure.choose-model" { zh: "换模型", en: "Switch model" }
+    FailurePayOver = "failure.pay-over" { zh: "开启余额扣费", en: "Enable balance billing" }
+    FailureTopUp = "failure.top-up" { zh: "充值", en: "Recharge" }
+    FailureSettings = "failure.settings" { zh: "去设置", en: "Open settings" }
+    FailureNewChat = "failure.new-chat" { zh: "新对话", en: "New chat" }
+    ConversationTurnStopped = "conversation.turn.stopped" { zh: "已由你停止", en: "Stopped by you" }
+    ConversationTurnCutOff = "conversation.turn.cut-off" { zh: "这一轮已中断", en: "This turn was interrupted" }
+    ConversationTurnGoOn = "conversation.turn.go-on" { zh: "继续生成", en: "Continue" }
+    ConversationGoesOn = "conversation.goes-on" { zh: "继续", en: "Continue" }
     ConversationTurnEmpty = "conversation.turn.empty" { zh: "模型没有返回内容", en: "The model returned no reply" }
     ConversationTurnEmptyWhy = "conversation.turn.empty.why" {
         zh: "可能未通过内容安全审核，也可能是模型或网络异常",
@@ -2713,6 +2809,7 @@ messages! {
     ConversationAwaitsReply = "conversation.phase.awaits" { zh: "等待回复", en: "Waiting for a reply" }
     ConversationReplies = "conversation.phase.replies" { zh: "正在回复", en: "Replying" }
     ConversationUsesTool = "conversation.phase.uses-tool" { zh: "正在使用工具", en: "Using a tool" }
+    ConversationRetriesFor = "conversation.phase.retries.for" { zh: "正在重试 · 第 {} 次", en: "Retrying · attempt {}" }
     ConversationRetries = "conversation.phase.retries" { zh: "正在重试", en: "Retrying" }
     ConversationWaitsApproval = "conversation.phase.approval" { zh: "等你批准", en: "Waiting for your approval" }
     ConversationSentTo = "conversation.sent-to" { zh: "发往 {}", en: "To {}" }
@@ -2750,6 +2847,7 @@ messages! {
     StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
     StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
     StepExit = "step.exit" { zh: "退出 {}", en: "Exit {}" }
+    StepNotAnswered = "step.not-answered" { zh: "没等到你批准", en: "Not approved in time" }
     StepNotFound = "step.not-found" { zh: "没找到", en: "Nothing found" }
     StepWentWrong = "step.went-wrong" { zh: "工具执行失败", en: "Tool run failed" }
     StepCopyError = "step.error.copy" { zh: "复制错误信息", en: "Copy error details" }

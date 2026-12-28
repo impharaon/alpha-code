@@ -9,6 +9,8 @@
 mod comments;
 mod composer;
 mod elicitation;
+mod ending;
+mod failure;
 mod helpers;
 mod models;
 mod record;
@@ -24,7 +26,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, Excerpt, PromptDelivery, SentComment, StepResult};
+use codepuppy_contracts::session::{CommentId, Excerpt, FailureCause, PromptDelivery, SentComment, StepResult};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -95,6 +97,9 @@ pub const REJECTED: &str = "conversation/rejected";
 pub const STOP: &str = "conversation/stop";
 /// Says that the last turn was cut off.
 pub const CUT_OFF: &str = "conversation/cut-off";
+/// The last turn is to go on, and the composer is to be written in.
+const GO_ON_COMMAND: &str = "conversation.turn.go-on";
+const WRITE_COMMAND: &str = "conversation.turn.write";
 /// Says that the engine did not come back, with [`READ_AGAIN`] beside it.
 pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 /// Says that the chat goes on from before one of its messages.
@@ -277,8 +282,9 @@ pub struct ToolCardView {
     pub summary: Option<String>,
     /// What the model says a command is for.
     pub purpose: Option<String>,
-    /// Why it failed.
+    /// Why it failed, in the words of the tool, and as far as that is known in ours.
     pub error: Option<Excerpt<str>>,
+    pub cause: Option<FailureCause>,
     /// What it gave, for a tool whose step shows that.
     pub result: Option<StepResult>,
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
@@ -359,9 +365,34 @@ pub enum TimelineItemView {
     CompactionSummary {
         summary: String,
     },
-    TurnError {
-        message: String,
+    TurnError(TurnErrorView),
+    /// It was stopped before the answer was whole.
+    Stopped {
+        by_user: bool,
     },
+    /// Nothing the user said: the turn before goes on because it was pressed that it is to.
+    GoesOn,
+}
+
+/// What is known of a turn that failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnErrorView {
+    /// What whoever failed says of it, and what programs call it.
+    pub message: String,
+    pub code: String,
+    pub cause: Option<FailureCause>,
+    /// When there is more of the plan, on the clock of the user.
+    pub returns: Option<String>,
+    /// Whether the user has a key of their own for the model it was asked.
+    pub own_key: bool,
+}
+
+/// A request to the model that did not go through and is made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryView {
+    /// How often it is made with this time.
+    pub attempt: u32,
+    pub cause: Option<FailureCause>,
 }
 
 /// What the engine works as.
@@ -440,6 +471,8 @@ pub struct SendingView {
     pub attachments: Vec<AttachmentChipView>,
     /// Something comes before it.
     pub waits: bool,
+    /// The user did not write it but pressed that the last turn is to go on.
+    pub goes_on: bool,
 }
 
 /// The chat was taken back to one of its messages.
@@ -625,6 +658,7 @@ pub struct ViewProps {
     pub waits_for: Option<WaitsFor>,
     /// What keeps the answer that runs from going on.
     pub held_up_by: Option<Message>,
+    pub retries: Option<RetryView>,
     /// In the order they were sent.
     pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -698,6 +732,7 @@ impl ViewProps {
             execution: ExecutionView::Idle,
             waits_for: None,
             held_up_by: None,
+            retries: None,
             sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
@@ -811,6 +846,8 @@ pub enum FeatureAction {
     Send,
     /// Send while a turn runs, explicitly queued or steering it.
     SendWith(PromptDelivery),
+    /// Have the last turn go on where it ended too early, whatever is in the composer.
+    GoOn,
     /// End the running answer, or take back the message that still waits.
     Stop,
     /// Check read-only whether the last send was accepted.
@@ -885,7 +922,7 @@ impl FeatureAction {
     /// one that was drawn.
     pub const fn depends_on(&self) -> &'static [DrawnFor] {
         match self {
-            Self::Send | Self::SendWith(_) | Self::SteerQueued(_) | Self::Compact => {
+            Self::Send | Self::SendWith(_) | Self::GoOn | Self::SteerQueued(_) | Self::Compact => {
                 &[DrawnFor::Account, DrawnFor::Chat]
             }
             Self::Page(action) => action.depends_on(),
@@ -939,6 +976,11 @@ pub enum PageAction {
     SignIn,
     /// Get the models that wait for money.
     OpenAccount,
+    /// Pay something in, on the page of the platform for that.
+    TopUp,
+    /// Go on beyond what the plan gives, which is allowed on the page of the account.
+    PayOver,
+    OpenSettings,
     TogglePlan,
     /// Begin the next chat in this folder.
     OpenFolder(CanonicalDirectory),
@@ -946,6 +988,8 @@ pub enum PageAction {
     ChooseFolder,
     /// Name files of the folder in the message.
     NameFiles,
+    /// Go on writing in the composer.
+    Write,
     OpenPlugins,
     /// Read what was said in the chat again.
     ReadAgain,
@@ -969,9 +1013,13 @@ impl PageAction {
             | Self::EnterKey(_)
             | Self::SignIn
             | Self::OpenAccount
+            | Self::TopUp
+            | Self::PayOver
+            | Self::OpenSettings
             | Self::OpenFolder(_)
             | Self::ChooseFolder
             | Self::OpenPlugins
+            | Self::Write
             | Self::ReadAgain
             | Self::NameMissing
             | Self::OpenConfiguration => &[],
@@ -1113,10 +1161,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
         return Some(action);
     }
+    if let Some(action) = failure::intent_action(&props.timeline, intent) {
+        return Some(action);
+    }
     if let Some(action) = page_action(props, intent) {
         return Some(FeatureAction::Page(action));
     }
     match intent {
+        UiIntent::Command(GO_ON_COMMAND) => ending::can_go_on(props).then_some(FeatureAction::GoOn),
         UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
         UiIntent::Command(CONTEXT_COMMAND) => props.context.as_ref().map(|_| FeatureAction::ToggleContext),
         UiIntent::Command(COMPACT_COMMAND) => {
@@ -1228,6 +1280,7 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         }
         UiIntent::Command(CHOOSE_FOLDER_COMMAND) => Some(PageAction::ChooseFolder),
         UiIntent::Command(NAME_FILES_COMMAND) => Some(PageAction::NameFiles),
+        UiIntent::Command(WRITE_COMMAND) => Some(PageAction::Write),
         UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),

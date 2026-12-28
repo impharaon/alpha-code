@@ -6,7 +6,7 @@ use codepuppy_contracts::entities::{InboxItemId, MessageId};
 use codepuppy_contracts::permissions::PermissionTier;
 
 use super::{Composer, DraftId, KeptDraft, set};
-use crate::composer::ENGINE_AGENT;
+use crate::composer::{ENGINE_AGENT, Mention, Mentioned};
 use crate::on_its_way::Repeated;
 use crate::outgoing::OutgoingWish;
 use crate::{Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, unsent};
@@ -29,9 +29,8 @@ pub(crate) struct Lifted {
     pub(crate) key: DraftKey,
     /// What the chat goes on with, whatever the message goes out with.
     pub(crate) goes_on: GoesOn,
-    /// The message, which is as it was if it does not go out after all.
-    id: DraftId,
-    kept: KeptDraft,
+    /// The message, which is as it was if it does not go out after all. `None` for one nobody wrote.
+    message: Option<(DraftId, KeptDraft)>,
     draft: Option<Draft>,
     comments: Option<Vec<ReviewComment>>,
     tier: Option<PermissionTier>,
@@ -113,13 +112,36 @@ impl SessionService {
     pub fn lift(&mut self, key: &DraftKey, item: &InboxItemId, runs_on: Option<ModelPick>) -> Option<()> {
         let id = self.snapshot.beside_as(key, item)?;
         let kept = self.snapshot.unsent.drafts[&id].clone();
+        let (tier, pick) = (kept.written.tier, kept.written.pick.clone());
+        self.put_by(key, runs_on, Some((id, kept)));
+        set(&mut self.snapshot.chosen_tiers, key, tier);
+        set(&mut self.snapshot.picked_models, key, pick);
+        self.take(id, key);
+        Some(())
+    }
+
+    /// The composer of `key` says in `words` that the last turn is to go on, with the tier, the model and the agent that
+    /// are chosen there; what the user has there is given back with [`Self::lower`]. `runs_on` is the model it shows.
+    pub fn lift_to_go_on(&mut self, key: &DraftKey, words: &str, runs_on: Option<ModelPick>) {
+        let agent = self.snapshot.drafts.get(key).and_then(|draft| draft.agent.clone());
+        let (tier, pick) =
+            (self.snapshot.chosen_tiers.get(key).copied(), self.snapshot.picked_models.get(key).cloned());
+        self.put_by(key, runs_on, None);
+        set(&mut self.snapshot.chosen_tiers, key, tier);
+        set(&mut self.snapshot.picked_models, key, pick);
+        let mentions = vec![Mention { written: words.to_owned(), of: Mentioned::GoesOn }];
+        self.snapshot.drafts.insert(key.clone(), Draft { text: words.to_owned(), agent, mentions, ..Draft::default() });
+    }
+
+    /// What is in the composer of `key` is out of the way of `message`.
+    fn put_by(&mut self, key: &DraftKey, runs_on: Option<ModelPick>, message: Option<(DraftId, KeptDraft)>) {
         let tier = self.snapshot.chosen_tiers.remove(key);
         let goes_on = self.goes_on_in(key, runs_on);
         let snapshot = &mut self.snapshot;
-        let lifted = Lifted {
+        self.lifted = Some(Lifted {
             key: key.clone(),
             goes_on,
-            id,
+            message,
             draft: snapshot.drafts.remove(key),
             comments: snapshot.comments.remove(key),
             tier,
@@ -129,13 +151,7 @@ impl SessionService {
             composer: self.typed.composers.remove(key),
             is_composing: self.composing.remove(key),
             latest: snapshot.latest.remove(key),
-            kept,
-        };
-        set(&mut snapshot.chosen_tiers, key, lifted.kept.written.tier);
-        set(&mut snapshot.picked_models, key, lifted.kept.written.pick.clone());
-        self.lifted = Some(lifted);
-        self.take(id, key);
-        Some(())
+        });
     }
 
     /// What the chat of `key` goes on with, where nothing is chosen for the next message: with the tier of a new chat
@@ -158,11 +174,13 @@ impl SessionService {
     /// aside as before when it did not go out.
     pub fn lower(&mut self) {
         let Some(lifted) = self.lifted.take() else { return };
-        let Lifted { key, id, kept, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
-        if self.is_empty(&key) {
-            self.snapshot.unsent.drafts.remove(&id);
-        } else {
-            self.snapshot.unsent.drafts.insert(id, KeptDraft { key: key.clone(), ..kept });
+        let Lifted { key, message, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
+        if let Some((id, kept)) = message {
+            if self.is_empty(&key) {
+                self.snapshot.unsent.drafts.remove(&id);
+            } else {
+                self.snapshot.unsent.drafts.insert(id, KeptDraft { key: key.clone(), ..kept });
+            }
         }
         let snapshot = &mut self.snapshot;
         set(&mut snapshot.drafts, &key, draft);

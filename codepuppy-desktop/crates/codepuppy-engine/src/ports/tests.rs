@@ -207,6 +207,17 @@ fn a_new_session_is_created_and_configured_before_its_one_prompt() {
     );
 }
 
+/// The engine stores with a message that nobody wrote it, and the model gets its text.
+#[test]
+fn what_only_has_the_last_turn_go_on_says_so_beside_its_text() {
+    let server = prompting(admitted);
+    let parts = vec![PromptPartSnapshotV1::GoesOn];
+    let submission = PromptSubmissionSnapshot { text: String::from("继续"), parts, ..submission() };
+    assert_eq!(external(&server).submit(&submission), PromptAdmission::Admitted);
+    let sent = server.requests().last().unwrap().json();
+    assert_eq!((&sent["text"], &sent["metadata"]), (&json!("继续"), &json!({ "codepuppyContinue": true })));
+}
+
 /// A document or a clip the user attached goes as the record of it. One the message mentions is the engine's to
 /// read, and one that is not there any more sends nothing.
 #[test]

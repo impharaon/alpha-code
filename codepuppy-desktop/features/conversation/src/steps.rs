@@ -2,10 +2,11 @@
 //! line, and all of them stand behind one that says how much it was. While the turn runs that one says what it
 //! is at.
 
-use codepuppy_contracts::session::StepResult;
+use codepuppy_contracts::session::{FailureCause, StepResult};
 use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
+use crate::failure;
 use crate::turns::{item_key, mark, written};
 use crate::{
     LINKS, STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
@@ -18,15 +19,17 @@ const MOST_TOGETHER: usize = 24;
 const LONG: i64 = 10_000;
 
 /// The turn the steps belong to.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Course {
     pub(crate) goes_on: bool,
     /// What it waits for the user for while it does.
     pub(crate) waits_for: Option<WaitsFor>,
     /// Why it cannot go on by itself just now.
-    pub(crate) held_up_by: Option<Message>,
+    pub(crate) held_up_by: Option<ChoiceLabel>,
     /// Whether its answer has begun.
     pub(crate) is_answering: bool,
+    /// Whether its engine was gone before it was done.
+    pub(crate) is_cut_off: bool,
     /// Whether it broke off, which its notice says.
     pub(crate) has_failed: bool,
     pub(crate) time: TimeView,
@@ -264,7 +267,22 @@ fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
 /// What the line of `card` opens to.
 fn behind((row, card): Call<'_>, catalog: &I18nCatalog) -> Vec<StepDetail> {
     let about = known(card).and_then(|(_, does)| gave((row, card), does));
-    let why = card.error.clone().filter(|why| !why.is_empty()).map(StepDetail::Error);
+    let said = card.error.clone().filter(|said| !said.is_empty());
+    let why = match (&card.cause, said) {
+        // The words of the engine are for the model there, and those of a tool nobody vouches for are not shown.
+        (Some(FailureCause::NotAnswered), _) => {
+            let words = [Message::FailureNotAnswered, Message::FailureNotAnsweredWhy].map(|words| catalog.text(words));
+            Some(StepDetail::Note(words.join("\n").into()))
+        }
+        (cause, Some(said)) => Some(match cause.as_ref().and_then(|cause| failure::why(cause, catalog)) {
+            Some(why) => {
+                let is_enough = matches!(cause, Some(FailureCause::KeptIn { .. }));
+                StepDetail::Because { why: why.into(), said, is_enough }
+            }
+            None => StepDetail::Error(said),
+        }),
+        (_, None) => None,
+    };
     let model = card.work_model.as_deref().map(|work| StepDetail::Note(work_model_words(work, catalog).into()));
     let hidden = (about.is_none() && why.is_none() && model.is_none()).then(|| {
         StepDetail::Note(
@@ -294,6 +312,9 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
         ToolStatusView::Waiting => (TurnStepState::Waiting, Some(Message::StepWaits)),
         ToolStatusView::Running => (TurnStepState::Running, Some(Message::StepRunning)),
         ToolStatusView::Done => (TurnStepState::Done, None),
+        ToolStatusView::Error if card.cause == Some(FailureCause::NotAnswered) => {
+            (TurnStepState::Failed, Some(Message::StepNotAnswered))
+        }
         ToolStatusView::Error if known(card).is_some_and(|(_, does)| does == Message::StepPage) => {
             (TurnStepState::Failed, Some(Message::StepNotOpened))
         }
@@ -436,7 +457,7 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
 /// The line over the steps `rows` with the steps behind it, keyed `key`; `None` when a turn that is over took
 /// none.
 pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Option<Node> {
-    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time } = course;
+    let Course { goes_on, waits_for, held_up_by, is_answering, has_failed, time, .. } = course;
     let steps = together(rows);
     if steps.is_empty() && !goes_on {
         return None;
@@ -447,8 +468,8 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     });
     let used = cards.clone().count();
     let failed = cards.filter(|card| card.status == ToolStatusView::Error).count();
-    let words = match (used, goes_on, waits_for, held_up_by) {
-        (_, true, None, Some(why)) => why.into(),
+    let words = match (used, goes_on, waits_for, &held_up_by) {
+        (_, true, None, Some(why)) => why.clone(),
         (0, true, ..) if steps.is_empty() => Message::ConversationTurnRunning.into(),
         (0, ..) => ChoiceLabel::from(Message::ConversationSteps),
         (used, ..) => catalog.filled(Message::ConversationStepsDone, &used.to_string()).into(),
@@ -485,7 +506,7 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     let line = match (waits_for, held_up_by) {
         _ if !goes_on => line.took(time.took.map(|took| catalog.duration(took))),
         (None, None) => line.running(doing(&steps, catalog), Message::ConversationTurnRunning),
-        (None, Some(why)) => line.running(StepsNow::Doing { words: why.into(), object: None, step: None }, why),
+        (None, Some(why)) => line.running(StepsNow::Doing { words: why.clone(), object: None, step: None }, why),
         (Some(WaitsFor::Decision), _) => {
             waiting(line, Message::ConversationWaitsDecision, Message::ConversationWaitsDecisionHint, catalog)
         }

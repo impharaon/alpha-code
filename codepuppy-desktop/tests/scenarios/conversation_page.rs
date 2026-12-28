@@ -1073,6 +1073,48 @@ fn a_command_that_ran_as_the_application_ended_is_not_there_to_run_again() {
     quit(host, vec![rt]);
 }
 
+/// A turn that the user stopped says so, and a press has it go on beside what is in the composer. Nobody is made to have
+/// said anything, then and in the next run.
+#[test]
+fn a_turn_that_was_stopped_goes_on_with_a_press() {
+    let world = World::new("chat-goes-on");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "tell a story");
+    world.engine.say(&session, "once upon a time");
+    until(&mut rt, "the answer", |rt| shows(rt, "once upon a time"));
+    let go_on = |rt: &Runtime<WindowShell>| {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":go-on"))
+    };
+    assert_eq!(go_on(&rt), None);
+    press(&mut rt, STOP);
+    until(&mut rt, "that it was stopped", |rt| shows(rt, "Stopped by you"));
+    fill(&mut rt, COMPOSER, "half a thought");
+    let button = go_on(&rt).unwrap();
+    assert_eq!(label_of(&rt, &button).as_deref(), Some("Continue"));
+    press(&mut rt, &button);
+    until(&mut rt, "that it goes on", |rt| node(rt, STOP).is_some());
+    let sent = world.engine.state().posted[1].clone();
+    assert_eq!((&sent["text"], &sent["metadata"]), (&json!("Continue"), &json!({ "codepuppyContinue": true })));
+    assert_eq!(value(&rt, COMPOSER), "half a thought");
+    world.engine.say(&session, "there was a mountain");
+    until(&mut rt, "the rest", |rt| shows(rt, "there was a mountain"));
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    assert!(!shows(&rt, "Continue") && go_on(&rt).is_none(), "{:?}", drawn(&rt));
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "the chat", |rt| shows(rt, "there was a mountain"));
+    // By whom is only known as it happens.
+    assert!(shows(&rt, "This turn was interrupted") && !shows(&rt, "Continue"), "{:?}", drawn(&rt));
+    assert_eq!((go_on(&rt), world.engine.prompts()), (None, 2));
+    quit(host, vec![rt]);
+}
+
 /// The answer that was on its way ends for the message. When the engine then does not let it go, it waits on and
 /// the next press sends it, as it sends one that a stop left waiting.
 #[test]

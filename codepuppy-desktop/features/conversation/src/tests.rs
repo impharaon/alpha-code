@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, FoundPage, LineChange, StepFile};
+use codepuppy_contracts::session::{
+    ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile,
+};
 use codepuppy_ui::components::{
     AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
 };
@@ -64,6 +66,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         summary: about.map(text),
         purpose: None,
         error: None,
+        cause: None,
         result: None,
         work_model: None,
         is_remote: source == ToolSourceView::Cloud,
@@ -301,8 +304,13 @@ fn choose(listbox: &'static str, index: usize) -> UiIntent {
 #[test]
 fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
     let going = |rows| ViewProps { execution: ExecutionView::Running, ..chat(rows) };
-    let failed =
-        vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError { message: text("额度用完了") })];
+    let failed = vec![
+        asked("msg_1", "你好"),
+        row(
+            "error",
+            TimelineItemView::TurnError(TurnErrorView { message: text("额度用完了"), ..TurnErrorView::default() }),
+        ),
+    ];
     let kept =
         vec![row("kept", TimelineItemView::CompactionSummary { summary: text("前面谈了周报") }), said("a", "好")];
     let states = [
@@ -408,11 +416,17 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
     let state = |execution| ViewProps { execution, ..typed("hi") };
     let page = state(ExecutionView::CutOff);
     let mut rt = runtime(&page);
-    assert!(element(&rt, CUT_OFF).role == "status" && shows(&rt, "这一轮已中断，发条消息就能接着做"));
+    assert!(element(&rt, CUT_OFF).role == "status" && shows(&rt, "这一轮已中断"));
+    assert_eq!(does(&mut rt, &page, "conversation/turn-msg_1:go-on"), Some(FeatureAction::GoOn));
     assert_eq!(does(&mut rt, &page, SEND), Some(FeatureAction::Send));
     assert!(find(&rt, STOP).is_none() && find(&rt, READ_AGAIN).is_none());
-    let next =
-        SendingView { message: message("msg_2"), text: text("接着做"), attachments: Vec::new(), waits: false };
+    let next = SendingView {
+        message: message("msg_2"),
+        text: text("接着做"),
+        attachments: Vec::new(),
+        waits: false,
+        goes_on: false,
+    };
     let sent = ViewProps { sending: vec![next], submission: SubmissionState::Sending, ..page };
     assert!(find(&runtime(&sent), CUT_OFF).is_none(), "the next one is not cut off");
 
@@ -443,6 +457,7 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
         text: text("改成从配置读取"),
         attachments: attachments.clone(),
         waits: false,
+        goes_on: false,
     };
     let draft = ViewProps {
         draft: text("改成从配置读取"),
@@ -829,6 +844,7 @@ fn a_message_that_waits_stands_in_the_chat_and_says_so() {
         text: format!("第 {number} 条"),
         attachments: Vec::new(),
         waits: true,
+        goes_on: false,
     };
     let bubble = |page: &ViewProps, number: usize| {
         let key = item_key(&PartId::new(format!("msg_{number}:text:0")).unwrap());
@@ -901,8 +917,13 @@ fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     // What is before the turns on the page counts too.
     let part = ViewProps { first_row: 2, timeline: whole.timeline[2..].to_vec(), ..whole.clone() };
     assert!(find(&runtime(&part), &begins(1)).is_some());
-    let sending =
-        SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new(), waits: false };
+    let sending = SendingView {
+        message: message("msg_3"),
+        text: text("再来"),
+        attachments: Vec::new(),
+        waits: false,
+        goes_on: false,
+    };
     let next = ViewProps { sending: vec![sending.clone()], ..whole };
     assert_eq!(label(&runtime(&next), &begins(3)), "新一轮");
     let first = ViewProps { sending: vec![sending], ..chat(Vec::new()) };
@@ -1024,7 +1045,9 @@ fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
 
 #[test]
 fn a_turn_that_broke_off_says_so_before_it_says_why() {
-    let error = |message: &str| row("error", TimelineItemView::TurnError { message: text(message) });
+    let error = |message: &str| {
+        row("error", TimelineItemView::TurnError(TurnErrorView { message: text(message), ..TurnErrorView::default() }))
+    };
     let broken = vec![asked("msg_1", "你好"), said("answer", "先看"), error("工具服务暂时不可用")];
     let rt = runtime(&chat(broken));
     let notice = element(&rt, "conversation/item-error");
@@ -1033,6 +1056,256 @@ fn a_turn_that_broke_off_says_so_before_it_says_why() {
     assert!(shows(&rt, "先看") && find(&rt, "conversation/turn-msg_1:foot:copy").is_none(), "it is no whole answer");
     // Without a reason nothing is made up.
     assert!(shows(&runtime(&chat(vec![asked("msg_1", "你好"), error("")])), "这轮回复没有完成"));
+}
+
+/// The words of the released client for what is wrong, and beside them what helps. The words of the service stand
+/// behind a line for whoever builds something.
+#[test]
+fn a_turn_that_failed_says_what_is_wrong_and_offers_what_helps() {
+    let failed = |cause, own_key| TurnErrorView {
+        message: text("Payment Required"),
+        code: text("provider.quota 402"),
+        cause: Some(cause),
+        own_key,
+        returns: Some(text("12月3日 21:30")),
+    };
+    let page = |action| FeatureAction::Page(action);
+    let models = || ("models", "换模型", page(PageAction::ToggleModels));
+    let settings = || ("settings", "去设置", page(PageAction::OpenSettings));
+    let plan = |is_weekly, returns| FailureCause::Plan { is_weekly, returns };
+    let returns = Some(UtcTimestamp::from_epoch_millis(1_796_304_600_000));
+    let cases = [
+        (
+            failed(FailureCause::Money, false),
+            "余额或会员不足",
+            vec![("top-up", "充值", page(PageAction::TopUp)), models()],
+        ),
+        (failed(FailureCause::Money, true), "余额或会员不足", vec![models()]),
+        (
+            failed(plan(true, returns), false),
+            "7 天会员额度已用完，将于 12月3日 21:30 恢复",
+            vec![("pay-over", "开启余额扣费", page(PageAction::PayOver))],
+        ),
+        (
+            failed(FailureCause::SignIn, false),
+            "登录状态或 API 密钥无效",
+            vec![("sign-in", "重新登录", page(PageAction::SignIn)), settings()],
+        ),
+        (failed(FailureCause::SignIn, true), "登录状态或 API 密钥无效", vec![settings()]),
+        (
+            failed(FailureCause::ChatFull, false),
+            "对话太长",
+            vec![("new-chat", "新对话", FeatureAction::NewChat), models()],
+        ),
+        (failed(FailureCause::TooOften, false), "请求太频繁，稍后再试", vec![]),
+    ];
+    let error = "conversation/item-error";
+    for (failed, says, ways) in cases {
+        let props = chat(vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError(failed))]);
+        let mut rt = runtime(&props);
+        assert!(shows(&rt, says) && !shows(&rt, "Payment Required"), "{says}");
+        let offered = rt.elements().into_iter().filter_map(|info| info.key);
+        let offered = offered.filter(|key| key.starts_with(error) && !key.ends_with("around")).count();
+        assert_eq!(offered, ways.len() + 2, "{says}: the notice, the line of the details and what helps");
+        for (way, words, wants) in ways {
+            let key = format!("{error}:{way}");
+            assert_eq!((label(&rt, &key).as_str(), does(&mut rt, &props, &key)), (words, Some(wants)));
+        }
+        press(&mut rt, &format!("{error}:behind"));
+        assert_eq!(read(&rt, &format!("{error}:behind")).label(), Some("开发者详情"));
+        assert!(shows(&rt, "provider.quota 402 · Payment Required"));
+    }
+    // What nobody offers any more does nothing.
+    let gone = chat(vec![asked("msg_1", "你好"), said("answer", "好了")]);
+    assert_eq!(intent_action(&gone, UiIntent::Command("conversation.failure.top-up")), None);
+}
+
+/// Where the connection failed says more than that it did, for a turn and for a step of one.
+#[test]
+fn a_connection_that_failed_says_where_and_what_was_not_allowed_says_that() {
+    let net = |layer, host: Option<&str>| FailureCause::Net { layer, host: host.map(text) };
+    let of_turn = |cause| {
+        let failed = TurnErrorView { message: text("fetch failed"), cause: Some(cause), ..TurnErrorView::default() };
+        runtime(&chat(vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError(failed))]))
+    };
+    let kept_in = |why| FailureCause::KeptIn { site: text("example.com:443"), why };
+    for (cause, says) in [
+        (net(NetLayer::Tcp, Some("api.example.com")), "连不上 api.example.com，稍后重试"),
+        (net(NetLayer::Dns, None), "解析不了 对方服务器，检查网络或代理软件后重试"),
+        (FailureCause::BrokeOff, "连接中途断开了"),
+        (kept_in(Some(KeptIn::ByTheUser)), "你拒绝了连接 example.com:443。"),
+        (kept_in(None), "example.com:443 不在本应用允许访问的地址名单里"),
+    ] {
+        let rt = of_turn(cause);
+        assert!(shows(&rt, "这轮回复没有完成") && shows(&rt, says) && !shows(&rt, "fetch failed"), "{says}");
+    }
+
+    let call = |part: &str, name: &str, source, cause| {
+        let card = ToolCardView {
+            cause: Some(cause),
+            ..failed("the words of the tool", card(name, source, Some("https://example.com"), ToolStatusView::Error))
+        };
+        row(part, TimelineItemView::ToolCard(card))
+    };
+    let stranger = ToolSourceView::Connector(text("notes"));
+    let mut asked_nobody = call("ask", "find", stranger, FailureCause::NotAnswered);
+    if let TimelineItemView::ToolCard(card) = &mut asked_nobody.item {
+        (card.summary, card.error) = (None, None);
+    }
+    let props = chat(vec![
+        asked("msg_1", "查一下"),
+        call("net", "webfetch", ToolSourceView::Builtin, net(NetLayer::Timeout, Some("example.com"))),
+        said("between", "再看"),
+        call("kept", "webfetch", ToolSourceView::Builtin, kept_in(None)),
+        asked_nobody,
+        said("answer", "没查到。"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    assert!(label(&rt, "conversation/item-ask").ends_with(" 没等到你批准"), "{}", label(&rt, "conversation/item-ask"));
+    press(&mut rt, "conversation/item-net");
+    assert!(shows(&rt, "等待 example.com 超时，稍后重试") && shows(&rt, "the words of the tool"));
+    press(&mut rt, "conversation/item-net");
+    press(&mut rt, "conversation/item-kept");
+    assert!(shows(&rt, "网络策略拦下了这次请求") && !shows(&rt, "the words of the tool"));
+    press(&mut rt, "conversation/item-ask");
+    assert!(shows(&rt, "审批已超时，未获批准") && shows(&rt, "请在权限规则中配置允许"));
+}
+
+/// An answer that a later try of the same turn gave is one, whatever went wrong before.
+#[test]
+fn a_turn_whose_next_try_answered_did_not_fail_and_a_try_says_which_it_is() {
+    let error = TimelineItemView::TurnError(TurnErrorView { message: text("overloaded"), ..TurnErrorView::default() });
+    let error = TimelineRowView { message: message("msg_first"), ..row("error", error) };
+    let made_up_for = chat(vec![asked("msg_1", "你好"), error, said("answer", "好了")]);
+    let rt = runtime(&made_up_for);
+    assert!(shows(&rt, "好了") && !shows(&rt, "这轮回复没有完成"));
+
+    let retries = |cause| ViewProps {
+        execution: ExecutionView::Running,
+        retries: Some(RetryView { attempt: 2, cause }),
+        ..chat(vec![asked("msg_1", "你好")])
+    };
+    let says = |props: &ViewProps| label(&runtime(props), "conversation/turn-msg_1:steps");
+    let layer = NetLayer::ConnectTimeout;
+    let slow = retries(Some(FailureCause::Net { layer, host: Some(text("api.example.com")) }));
+    assert_eq!(says(&slow), "正在重试 · 第 2 次 · 连接超时");
+    assert_eq!(says(&retries(None)), "正在重试 · 第 2 次 · 上次请求没有成功");
+    assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..slow }), "");
+}
+
+/// A turn that was stopped says by whom and goes on with a press, which says nothing in the name of the user. Only the
+/// last one of a chat that rests does.
+#[test]
+fn a_turn_that_was_stopped_goes_on_with_a_press_and_without_a_bubble() {
+    let stopped = |part: &str, by_user| TimelineRowView {
+        message: message(part),
+        ..row(part, TimelineItemView::Stopped { by_user })
+    };
+    let rows = vec![
+        asked("msg_1", "写一篇"),
+        said("half", "从前"),
+        stopped("end_1", true),
+        asked("msg_2", "再写一篇"),
+        stopped("end_2", false),
+    ];
+    let props = chat(rows.clone());
+    let mut rt = runtime(&props);
+    let notice = |rt: &Runtime<Window>, part: &str| element(rt, &format!("conversation/item-{part}"));
+    assert_eq!(notice(&rt, "end_1").role, "status");
+    assert!(shows(&rt, "已由你停止") && shows(&rt, "这一轮已中断") && shows(&rt, "从前"));
+    assert!(find(&rt, "conversation/turn-msg_1:go-on").is_none(), "that one is long over");
+    let go_on = "conversation/turn-msg_2:go-on";
+    assert_eq!((label(&rt, go_on).as_str(), does(&mut rt, &props, go_on)), ("继续生成", Some(FeatureAction::GoOn)));
+    let whole = TurnView { is_whole: true, ..TurnView::default() };
+    let turns = ["msg_1", "msg_2"].map(|id| (message(id), whole.clone()));
+    let over = runtime(&ViewProps { turns: BTreeMap::from(turns), ..props.clone() });
+    assert!(find(&over, "conversation/turn-msg_1:foot").is_some(), "what was said until then can be copied");
+    assert!(find(&over, "conversation/turn-msg_2:foot").is_none());
+    let command = UiIntent::Command(GO_ON_COMMAND);
+    for busy in [
+        ViewProps { execution: ExecutionView::Running, ..props.clone() },
+        ViewProps { checkpoint: Some(CheckpointView { discards: None, detail: None }), ..props.clone() },
+        ViewProps { total_rows: 9, ..props.clone() },
+    ] {
+        assert!(find(&runtime(&busy), go_on).is_none());
+        assert_eq!(intent_action(&busy, command), None);
+    }
+
+    // Until the engine has it, and then, nothing stands there but what is done.
+    let (sent, words) = (message("msg_3"), text("继续"));
+    let sending = SendingView { message: sent, text: words, attachments: Vec::new(), waits: false, goes_on: true };
+    let on_its_way = ViewProps { sending: vec![sending], execution: ExecutionView::Running, ..props.clone() };
+    let mut rows = rows;
+    let goes_on = TimelineRowView { is_users: true, begins_turn: true, ..row("go", TimelineItemView::GoesOn) };
+    rows.extend([TimelineRowView { message: message("msg_3"), ..goes_on }, said("rest", "，有一座山")]);
+    let went_on = chat(rows);
+    for props in [&on_its_way, &went_on] {
+        let rt = runtime(props);
+        assert!(find(&rt, "conversation/turn-msg_3").is_some());
+        assert!(find(&rt, "conversation/turn-msg_3:begins").is_none() && !shows(&rt, "继续"));
+        assert!(find(&rt, "conversation/item-go").is_none() && find(&rt, "conversation/item-msg_3:text:0").is_none());
+    }
+    assert!(shows(&runtime(&went_on), "，有一座山"));
+    assert_eq!(intent_action(&went_on, command), None, "it is whole now");
+}
+
+/// What went wrong for a moment is tried again with a press, and an answer that was cut off goes on.
+#[test]
+fn a_turn_that_failed_is_tried_again_where_that_helps() {
+    let offers = |cause| {
+        let failed = TurnErrorView { cause, ..TurnErrorView::default() };
+        let props = chat(vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError(failed))]);
+        let mut rt = runtime(&props);
+        let go_on = "conversation/turn-msg_1:go-on";
+        find(&rt, go_on).map(|_| {
+            let words = label(&rt, go_on);
+            (words, does(&mut rt, &props, go_on).unwrap())
+        })
+    };
+    let again = |words: &str| Some((text(words), FeatureAction::GoOn));
+    assert_eq!(offers(None), again("重试"));
+    assert_eq!(offers(Some(FailureCause::RouteStopped)), again("重试"));
+    assert_eq!(offers(Some(FailureCause::BrokeOff)), again("重试"));
+    assert_eq!(offers(Some(FailureCause::AnswerFull)), again("继续"));
+    for cause in [
+        FailureCause::Money,
+        FailureCause::SignIn,
+        FailureCause::ChatFull,
+        FailureCause::KeptIn { site: text("a.dev:443"), why: Some(KeptIn::ByTheUser) },
+    ] {
+        assert_eq!(offers(Some(cause.clone())), None, "{cause:?}: the same would come of it");
+    }
+}
+
+/// The rules of `isEmptyTurn` of the released client: what the model only thought is no answer, and a call is something.
+#[test]
+fn a_turn_without_an_answer_says_so_and_leads_to_the_composer() {
+    let turn = |rows: Vec<TimelineRowView>, is_whole| {
+        let facts = TurnView { is_whole, ..TurnView::default() };
+        let rows = [asked("msg_1", "你好")].into_iter().chain(rows).collect();
+        ViewProps { turns: BTreeMap::from([(message("msg_1"), facts)]), ..chat(rows) }
+    };
+    let empty = "conversation/turn-msg_1:empty";
+    let props = turn(vec![thought("think", "想一想", false)], true);
+    let mut rt = runtime(&props);
+    assert!(element(&rt, empty).role == "status" && shows(&rt, "可能未通过内容安全审核"));
+    let write = format!("{empty}:write");
+    assert_eq!(label(&rt, &write), "修改后再试");
+    assert_eq!(does(&mut rt, &props, &write), Some(FeatureAction::Page(PageAction::Write)));
+    assert!(find(&rt, "conversation/turn-msg_1:foot").is_none(), "there is nothing to copy");
+    assert!(find(&runtime(&turn(Vec::new(), true)), empty).is_some());
+    let plan =
+        row("plan", TimelineItemView::ToolCard(card("todowrite", ToolSourceView::Builtin, None, ToolStatusView::Done)));
+    for (rows, is_whole) in [(Vec::new(), false), (vec![said("answer", "好")], true), (vec![plan], true)] {
+        assert!(find(&runtime(&turn(rows.clone(), is_whole)), empty).is_none(), "{rows:?}");
+    }
+    let going = ViewProps { execution: ExecutionView::Running, ..turn(Vec::new(), true) };
+    assert!(find(&runtime(&going), empty).is_none());
+    // The engine asked for an answer again and again.
+    let failed = TurnErrorView { cause: Some(FailureCause::AnswerEmpty), ..TurnErrorView::default() };
+    let rt = runtime(&turn(vec![row("error", TimelineItemView::TurnError(failed))], true));
+    assert!(find(&rt, empty).is_some() && shows(&rt, "模型没有返回内容") && !shows(&rt, "这轮回复没有完成"));
 }
 
 /// A press only carries a number, and other rows may stand there by the time it arrives.

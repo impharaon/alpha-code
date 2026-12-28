@@ -136,6 +136,12 @@ impl Draft {
         text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
     }
 
+    /// Whether it only says that the last turn is to go on, which the user pressed and did not write.
+    pub fn only_goes_on(&self) -> bool {
+        let mentions = composer::mentioned_in(&self.text, &self.mentions);
+        mentions.iter().any(|(_, mention)| mention.of == composer::Mentioned::GoesOn)
+    }
+
     /// The user picked `agent` for it, or none.
     pub(crate) fn works_as(&mut self, agent: Option<String>) {
         (self.agent, self.agent_of) = (agent, None);

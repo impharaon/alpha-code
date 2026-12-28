@@ -1161,7 +1161,11 @@ impl EngineState {
         chat.messages.push(idle);
         (chat.running, chat.idle) = (false, Some(NOW as u64 + self.minted as u64));
         self.asking.retain(|asked| asked["sessionID"] != session);
-        self.publish(&format!("session.execution.{outcome}"), &json!({ "sessionID": session }), session);
+        let mut ended = json!({ "sessionID": session });
+        if outcome == "interrupted" {
+            ended["reason"] = json!("user");
+        }
+        self.publish(&format!("session.execution.{outcome}"), &ended, session);
     }
 }
 

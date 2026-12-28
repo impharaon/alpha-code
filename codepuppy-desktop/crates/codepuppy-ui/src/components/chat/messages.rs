@@ -295,13 +295,23 @@ pub struct TurnNotice {
     pub words: ChoiceLabel,
     pub detail: Option<ChoiceLabel>,
     pub code: Option<String>,
+    /// What only somebody who builds something looks for, behind a line of its own.
+    pub behind: Option<String>,
     /// The ways on: the key of each, its words and what it sends.
     pub ways: Vec<(NodeKey, ChoiceLabel, UiIntent)>,
 }
 
 impl TurnNotice {
     pub fn new(key: impl Into<NodeKey>, end: TurnEnd, words: impl Into<ChoiceLabel>) -> TurnNotice {
-        TurnNotice { key: key.into(), end, words: words.into(), detail: None, code: None, ways: Vec::new() }
+        TurnNotice {
+            key: key.into(),
+            end,
+            words: words.into(),
+            detail: None,
+            code: None,
+            behind: None,
+            ways: Vec::new(),
+        }
     }
 
     with! {
@@ -309,6 +319,8 @@ impl TurnNotice {
         fn detail(words: impl Into<OptionalLabel>) => detail = words.into().0;
         /// The name programs have for it.
         fn code(code: impl Into<String>) => code = Some(code.into());
+        /// What programs say of it, which a press shows.
+        fn behind(words: impl Into<String>) => behind = Some(words.into());
     }
 
     /// Something that helps.
@@ -378,19 +390,35 @@ impl Part for TurnNotice {
                     let words = draw.say(words);
                     draw.words(words, TextSize::Small, Weight::Regular, palette.text_secondary).selectable(true).mt(2.0)
                 });
-                let code = self.code.as_ref().map(|code| {
+                let written = |code: &str| {
                     let style = draw.theme.typography.as_code(draw.style(TextSize::Micro, Weight::Regular));
-                    rune::text(code.clone())
-                        .font(style.lh(style.size * leading::NORMAL))
-                        .wrap()
-                        .selectable(true)
-                        .mt(4.0)
-                        .color(palette.text_muted.color())
+                    let code = rune::text(code.to_owned()).font(style.lh(style.size * leading::NORMAL)).wrap();
+                    code.selectable(true).mt(4.0).color(palette.text_muted.color())
+                };
+                let code = self.code.as_deref().map(written);
+                let behind = self.behind.as_deref().map(|words| {
+                    let key = format!("{}:behind", self.key);
+                    let is_open = draw.memory.is_unfolded(&key, false);
+                    let named = draw.word(Message::SettingsToolsDetails).to_owned();
+                    let line = row().key(&*key).role(Role::Button.aria()).label(named.clone()).focusable(true);
+                    let line = line.items_center().gap(4.0).radius(radius::XS).expanded(is_open);
+                    let line = line.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+                    let line = line.child(draw.line(named, TextSize::Micro, Weight::Regular, palette.text_muted));
+                    let line = line.child(arrow(is_open, 10.0, palette.text_muted)).press_on_return();
+                    let line = line.on_press(fold(draw, &key, !is_open));
+                    col().mt(6.0).child(row().child(line)).children(is_open.then(|| written(words)))
                 });
                 let ways = (!self.ways.is_empty()).then(|| {
                     row().flex_wrap().items_center().gap(12.0).mt(6.0).children(self.links(draw, TextSize::Small))
                 });
-                let inside = col().shrink().min_w(0.0).child(words).children(detail).children(code).children(ways);
+                let inside = col()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(words)
+                    .children(detail)
+                    .children(code)
+                    .children(ways)
+                    .children(behind);
                 let card = notice.max_w(ANSWER).items_start().gap(10.0).px(15.0).py(12.0).radius(radius::LG);
                 let card = card.fill(palette.danger.surface.color()).border(1.0, palette.danger.foreground.color());
                 card.child(sign(&WRONG, 13.0, palette.danger.foreground).mt(3.0)).child(inside)

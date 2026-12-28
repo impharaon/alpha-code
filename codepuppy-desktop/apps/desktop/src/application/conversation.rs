@@ -1506,6 +1506,13 @@ impl DesktopHost {
             }
             ConversationAction::Send => ModelsAction::Send,
             ConversationAction::SendWith(delivery) => ModelsAction::SendWith(delivery),
+            ConversationAction::GoOn => {
+                let mut core = self.core.borrow_mut();
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
+                let directory = core.chat_folder(window).cloned().ok_or(HostError::NoChatSession)?;
+                core.kernel.redraw();
+                return core.continue_turn(key, directory);
+            }
             ConversationAction::ReconcileNow => ModelsAction::Reconcile,
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();

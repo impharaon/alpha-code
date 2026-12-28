@@ -40,7 +40,7 @@ use crate::connection::history::{
 };
 use crate::connection::left_work::next_of_user;
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
-use crate::session_shapes::{delivery_name, text};
+use crate::session_shapes::{GOES_ON, delivery_name, text};
 
 mod automation;
 
@@ -371,6 +371,7 @@ impl EngineConnectionHandle {
         let mut texts: Vec<&str> = Some(said).filter(|text| !text.is_empty()).into_iter().collect();
         let mut files = Vec::new();
         let mut agents = Vec::new();
+        let mut goes_on = false;
         for part in &submission.parts {
             match part {
                 PromptPartSnapshotV1::Text { text } => texts.push(text),
@@ -401,9 +402,14 @@ impl EngineConnectionHandle {
                 }
                 // By what it is it goes out.
                 PromptPartSnapshotV1::Call { .. } => {}
+                PromptPartSnapshotV1::GoesOn => goes_on = true,
             }
         }
         let mut body = json!({ "text": texts.join("\n"), "delivery": delivery_name(submission.delivery) });
+        if goes_on {
+            // The engine keeps it with the message, and the model does not see it.
+            body["metadata"] = json!({ GOES_ON: true });
+        }
         match call {
             Some(SlashCall { kind: CallKind::Command, name, .. }) => body["name"] = json!(name),
             Some(SlashCall { kind: CallKind::Skill, name, .. }) => body["skills"] = json!([{ "id": name }]),

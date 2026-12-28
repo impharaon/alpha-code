@@ -45,6 +45,48 @@ pub fn error(text: &str) -> Excerpt<str> {
     excerpt(text, ERROR_CHARS, usize::MAX)
 }
 
+/// What was said of a turn that failed. A service may repeat the key it refused, and where on this computer something is
+/// does not help the user here.
+pub fn said_of_failure(text: &str) -> String {
+    let (read, _) = readable(text);
+    let text = scrub_secrets(&plain(read));
+    let shown = text.char_indices().nth(ERROR_CHARS).map_or(&*text, |(end, _)| &text[..end]);
+    let ends = |letter: char| letter.is_whitespace() || "\"'`()[]<>=,;".contains(letter);
+    let words = shown.split_inclusive(ends).map(|word| match word.trim_end_matches(ends) {
+        place if is_place_here(place) => format!("{REDACTED}{}", &word[place.len()..]),
+        _ => word.to_owned(),
+    });
+    words.collect()
+}
+
+/// Whether `word` names a place of this computer by its whole path.
+fn is_place_here(word: &str) -> bool {
+    const ROOTS: [&str; 14] = [
+        "users",
+        "home",
+        "private",
+        "var",
+        "tmp",
+        "volumes",
+        "opt",
+        "library",
+        "applications",
+        "system",
+        "root",
+        "mnt",
+        "etc",
+        "usr",
+    ];
+    let path = match word.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] => return drive.is_ascii_alphabetic(),
+        [b'~', b'/' | b'\\', ..] => return true,
+        [b'/' | b'\\', ..] => &word[1..],
+        _ => return word.starts_with("file://"),
+    };
+    let first = path.split(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    ROOTS.contains(&&*first)
+}
+
 /// What was changed in a file: `patches` is how the tool wrote it down, `rows` takes that apart. A change that is too
 /// long for a step is not taken apart at all.
 pub fn changed(patches: &[&str], (added, removed): (u32, u32), rows: impl FnOnce() -> Vec<ChangedRow>) -> StepResult {

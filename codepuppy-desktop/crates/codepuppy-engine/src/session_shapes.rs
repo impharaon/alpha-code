@@ -19,17 +19,16 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
-    ReasoningPart, Span, TextPart, TokenCount, TurnErrorPart,
+    ReasoningPart, Span, StoppedPart, TextPart, TokenCount,
 };
-use codepuppy_session::tool_display::{
-    CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel, scrub_secrets,
-};
+use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
 use codepuppy_session::tool_result;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::attached;
 
+pub(crate) mod failure;
 mod results;
 mod writes;
 pub(crate) use writes::writes_of;
@@ -141,15 +140,18 @@ pub(crate) fn reasoning_payload(text: &str, time: Span) -> PartPayload {
     PartPayload::Reasoning(ReasoningPart { summary: text.to_owned(), time })
 }
 
-/// The error of a turn or step, unless it only says that the user stopped it.
+/// What the metadata of a message says that the user did not write but pressed that the last turn is to go on, as the
+/// released client marks it (`CONTINUE_METADATA_KEY`).
+pub(crate) const GOES_ON: &str = "codepuppyContinue";
+
+/// The error of a turn or step, which may only say that it was stopped.
 pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
     let error = error?;
     let kind = text(error, "type").unwrap_or_default().to_ascii_lowercase();
     if kind.contains("abort") || kind.contains("interrupt") {
-        return None;
+        return Some(PartPayload::Stopped(StoppedPart { by_user: false }));
     }
-    // A service may repeat the key it refused.
-    Some(PartPayload::TurnError(TurnErrorPart { message: scrub_secrets(text(error, "message").unwrap_or_default()) }))
+    Some(PartPayload::TurnError(failure::of_turn(error)))
 }
 
 pub(crate) fn error_part_id(message: &str) -> String {
@@ -306,7 +308,7 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let ToolReport { name, display, input, metadata, content, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
-    let error = error.and_then(|error| text(error, "message")).map(tool_result::error);
+    let words = error.and_then(|error| text(error, "message"));
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
     });
@@ -314,7 +316,10 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let is_subagent = is_engines && namespace.is_empty() && matches!(tool, "subagent" | "task");
     // Whether the cloud vouches for its tool the host looks at before anybody sees this.
     let is_clouds = namespace == "codepuppy-cloud" && origin == ToolOrigin::Plugin;
-    let gave = content.filter(|_| (is_engines || is_clouds) && status == ToolCallStatus::Completed);
+    let is_ours = is_engines || is_clouds;
+    let cause = words.and_then(|words| failure::of_call(words, metadata, input, is_ours));
+    let error = words.map(tool_result::error);
+    let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let subagent = is_subagent
         .then(|| {
@@ -332,7 +337,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error, result, subagent },
+        facts: CallFacts { time, purpose: purpose(input), error, cause: cause.map(Box::new), result, subagent },
     }))
 }
 
@@ -452,8 +457,14 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
     let first_text = |body: &str| part(format!("{id}:text:0"), text_payload(body));
     let projected = match kind {
         "user" => {
-            let mut parts: Vec<_> =
-                text(message, "text").filter(|body| !body.is_empty()).and_then(first_text).into_iter().collect();
+            let goes_on =
+                message.get("metadata").and_then(|metadata| metadata.get(GOES_ON)) == Some(&Value::Bool(true));
+            let mut parts: Vec<_> = match text(message, "text").filter(|body| !body.is_empty()) {
+                _ if goes_on => part(format!("{id}:text:0"), PartPayload::GoesOn),
+                body => body.and_then(first_text),
+            }
+            .into_iter()
+            .collect();
             parts.extend(file_parts(id, message));
             vec![entry(id.to_owned(), MessageRole::User, sent, parts)]
         }
@@ -493,7 +504,9 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
             vec![entry(id.to_owned(), MessageRole::Assistant, MessageFacts::default(), parts)]
         }
         "idle" => {
-            let Some(error) = error_payload(message.get("error")) else { return Vec::new() };
+            let is_stopped = text(message, "outcome") == Some("interrupted");
+            let stopped = is_stopped.then_some(PartPayload::Stopped(StoppedPart { by_user: false }));
+            let Some(error) = error_payload(message.get("error")).or(stopped) else { return Vec::new() };
             let parts = part(error_part_id(id), error).into_iter().collect();
             // The turn was over when this was written.
             let facts = MessageFacts { time: Span { ended: time.began, ..time }, ..MessageFacts::default() };

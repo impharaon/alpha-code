@@ -12,7 +12,7 @@ use rune::{ColorSpan, El, GrowthSpec, TextStyle, col, el, row};
 use super::super::UiIntent;
 use super::super::badge::{BadgeLook, drawn_badge};
 use super::super::changes::counts;
-use super::super::draw::{Draw, around, rest};
+use super::super::draw::{Draw, rest};
 use super::super::layout::{TextSize, Weight};
 use super::messages::way;
 use super::steps::{StepIcon, fold};
@@ -46,7 +46,7 @@ impl Rest {
         let more = self.has_more.then(|| {
             let words = draw.word(Message::StepShowMore).to_owned();
             let press = fold(draw, &self.whole, true);
-            around(&self.whole, way(draw, &self.whole, words, TextSize::Caption, press))
+            way(draw, &self.whole, words, TextSize::Caption, press)
         });
         Some(row().items_center().gap(8.0).pt(6.0).child(note).children(more))
     }
@@ -225,13 +225,13 @@ pub(super) fn found_pages(
         let host = draw.line(page.host.clone(), TextSize::Micro, Weight::Regular, palette.text_muted);
         let said = format!("{} {}", page.title.as_ref().unwrap_or(&page.address), page.host);
         let key = format!("{place}:page-{index}");
-        let link = row().key(key.clone()).role("link").label(said).focusable(true);
+        let link = row().key(key).role("link").label(said).focusable(true);
         let link = link.w_full().items_center().gap(9.0).px(8.0).py(6.0).radius(radius::MD);
         let link = link.focus_ring(focus::WIDTH, 0.0, palette.focus_ring.color());
         let link = link.hover_fill(palette.overlay_hover.color()).child(sign).child(title.shrink());
         let link = link.child(rest(0.0)).child(host.shrink_by(0.0));
         let press = draw.press(UiIntent::Choose { listbox: list, index: from + index });
-        around(&key, link.press_on_return().on_press(press))
+        link.press_on_return().on_press(press)
     });
     col().w_full().padding(7.0).gap(2.0).children(rows.into_iter().flatten())
 }

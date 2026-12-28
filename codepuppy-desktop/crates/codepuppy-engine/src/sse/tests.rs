@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, StepResult};
+use codepuppy_contracts::session::{ChangedRow, FailureCause, FileFate, FoundLine, KeptIn, NetLayer, StepResult};
 use codepuppy_session::timeline::{
     HistorySnapshot, MessageRole, PartContent, PartPayload, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
 };
@@ -337,6 +337,124 @@ fn a_failed_answer_does_not_repeat_a_key() {
     assert!(!error.message.contains("Secret1234"), "{}", error.message);
 }
 
+/// The bodies of the platform are those of `packages/ui-mac/test-component/session-timeline.cases.ts`, made by its own
+/// code (alpha-platform@8a17df3, `worker.ts`); the lines of the proxy are those `proxy.rs` writes; the rest is what
+/// `to-session-error.ts` makes of the answer of a service.
+#[test]
+fn a_failed_answer_says_what_is_wrong_by_the_rules_of_the_released_client() {
+    let cause = |error: Value| {
+        let Some(codepuppy_session::timeline::PartPayload::TurnError(told)) =
+            crate::session_shapes::error_payload(Some(&error))
+        else {
+            panic!("{error}")
+        };
+        (told.cause, told.code, told.message)
+    };
+    let quota = |message: &str, body: &str| json!({ "type": "provider.quota", "message": message, "status": 402, "response": { "body": body } });
+    let reason = "预授权拒绝: 本周会员额度已用完 [failure_code=account_allowance_exhausted]";
+    let plan = |windows: Value, code: Value| {
+        let allowance = json!({ "windows": windows, "reset_at": "2026-12-03T13:30:00.000Z", "balance_fen": 0 });
+        let mut error = json!({ "error": { "message": "Payment Required", "allowance": allowance } });
+        if !code.is_null() {
+            error["error"]["code"] = code;
+        }
+        error.to_string()
+    };
+    let used_up = |is_weekly| {
+        let returns = Some(UtcTimestamp::from_epoch_millis(1_796_304_600_000));
+        Some(FailureCause::Plan { is_weekly, returns })
+    };
+    let registered = json!("account_allowance_exhausted");
+    assert_eq!(cause(quota("Payment Required", &plan(json!(["7d"]), registered.clone()))).0, used_up(true));
+    assert_eq!(cause(quota("Payment Required", &plan(json!(["7d"]), Value::Null))).0, used_up(true), "by what it says");
+    assert_eq!(cause(quota(&plan(json!(["5h", "7d"]), registered), "")).0, used_up(false), "whole in the message");
+    assert_eq!(cause(quota(reason, "")).0, Some(FailureCause::Plan { is_weekly: false, returns: None }));
+    let stopped = r#"{"type":"error","error":{"type":"insufficient_quota","message":"预授权拒绝: 会员额度已用尽:本期额度窗口的额度已消费完。 [failure_code=route_usage_stopped]"}}"#;
+    assert_eq!(cause(quota("Payment Required", stopped)).0, Some(FailureCause::RouteStopped));
+    let wallet = r#"{"error":{"message":"预授权拒绝: 会员额度已用尽:本期额度窗口的额度已消费完。 [failure_code=account_wallet_insufficient]","code":"account_wallet_insufficient"}}"#;
+    let money = Some(FailureCause::Money);
+    assert_eq!(
+        cause(quota("Payment Required", wallet)),
+        (money, String::from("provider.quota 402"), String::from("Payment Required"))
+    );
+
+    let plain = |kind: &str, message: &str| json!({ "type": kind, "message": message });
+    let net = |layer, host: Option<&str>| Some(FailureCause::Net { layer, host: host.map(str::to_owned) });
+    let kept_in = |site: &str, why| Some(FailureCause::KeptIn { site: site.to_owned(), why });
+    let proxy =
+        |why: &str| format!("Forbidden: alpha egress policy: example.com:443 denied (reason=unregistered) — {why}\n");
+    let cases = [
+        (plain("provider.auth", "no key"), Some(FailureCause::SignIn)),
+        (json!({ "type": "provider.unknown", "message": "Forbidden", "status": 403 }), Some(FailureCause::SignIn)),
+        (plain("provider.rate-limit", "slow down"), Some(FailureCause::TooOften)),
+        (plain("output-limit", "Model stopped"), Some(FailureCause::AnswerFull)),
+        (
+            plain("provider.invalid-request", "prompt is too long: 210000 tokens > 200000 maximum"),
+            Some(FailureCause::ChatFull),
+        ),
+        (plain("provider.invalid-request", "temperature must be at most 2"), None),
+        (
+            plain("provider.transport", "[codepuppy:tls-cert|api.example.com] self signed"),
+            net(NetLayer::TlsCertificate, Some("api.example.com")),
+        ),
+        (plain("provider.transport", "[codepuppy:dns] ENOTFOUND"), net(NetLayer::Dns, None)),
+        (plain("provider.transport", "socket hang up"), Some(FailureCause::BrokeOff)),
+        (
+            plain("provider.unknown", &proxy("the user denied this connection — do not retry")),
+            kept_in("example.com:443", Some(KeptIn::ByTheUser)),
+        ),
+        (
+            plain("provider.unknown", &proxy("blocked by this app's local egress policy")),
+            kept_in("example.com:443", None),
+        ),
+        (
+            plain(
+                "provider.unknown",
+                "alpha egress policy: a.dev:443 denied (reason=dial-failed) — it could not be reached",
+            ),
+            None,
+        ),
+        (plain("empty-response", "Response remained empty after two continuations"), Some(FailureCause::AnswerEmpty)),
+        (plain("provider.internal", "overloaded"), None),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(cause(error.clone()).0, expected, "{error}");
+    }
+    assert_eq!(
+        cause(plain("provider.transport", "[codepuppy:dns] ENOTFOUND")).2,
+        "ENOTFOUND",
+        "its code is said by us"
+    );
+}
+
+/// A call says it by what the policy wrote into its metadata (`attachNetFailure`), and one nobody allowed by the words of
+/// `packages/core/src/permission.ts`; of a stranger only the latter counts.
+#[test]
+fn a_call_that_failed_says_at_what_of_the_connection_and_that_nobody_allowed_it() {
+    let cause = |name: &str, metadata: Value, message: &str| {
+        let mut metadata = metadata;
+        for (key, value) in display(if name == "webfetch" { "builtin" } else { "mcp" }, name).as_object().unwrap() {
+            metadata[key] = value.clone();
+        }
+        let stored = json!({ "id": "msg_b", "type": "assistant", "content": [{ "type": "tool", "id": "c1", "name": name,
+            "state": { "status": "error", "input": { "url": "https://ann@docs.example.com:8443/a?b" },
+                "metadata": metadata, "error": { "type": "tool.execution", "message": message } } }] });
+        let history = project_message(&stored, None, &ToolDisplays::default());
+        let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
+        call.facts.cause.as_deref().cloned()
+    };
+    let net = || json!({ "codepuppyNetFailure": { "layer": "tls-silent", "code": "UND_ERR_CONNECT_TIMEOUT" } });
+    let silent = FailureCause::Net { layer: NetLayer::TlsSilent, host: Some(String::from("docs.example.com")) };
+    assert_eq!(cause("webfetch", net(), "fetch failed"), Some(silent));
+    assert_eq!(cause("webfetch", json!({}), "404"), None);
+    assert_eq!(cause("find", net(), "fetch failed"), None);
+    let waited = "审批请求等待 300 秒无人应答,已按 fail-closed 结束:本次操作**没有**被放行。";
+    for name in ["webfetch", "find"] {
+        assert_eq!(cause(name, json!({}), waited), Some(FailureCause::NotAnswered));
+    }
+    assert_eq!(cause("find", json!({}), &format!("remote said: {waited}")), None);
+}
+
 /// Applies what the projector says to a real timeline.
 fn timeline_of(projector: &mut EventProjector, events: &[Value]) -> SessionTimeline {
     let mut timeline = SessionTimeline::new(SessionId::new(SESSION).unwrap());
@@ -428,8 +546,8 @@ fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
     let refused = json!({ "type": "provider.auth", "message": "no key" });
     for (events, wanted) in [
         (vec![at(4_000, step("session.step.ended", "msg_b", json!({ "finish": "stop" })))], (Some(4_000), 0)),
-        // It is no error that the user stopped it.
-        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 0)),
+        // It says that it was stopped.
+        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 1)),
         (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": refused })))], (Some(4_000), 1)),
         (vec![at(4_000, begins("msg_c"))], (Some(4_000), 0)),
         (vec![over("session.execution.succeeded", json!({}))], (Some(4_000), 0)),
@@ -447,6 +565,76 @@ fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
     ] {
         assert_eq!(ended_at(events.clone()), wanted, "{events:?}");
     }
+}
+
+/// The engine says on the answer that it was stopped, and with the end of the turn by whom; what it stores is only the
+/// former. One that was stopped before anything was answered has a message of its own for that.
+#[test]
+fn a_turn_that_was_stopped_says_so_live_and_from_the_history() {
+    let stopped = |timeline: &SessionTimeline| -> Vec<(String, bool)> {
+        let parts =
+            timeline.messages().iter().flat_map(|message| message.parts.iter().map(move |part| (message, part)));
+        let stopped = parts.filter_map(|(message, part)| match part.content {
+            PartContent::Stopped(stopped) => Some((message.id.to_string(), stopped.by_user)),
+            _ => None,
+        });
+        stopped.collect()
+    };
+    let error = json!({ "type": "aborted", "message": "Step interrupted" });
+    let begins = json!({ "assistantMessageID": "msg_b", "agent": "build", "started": 1_000 });
+    let fails = json!({ "assistantMessageID": "msg_b", "error": error });
+    let user =
+        json!({ "inboxID": "msg_a", "item": { "type": "user", "delivery": "queue", "payload": { "text": "?" } } });
+    let asks = [
+        event("evt_1", "session.inbox.enqueued", user),
+        event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+        event("evt_3", "session.execution.started", json!({})),
+    ];
+    let answers = [event("evt_4", "session.step.started", begins), event("evt_5", "session.step.failed", fails)];
+    let over = |reason: &str| event("evt_6", "session.execution.interrupted", json!({ "reason": reason }));
+    let live = |events: Vec<Value>| stopped(&timeline_of(&mut projector(), &events));
+    let answered = |reason| asks.iter().chain(&answers).cloned().chain([over(reason)]).collect::<Vec<_>>();
+    assert_eq!(live(answered("user")), [(String::from("msg_b"), true)]);
+    assert_eq!(live(answered("superseded")), [(String::from("msg_b"), false)]);
+    assert_eq!(live(answered("shutdown")), [(String::from("msg_b"), false)], "and its engine is gone");
+    let unanswered = asks.iter().cloned().chain([over("user")]).collect::<Vec<_>>();
+    assert_eq!(live(unanswered), [(String::from("msg_6"), true)]);
+
+    let asked = json!({ "id": "msg_a", "type": "user", "text": "?" });
+    let half = json!({ "id": "msg_b", "type": "assistant", "content": [], "error": error });
+    let idle = json!({ "id": "msg_6", "type": "idle", "outcome": "interrupted" });
+    let stored = |messages: &[Value]| {
+        let (messages, _) = project_history(messages, &ToolDisplays::default());
+        let parts = messages.into_iter().flat_map(|message| {
+            let id = message.id.to_string();
+            message.parts.into_iter().map(move |part| (id.clone(), part.payload))
+        });
+        let is_stopped = |(_, payload): &(String, PartPayload)| matches!(payload, PartPayload::Stopped(_));
+        parts.filter(is_stopped).map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(stored(&[asked.clone(), half, idle.clone()]), ["msg_b"]);
+    assert_eq!(stored(&[asked, idle]), ["msg_6"]);
+}
+
+/// The released client marks it with the same word, so its chats show nothing the user did not say either.
+#[test]
+fn that_a_turn_goes_on_is_nothing_the_user_said() {
+    let payload = json!({ "text": "继续", "metadata": { "codepuppyContinue": true } });
+    let user = json!({ "inboxID": "msg_a", "item": { "type": "user", "delivery": "queue", "payload": payload } });
+    let events = [
+        event("evt_1", "session.inbox.enqueued", user),
+        event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+    ];
+    let live = timeline_of(&mut projector(), &events);
+    let part = &live.messages()[0].parts[0];
+    assert_eq!(
+        (live.messages()[0].role, part.id.as_str(), &part.content),
+        (MessageRole::User, "msg_a:text:0", &PartContent::GoesOn)
+    );
+    let mut stored = payload;
+    (stored["id"], stored["type"]) = (json!("msg_a"), json!("user"));
+    let history = project_message(&stored, None, &ToolDisplays::default());
+    assert_eq!(history[0].parts[0].payload, PartPayload::GoesOn);
 }
 
 #[test]
@@ -661,8 +849,8 @@ fn what_a_turn_is_at_follows_what_the_engine_does() {
         json!({ "inboxID": "msg_s", "item": { "type": "synthetic", "delivery": "queue", "payload": { "text": "?" } } });
     let call = |id: &str| json!({ "assistantMessageID": "msg_b", "id": id, "name": "shell", "input": {} });
     let step = || json!({ "assistantMessageID": "msg_b", "ordinal": 0, "delta": "a", "started": 1 });
-    let retry = json!({ "assistantMessageID": "msg_b", "attempt": 2, "at": 1, "error": { "type": "x", "message": "overloaded" } });
-    let retries = || TurnPhase::Retries { attempt: 2, message: Some(String::from("overloaded")) };
+    let retry = json!({ "assistantMessageID": "msg_b", "attempt": 2, "at": 1, "error": { "type": "provider.rate-limit", "message": "overloaded" } });
+    let retries = || TurnPhase::Retries { attempt: 2, cause: Some(FailureCause::TooOften) };
     let turn = [
         ("inbox.enqueued", own, None),
         ("inbox.enqueued", user("msg_1"), Some((TurnPhase::Admitted, 2))),

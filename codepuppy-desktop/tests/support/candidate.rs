@@ -232,6 +232,8 @@ struct Serving {
     platform: Arc<Mutex<PlatformState>>,
     /// What servers at the far end of a tunnel have, by their name and the path.
     stock: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
+    /// The keys nobody takes any more, each with what its service says then.
+    refused: Mutex<HashMap<String, (u16, Value)>>,
     accepted: AtomicU64,
     requests: AtomicU64,
     tunnels: AtomicU64,
@@ -337,6 +339,11 @@ impl Serving {
             // As alpha-platform `packages/gateway/src/lib/api-error.ts` has it.
             return Reply::Json(401, json!({ "error": { "message": "unauthorized", "code": "unauthorized" } }));
         }
+        let refused = call.bearer.as_ref().and_then(|bearer| self.refused.lock().unwrap().get(bearer).cloned());
+        if let Some((status, why)) = refused {
+            self.calls.lock().unwrap().push(call);
+            return Reply::Json(status, why);
+        }
         let answer = if call.names_the_session() {
             let title = says(&self.title.lock().unwrap());
             Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
@@ -438,6 +445,7 @@ impl Gateway {
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
             stock: Mutex::default(),
+            refused: Mutex::default(),
             accepted: AtomicU64::default(),
             requests: AtomicU64::default(),
             tunnels: AtomicU64::default(),
@@ -490,6 +498,12 @@ impl Gateway {
     pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
         let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
         serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
+    }
+
+    /// Whoever asks with `key` from now on is turned away with `status`, and told `why`.
+    pub fn refuses(&self, key: &str, status: u16, why: Value) {
+        let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
+        serving.refused.lock().unwrap().insert(key.to_owned(), (status, why));
     }
 
     /// The model answers with `chunks` as they are.

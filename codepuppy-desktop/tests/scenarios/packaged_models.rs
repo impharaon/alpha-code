@@ -1,5 +1,6 @@
 //! The three ways to a model of the packaged application: over the platform, with a key of the user for a provider it
-//! knows, and to an endpoint of the user's own. What a service reports of an answer is what the page shows of it (AC-03).
+//! knows, and to an endpoint of the user's own. What a service reports of an answer is what the page shows of it, and a
+//! key that is gone or not taken any more costs nothing on the platform (AC-03).
 //! `scripts/native-package/verify-scenes.ts --only models` runs this on a candidate.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -29,11 +30,12 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 
 use candidate::*;
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{Surface, WindowShell};
 use codepuppy_ui::host::Runtime;
 use entrypoints::*;
-use feature_conversation::{INFO_BUTTON, INFO_FIGURES, SEND, STOP};
+use feature_conversation::{COMPOSER, INFO_BUTTON, INFO_FIGURES, SEND, STOP};
 use packaged::*;
 use serde_json::{Value, json};
 use support::*;
@@ -44,6 +46,9 @@ const TRUSTING: &str = "CODEPUPPY_SCENE_TRUSTS";
 const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-own-0001");
 const LAB: (&str, &str) = ("lab.example.test", "sk-lab-0001");
 const LAB_MODEL: &str = "lab-large";
+
+/// What the user is told of a model whose key is not there.
+const KEY_MISSING: &str = "Its key is missing and it is paused. Enter it in Models and providers.";
 
 /// Plays `scene` on a computer with the user's two services, in a program of its own: an engine passes on which
 /// certificates its application was told to trust as it started.
@@ -199,6 +204,20 @@ fn types_the_key(run: &mut Run, key: &str) {
     go(&mut run.rt, Surface::Conversation);
 }
 
+/// The user types `key` for the endpoint of their own, which is there already.
+fn types_the_key_of_the_endpoint(run: &mut Run, key: &str) {
+    opens_the_models(run);
+    let list = "models/custom-enabled";
+    run.wait("the endpoint", |rt| offers(rt, list, "Lab").is_some());
+    let row = offers(&run.rt, list, "Lab").unwrap();
+    press(&mut run.rt, &format!("{row}:edit"));
+    fill(&mut run.rt, "models/custom-key", key);
+    press(&mut run.rt, "models/custom-save");
+    run.wait("the key", |rt| element(rt, "models/custom-save").is_none());
+    press(&mut run.rt, "models/picker");
+    go(&mut run.rt, Surface::Conversation);
+}
+
 /// The user brings both: the key for the provider and the endpoint with its key.
 fn brings_both(run: &mut Run) {
     types_the_key(run, DEEPSEEK.1);
@@ -308,6 +327,147 @@ fn what_a_service_counted_is_what_the_page_shows_whoever_is_asked() {
         run.opens_the_last_chat();
         shows_what_was_reported(&mut run, &expected);
         assert_eq!(gateway.calls(), asked);
+        run.quits();
+    });
+}
+
+// ── a key that is gone ──────────────────────────────────────────────────────────────────────
+
+/// The requests to a model that went to the platform.
+fn paid(bench: &Bench) -> usize {
+    let calls = bench.machine.gateway.all_calls();
+    calls.iter().filter(|call| ![DEEPSEEK.0, LAB.0].contains(&call.host.as_str())).count()
+}
+
+/// Asks `question` and has it answered with `answer`.
+fn is_answered(run: &mut Run, question: &str, answer: &str) {
+    run.bench.machine.gateway.says_next(answer);
+    run.types(question, SEND);
+    ends_with(run, answer);
+}
+
+fn ends_with(run: &mut Run, answer: &str) {
+    let chat = Rc::clone(&run.chat);
+    run.wait(answer, |rt| shows(rt, answer) && chat.is_idle());
+}
+
+/// Sends `text`, of which the user reads why it is not sent. It is still in the composer, and no model was asked.
+fn is_kept(run: &mut Run, text: &str) {
+    let gateway = &run.bench.machine.gateway;
+    let before = gateway.calls();
+    let asked = || gateway.all_calls().split_off(before).into_iter().map(|call| call.host).collect::<Vec<_>>();
+    run.types(text, SEND);
+    run.wait("why it is not sent", |rt| label_of(rt, WINDOW_ERROR_KEY).is_some() || !asked().is_empty());
+    assert_eq!((label_of(&run.rt, WINDOW_ERROR_KEY).as_deref(), asked()), (Some(KEY_MISSING), Vec::new()));
+    assert_eq!((value(&run.rt, COMPOSER).as_str(), shows(&run.rt, text)), (text, false));
+}
+
+/// Sends what [`is_kept`] left in the composer. It is the only thing that was asked since: `last` is where and with
+/// which key.
+fn goes_out(run: &mut Run, text: &str, last: (&str, &str)) {
+    let gateway = &run.bench.machine.gateway;
+    let asked = gateway.calls();
+    let answer = format!("answer to {text}");
+    gateway.says_next(&answer);
+    press(&mut run.rt, SEND);
+    ends_with(run, &answer);
+    let calls = gateway.all_calls().split_off(asked);
+    let whose = |call: &ModelCall| (call.host.clone(), call.bearer.clone(), call.texts("user").pop());
+    let expected = (last.0.to_owned(), Some(last.1.to_owned()), Some(text.to_owned()));
+    assert_eq!(calls.iter().map(whose).collect::<Vec<_>>(), [expected]);
+}
+
+/// The user takes their key back on the page, and the other one cannot be read after the next start, for the keychain was
+/// replaced say. The chat stays with its model and says that the key is missing. What was typed stays, goes out with
+/// the next key, and the platform, which costs money, is never asked instead.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_message_for_a_key_that_is_gone_is_kept_and_never_goes_to_the_platform() {
+    among_services("a_message_for_a_key_that_is_gone_is_kept_and_never_goes_to_the_platform", |bench| {
+        let mut run = Run::start(bench);
+        brings_both(&mut run);
+        picks_model(&mut run, "byok", "deepseek-flash");
+        is_answered(&mut run, "with my key", "from the provider");
+        opens_the_models(&mut run);
+        let row = offers(&run.rt, "models/byok-configured", "deepseek").unwrap();
+        press(&mut run.rt, &format!("{row}:remove"));
+        run.wait("that it is gone", |rt| offers(rt, "models/byok-missing", "deepseek").is_some());
+        press(&mut run.rt, "models/picker");
+        go(&mut run.rt, Surface::Conversation);
+        is_kept(&mut run, "without a key");
+        types_the_key(&mut run, "sk-own-0002");
+        goes_out(&mut run, "without a key", (DEEPSEEK.0, "sk-own-0002"));
+
+        picks_model(&mut run, "custom", LAB_MODEL);
+        is_answered(&mut run, "on my own endpoint", "from the endpoint");
+        run.quits();
+        let keys = bench.machine.world.root.compose().layout.path(LayoutKey::ByokKeys).to_path_buf();
+        assert!(keys.exists());
+        std::fs::write(&keys, b"sealed by another keychain").unwrap();
+
+        let mut run = Run::again(bench);
+        run.opens_the_last_chat();
+        is_kept(&mut run, "after the move");
+        std::fs::remove_file(&keys).unwrap();
+        types_the_key_of_the_endpoint(&mut run, "sk-lab-0002");
+        goes_out(&mut run, "after the move", (LAB.0, "sk-lab-0002"));
+        assert_eq!(paid(bench), 0);
+        run.quits();
+    });
+}
+
+/// The service of the user takes their key no more. The user reads what it says, their message stays in the chat, and
+/// nobody else is asked: with the next key the chat goes on where it was.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_key_that_is_refused_is_told_and_never_goes_to_the_platform() {
+    among_services("a_key_that_is_refused_is_told_and_never_goes_to_the_platform", |bench| {
+        let gateway = &bench.machine.gateway;
+        // As DeepSeek said it (packages/ui-mac/src/renderer/codepuppy-ui/problems-entry.test.ts, a recorded turn) and
+        // OpenAI (packages/ai/test/fixtures/recordings/examples/errors/reasons.json).
+        let deepseek = json!({ "error": {
+            "message": "Authentication Fails, Your api key: ****0001 is invalid",
+            "type": "authentication_error", "param": null, "code": "invalid_request_error",
+        } });
+        let openai = json!({ "error": {
+            "message": "Incorrect API key provided: sk-invalid. You can find your API key at \
+                        https://platform.openai.com/account/api-keys.",
+            "type": "invalid_request_error", "code": "invalid_api_key", "param": null,
+        } });
+        gateway.refuses(DEEPSEEK.1, 401, deepseek);
+        gateway.refuses(LAB.1, 401, openai);
+        let mut run = Run::start(bench);
+        brings_both(&mut run);
+        for (kind, model, (host, key), why) in [
+            ("byok", "deepseek-flash", DEEPSEEK, "Authentication Fails"),
+            ("custom", LAB_MODEL, LAB, "Incorrect API key provided"),
+        ] {
+            picks_model(&mut run, kind, model);
+            let (before, question) = (gateway.calls(), format!("ask {kind}"));
+            run.types(&question, SEND);
+            let chat = Rc::clone(&run.chat);
+            let says = |rt: &Runtime<WindowShell>| {
+                rt.elements().into_iter().any(|info| info.text.is_some_and(|text| text.contains(why)))
+            };
+            run.wait("what the service says", |rt| says(rt) && node(rt, STOP).is_none() && chat.is_idle());
+            assert!(shows(&run.rt, &question), "the message is still there");
+            let asked = gateway.all_calls().split_off(before);
+            assert!(!asked.is_empty());
+            for call in &asked {
+                assert_eq!((call.host.as_str(), call.bearer.as_deref()), (host, Some(key)));
+            }
+
+            let next = format!("{key}-next");
+            match kind {
+                "byok" => types_the_key(&mut run, &next),
+                _ => types_the_key_of_the_endpoint(&mut run, &next),
+            }
+            is_answered(&mut run, &format!("once more {kind}"), &format!("now {kind}"));
+            let last = gateway.turns().pop().unwrap();
+            assert_eq!((last.host.as_str(), last.bearer.as_deref()), (host, Some(next.as_str())));
+            assert!(last.texts("user").contains(&question), "{:?}", last.texts("user"));
+        }
+        assert_eq!(paid(bench), 0);
         run.quits();
     });
 }

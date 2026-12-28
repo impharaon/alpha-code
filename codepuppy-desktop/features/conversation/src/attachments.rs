@@ -113,6 +113,11 @@ impl ViewProps {
         self.attachments.iter().chain(self.sending.iter().flat_map(|sending| &sending.attachments)).chain(arrived)
     }
 
+    /// Whether a file of a message waits for its reader, or was not read.
+    pub fn has_unread_files(&self) -> bool {
+        self.files().filter_map(|file| file.note.as_ref()).any(|note| note.tone != Some(Tone::Success))
+    }
+
     pub fn files_mut(&mut self) -> impl Iterator<Item = &mut AttachmentChipView> {
         let arrived = self.timeline.iter_mut().filter_map(|row| match &mut row.item {
             TimelineItemView::Attachment(file) => Some(file),

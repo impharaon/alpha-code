@@ -17,6 +17,7 @@ pub mod on_its_way;
 pub mod outgoing;
 pub mod projects;
 pub mod prompt;
+pub mod readers;
 pub mod record;
 pub mod recovery;
 pub mod service;
@@ -59,6 +60,7 @@ pub use outgoing::{
 };
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
+pub use readers::{FileReaders, ReaderStates};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
     FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_outgoing,

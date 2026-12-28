@@ -15,6 +15,7 @@ mod model;
 mod on_its_way;
 mod outgoing_model;
 mod prompt;
+mod readers;
 mod reading;
 mod record;
 mod recovery;

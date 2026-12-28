@@ -26,10 +26,20 @@ impl FileLook {
 pub struct ShownFile<'a> {
     /// What the page calls it.
     pub name: &'a str,
-    /// What it was called until now, by the page it comes from.
+    /// Its address, by which it was called until now. Empty for one that arrived with its message.
     pub before: &'a str,
+    pub is_picture: bool,
+    /// It is only being taken in, and may not go along.
+    pub is_unsure: bool,
     /// Whether it can be read at all just now.
     pub is_in_reach: bool,
+}
+
+impl ShownFile<'_> {
+    /// Whether there is anything to find out. How large one is that arrived is known.
+    const fn needs_a_look(&self) -> bool {
+        !self.is_unsure && (self.is_picture || !self.before.is_empty())
+    }
 }
 
 /// The looks of the files the pages show, each by the name they have for it.
@@ -43,6 +53,7 @@ impl ShownFiles {
     /// The pages show `shown` and no other file. Names the one that is to be read next: it is taken to be read from now
     /// on. `None` while another one is, and when there is none.
     pub fn follow(&mut self, shown: &[ShownFile<'_>]) -> Option<String> {
+        let shown: Vec<&ShownFile<'_>> = shown.iter().filter(|file| file.needs_a_look()).collect();
         for file in shown.iter().filter(|file| !file.before.is_empty()) {
             let known = self.looks.get(file.before).filter(|look| look.is_some()).cloned();
             if let Some(look) = known.filter(|_| !self.looks.contains_key(file.name)) {
@@ -80,12 +91,43 @@ impl ShownFiles {
     }
 }
 
+/// The picture somebody looks at large.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargePicture {
+    name: String,
+    picture: Option<SmallPicture>,
+}
+
+impl LargePicture {
+    /// The one the pages call `name`.
+    pub const fn of(name: String) -> LargePicture {
+        LargePicture { name, picture: None }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `None` while there are only the pixels it has small.
+    pub const fn picture(&self) -> Option<&SmallPicture> {
+        self.picture.as_ref()
+    }
+
+    /// The picture `name` was read. It may be another one that is looked at by now.
+    pub fn is_read(&mut self, name: &str, picture: Option<SmallPicture>) {
+        if self.name == name {
+            self.picture = picture;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::Picture;
 
     fn file(name: &str) -> ShownFile<'_> {
-        ShownFile { name, before: name, is_in_reach: true }
+        ShownFile { name, before: name, is_picture: false, is_unsure: false, is_in_reach: true }
     }
 
     fn look(bytes: u64) -> FileLook {
@@ -141,6 +183,34 @@ mod tests {
         files.is_read(String::from("draft"), look(2));
         files.follow(&[sent, file("draft")]);
         assert_eq!(files.look("sent"), Some(&look(1)));
+    }
+
+    #[test]
+    fn only_a_file_something_is_not_known_of_is_read() {
+        let arrived = ShownFile { before: "", ..file("arrived") };
+        let table = [
+            ("over the text", file("a"), true),
+            ("while it is taken in", ShownFile { is_unsure: true, ..file("a") }, false),
+            ("it arrived, and how large it is", arrived, false),
+            ("a picture that arrived", ShownFile { is_picture: true, ..arrived }, true),
+            ("which the engine still takes in", ShownFile { is_picture: true, is_unsure: true, ..arrived }, false),
+        ];
+        for (what, file, is_read) in table {
+            assert_eq!(ShownFiles::default().follow(&[file]).is_some(), is_read, "{what}");
+        }
+    }
+
+    #[test]
+    fn what_was_read_of_one_picture_is_not_shown_for_another() {
+        let picture = |side| {
+            let rgba = vec![9; 4 * side as usize * side as usize].into();
+            Some(SmallPicture { picture: Picture { width: side, height: side, rgba }, size: (side, side) })
+        };
+        let mut looked = LargePicture::of(String::from("b"));
+        looked.is_read("a", picture(1));
+        assert_eq!((looked.name(), looked.picture()), ("b", None), "the one before was closed");
+        looked.is_read("b", picture(2));
+        assert_eq!(looked.picture(), picture(2).as_ref());
     }
 
     #[test]

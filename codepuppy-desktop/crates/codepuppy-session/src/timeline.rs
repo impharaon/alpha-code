@@ -94,6 +94,12 @@ impl AttachmentPart {
         classify_attachment(self.filename.as_deref().unwrap_or(&self.url), &self.mime)
     }
 
+    /// The address that has what was sent, which is one that carries it itself. What lies at a path by now may be another
+    /// file.
+    pub fn as_sent(&self) -> Option<&str> {
+        Some(self.url.as_str()).filter(|url| url.starts_with("data:"))
+    }
+
     /// The attachment that sends it once more. `address` is the address of a file by its path in the folder of the
     /// chat. `None` when nobody knows where it is.
     pub fn again(&self, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {

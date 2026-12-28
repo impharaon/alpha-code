@@ -58,7 +58,7 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
-pub use shown::{FileLook, ShownFile, ShownFiles};
+pub use shown::{FileLook, LargePicture, ShownFile, ShownFiles};
 
 use std::sync::Arc;
 

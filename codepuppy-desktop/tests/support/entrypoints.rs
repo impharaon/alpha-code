@@ -734,6 +734,8 @@ impl Platform {
             "GET /v1/billing/transactions" => Reply::Json(200, ledger_page(&state.ledger, &asked.query)),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
+            // It never comes: a page that asks for it is there and does not finish loading.
+            "GET /held" => Reply::Later(channel().1, Arc::default()),
             "GET /wallet" if !state.wallet_page.is_empty() => {
                 let html = vec![("Content-Type", String::from("text/html"))];
                 Reply::Raw(200, html, state.wallet_page.clone().into_bytes())

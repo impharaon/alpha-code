@@ -256,7 +256,8 @@ fn opens_a_wallet_twice() {
         world.platform.state().wallet_page = LOST_PAGE.to_owned();
         window.press(WebPage::TopUp.command());
         until("its window says that the page did not come", || window.wallet_has(AGAIN));
-        world.platform.state().wallet_page = PAGE.to_owned();
+        // The user goes on before the page has all it asked for, as with a slow picture.
+        world.platform.state().wallet_page = format!("{PAGE}<img src='/held'>");
         window.ask(|shell| {
             let wallet = shell.host().open_wallet().unwrap().window();
             shell.host().wallet_intent(wallet, UiIntent::Command(AGAIN_COMMAND));

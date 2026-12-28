@@ -16,6 +16,9 @@ use crate::crypto::sha256;
 /// What a drawn page asks of the application. Called on the thread that draws, so it only notes the
 /// request or hands it on.
 pub trait PageEvents: Send + Sync {
+    /// A page of `handle` is there, in the place of what was shown: it stays when the next one does not come.
+    /// It may still be loading.
+    fn came(&self, _handle: WebSurfaceHandle) {}
     /// The page of `handle` was loaded.
     fn loaded(&self, _handle: WebSurfaceHandle) {}
     /// A page of `handle` could not be loaded. What it showed before is still there, if anything.

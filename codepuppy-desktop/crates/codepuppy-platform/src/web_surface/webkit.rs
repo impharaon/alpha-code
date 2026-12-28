@@ -1025,6 +1025,7 @@ fn delegate() -> Option<Object> {
             let start = of_two(answer);
             class.add_method(sel!(webView:startURLSchemeTask:), start, c"v@:@@");
             class.add_method(sel!(webView:stopURLSchemeTask:), of_two(ignore), c"v@:@@");
+            class.add_method(sel!(webView:didCommitNavigation:), of_two(came), c"v@:@@");
             class.add_method(sel!(webView:didFinishNavigation:), of_two(finished), c"v@:@@");
             class.add_method(sel!(userContentController:didReceiveScriptMessage:), of_two(received), c"v@:@@");
             let failed = std::mem::transmute::<Three, Imp>(failed);
@@ -1190,6 +1191,14 @@ extern "C-unwind" fn received(_: *mut AnyObject, _: Sel, _: *mut AnyObject, mess
 fn capture_of(open: &View, navigation: *mut AnyObject) -> Option<(CaptureFrame, mpsc::Sender<CapturedImage>)> {
     let own = open.navigation.as_ref().filter(|own| own.as_ptr() == navigation);
     own.and(open.page.as_ref()).and_then(|page| page.capture.take())
+}
+
+/// `webView:didCommitNavigation:`
+extern "C-unwind" fn came(_: *mut AnyObject, _: Sel, view: *mut AnyObject, _: *mut AnyObject) {
+    let Some(handle) = handle_of(view) else { return };
+    if let Some(events) = open(handle, |open| open.events.clone()).flatten() {
+        events.came(handle);
+    }
 }
 
 extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, navigation: *mut AnyObject) {

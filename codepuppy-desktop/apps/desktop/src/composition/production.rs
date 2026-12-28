@@ -509,6 +509,10 @@ struct PageNews {
 }
 
 impl PageEvents for PageNews {
+    fn came(&self, handle: WebSurfaceHandle) {
+        self.wallet.came(handle);
+    }
+
     fn loaded(&self, handle: WebSurfaceHandle) {
         self.wallet.loaded(handle);
         self.laid_out.note(handle, true);
@@ -609,6 +613,12 @@ struct OpenWallet {
 }
 
 impl WalletPages {
+    /// The next page is asked for. That the one before did not come is no news of it. That it is there is: it
+    /// stays if the next one does not come, also when its window has not asked yet.
+    fn goes_on(&self) {
+        *lock(&self.failed) = None;
+    }
+
     /// The surface `window` shows.
     fn shown_in(&self, window: WindowId) -> Option<WebSurfaceHandle> {
         lock(&self.open).filter(|open| open.window == Some(window)).map(|open| open.surface)
@@ -616,6 +626,11 @@ impl WalletPages {
 }
 
 impl PageEvents for WalletPages {
+    /// The user may go on before it has all it asked for, and it stays below what is said of the next one.
+    fn came(&self, handle: WebSurfaceHandle) {
+        self.loaded(handle);
+    }
+
     /// Whatever did not come before, this page did.
     fn loaded(&self, handle: WebSurfaceHandle) {
         lock(&self.failed).take_if(|failed| *failed == handle);
@@ -653,9 +668,7 @@ impl WalletSurface {
     fn open_with(&self, epoch: AccountEpoch, session: WebsiteSession) -> EpochWipeReport {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
         let url = website.map(|web| format!("{}{}", web.trim_end_matches('/'), session.page)).unwrap_or_default();
-        // What became of the page before is no news of this one.
-        *lock(&self.pages.failed) = None;
-        *lock(&self.pages.loaded) = None;
+        self.pages.goes_on();
         let opened = self.carrier.open_wallet(epoch, &url, session);
         {
             let mut open = lock(&self.pages.open);
@@ -1051,6 +1064,14 @@ mod tests {
         assert!(!wallet.draw_in(second, None), "its own was not loaded");
         pages.loaded(WebSurfaceHandle(2));
         assert!(wallet.draw_in(second, None));
+
+        // The user goes on before the window heard that its page is there, and the next one does not come.
+        pages.failed(WebSurfaceHandle(2));
+        pages.came(WebSurfaceHandle(2));
+        pages.goes_on();
+        assert!(!wallet.take_failure_in(second));
+        pages.failed(WebSurfaceHandle(2));
+        assert_eq!((wallet.draw_in(second, None), wallet.take_failure_in(second)), (true, true));
     }
 
     /// Repair #3: tests the real Production assembly (`compose_for_profile(Production)`): account and

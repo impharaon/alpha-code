@@ -433,7 +433,7 @@ fn a_folder_nobody_waits_for_any_more_is_closed_again_and_its_card_goes() {
         assert_eq!(decide(&mut service, &world, &facts, &once, "dec_1"), Err(DomainError::UnknownRequest));
         let closed = || world.calls().iter().filter(|call| *call == "revoke").count();
         assert_eq!((closed(), service.is_in_doubt(&request("per_1"))), (0, true));
-        service.looked_up(&request("per_1"), was_taken);
+        service.withdraw(&request("per_1"), Some(was_taken));
         service.settle_ended(&world.engine, &world);
         assert_eq!(closed(), usize::from(!was_taken), "{:?}", world.calls());
         assert_eq!(service.snapshot(), &crate::Snapshot::default());

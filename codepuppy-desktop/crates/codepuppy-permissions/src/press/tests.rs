@@ -81,8 +81,6 @@ enum Act {
     Word(usize),
     /// The call was stopped, which it does not say.
     Stop(usize),
-    /// Somebody looks what became of the calls.
-    LookUp,
     /// What is left of requests that are over is taken back.
     Settle(Trouble),
     /// The user changes the rule in the settings: to this, or they take it away.
@@ -661,16 +659,6 @@ impl Moment {
                 assert!(!self.service.is_in_doubt(&card(at)), "{took:?}: the engine said it");
             }
             Act::Stop(at) => self.world.facts().calls[at].is_over = true,
-            Act::LookUp => {
-                for at in [0, 1] {
-                    // Only a call that is over tells what became of it.
-                    let call = self.world.facts().calls[at].clone();
-                    if call.is_over && self.service.is_in_doubt(&card(at)) {
-                        self.world.facts().calls[at].is_heard = true;
-                        self.service.looked_up(&card(at), matches!(call.took, Some(Answer::Once | Answer::Always)));
-                    }
-                }
-            }
             Act::Settle(trouble) => {
                 self.world.facts().trouble = trouble;
                 self.service.settle_ended(&self.world, &self.world);
@@ -774,18 +762,20 @@ impl Moment {
         (rule, is_open)
     }
 
-    /// Everybody stops waiting, what became of the calls is found out, an engine of the account runs, and nothing goes
-    /// wrong any more.
-    fn rests(&mut self) {
+    /// Everybody stops waiting, an engine of the account runs, and nothing goes wrong any more. The engine says at last
+    /// what it took (`is_told`), or it goes without a word.
+    fn rests(&mut self, is_told: bool) {
         self.does(Act::Runs(true));
         for at in [0, 1] {
             self.does(Act::TimeOut(at));
+            if is_told {
+                self.does(Act::Word(at));
+            }
         }
-        self.does(Act::LookUp);
         let (is_another_account, has_ended) = {
             let facts = self.world.facts();
             // What an earlier run only answered is kept for the engine it was answered to.
-            (facts.is_another_account, facts.has_ended || facts.is_next_run)
+            (facts.is_another_account, !is_told || facts.has_ended || facts.is_next_run)
         };
         if is_another_account {
             self.does(Act::AccountChanges);
@@ -812,7 +802,7 @@ impl Moment {
 fn acts(kind: Kind) -> Vec<Act> {
     use Trouble::*;
     let fence: &[Trouble] = if kind == Kind::Folder { &[FenceRefuses, FenceUnseen] } else { &[] };
-    let mut acts = vec![Act::LookUp, Act::ByHand(None), Act::EngineEnds, Act::EngineGone, Act::Clear];
+    let mut acts = vec![Act::ByHand(None), Act::EngineEnds, Act::EngineGone, Act::Clear];
     acts.push(Act::AccountChanges);
     acts.extend([Nothing, WriteStuck, Journal, JournalClosed].map(Act::Restarts));
     if kind == Kind::Tool {
@@ -899,7 +889,7 @@ impl Moment {
         let is_cleared = way.iter().any(|act| matches!(act, Act::Clear));
         let mut next = self.clone();
         next.does(Act::Restarts(Trouble::Nothing));
-        next.rests();
+        next.rests(false);
         let (was, is) = (self.world.facts(), next.world.facts().clone());
         assert!(next.is_as_it_ought(before, is_cleared), "crashed in {way:?}\n{was:?}\n{is:?}");
         let left = next.service.snapshot();
@@ -933,12 +923,15 @@ impl Moment {
             assert!(is_shown || change.sent.is_some() || is_engine_gone, "{way:?}");
         }
         // At rest everything is as it ought to be, and nothing is on record.
-        let mut later = self.clone();
-        later.rests();
-        assert!(later.is_as_it_ought(before, is_cleared), "{way:?}\n{facts:?}\n{:?}", later.world.facts());
-        let left = later.service.snapshot();
-        assert!(left.changes.is_empty() && left.pending.is_empty(), "{way:?}\n{left:?}");
-        assert_eq!(later.world.facts().journal, UnconfirmedDecisions::new(), "{way:?}");
+        for is_told in [true, false] {
+            let mut later = self.clone();
+            later.rests(is_told);
+            let is_right = later.is_as_it_ought(before, is_cleared);
+            assert!(is_right, "{way:?}, told: {is_told}\n{facts:?}\n{:?}", later.world.facts());
+            let left = later.service.snapshot();
+            assert!(left.changes.is_empty() && left.pending.is_empty(), "{way:?}, told: {is_told}\n{left:?}");
+            assert_eq!(later.world.facts().journal, UnconfirmedDecisions::new(), "{way:?}, told: {is_told}");
+        }
         // Every card that is shown can be refused, unless an answer is on its way: then that can be given again.
         let mut user = self.clone();
         user.does(Act::Runs(true));

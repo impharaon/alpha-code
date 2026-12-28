@@ -386,7 +386,7 @@ fn what_another_answer_confirmed_or_may_still_confirm_is_not_taken_back_with_thi
         for (over, was_taken) in [(request("per_1"), false), (request("per_2"), was_taken)] {
             service.withdraw(&over, None);
             assert!(service.is_in_doubt(&over) && ports.remembers(&project()), "nothing is known of it yet");
-            service.looked_up(&over, was_taken);
+            service.withdraw(&over, Some(was_taken));
             service.settle_ended(&ports, &NoFolders);
         }
         assert_eq!(ports.remembers(&project()), was_taken);
@@ -561,8 +561,8 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
         assert!(ports.calls().contains(&String::from("cleared:per_1")), "{scope:?}: {:?}", ports.calls());
     }
 
-    // The first reply was not confirmed, and nobody waits by the second. Whether the first arrived or the deadline
-    // passed is found out before the rule is kept or taken back: one was carried out, the other was not.
+    // The first reply was not confirmed, and nobody waits by the second. The rule is neither kept nor taken back before the
+    // engine says whether the first arrived or the deadline passed.
     for was_taken in [true, false] {
         let (ports, clock) = (Recorder::with(Fault::ReplyAmbiguous), clock());
         let mut service = shown(&ports, &clock);
@@ -572,7 +572,7 @@ fn an_answer_nobody_waits_for_ends_the_request_and_takes_back_what_was_saved_for
         assert!(service.snapshot().pending.is_empty(), "there is nothing left to answer");
         assert!(!service.settle_ended(&ports, &NoFolders), "it is in doubt: neither kept nor taken back");
         assert!(service.is_in_doubt(&request("per_1")) && ports.remembers(&project()));
-        service.looked_up(&request("per_1"), was_taken);
+        service.withdraw(&request("per_1"), Some(was_taken));
         assert!(service.snapshot().has_leftovers(), "the disk has not heard it");
         assert_eq!(service.settle_ended(&ports, &NoFolders), !was_taken);
         assert_eq!((ports.remembers(&project()), ports.journal.lock().unwrap().len()), (was_taken, 0));

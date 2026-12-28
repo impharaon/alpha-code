@@ -174,8 +174,6 @@ pub struct DecisionStores<'a> {
 pub struct ApprovalDesk {
     service: PermissionsService,
     pending: Vec<PendingApproval>,
-    /// Cards that went before anybody knew whether the engine took the answer.
-    gone: Vec<PendingApproval>,
     journal: Option<ApprovalDecisionJournalStore>,
     /// What holds the connections of the egress proxies, once it serves this host.
     egress: Option<Arc<EgressDesk>>,
@@ -208,7 +206,6 @@ impl ApprovalDesk {
             computer_use: ComputerUse::new(fence.clone()),
             service: PermissionsService::resume(fence, &ports),
             pending: Vec::new(),
-            gone: Vec::new(),
             journal,
             egress: None,
         }
@@ -380,22 +377,7 @@ impl ApprovalDesk {
     /// The cards go whose request is over. One stays while something is to be taken back that was changed for it.
     fn drop_ended(&mut self) {
         let service = &self.service;
-        let waits = |card: &PendingApproval| service.snapshot().pending.contains_key(&card.request);
-        let (waiting, over) = std::mem::take(&mut self.pending).into_iter().partition(waits);
-        self.pending = waiting;
-        self.gone.extend(over);
-        self.gone.retain(|card| service.is_in_doubt(&card.request));
-    }
-
-    /// Finds out whether the engine took the answers nobody confirmed: `was_carried_out` says what became of the call
-    /// of a card, or `None` for as long as nobody can. Whether that of one is known now.
-    pub fn look_up_answers(&mut self, was_carried_out: impl Fn(&PendingApproval) -> Option<bool>) -> bool {
-        let before = self.gone.len();
-        self.gone.retain(|card| {
-            let known = was_carried_out(card);
-            known.inspect(|was_taken| self.service.looked_up(&card.request, *was_taken)).is_none()
-        });
-        self.gone.len() < before
+        self.pending.retain(|card| service.snapshot().pending.contains_key(&card.request));
     }
 
     /// Takes back what was changed for requests that ended without an answer, and lets their cards go. Whether
@@ -569,7 +551,6 @@ impl ApprovalDesk {
         self.service.handle(PermissionsCommand::FenceAdvanced(fence.clone()), &ports, clock).ok();
         self.computer_use.fence_changed(&fence);
         self.pending.clear();
-        self.gone.clear();
     }
 }
 

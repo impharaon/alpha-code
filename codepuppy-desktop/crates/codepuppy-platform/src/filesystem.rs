@@ -26,12 +26,12 @@ use codepuppy_workspace::{
     CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FOLDER_ENTRIES, FileCommitRequest, FileFailure,
     FileReplacePort, FileVersion, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
     GitLineKind, ObjectFacts, ObjectIdentity, ObjectKind, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind,
-    WorkspaceFsPorts,
+    WorkspaceFsPorts, git_submodule_revision, uncomparable_git_revision,
 };
 
 use crate::fs_identity::{
     ContainedFile, ContainmentError, canonical_path, contained_file, digest_if_stamp_matches, directory_identity,
-    open_contained_file, resolve_contained_file, stat_revision,
+    has_ctime_stamp, open_contained_file, resolve_contained_file, stat_revision,
 };
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
@@ -172,6 +172,9 @@ impl FolderFilesPort for PlatformWorkspaceFs {
     }
 
     fn git_stamp(&self, slot: &Path, target_place: &Path) -> Option<RevisionToken> {
+        if !has_ctime_stamp() {
+            return None;
+        }
         let stat = std::fs::symlink_metadata(slot).ok()?;
         stat_revision(target_place, &stat).ok().map(RevisionToken::from_digest)
     }
@@ -665,6 +668,9 @@ impl WorkspaceGit {
     pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
+        if seen == Some(&uncomparable_git_revision()) {
+            return Err(GitError::Refused);
+        }
         let Some(expected) = seen else {
             if !self.is_as_seen(&path, None) {
                 return Err(GitError::Changed);
@@ -683,14 +689,12 @@ impl WorkspaceGit {
         let repo_path = format!("{prefix}{path}");
 
         if stat.is_dir() {
-            if *expected != RevisionToken::of_bytes(b"a folder") {
+            let (_, oid) = self.submodule_commit(&place).ok_or(GitError::Changed)?;
+            if git_submodule_revision(&oid) != *expected {
                 return Err(GitError::Changed);
             }
-            let real_sub = canonical_path(&place).map_err(|_| GitError::Changed)?;
-            let sub_dir = canonical_directory(&real_sub).ok_or(GitError::Refused)?;
-            let sub_head = WorkspaceGit::new(sub_dir)?.read(&["rev-parse", "HEAD"])?;
-            let oid = parse_git_oid(&sub_head)?;
-            if !self.is_as_seen(&path, Some(expected)) {
+            let (_, oid_after) = self.submodule_commit(&place).ok_or(GitError::Changed)?;
+            if oid_after != oid {
                 return Err(GitError::Changed);
             }
             return self.update_index_entry("160000", &oid, &repo_path, &path);
@@ -745,7 +749,8 @@ impl WorkspaceGit {
         }
         let stamp_after = stat_revision(&place, &fstat_after).map_err(|_| GitError::Changed)?;
         let link_stamp_after = stat_revision(&place, &link_after).map_err(|_| GitError::Changed)?;
-        let matches_seen = streamed_digest == *expected || RevisionToken::from_digest(stamp_before) == *expected;
+        let matches_seen = streamed_digest == *expected
+            || (has_ctime_stamp() && RevisionToken::from_digest(stamp_before) == *expected);
         if !matches_seen || stamp_after != stamp_before || link_stamp_after != stamp_before {
             return Err(GitError::Changed);
         }
@@ -836,6 +841,9 @@ impl WorkspaceGit {
     ) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
+        if seen == Some(&uncomparable_git_revision()) {
+            return Err(GitError::Refused);
+        }
         let staged = self.read(&["ls-files", "-s", "-z", "--", &path])?;
         let place = self.place(&path);
         let is_folder = place.symlink_metadata().is_ok_and(|stat| stat.is_dir());
@@ -848,9 +856,28 @@ impl WorkspaceGit {
             Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
                 self.put_back(&path, seen, mode == b"100755 ", store, files)
             }
-            // What git keeps of a link or a repository of its own is not the content of a file.
+            Some(b"160000 ") => self.revert_submodule(&path, seen, &staged[7..]),
+            // What git keeps of a link is not the content of a file.
             _ => self.change(&path, seen, "checkout"),
         }
+    }
+
+    /// Puts a clean submodule back onto the staged commit `staged_rest` while its `HEAD` still matches `seen`.
+    fn revert_submodule(&self, path: &str, seen: Option<&RevisionToken>, staged_rest: &[u8]) -> Result<(), GitError> {
+        let Some(expected) = seen else {
+            return if self.is_as_seen(path, None) { Err(GitError::Refused) } else { Err(GitError::Changed) };
+        };
+        let staged_oid = parse_git_oid(staged_rest.split(|b| *b == b' ' || *b == b'\t').next().unwrap_or_default())?;
+        let (sub_git, current_oid) = self.submodule_commit(&self.place(path)).ok_or(GitError::Changed)?;
+        if git_submodule_revision(&current_oid) != *expected {
+            return Err(GitError::Changed);
+        }
+        let (status, _) = sub_git.run(&["checkout", "-q", "--detach", &staged_oid], GIT_WRITE_TIMEOUT)?;
+        if !status.success() {
+            return Err(GitError::Refused);
+        }
+        let _ = self.run(&["update-index", "-q", "--refresh", "--", path], GIT_WRITE_TIMEOUT);
+        Ok(())
     }
 
     /// Declares the expected target state and index-byte writer, then hands execution to the single
@@ -935,7 +962,8 @@ impl WorkspaceGit {
                 version: FileVersion::Digest(token.clone()),
             });
         }
-        if let Ok(expected_stamp) = stat_revision(place, &stat)
+        if has_ctime_stamp()
+            && let Ok(expected_stamp) = stat_revision(place, &stat)
             && RevisionToken::from_digest(expected_stamp) == *token
         {
             return match digest_if_stamp_matches(place, &expected_stamp) {
@@ -966,37 +994,75 @@ impl WorkspaceGit {
 
     /// Whether the file at `path` still is the one that was `seen` there.
     fn is_as_seen(&self, path: &str, seen: Option<&RevisionToken>) -> bool {
+        if seen == Some(&uncomparable_git_revision()) {
+            return false;
+        }
         if seen.is_none() {
             // The deletion of a file is staged also when a folder has taken its place.
-            return self.place(path).symlink_metadata().map_or(true, |stat| stat.is_dir());
+            return match self.place(path).symlink_metadata() {
+                Err(err) => err.kind() == ErrorKind::NotFound,
+                Ok(stat) => stat.is_dir(),
+            };
         }
         // It may have been listed beyond the file/byte open budget and stamped by stat_revision.
         [0, SEEN_BYTES].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
     }
 
-    /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git.
+    /// The repository at `place` and its `HEAD` commit when `place` is a clean submodule worktree of its own.
+    fn submodule_commit(&self, place: &Path) -> Option<(WorkspaceGit, String)> {
+        let real_sub = canonical_path(place).ok()?;
+        if real_sub == Path::new(self.root.as_str()) {
+            return None;
+        }
+        let sub_git = WorkspaceGit::new(canonical_directory(&real_sub)?).ok()?;
+        if !sub_git.prefix().ok()?.is_empty() {
+            return None;
+        }
+        let oid = parse_git_oid(&sub_git.read(&["rev-parse", "HEAD"]).ok()?).ok()?;
+        let dirty = sub_git.read(&["status", "--porcelain", "--untracked-files=all"]).ok()?;
+        dirty.is_empty().then_some((sub_git, oid))
+    }
+
+    /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git;
+    /// anything whose version cannot be compared safely gets [`uncomparable_git_revision`].
     fn seen(&self, path: &str, unread: &mut u64) -> (Option<RevisionToken>, Vec<u8>) {
         let place = self.place(path);
-        let Ok(stat) = place.symlink_metadata() else { return (None, Vec::new()) };
+        let stat = match place.symlink_metadata() {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => return (None, Vec::new()),
+            Err(_) => return (Some(uncomparable_git_revision()), Vec::new()),
+        };
         // A repository of its own.
         if stat.is_dir() {
-            return (Some(RevisionToken::of_bytes(b"a folder")), Vec::new());
+            let rev = self
+                .submodule_commit(&place)
+                .map_or_else(uncomparable_git_revision, |(_, oid)| git_submodule_revision(&oid));
+            return (Some(rev), Vec::new());
         }
-        if stat.file_type().is_symlink()
-            && let Ok(target) = place.read_link()
-        {
+        if stat.file_type().is_symlink() {
+            let Ok(target) = place.read_link() else {
+                return (Some(uncomparable_git_revision()), Vec::new());
+            };
             let says = target.into_os_string().into_encoded_bytes();
             return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), says);
+        }
+        if !stat.is_file() {
+            return (Some(uncomparable_git_revision()), Vec::new());
         }
         if *unread > 0 && stat.len() <= *unread {
             #[cfg(test)]
             TEST_SEEN_OPENS.with(|count| count.set(count.get() + 1));
-            if let Ok(bytes) = read_pinned_file(&self.root, path, *unread) {
-                *unread -= bytes.len() as u64;
-                return (Some(RevisionToken::of_bytes(&bytes)), bytes);
-            }
+            let Ok(bytes) = read_pinned_file(&self.root, path, *unread) else {
+                return (Some(uncomparable_git_revision()), Vec::new());
+            };
+            *unread -= bytes.len() as u64;
+            return (Some(RevisionToken::of_bytes(&bytes)), bytes);
         }
-        (stat_revision(&place, &stat).ok().map(RevisionToken::from_digest), Vec::new())
+        if !has_ctime_stamp() {
+            return (Some(uncomparable_git_revision()), Vec::new());
+        }
+        let rev = stat_revision(&place, &stat).ok().map_or_else(uncomparable_git_revision, RevisionToken::from_digest);
+        (Some(rev), Vec::new())
     }
 
     /// `relative` once it is sure to name something inside the workspace. The file may be missing or

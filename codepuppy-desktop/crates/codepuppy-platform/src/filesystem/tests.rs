@@ -1109,3 +1109,128 @@ fn planned_path_resolves_symlinks_preserves_new_plain_leaves_and_refuses_relativ
     );
     assert_eq!(planned_path(&format!("{real_src}/missing/../escape.txt")), None);
 }
+
+#[test]
+fn submodule_stage_and_revert_compare_shown_commit_and_refuse_dirty_tree() {
+    let (scratch, git) = repository("submodule-version", &[("root.txt", "root\n")]);
+    let sub_dir = scratch.path().join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_root = CanonicalDirectory::new(sub_dir.to_str().unwrap()).unwrap();
+    let sub_git = WorkspaceGit::new(sub_root).unwrap();
+    let commit_sub = |body: &str, msg: &str| -> String {
+        std::fs::write(sub_dir.join("lib.txt"), body).unwrap();
+        assert!(sub_git.run(&["add", "lib.txt"], GIT_READ_TIMEOUT).unwrap().0.success());
+        assert!(
+            sub_git
+                .run(
+                    &["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgSign=false", "commit", "-qm", msg],
+                    GIT_READ_TIMEOUT,
+                )
+                .unwrap()
+                .0
+                .success()
+        );
+        parse_git_oid(&sub_git.read(&["rev-parse", "HEAD"]).unwrap()).unwrap()
+    };
+    assert!(sub_git.run(&["init", "-q"], GIT_READ_TIMEOUT).unwrap().0.success());
+    let c0 = commit_sub("v0\n", "c0");
+    assert!(git.run(&["add", "sub"], GIT_READ_TIMEOUT).unwrap().0.success());
+    assert!(
+        git.run(
+            &["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgSign=false", "commit", "-qm", "add-sub"],
+            GIT_READ_TIMEOUT,
+        )
+        .unwrap()
+        .0
+        .success()
+    );
+
+    // Submodule moves to C1 and is listed; before stage/revert it moves again to C2.
+    let c1 = commit_sub("v1\n", "c1");
+    let seen_c1 = git.changes().unwrap().into_iter().find(|c| c.path == "sub").unwrap().seen;
+    let c2 = commit_sub("v2\n", "c2");
+    let head = || parse_git_oid(&sub_git.read(&["rev-parse", "HEAD"]).unwrap()).unwrap();
+    let staged_sub = || {
+        let line = git.read(&["ls-files", "-s", "--", "sub"]).unwrap();
+        parse_git_oid(line[7..].split(|b| *b == b' ' || *b == b'\t').next().unwrap()).unwrap()
+    };
+    assert_eq!(
+        (git_revert(&git, "sub", seen_c1.as_ref()), git.stage("sub", seen_c1.as_ref())),
+        (Err(GitError::Changed), Err(GitError::Changed)),
+    );
+    assert_eq!((head().as_str(), staged_sub().as_str()), (c2.as_str(), c0.as_str()));
+
+    // Once C2 itself is shown, put back restores the submodule to staged C0; staging shown C1 stages C1.
+    let seen_c2 = git.changes().unwrap().into_iter().find(|c| c.path == "sub").unwrap().seen;
+    git_revert(&git, "sub", seen_c2.as_ref()).unwrap();
+    assert_eq!(head(), c0);
+    assert!(sub_git.run(&["checkout", "-q", "--detach", &c1], GIT_READ_TIMEOUT).unwrap().0.success());
+    let seen_c1_again = git.changes().unwrap().into_iter().find(|c| c.path == "sub").unwrap().seen;
+    git.stage("sub", seen_c1_again.as_ref()).unwrap();
+    assert_eq!(staged_sub(), c1);
+
+    // Dirty submodule working tree cannot be compared by commit: both stage and put back refuse and leave dirty text.
+    std::fs::write(sub_dir.join("lib.txt"), "dirty\n").unwrap();
+    let seen_dirty = git.changes().unwrap().into_iter().find(|c| c.path == "sub").unwrap().seen;
+    assert_eq!(
+        (git_revert(&git, "sub", seen_dirty.as_ref()), git.stage("sub", seen_dirty.as_ref())),
+        (Err(GitError::Refused), Err(GitError::Refused)),
+    );
+    assert_eq!(std::fs::read_to_string(sub_dir.join("lib.txt")).unwrap(), "dirty\n");
+}
+
+#[test]
+fn beyond_budget_files_without_ctime_refuse_stage_and_revert_instead_of_losing_same_mtime_edits() {
+    use std::io::Write;
+
+    crate::fs_identity::without_ctime_in_tests(|| {
+        let names: Vec<String> = (0..SEEN_FILES + 2).map(|at| format!("f{at:03}.txt")).collect();
+        let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "staged\n")).collect();
+        let (scratch, git) = repository("no-ctime-budget", &files);
+        for name in &names {
+            put(&scratch, name, "abc\n");
+        }
+        let listed = git.changes().unwrap();
+        let (within, beyond_revert, beyond_stage) = (&listed[0], &listed[SEEN_FILES], &listed[SEEN_FILES + 1]);
+
+        // Within the reading budget, bytes were hashed so same-length restored-mtime edit is detected as Changed,
+        // and an untouched file within budget still reverts and stages normally.
+        git_revert(&git, &within.path, within.seen.as_ref()).unwrap();
+        assert_eq!(std::fs::read_to_string(scratch.path().join(&within.path)).unwrap(), "staged\n");
+
+        // Beyond the reading budget without ctime (Windows), overwriting "abc\n" -> "xyz\n" with restored mtime
+        // cannot be compared against listing time: neither revert nor stage may touch or stage "xyz\n".
+        for change in [beyond_revert, beyond_stage] {
+            let p = scratch.path().join(&change.path);
+            let orig_mtime = std::fs::symlink_metadata(&p).unwrap().modified().unwrap();
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.write_all(b"xyz\n").unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let r_revert = git_revert(&git, &beyond_revert.path, beyond_revert.seen.as_ref());
+        let r_stage = git.stage(&beyond_stage.path, beyond_stage.seen.as_ref());
+        let disk_revert = std::fs::read_to_string(scratch.path().join(&beyond_revert.path)).unwrap();
+        let staged_bytes = git.run(&["show", &format!(":{}", beyond_stage.path)], GIT_READ_TIMEOUT).unwrap().1;
+        assert_eq!(
+            (r_revert, disk_revert.as_str(), r_stage, &*staged_bytes),
+            (Err(GitError::Refused), "xyz\n", Err(GitError::Refused), &b"staged\n"[..]),
+        );
+    });
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (scratch, git) = repository("unreadable-seen", &[("tracked.txt", "staged\n")]);
+        put(&scratch, "unreadable.txt", "mine\n");
+        let p = scratch.path().join("unreadable.txt");
+        std::fs::set_permissions(&p, PermissionsExt::from_mode(0o000)).unwrap();
+        let seen = git.changes().unwrap().into_iter().find(|c| c.path == "unreadable.txt").unwrap().seen;
+        std::fs::set_permissions(&p, PermissionsExt::from_mode(0o644)).unwrap();
+        assert_eq!(
+            (git_revert(&git, "unreadable.txt", seen.as_ref()), git.stage("unreadable.txt", seen.as_ref())),
+            (Err(GitError::Refused), Err(GitError::Refused)),
+        );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine\n");
+    }
+}

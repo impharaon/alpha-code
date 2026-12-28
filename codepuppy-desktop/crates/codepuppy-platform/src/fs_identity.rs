@@ -172,6 +172,34 @@ pub fn file_revision(path: &Path, digest_up_to: u64) -> io::Result<Sha256Digest>
     stat_revision(&canonical, &metadata)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WITHOUT_CTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`stat_revision`] includes an independent kernel inode-change timestamp (`ctime`) that
+/// advances on every in-place write even when `mtime` is restored.
+pub(crate) fn has_ctime_stamp() -> bool {
+    #[cfg(test)]
+    if TEST_WITHOUT_CTIME.with(std::cell::Cell::get) {
+        return false;
+    }
+    cfg!(unix)
+}
+
+#[cfg(test)]
+pub(crate) fn without_ctime_in_tests<R>(run: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WITHOUT_CTIME.with(|flag| flag.set(false));
+        }
+    }
+    TEST_WITHOUT_CTIME.with(|flag| flag.set(true));
+    let _reset = Reset;
+    run()
+}
+
 /// The revision of the regular file `canonical` by what the system says of it, without a look at its content: a
 /// SHA-256 over its file identity, length, modification time, and (on macOS/Linux) inode change time (`ctime` with
 /// nanoseconds, which no user program can roll back via `cp -p`, `rsync -t`, or `touch -r`).
@@ -189,7 +217,7 @@ pub(crate) fn stat_revision(canonical: &Path, metadata: &Metadata) -> io::Result
         }
     };
     #[cfg(unix)]
-    let stamp = {
+    let stamp = if has_ctime_stamp() {
         use std::os::unix::fs::MetadataExt;
         format!(
             "stat:v2:{device}:{inode}:{}:{mtime_sign}{mtime_sec}:{mtime_nsec}:{}:{}",
@@ -197,6 +225,8 @@ pub(crate) fn stat_revision(canonical: &Path, metadata: &Metadata) -> io::Result
             metadata.ctime(),
             metadata.ctime_nsec()
         )
+    } else {
+        format!("stat:v1:{device}:{inode}:{}:{mtime_sign}{mtime_sec}:{mtime_nsec}", metadata.len())
     };
     #[cfg(not(unix))]
     let stamp = {

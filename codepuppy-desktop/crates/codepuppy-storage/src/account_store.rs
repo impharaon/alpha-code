@@ -180,6 +180,8 @@ impl CredentialFileStore {
         let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
         let over = self.read_over();
+        let is_over_unread = over.is_err();
+        let over = over.unwrap_or_default();
         let mut restored =
             RestoredAccount { over_before: over.as_ref().map(|note| note.epoch), ..RestoredAccount::default() };
         match auth_raw {
@@ -214,6 +216,12 @@ impl CredentialFileStore {
                 });
                 restored.auth_is_over = covered;
                 match decoded {
+                    // Whether this sign-in is over stands where nobody can read it: it is taken up by nobody, and
+                    // stays until that is known.
+                    Some(stored) if is_over_unread => {
+                        restored.over_before = Some(stored.epoch.next());
+                        unreadable(LayoutKey::Auth);
+                    }
                     Some(stored) => restored.auth = Some(stored),
                     None if !covered => unreadable(LayoutKey::Auth),
                     None => {}
@@ -248,10 +256,13 @@ impl CredentialFileStore {
         report
     }
 
-    fn read_over(&self) -> Option<OverNote> {
-        match read_raw(&self.over).ok()? {
-            RawReadOutcome::Bytes(bytes) => decode_over(&bytes),
-            RawReadOutcome::Missing => None,
+    /// What is noted about a sign-in that is over; an empty note is about none.
+    fn read_over(&self) -> Result<Option<OverNote>, StorageFailure> {
+        match read_raw(&self.over)? {
+            RawReadOutcome::Bytes(bytes) if !bytes.is_empty() => {
+                decode_over(&bytes).map(Some).ok_or(StorageFailure::Unreadable)
+            }
+            RawReadOutcome::Bytes(_) | RawReadOutcome::Missing => Ok(None),
         }
     }
 

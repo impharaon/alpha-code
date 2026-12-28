@@ -1415,6 +1415,50 @@ fn who_signed_out_stays_signed_out_in_later_runs_although_the_stored_sign_in_cou
     assert_eq!(is_in(&host), (AuthState::SignedIn, Some(String::from("acct_a"))));
 }
 
+/// What says that the stored sign-in is over cannot be read as the application starts: it is closed just then, or
+/// damaged. Nobody is signed in again by that. The page says that the sign-in cannot be read, and nothing of it goes
+/// before it is known what became of it.
+#[cfg(unix)]
+#[test]
+fn who_signed_out_is_not_signed_in_again_by_a_start_that_cannot_read_that() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("w1-signed-out-unread", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let stored = composition.layout.path(LayoutKey::Auth).to_path_buf();
+    let note = composition.layout.path(LayoutKey::State).join("signed-out.json");
+    let allow = |path: &std::path::Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let start = || {
+        let host = connected(&composition, &Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+        let rt = runtime(host.open_window(Surface::Account), false);
+        host.poll_background();
+        host.flush_background();
+        let account = host.account_snapshot().unwrap();
+        drop(rt);
+        (account.auth_state, account.account, host.unreadable_credentials())
+    };
+
+    let rt = signed_in(&composition, &Arc::new(Website::default()), false);
+    allow(stored.parent().unwrap(), 0o500);
+    let epoch = host_of(&rt).account_snapshot().unwrap().epoch;
+    let pressed = host_of(&rt).account_action(rt.state.window(), feature_account::FeatureAction::SignOut { epoch });
+    assert_eq!(pressed, Err(codepuppy_desktop::HostError::OperationRefused(Message::AccountSignInLeft)));
+    drop(rt);
+    allow(stored.parent().unwrap(), 0o700);
+    let (sign_in, says) = (fs::read(&stored).unwrap(), fs::read(&note).unwrap());
+
+    let out = |unreadable: &[LayoutKey]| (AuthState::SignedOut, None, unreadable.to_vec());
+    allow(&note, 0o000);
+    assert_eq!(start(), out(&[LayoutKey::Auth]), "it is closed");
+    allow(&note, 0o600);
+    fs::write(&note, b"{").unwrap();
+    assert_eq!(start(), out(&[LayoutKey::Auth]), "it is damaged");
+    assert_eq!((fs::read(&stored).unwrap(), fs::read(&note).unwrap()), (sign_in, b"{".to_vec()));
+
+    fs::write(&note, says).unwrap();
+    assert_eq!(start(), out(&[]));
+    assert!(!stored.exists(), "it is known to be over, so it is gone");
+}
+
 /// The same with everything cleared: what says that the sign-in is over goes no sooner than the sign-in, so the
 /// application may end wherever the clear is.
 #[cfg(unix)]

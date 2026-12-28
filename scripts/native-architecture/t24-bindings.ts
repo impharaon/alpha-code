@@ -635,15 +635,14 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.memory": {
     action: "MemoryScope",
-    unserved: 1,
     proof: {
       says: [
         'desk.press(settings, "settings/memory-save");',
         'assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);',
       ],
     },
-    seen: ["SaveMemory"],
-    says: { gap: "候选记忆" },
+    seen: ["settings/memory-", "machine.remember("],
+    says: { gap: "记忆" },
     published: /^memory-/,
   },
   "ipc.preview": {

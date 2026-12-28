@@ -1364,25 +1364,37 @@
         "memory-open-folder",
         "memory-changed"
       ],
-      "unservedChannels": ["memory-open-folder"],
       "nativeOwnerCrate": "codepuppy-workspace",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-workspace/src/memory.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/memory/form.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/memory/shelf.rs",
         "codepuppy-desktop/crates/codepuppy-storage/src/memory_store.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs",
         "codepuppy-desktop/apps/desktop/src/application/memory_worker.rs",
-        "codepuppy-desktop/features/settings/src/full.rs"
+        "codepuppy-desktop/features/settings/src/full.rs",
+        "codepuppy-desktop/features/settings/src/sections/memory.rs"
       ],
-      "requiredSymbols": ["MemoryScope", "write_memory", "ConfirmMemoryCandidate", "MemoryRequest"],
+      "requiredSymbols": [
+        "MemoryScope",
+        "MemoryFileStore",
+        "MemoryPage",
+        "ConfirmMemory",
+        "OpenMemoryFolder",
+        "MemoryWorker"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_memory_removed_in_another_program_is_not_told_to_the_model_again",
-        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_hand_edit_of_the_memory_file_is_never_overwritten_by_a_window_holding_the_old_text"
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::every_memory_is_a_file_of_the_user_and_the_page_adds_changes_gives_and_deletes_it",
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_hand_edit_of_a_memory_is_never_overwritten_by_a_window_holding_the_old_text",
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_proposed_memory_is_confirmed_or_deleted_with_its_own_button",
+        "codepuppy-desktop/tests/integration/native_files.rs::the_folder_of_the_memories_is_opened_from_the_settings"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_settings_allow",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "用户记忆在一个文本框里编辑，会进入运行中引擎的下一次请求。项目记忆不能在页面上改，也没有逐条列表。没有功能会提出候选记忆。不能从页面打开记忆文件夹。"
+      "gap": "记忆是用户文件夹里的文件，格式和 0.3.10 一样。设置页逐条列出，能新增、修改、指定归属、确认和删除，能打开文件夹；在别处改动后页面自己跟上，运行中引擎的下一次请求也用新的内容。助手写进文件夹的新文件先归“未指定”，用户指定归属后才带入对话；没有用真实模型走过助手自己写一条记忆。候选包上没有走过。"
     },
     {
       "id": "ipc.preview",
@@ -1900,7 +1912,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_engine_hears_of_an_opened_file_only_when_a_language_service_that_is_on_is_for_it",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "打开文件时会告诉运行中的引擎。用例核对的是发出的消息，没有让真实的语言服务返回过诊断。"
+      "gap": "打开文件时会告诉运行中的引擎。用例核对的是发出的消息，没有让真实的语言服务返回过诊断。步骤里不显示诊断：0.3.10 的卡片留了位置，但它的引擎从不填写（v0.3.10 的 `packages/core/src/file-mutation.ts`、`tool/plugin/edit.ts` 和 `tool/plugin/write.ts` 都写着等语言服务运行时做好再加），用户从没看到过。"
     },
     {
       "id": "ipc.skill-consent",

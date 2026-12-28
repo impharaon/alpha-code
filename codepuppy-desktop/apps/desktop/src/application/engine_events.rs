@@ -3358,6 +3358,21 @@ mod tests {
         assert_eq!(told(&engine), (Vec::new(), Vec::new()));
     }
 
+    /// Another engine came by itself, and the host hears of it only as a message is about to be handed over to it. Taking
+    /// it over has every message take its step: this one goes out once all the same.
+    #[test]
+    fn a_message_goes_out_once_that_meets_an_engine_the_host_did_not_take_over_yet() {
+        let (host, engine, window) = chat("met-on-the-way");
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        engine.breaks();
+        host.core.borrow_mut().follow_waiting_sends();
+        let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::RECOVERY).unwrap();
+        lazy.give_back(next);
+        sends(&host, window);
+        settle(&host);
+        assert_eq!(told(&engine), (Vec::new(), vec![2]));
+    }
+
     /// The user signs out. Which chats there are is known by then, so that is no reason to start an engine for whoever is
     /// there next.
     fn next_account(host: &DesktopHost) {

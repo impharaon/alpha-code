@@ -603,6 +603,10 @@ impl HostCore {
         if lazy.is_some() {
             let runs = self.engine_for(id, &rec, EngineDemand::user(CONVERSATION_SEND));
             let Some(runs) = runs else { return false };
+            if self.conversation.snapshot().outgoing.get(id) != Some(&rec) {
+                // The host took that engine over just now, which had every message take its step, this one too.
+                return true;
+            }
             if runs != target_gen {
                 self.conversation.session.begin_outgoing_step(&OutgoingStep::ResetToHere { id: id.clone() });
                 return true;

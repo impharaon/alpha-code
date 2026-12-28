@@ -303,7 +303,8 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     run.ends_with("third");
     let within = ["the plan", "now", "Note it down"];
     assert_eq!(told(&machine)[1..], [within.to_vec(), [&within[..], &["later"]].concat()]);
-    assert_eq!(rows(&run.rt), ["the plan", "first", "now", "Note it down", "second", "later", "third"]);
+    assert_eq!(rows(&run.rt), ["the plan", "first", "now", "second", "later", "third"]);
+    assert_eq!(called(&run.rt), ["/note it down"], "a command reads as it was written");
     assert_eq!(waiting(&run.rt), Vec::<String>::new());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();

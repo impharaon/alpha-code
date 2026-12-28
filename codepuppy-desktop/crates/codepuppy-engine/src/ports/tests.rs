@@ -1521,7 +1521,7 @@ fn doubt_131_completed_paid_answer_survives_transient_read_failure_and_deep_pagi
                 return Reply::Drop;
             }
             let newest: Vec<_> = all_msgs.iter().rev().cloned().collect();
-            if request.target.contains("before=p2") {
+            if request.target.contains("cursor=p2") {
                 Reply::Json(200, json!({ "data": newest[50..], "cursor": { "previous": null, "next": null } }))
             } else {
                 Reply::Json(200, json!({ "data": &newest[..50], "cursor": { "previous": null, "next": "p2" } }))

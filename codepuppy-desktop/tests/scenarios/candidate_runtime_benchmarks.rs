@@ -48,6 +48,7 @@ use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRu
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
 use codepuppy_engine::{ConnectorState, EngineTraffic, ManagedEngineProcess};
+use codepuppy_extensions::preinstalled::seeded;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
@@ -212,6 +213,16 @@ fn machine(order: &Order, clock: &Arc<RunningClock>) -> Machine {
     let at = |name: &str| TempRoot::borrowed(order.folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("work"), CountingKeys::lasting());
     Machine::over(world, clock.clone(), order.starts)
+}
+
+/// The packages that come with the application of `machine`, as the list inside it names them. The engine of this
+/// repository comes with none.
+fn preinstalled(machine: &Machine) -> Vec<String> {
+    if machine.source == "repository" {
+        return Vec::new();
+    }
+    let list = std::fs::read(machine.install.entry.with_file_name("catalog-v2").join("preinstall-seed.json"));
+    seeded(&list.unwrap()).unwrap().into_iter().map(|package| package.id).collect()
 }
 
 fn started_file(order: &Order) -> PathBuf {
@@ -544,12 +555,14 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     }
 
     let working = resources();
-    let package = |name: String| host.package_state(&pid(&format!("acme:{name}")), &InstallScope::Global).is_some();
+    let is_installed = |id: &str| host.package_state(&pid(id), &InstallScope::Global).is_some();
     let installed = json!({
-        "plugins": numbered(|index| package(format!("plugin-{index}"))),
-        "connectors": numbered(|index| package(format!("connector-{index}"))),
+        "plugins": numbered(|index| is_installed(&format!("acme:plugin-{index}"))),
+        "connectors": numbered(|index| is_installed(&format!("acme:connector-{index}"))),
         "providers": host.models_snapshot().custom_providers.map_or(0, |list| list.entries().len()),
     });
+    let preinstalled = preinstalled(&machine);
+    let there: Vec<_> = preinstalled.iter().filter(|id| is_installed(id)).collect();
     let handle = process.connection().unwrap();
     let known = numbered(|index| matches!(handle.connector(&format!("connector-{index}"), None), Ok(Some(_))));
     count_unused(&mut counted, "working", &host, &machine);
@@ -628,9 +641,11 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let measured = json!({
         "engine": { "source": machine.source, "entry": machine.install.entry },
         "population": { "plugins": order.plugins, "connectors": order.connectors, "providers": order.providers },
+        "preinstalled": preinstalled,
         // What the application had, and what the engine and the packages themselves say of it.
         "found": {
             "installed": installed,
+            "preinstalled": there,
             "connectorsKnownToTheEngine": known,
             "connectorsStarted": started,
         },
@@ -816,10 +831,17 @@ fn a_run_measures_every_duration_and_counts_every_invariant_as_zero() {
         }
     }
     let installed = json!({ "plugins": 3, "connectors": 2, "providers": 2 });
-    let found = json!({ "installed": installed, "connectorsKnownToTheEngine": 2, "connectorsStarted": 0 });
+    let preinstalled = &measured["preinstalled"];
+    let found = json!({
+        "installed": installed,
+        "preinstalled": preinstalled,
+        "connectorsKnownToTheEngine": 2,
+        "connectorsStarted": 0,
+    });
     assert_eq!(measured["found"], found);
     assert_eq!(measured["connections"]["engine"]["eventStreams"], json!(1));
-    assert_eq!(measured["counters"]["manifestScans"], json!(5), "each package is read once");
+    let packages = 3 + 2 + preinstalled.as_array().unwrap().len();
+    assert_eq!(measured["counters"]["manifestScans"], json!(packages), "each package is read once");
     let engine = &measured["enginePermission"];
     println!("engine.permission.v1: {engine}");
     let steps = engine["stepsMs"].as_array().unwrap();

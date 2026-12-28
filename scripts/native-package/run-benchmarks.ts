@@ -143,7 +143,7 @@ async function main() {
   const each = POPULATIONS.flatMap((population) => (contract.startup as Start[]).map((begins) => ({ population, begins })))
   const subject = subjectOf(candidate, runtime, made)
   const report = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     contract: "scripts/native-architecture/baseline/runtime-benchmarks.json",
     measuredAt: new Date(began).toISOString(),
     tookSeconds: Math.round((Date.now() - began) / 1_000),

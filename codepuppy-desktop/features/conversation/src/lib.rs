@@ -303,6 +303,8 @@ impl TaskStateView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskView {
     pub id: String,
+    /// The tool whose call it goes on after.
+    pub tool: String,
     pub state: TaskStateView,
     /// How much of a hundred is done, where the connector says so.
     pub percent: Option<u8>,

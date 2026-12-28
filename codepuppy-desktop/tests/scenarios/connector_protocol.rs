@@ -146,6 +146,56 @@ fn a_task_of_a_connector_goes_on_beside_the_chat_asks_there_and_ends_there() {
 }
 
 /// The task of the call `count`, under its step.
+const TASK: &str = "conversation/item-tool:call_count:task-0";
+const END_TASK: &str = "conversation/item-tool:call_count:task-0:cancel";
+
+/// The connector says `words` of its task, which is `status`.
+fn task_is(stand_in: &StandIn, status: &str, words: &str) {
+    stand_in.is(&json!({ "note": "text", "task": { "status": status, "statusMessage": words } }));
+}
+
+/// Goes on until the card of the task says all of `words`.
+fn until_card_says(run: &mut Run<'_>, words: &[&str]) {
+    until_within(&mut run.chat, ENGINE_PATIENCE, &format!("a card with {words:?}"), |rt| {
+        reads(rt, TASK).is_some_and(|card| words.iter().all(|words| card.contains(words)))
+    });
+    assert!(Run::is_idle(&run.chat), "nobody works in the chat");
+}
+
+/// The task is over: it went behind the fold of its turn, to its call, and says `words` there.
+fn it_is_over(run: &mut Run<'_>, words: &[&str]) {
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the task", |rt| element(rt, TASK).is_none());
+    unfolds(&mut run.chat, TASK);
+    until_card_says(run, words);
+    assert!(element(&run.chat, END_TASK).is_none(), "there is nothing left to end");
+}
+
+/// The user sees what the connector says of its task and ends it without opening anything: the connector is told once,
+/// and says itself when it is over. From then on the task stands with its call.
+#[test]
+fn the_user_sees_how_far_a_task_is_and_ends_it() {
+    let machine = machine("connector-task-end");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["count", "Working in the background", "12 of 42 pages"]);
+    task_is(&stand_in, "working", "30 of 42 pages");
+    until_card_says(&mut run, &["30 of 42 pages"]);
+
+    press(&mut run.chat, END_TASK);
+    until_card_says(&mut run, &["Cancelling"]);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
+        !stand_in.heard("tasks/cancel").is_empty()
+    });
+    press_only(&mut run.chat, END_TASK);
+    task_is(&stand_in, "cancelled", "30 of 42 pages");
+    it_is_over(&mut run, &["Cancelled"]);
+    assert_eq!(stand_in.heard("tasks/cancel").len(), 1);
+    run.quits();
+}
+
 /// The connector lists a tool otherwise while the user is asked about a call of it, first without a process of its own
 /// at that time and then with one. Their yes was to the tool as it was: it is not run, the model hears why, and calls it
 /// as it is now.

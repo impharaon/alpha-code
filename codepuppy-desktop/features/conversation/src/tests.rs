@@ -215,9 +215,17 @@ fn typed(words: &str) -> ViewProps {
 }
 
 fn model(source: ModelSource, id: &str, unavailable: Option<SelectedInvalidReason>) -> ModelView {
-    let provider_id = ProviderId::new(if source == ModelSource::Platform { "codepuppy" } else { "mine" }).unwrap();
-    let key = ModelKey { source, provider_id, model_id: ModelId::new(id).unwrap() };
-    ModelView { key, name: format!("模型 {id}"), vendor: Some(text("deepseek")), thinks: true, unavailable }
+    let is_platform = source == ModelSource::Platform;
+    let provider_id = ProviderId::new(if is_platform { "codepuppy" } else { "mine" }).unwrap();
+    ModelView {
+        key: ModelKey { source, provider_id, model_id: ModelId::new(id).unwrap() },
+        name: format!("模型 {id}"),
+        supplier: (!is_platform).then(|| text("我的商家")),
+        vendor: Some(text("deepseek")),
+        thinks: true,
+        price: is_platform.then(|| format!("{id} 的价格")),
+        unavailable,
+    }
 }
 
 fn efforts() -> Vec<ReasoningVariantId> {
@@ -1619,6 +1627,7 @@ fn models_open() -> ModelsView {
             ModelRowView::Model(model(ModelSource::Platform, "max", Some(SelectedInvalidReason::NeedsCredit))),
         ],
         needs_login: true,
+        price_basis: Some(text("以 flash 为基准")),
     };
     let chosen = Some(model(ModelSource::Platform, "flash", None));
     ModelsView { chosen, efforts: efforts(), list: Some(list), ..ModelsView::default() }
@@ -1640,8 +1649,11 @@ fn the_model_of_the_next_message_is_chosen_in_the_composer() {
     let said = rows.each_ref().map(|row| row.label().unwrap());
     let names = ["模型 flash", "模型 max", "模型 own", "商家 zhipuai", "商家 moonshot"];
     assert!(said.iter().zip(names).all(|(said, name)| said.starts_with(name)), "{said:?}");
-    assert!(said[1].contains("余额不足") && said[2].contains("当前不可用") && said[3].contains("填写 API 密钥后可用"));
-    assert!(shows(&rt, "glm-5.3 · 商家 zhipuai"));
+    // What a model costs stands there to compare, also where it cannot be chosen now; the user's own have no price here.
+    let ends = ["推理,flash 的价格", "推理,余额不足 · max 的价格", "推理,当前不可用", "填写 API 密钥后可用"];
+    assert!(said.iter().zip(ends).all(|(said, end)| said.ends_with(&format!(",{end}"))), "{said:?}");
+    assert!(shows(&rt, "以 flash 为基准") && shows(&rt, "flash"));
+    assert!(shows(&rt, "own · 我的商家") && shows(&rt, "glm-5.3 · 商家 zhipuai"));
     assert_eq!(said[4], "商家 moonshot,填写 API 密钥后可用", "none of its models is known");
     assert_eq!(rows.each_ref().map(|row| row.is_disabled()), [false, false, true, false, false]);
 
@@ -1658,6 +1670,17 @@ fn the_model_of_the_next_message_is_chosen_in_the_composer() {
     assert_eq!(page_action(&open, add), Some(PageAction::AddProvider));
     // What the reason is about cannot be chosen past it.
     assert_eq!((page_action(&open, choose(MODELS, 1)), page_action(&open, choose(MODELS, 9))), (None, None));
+
+    // A supplier nobody has a name for goes by what the programs call it.
+    let ModelRowView::Model(own) = open.models.list.as_ref().unwrap().rows[0].clone() else { panic!() };
+    let list = ModelListView {
+        rows: vec![ModelRowView::Model(ModelView { supplier: None, ..own })],
+        ..ModelListView::default()
+    };
+    assert!(shows(
+        &runtime(&ViewProps { models: ModelsView { list: Some(list), ..models_open() }, ..open }),
+        "own · mine"
+    ));
 }
 
 #[test]

@@ -2829,6 +2829,7 @@ mod tests {
                 platform_models: vec![platform("fable"), platform("opus")],
                 byok_providers: vec![ByokCatalogProvider {
                     id: ProviderId::new("deepseek").unwrap(),
+                    name: String::from("DeepSeek"),
                     model_meta: [(id("deepseek-chat"), ByokModelMeta::default())].into(),
                 }],
             }),

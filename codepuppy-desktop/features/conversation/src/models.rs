@@ -29,10 +29,14 @@ const SOURCES: [ModelSource; 3] = [ModelSource::Platform, ModelSource::Byok, Mod
 pub struct ModelView {
     pub key: ModelKey,
     pub name: String,
+    /// What its supplier is called, where the user brings the key.
+    pub supplier: Option<String>,
     /// The vendor whose mark it has.
     pub vendor: Option<String>,
     /// Whether it thinks before it answers.
     pub thinks: bool,
+    /// What it costs beside the others, in words, where the list says it.
+    pub price: Option<String>,
     /// Why it cannot be chosen now.
     pub unavailable: Option<SelectedInvalidReason>,
 }
@@ -93,6 +97,8 @@ pub struct ModelListView {
     pub rows: Vec<ModelRowView>,
     /// Whether there are more once the user signs in.
     pub needs_login: bool,
+    /// What the prices are measured by, in words.
+    pub price_basis: Option<String>,
 }
 
 impl ModelListView {
@@ -115,9 +121,9 @@ const fn reason(reason: SelectedInvalidReason) -> Message {
     }
 }
 
-fn row(row: &ModelRowView) -> ChoiceRow {
+fn row(row: &ModelRowView, catalog: &I18nCatalog) -> ChoiceRow {
     match row {
-        ModelRowView::Model(model) => model_row(model),
+        ModelRowView::Model(model) => model_row(model, catalog),
         ModelRowView::NeedsKey(provider) => {
             let mark = Mark::Provider(provider.vendor.clone().unwrap_or_default());
             let row = ChoiceRow::new(provider.name.clone()).mark(ChoiceMark::Vendor(mark)).muted(true);
@@ -130,14 +136,20 @@ fn row(row: &ModelRowView) -> ChoiceRow {
     }
 }
 
-fn model_row(model: &ModelView) -> ChoiceRow {
+fn model_row(model: &ModelView, catalog: &I18nCatalog) -> ChoiceRow {
     let ModelKey { source, provider_id, model_id } = &model.key;
     let id = match source {
         ModelSource::Platform => model_id.as_str().to_owned(),
-        ModelSource::Byok | ModelSource::Custom => format!("{} · {}", model_id.as_str(), provider_id.as_str()),
+        ModelSource::Byok | ModelSource::Custom => {
+            format!("{} · {}", model_id.as_str(), model.supplier.as_deref().unwrap_or(provider_id.as_str()))
+        }
     };
     let row = ChoiceRow::new(model.name.clone()).mark(ChoiceMark::Vendor(model.mark())).id(id);
-    let row = row.dot(model.thinks.then_some(Message::ModelsBadgeReasoning)).aside(model.unavailable.map(reason));
+    // What it costs is there to compare also where it cannot be chosen now.
+    let aside = [model.unavailable.map(|why| catalog.text(reason(why)).to_owned()), model.price.clone()];
+    let aside: Vec<String> = aside.into_iter().flatten().collect();
+    let aside = (!aside.is_empty()).then(|| ChoiceLabel::Text(aside.join(" · ")));
+    let row = row.dot(model.thinks.then_some(Message::ModelsBadgeReasoning)).aside(aside);
     match model.unavailable {
         None => row,
         Some(SelectedInvalidReason::NeedsLogin) => row.muted(true).press(Command::AccountSignIn),
@@ -146,12 +158,13 @@ fn model_row(model: &ModelView) -> ChoiceRow {
     }
 }
 
-fn list(view: &ModelListView, chosen: Option<&ModelView>, is_loading: bool) -> ChoiceMenu {
+fn list(view: &ModelListView, chosen: Option<&ModelView>, is_loading: bool, catalog: &I18nCatalog) -> ChoiceMenu {
     let groups = SOURCES.into_iter().filter(|source| view.of(*source).next().is_some());
     let entries: Vec<ChoiceEntry> = groups
         .flat_map(|source| {
-            let title = ChoiceEntry::Title(Message::model_source(source).into(), None);
-            std::iter::once(title).chain(view.of(source).map(|shown| row(shown).into()))
+            let basis = view.price_basis.clone().filter(|_| source == ModelSource::Platform);
+            let title = ChoiceEntry::Title(Message::model_source(source).into(), basis.map(ChoiceLabel::Text));
+            std::iter::once(title).chain(view.of(source).map(|shown| row(shown, catalog).into()))
         })
         .collect();
     let none = if is_loading { Message::ModelsListLoading } else { Message::ModelsListNone };
@@ -189,7 +202,7 @@ pub(crate) fn chosen(view: &ModelsView, is_first: bool, catalog: &I18nCatalog) -
         std::iter::once(search.placeholder(Message::ModelsListSearch).into()).chain(sign_in).collect();
     panel
         .head(head)
-        .children(nodes![list(open, view.chosen.as_ref(), view.is_loading)])
+        .children(nodes![list(open, view.chosen.as_ref(), view.is_loading, catalog)])
         .foot(nodes![ChoiceMenu::new("conversation/models-more", Message::ModelsListAdd, [add], None)])
         .into()
 }

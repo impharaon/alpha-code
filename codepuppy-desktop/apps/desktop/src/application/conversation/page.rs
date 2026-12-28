@@ -89,7 +89,8 @@ impl HostCore {
         }
         let list = state.summary.composer_picker_open.then(|| {
             let (query, keyed) = (state.parts.models().picker_query(), self.start.account_known());
-            conversation_binding::models_list(models, &self.models.byok_rows(keyed), query, &catalog)
+            let (lists, providers) = (self.models.catalog_facts(), self.models.byok_rows(keyed));
+            conversation_binding::models_list(models, lists, &providers, query, &catalog)
         });
         props.models = conversation_binding::models_view(models, list);
         if let Some(key) = self.draft_key(window) {

@@ -24,7 +24,7 @@ fn variant(id: &str) -> ReasoningVariantId {
 }
 
 fn row(key: ModelKey, name: &str) -> PickerRow {
-    PickerRow { key, name: String::from(name), unavailable: None, image_input: false, reasoning: false }
+    PickerRow { key, name: String::from(name), supplier: None, unavailable: None, image_input: false, reasoning: false }
 }
 
 fn custom(id: &str, name: &str, enabled: bool) -> CustomProviderRow {

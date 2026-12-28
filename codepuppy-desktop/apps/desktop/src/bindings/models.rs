@@ -132,6 +132,7 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
             .map(|choice| feature_models::PickerRow {
                 key: choice.key.clone(),
                 name: choice.name.clone(),
+                supplier: choice.supplier.clone(),
                 unavailable: choice.unavailable,
                 image_input: choice.traits.as_ref().is_some_and(|traits| traits.image_input),
                 reasoning: choice.traits.as_ref().is_some_and(|traits| traits.reasoning),

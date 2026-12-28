@@ -86,25 +86,18 @@ impl ProvidersFacts<'_> {
 
     fn option(&self, choice: &ModelChoice) -> NewChatOption {
         let (provider, model) = (choice.key.provider_id.as_str(), choice.key.model_id.as_str());
-        let (name, of, brand) = match choice.key.source {
-            ModelSource::Platform => (None, None, self.platform_model(model).map(|listed| listed.brand.clone())),
+        let brand = match choice.key.source {
+            ModelSource::Platform => self.platform_model(model).map(|listed| listed.brand.clone()),
             ModelSource::Byok => {
                 let id = provider.strip_suffix(BYOK_SUFFIX).unwrap_or(provider);
-                let listed = self.byok().and_then(|list| list.provider(id));
-                let known = listed.and_then(|entry| entry.model(model));
-                let of = listed.map(|entry| entry.name.clone());
-                (known.map(|entry| entry.name.clone()), of, listed.map(|entry| entry.brand.clone()))
+                self.byok().and_then(|list| list.provider(id)).map(|listed| listed.brand.clone())
             }
-            ModelSource::Custom => (
-                None,
-                self.own().and_then(|list| list.get(&choice.key.provider_id)).map(|own| own.display_name.clone()),
-                None,
-            ),
+            ModelSource::Custom => None,
         };
         NewChatOption {
             reference: format!("{provider}/{model}"),
-            name: name.unwrap_or_else(|| choice.name.clone()),
-            provider: of,
+            name: choice.name.clone(),
+            provider: choice.supplier.clone(),
             brand,
             unavailable: choice.unavailable,
         }
@@ -222,14 +215,9 @@ pub fn props(facts: &ProvidersFacts<'_>, catalog: &I18nCatalog) -> ProvidersProp
 }
 
 fn price(multiplier: PricingMultiplier) -> PriceView {
-    let shown = |tenths: u32| format!("×{}.{}", tenths / 10, tenths % 10);
-    let PricingMultiplier { input_tenths, output_tenths } = multiplier;
-    let shown = if input_tenths == output_tenths {
-        shown(input_tenths)
-    } else {
-        format!("{} / {}", shown(input_tenths), shown(output_tenths))
-    };
-    PriceView { shown, tenths: i64::from(input_tenths) }
+    let [input, output] = multiplier.figures();
+    let shown = if input == output { format!("×{input}") } else { format!("×{input} / ×{output}") };
+    PriceView { shown, tenths: i64::from(multiplier.input_tenths) }
 }
 
 /// What the platform offers, with what the window searches in it.

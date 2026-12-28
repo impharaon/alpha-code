@@ -115,6 +115,8 @@ const BYOK_BUTTONS: [ActionListButton; 2] = [
 pub struct PickerRow {
     pub key: ModelKey,
     pub name: String,
+    /// What its supplier is called, where the user brings the key.
+    pub supplier: Option<String>,
     /// Why it cannot be chosen now; `None` when it can.
     pub unavailable: Option<SelectedInvalidReason>,
     pub image_input: bool,
@@ -261,6 +263,7 @@ pub fn matches_query(row: &PickerRow, query: &str) -> bool {
     let group = Message::model_source(row.key.source);
     row.name.to_lowercase().contains(&needle)
         || reference.to_lowercase().contains(&needle)
+        || row.supplier.as_ref().is_some_and(|supplier| supplier.to_lowercase().contains(&needle))
         || Locale::ALL.iter().any(|locale| I18nCatalog::new(*locale).text(group).to_lowercase().contains(&needle))
 }
 

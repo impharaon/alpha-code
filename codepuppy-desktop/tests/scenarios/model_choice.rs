@@ -280,8 +280,17 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
     press(&mut rt, MODEL_BUTTON);
     let all = listed(&rt);
     let needs_key = I18nCatalog::new(Locale::EnUs).text(Message::ModelsListKeyMissing);
-    let without_key: Vec<String> = BYOK_ADAPTERS.iter().map(|adapter| format!("{},{needs_key}", adapter.id)).collect();
-    assert!(all[0].starts_with(FLASH_NAME) && all[1].starts_with(PRO_NAME), "{all:?}");
+    let providers = sample(PROVIDER_LIST)["providers"].take();
+    let names = BYOK_ADAPTERS.map(|adapter| {
+        let known = providers.as_array().unwrap().iter().find(|provider| provider["id"] == adapter.id).unwrap();
+        (known["name"].as_str().unwrap(), known["models"][0]["id"].as_str().unwrap())
+    });
+    let without_key = names.map(|(name, _)| format!("{name},{needs_key}"));
+    assert!(names.iter().all(|(name, first)| shows(&rt, &format!("{first} · {name}"))), "{names:?}");
+    // What each of the platform's costs is there to compare, and by which one that is counted.
+    assert!(all[0].starts_with(FLASH_NAME) && all[0].ends_with(",In 1.0× · Out 1.0×"), "{all:?}");
+    assert!(all[1].starts_with(PRO_NAME) && all[1].ends_with(",In 4.4× · Out 3.3×"), "{all:?}");
+    assert!(shows(&rt, &format!("Price multiples relative to {FLASH_NAME}")));
     assert_eq!(all[2..], without_key);
     // The list is searched as soon as it is open.
     type_text(&mut rt, "v4 pro");
@@ -292,7 +301,8 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
     assert_eq!(sent_on(&world, &mut rt, "on the one I chose here").1, PRO);
 
     press(&mut rt, MODEL_BUTTON);
-    type_text(&mut rt, "zhipuai");
+    type_text(&mut rt, "智谱");
+    assert_eq!(listed(&rt).len(), 1, "it is found by its name");
     press(&mut rt, &format!("{MODELS}#0"));
     assert_eq!(text_of(&rt, "models/byok-provider").as_deref(), Some("zhipuai"), "its form is open");
     go(&mut rt, Surface::Conversation);

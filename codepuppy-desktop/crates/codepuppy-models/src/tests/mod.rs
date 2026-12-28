@@ -50,7 +50,11 @@ pub(crate) fn catalog() -> ModelCatalog {
         ],
         byok_providers: vec![ByokCatalogProvider {
             id: pid("zhipuai"),
-            model_meta: BTreeMap::from([(mid("glm-4.5-air"), ByokModelMeta { variants: vec![var("开"), var("关")] })]),
+            name: String::from("智谱 GLM"),
+            model_meta: BTreeMap::from([(
+                mid("glm-4.5-air"),
+                ByokModelMeta { name: None, variants: vec![var("开"), var("关")] },
+            )]),
         }],
     }
 }

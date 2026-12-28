@@ -2682,6 +2682,8 @@ messages! {
     ModelsListNeedsLogin = "models.list.needs-login" { zh: "需登录", en: "Sign-in required" }
     ModelsListNeedsCredit = "models.list.needs-credit" { zh: "余额不足", en: "Insufficient balance" }
     ModelsListGone = "models.list.gone" { zh: "当前不可用", en: "Currently unavailable" }
+    ModelsListNoPrice = "models.list.no-price" { zh: "计价信息暂不可用", en: "Pricing unavailable" }
+    ModelsListBasis = "models.list.basis" { zh: "价格倍数以 {} 为基准", en: "Price multiples relative to {}" }
 
     // What stands in a chat, in the words of the released client.
     ConversationToEnd = "conversation.to-end" { zh: "回到底部", en: "Back to bottom" }
@@ -3740,6 +3742,14 @@ impl I18nCatalog {
             0..10_000 => self.amount(tokens),
             _ if tokens.is_multiple_of(unit) => format!("{}{name}", tokens / unit),
             _ => format!("{:.1}{name}", tokens as f64 / unit as f64),
+        }
+    }
+
+    /// What goes into a model and what comes out of it, as multiples of the price they are measured by.
+    pub fn multiples(&self, input: &str, output: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("输入 {input}× · 输出 {output}×"),
+            Locale::EnUs => format!("In {input}× · Out {output}×"),
         }
     }
 

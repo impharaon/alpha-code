@@ -113,6 +113,9 @@ impl<T: RegistrationSource> Ports for T {}
 pub struct ModelChoice {
     pub key: ModelKey,
     pub name: String,
+    /// What its supplier is called, where the user brings the key. `None` for a model of the platform, and for a
+    /// supplier nobody has a name for.
+    pub supplier: Option<String>,
     pub selectable: bool,
     /// Why the model cannot be chosen now; `None` exactly when `selectable`.
     pub unavailable: Option<SelectedInvalidReason>,

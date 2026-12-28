@@ -1237,6 +1237,7 @@ impl SessionService {
     ) -> DraftId {
         // Also when an engine that is gone said that it has it.
         self.snapshot.admitted.values_mut().for_each(|messages| messages.retain(|message| message != &sent.message_id));
+        self.snapshot.sent_files.remove(&sent.message_id);
         let own = repeats.iter().fold(draft.text.as_str(), |rest, before| before.since(rest).unwrap_or(rest));
         let own = Repeated::new(sent.message_id.clone(), own.to_owned());
         let back: Vec<Repeated> = repeats.into_iter().chain([own]).collect();
@@ -1253,6 +1254,7 @@ impl SessionService {
             draft: Draft {
                 made_of: Some(sent.message_id.clone()),
                 agent_of: draft.agent.as_ref().map(|_| sent.message_id.clone()),
+                named: BTreeMap::new(),
                 ..draft
             },
         };

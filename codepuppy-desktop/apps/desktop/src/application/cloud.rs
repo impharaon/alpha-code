@@ -39,8 +39,8 @@ use codepuppy_platform::network::cloud::clip::{duration_ms, project_clip};
 #[cfg(test)]
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_platform::network::cloud::output::{ImagePlace, OutputRefusal};
-use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
+use codepuppy_session::{FileVersion, MediaKind};
 use feature_conversation::InlineApprovalView;
 
 use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
@@ -99,17 +99,17 @@ fn transcript_call(url: &str, digest: Sha256Digest) -> Option<CloudToolCall> {
 struct FinishedTurn {
     user: ArchiveMessage,
     assistant: ArchiveMessage,
-    /// The files of both, and whether each is the assistant's.
-    files: Vec<(bool, AttachmentPart)>,
+    /// The files of both, whether each is the assistant's, and what one of the user's was as it was sent.
+    files: Vec<(bool, AttachmentPart, Option<FileVersion>)>,
     completed_at: UtcTimestamp,
 }
 
 impl FinishedTurn {
     /// The turn that `user` asked for and `assistant` answered on `model`. A summary the engine made
-    /// is no answer, and a prompt that says nothing no question.
+    /// is no answer, and a prompt that says nothing no question. `sent` says what a file was as it was sent.
     fn of(
         [user, assistant]: [&TimelineMessage; 2],
-        model: &EngineModelRef,
+        (model, sent): (&EngineModelRef, &dyn Fn(&str) -> Option<FileVersion>),
         completed_at: UtcTimestamp,
     ) -> Option<Self> {
         let message = |message: &TimelineMessage| {
@@ -126,36 +126,31 @@ impl FinishedTurn {
                 tokens_output: None,
             }
         };
-        let files = |message: &TimelineMessage, on_assistant| {
-            let files = message.parts.iter().filter_map(move |part| match &part.content {
-                PartContent::Attachment(file) => Some((on_assistant, file.clone())),
+        let files = [(user, false), (assistant, true)].into_iter().flat_map(|(message, on_assistant)| {
+            message.parts.iter().filter_map(move |part| match &part.content {
+                PartContent::Attachment(file) => Some((on_assistant, file.clone(), sent(&file.url))),
                 _ => None,
-            });
-            files.collect::<Vec<_>>()
-        };
+            })
+        });
         let summary = |part: &codepuppy_session::timeline::TimelinePart| {
             matches!(part.content, PartContent::CompactionSummary(_))
         };
-        let turn = Self {
-            user: message(user),
-            assistant: message(assistant),
-            files: [files(user, false), files(assistant, true)].concat(),
-            completed_at,
-        };
-        let asked = !turn.user.text.is_empty() || turn.files.iter().any(|(on_assistant, _)| !on_assistant);
+        let turn = Self { user: message(user), assistant: message(assistant), files: files.collect(), completed_at };
+        let asked = !turn.user.text.is_empty() || turn.files.iter().any(|(on_assistant, ..)| !on_assistant);
         (asked && !assistant.parts.iter().any(summary)).then_some(turn)
     }
 
-    /// The turn as the archive takes it, with the bytes of its files. A file of a kind the archive
-    /// does not keep, or that cannot be read any more, stays out: the texts are kept without it.
+    /// The turn as the archive takes it, with the bytes of its files. A file of a kind the archive does not keep, that
+    /// cannot be read any more or that nobody can tell to be the one that was sent stays out: the texts are kept.
     fn upload(
         &self,
         session: SessionId,
         limits: &codepuppy_cloud::limits::ArchiveLimits,
     ) -> (ChatArchiveTurn, Vec<Arc<[u8]>>) {
-        let read = |(on_assistant, file): &(bool, AttachmentPart)| {
-            let mime = ArchiveMime::parse(&file.mime)?;
-            let bytes = attachment_bytes(&file.url, limits.attachment_max_bytes)?;
+        let read = |(on_assistant, file, was): &(bool, AttachmentPart, Option<FileVersion>)| {
+            let (mime, most) = (ArchiveMime::parse(&file.mime)?, limits.attachment_max_bytes);
+            let made = || attachment_bytes(&file.url, most);
+            let bytes = if *on_assistant { made() } else { codepuppy_engine::bytes_as_sent(&file.url, *was, most) }?;
             let attachment = ArchiveAttachment::new(*on_assistant, mime, &bytes, file.filename.as_deref());
             Some((attachment, Arc::<[u8]>::from(bytes)))
         };
@@ -1111,9 +1106,10 @@ impl HostCore {
             if (user.role, assistant.role) != (MessageRole::User, MessageRole::Assistant) {
                 continue;
             }
-            if let Some((epoch, model)) =
-                snapshot.sent_as(session, &user.id).and_then(|message| held.sent.remove(message))
-                && let Some(turn) = FinishedTurn::of([user, assistant], &model, completed_at)
+            let Some(message) = snapshot.sent_as(session, &user.id) else { continue };
+            let sent = |url: &str| snapshot.sent_file(message, url);
+            if let Some((epoch, model)) = held.sent.remove(message)
+                && let Some(turn) = FinishedTurn::of([user, assistant], (&model, &sent), completed_at)
             {
                 let (session, assistant) = (session.clone(), assistant.id.clone());
                 held.due.push(QueuedTurn { epoch, session, assistant, turn });
@@ -3249,7 +3245,9 @@ pub(super) mod tests {
 
         let folder = Folder::new("archived-files");
         write(&folder.0.join("图 1.png"), PNG);
-        let file = crate::bindings::conversation::file_attachment(&folder.0.join("图 1.png")).url;
+        let picture = crate::bindings::conversation::file_attachment(&folder.0.join("图 1.png"));
+        let file = picture.url.clone();
+        host.attach_to_draft(window, picture, None).unwrap();
         send(&host, window, "look").unwrap();
         let first = engine.0.lock().unwrap()[0].clone();
         let files = [

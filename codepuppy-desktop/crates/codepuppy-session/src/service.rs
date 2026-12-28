@@ -2180,6 +2180,9 @@ impl SessionService {
             if !admitted.contains(message_id) {
                 admitted.push(message_id.clone());
             }
+            // One that is attached as well was sent as that.
+            let files = confirmed.named.iter().chain(&confirmed.revisions).map(|(url, file)| (url.clone(), *file));
+            self.snapshot.sent_files.entry(message_id.clone()).or_default().extend(files);
             self.record_agent(session, sent);
             let is_last = self.snapshot.last_models.get(session).is_none_or(|(since, _)| *since <= sent.pressed);
             if let Some(last) = self.snapshot.last_model(submission).filter(|_| is_last) {

@@ -116,6 +116,10 @@ pub struct Draft {
     /// they were at the press. One of which nothing is known goes out as it is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revisions: BTreeMap<String, FileVersion>,
+    /// What the system said at the press of the files its text names. They go out as they are by then, so this holds nothing
+    /// back: it only says afterwards whether one is still what was sent.
+    #[serde(skip)]
+    pub(crate) named: BTreeMap<String, FileVersion>,
     /// The message it is, which came back and which the user changed nothing of since: pressed again it is that one and
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -486,6 +490,8 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// What the files of those were as they were sent, by their addresses.
+    pub(crate) sent_files: BTreeMap<MessageId, BTreeMap<String, FileVersion>>,
     /// The messages that are commands, by their ids here. Nothing else says that one is a command, and it is known
     /// before the first one goes out. The engine makes messages of its own of them.
     commands: BTreeMap<MessageId, CommandSent>,
@@ -586,6 +592,11 @@ impl Snapshot {
     /// The session that admitted `message_id`.
     pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
+    }
+
+    /// What the file at `url` was as the admitted `message` was sent with it. `None` where nobody knows.
+    pub fn sent_file(&self, message: &MessageId, url: &str) -> Option<FileVersion> {
+        self.sent_files.get(message)?.get(url).copied()
     }
 
     /// The message the user sent from here that `message` of `session` is: itself, or the command the engine made

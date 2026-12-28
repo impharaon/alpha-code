@@ -198,6 +198,17 @@ pub fn read_as_pressed(at_press: &BTreeMap<String, FileVersion>) -> BTreeMap<Str
     unread.filter_map(|(url, was)| Some((url.clone(), read(url, was)?))).collect()
 }
 
+/// What is in the file at `url`, when that is what was sent of it, as which it `was` known then. `None` when it is another
+/// by now, or nobody can tell any more. An address that has the content in it was sent with that.
+pub fn bytes_as_sent(url: &str, was: Option<FileVersion>, limit: u64) -> Option<Vec<u8>> {
+    let bytes = attachment_bytes(url, limit)?;
+    let Some(path) = attachment_path(url) else { return Some(bytes) };
+    let was = was?;
+    let is_read = || was.read == Some(Sha256Digest::hash_bytes(&bytes));
+    // Nothing was written into it since the press, nor while it was read.
+    (is_read() || was.told.is_some() && version_at(&path) == was.told).then_some(bytes)
+}
+
 /// Whether the file at `url` is the one it `was`, by what the system says or by what is in it.
 pub fn is_still_at(url: &str, was: FileVersion) -> bool {
     let is_told = version_now(url, Some(was)).is_some_and(|now| was.is_still(now));

@@ -1055,7 +1055,10 @@ fn taken_in(file: &Value) -> Value {
     inline.map_or_else(
         || {
             let source = json!({ "type": "uri", "uri": file["uri"] });
-            json!({ "data": "", "mime": "text/plain", "source": source, "name": file["name"] })
+            // What kind it is says its content, which this engine goes by the name for.
+            let is_picture = file["name"].as_str().is_some_and(|name| name.ends_with(".png"));
+            let mime = if is_picture { "image/png" } else { "text/plain" };
+            json!({ "data": "", "mime": mime, "source": source, "name": file["name"] })
         },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )

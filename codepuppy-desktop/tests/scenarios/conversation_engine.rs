@@ -50,7 +50,7 @@ use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{ClipboardImage, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
 use entrypoints::*;
 use feature_conversation::{
@@ -563,7 +563,7 @@ fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
     run.quits();
 }
 
-/// Every finished turn goes to the archive of the website once, in order: a question, what a command makes, a
+/// Every finished turn goes to the archive of the website once, in order: a question with a picture, what a command makes, a
 /// message that waited in the queue, and one that steered.
 #[test]
 fn the_finished_turns_are_archived() {
@@ -574,6 +574,15 @@ fn the_finished_turns_are_archived() {
     run.begins();
     // The archive keeps what ends after the sign-in.
     machine.world.clock.advance_millis(1_000);
+    let picture = ClipboardImage::from_rgba(1, 1, &[200, 10, 10, 255]).unwrap().png().to_vec();
+    let place = std::fs::canonicalize(&machine.world.root.path).unwrap().join("inbox/图 1.png");
+    write(&place, &picture);
+    run.rt.drop_files(vec![place], None);
+    let (host, window) = (run.host.clone(), id_of(&run.rt));
+    run.wait("the picture", |_| {
+        let (snapshot, key) = (host.session_snapshot(), host.draft_key(window).unwrap());
+        snapshot.drafts.get(&key).is_some_and(|draft| draft.attachments.len() == 1)
+    });
     let held = run.is_answered("friday", "the report");
     run.queues("monday", &[]);
     machine.gateway.says_next("the slides");
@@ -602,6 +611,9 @@ fn the_finished_turns_are_archived() {
     ];
     assert_eq!(said, turns);
     assert!(archived.iter().all(|turn| turn["engine_session_id"] == archived[0]["engine_session_id"]));
+    let forms = machine.world.platform.state().archive_forms.clone();
+    let has_picture = |form: &Vec<u8>| form.windows(picture.len()).any(|bytes| bytes == picture);
+    assert_eq!(forms.iter().map(has_picture).collect::<Vec<_>>(), [true, false, false, false, false]);
     run.quits();
 }
 

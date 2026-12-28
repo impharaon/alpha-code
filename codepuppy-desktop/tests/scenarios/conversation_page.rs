@@ -22,7 +22,7 @@ mod wave2;
 
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -2002,6 +2002,68 @@ fn a_finished_turn_is_archived_also_when_the_website_was_away() {
     let forms = world.platform.state().archive_forms.clone();
     let has_picture = |form: &Vec<u8>| form.windows(png.len()).any(|bytes| bytes == png);
     assert_eq!(forms.iter().map(has_picture).collect::<Vec<_>>(), [true, false]);
+    quit(host, vec![rt]);
+}
+
+/// The archive has the files of a message as they were sent. One that is another by the end of the turn, whatever its name,
+/// was never sent and stays out; one that was only written again is what it was.
+#[test]
+fn only_the_files_that_were_sent_are_archived() {
+    let world = World::new("chat-archive-files");
+    furnish(&world);
+    world.engine.state().files.push(String::from("named.png"));
+    let folder = PathBuf::from(world.directory().as_str());
+    let picture = |what: &str| format!("the picture {what}").into_bytes();
+    let names = ["kept.png", "changed.png", "written-again.png", "named.png"];
+    for name in names {
+        std::fs::write(folder.join(name), picture(name)).unwrap();
+    }
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    // The archive keeps what ends after the sign-in.
+    world.clock.advance_millis(1_000);
+    let archives = |rt: &mut Runtime<WindowShell>, turns: usize, answer: &str, session: &str| {
+        world.engine.say(session, answer);
+        world.engine.end_turn(session);
+        until(rt, answer, |rt| shows(rt, answer) && node(rt, STOP).is_none());
+        until(rt, "the turn", |_| world.platform.state().archived.len() == turns);
+        let form = world.platform.state().archive_forms.last().unwrap().clone();
+        let has = |what: &str| form.windows(picture(what).len()).any(|bytes| bytes == picture(what));
+        [&names[..], &["never sent"]].concat().into_iter().filter(|what| has(what)).collect::<Vec<_>>()
+    };
+
+    rt.drop_files(names[..3].iter().map(|name| folder.join(name)).collect(), None);
+    until(&mut rt, "the pictures", |rt| attached(rt).len() == 3);
+    let session = send(&world, &mut rt, TALK[0]);
+    let message = world.engine.state().prompts.last().unwrap().1.clone();
+    until(&mut rt, "what is in them", |_| {
+        let (snapshot, message) = (host.session_snapshot(), MessageId::new(message.as_str()).unwrap());
+        let read = |name: &&str| snapshot.sent_file(&message, &format!("file://{}", folder.join(name).display()));
+        names[..3].iter().filter_map(read).filter(|file| file.read.is_some()).count() == 3
+    });
+    std::fs::write(folder.join("changed.png"), picture("never sent")).unwrap();
+    std::fs::write(folder.join("written-again.png"), picture("written-again.png")).unwrap();
+    let attached_ones = archives(&mut rt, 1, TALK[1], &session);
+
+    let names_it = |rt: &mut Runtime<WindowShell>| {
+        fill(rt, COMPOSER, "look at @named");
+        until(rt, "the files", |rt| picks(rt, "named.png").is_some());
+        let file = picks(rt, "named.png").unwrap();
+        press(rt, &file);
+        let before = world.engine.prompts();
+        press(rt, "conversation/send");
+        until(rt, "the prompt", |_| world.engine.prompts() > before);
+    };
+    names_it(&mut rt);
+    let named = archives(&mut rt, 2, TALK[3], &session);
+    names_it(&mut rt);
+    std::fs::write(folder.join("named.png"), picture("never sent")).unwrap();
+    let changed = archives(&mut rt, 3, "both are", &session);
+    assert_eq!(
+        (attached_ones, named, changed),
+        (vec!["kept.png", "written-again.png"], vec!["named.png"], Vec::<&str>::new())
+    );
     quit(host, vec![rt]);
 }
 

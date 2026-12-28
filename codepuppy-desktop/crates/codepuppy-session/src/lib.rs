@@ -41,7 +41,7 @@ use codepuppy_contracts::session::{
 use serde::{Deserialize, Serialize};
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use comments::{ReviewComment, said};
+pub use comments::{CommentWriting, ReviewComment, said};
 pub use composer::{CallKind, CameSince, Looked, MadeKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};

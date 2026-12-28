@@ -84,35 +84,50 @@ impl UserProjects {
         self.run().closed.values().any(|closing| *closing > closings)
     }
 
-    /// What is to be put on record, for whoever does that.
-    pub fn take_unstored(&self) -> Vec<ProjectChange> {
-        std::mem::take(&mut self.run().unstored)
+    /// Whether something the user opened or closed is not on record yet.
+    pub fn owes(&self) -> bool {
+        !self.run().unstored.is_empty()
     }
 
-    /// `changes` were not put on record yet.
-    pub fn keep_unstored(&self, changes: Vec<ProjectChange>) {
-        self.run().unstored.splice(..0, changes);
+    /// The record was removed, and what was to be put there is not any more.
+    pub fn forget(&self) {
+        self.run().unstored.clear();
     }
 
-    /// Puts `changes` on record. Without one the next run asks about a folder. Never from a frame.
-    pub fn store(&self, changes: &[ProjectChange]) {
-        self.0.record.store(changes).ok();
-        // Not before: what starts until then reads there that it is open.
-        for change in changes {
+    /// Puts on record what the user did since, and says whether it is there. What the disk did not take stays owed,
+    /// before whatever they do next. Never from a frame, and one at a time.
+    pub fn store(&self) -> bool {
+        let changes = std::mem::take(&mut self.run().unstored);
+        let is_stored = self.0.record.store(&changes).is_ok();
+        let on_record = self.0.record.read().ok();
+        let mut run = self.run();
+        for change in &changes {
             let ProjectChange::Closed(folder) = change else { continue };
-            let mut run = self.run();
-            if !run.opened.folders().contains(folder) {
+            // Not before: what starts until then reads there that it is open. Once for each time it was closed.
+            let is_there = on_record.as_ref().map_or(!is_stored, |projects| projects.folders().contains(folder));
+            if !is_there && !run.opened.folders().contains(folder) && !run.closed.contains_key(folder) {
                 run.closings += 1;
                 let closing = run.closings;
                 run.closed.insert(folder.clone(), closing);
             }
         }
+        if !is_stored {
+            run.unstored.splice(..0, changes);
+        }
+        is_stored
     }
 
     /// Whether `folder` is a project or lies in one. Looks at the disk, so never from a frame.
     pub fn holds(&self, folder: &CanonicalDirectory) -> bool {
-        let is_open = self.run().opened.holds(folder);
-        is_open || self.0.record.read().is_ok_and(|projects| projects.holds(folder))
+        let (is_open, owed) = {
+            let run = self.run();
+            (run.opened.holds(folder), run.unstored.clone())
+        };
+        is_open
+            || self.0.record.read().is_ok_and(|mut projects| {
+                owed.iter().for_each(|change| projects.apply(change));
+                projects.holds(folder)
+            })
     }
 
     fn run(&self) -> MutexGuard<'_, Run> {

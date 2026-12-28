@@ -1070,12 +1070,12 @@ fn quitting_during_a_credentials_clear_keeps_unsent_drafts_and_unsaved_files() {
         host.poll_background();
         host.flush_background();
     }
-    host.workspace_action(other, WorkspaceAction::EditFile).unwrap();
+    host.workspace_action(other, WorkspaceAction::EditFile { path: String::from("notes.txt") }).unwrap();
     for _ in 0..3 {
         host.poll_background();
         host.flush_background();
     }
-    host.workspace_action(other, WorkspaceAction::EditLine { index: 0 }).unwrap();
+    host.workspace_action(other, WorkspaceAction::EditLine { path: String::from("notes.txt"), index: 0 }).unwrap();
 
     // Hold the engine start that removes connector sign-ins so the credentials clear stays in flight while we quit.
     let starts = outside.engine.hold_starts();

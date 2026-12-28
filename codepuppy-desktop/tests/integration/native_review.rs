@@ -491,3 +491,141 @@ fn a_comment_leads_to_its_line_and_says_when_that_is_not_as_it_was() {
     let begins = "<review-comments>\n- src/main.rs:2 (new, add, outdated)\n  > uno\n";
     assert!(posted(&world).starts_with(begins), "{}", posted(&world));
 }
+
+/// What is typed on a line stays there when the user goes on with another one, with what the input method still holds.
+#[test]
+fn switching_comments_keeps_typed_and_composing_text_on_the_original_line() {
+    use codepuppy_ui::host::Ime;
+    use feature_workspace::{FeatureAction, TurnAction};
+
+    let patch = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,9 +1,10 @@\n 1\n 2\n 3\n 4\n 5\n 6\n-7_old\n+seven\n 8\n+nine\n 10\n";
+    let world = World::new("review-comment-switch");
+    repository(&world.folder.path, &[("src/main.rs", "five\nsix\nseven\neight\nnine\nten\n")]);
+    let (host, mut rt) = window(&world, None);
+    ready_to_chat(&world, &mut rt, "acct_review_switch");
+    let session = send(&world, &mut rt, "update main");
+    world.engine.state().chats.get_mut(&session).unwrap().changed =
+        vec![file("src/main.rs", "modified", (2, 1), patch)];
+    world.engine.end_turn(&session);
+    look(&mut rt);
+    until(&mut rt, "the file", |rt| !rows(rt).is_empty());
+    press(&mut rt, &part(0, DiffPress::Open));
+
+    let row_of = |rt: &Runtime<WindowShell>, needle: &str| {
+        rows(rt).into_iter().find(|(_, text)| text == needle).unwrap_or_else(|| panic!("{needle}: {:?}", rows(rt))).0
+    };
+    let r7 = row_of(&rt, "7 + seven");
+    press(&mut rt, &way(r7, ChangeSide::New));
+    until(&mut rt, "comment editor on line 7", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "检查");
+    rt.ime(Ime::Preedit(String::from("边界"), None, Vec::new()));
+    refresh(&mut rt);
+
+    // Another line is chosen in the middle of a word: all of it stays where it was typed.
+    let r9 = row_of(&rt, "9 + nine");
+    press(&mut rt, &way(r9, ChangeSide::New));
+    until(&mut rt, "comment editor on line 9", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    assert_eq!(
+        (chips(&rt), value(&rt, TURN_COMMENT_KEY)),
+        (vec![(String::from("main.rs:7 · \"检查边界\""), false)], String::new()),
+    );
+
+    // The keyboard stays in the field, as when a screen reader presses the button, and the system says what it
+    // composed there before it hears that it ended.
+    type_text(&mut rt, "第九行");
+    ime(&mut rt, Ime::Preedit(String::from("待定"), None, Vec::new()));
+    let win = rt.state.window();
+    host.workspace_action(
+        win,
+        FeatureAction::Review(TurnAction::EditComment(codepuppy_contracts::session::CommentId(1))),
+    )
+    .unwrap();
+    rt.ime(Ime::Commit(String::from("待定")));
+    refresh(&mut rt);
+    assert_eq!(
+        (chips(&rt), value(&rt, TURN_COMMENT_KEY)),
+        (
+            vec![
+                (String::from("main.rs:7 · \"检查边界\""), false),
+                (String::from("main.rs:9 · \"第九行待定\""), false),
+            ],
+            String::from("检查边界"),
+        ),
+    );
+    type_text(&mut rt, "已核");
+    ime(&mut rt, Ime::Preedit(String::from("实"), None, Vec::new()));
+    press(&mut rt, SAVE);
+    assert_eq!(
+        chips(&rt),
+        vec![
+            (String::from("main.rs:7 · \"检查边界已核实\""), false),
+            (String::from("main.rs:9 · \"第九行待定\""), false),
+        ],
+    );
+}
+
+/// What is typed on a line stays in its chat when the window opens the changes of another one.
+#[test]
+fn what_is_typed_on_a_line_outlives_a_look_at_another_chat() {
+    let world = World::new("review-comment-left");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    let first = reviewed(&world, &mut rt, "acct_review_left");
+    press(&mut rt, &way(4, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "还没写完");
+
+    press(&mut rt, codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY);
+    let second = send(&world, &mut rt, "another change");
+    world.engine.state().chats.get_mut(&second).unwrap().changed = changed();
+    world.engine.end_turn(&second);
+    look(&mut rt);
+    until(&mut rt, "the other files", |rt| texts(rt) == FILES);
+    press(&mut rt, &part(0, DiffPress::Open));
+    assert!(chips(&rt).is_empty(), "it is of the first chat");
+    open_chat(&world, &rt, "/site", &first);
+    until(&mut rt, "the first chat", |rt| chips(rt) == [(String::from("main.rs:2 · \"还没写完\""), false)]);
+
+    // What the user takes away themselves is gone with what they were changing in it.
+    look(&mut rt);
+    until(&mut rt, "the files", |rt| texts(rt) == FILES);
+    press(&mut rt, &part(0, DiffPress::Open));
+    press(&mut rt, &format!("{TURN_COMMENTS_KEY}-1:edit"));
+    until(&mut rt, "the field again", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "！");
+    press(&mut rt, &format!("{COMMENTS}-0:remove"));
+    assert!(chips(&rt).is_empty() && element(&rt, TURN_COMMENT_KEY).is_none());
+}
+
+/// A comment goes with a message while the user changes it: what they type stays to be saved, as a new one.
+#[test]
+fn what_is_typed_outlives_the_message_that_took_its_comment() {
+    let world = World::new("review-comment-sent");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    let session = reviewed(&world, &mut rt, "acct_review_sent");
+    press(&mut rt, &way(4, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "还没写完");
+    press(&mut rt, SAVE);
+    press(&mut rt, &format!("{TURN_COMMENTS_KEY}-1:edit"));
+    until(&mut rt, "the field again", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    type_text(&mut rt, "，再补一句");
+    let sent = world.engine.prompts();
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message", |rt| world.engine.prompts() > sent && chips(rt).is_empty());
+    assert!(posted(&world).contains("note: 还没写完\n"));
+
+    // Its turn changes one file less: the page is of that turn once it is gone.
+    world.engine.state().chats.get_mut(&session).unwrap().changed = changed()[..4].to_vec();
+    world.engine.end_turn(&session);
+    until(&mut rt, "the changes of its turn", |rt| {
+        let texts = texts(rt);
+        texts.iter().any(|text| text == FILES[3]) && !texts.iter().any(|text| text == FILES[4])
+    });
+    let text = element(&rt, TURN_COMMENT_KEY).map(|_| value(&rt, TURN_COMMENT_KEY));
+    assert_eq!(text.as_deref(), Some("还没写完，再补一句"));
+    press(&mut rt, SAVE);
+    // It is about the line as it was in the turn before.
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"还没写完，再补一句\""), true)]);
+}

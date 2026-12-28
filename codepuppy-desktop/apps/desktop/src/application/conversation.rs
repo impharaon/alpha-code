@@ -701,6 +701,9 @@ impl HostCore {
     /// Takes the chat `session` off the list of the chats, and with it what was typed in one that is deleted.
     pub(super) fn unlist_chat(&mut self, session: SessionId, is_deleted: bool) {
         self.kernel.redraw();
+        if is_deleted {
+            self.forget_writing(|draft, _| draft.session.as_ref() == Some(&session));
+        }
         self.conversation.session.apply(codepuppy_session::Command::ChatGone { session, is_deleted }).ok();
         self.drain_checkpoint_notices();
     }

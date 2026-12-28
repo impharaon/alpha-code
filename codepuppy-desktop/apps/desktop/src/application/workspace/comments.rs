@@ -3,7 +3,7 @@
 //! themselves are of the chat's draft (`codepuppy_session`).
 
 use codepuppy_contracts::session::{CommentId, CommentedLine};
-use codepuppy_session::ReviewComment;
+use codepuppy_session::{CommentWriting, DraftKey, ReviewComment};
 use codepuppy_ui::host::Mods;
 use codepuppy_ui::{DiffPress, I18nCatalog, diff_part_key, list_item_key};
 use codepuppy_workspace::{ChatFound, ReviewNote, TurnReview, line_row};
@@ -12,24 +12,12 @@ use feature_workspace::{TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_KEY, Tur
 use super::review::{ReviewPart, line_path};
 use super::*;
 use crate::shell::SystemAsk;
-
-/// A comment that is being written. The line is the one it was begun on, whatever the file becomes meanwhile.
-pub(super) struct Writing {
-    line: CommentedLine,
-    /// The comment that gets this text; a new one is none yet.
-    of: Option<CommentId>,
-    text: String,
-}
+use crate::windows::TextOwner;
 
 /// The line, of the changes of this chat, that a window goes to once they are read.
 pub(super) type Jump = (SessionId, CommentedLine);
 
 impl ReviewPart {
-    /// The text of the comment that is being written.
-    pub(super) fn comment_text(&self) -> Option<&str> {
-        self.writing.as_ref().map(|writing| writing.text.as_str())
-    }
-
     /// What stands under the lines of `review`, the changes of `session`, and about which line: of `comments`
     /// those that are still about it, and the one that is being written.
     pub(super) fn notes(
@@ -44,7 +32,7 @@ impl ReviewPart {
             side: *side,
             line: *line,
         };
-        let editor = |writing: &Writing| {
+        let editor = |writing: &CommentWriting| {
             let label = catalog.text(Message::WorkspaceTurnCommentLabel);
             let label = label.replace("{line}", &writing.line.line.to_string());
             TurnNote::Edited { label, text: writing.text.clone(), is_new: writing.of.is_none() }
@@ -56,7 +44,8 @@ impl ReviewPart {
             let open = writing.filter(|writing| writing.of == Some(comment.id));
             notes.push((place(&comment.line), open.map_or_else(written, editor)));
         }
-        let new = writing.filter(|writing| writing.of.is_none());
+        // One whose comment went with a message is a new one now.
+        let new = writing.filter(|writing| !comments.iter().any(|comment| Some(comment.id) == writing.of));
         notes.extend(new.map(|writing| (place(&writing.line), editor(writing))));
         notes.into_iter().unzip()
     }
@@ -96,24 +85,23 @@ impl HostCore {
         action: TurnAction,
     ) {
         match action {
+            // A line that is not there any more has none.
             TurnAction::Comment { path, side, line } => {
-                let line = review.commented(&path, side, line);
-                self.begin_comment(window, line.map(|line| Writing { line, of: None, text: String::new() }));
+                if let Some(line) = review.commented(&path, side, line) {
+                    self.begin_comment(window, line, None);
+                }
             }
             TurnAction::EditComment(id) => {
-                let found = self.comments_in(window).iter().find(|comment| comment.id == id).cloned();
-                self.begin_comment(window, found.map(|it| Writing { line: it.line, of: Some(id), text: it.note }));
+                let there = self.comments_in(window).iter().find(|comment| comment.id == id);
+                if let Some(line) = there.map(|comment| comment.line.clone()) {
+                    self.begin_comment(window, line, Some(id));
+                }
             }
             TurnAction::RemoveComment(id) => self.remove_comment(window, id),
             TurnAction::SaveComment | TurnAction::CancelComment => {
-                let is_saved = action == TurnAction::SaveComment;
-                let mut own = self.own::<WorkspaceScope>();
-                let writing = own.window(window).map(|part| &mut part.review.writing);
-                // Without a word it is no comment yet.
-                let ends = |writing: &mut Writing| !is_saved || !writing.text.trim().is_empty();
-                let Some(writing) = writing.and_then(|writing| writing.take_if(ends)) else { return };
-                if is_saved {
-                    self.write_comment(window, writing.of, writing.line.clone(), writing.text.trim().to_owned());
+                let Some(writing) = self.take_writing(window) else { return };
+                if action == TurnAction::SaveComment && !self.conversation.put_comment_down(&writing) {
+                    return self.write(window, writing);
                 }
                 self.back_to_line(window, session, review, &writing);
             }
@@ -121,11 +109,52 @@ impl HostCore {
         }
     }
 
-    /// The window writes `writing`, in place of what it wrote before. A line that is not there any more has none.
-    fn begin_comment(&mut self, window: WindowId, writing: Option<Writing>) {
-        let Some(writing) = writing else { return };
+    /// Takes what `window` writes about a line, with what the input method still holds of it.
+    fn take_writing(&mut self, window: WindowId) -> Option<CommentWriting> {
+        self.windows.redraw(window);
+        let composing = self.windows.get_mut(&window)?.page_composing.as_mut();
+        let held = composing.filter(|open| open.field == TURN_COMMENT_KEY).map(|open| std::mem::take(&mut open.shown));
+        let mut writing = self.own::<WorkspaceScope>().window(window)?.review.writing.take()?;
+        writing.text += &held.unwrap_or_default();
+        Some(writing)
+    }
+
+    /// `window` writes `writing`.
+    fn write(&mut self, window: WindowId, writing: CommentWriting) {
         if let Some(part) = self.own::<WorkspaceScope>().window(window) {
             part.review.writing = Some(writing);
+        }
+    }
+
+    /// `window` opens something of the changes of `session`: what it writes about those of another chat stays there.
+    pub(super) fn leave_other_comment(&mut self, window: WindowId, session: &SessionId) {
+        let is_other = |state: &WindowState| !state.parts.workspace().review.is_of(session);
+        if self.windows.get(&window).is_some_and(is_other)
+            && let Some(writing) = self.take_writing(window)
+        {
+            self.conversation.put_comment_down(&writing);
+        }
+    }
+
+    /// The user removed what `is_gone` names, a draft or a comment of it: what was being written there goes with it.
+    pub(in crate::application) fn forget_writing(&mut self, is_gone: impl Fn(&DraftKey, Option<CommentId>) -> bool) {
+        for window in self.windows.ids() {
+            if let Some(part) = self.own::<WorkspaceScope>().window(window) {
+                part.review.writing.take_if(|writing| is_gone(&writing.draft, writing.of));
+            }
+        }
+    }
+
+    /// The window writes on `line`: a new comment, or the one that is there. What it wrote before stays with its own
+    /// line, and the one it writes already goes on.
+    fn begin_comment(&mut self, window: WindowId, line: CommentedLine, of: Option<CommentId>) {
+        let Some(draft) = self.draft_key(window) else { return };
+        if self.text_owner(window, TURN_COMMENT_KEY) != Some(TextOwner::Comment(line.clone(), of)) {
+            if let Some(before) = self.take_writing(window) {
+                self.conversation.put_comment_down(&before);
+            }
+            let writing = self.conversation.begin_comment(draft, line, of);
+            self.write(window, writing);
         }
         self.windows.ask_system(window, SystemAsk::Focus(TURN_COMMENT_KEY));
         self.windows.ask_system(window, SystemAsk::Reveal(TURN_COMMENT_EDITOR_KEY.to_owned()));
@@ -133,7 +162,7 @@ impl HostCore {
 
     /// The keyboard goes back to where `writing` was begun: to the button of a new comment, or to the line of
     /// the one that was changed.
-    fn back_to_line(&mut self, window: WindowId, session: &SessionId, review: &TurnReview, writing: &Writing) {
+    fn back_to_line(&mut self, window: WindowId, session: &SessionId, review: &TurnReview, writing: &CommentWriting) {
         let CommentedLine { path, side, line, .. } = &writing.line;
         let Some(file) = review.files.iter().position(|file| file.path == *path) else { return };
         let (notes, _) = self.line_notes(window, session, review);
@@ -188,6 +217,7 @@ impl HostCore {
     /// it was any more, its file is shown.
     fn show_line(&mut self, window: WindowId, session: SessionId, review: &TurnReview, line: &CommentedLine) {
         let Some(at) = review.files.iter().position(|file| file.path == line.path) else { return };
+        self.leave_other_comment(window, &session);
         let mut own = self.own::<WorkspaceScope>();
         let Some(part) = own.window(window).map(|part| &mut part.review) else { return };
         let view = part.view_for(&session);

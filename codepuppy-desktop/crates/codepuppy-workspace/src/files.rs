@@ -122,6 +122,18 @@ pub struct GitChange {
     pub seen: Option<RevisionToken>,
 }
 
+/// The revision token of a git submodule at commit `oid`.
+pub fn git_submodule_revision(oid: &str) -> RevisionToken {
+    RevisionToken::of_bytes(format!("codepuppy:git:submodule:{oid}").as_bytes())
+}
+
+/// Marks a listed git entry whose version could not be told when the list was drawn (a folder without a commit, an
+/// unreadable file, or a file beyond the open budget on a system without an inode-change clock). Neither stage
+/// nor revert changes it.
+pub fn uncomparable_git_revision() -> RevisionToken {
+    RevisionToken::of_bytes(b"codepuppy:git:uncomparable:v1\0")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GitLineKind {
     Context,

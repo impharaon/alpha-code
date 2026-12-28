@@ -979,7 +979,8 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
     let shown = ViewProps { edit: FileEdit::Yes, ..on(WorkspaceTab::Preview) };
     let rt = runtime(view(&shown), Locale::ZhCn);
     assert!(has(&rt, "workspace/preview-text") && !has(&rt, DRAFT_KEY));
-    assert_eq!(press_entry(&shown, FILE_MENU_KEY, "编辑文件"), Some(FeatureAction::EditFile));
+    let main_path = || String::from("src/main.rs");
+    assert_eq!(press_entry(&shown, FILE_MENU_KEY, "编辑文件"), Some(FeatureAction::EditFile { path: main_path() }));
     // The app keeps a protected file itself. The entry stays and says why.
     for (edit, offers) in [(FileEdit::No, None), (FileEdit::Protected, Some(false))] {
         let props = ViewProps { edit, ..shown.clone() };
@@ -1020,12 +1021,12 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
     assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some("three")));
 
     let expected = [
-        ("… −2", FeatureAction::ListLines { from: 0 }),
-        ("3  two", FeatureAction::EditLine { index: 2 }),
-        ("4  3", FeatureAction::EditLine { index: 3 }),
-        ("    ＋ ↵", FeatureAction::InsertLine),
-        ("    － ↵", FeatureAction::RemoveLine),
-        ("… +5", FeatureAction::ListLines { from: 4 }),
+        ("… −2", FeatureAction::ListLines { path: main_path(), from: 0 }),
+        ("3  two", FeatureAction::EditLine { path: main_path(), index: 2 }),
+        ("4  3", FeatureAction::EditLine { path: main_path(), index: 3 }),
+        ("    ＋ ↵", FeatureAction::InsertLine { path: main_path() }),
+        ("    － ↵", FeatureAction::RemoveLine { path: main_path() }),
+        ("… +5", FeatureAction::ListLines { path: main_path(), from: 4 }),
     ];
     let choices = expected.clone().map(|(label, _)| Choice::text(DRAFT_OPTION_KEY, label.to_owned(), false, true));
     for (index, (label, action)) in expected.into_iter().enumerate() {
@@ -1034,9 +1035,9 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
         assert_eq!(intent_action(&edited, intent), Some(action));
     }
     let intent = press(&mut rt, "workspace/file-save").unwrap();
-    assert_eq!(intent_action(&edited, intent), Some(FeatureAction::SaveFile));
+    assert_eq!(intent_action(&edited, intent), Some(FeatureAction::SaveFile { path: main_path() }));
     let intent = press(&mut rt, "workspace/file-discard").unwrap();
-    assert_eq!(intent_action(&edited, intent), Some(FeatureAction::DiscardFile));
+    assert_eq!(intent_action(&edited, intent), Some(FeatureAction::DiscardFile { path: main_path() }));
 
     // Nothing to save, or a save on its way: neither starts another one.
     for draft in [DraftView { changed: false, ..draft.clone() }, DraftView { saving: true, ..draft.clone() }] {
@@ -1048,21 +1049,43 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
     let away = ViewProps { draft: Some(DraftView { selected: None, ..draft }), ..edited };
     let rt = runtime(view(&away), Locale::ZhCn);
     assert!(!has(&rt, FOLDER_INPUT_KEY));
-    assert_eq!(intent_action(&away, UiIntent::Command(EDIT_FILE_COMMAND)), Some(FeatureAction::EditFile));
+    assert_eq!(
+        intent_action(&away, UiIntent::Command(EDIT_FILE_COMMAND)),
+        Some(FeatureAction::EditFile { path: main_path() }),
+    );
 }
 
 #[test]
 fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
     use DraftStep::{LookUp, Overwrite, Recreate, Save};
+    let main_path = || String::from("src/main.rs");
     for (step, key, label, discard, action) in [
-        (Save, "workspace/file-save", "保存文件", "放弃修改", FeatureAction::SaveFile),
-        (LookUp, "workspace/file-save", "核对保存结果", "放弃修改", FeatureAction::SaveFile),
-        (Overwrite, "workspace/file-overwrite", "覆盖保存", "使用磁盘版本", FeatureAction::OverwriteFile),
-        (Recreate, "workspace/file-overwrite", "重新创建", "放弃修改", FeatureAction::OverwriteFile),
+        (Save, "workspace/file-save", "保存文件", "放弃修改", FeatureAction::SaveFile { path: main_path() }),
+        (LookUp, "workspace/file-save", "核对保存结果", "放弃修改", FeatureAction::SaveFile { path: main_path() }),
+        (
+            Overwrite,
+            "workspace/file-overwrite",
+            "覆盖保存",
+            "使用磁盘版本",
+            FeatureAction::OverwriteFile { path: main_path() },
+        ),
+        (
+            Recreate,
+            "workspace/file-overwrite",
+            "重新创建",
+            "放弃修改",
+            FeatureAction::OverwriteFile { path: main_path() },
+        ),
     ] {
         let problem = Some(DraftProblemView { message: Message::WorkspaceDiskFull, step });
         // What is typed may say what the disk does by now: the way out is there all the same.
-        let draft = DraftView { lines: vec![(0, String::new())], line_count: 1, problem, ..DraftView::default() };
+        let draft = DraftView {
+            path: main_path(),
+            lines: vec![(0, String::new())],
+            line_count: 1,
+            problem,
+            ..DraftView::default()
+        };
         let props = ViewProps { draft: Some(draft.clone()), ..on(WorkspaceTab::Preview) };
         let tree = view(&props);
         assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
@@ -1085,7 +1108,13 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
 #[test]
 fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
     let problem = DraftProblemView { message: Message::WorkspaceFileOutside, step: DraftStep::Elsewhere };
-    let draft = DraftView { changed: true, line_count: 1, problem: Some(problem), ..DraftView::default() };
+    let draft = DraftView {
+        path: String::from("src/main.rs"),
+        changed: true,
+        line_count: 1,
+        problem: Some(problem),
+        ..DraftView::default()
+    };
     let props = ViewProps { draft: Some(draft), ..on(WorkspaceTab::Preview) };
     let tree = view(&props);
     assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
@@ -1097,7 +1126,7 @@ fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
     assert_eq!(a11y(&rt, "workspace/draft-elsewhere").label(), Some("修改还在，可以放弃修改或选择其他文件"));
     assert_eq!(a11y(&rt, "workspace/file-discard").label(), Some("放弃修改"));
     let discard = press(&mut rt, "workspace/file-discard").unwrap();
-    assert_eq!(intent_action(&props, discard), Some(FeatureAction::DiscardFile));
+    assert_eq!(intent_action(&props, discard), Some(FeatureAction::DiscardFile { path: String::from("src/main.rs") }));
 }
 
 /// A terminal that shows `text`.

@@ -232,13 +232,13 @@ impl Documents {
 
     /// Tells the chats that are open of the checks that waited, or has the office program brought here for them.
     pub fn go_on_with_checks(self: &Arc<Self>) {
-        let Ok(folder) = self.check_folder() else { return };
         let (mut due, mut waiting) = (Vec::new(), BTreeSet::new());
         {
             let mut now = self.now();
             if now.is_closed {
                 return;
             }
+            let Ok(folder) = self.check_folder() else { return };
             let is_ready = now.office.is_ready();
             now.checks(&folder);
             let Now { checks, goes_on, told, .. } = &mut *now;

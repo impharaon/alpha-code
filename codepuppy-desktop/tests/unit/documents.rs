@@ -6,7 +6,8 @@ use std::os::unix::fs::symlink;
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_engine::sidecar_wire::{
@@ -17,6 +18,8 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_storage::resolve_data_layout;
 use serde_json::json;
 
+use super::super::containers::GONE_WITHIN;
+use super::super::managed_engine::tests::EndingEngine;
 use super::super::pinned_files::PINNED_FILES_MANIFEST;
 use super::*;
 
@@ -139,8 +142,13 @@ impl Bench {
 
     /// An engine that listens, with the project open.
     fn engine(&self, generation: u64) -> Engine {
+        self.engine_behind(generation, 1_000)
+    }
+
+    /// The same behind a pipe with room for so many notices.
+    fn engine_behind(&self, generation: u64, room: usize) -> Engine {
         let documents = Documents::new(self.kit(), EngineGeneration::new(generation), Arc::clone(&self.in_use));
-        let (tells, told) = mpsc::channel();
+        let (tells, told) = mpsc::sync_channel(room);
         documents.speak_by(Box::new(move |notice| tells.send(notice).unwrap()));
         let engine = Engine { documents: Arc::new(documents), told };
         engine.opens(&self.place("project"), "first");
@@ -196,6 +204,16 @@ impl Engine {
             DocumentAnswer::Failed(why) => Err(why),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn defers(&self, check: &DeferredDocumentCheck) -> DocumentAnswer {
+        self.asks(&DocumentRequest::Defer { input: Box::new(check.clone()) })
+    }
+
+    /// The chats of `location` go on with the checks that waited.
+    fn goes_on_in(&self, location: &DocumentPlace) {
+        self.documents.at_once(&DocumentRequest::ReadyRegister { location: location.clone() });
+        self.documents.go_on_with_checks();
     }
 
     /// What it is told next, but for how far a download is.
@@ -463,12 +481,10 @@ fn drawn(bench: &Bench) -> Drawn {
     Drawn { artifact, request, job }
 }
 
-#[test]
-fn a_check_that_waited_goes_on_in_its_chat_once() {
-    let bench = Bench::new(b"image");
-    let place = bench.has_office();
-    let Drawn { artifact, request, .. } = drawn(&bench);
-    let check = DeferredDocumentCheck {
+/// The check of that document, which its chat asks for before the office program is there.
+fn check(bench: &Bench) -> DeferredDocumentCheck {
+    let Drawn { artifact, request, .. } = drawn(bench);
+    DeferredDocumentCheck {
         id: String::from("check_1"),
         location: bench.place("project"),
         session: String::from("ses_1"),
@@ -479,23 +495,25 @@ fn a_check_that_waited_goes_on_in_its_chat_once() {
         revision: 0,
         state: DeferredCheckState::Admitted,
         report: None,
-    };
-    let defer = |engine: &Engine, check: &DeferredDocumentCheck| {
-        engine.asks(&DocumentRequest::Defer { input: Box::new(check.clone()) })
-    };
+    }
+}
+
+#[test]
+fn a_check_that_waited_goes_on_in_its_chat_once() {
+    let bench = Bench::new(b"image");
+    let place = bench.has_office();
+    let check = check(&bench);
     let kept = || json_at(bench.data("document-runtime").join("checks/check_1.json"));
     let engine = bench.engine(7);
     let of_another = DeferredDocumentCheck { session: String::from("ses_2"), ..check.clone() };
-    assert!(matches!(defer(&engine, &of_another), DocumentAnswer::Failed(_)), "it is not the check of that chat");
-    assert_eq!(defer(&engine, &check), DocumentAnswer::Done);
+    assert!(matches!(engine.defers(&of_another), DocumentAnswer::Failed(_)), "it is not the check of that chat");
+    assert_eq!(engine.defers(&check), DocumentAnswer::Done);
     assert_eq!(kept()["state"], "waiting-runtime");
     // Nobody goes on with it here, and the application ends.
     engine.documents.close();
 
     let engine = bench.engine(8);
-    let ready_for = |location: &DocumentPlace| DocumentRequest::ReadyRegister { location: location.clone() };
-    engine.documents.at_once(&ready_for(&check.location));
-    engine.documents.go_on_with_checks();
+    engine.goes_on_in(&check.location);
     assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
     engine.tried(&engine.is_to_try(), "%PDF-1.7");
     assert_eq!(engine.hears_state(), ready(&place));
@@ -505,8 +523,7 @@ fn a_check_that_waited_goes_on_in_its_chat_once() {
     engine.documents.go_on_with_checks();
     assert!(engine.told.try_recv().is_err());
     engine.documents.at_once(&DocumentRequest::ReadyUnregister { location: check.location.clone() });
-    engine.documents.at_once(&ready_for(&check.location));
-    engine.documents.go_on_with_checks();
+    engine.goes_on_in(&check.location);
     assert_eq!(engine.hears(), DocumentNotice::CheckReady(Box::new(told)));
     let admitted = |notification: &str| CheckAdmission::Admitted {
         check: check.id.clone(),
@@ -516,6 +533,53 @@ fn a_check_that_waited_goes_on_in_its_chat_once() {
     assert_eq!(kept()["state"], "admitted");
     engine.documents.go_on_with_checks();
     assert!(engine.told.try_recv().is_err());
+}
+
+/// An engine crashed as its office program was found to work. Whoever saw that still waits for a container of it when a
+/// data clear has it end. It counts as gone once all of it is: what went on for it until then leaves nothing in the
+/// folder the next engine makes its documents in.
+#[test]
+fn an_engine_that_crashed_is_gone_only_when_nothing_goes_on_for_it() {
+    let bench = Bench::new(b"image");
+    let place = bench.has_office();
+    let check = check(&bench);
+    // It takes what it is told only as somebody listens.
+    let engine = bench.engine_behind(7, 0);
+    assert_eq!(engine.defers(&check), DocumentAnswer::Done);
+    let ending = EndingEngine::new(&bench.root.join("data"), Arc::clone(&engine.documents));
+    engine.goes_on_in(&check.location);
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    engine.tried(&engine.is_to_try(), "%PDF-1.7");
+    let until = Instant::now() + PATIENCE;
+    let waits = |what: &str| {
+        assert!(Instant::now() < until, "{what}");
+        thread::sleep(Duration::from_millis(2));
+    };
+    while !engine.documents.now().office.is_ready() {
+        waits("the trial");
+    }
+    // Its documents are about to say so, and then to go on with the check.
+    let broke = Instant::now();
+    let sees = ending.breaks();
+    assert!(ending.is_released());
+    let waited = broke.elapsed();
+
+    let documents = bench.data("document-runtime");
+    fs::remove_dir_all(&documents).unwrap();
+    bench.kit();
+    assert_eq!(engine.hears_state(), ready(&place));
+    // What it was about to do is done once it is told of the check, or nobody has the documents any more.
+    while Arc::strong_count(&engine.documents) > 1 && engine.told.try_recv().is_err() {
+        waits("the end of what went on");
+    }
+    assert_eq!(
+        names(&documents),
+        Vec::<String>::new(),
+        "{:?}",
+        fs::read_to_string(documents.join("checks/check_1.json"))
+    );
+    assert!(waited >= GONE_WITHIN, "its container was waited for no more after {waited:?}");
+    sees.join().unwrap();
 }
 
 #[test]

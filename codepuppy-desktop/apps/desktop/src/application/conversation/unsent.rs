@@ -16,6 +16,7 @@ impl ConversationScope {
             host_sends: BTreeMap::new(),
             offers: BTreeMap::new(),
             usages: ChatUsages::default(),
+            pictures: codepuppy_preview::PictureShelf::default(),
             unsent: BTreeMap::new(),
             unsent_by_session: BTreeMap::new(),
             became: Vec::new(),

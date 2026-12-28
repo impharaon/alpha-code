@@ -42,6 +42,7 @@ pub mod bindings {
     pub mod gone;
     pub mod models;
     pub mod palette;
+    pub mod pictures;
     pub mod problems;
     pub mod project_trust;
     pub(crate) mod providers;

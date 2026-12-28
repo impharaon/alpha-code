@@ -2825,6 +2825,115 @@ messages! {
     StepPayerUser = "step.payer.user" { zh: "自带密钥", en: "Your own key" }
     StepModelInsteadOf = "step.model.instead-of" { zh: "未用 {}", en: "not {}" }
 
+    PictureTitle = "picture.title" { zh: "生成图片", en: "Image" }
+    PictureMaking = "picture.state.running" { zh: "正在生成", en: "Generating" }
+    PictureSaving = "picture.state.saving" { zh: "已生成，正在存到本机", en: "Saving to this Mac" }
+    PictureRefused = "picture.state.refused" { zh: "没有开始", en: "Not started" }
+    PictureNotSaved = "picture.state.undelivered" { zh: "没存到本机", en: "Not saved" }
+    PictureCancelled = "picture.state.cancelled" { zh: "已取消", en: "Cancelled" }
+    PicturePlaceSaving = "picture.tray.saving" { zh: "正在存到本机", en: "Saving to this Mac" }
+    PicturePlaceInCloud = "picture.tray.undelivered" { zh: "图片还在云端", en: "The image is still in the cloud" }
+    PictureHint = "picture.hint" { zh: "好了会显示在这里", en: "It will show up here when ready." }
+    PictureView = "picture.view" { zh: "查看大图", en: "View larger" }
+    PictureViewOf = "picture.view-of" { zh: "查看大图：{}", en: "View larger: {}" }
+    PictureSaveTo = "picture.save-to" { zh: "保存到…", en: "Save to…" }
+    PictureOpen = "picture.open-preview" { zh: "用「预览」打开", en: "Open in Preview" }
+    PictureDetails = "picture.details" { zh: "详情", en: "Details" }
+    PictureHideDetails = "picture.hide-details" { zh: "收起详情", en: "Hide details" }
+    PictureTopUp = "picture.billing" { zh: "去充值", en: "Top up" }
+    PictureFetchAgain = "picture.retry" { zh: "重新下载", en: "Download again" }
+    PicturePromptMore = "picture.prompt-more" { zh: "展开全文", en: "Show full prompt" }
+    PicturePromptLess = "picture.prompt-less" { zh: "收起", en: "Show less" }
+    PictureFactFile = "picture.fact.file" { zh: "文件", en: "File" }
+    PictureFactCheck = "picture.fact.check" { zh: "校验", en: "Check" }
+    PictureFactCheckOk = "picture.fact.check-ok" { zh: "与云端一致", en: "Matches the cloud" }
+    PictureFactSource = "picture.fact.source" { zh: "来源", en: "Source" }
+    PictureFactSourceValue = "picture.fact.source-value" { zh: "Code Puppy 云 · 图片生成", en: "Code Puppy Cloud · Image" }
+    PictureRefusedAllowance = "picture.refused.allowance.title" {
+        zh: "本期的云端额度已经用完",
+        en: "This period’s cloud allowance is used up"
+    }
+    PictureRefusedAllowanceHelp = "picture.refused.allowance.body" { zh: "充值后让助手再画一次。", en: "Top up, then ask again." }
+    PictureRefusedWallet = "picture.refused.wallet.title" {
+        zh: "钱包余额不够画这张图",
+        en: "Not enough wallet balance for this image"
+    }
+    PictureRefusedWalletHelp = "picture.refused.wallet.body" { zh: "充值后让助手再画一次。", en: "Top up, then ask again." }
+    PictureRefusedSuspended = "picture.refused.suspended.title" {
+        zh: "账户暂时不能使用云端功能",
+        en: "This account can’t use cloud features right now"
+    }
+    PictureRefusedSuspendedHelp = "picture.refused.suspended.body" {
+        zh: "到账户页查看原因。",
+        en: "The account page shows why."
+    }
+    PictureRefusedRate = "picture.refused.rate.title" { zh: "提交得太频繁了", en: "Too many requests" }
+    PictureRefusedRateHelp = "picture.refused.rate.body" { zh: "稍等一分钟，再让助手试一次。", en: "Wait a minute, then ask again." }
+    PictureRefusedTooLong = "picture.refused.too-long.title" {
+        zh: "描述超过了 4000 字",
+        en: "The prompt is over 4000 characters"
+    }
+    PictureRefusedTooLongHelp = "picture.refused.too-long.body" {
+        zh: "让助手把描述写短一些再试。",
+        en: "Ask for a shorter prompt and try again."
+    }
+    PictureRefusedNetwork = "picture.refused.network.title" {
+        zh: "没有连上 Code Puppy 云",
+        en: "Couldn’t reach Code Puppy Cloud"
+    }
+    PictureRefusedNetworkHelp = "picture.refused.network.body" {
+        zh: "检查网络后，让助手再试一次。",
+        en: "Check the network, then ask again."
+    }
+    PictureRefusedOther = "picture.refused.other.title" { zh: "云端没有接受这次请求", en: "The cloud didn’t accept this request" }
+    PictureRefusedOtherHelp = "picture.refused.other.body" { zh: "让助手再试一次。", en: "Ask again." }
+    PictureCancelledTitle = "picture.cancelled.title" { zh: "这次生成已经取消", en: "This generation was cancelled" }
+    PictureKeptNetwork = "picture.undelivered.network.title" {
+        zh: "下载时网络中断了",
+        en: "The network dropped during download"
+    }
+    PictureKeptNetworkHelp = "picture.undelivered.network.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+    PictureKeptIncomplete = "picture.undelivered.incomplete.title" {
+        zh: "下载到的文件不完整",
+        en: "The downloaded file was incomplete"
+    }
+    PictureKeptIncompleteHelp = "picture.undelivered.incomplete.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+    PictureKeptSignedOut = "picture.undelivered.auth.title" {
+        zh: "登录已过期，下载被拒绝",
+        en: "Sign-in expired; the download was refused"
+    }
+    PictureKeptSignedOutHelp = "picture.undelivered.auth.body" {
+        zh: "重新登录后再点重新下载。",
+        en: "Sign in again, then download again."
+    }
+    PictureKeptGone = "picture.undelivered.gone.title" { zh: "云端的这张图已经不在了", en: "This image is no longer in the cloud" }
+    PictureKeptGoneHelp = "picture.undelivered.gone.body" {
+        zh: "需要的话，让助手重新生成一张。",
+        en: "Ask for a new one if you need it."
+    }
+    PictureKeptFull = "picture.undelivered.full.title" {
+        zh: "这个项目存放云端结果的空间满了",
+        en: "This project’s space for cloud results is full"
+    }
+    PictureKeptFullHelp = "picture.undelivered.full.body" {
+        zh: "腾出空间后点「重新下载」。",
+        en: "Free up space, then click Download again."
+    }
+    PictureKeptOther = "picture.undelivered.other.title" {
+        zh: "图片没能存到这台电脑",
+        en: "The image couldn’t be saved to this Mac"
+    }
+    PictureKeptOtherHelp = "picture.undelivered.other.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
     ContextRules = "context.rules" { zh: "规则与记忆", en: "Rules and memory" }

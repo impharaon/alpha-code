@@ -486,6 +486,104 @@ fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
     assert_eq!(said(&call("c3", "subagent", task, None)), (String::from("查一遍数据"), None, None));
 }
 
+/// A picture the cloud was asked for is told the same live and from the history. Of one nobody knows the end of, and
+/// of another tool, nothing is told.
+#[test]
+fn a_picture_is_told_by_what_its_call_came_to() {
+    use codepuppy_contracts::entities::RequestId;
+    use codepuppy_contracts::primitives::Sha256Digest;
+    use codepuppy_session::timeline::PartPayload;
+    use codepuppy_session::{NotSaved, PictureOutcome, PictureRefusal};
+    let digest = "ab".repeat(32);
+    let shown = |name: &str, kind: &str| {
+        json!({
+            "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": name }, "technicalId": name,
+            "authority": {
+                "kind": kind, "bindingId": "native:codepuppy-cloud", "evidenceDigest": format!("sha256:{digest}"),
+            },
+            "location": { "kind": "local" },
+        })
+    };
+    let told = |name: &str, kind: &str, end: &Value| {
+        let (failure, is_over) = (end.get("failure"), !end.is_null());
+        let mut metadata = json!({ "codepuppyDisplay": shown(name, kind) });
+        failure.into_iter().for_each(|failure| metadata["codepuppyCloudFailure"] = failure.clone());
+        let data = |mut data: Value| {
+            data["assistantMessageID"] = json!("msg_b");
+            data["id"] = json!("c1");
+            data
+        };
+        let (input, content) = (json!({ "prompt": "a cat" }), json!([{ "type": "text", "text": end.to_string() }]));
+        let mut events = vec![
+            event("evt_1", "session.tool.input.started", data(json!({ "name": name }))),
+            event("evt_2", "session.tool.called", data(json!({ "input": input }))),
+            event("evt_3", "session.tool.progress", data(json!({ "metadata": metadata }))),
+        ];
+        let error = json!({ "type": "x", "message": "no" });
+        let mut state = json!({ "status": "running", "input": input, "metadata": metadata });
+        if is_over && failure.is_some() {
+            events.push(event("evt_4", "session.tool.failed", data(json!({ "error": error, "metadata": metadata }))));
+            (state["status"], state["error"]) = (json!("error"), error);
+        } else if is_over {
+            events.push(event(
+                "evt_4",
+                "session.tool.success",
+                data(json!({ "content": content, "metadata": metadata })),
+            ));
+            (state["status"], state["content"]) = (json!("completed"), content);
+        }
+        let mut projector = projector();
+        let heard = events.iter().flat_map(|event| projector.project(event)).filter_map(|heard| match heard {
+            EngineLiveNotification::SessionEvent { event, .. } => match event.event {
+                TimelineEvent::PartUpserted { part: PartPayload::ToolCall(call), .. } => Some(call.facts.picture),
+                _ => None,
+            },
+            _ => None,
+        });
+        let live = heard.last();
+        let kept = json!({ "id": "msg_b", "type": "assistant", "agent": "build", "time": { "created": 1 }, "content": [
+            { "type": "tool", "id": "c1", "name": name, "state": state, "time": { "created": 1, "ran": 2 } },
+        ] });
+        let (kept, _) = project_history(&[kept], &ToolDisplays::default());
+        let kept = kept.iter().flat_map(|message| &message.parts).find_map(|part| match &part.payload {
+            PartPayload::ToolCall(call) => Some(call.facts.picture.clone()),
+            _ => None,
+        });
+        assert_eq!(live, kept, "{name} {kind} {end}");
+        live.unwrap().map(|picture| {
+            assert_eq!(picture.prompt, "a cat");
+            picture.outcome
+        })
+    };
+    let (tool, cloud) = ("cloud_image_generate", "codepuppy-cloud");
+    let path = "/work/repo/assets/cat.png";
+    let saved = json!({ "saved_path": path, "width": 1024, "height": 768, "sha256": digest });
+    let is_saved = PictureOutcome::Saved {
+        path: String::from(path),
+        digest: Sha256Digest::from_bytes([0xab; 32]),
+        pixels: Some((1024, 768)),
+    };
+    let failed = |certainty: &str, code: &str| json!({ "failure": { "code": code, "certainty": certainty, "request_id": "req_1", "message": "why" } });
+    let request = RequestId::new("req_1").unwrap();
+    let kept = PictureOutcome::Kept { request, why: NotSaved::Network, said: String::from("why") };
+    for (end, wanted) in [
+        (Value::Null, Some(PictureOutcome::Asked)),
+        (saved.clone(), Some(is_saved)),
+        (failed("charged-unsaved", "network"), Some(kept)),
+        (failed("not-run", "account_wallet_insufficient"), Some(PictureOutcome::Refused(PictureRefusal::Wallet))),
+        (failed("not-run", "cancelled"), Some(PictureOutcome::Cancelled)),
+        // It may have been made and paid for.
+        (failed("ran-result-lost", "result-lost"), None),
+        (failed("outcome-unknown", "timeout"), None),
+        // No failure of the cloud: the user did not allow it.
+        (json!({ "failure": null }), None),
+    ] {
+        assert_eq!(told(tool, cloud, &end), wanted, "{end}");
+    }
+    assert_eq!(told("cloud_web_search", cloud, &saved), None);
+    assert_eq!(told(tool, "codepuppy-bundled", &saved), None);
+}
+
 /// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).
 #[test]
 fn what_a_turn_is_at_follows_what_the_engine_does() {

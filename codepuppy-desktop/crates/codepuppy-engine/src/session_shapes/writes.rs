@@ -6,7 +6,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_workspace::{ToolWrite, WriteKind};
 use serde_json::Value;
 
-use super::{StoredTool, StoredToolStatus, ToolDisplay, text};
+use super::{StoredTool, StoredToolStatus, ToolDisplay, answer_of, text};
 
 /// The tool that makes and checks documents, as its provenance names it.
 const DOCUMENT_TOOL: (&str, &str) = ("codepuppy_document", "codepuppy:document");
@@ -69,8 +69,7 @@ fn read_call(tool: &Value, found: &mut MessageWrites) -> Option<()> {
         }
         // The host answers a cloud tool with the file it saved, after it compared it with the cloud's own.
         (_, _, ToolAuthority::CodepuppyCloud { .. }) => {
-            let said = state.content.iter().find_map(|item| text(item, "text"))?;
-            let said: Value = serde_json::from_str(said).ok()?;
+            let said = answer_of(&state.content)?;
             let passed = text(&said, "sha256").and_then(|digest| Sha256Digest::parse_hex(digest).ok());
             wrote(text(&said, "saved_path")?, WriteKind::Document { passed });
         }

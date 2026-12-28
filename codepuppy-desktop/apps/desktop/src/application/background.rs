@@ -193,6 +193,7 @@ impl DesktopHost {
         core.forget_outcomes();
         changed |= core.follow_runtimes();
         changed |= core.follow_activity();
+        core.follow_pictures();
         core.follow_palette();
         core.follow_preview_views();
         core.store_kept();

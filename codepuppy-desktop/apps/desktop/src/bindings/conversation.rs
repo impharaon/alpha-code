@@ -31,8 +31,8 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace,
-    ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, MadePicture, MovingChat, OnItsWay,
+    OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
@@ -42,9 +42,9 @@ use feature_conversation::{
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
     ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
-    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
-    ViewProps, WaitsFor,
+    PictureView, ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView,
+    TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView,
+    TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -293,6 +293,8 @@ pub struct Calls<'a> {
     pub models: &'a ModelsSnapshot,
     /// Whether a child session of this chat currently waits for the user.
     pub child_waits: &'a dyn Fn(&SessionId) -> bool,
+    /// How it is with a picture the cloud was asked for.
+    pub picture: &'a dyn Fn(&MadePicture) -> feature_conversation::PictureStanding,
 }
 
 /// Display name of `model` from `models`, falling back to its raw id.
@@ -362,6 +364,10 @@ fn tool_card(
             status => status,
         },
         time: time(tool.facts.time),
+        // The cloud is not asked for one before the user allowed it.
+        picture: tool.facts.picture.as_ref().filter(|_| !calls.asked.contains(id)).map(|picture| {
+            Box::new(PictureView { prompt: picture.prompt.clone(), standing: (calls.picture)(picture) })
+        }),
         expanded: folds(tool).then(|| calls.opened.contains(id)),
     }
 }
@@ -1255,8 +1261,13 @@ mod tests {
         };
         let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
         let told = |rows: std::ops::Range<usize>| {
-            let calls =
-                Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
+            let calls = Calls {
+                opened: &BTreeSet::new(),
+                asked: &BTreeSet::new(),
+                models: &models,
+                child_waits: &|_| false,
+                picture: &|_| feature_conversation::PictureStanding::Made,
+            };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))

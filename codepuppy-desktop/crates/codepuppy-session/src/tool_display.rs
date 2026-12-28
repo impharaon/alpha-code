@@ -21,12 +21,15 @@ use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::Deserialize;
 
+use crate::made_picture::MadePicture;
 use crate::timeline::Span;
 
 /// Longest tool title a card shows, in characters.
 pub const MAX_TOOL_TITLE_CHARS: usize = 120;
 /// Longest tool summary a card shows, in characters.
 pub const MAX_TOOL_SUMMARY_CHARS: usize = 400;
+/// The most a picture is described with (`ImageGenerationInputV1`), in characters.
+pub const MAX_PICTURE_PROMPT_CHARS: usize = 4_000;
 
 /// Lifecycle of one tool call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -257,6 +260,8 @@ pub struct CallFacts {
     pub error: Option<String>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
     pub subagent: Option<Box<SubagentFacts>>,
+    /// The picture the cloud was asked for.
+    pub picture: Option<Box<MadePicture>>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -350,12 +355,17 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, subagent } = report.facts;
+        let CallFacts { time, purpose, error, subagent, picture } = report.facts;
+        let is_of_the_cloud = matches!(authority, ToolAuthority::CodepuppyCloud { .. });
+        let picture = picture.filter(|_| is_of_the_cloud).map(|picture| {
+            Box::new(MadePicture { prompt: card_text(&picture.prompt, MAX_PICTURE_PROMPT_CHARS), ..*picture })
+        });
         let facts = CallFacts {
             time,
             purpose: told(purpose),
             error: told(error),
             subagent: subagent.filter(|_| redacted_reason.is_none()),
+            picture,
         };
         let summary = said(&report.summary);
         Self {

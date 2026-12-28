@@ -11,6 +11,7 @@ mod composer;
 mod elicitation;
 mod helpers;
 mod models;
+mod pictures;
 mod record;
 mod steps;
 mod turns;
@@ -43,6 +44,7 @@ pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView,
 };
+pub use pictures::{PicturePress, PictureStanding, PictureView};
 pub use record::tools;
 pub use turns::{item_key, turn_key};
 
@@ -282,6 +284,8 @@ pub struct ToolCardView {
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,
+    /// The picture it has the cloud make.
+    pub picture: Option<Box<PictureView>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -822,6 +826,11 @@ pub enum FeatureAction {
     /// Leave the chat as it was before it was taken back.
     UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Do that with the picture of this call.
+    Picture {
+        part: PartId,
+        press: PicturePress,
+    },
     /// Open a block of an answer by itself in the preview: its text, and the words after its fence.
     OpenBlock {
         info: String,
@@ -886,6 +895,7 @@ impl FeatureAction {
             Self::Send | Self::SendWith(_) | Self::SteerQueued(_) | Self::Compact => {
                 &[DrawnFor::Account, DrawnFor::Chat]
             }
+            Self::Picture { .. } => &[DrawnFor::Account, DrawnFor::Chat],
             Self::Page(action) => action.depends_on(),
             Self::EditDraft(_)
             | Self::Stop
@@ -1202,6 +1212,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 return markdown_link(text, number).map(FeatureAction::OpenLink);
             }
             markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
+        }
+        UiIntent::Choose { listbox: pictures::PICTURES, index } => {
+            let (row, number) = props.pressed(index)?;
+            let press = pictures::pressed(row, number)?;
+            Some(FeatureAction::Picture { part: row.part.clone(), press })
         }
         UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),

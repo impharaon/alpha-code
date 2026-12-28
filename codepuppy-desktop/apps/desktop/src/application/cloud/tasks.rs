@@ -427,6 +427,15 @@ impl HostCore {
         }
     }
 
+    /// The user wants the picture of `request`, which is paid for, fetched now.
+    pub(in crate::application) fn fetch_again(&mut self, request: &RequestId) {
+        let Some((run, jobs)) = self.run_of(request).zip(self.cloud.host.read()) else { return };
+        if jobs.retry(&run) == Retry::Fetch {
+            self.follow_cloud_tasks();
+            self.kernel.redraw();
+        }
+    }
+
     fn copy_answer(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) {
         let Some(run) = self.run_of(request) else { return };
         let Some(text) = run.answer else { return };

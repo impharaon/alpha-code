@@ -447,6 +447,23 @@ impl Schedules {
         json!({ "artifacts": self.files.get(job).into_iter().flatten().map(file).collect::<Vec<_>>() })
     }
 
+    /// The answer of the gateway for a picture it had made (`cloud-native-tools.test.ts`): what `files` has of the job
+    /// `image_generate`.
+    fn picture(&self) -> Value {
+        let (id, name, bytes) = self.files["image_generate"].last().unwrap();
+        let artifact = json!({
+            "schemaVersion": 1, "id": id, "source": "cloud", "name": name, "size": bytes.len(), "trust": "platform",
+            "claimedMime": "image/png", "detectedMime": "image/png", "role": "primary",
+            "sha256": codepuppy_contracts::primitives::Sha256Digest::hash_bytes(bytes).to_hex(), "verification": { "status": "verified" },
+            "contentRef": { "kind": "http-stream", "url": format!("/v1/cloud/artifacts/{id}/content"), "auth": "bearer" },
+            "provenance": { "producer": "tool", "tool": "image_generate" },
+        });
+        json!({
+            "provider": "openai", "model": "gpt-image-2.5-flare", "width": 1024, "height": 512, "image_count": 1,
+            "reservation_id": "res_fixture", "input_tokens": 10, "output_tokens": 20, "artifacts": [artifact],
+        })
+    }
+
     fn content(&self, id: &str) -> Reply {
         let file = self.files.values().flatten().find(|(known, ..)| *known == id);
         file.map_or(Reply::Json(404, Value::Null), |(.., bytes)| Reply::Raw(200, Vec::new(), bytes.to_vec()))
@@ -731,6 +748,7 @@ impl Platform {
             }
             "GET /v1/billing/transactions" => Reply::Json(200, ledger_page(&state.ledger, &asked.query)),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
+            "POST /v1/tools/image_generate" => Reply::Json(200, state.schedules.picture()),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             "GET /wallet" if !state.wallet_page.is_empty() => {
                 let html = vec![("Content-Type", String::from("text/html"))];

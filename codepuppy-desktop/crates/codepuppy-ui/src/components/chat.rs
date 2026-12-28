@@ -13,6 +13,7 @@ mod dock;
 mod messages;
 mod offers;
 mod page;
+mod picture;
 mod queue;
 mod steps;
 
@@ -27,5 +28,6 @@ pub use messages::{AnswerFoot, CompactionNote, ModeDot, ProducedFile, QuestionBu
 pub use offers::{OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, offer_row_key};
 pub(super) use page::ChatScroll;
 pub use page::{ChatNotice, ChatPage};
+pub use picture::{PictureCard, PicturePlace, PictureSign};
 pub use queue::{QueuedInput, QueuedInputsBar, queued_menu_key};
 pub use steps::{StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};

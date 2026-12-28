@@ -8,6 +8,7 @@
 use codepuppy_contracts::entities::RequestId;
 
 use crate::DomainError;
+use crate::artifact::GeneratedImage;
 use crate::jobs::{CloudFailure, DispatchOutcome};
 use crate::tools::FirstPartyCloudTool;
 
@@ -44,11 +45,14 @@ pub struct CloudCallFailure {
     pub next: CloudCallNext,
 }
 
+/// What stands before the name the cloud has for an image that was not saved.
+const KEPT_AS: &str = "; the cloud keeps it as ";
+
 impl CloudCallFailure {
     fn refusal_parts(refusal: &CloudFailure) -> (&str, Option<u16>, CloudCallNext, bool) {
         let (code, status) = match refusal {
             CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
-            CloudFailure::PaymentRequired { .. } => ("payment-required", Some(402)),
+            CloudFailure::PaymentRequired { code } => (code.as_deref().unwrap_or("payment-required"), Some(402)),
             CloudFailure::Forbidden => ("forbidden", Some(403)),
             CloudFailure::NotFound => ("not-found", Some(404)),
             CloudFailure::Conflict => ("conflict", Some(409)),
@@ -237,13 +241,19 @@ impl CloudCallFailure {
             certainty: CallCertainty::ChargedUnsaved,
             code: code.to_owned(),
             status: None,
-            message: format!(
-                "the image was generated and charged, but not saved: {why}; the cloud keeps it as {artifact_id}"
-            ),
+            message: format!("the image was generated and charged, but not saved: {why}{KEPT_AS}{artifact_id}"),
             retryable: false,
             request_id: Some(id.clone()),
             next: CloudCallNext::None,
         }
+    }
+
+    /// Where the image that `said` tells is not saved lies once it is, from its project on, when nobody named another
+    /// place for it: `said` is what [`Self::unsaved_image`] says.
+    pub fn place_of_unsaved(said: &str) -> Option<String> {
+        let artifact = said.rsplit_once(KEPT_AS)?.1;
+        let is_name = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
+        (artifact.starts_with("art_") && artifact.bytes().all(is_name)).then(|| GeneratedImage::path_of(artifact))
     }
 
     /// A paid image was generated and charged, but the account changed before it could be saved here.
@@ -253,7 +263,7 @@ impl CloudCallFailure {
             code: String::from("account-changed"),
             status: None,
             message: format!(
-                "the image was generated and charged, but not saved here because the account changed; the cloud keeps it as {artifact_id}"
+                "the image was generated and charged, but not saved here because the account changed{KEPT_AS}{artifact_id}"
             ),
             retryable: false,
             request_id: Some(id.clone()),
@@ -320,6 +330,13 @@ mod tests {
         let unsaved = CloudCallFailure::unsaved_image("disk", "disk full", "art_1", &req());
         assert_eq!((unsaved.certainty, unsaved.retryable), (CallCertainty::ChargedUnsaved, false));
         assert!(unsaved.message.contains("generated and charged, but not saved"));
+        let place = Some(String::from(".codepuppy/runs/art_1/artifacts/image.png"));
+        assert_eq!(CloudCallFailure::place_of_unsaved(&unsaved.message), place);
+        let changed = CloudCallFailure::unsaved_image_account_changed("art_1", &req());
+        assert_eq!(CloudCallFailure::place_of_unsaved(&changed.message), place);
+        for said in ["art_1", &unsaved.message.replace("art_1", "../../notes"), &unsaved.message.replace("art_1", "")] {
+            assert_eq!(CloudCallFailure::place_of_unsaved(said), None, "{said}");
+        }
 
         let lost = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::WebSearch,
@@ -453,5 +470,10 @@ mod tests {
         let payment =
             CloudCallFailure::from_domain_error(&DomainError::Refused(CloudFailure::PaymentRequired { code: None }));
         assert_eq!((payment.code.as_str(), payment.next), ("payment-required", CloudCallNext::CloudAccountStatus));
+        // What it lacks decides what the user is told to do.
+        let code = String::from("account_wallet_insufficient");
+        let refused = DomainError::Refused(CloudFailure::PaymentRequired { code: Some(code.clone()) });
+        let wallet = CloudCallFailure::from_domain_error(&refused);
+        assert_eq!((wallet.code, wallet.next), (code, CloudCallNext::CloudAccountStatus));
     }
 }

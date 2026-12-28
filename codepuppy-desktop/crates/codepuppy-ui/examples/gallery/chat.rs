@@ -9,10 +9,11 @@ use codepuppy_ui::components::{
     ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
     ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown,
     MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
-    ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField,
-    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep,
-    TurnStepState, TurnSteps, offer_row_key,
+    Picture, PictureCard, PicturePlace, PictureSign, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
+    QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow,
+    TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key,
 };
+use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
 const TEXT: &str = "gallery/composer";
@@ -276,6 +277,36 @@ pub fn first(chosen: usize) -> Node {
     ChatPage::first("gallery/chat", say("我们要处理什么？")).composer(nodes![composer("", chosen, true, "")]).into()
 }
 
+/// Pictures the assistant had made: one that is here, one that is made and one that did not get here.
+fn pictures() -> Vec<Node> {
+    let words =
+        "一只在雨里奔跑的橘猫，背后是傍晚的霓虹灯街道，地面积水映出招牌的颜色，画面偏暖，留出右侧三分之一给标题文字";
+    let rgba: Vec<u8> = (0..64).flat_map(|y| (0..96).flat_map(move |x| [40 + x, 90, 40 + y * 2, 255])).collect();
+    let picture = Picture { width: 96, height: 64, rgba: rgba.into() };
+    let place = PicturePlace::Shown { picture, name: say("查看图片").into(), press: GO.into() };
+    let press = |key: &'static str, words: &str| Button::new(key, say(words)).sm().press(GO);
+    let card = |key: &'static str| PictureCard::new(key, say("生成图片"), words);
+    let facts = vec![(say("文件").into(), say("assets/cat.png").into())];
+    nodes![
+        card("gallery/picture")
+            .place(place)
+            .measures(Some(say("1024 × 1024")))
+            .details(facts.clone())
+            .actions(nodes![press("gallery/picture-view", "查看大图"), press("gallery/picture-save", "另存为…"),]),
+        card("gallery/picture-made")
+            .state(PictureSign::Live, say("正在生成"))
+            .since(*BEGAN)
+            .place(PicturePlace::Empty(None))
+            .hint(say("可以先继续聊，图片好了会显示在这里")),
+        card("gallery/picture-kept")
+            .state(PictureSign::Failed, say("图片没有保存到本机"))
+            .place(PicturePlace::Empty(Some(say("图片还在云端").into())))
+            .notice(Tone::Danger, say("网络中断，图片没有下载完"), say("重新获取不会再次扣费。"))
+            .actions(nodes![press("gallery/picture-again", "重新获取")])
+            .details(facts),
+    ]
+}
+
 /// Turns that are over: one with everything, one that was stopped, one that failed, one without an answer.
 pub fn over(chosen: usize) -> Node {
     let files = nodes![AttachmentChip::new("gallery/sent", "需求说明.docx").detail(say("48 KB")).sent()];
@@ -324,6 +355,7 @@ pub fn over(chosen: usize) -> Node {
                     .way("gallery/empty-go", say("修改后再试"), GO),
             ]
         ),
+        turn("gallery/turn-3", pictures()),
     ];
     page(turns, composer("", chosen, false, "")).into()
 }

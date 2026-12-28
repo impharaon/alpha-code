@@ -5,7 +5,6 @@ use codepuppy_contracts::primitives::Sha256Digest;
 
 use super::session;
 use super::timeline::{history, live, message, mid, pid};
-use crate::Command;
 use crate::service::SessionService;
 use crate::timeline::{HistoryExecution, HistoryPart, MessageRole, PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
@@ -13,6 +12,7 @@ use crate::tool_display::{
     ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings,
     sanitize, scrub_secrets, verify_authority,
 };
+use crate::{Command, MadePicture, PictureOutcome};
 
 const CLOUD_BINDING: &str = "native:codepuppy-cloud";
 const OFFICE_BINDING: &str = "bundled:codepuppy-office";
@@ -118,6 +118,24 @@ fn a_binding_copied_from_a_first_party_tool_does_not_badge_another_tool_or_origi
         CLOUD_BINDING,
         &digest(0xab)
     ));
+}
+
+/// Only what the cloud itself made is shown as a picture of its own: another tool could name any file.
+#[test]
+fn a_picture_is_kept_of_the_cloud_alone_and_its_description_without_a_credential() {
+    let picture = || {
+        let outcome = PictureOutcome::Saved { path: String::from("/work/cat.png"), digest: digest(1), pixels: None };
+        Box::new(MadePicture { prompt: String::from("a cat, password=hunter2"), outcome })
+    };
+    let kept = |id: &str, origin: ToolOrigin, claim: ToolAuthority| {
+        let facts = CallFacts { picture: Some(picture()), ..CallFacts::default() };
+        let report = ReportedToolCall { facts, ..report_of(id, origin, claim) };
+        ToolDisplaySnapshotV1::from_report(report, &trusted()).facts.picture
+    };
+    let shown = kept(CLOUD_SEARCH, ToolOrigin::Plugin, cloud(0xab)).expect("the cloud made it");
+    assert_eq!((shown.prompt, shown.outcome), (format!("a cat, password={REDACTED}"), picture().outcome));
+    assert_eq!(kept(THIRD_PARTY_SEARCH, ToolOrigin::Mcp, cloud(0xab)), None);
+    assert_eq!(kept(BUNDLED_DOCUMENT, ToolOrigin::Plugin, office()), None);
 }
 
 #[test]

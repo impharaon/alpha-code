@@ -31,6 +31,7 @@ mod placement;
 mod read;
 mod service;
 mod sheet;
+mod shelf;
 
 pub use answer::{answer_block, answer_language};
 pub use content::{
@@ -54,6 +55,7 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+pub use shelf::{MAX_SHELF_BYTES, OnShelf, PictureShelf, ShelfPicture};
 
 use std::sync::Arc;
 

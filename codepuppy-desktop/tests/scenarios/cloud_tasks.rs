@@ -1,4 +1,5 @@
-//! Tasks the user starts in the cloud from the page of an ability (`ipc.cloud`): the Production composition behind
+//! Tasks the user starts in the cloud from the page of an ability (`ipc.cloud`), and pictures the assistant has it make
+//! in a chat: the Production composition behind
 //! a real headless window, against a platform of the test that takes a task once for each key, as alpha-platform
 //! does. What counts is what the platform was asked, what the page says and what lies in the chosen folder.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,6 +28,8 @@ use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCall
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_session::tool_display::{OwnTools, TrustedBindingSet};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{Env, Runtime};
@@ -50,9 +53,9 @@ const DISPATCH: &str = "POST /v1/cloud/jobs";
 const ADMISSION: &str = "GET /v1/cloud/account-status";
 const REPORT: &[u8] = "# 结论\n三件事".as_bytes();
 
-/// Notes which file is opened.
+/// Notes which file is opened, and of which one a copy is made.
 #[derive(Default)]
-struct Opened(Mutex<Vec<PathBuf>>);
+struct Opened(Mutex<Vec<PathBuf>>, Mutex<Vec<PathBuf>>);
 
 impl SystemFilesPort for Opened {
     fn editors(&self) -> Vec<InstalledEditor> {
@@ -76,8 +79,10 @@ impl SystemFilesPort for Opened {
         Err(SystemFailure::Unsupported)
     }
 
-    fn save_copy(&self, _: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
-        Err(SystemFailure::Unsupported)
+    fn save_copy(&self, handed: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
+        let Handed::OfWorkspace { workspace, file } = handed else { return Err(SystemFailure::Unsupported) };
+        self.1.lock().unwrap().push(workspace.join(file));
+        Ok(())
     }
 }
 
@@ -352,6 +357,142 @@ fn the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat() {
     assert!(tells(&rt, Message::ActivityEnded) && !count(&rt, "1"), "{:?}", drawn(&rt));
     pass(&world, &mut rt, 10 * 60_000);
     assert!(element(&rt, ACTIVITY).is_none(), "{:?}", drawn(&rt));
+}
+
+/// The model of the chat `session` calls the cloud for a picture, as the extension of the engine does, and the chat
+/// hears of the call. Returns what came of it, for [`has_drawn`].
+fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &str) -> CloudCallReply {
+    let input = json!({ "prompt": prompt });
+    {
+        let mut engine = world.engine.state();
+        let mut tell = |kind: &str, mut data: Value| {
+            (data["sessionID"], data["assistantMessageID"]) = (json!(session), json!(format!("msg_{id}")));
+            (data["id"], data["name"]) = (json!(id), json!("cloud_image_generate"));
+            engine.publish(kind, &data, session);
+        };
+        tell("session.step.started", json!({}));
+        tell("session.tool.input.started", json!({}));
+        tell("session.tool.called", json!({ "input": input }));
+        tell("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": of_the_cloud() } }));
+    }
+    let call = CloudCallContext {
+        directory: world.directory().as_str().to_owned(),
+        session_id: session.to_owned(),
+        agent: String::from("build"),
+        call_id: id.to_owned(),
+        message_id: format!("msg_{id}"),
+    };
+    let input = JsonDocument::from_json_text(&input.to_string()).unwrap();
+    let asked = CloudCallRequest { call, tool: CloudCallTool::CloudImageGenerate, input };
+    let account_epoch = host.account_snapshot().unwrap().epoch;
+    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
+    match host.sidecar_answers().answer(&engine, &SidecarInbound::CloudCall(asked)) {
+        Some(HostReply::CloudCall(reply)) => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Whose the engine says the tool for pictures is.
+fn of_the_cloud() -> Value {
+    let name = "cloud_image_generate";
+    json!({
+        "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": name }, "technicalId": name,
+        "authority": {
+            "kind": "codepuppy-cloud", "bindingId": "native:codepuppy-cloud",
+            "evidenceDigest": format!("sha256:{}", "ab".repeat(32)),
+        },
+        "location": { "kind": "local" },
+    })
+}
+
+/// The call `id` of [`draws`] ends with `reply`, and the turn with it.
+fn has_drawn(world: &World, session: &str, id: &str, reply: &CloudCallReply) {
+    let mut data = json!({ "sessionID": session, "assistantMessageID": format!("msg_{id}"), "id": id });
+    data["metadata"] = json!({ "codepuppyDisplay": of_the_cloud() });
+    let kind = match reply {
+        CloudCallReply::Succeeded { output, .. } => {
+            data["content"] = json!([{ "type": "text", "text": output.to_json_text() }]);
+            "session.tool.success"
+        }
+        CloudCallReply::Failed { failure, .. } => {
+            data["metadata"]["codepuppyCloudFailure"] = serde_json::to_value(failure).unwrap();
+            data["error"] = json!({ "type": "unknown", "message": "the cloud call failed" });
+            "session.tool.failed"
+        }
+    };
+    world.engine.state().publish(kind, &data, session);
+    world.engine.end_turn(session);
+}
+
+/// A picture the cloud makes for the assistant stands in the chat: it is looked at, copied and opened there. One that
+/// was paid for and did not get here is fetched again from there, for nothing, and stands there then.
+#[test]
+fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying_again() {
+    const GENERATE: &str = "POST /v1/tools/image_generate";
+    // Four pixels by two, of one colour.
+    const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\
+        \xf0\xca\xea4\x00\x00\x00\x10IDATx\xdac8Q\xa1\x01G\x0c\xc8\x1c\x00\x97Z\x0bA\x11UQ\xf5\x00\x00\x00\x00IEND\xaeB`\x82";
+    let system = Arc::new(Opened::default());
+    let mut world = World::new("cloud-picture");
+    world.user_files.system = Some(system.clone());
+    let host = world.start();
+    let of_the_cloud = [String::from("cloud_image_generate")].into();
+    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let artifact = |last: char| format!("art_tool_image_generate_0000000000000000000000000000000{last}");
+    let put = |last: char| {
+        let id: &'static str = Box::leak(artifact(last).into_boxed_str());
+        world.platform.state().schedules.files.insert("image_generate".into(), vec![(id, "image.png", PNG)]);
+    };
+    let place = |last: char| format!(".codepuppy/runs/{}/artifacts/image.png", artifact(last));
+    let real = |last: char| Path::new(world.directory().as_str()).join(place(last));
+    let card = |id: &str, part: &str| format!("conversation/item-tool:{id}:picture{part}");
+
+    put('a');
+    let session = send(&world, &mut rt, "draw a cat");
+    let reply = draws(&world, &host, &session, "call_1", "a cat in the rain");
+    until(&mut rt, "that it is made", |rt| tells(rt, Message::PictureMaking));
+    assert!(reads(&rt, "a cat in the rain") && element(&rt, &card("call_1", ":view")).is_none(), "{:?}", drawn(&rt));
+    has_drawn(&world, &session, "call_1", &reply);
+    until(&mut rt, "the picture", |rt| element(rt, &card("call_1", ":picture")).is_some());
+    assert!(reads(&rt, "1024 × 512") && !tells(&rt, Message::PictureMaking), "{:?}", drawn(&rt));
+    press(&mut rt, &card("call_1", ":open"));
+    settled(&mut rt);
+    assert_eq!(*system.0.lock().unwrap(), [real('a')]);
+    press(&mut rt, &card("call_1", ":save"));
+    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    rt.resolve_file_dialog(Some(world.folder.path.join("cat.png"))).unwrap();
+    until(&mut rt, "the copy", |_| !system.1.lock().unwrap().is_empty());
+    assert_eq!(*system.1.lock().unwrap(), [real('a')]);
+    press(&mut rt, &card("call_1", ":picture"));
+    until(&mut rt, "the picture in the preview", |rt| {
+        let pane = host_of(rt).preview_pane(id_of(rt)).unwrap();
+        matches!(pane.status, PreviewStatus::Ready(ready) if matches!(ready.body, PreviewBody::Image { .. }))
+    });
+
+    // It is made and paid for, and does not get here for a while.
+    put('b');
+    let content = format!("GET /v1/cloud/artifacts/{}/content", artifact('b'));
+    world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
+    let session = send(&world, &mut rt, "draw a dog");
+    let reply = draws(&world, &host, &session, "call_2", "a dog in the snow");
+    assert!(matches!(reply, CloudCallReply::Failed { .. }), "{reply:?}");
+    has_drawn(&world, &session, "call_2", &reply);
+    until(&mut rt, "that it can be fetched again", |rt| {
+        world.clock.advance_millis(1_000);
+        element(rt, &card("call_2", ":again")).is_some()
+    });
+    assert!(tells(&rt, Message::PictureKeptNetwork) && tells(&rt, Message::PictureKeptNetworkHelp), "{:?}", drawn(&rt));
+    assert!(element(&rt, &card("call_2", ":picture")).is_none() && !real('b').exists());
+    settled(&mut rt);
+    world.platform.state().next.remove(&content);
+    press(&mut rt, &card("call_2", ":again"));
+    until(&mut rt, "the picture", |rt| element(rt, &card("call_2", ":picture")).is_some());
+    assert_eq!(std::fs::read(real('b')).unwrap(), PNG);
+    assert!(element(&rt, &card("call_2", ":again")).is_none() && !tells(&rt, Message::PictureKeptNetwork));
+    assert!(element(&rt, &card("call_1", ":picture")).is_some(), "the first one is still there");
+    assert_eq!(world.platform.count(GENERATE), 2, "each was paid for once");
 }
 
 /// The wish to stop is kept, and told until the cloud has heard it. The page does not say before that the task is

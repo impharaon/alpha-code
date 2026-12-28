@@ -69,10 +69,15 @@ pub struct PictureJob {
 /// The pixels of `source`, the verified bytes `job` names; `None` when they are no whole image of a type
 /// that is decoded, are too large, or the job was cancelled.
 pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
+    decode_image(source, &job.cancel)
+}
+
+/// As [`decode_picture`], for a picture that stands in no preview.
+pub(crate) fn decode_image(source: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     match ImageSummary::of(source).media_type? {
-        "image/png" => png::decode(source, &job.cancel),
-        "image/jpeg" => jpeg::decode(source, &job.cancel),
-        "image/webp" => webp::decode(source, &job.cancel),
+        "image/png" => png::decode(source, cancel),
+        "image/jpeg" => jpeg::decode(source, cancel),
+        "image/webp" => webp::decode(source, cancel),
         _ => None,
     }
 }

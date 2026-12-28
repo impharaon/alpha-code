@@ -173,7 +173,10 @@ impl HostCore {
         let due = account.and_then(|account| self.cloud.follower.image_due(jobs, account, now));
         due.is_some_and(|due| {
             let fetch = move |desk: &CloudDesk| fetch_due_image(desk, &due);
-            self.begin_errand(Errand::Image, fetch, |_, effects, ()| effects.look_again(CloudEffect::FollowTasks))
+            self.begin_errand(Errand::Image, fetch, |_, effects, ()| {
+                effects.look_again(CloudEffect::FollowTasks);
+                effects.look_again(ConversationEffect::LookForPictures);
+            })
         })
     }
 

@@ -126,9 +126,9 @@ pub use chat::{
     AnswerFoot, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
     CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
     ComposerTray, DockLine, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills,
-    PanelSide, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton,
-    SendState, StepDetail, StepIcon, StepsNow, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
-    offer_row_key, queued_menu_key,
+    PanelSide, PictureCard, PicturePlace, PictureSign, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
+    QueuedInput, QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow, TierLook, TurnEnd, TurnNotice,
+    TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
 pub use comment::{CommentCard, LineComment};
@@ -376,7 +376,7 @@ components! {
     ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog,
     DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form,
     FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment,
-    Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard,
+    Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PictureCard, Popover, Pressable, PreviewCard,
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
     QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,

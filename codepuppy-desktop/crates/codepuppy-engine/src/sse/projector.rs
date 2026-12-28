@@ -409,6 +409,7 @@ impl SessionState {
             status,
             time,
             error: data.get("error"),
+            content: data.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default(),
         };
         upsert(text(data, "assistantMessageID")?, tool_part_id(call), tool_payload(report)?)
     }

@@ -334,6 +334,39 @@ fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know
 }
 
 #[test]
+fn a_picture_shows_two_lines_of_its_description_and_what_else_is_known_when_asked() {
+    let (card, long) = ("test/picture", "一只在雨里奔跑的橘猫，背后是傍晚的霓虹灯街道，".repeat(8));
+    let picture = Picture { width: 2, height: 1, rgba: vec![255; 8].into() };
+    let button = Button::new("test/save", text("另存为…")).sm().press(GO);
+    let shown_place = PicturePlace::Shown { picture, name: text("查看图片：橘猫").into(), press: GO };
+    let details = vec![(text("文件").into(), text("assets/cat.png").into())];
+    let node = PictureCard::new(card, text("生成图片"), long.clone()).place(shown_place);
+    let node = node.measures(Some(text("1024 × 768"))).actions(nodes![button]).details(details);
+    let mut rt = window(nodes![node]);
+    let words = |rt: &Runtime<_>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<String>>();
+    let says = |rt: &Runtime<_>, part: &str| words(rt).iter().any(|words| words == part);
+    let place = read(&rt, "test/picture:picture");
+    assert_eq!((place.role(), place.label()), (A11yRole::Button, Some("查看图片：橘猫")));
+    assert!(says(&rt, "1024 × 768") && !says(&rt, "assets/cat.png") && !says(&rt, &long), "{:?}", words(&rt));
+    assert!(words(&rt).iter().any(|words| words.starts_with("一只在雨里") && words.ends_with('…')), "{:?}", words(&rt));
+
+    press_at(&mut rt, "test/picture:prompt");
+    press_at(&mut rt, "test/picture:details");
+    assert!(says(&rt, &long) && says(&rt, "assets/cat.png"), "{:?}", words(&rt));
+    assert_eq!(sent(&mut rt), []);
+    press_at(&mut rt, "test/picture:picture");
+    press_at(&mut rt, "test/save");
+    assert_eq!(sent(&mut rt), [GO, GO]);
+
+    // A short description has nothing to unfold, and one that is made says since when.
+    let made = PictureCard::new(card, text("生成图片"), "橘猫").state(PictureSign::Live, text("正在生成"));
+    show(&mut rt, nodes![made.since(Some(1)).place(PicturePlace::Empty(None)).hint(text("好了会显示在这里"))]);
+    assert!(says(&rt, "橘猫") && says(&rt, "正在生成") && says(&rt, "好了会显示在这里"), "{:?}", words(&rt));
+    let gone = ["test/picture:prompt", "test/picture:details", "test/picture:picture"];
+    assert!(gone.iter().all(|key| shown(&rt, key).is_none()));
+}
+
+#[test]
 fn a_page_that_keeps_a_step_open_is_told_of_a_press() {
     let kept = |is_open| {
         let step = step("test/run", "运行", "bun test").detail(vec![StepDetail::Output(text("$ bun test"))]);

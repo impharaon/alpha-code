@@ -11,6 +11,7 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::comments::cards;
 use crate::composer::{look, name};
+use crate::pictures;
 use crate::steps::{self, Course};
 use crate::{
     AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
@@ -279,6 +280,7 @@ fn turn(
             Some(ProducedFile::new(item_key(&row.part), label.clone()).press((FILES, mark(&row.part))).into())
         }
         TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
+        TimelineItemView::ToolCard(card) => pictures::card(&row.part, card.picture.as_deref()?, card.time, catalog),
         _ => None,
     }));
     let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });

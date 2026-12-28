@@ -47,6 +47,9 @@ pub(super) struct Measures {
     /// A quote is grey beside a bar and keeps the room its words ask for, instead of standing in at both
     /// sides.
     pub has_bars: bool,
+    /// The size of the words of a note, and whether its last paragraph asks for no room.
+    pub note: fn(&Typography) -> f32,
+    pub is_note_tight: bool,
     pub code_block: Room,
     /// Over code stands its language beside the button that copies it.
     pub has_code_head: bool,
@@ -95,6 +98,8 @@ pub(super) const ANSWER: Measures = {
         lists: [Room::Ems(1.0, 1.0), Room::Points(0.0, 0.0)],
         quote: Room::Ems(1.0, 1.0),
         has_bars: false,
+        note: |scale| scale.body,
+        is_note_tight: false,
         code_block: Room::Points(0.0, 10.0),
         has_code_head: false,
         table: Room::Points(0.0, 10.0),
@@ -141,6 +146,8 @@ pub(super) const FILE: Measures = {
         lists: [Room::Points(0.0, 12.0); 2],
         quote: APART,
         has_bars: true,
+        note: |scale| scale.small,
+        is_note_tight: true,
         code_block: APART,
         has_code_head: true,
         table: APART,

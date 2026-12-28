@@ -23,6 +23,7 @@ mod json;
 mod measures;
 mod parse;
 mod pictures;
+mod reason;
 
 pub use file::MarkdownFile;
 
@@ -270,9 +271,10 @@ impl Markdown {
             let gap = last.replace(under).map_or(top, |last| last.max(above));
             let key = format!("{key}:block{index}");
             // What is still being written cannot be drawn yet.
-            let figure = block.figure().filter(|_| !is_file && !(is_growing && block.is_open()));
+            let is_whole = !(is_growing && block.is_open());
+            let figure = block.figure().filter(|_| !is_file && is_whole);
             let version = (
-                (block, figure.is_some()),
+                (block, is_whole),
                 (is_file, self.is_quiet),
                 (self.opens, self.export, &seen),
                 gap.to_bits(),
@@ -280,6 +282,11 @@ impl Markdown {
                 draw.memory.digest_in(&key),
             );
             memo(key.clone(), version, || {
+                if let Block::Callout { source, note, .. } = block
+                    && is_whole
+                {
+                    return page.callout(&key, source, note).mt(gap);
+                }
                 let Some((language, source)) = figure else { return page.block(&key, block, 0).mt(gap) };
                 let sent = |list: Option<&'static str>, number: usize| {
                     list.map(|listbox| UiIntent::Choose { listbox, index: first + number })

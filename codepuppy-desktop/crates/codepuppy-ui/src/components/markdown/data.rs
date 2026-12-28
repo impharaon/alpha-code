@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use super::json::{Fault, Json};
+use super::json::Json;
+use super::reason::Reason;
 use crate::components::table::{DataCell, DataColumn, DataTable, SortBy, order_of};
 use crate::components::{IconButton, Node};
 use crate::csv::{CsvField, csv_file};
-use crate::i18n::{I18nCatalog, Message, grouped_digits};
+use crate::i18n::{Message, grouped_digits};
 use crate::icons::IconName;
 use crate::render::UiIntent;
 
@@ -30,35 +31,6 @@ enum Cell {
     Is(bool),
     Number(f64),
     Words(String),
-}
-
-/// Why a block is no table: a sentence, with the place and the name it speaks of.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Reason {
-    message: Message,
-    index: usize,
-    name: String,
-}
-
-impl Reason {
-    fn new(message: Message) -> Reason {
-        Reason::at(message, 0, "")
-    }
-
-    fn at(message: Message, index: usize, name: &str) -> Reason {
-        Reason { message, index, name: name.to_owned() }
-    }
-
-    pub fn said(&self, catalog: &I18nCatalog) -> String {
-        // The name last: it may have braces of its own.
-        catalog.text(self.message).replace("{index}", &self.index.to_string()).replace("{name}", &self.name)
-    }
-}
-
-impl From<Fault> for Reason {
-    fn from(fault: Fault) -> Reason {
-        Reason::at(Message::AnswerTableNotJson, fault.line, &fault.letter.to_string())
-    }
 }
 
 impl Data {
@@ -217,6 +189,7 @@ fn shown(number: f64) -> String {
 mod tests {
     use super::*;
     use crate::Locale;
+    use crate::i18n::I18nCatalog;
 
     /// A table with every kind of value.
     const PRICES: &str = r#"{"columns":[{"key":"name","label":"名称"},{"key":"price","label":"价格","align":"right"},{"key":"on","label":"开放","align":"center"},{"key":"note","label":"备注","sortable":false}],"rows":[

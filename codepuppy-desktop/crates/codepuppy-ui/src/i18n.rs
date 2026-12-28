@@ -3340,6 +3340,12 @@ messages! {
         zh: "rows[{index}].{name} 只能是文字、数字、布尔或 null",
         en: "rows[{index}].{name} must be words, a number, true, false or null"
     }
+    AnswerNoteBroken = "answer.note.broken" { zh: "提示无法显示", en: "The note cannot be shown" }
+    AnswerNoteKind = "answer.note.kind" {
+        zh: "提示类型「{name}」不受支持,可用:info / success / warning / error",
+        en: "“{name}” is no kind of note: use info / success / warning / error"
+    }
+    AnswerNoteEmpty = "answer.note.empty" { zh: "提示内容为空", en: "The note is empty" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }

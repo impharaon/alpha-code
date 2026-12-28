@@ -32,6 +32,7 @@ const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_MORE_DATA: i32 = 234;
 
 const PROCESS_TERMINATE: u32 = 0x0001;
@@ -409,6 +410,38 @@ impl WindowsJob {
             thread::sleep(DRAIN_POLL);
         }
     }
+}
+
+pub(super) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
+    use crate::process::ProcessBirth;
+
+    if pid == 0 {
+        return ProcessBirth::Unknown;
+    }
+    if pid <= 4 {
+        return ProcessBirth::Unknown;
+    }
+    // SAFETY: queries limited info on `pid`; null with `ERROR_INVALID_PARAMETER` means no process has `pid`.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            ProcessBirth::Ended
+        } else {
+            ProcessBirth::Unknown
+        };
+    }
+    let handle = OwnedHandle(raw);
+    let (mut creation, mut exit, mut kernel, mut user) =
+        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: `handle.0` is a valid process handle and all four `FileTime` pointers are writable.
+    if unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return ProcessBirth::Unknown;
+    }
+    if exit.high_date_time != 0 || exit.low_date_time != 0 {
+        return ProcessBirth::Ended;
+    }
+    let ticks = (u64::from(creation.high_date_time) << 32) | u64::from(creation.low_date_time);
+    if ticks > 0 { ProcessBirth::Running(ticks) } else { ProcessBirth::Unknown }
 }
 
 /// Terminates a leftover Windows process recorded by an earlier run, verifying its creation time

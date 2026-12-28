@@ -215,6 +215,40 @@ mod imp {
         u64_at(&raw, OFFSET_P_PUNIQUEID).is_none_or(|parent_uid| parent_uid == LAUNCHD_UNIQUEID)
     }
 
+    pub(in crate::process) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
+        use std::io;
+
+        use super::{ESRCH, kill};
+        use crate::process::ProcessBirth;
+
+        let Ok(id) = c_int::try_from(pid).map_err(|_| ()).and_then(|id| (id > 0).then_some(id).ok_or(())) else {
+            return ProcessBirth::Unknown;
+        };
+        let mut aligned = [0u64; BSDINFO_BYTES.div_ceil(8)];
+        let Ok(len) = c_int::try_from(BSDINFO_BYTES) else {
+            return ProcessBirth::Unknown;
+        };
+        // SAFETY: `aligned` is 8-byte aligned and holds at least `BSDINFO_BYTES` writable bytes.
+        let written = unsafe { proc_pidinfo(id, PROC_PIDTBSDINFO, 0, aligned.as_mut_ptr().cast(), len) };
+        if usize::try_from(written).ok() == Some(BSDINFO_BYTES) {
+            let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(BSDINFO_BYTES).collect();
+            if u32_at(&raw, OFFSET_STATUS) == Some(SZOMB) {
+                return ProcessBirth::Ended;
+            }
+            if u32_at(&raw, OFFSET_PID) != Some(pid) {
+                return ProcessBirth::Unknown;
+            }
+            return born_abstime(id).map_or(ProcessBirth::Unknown, ProcessBirth::Running);
+        }
+        // SAFETY: signal 0 sends nothing and reports `ESRCH` only when no process with `id` exists.
+        let rc = unsafe { kill(id, 0) };
+        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+            ProcessBirth::Ended
+        } else {
+            ProcessBirth::Unknown
+        }
+    }
+
     pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
         let id = c_int::try_from(pid).ok().filter(|&id| id > 0)?;
         let mut aligned = [0u64; BSDINFO_BYTES.div_ceil(8)];
@@ -315,6 +349,45 @@ mod imp {
 
     use super::{ProcessStamp, UnixProcess};
 
+    pub(in crate::process) fn process_birth(pid: u32) -> crate::process::ProcessBirth {
+        use std::ffi::c_int;
+        use std::io;
+
+        use super::{ESRCH, kill};
+        use crate::process::ProcessBirth;
+
+        let Ok(id) = c_int::try_from(pid).map_err(|_| ()).and_then(|id| (id > 0).then_some(id).ok_or(())) else {
+            return ProcessBirth::Unknown;
+        };
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let Some(close) = stat.rfind(')') else { return ProcessBirth::Unknown };
+                let Some(mut fields) = stat.get(close + 1..).map(str::split_whitespace) else {
+                    return ProcessBirth::Unknown;
+                };
+                let Some(state) = fields.next() else { return ProcessBirth::Unknown };
+                if state.starts_with('Z') {
+                    return ProcessBirth::Ended;
+                }
+                fields
+                    .nth(18)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&t| t > 0)
+                    .map_or(ProcessBirth::Unknown, ProcessBirth::Running)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // SAFETY: signal 0 sends nothing; under `hidepid=2` another user's live process is `EPERM`, not `ESRCH`.
+                let rc = unsafe { kill(id, 0) };
+                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+                    ProcessBirth::Ended
+                } else {
+                    ProcessBirth::Unknown
+                }
+            }
+            Err(_) => ProcessBirth::Unknown,
+        }
+    }
+
     pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
         if pid == 0 {
             return None;
@@ -358,6 +431,10 @@ mod imp {
 mod imp {
     use super::{ProcessStamp, UnixProcess};
 
+    pub(in crate::process) fn process_birth(_pid: u32) -> crate::process::ProcessBirth {
+        crate::process::ProcessBirth::Unknown
+    }
+
     pub(in crate::process) fn process_of(_pid: u32) -> Option<UnixProcess> {
         let _ = ProcessStamp { abstime: None, start_us: 0 };
         None
@@ -372,4 +449,4 @@ mod imp {
     }
 }
 
-pub(super) use imp::{has_tree_mark, process_of, processes};
+pub(super) use imp::{has_tree_mark, process_birth, process_of, processes};

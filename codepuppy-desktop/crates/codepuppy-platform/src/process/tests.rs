@@ -786,3 +786,26 @@ fn macos_kernel_distinguishes_a_process_born_of_launchd_from_an_orphaned_child()
     assert!(!orphan_info.is_born_of_system, "orphan left by its parent was NOT born of launchd");
     let _ = Command::new("/bin/kill").args(["-KILL", &orphan_pid.to_string()]).output();
 }
+
+#[cfg(unix)]
+#[test]
+fn owner_presence_distinguishes_running_ended_and_could_not_be_asked() {
+    use codepuppy_extensions::container::{ContainerOwner, OwnerPresence};
+
+    let own = std::process::id();
+    let ProcessBirth::Running(own_born) = process_birth(own) else {
+        panic!("own process birth must be readable");
+    };
+    assert_eq!(owner_presence(ContainerOwner { process: own, born: own_born }), OwnerPresence::Running);
+    assert_eq!(owner_presence(ContainerOwner { process: own, born: own_born + 1 }), OwnerPresence::Ended);
+    assert_eq!(owner_presence(ContainerOwner { process: own, born: 0 }), OwnerPresence::Unknown);
+
+    // PID 1 runs as root, so non-root cannot read its rusage birth stamp: "could not be asked", never Ended.
+    #[cfg(target_os = "macos")]
+    assert_eq!(owner_presence(ContainerOwner { process: 1, born: 5 }), OwnerPresence::Unknown);
+
+    let mut short = Command::new("/usr/bin/true").spawn().unwrap();
+    let exited_pid = short.id();
+    let _ = short.wait();
+    assert_eq!(owner_presence(ContainerOwner { process: exited_pid, born: 5 }), OwnerPresence::Ended);
+}

@@ -133,6 +133,52 @@ impl ProcessSpec {
     }
 }
 
+/// What the process table of the operating system says of one process id's birth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessBirth {
+    /// A live (non-zombie) process runs under this id, born at this monotonic kernel stamp.
+    Running(u64),
+    /// Confirmed gone: no live process runs under this id.
+    Ended,
+    /// Could not be asked; nothing owned by it may be ended or removed.
+    Unknown,
+}
+
+/// Looks up whether `pid` runs and when it was born, keeping "could not be asked" distinct from
+/// "confirmed gone".
+pub fn process_birth(pid: u32) -> ProcessBirth {
+    #[cfg(unix)]
+    {
+        unix_sys::process_birth(pid)
+    }
+    #[cfg(windows)]
+    {
+        windows_job::process_birth(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        ProcessBirth::Unknown
+    }
+}
+
+/// The platform's one answer on whether a [`ContainerOwner`](codepuppy_extensions::container::ContainerOwner)
+/// still runs, has certainly ended, or could not be asked.
+pub fn owner_presence(
+    owner: codepuppy_extensions::container::ContainerOwner,
+) -> codepuppy_extensions::container::OwnerPresence {
+    use codepuppy_extensions::container::OwnerPresence;
+    if owner.process == 0 || owner.born == 0 {
+        return OwnerPresence::Unknown;
+    }
+    match process_birth(owner.process) {
+        ProcessBirth::Ended => OwnerPresence::Ended,
+        ProcessBirth::Running(born) if born == owner.born => OwnerPresence::Running,
+        ProcessBirth::Running(_) => OwnerPresence::Ended,
+        ProcessBirth::Unknown => OwnerPresence::Unknown,
+    }
+}
+
 /// How [`ManagedChild::stop`] ended the child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopOutcome {

@@ -23,12 +23,9 @@ pub fn running_programs(matters: impl Fn(&str) -> bool) -> io::Result<Vec<Runnin
 /// When the process `id` was born, by the clock of the system that only goes on: with it the process is told from
 /// a later one of the same number. `None` when there is none, and where the system does not say.
 pub fn born_at(id: u32) -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    return macos::born_at(i32::try_from(id).ok()?);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = id;
-        None
+    match crate::process::process_birth(id) {
+        crate::process::ProcessBirth::Running(born) => Some(born),
+        crate::process::ProcessBirth::Ended | crate::process::ProcessBirth::Unknown => None,
     }
 }
 

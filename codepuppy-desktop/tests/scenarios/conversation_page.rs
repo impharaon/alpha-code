@@ -1087,9 +1087,11 @@ fn a_turn_that_was_stopped_goes_on_with_a_press() {
     let go_on = |rt: &Runtime<WindowShell>| {
         rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":go-on"))
     };
+    let reads =
+        |rt: &Runtime<WindowShell>, words: &str| rt.elements().iter().any(|info| info.text.as_deref() == Some(words));
     assert_eq!(go_on(&rt), None);
     press(&mut rt, STOP);
-    until(&mut rt, "that it was stopped", |rt| shows(rt, "Stopped by you"));
+    until(&mut rt, "that it was stopped", |rt| reads(rt, "Stopped by you"));
     fill(&mut rt, COMPOSER, "half a thought");
     let button = go_on(&rt).unwrap();
     assert_eq!(label_of(&rt, &button).as_deref(), Some("Continue"));
@@ -1102,7 +1104,8 @@ fn a_turn_that_was_stopped_goes_on_with_a_press() {
     until(&mut rt, "the rest", |rt| shows(rt, "there was a mountain"));
     world.engine.end_turn(&session);
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
-    assert!(!shows(&rt, "Continue") && go_on(&rt).is_none(), "{:?}", drawn(&rt));
+    assert!(!reads(&rt, "Continue") && go_on(&rt).is_none(), "{:?}", drawn(&rt));
+    assert!(reads(&rt, "Stopped by you"), "that one stays as it was");
     quit(host, vec![rt]);
 
     let host = world.start();
@@ -1110,7 +1113,7 @@ fn a_turn_that_was_stopped_goes_on_with_a_press() {
     go_back_to(&host, &mut rt, &session);
     until(&mut rt, "the chat", |rt| shows(rt, "there was a mountain"));
     // By whom is only known as it happens.
-    assert!(shows(&rt, "This turn was interrupted") && !shows(&rt, "Continue"), "{:?}", drawn(&rt));
+    assert!(reads(&rt, "This turn was interrupted") && !reads(&rt, "Continue"), "{:?}", drawn(&rt));
     assert_eq!((go_on(&rt), world.engine.prompts()), (None, 2));
     quit(host, vec![rt]);
 }

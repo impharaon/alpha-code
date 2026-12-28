@@ -3214,15 +3214,15 @@ mod launch_inputs {
             crate::fixtures::token(host)
         }
 
-        /// Installs `acme:notes` with a single sensitive secret option (`token`) if not already installed,
+        /// Installs `acme:notes` with a single sensitive secret option (`token`) where `bench` is given,
         /// and saves `value` through the real Customization options flow so `PackagedCredentials` hands it
         /// to engines via `answer_with`.
-        fn save_package_secret(host: &DesktopHost, window: WindowId, value: &str, install_first: bool) {
+        fn save_package_secret(host: &DesktopHost, window: WindowId, value: &str, install_on: Option<&Bench>) {
             use codepuppy_contracts::entities::InstallScope;
             use codepuppy_ui::host::Ime;
             use feature_customization::{FeatureAction as Press, ItemRef, option_input};
 
-            if install_first {
+            if let Some(bench) = install_on {
                 let mut definition = crate::packages::definition("notes");
                 let (entry, file) =
                     (definition["entries"][0]["id"].clone(), definition["entries"][0]["sourcePath"].clone());
@@ -3236,7 +3236,8 @@ mod launch_inputs {
                         "required": true, "sensitive": true, "default": { "secret": "token" },
                     }
                 });
-                host.install_package(&crate::packages::install(&definition, false, false)).unwrap();
+                let package = crate::packages::install(&definition, false, false);
+                crate::packages::install_with_skills(host, &bench.layout(), &package);
             }
             let item = ItemRef { id: crate::packages::pid("acme:notes"), scope: InstallScope::Global };
             host.flush_background();
@@ -3269,7 +3270,7 @@ mod launch_inputs {
                 of_it.map(|told| told["credentials"].clone()).collect::<Vec<_>>()
             };
             assert!(pushes(&extension.heard_all()).iter().all(|given| *given == json!({})));
-            save_package_secret(&host, window, "FAKE-one", true);
+            save_package_secret(&host, window, "FAKE-one", Some(&bench));
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
 
             // One table of both owners (PackagedCredentials via answer_with + AccountLink).
@@ -3347,7 +3348,7 @@ mod launch_inputs {
             assert!(has_both(&values(&recovered["credentials"]), "FAKE-one", &platform_four));
 
             // Updating the package secret pushes the new table through PackagedCredentials and triggers reload.
-            save_package_secret(&host, window, "FAKE-five", false);
+            save_package_secret(&host, window, "FAKE-five", None);
             let five = extension.hears("credentials", |told| {
                 told.get("revision").is_some() && values(&told["credentials"]).contains(&String::from("FAKE-five"))
             });
@@ -3447,7 +3448,7 @@ mod launch_inputs {
             poll_until(&host, "prewarmed engine gone", |_| {
                 bench.activator.process(EnginePurpose::Interactive).is_none()
             });
-            save_package_secret(&host, window, "FAKE-one", true);
+            save_package_secret(&host, window, "FAKE-one", Some(&bench));
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
             assert_eq!(extension.pull().map(|given| given.len()), Some(2), "of the platform and of the connector");
             sign_out(&host, window);
@@ -3491,7 +3492,7 @@ mod launch_inputs {
                 let (window, _rt) = open_drawn(&host, Surface::Customization);
                 poll_until(&host, "first restore", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
                 sign_in(&host, &outside, window, "user-7");
-                save_package_secret(&host, window, "FAKE-late", true);
+                save_package_secret(&host, window, "FAKE-late", Some(&bench));
                 sign_out(&host, window);
                 host.shutdown(SOON);
             }
@@ -3528,7 +3529,7 @@ mod launch_inputs {
             let platform_token = crate::fixtures::token(&host);
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
             let reloads_before_save = extension.heard("codepuppy.reload.request").len();
-            save_package_secret(&host, window, "FAKE-added", false);
+            save_package_secret(&host, window, "FAKE-added", None);
             let added = extension.hears("credentials", |told| {
                 told.get("revision").is_some() && values(&told["credentials"]).contains(&String::from("FAKE-added"))
             });

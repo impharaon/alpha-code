@@ -2102,6 +2102,16 @@ fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_ret
     assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b"), String::from("pkg.c")]));
     assert_eq!(fs::read(&a_projected).unwrap(), b"# alpha repaired\n");
 
+    // Everything of A is gone, what was projected of it too: that is no less missing.
+    fs::remove_dir_all(a_source.ancestors().nth(3).unwrap()).unwrap();
+    fs::remove_dir_all(a_projected.parent().unwrap()).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_gone = store.publish(&read.snapshot, AT).unwrap();
+    assert_eq!(out_gone.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+    let (a_source, out_a) = install_with_skill(&mut store, "pkg.a", "alpha", 10, b"# alpha v1\n");
+    assert!(out_a.quarantined_packages.is_empty());
+
     // 5. Removing A while A's skill file is missing succeeds and leaves B + C clean with no quarantine.
     fs::remove_file(&a_source).unwrap();
     let read = store.read_committed(1).unwrap().unwrap();

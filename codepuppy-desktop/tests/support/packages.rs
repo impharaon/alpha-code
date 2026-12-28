@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{ContentDigest, PackageId};
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_desktop::DesktopHost;
 use codepuppy_extensions::package_validator::{ArchiveEntry, ArchiveNode, package_content_digest};
 use codepuppy_storage::packages_db::{
     ComponentRecord, DesiredState, GrantRecord, LedgerComponentKind, LedgerScope, Materialization, PackageInstall,
@@ -167,6 +169,22 @@ pub fn install(definition: &Value, preinstalled: bool, grant_host_code: bool) ->
             Vec::new()
         },
     }
+}
+
+/// Installs `package` on `host` with a file for each of its skills. The first change of a data root makes the
+/// ledger and sweeps what no package has: there the files follow once the package is known.
+pub fn install_with_skills(host: &DesktopHost, layout: &ResolvedDataLayout, package: &PackageInstall) {
+    if !layout.path(LayoutKey::PackagesDb).is_file() {
+        host.install_package(package).unwrap();
+    }
+    let definition: Value = serde_json::from_str(&package.manifest_json).unwrap();
+    let folder = layout.path(LayoutKey::Packages).join(unprefixed(&definition["treeDigest"]).to_hex());
+    for skill in definition["entries"].as_array().unwrap().iter().filter(|entry| entry["kind"] == "skill") {
+        let file = folder.join(skill["sourcePath"].as_str().unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"# A skill\n").unwrap();
+    }
+    host.install_package(package).unwrap();
 }
 
 pub fn content(definition: &Value) -> ContentDigest {

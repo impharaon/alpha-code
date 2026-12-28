@@ -216,7 +216,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
 
     // Install: one transaction, and the engine reads the full snapshot the ledger derives from it.
     let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
-    host_of(&rt).install_package(&install(&definition("office"), false, false)).unwrap();
+    install_with_skills(host_of(&rt), &composition.layout, &install(&definition("office"), false, false));
     assert!(ledger.exists());
     assert_eq!(
         host_of(&rt).package_state(&office.id, &office.scope),
@@ -251,7 +251,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(live_entries(&published(&composition), "acme:office"), Some(all.clone()));
 
     // A preinstalled package removed by the user stays removed: it leaves a tombstone.
-    host_of(&rt).install_package(&install(&definition("seed"), true, false)).unwrap();
+    install_with_skills(host_of(&rt), &composition.layout, &install(&definition("seed"), true, false));
     refresh(&mut rt);
     open_installed(&mut rt, &pid("acme:seed"));
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
@@ -338,7 +338,7 @@ fn a_customization_press_and_a_programmatic_change_land_in_the_order_they_were_a
     let world = World::new(clock());
     let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
     let host = start_host(&composition, config(), &world);
-    host.install_package(&install(&definition("office"), false, false)).unwrap();
+    install_with_skills(&host, &composition.layout, &install(&definition("office"), false, false));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
     open_installed(&mut rt, &office.id);
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
@@ -347,7 +347,7 @@ fn a_customization_press_and_a_programmatic_change_land_in_the_order_they_were_a
     // Nobody waits for the press before the next change is asked for.
     let window = rt.state.window();
     choose_only(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
-    host.install_package(&install(&definition("sheets"), false, false)).unwrap();
+    install_with_skills(&host, &composition.layout, &install(&definition("sheets"), false, false));
     assert_eq!(state(&host), Some(PackageRuntimeState::Disabled));
     let snapshot = published(&composition);
     assert_eq!(live_entries(&snapshot, "acme:office"), Some(Vec::new()), "the change was published as it landed");
@@ -484,7 +484,7 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
     let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
 
     let host = start_host(&composition, config(), &world);
-    host.install_package(&install(&definition("office"), false, false)).unwrap();
+    install_with_skills(&host, &composition.layout, &install(&definition("office"), false, false));
     let last_good = fs::read(composition.runtime_snapshot.path()).unwrap();
 
     // Another writer leaves a row whose definition no snapshot can be derived from.
@@ -1088,7 +1088,7 @@ mod on_a_managed_engine {
         let (window, _rt) = open_drawn(&host, Surface::Settings);
         poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         sign_in(&host, outside, window, "user-7");
-        host.install_package(&install(&with_secrets(ids), false, false)).unwrap();
+        install_with_skills(&host, &bench.root.compose().layout, &install(&with_secrets(ids), false, false));
         production::engine_idles_out(&host, outside);
         (host, window)
     }
@@ -1155,7 +1155,7 @@ mod on_a_managed_engine {
         let mut key = option("string", "Key", true, true);
         key["default"] = json!({ "secret": "token" });
         notes["options"] = json!({ "address": option("string", "Address", true, false), "key": key, "rows": rows });
-        host.install_package(&install(&notes, false, false)).unwrap();
+        install_with_skills(&host, &bench.root.compose().layout, &install(&notes, false, false));
         let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
         // Each option by its name and what its field holds. Their dialog closes once all of it is saved.
         let shown = || {

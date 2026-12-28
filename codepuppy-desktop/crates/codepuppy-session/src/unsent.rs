@@ -25,6 +25,7 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::called::{self, KeptCall};
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::left_by_another::Left;
@@ -510,6 +511,8 @@ pub struct UnsentTexts {
     pub(crate) account: Option<AccountId>,
     /// The chats with a request to sum them up that may wait in the queue of an engine still.
     pub(crate) summaries: BTreeSet<SessionId>,
+    /// What was called by its name in the messages that commands made, the oldest first.
+    pub(crate) called: Vec<KeptCall>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -539,6 +542,8 @@ struct Document {
     account: Option<AccountId>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     summaries: BTreeSet<SessionId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    called: Vec<KeptCall>,
 }
 
 impl UnsentTexts {
@@ -558,6 +563,7 @@ impl UnsentTexts {
             last: document.last,
             models: document.models,
             left: document.left,
+            called: document.called,
             account: document.account,
             summaries: document.summaries,
             deleted: BTreeSet::new(),
@@ -579,6 +585,7 @@ impl UnsentTexts {
         let (account, mut summaries) = (self.account.clone(), self.summaries.clone());
         left.retain(|chat, _| !self.deleted.contains(chat));
         summaries.retain(|chat| !self.deleted.contains(chat));
+        let called = self.called.iter().filter(|call| !self.deleted.contains(&call.chat)).cloned().collect();
         let document = Document {
             v: VERSION,
             pressed,
@@ -590,6 +597,7 @@ impl UnsentTexts {
             last,
             models,
             left,
+            called,
             account,
             summaries,
         };
@@ -1373,8 +1381,20 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, writing, outgoing, mut commands, goes_on, last, models, mut left, .. } =
-            texts;
+        let UnsentTexts {
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            mut commands,
+            goes_on,
+            last,
+            models,
+            mut left,
+            called,
+            ..
+        } = texts;
+        called::go_on_with(called, &mut self.snapshot.unsent.called);
         self.snapshot.unsent.summaries.extend(texts.summaries);
         if !self.is_account_known {
             self.snapshot.unsent.account = texts.account;

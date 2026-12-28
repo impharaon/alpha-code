@@ -28,6 +28,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot, SendFailure,
 };
 
+use crate::attended::Attended;
 use crate::comments::{Claim, OpenClaims, is_comments, without_comments};
 use crate::composer::{
     CallKind, ENGINE_AGENT, Looked, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts,
@@ -403,6 +404,7 @@ pub struct SessionService {
     pub(crate) dropped_summaries: Vec<SessionId>,
     /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
     pub(crate) is_account_known: bool,
+    pub(crate) attended: Attended,
 }
 
 impl SessionService {
@@ -593,6 +595,7 @@ impl SessionService {
             }
             Command::HelperFound(helper) => self.snapshot.helper_found(helper),
             Command::ChatGone { session, is_deleted } => {
+                self.nobody_attends(&session);
                 self.drop_moving_revert(&session, CheckpointDropReason::ChatChanged);
                 self.snapshot.moving.remove(&session);
                 self.snapshot.outgoing.retain(|_, rec| {
@@ -698,6 +701,7 @@ impl SessionService {
                 && let Ok(message_id) = MessageId::new(id.as_str())
             {
                 if is_delivered {
+                    self.snapshot.finds_what_was_called(&session);
                     self.settle_outgoing_delivered(&message_id);
                 } else {
                     let externally_cancelled = self.snapshot.outgoing.get(&message_id).is_some_and(|rec| {
@@ -765,6 +769,7 @@ impl SessionService {
             self.settle_outgoing_delivered(message_id);
         }
         self.look_for_commands(&session);
+        self.snapshot.finds_what_was_called(&session);
         self.snapshot.forgets_what_was_carried_out(&session);
         self.settle_undone(&session);
         report.needs_another_snapshot |= self.reconcile_moving_from_history(&session);
@@ -1376,7 +1381,12 @@ impl SessionService {
         }
         let chat = self.snapshot.timeline(session)?;
         let (generation, since) = (chat.generation(), (chat.last_said().cloned(), chat.checkpoint().cloned()));
-        let (text, edited_comments) = chat.written_and_comments_in(message)?;
+        let called = chat.message(message).and_then(|message| self.snapshot.called(message));
+        let (text, edited_comments) =
+            match (called.and_then(|call| call.written()), chat.written_and_comments_in(message)) {
+                (Some(written), found) => (written, found.map(|(_, comments)| comments).unwrap_or_default()),
+                (None, found) => found?,
+            };
         let files = chat.sent_with(message);
         let named = files.iter().filter_map(|file| Some((file.url.as_str(), file.filename.as_deref()?)));
         let mentions = files_named_in(&text, named, &address);

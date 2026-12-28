@@ -123,12 +123,13 @@ pub use changes::{ChangesHead, all_files_key};
 pub use chart::{BarChart, BarSeries, Sparkline};
 use chat::ChatScroll;
 pub use chat::{
-    AnswerFoot, AttachedPicture, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark,
-    ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel,
-    ComposerSurface, ComposerTray, DockLine, ExtensionCard, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList,
-    OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PicturePlace, PictureRoute, ProducedFile, QuestionBubble,
-    QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow,
-    TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
+    AnswerFoot, AttachedPicture, AttachmentChip, AttachmentState, CallLook, ChatNotice, ChatPage, ChoiceEntry,
+    ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice,
+    ComposerPanel, ComposerSurface, ComposerTray, DockLine, ExtensionCard, ModeDot, NoticeLook, OfferGroup, OfferIcon,
+    OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PicturePlace, PictureRoute, ProducedFile,
+    QuestionBubble, QuestionCall, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState,
+    StepDetail, StepIcon, StepsNow, TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
+    offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
 pub use comment::{CommentCard, LineComment};

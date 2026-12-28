@@ -9,8 +9,8 @@ use codepuppy_contracts::session::{
     AnsweredQuestion, ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
 };
 use codepuppy_ui::components::{
-    AnswerFoot, CommentCard, Mark, Picture, PictureRoute, QuestionBubble, Status, TurnStep, fold_key, menu_item_key,
-    overlay_layer, popup_key, queued_menu_key,
+    AnswerFoot, CallLook, CommentCard, Mark, Picture, PictureRoute, QuestionBubble, Status, TurnStep, fold_key,
+    menu_item_key, overlay_layer, popup_key, queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
@@ -1097,6 +1097,30 @@ fn a_message_that_waits_stands_in_the_chat_and_says_so() {
     let steps = "conversation/turn-msg_1:steps";
     assert_eq!(label(&runtime(&both), steps), label(&runtime(&runs), steps));
     assert_eq!(bubble(&both, 7), (text("第 7 条"), mark()));
+}
+
+/// A message that called something is one like any other: with its files and its comments, and it can be written again.
+#[test]
+fn a_message_that_called_something_says_so() {
+    let call = QuestionCall { look: CallLook::Command, name: text("review"), said: text("the last commit") };
+    let comments =
+        vec![SentComment { path: text("b.rs"), line: 3, text: text("x"), note: text("改名"), is_outdated: false }];
+    let item = TimelineItemView::Called { call: call.clone(), made: text("Look at the last commit."), comments };
+    let props = chat(vec![
+        TimelineRowView { item, ..asked("msg_1", "") },
+        with_file("msg_1", "msg_1:file-0", file("", "日志.txt")),
+        said("answer", "好"),
+    ]);
+    let page = view(&props);
+    page.validate().unwrap();
+    let key = item_key(&PartId::new("msg_1:text:0").unwrap());
+    let question = page.component::<QuestionBubble>(&key).unwrap();
+    assert_eq!((question.call.as_ref(), &*question.text), (Some(&call), "Look at the last commit."));
+    assert!(page.component::<CommentCard>(&format!("{key}:comment-0")).is_some());
+    let (_, _, edit) = question.edit.as_ref().unwrap();
+    assert_eq!(intent_action(&props, *edit), Some(FeatureAction::EditMessage(message("msg_1"))));
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/item-msg_1:file-0").contains("日志.txt"));
 }
 
 /// The comments that went with a message stand in it, each with its place, its line and all of what was written. A

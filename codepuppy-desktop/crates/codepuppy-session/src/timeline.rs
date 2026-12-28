@@ -31,7 +31,7 @@ use crate::service::attached_again;
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
 use crate::{AttachmentRef, LastAgent, LastModel};
 
-pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
+pub use facts::{MessageFacts, SaidAs, Span, TokenCount, TurnFacts, TurnPhase};
 pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 

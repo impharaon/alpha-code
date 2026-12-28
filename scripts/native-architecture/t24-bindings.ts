@@ -180,7 +180,7 @@ export const SURFACES: Record<string, Binding> = {
       in: "a_stream_is_shown_and_stopped",
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
-    seen: ["conversation/item-", "Markdown", ":steps", "left_files"],
+    seen: ["conversation/item-", "Markdown", ":steps", "left_files", "called(rt)"],
     absent: ["DiagramFrame"],
     says: { gap: "Markdown" },
   },
@@ -587,7 +587,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 3,
+    unserved: 2,
     absent: ["resolve_app_path"],
     proof: {
       says: [
@@ -596,7 +596,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));",
       ],
     },
-    seen: ["FILES_KEY", "PRODUCED_KEY", "SaveFile", "rail::enter", "workspace/preview-text"],
+    seen: ["FILES_KEY", "PRODUCED_KEY", "SaveFile", "rail::enter", "workspace/preview-text", "left_files"],
     says: { gap: "编辑器" },
     published:
       /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,

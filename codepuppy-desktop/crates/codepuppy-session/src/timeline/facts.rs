@@ -81,6 +81,18 @@ impl TokenCount {
     }
 }
 
+/// What a message that stands under the name of the user is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SaidAs {
+    /// What the engine has as their words, which a command may have made.
+    #[default]
+    Words,
+    /// It called the skill of this name, and its words are what was said to that.
+    Skill(String),
+    /// The engine tells the model something.
+    Notice,
+}
+
 /// What is known of a message besides its parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageFacts {
@@ -89,6 +101,7 @@ pub struct MessageFacts {
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub tokens: Option<TokenCount>,
+    pub said_as: SaidAs,
 }
 
 impl MessageFacts {
@@ -101,6 +114,7 @@ impl MessageFacts {
             agent: later.agent.or(self.agent),
             model: later.model.or(self.model),
             tokens,
+            said_as: if later.said_as == SaidAs::Words { self.said_as } else { later.said_as },
         }
     }
 }
@@ -127,7 +141,7 @@ impl SessionTimeline {
         let began = asked.and_then(|asked| asked.facts.time.began);
         let nothing = TurnFacts { time: Span { began, ended: None }, ..TurnFacts::default() };
         messages.fold(nothing, |mut turn, answer| {
-            let MessageFacts { time, agent, model, tokens } = &answer.facts;
+            let MessageFacts { time, agent, model, tokens, .. } = &answer.facts;
             let made = answer.parts.iter().filter_map(|part| match &part.content {
                 PartContent::ToolCall(call) => call.display.facts.made.as_deref(),
                 _ => None,

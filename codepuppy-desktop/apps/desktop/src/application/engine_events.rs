@@ -577,8 +577,11 @@ impl HostCore {
     /// Applies what the current engine reported since the last poll.
     pub(super) fn follow_events(&mut self, engine: &Arc<LazyEngine>) {
         let generation = self.server.generation;
-        for report in engine.notifications(generation, REPORTS_PER_POLL) {
-            self.engine_reported(generation, report);
+        // Until it is gone for good it may still talk. What it begins or asks for once that was followed here ends nowhere.
+        if self.server.registered.is_some() {
+            for report in engine.notifications(generation, REPORTS_PER_POLL) {
+                self.engine_reported(generation, report);
+            }
         }
         self.submit_engine_reads(engine);
         if !self.approvals.is_behind() {
@@ -1431,8 +1434,8 @@ mod tests {
         Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
         EngineRuntimePorts, EngineSite, EngineStart, LazyRegistration, tests::come_up_late,
     };
-    use crate::runtime::resource_registry::DataRootKey;
-    use crate::runtime::{StartFailure, StopReport};
+    use crate::runtime::resource_registry::{DataRootKey, RuntimeWork};
+    use crate::runtime::{StartFailure, StopReport, TaskExecutor, TaskSubmitError, ThreadExecutor};
 
     // ── an engine that runs in this process ─────────────────────────────────────────────────
 
@@ -1461,6 +1464,8 @@ mod tests {
         starts: Mutex<usize>,
         /// The next one that is told to stop is gone once the other end is.
         stops_until: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        /// The thread that ends it next is at it only after this.
+        ends_from: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// Instances up to and including this id have a revoked folder still open.
         taken_back_from: AtomicU64,
         /// And these still have a key the user removed.
@@ -1524,6 +1529,17 @@ mod tests {
 
     fn unanswered<E>() -> MutationFailure<E> {
         MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport }
+    }
+
+    impl TaskExecutor for Handle {
+        fn execute(&self, label: &'static str, work: RuntimeWork) -> Result<(), TaskSubmitError> {
+            let from = (label == "runtime-stop").then(|| self.0.ends_from.lock().unwrap().take()).flatten();
+            let work = move || {
+                from.into_iter().for_each(|from| _ = from.recv());
+                work();
+            };
+            ThreadExecutor.execute(label, Box::new(work))
+        }
     }
 
     impl EngineActivatorPort for Handle {
@@ -1886,7 +1902,8 @@ mod tests {
         };
         let (clock, ids) = (Arc::clone(&environment.clock), Arc::clone(&environment.ids));
         let diagnostics = Arc::clone(&environment.diagnostics);
-        let lazy = Arc::new(LazyEngine::new(Arc::new(Handle(Arc::clone(engine))), site, clock, ids, diagnostics));
+        let handle = Arc::new(Handle(Arc::clone(engine)));
+        let lazy = Arc::new(LazyEngine::run_by(handle.clone(), handle, site, clock, ids, diagnostics));
         environment.registration = Some(Box::new(LazyRegistration::new(Arc::clone(&lazy), Box::new(Offered))));
         environment.prompts = Some(lazy.clone());
         environment.approvals = Some(lazy.clone());
@@ -2434,6 +2451,7 @@ mod tests {
         let chat = host.chat(window).unwrap();
         let asked = |id: &str, owner: &str| EngineElicitation {
             prompt: question(id, owner),
+            is_of_connector: false,
             directory: Ok(chat.directory.clone()),
         };
         let say = |said: EngineLiveNotification| engine.says.lock().unwrap().push_back(said);
@@ -2483,7 +2501,11 @@ mod tests {
         settle(&host);
         let directory = host.chat(window).unwrap().directory;
         let ask = |id: &str| {
-            let asked = EngineElicitation { prompt: question(id, "global"), directory: Ok(directory.clone()) };
+            let asked = EngineElicitation {
+                prompt: question(id, "global"),
+                is_of_connector: false,
+                directory: Ok(directory.clone()),
+            };
             *engine.waits.lock().unwrap() = vec![asked.clone()];
             engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
             settle(&host);
@@ -2544,8 +2566,11 @@ mod tests {
         let directory = host.chat(window).unwrap().directory;
         engine.works_for.lock().unwrap().insert(session("ses_child"), session("ses_run"));
         host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(BTreeMap::from([(session("ses_run"), None)]));
-        let asked =
-            |id: &str, owner: &str| EngineElicitation { prompt: question(id, owner), directory: Ok(directory.clone()) };
+        let asked = |id: &str, owner: &str| EngineElicitation {
+            prompt: question(id, owner),
+            is_of_connector: false,
+            directory: Ok(directory.clone()),
+        };
         let say = |said: EngineLiveNotification| engine.says.lock().unwrap().push_back(said);
         // Each with who asked it, in the order the engine heard.
         let told = || -> Vec<(String, String)> {
@@ -2611,7 +2636,11 @@ mod tests {
             let unattended = BTreeMap::from([(session("ses_run"), None)]);
             host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(unattended);
 
-            let asked = EngineElicitation { prompt: question("frm_1", asks), directory: Ok(directory.clone()) };
+            let asked = EngineElicitation {
+                prompt: question("frm_1", asks),
+                is_of_connector: false,
+                directory: Ok(directory.clone()),
+            };
             engine.waits.lock().unwrap().push(asked.clone());
             engine.unsaid.store(1, Ordering::SeqCst);
             engine.says.lock().unwrap().push_back(EngineLiveNotification::ElicitationAsked(asked));
@@ -2644,8 +2673,11 @@ mod tests {
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ChatsChanged);
         settle(&host);
         let directory = host.chat(window).unwrap().directory;
-        *engine.waits.lock().unwrap() =
-            vec![EngineElicitation { prompt: question("frm_1", "global"), directory: Ok(directory.clone()) }];
+        *engine.waits.lock().unwrap() = vec![EngineElicitation {
+            prompt: question("frm_1", "global"),
+            is_of_connector: false,
+            directory: Ok(directory.clone()),
+        }];
         *engine.chats.lock().unwrap() = Some(vec![kept(&host, window, "ses_1", Some("之后"), 20)]);
         engine.lines.lock().unwrap().push(line("ses_child", "ses_1", true));
         engine.histories.lock().unwrap().extend([Ok(history(9)), Ok(history(9))]);
@@ -3636,35 +3668,111 @@ mod tests {
     }
 
     /// The account changes before the engine is started that a page waits for. That says nothing of an engine: the page goes
-    /// on waiting for that of whoever is there now, and nobody reads that there is none.
+    /// on waiting for that of whoever is there now, and nobody reads that there is none. So it is as well while the
+    /// engine before has been told to stop and the thread that ends it is not at it yet.
     #[test]
     fn a_page_does_not_say_that_there_is_no_engine_when_its_account_went_before_one_was_started() {
         use feature_workspace::{FeatureAction as WorkspaceAction, FilesShown, ProducedState, WorkspaceTab};
 
-        let (host, engine, window) = chat("page-of-a");
-        host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
-        settle(&host);
-        let starts = || *engine.starts.lock().unwrap();
-        let before = starts();
-        host.core.borrow_mut().server.news.chats_failed = false;
-        let held = host.core.borrow_mut().hold_lane(LaneName::Engine);
-        host.show_column(window, Column::Rail, true);
-        host.workspace_action(window, WorkspaceAction::SelectTab(WorkspaceTab::Files)).unwrap();
-        host.workspace_action(window, WorkspaceAction::ShowFiles(FilesShown::Produced)).unwrap();
-        host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
-        host.poll_background();
-        assert_eq!(host.core.borrow_mut().kernel.lane(LaneName::Engine).pending(), 3, "the list and the page wait");
-        host.account_service().unwrap().forget_all_credentials();
-        drop(held);
+        for is_ending in [false, true] {
+            let (host, engine, window) = chat(&format!("page-of-a-{is_ending}"));
+            let (ends, from) = std::sync::mpsc::channel();
+            *engine.ends_from.lock().unwrap() = is_ending.then_some(from);
+            host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
+            settle(&host);
+            let starts = || *engine.starts.lock().unwrap();
+            let before = starts();
+            host.core.borrow_mut().server.news.chats_failed = false;
+            let held = host.core.borrow_mut().hold_lane(LaneName::Engine);
+            host.show_column(window, Column::Rail, true);
+            host.workspace_action(window, WorkspaceAction::SelectTab(WorkspaceTab::Files)).unwrap();
+            host.workspace_action(window, WorkspaceAction::ShowFiles(FilesShown::Produced)).unwrap();
+            host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
+            host.poll_background();
+            let asked = host.core.borrow_mut().kernel.lane(LaneName::Files).finish();
+            host.core.borrow_mut().absorb_jobs(asked);
+            let waits = host.core.borrow_mut().kernel.lane(LaneName::Engine).pending();
+            let shown = || {
+                let core = host.core.borrow();
+                core.workspace_page_props(window, core.windows.get(&window).unwrap()).produced
+            };
+            assert_eq!(
+                (shown(), waits),
+                (ProducedState::Reading, 3),
+                "ending: {is_ending}; the list and the page wait"
+            );
+            host.account_service().unwrap().forget_all_credentials();
+            drop(held);
 
-        let mut core = host.core.borrow_mut();
-        let ended = core.kernel.lane(LaneName::Engine).finish();
-        core.absorb_jobs(ended);
-        let page = core.workspace_page_props(window, core.windows.get(&window).unwrap());
-        assert_eq!((page.produced, starts()), (ProducedState::Reading, before), "nothing was started for the page");
-        assert!(!core.server.chats_unread() && !core.server.is_listing_chats());
-        drop(core);
-        assert_eq!(host.job_error(window), None);
+            let mut core = host.core.borrow_mut();
+            let ended = core.kernel.lane(LaneName::Engine).finish();
+            core.absorb_jobs(ended);
+            assert!(!core.server.chats_unread() && !core.server.is_listing_chats(), "ending: {is_ending}");
+            drop(core);
+            let seen = (shown(), starts());
+            assert_eq!(seen, (ProducedState::Reading, before), "ending: {is_ending}; nothing was started for the page");
+            assert_eq!(host.job_error(window), None);
+            drop(ends);
+        }
+    }
+
+    /// An engine that was told to stop talks on until the thread that ends it is at it. Its chats are over by then: what it
+    /// begins and asks for now would stay on the page with nobody to end it.
+    #[test]
+    fn what_an_engine_begins_or_asks_for_after_it_was_told_to_stop_is_heard_by_nobody() {
+        let (host, engine, window) = chat("talks-on");
+        let directory = host.chat(window).unwrap().directory;
+        let generation = host.core.borrow().server.generation();
+        let (ends, from) = std::sync::mpsc::channel();
+        *engine.ends_from.lock().unwrap() = Some(from);
+        host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
+        host.poll_background();
+        let begins = TimelineEvent::ExecutionStarted { turn_id: None };
+        engine.says.lock().unwrap().extend([
+            EngineLiveNotification::SessionEvent {
+                session: session("ses_1"),
+                directory: Ok(directory.clone()),
+                event: LiveEvent { generation, seq: EventSeq::new(2), event: begins },
+            },
+            EngineLiveNotification::ElicitationAsked(EngineElicitation {
+                prompt: question("frm_1", "ses_1"),
+                is_of_connector: false,
+                directory: Ok(directory),
+            }),
+        ]);
+        settle(&host);
+        let seen = || (host.core.borrow().conversation.runs_a_turn(), waiting_questions(&host));
+        assert_eq!(seen(), (false, Vec::new()));
+        drop(ends);
+        settle(&host);
+        assert_eq!(seen(), (false, Vec::new()));
+    }
+
+    /// The engine a chat works on is told to stop, and the thread that ends it comes late. Another one comes by itself all the
+    /// same, to say what became of that chat.
+    #[test]
+    fn a_chat_that_was_at_work_gets_another_engine_however_late_the_end_of_its_own_begins() {
+        let (host, engine, window) = chat("late-end");
+        send(&host, &engine, window, "sleep 10");
+        settle(&host);
+        let generation = host.core.borrow().server.generation();
+        let message_id = engine.submitted_on.lock().unwrap()[0].1.message_id.clone();
+        for (seq, event) in [
+            (2, TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None }),
+            (3, TimelineEvent::ExecutionStarted { turn_id: None }),
+        ] {
+            host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(seq), event });
+        }
+        let works = || host.core.borrow().conversation.runs_a_turn();
+        assert!(works());
+        let (ends, from) = std::sync::mpsc::channel();
+        *engine.ends_from.lock().unwrap() = Some(from);
+        host.core.borrow().server.engine().unwrap().end_running(EngineDemand::user("test"));
+        host.poll_background();
+        assert_eq!((works(), *engine.starts.lock().unwrap()), (false, 1), "it is not at work any more");
+        drop(ends);
+        soon(&host, || *engine.starts.lock().unwrap() == 2);
+        assert_eq!(*engine.starts.lock().unwrap(), 2, "nobody asked for it");
     }
 
     /// The engine does it, and somebody else is signed in before it says so, or before the host hears it. Nobody is told that

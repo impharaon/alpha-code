@@ -10,8 +10,8 @@ use codepuppy_contracts::session::{
     PlannedTask, StepResult, TaskState,
 };
 use codepuppy_session::timeline::{
-    FileReading, HistorySnapshot, MessageRole, PartContent, PartPayload, ReadingOutcome, SessionTimeline, Span,
-    TimelineEvent, TokenCount, TurnPhase,
+    FileReading, HistorySnapshot, MessageRole, PartContent, PartPayload, ReadingOutcome, SaidAs, SessionTimeline, Span,
+    TextPart, TimelineEvent, TokenCount, TurnPhase,
 };
 use codepuppy_session::tool_display::{CallFacts, ToolProvenance, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, InboxEvent, OwnTools};
@@ -683,6 +683,42 @@ fn that_a_turn_goes_on_is_nothing_the_user_said() {
     (stored["id"], stored["type"]) = (json!("msg_a"), json!("user"));
     let history = project_message(&stored, None, &ToolDisplays::default());
     assert_eq!(history[0].parts[0].payload, PartPayload::GoesOn);
+}
+
+/// The engine keeps a skill with the message that called it, which has no word of its own when nothing was said to it. One
+/// that is named among the words is part of what they say, and what the engine tells the model nobody said.
+#[test]
+fn a_message_says_whether_it_called_a_skill_or_is_a_notice() {
+    let skill = |mention: Value| json!([{ "id": "pdf", "name": "PDF", "text": "# Read it", "mention": mention }]);
+    let called = || SaidAs::Skill(String::from("pdf"));
+    let cases = [
+        ("user", json!({ "text": "sum it up", "skills": skill(Value::Null) }), "sum it up", called()),
+        ("user", json!({ "text": "", "skills": skill(Value::Null) }), "", called()),
+        (
+            "user",
+            json!({ "text": "ask @pdf", "skills": skill(json!({ "start": 4, "end": 8, "text": "@pdf" })) }),
+            "ask @pdf",
+            SaidAs::Words,
+        ),
+        ("user", json!({ "text": "hello" }), "hello", SaidAs::Words),
+        ("synthetic", json!({ "text": "for the model", "description": "It ended" }), "It ended", SaidAs::Notice),
+    ];
+    for (kind, payload, words, said_as) in cases {
+        let item = json!({ "inboxID": "msg_a", "item": { "type": kind, "delivery": "queue", "payload": payload } });
+        let events = [
+            event("evt_1", "session.inbox.enqueued", item),
+            event("evt_2", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
+        ];
+        let live = timeline_of(&mut projector(), &events);
+        let message = &live.messages()[0];
+        let text = PartContent::Text(TextPart { text: words.to_owned() });
+        assert_eq!((&message.parts[0].content, &message.facts.said_as), (&text, &said_as), "{kind} {payload}");
+        let mut stored = payload;
+        (stored["id"], stored["type"]) = (json!("msg_a"), json!(kind));
+        let history = project_message(&stored, None, &ToolDisplays::default());
+        assert_eq!(history[0].facts.said_as, said_as, "{stored}");
+        assert_eq!(history[0].parts[0].payload, PartPayload::Text(TextPart { text: words.to_owned() }));
+    }
 }
 
 #[test]
@@ -1426,6 +1462,7 @@ fn a_question_is_reported_with_its_folder_and_again_when_it_is_over() {
         assert_eq!(asked.directory, Ok(work.clone()));
         assert_eq!((json!(asked.prompt.id), json!(asked.prompt.owner)), (id.clone(), owner.clone()));
         assert_eq!(asked.prompt.fields.len(), 1);
+        assert_eq!(asked.is_of_connector, form["metadata"]["kind"] == "mcp-elicitation", "{form}");
         // Only what belongs to no session has to be found by its folder.
         let folder = projector.folder_of_elicitation(&asked.prompt.id);
         assert_eq!(folder.as_deref(), (owner == "global").then_some("/work"));

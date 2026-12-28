@@ -279,6 +279,7 @@ impl ApprovalSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineElicitation {
     pub prompt: ElicitationPrompt,
+    pub is_of_connector: bool,
     /// Where it was asked, in this host's terms.
     pub directory: Result<CanonicalDirectory, DirectoryRefusal>,
 }

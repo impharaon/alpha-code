@@ -1,7 +1,7 @@
 //! What stands in a chat besides the answers themselves: the questions, the line under an answer, how a turn
 //! ended when it did not end well, what a shortened history keeps, and the files that were made.
 
-use rune::{El, Icon, TxHandler, col, el, row};
+use rune::{El, Icon, ScrollSpec, TxHandler, col, el, row};
 
 use super::super::changes::counts;
 use super::super::code::copy_button;
@@ -33,13 +33,100 @@ pub enum ModeDot {
     Grey,
 }
 
+static CALLED_SKILL: Icon =
+    stroked!("called-skill", "1.7", r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/>"#);
+static CALLED_CONNECTOR: Icon = stroked!(
+    "called-connector",
+    "1.7",
+    r#"<path d="M4 7l8-4 8 4-8 4z"/><path d="M4 7v10l8 4 8-4V7"/><path d="M12 11v10"/>"#
+);
+
+/// What was called by the name after a `/`: its words, its sign and its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallLook {
+    Command,
+    Skill,
+    Connector,
+}
+
+impl CallLook {
+    const fn words(self) -> Message {
+        match self {
+            Self::Command => Message::ConversationRanCommand,
+            Self::Skill => Message::ConversationRanSkill,
+            Self::Connector => Message::ConversationRanPrompt,
+        }
+    }
+}
+
+/// A question that called something instead of saying it all itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionCall {
+    pub look: CallLook,
+    pub name: String,
+    /// What was said to it, which may be nothing.
+    pub said: String,
+}
+
+impl QuestionCall {
+    /// The line that says what was called, which opens to what was made of it if it `opens`.
+    fn drawn(&self, draw: &Draw<'_>, key: &str, opens: bool, is_open: bool) -> El {
+        let palette = draw.palette();
+        let (ink, ground) = match self.look {
+            CallLook::Command => (palette.accent, palette.accent_subtle),
+            CallLook::Skill => (palette.orange, palette.orange_subtle),
+            CallLook::Connector => (palette.purple, palette.purple_subtle),
+        };
+        let code = |weight| {
+            let style = draw.theme.typography.as_code(draw.style(TextSize::Label, weight));
+            style.lh(style.size * leading::SNUG)
+        };
+        let sign = match self.look {
+            CallLook::Command => rune::text("/").font(code(Weight::Regular)).color(ink.color()),
+            CallLook::Skill => rune::icon(&CALLED_SKILL, 13.0).color(ink.color()),
+            CallLook::Connector => rune::icon(&CALLED_CONNECTOR, 13.0).color(ink.color()),
+        };
+        let sign = row().size(23.0, 23.0).shrink_by(0.0).center().radius(radius::SM).fill(ground.color()).child(sign);
+        let words = draw.say(&self.look.words().into());
+        let label = draw.line(words.clone(), TextSize::Small, Weight::Regular, palette.text_muted).shrink_by(0.0);
+        let name = rune::text(self.name.clone()).font(code(Weight::Medium)).color(ink.color()).shrink().truncate();
+        let said = self.said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let heard = [words, self.name.clone(), said.clone()].into_iter().filter(|words| !words.is_empty());
+        let mut heard = heard.collect::<Vec<_>>().join(" ");
+        let said = (!said.is_empty()).then(|| {
+            draw.line(said, TextSize::Small, Weight::Regular, palette.text_primary).key(format!("{key}:said"))
+        });
+        let more = opens.then(|| {
+            let words = draw.say(&Message::ConversationSeePrompt.into());
+            heard = format!("{heard}, {words}");
+            let words = draw.line(words, TextSize::Micro, Weight::Regular, palette.text_muted).shrink_by(0.0);
+            row().items_center().shrink_by(0.0).gap(3.0).ml(2.0).child(words).child(arrow(
+                is_open,
+                11.0,
+                palette.text_muted,
+            ))
+        });
+        let chip = row().key(key).label(heard).max_w_frac(WIDEST).items_center().gap(8.0).pl(8.0).pr(12.0).py(7.0);
+        let chip =
+            chip.radius(radius::FULL).fill(palette.raised_background.color()).border(1.0, palette.border.color());
+        let chip = chip.child(sign.a11y_hidden()).child(label).child(name.a11y_hidden()).children(said).children(more);
+        if !opens {
+            return chip.role(Role::Group.aria());
+        }
+        let chip = ringed(chip.role(Role::Button.aria()).focusable(true).expanded(is_open), palette);
+        chip.hover_group_pointer().press_on_return().on_press(fold(draw, key, !is_open))
+    }
+}
+
 /// What the user said, at the right, with the files and the comments that went with it. Under the pointer or the
 /// keyboard the line under it shows: how it was sent, a button that copies it and one that edits it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuestionBubble {
     pub key: NodeKey,
+    /// What was said. Of a question that called something it is behind the line that says so.
     pub text: String,
+    pub call: Option<QuestionCall>,
     pub meta: Option<ChoiceLabel>,
     pub dot: Option<ModeDot>,
     /// The key of the button that edits it, its name and what it sends.
@@ -53,7 +140,8 @@ impl QuestionBubble {
     pub fn new(key: impl Into<NodeKey>, text: impl Into<String>) -> QuestionBubble {
         let key = key.into();
         let places = Places::new(&key);
-        QuestionBubble { key, text: text.into(), meta: None, dot: None, edit: None, comments: None, places }
+        let text = text.into();
+        QuestionBubble { key, text, call: None, meta: None, dot: None, edit: None, comments: None, places }
     }
 
     /// The comments on lines of the changes that went with it: [`CommentCard`]s, which `label` names together.
@@ -74,6 +162,8 @@ impl QuestionBubble {
     with! {
         /// How it was sent: the mode, the model, when.
         fn meta(words: impl Into<OptionalLabel>) => meta = words.into().0;
+        /// What it called by the name after a `/`.
+        fn call(call: Option<QuestionCall>) => call = call;
         /// The dot of the mode it was sent in.
         fn dot(dot: Option<ModeDot>) => dot = dot;
     }
@@ -118,6 +208,10 @@ impl Part for QuestionBubble {
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(self.meta.as_ref()));
         tell(Fact::Words(self.comments.as_ref()));
+        if let Some(call) = &self.call {
+            tell(Fact::Words(Some(&call.look.words().into())));
+            tell(Fact::Words(Some(&Message::ConversationSeePrompt.into())));
+        }
         if let Some((_, words, press)) = &self.edit {
             tell(Fact::Words(Some(words)));
             tell(Fact::Sends(Some(*press)));
@@ -133,7 +227,19 @@ impl Part for QuestionBubble {
                 row().role(Role::List.aria()).flex_wrap().justify_end().gap(6.0).max_w_frac(WIDEST).children(files)
             })
         });
-        let bubble = (!self.text.is_empty()).then(|| {
+        let call = self.call.as_ref().map(|call| {
+            let (key, opens) = (format!("{}:call", self.key), !self.text.is_empty());
+            let is_open = opens && draw.memory.is_unfolded(&key, false);
+            (call.drawn(draw, &key, opens, is_open), is_open)
+        });
+        let behind = call.as_ref().filter(|(_, is_open)| *is_open).map(|_| {
+            let words = draw.words(self.text.clone(), TextSize::Small, Weight::Regular, palette.text_secondary);
+            let room = col().key(format!("{}:made", self.key)).max_w(520.0).max_h(200.0).scroll(ScrollSpec::default());
+            let room = room.px(13.0).py(11.0).radius(radius::LG).fill(palette.subtle_background.color());
+            let words = words.selectable(true).key(format!("{}:body", self.key));
+            room.border(1.0, palette.border_faint.color()).child(words)
+        });
+        let bubble = (call.is_none() && !self.text.is_empty()).then(|| {
             let style = draw.style(TextSize::Body, Weight::Regular);
             let words = rune::text(self.text.clone()).font(style.lh(style.size * leading::NORMAL)).wrap_anywhere();
             let words =
@@ -176,6 +282,8 @@ impl Part for QuestionBubble {
             .hover_group()
             .children(files.into_iter().flatten())
             .children(comments)
+            .children(call.map(|(call, _)| call))
+            .children(behind)
             .children(bubble)
             .child(line)
     }

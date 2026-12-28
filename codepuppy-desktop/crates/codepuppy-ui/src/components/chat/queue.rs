@@ -193,7 +193,6 @@ impl Part for QueuedInputsBar {
                     .children(menu)
             })
             .collect();
-        // It is open below, towards the composer.
         col()
             .key(&*self.key)
             .role(Role::List.aria())
@@ -204,7 +203,7 @@ impl Part for QueuedInputsBar {
             .pb(3.0)
             .corners([12.0, 12.0, 0.0, 0.0])
             .fill(palette.subtle_background.color())
-            .border_sides([1.0, 1.0, 0.0, 1.0], palette.border.color())
+            .border(1.0, palette.border.color())
             .children(count)
             .children(rows)
     }

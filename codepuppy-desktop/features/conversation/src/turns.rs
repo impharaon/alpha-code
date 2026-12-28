@@ -166,7 +166,8 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
 /// What the user said, with what went along.
 fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog: &I18nCatalog) -> Option<Node> {
     let (sent, dot) = sent(turn, catalog);
-    let (mut first, mut texts, mut comments, mut files) = (None, Vec::new(), Vec::new(), Vec::new());
+    let (mut first, mut call, mut texts) = (None, None, Vec::new());
+    let (mut comments, mut files) = (Vec::new(), Vec::new());
     for row in rows {
         match &row.item {
             TimelineItemView::UserText { text } if !text.is_empty() => {
@@ -176,6 +177,12 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
             TimelineItemView::Commented { text, comments: sent } => {
                 first.get_or_insert(*row);
                 texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
+                comments.extend(sent);
+            }
+            TimelineItemView::Called { call: called, made, comments: sent } => {
+                first.get_or_insert(*row);
+                call = Some(called.clone());
+                texts.extend(Some(made.as_str()).filter(|text| !text.is_empty()));
                 comments.extend(sent);
             }
             TimelineItemView::Attachment(file) => files.push(file),
@@ -190,7 +197,7 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
         return has_files.then(|| question.meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let question = QuestionBubble::new(key.clone(), texts.join("\n")).pictures(pictures).files(files);
+    let question = QuestionBubble::new(key.clone(), texts.join("\n")).call(call).pictures(pictures).files(files);
     let mut question = question.meta(sent).dot(dot);
     if !comments.is_empty() {
         let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());

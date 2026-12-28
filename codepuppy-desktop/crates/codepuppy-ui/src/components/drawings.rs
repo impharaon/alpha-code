@@ -1,5 +1,6 @@
-//! Formulas and diagrams. The page says which it shows and how near they are to being seen; somebody outside of
-//! it draws them, one after the other, and says when one is there. Meanwhile their source stands in their place.
+//! Formulas, diagrams and the pictures of an answer. The page says which it shows and how near they are to being
+//! seen; somebody outside of it draws the first two and loads the third, and says when one is there. Meanwhile the
+//! source of a drawing stands in its place, and nothing in that of a picture.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,6 +23,8 @@ pub enum DrawingKind {
     Apart,
     /// A diagram in the language of Mermaid.
     Diagram,
+    /// A picture between the words, whose source is its address. It is as large as it has pixels.
+    Picture,
 }
 
 /// What is to be drawn, and all that its picture depends on.
@@ -59,11 +62,11 @@ pub struct Drawn {
 pub enum DrawingState {
     Awaited,
     Drawn(Drawn),
-    /// What is wrong with the source, in the words of the library that draws it.
+    /// What is wrong with the source, in the words of the library that draws it. The file of a picture is none.
     Refused(Arc<str>),
     /// It could not be drawn, and is not tried again.
     Lost,
-    /// What draws it could not be started.
+    /// What draws it could not be started, or the file of a picture did not come.
     Unloaded,
 }
 

@@ -15,7 +15,7 @@ const ANSWER: &str = "test/answer";
 
 /// Who draws in a test: everything it was given a size for, once the test says so.
 #[derive(Default)]
-struct Drawer {
+pub(super) struct Drawer {
     /// What there is of a source.
     states: RefCell<BTreeMap<String, DrawingState>>,
     /// What each block showed last, and how near it was.
@@ -45,7 +45,7 @@ impl Drawings for Drawer {
 }
 
 impl Drawer {
-    fn says(&self, source: &str, state: DrawingState) {
+    pub(super) fn says(&self, source: &str, state: DrawingState) {
         self.states.borrow_mut().insert(source.to_owned(), state);
         self.news.set(self.news.get() + 1);
     }
@@ -57,7 +57,7 @@ impl Drawer {
     }
 
     /// The sources a block shows, and how near it is.
-    fn block(&self, index: usize) -> (Vec<String>, Sight) {
+    pub(super) fn block(&self, index: usize) -> (Vec<String>, Sight) {
         let seen = self.seen.borrow();
         let found = seen.get(&block(index)).map(|(drawings, sight)| {
             let sources: Vec<_> = drawings.iter().map(|drawing| drawing.source.to_string()).collect();
@@ -81,13 +81,18 @@ fn answer(words: &str) -> Vec<Node> {
 
 /// A window that shows `words` and has `drawer` draw.
 fn drawn_by(drawer: &Rc<Drawer>, words: &str) -> Runtime<Window> {
+    served_by(drawer, answer(words))
+}
+
+/// A window that shows `nodes` and has `drawer` draw and load.
+pub(super) fn served_by(drawer: &Rc<Drawer>, nodes: Vec<Node>) -> Runtime<Window> {
     let mut rt = window(Vec::new());
     let drawings: Rc<dyn Drawings> = drawer.clone();
     rt.update(move |window: &mut Window, _| {
         window.slots.draw_with(drawings);
         window.slots.set_density(2.0);
     });
-    show(&mut rt, answer(words));
+    show(&mut rt, nodes);
     rt
 }
 

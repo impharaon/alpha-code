@@ -1,12 +1,15 @@
-//! Pictures in an answer: which the page loads, where they stand, and what a press on one does. The places are
+//! Pictures in an answer: which are loaded and when, where they stand, and what a press on one does. The places are
 //! those of the released client in its Chromium.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::PopupEntry;
 use rune::clipboard;
 
+use super::formulas::{Drawer, served_by};
 use super::*;
+use crate::components::drawings::{DrawingState, Drawn, Sight};
 
 const ANSWER: &str = "test/answer";
 const SAVED: &str = "test/saved";
@@ -15,16 +18,30 @@ const SMALL: &str = "https://a.cn/small.png";
 const WIDE: &str = "https://a.cn/wide.png";
 const LOST: &str = "https://a.cn/lost.png";
 
-fn picture(width: u32, height: u32) -> Picture {
+/// A picture that came.
+fn picture(width: u32, height: u32) -> DrawingState {
     let rgba: Arc<[u8]> = [40, 80, 200, 255].repeat((width * height) as usize).into();
-    Picture { width, height, rgba }
+    let picture = Some(Picture { width, height, rgba });
+    let [wide, high] = [width, height].map(|side| side as f32);
+    DrawingState::Drawn(Drawn { width: wide, height: high, ascent: high, margin: 0.0, picture })
 }
 
-/// `words` on a page that has loaded the small and the wide picture, and did not find the lost one.
 fn answer(words: &str) -> Vec<Node> {
-    let known = [(SMALL, Some(picture(240, 150))), (WIDE, Some(picture(1600, 500))), (LOST, None)];
-    let known = known.map(|(address, picture)| (text(address), picture));
-    nodes![Markdown::new(ANSWER, words).pictures(SAVED, known)]
+    nodes![Markdown::new(ANSWER, words).pictures(SAVED)]
+}
+
+/// Who has loaded the small and the wide picture, and did not find the lost one.
+fn loader() -> Rc<Drawer> {
+    let loader = Rc::<Drawer>::default();
+    loader.says(SMALL, picture(240, 150));
+    loader.says(WIDE, picture(1600, 500));
+    loader.says(LOST, DrawingState::Unloaded);
+    loader
+}
+
+/// `words` in a window for which [`loader`] loads.
+fn page(words: &str) -> Runtime<Window> {
+    served_by(&loader(), answer(words))
 }
 
 fn image(number: usize) -> String {
@@ -50,7 +67,7 @@ fn the_page_loads_the_pictures_of_the_web_and_those_in_the_text_each_once() {
 #[test]
 fn a_picture_stands_in_its_line_as_in_the_released_client() {
     let words = format!("一句话里 ![小图]({SMALL}) 有一张。\n\n![小图]({SMALL})\n\n甲 <img src='{SMALL}' width=120>");
-    let rt = window(answer(&words));
+    let rt = page(&words);
     let [left, top, ..] = element(&rt, &block(0)).rect;
     // Its lower edge stands on the line of the letters, and the room of the line under them is left.
     let wanted = [(0, 59.8, 0.0, 240.0, 150.0, 156.8), (1, 0.0, 170.8, 240.0, 150.0, 156.8)];
@@ -70,11 +87,18 @@ fn a_picture_stands_in_its_line_as_in_the_released_client() {
 #[test]
 fn a_picture_comes_when_it_was_loaded_and_leaves_its_words_when_it_was_not() {
     let words = format!("前面\n\n![小图]({SMALL})\n\n坏的 ![找不到]({LOST}) 后面 ![]({LOST})");
-    let mut rt = window(nodes![Markdown::new(ANSWER, &*words).pictures(SAVED, [])]);
+    let loader = Rc::<Drawer>::default();
+    let mut rt = served_by(&loader, answer(&words));
+    // Each block asks for its own as it is seen, and one without any for nothing.
+    assert_eq!([1, 2].map(|index| loader.block(index).1), [Sight::OnScreen; 2]);
+    assert_eq!([0, 1].map(|index| loader.block(index).0), [vec![], vec![text(SMALL)]]);
+    assert!(loader.block(2).0.iter().all(|address| address == LOST));
     // On its way there is nothing of it, and its line has the height of a line.
     assert!(shown(&rt, &image(0)).is_none() && shown(&rt, &image(1)).is_none());
     assert!((element(&rt, &block(1)).rect[3] - 23.8).abs() < 0.1);
 
+    loader.says(SMALL, picture(240, 150));
+    loader.says(LOST, DrawingState::Refused("".into()));
     show(&mut rt, answer(&words));
     assert_eq!(element(&rt, &image(0)).rect[2..], [240.0, 150.0]);
     // The mark and three letters, in the line; of one without words nothing.
@@ -85,21 +109,28 @@ fn a_picture_comes_when_it_was_loaded_and_leaves_its_words_when_it_was_not() {
     assert_eq!(read(&rt, &image(1)).label(), Some("找不到"));
     assert!(shown(&rt, &image(2)).is_none());
 
-    // One that comes at a second try, or anew, is shown at once.
-    let known = [(text(SMALL), Some(picture(60, 40))), (text(WIDE), None), (text(LOST), Some(picture(30, 20)))];
-    show(&mut rt, nodes![Markdown::new(ANSWER, &*words).pictures(SAVED, known)]);
-    assert_eq!([0, 1].map(|number| element(&rt, &image(number)).rect[2]), [60.0, 30.0]);
+    // One that comes at a second try is shown at once, and keeps its place while its pixels are away.
+    loader.says(LOST, picture(30, 20));
+    let away = Drawn { width: 240.0, height: 150.0, ascent: 150.0, margin: 0.0, picture: None };
+    loader.says(SMALL, DrawingState::Drawn(away));
+    show(&mut rt, answer(&words));
+    assert_eq!([0, 1].map(|number| element(&rt, &image(number)).rect[2]), [240.0, 30.0]);
 
-    // Not loaded at all: another address, and all of them on a page that loads none.
+    // Not loaded at all: another address, and all of them on a page that shows none.
     show(&mut rt, answer("![明文](http://a.cn/a.png) ![相对](images/a.png)"));
     assert_eq!([0, 1].map(|number| element(&rt, &image(number)).rect[2]), [44.0; 2]);
+    assert_eq!(loader.block(0).0, Vec::<String>::new());
     show(&mut rt, nodes![Markdown::new(ANSWER, format!("![小图]({SMALL})"))]);
+    assert_eq!(element(&rt, &image(0)).rect[2], 44.0);
+    assert_eq!(loader.block(0).0, Vec::<String>::new());
+    // Nor in a window for which nobody loads.
+    let rt = window(answer(&format!("![小图]({SMALL})")));
     assert_eq!(element(&rt, &image(0)).rect[2], 44.0);
 }
 
 #[test]
 fn the_words_of_a_picture_look_as_those_around_and_go_on_under_its_mark() {
-    let mut rt = window(answer(&format!("![Lost words]({LOST}) **![Lost words]({LOST})**")));
+    let mut rt = page(&format!("![Lost words]({LOST}) **![Lost words]({LOST})**"));
     let [plain, bold] = [0, 1].map(|number| element(&rt, &image(number)).rect[2]);
     assert!(bold > plain + 1.0, "{bold} and {plain}");
     // Of letters as wide as the text is high there are 52 after the mark, and 53 in a line.
@@ -114,7 +145,7 @@ fn the_words_of_a_picture_look_as_those_around_and_go_on_under_its_mark() {
 fn the_mark_of_an_item_stands_at_its_first_line_also_beside_a_picture() {
     // How far the marks begin above the line on which the letters and the first picture stand.
     let above = |words: &str| {
-        let rt = window(answer(words));
+        let rt = page(words);
         let [_, top, _, height] = element(&rt, &image(0)).rect;
         let all = rt.elements().into_iter();
         let marks = all.filter(|info| info.role == "list-marker" || info.rect[2..] == [5.0, 5.0]);
@@ -131,7 +162,7 @@ fn the_mark_of_an_item_stands_at_its_first_line_also_beside_a_picture() {
 
 #[test]
 fn a_picture_is_not_among_the_words_that_are_copied() {
-    let mut rt = window(answer(&format!("前 ![找不到]({LOST}) 中 ![小图]({SMALL}) 后")));
+    let mut rt = page(&format!("前 ![找不到]({LOST}) 中 ![小图]({SMALL}) 后"));
     let [left, top, width, height] = element(&rt, &block(0)).rect;
     let line = top + height - 8.0;
     rt.pointer_move(left + 1.0, line);
@@ -147,7 +178,7 @@ fn a_picture_is_no_wider_than_its_place_but_a_table_makes_room() {
         "![宽图]({WIDE})\n\n> - ![宽图]({WIDE})\n\n| 图 | 说明 |\n| --- | --- |\n| ![小图]({SMALL}) | 一张 |\n\n\
          | 图 |\n| --- |\n| 字字 ![小图]({SMALL}) |"
     );
-    let mut rt = window(answer(&words));
+    let mut rt = page(&words);
     let width = element(&rt, &block(0)).rect[2];
     assert_eq!(width, 752.0);
     assert_eq!(element(&rt, &image(0)).rect[2..], [752.0, 235.0]);
@@ -174,7 +205,7 @@ fn a_picture_in_a_link_is_pressed_as_the_link() {
     let words = format!(
         "[![小图]({SMALL})![小图]({SMALL})](a.md) [字 ![小图]({SMALL})](b.md) ![小图]({SMALL}) [![]({SMALL})](c.md)"
     );
-    let mut rt = window(answer(&words));
+    let mut rt = page(&words);
     let link = |number: usize| format!("{ANSWER}:link{number}");
     // The links of the words of a paragraph come before the pictures in it.
     assert_eq!(stops(&mut rt), [link(1), link(0), link(2)]);
@@ -197,7 +228,7 @@ fn a_picture_in_a_link_is_pressed_as_the_link() {
 #[test]
 fn a_right_click_saves_the_file_of_a_picture_or_copies_it() {
     let words = format!("![宽图]({WIDE}) ![小图]({SMALL}) ![找不到]({LOST}) ![别处](http://pictures.test/a.png)");
-    let mut rt = window(answer(&words));
+    let mut rt = page(&words);
     let clipboard = clipboard::memory();
     rt.use_clipboard(&clipboard);
     let menu = |rt: &mut Runtime<Window>, number: usize| -> Vec<String> {

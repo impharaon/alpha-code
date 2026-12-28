@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::content::{ContentFacts, ContentKind, kind_of_extension};
+use crate::image::ImageSummary;
 
 /// The blocks the released client draws by itself with the means it has for them in an answer
 /// (`shared/rich-block-manifest.ts`).
@@ -32,6 +33,15 @@ pub fn answer_block<'a>(info: &str, source: &'a str) -> (ContentFacts, Cow<'a, s
             || language == "svg";
     // A text is all there is of it, whatever its fence says.
     (facts((!is_told_by_name).then_some("text/plain")), source.into())
+}
+
+/// What the name of a file ends with that holds the picture `file`; `None` when that is none.
+pub fn picture_ending(file: &[u8]) -> Option<&'static str> {
+    Some(match ImageSummary::of(file).media_type? {
+        "image/jpeg" => "jpg",
+        "image/svg+xml" => "svg",
+        other => other.strip_prefix("image/")?,
+    })
 }
 
 /// `source` in a fence it does not end.

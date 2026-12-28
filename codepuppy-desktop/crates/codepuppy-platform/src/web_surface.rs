@@ -27,7 +27,9 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_preview::{Drawing, Drawn, NativeTarget, NativeView, OfficeFormat, PageFormat, PageZoom, Snapshot};
+use codepuppy_preview::{
+    Drawing, DrawingFailure, Drawn, NativeTarget, NativeView, OfficeFormat, PageFormat, PageZoom, Snapshot,
+};
 
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
@@ -43,7 +45,7 @@ mod native;
 mod page;
 mod partitioned;
 
-pub use drawing::{DRAWING_LIBRARIES, DrawingFailure};
+pub use drawing::DRAWING_LIBRARIES;
 pub use mcp_app::McpAppProxy;
 pub use page::{CapturedImage, PageEvents};
 pub use partitioned::{

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use codepuppy_preview::{Drawing, DrawingKind, Drawn, Picture};
+use codepuppy_preview::{Drawing, DrawingFailure, DrawingKind, Drawn, Picture};
 use serde::Deserialize;
 
 use super::DRAWING_PAGE_CSP;
@@ -42,37 +42,24 @@ pub(super) fn drawing_page(folder: &Path) -> Option<Vec<Answer>> {
     own.into_iter().chain(libraries).collect()
 }
 
-/// Why a drawing is not there.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum DrawingFailure {
-    /// What the library says is wrong with the source.
-    #[error("the source is refused: {0}")]
-    Refused(String),
-    /// The page did not answer in time, ended with this drawing, or could draw nothing.
-    #[error("the page drew nothing")]
-    Lost,
-    /// The page was closed before it was asked, or could not be loaded.
-    #[error("there is no page to draw it")]
-    NoPage,
-}
-
-/// What the page is asked, as JSON.
-pub(super) fn request(drawing: &Drawing) -> String {
+/// What the page is asked, as JSON. `None` for a picture: that is loaded, and no page draws it.
+pub(super) fn request(drawing: &Drawing) -> Option<String> {
     let Drawing { kind, source, size, ink: [red, green, blue], is_dark, width, scale: _ } = drawing;
     let kind = match kind {
         DrawingKind::Formula { is_apart: false } => "line",
         DrawingKind::Formula { is_apart: true } => "apart",
         DrawingKind::Diagram => "diagram",
+        DrawingKind::Picture => return None,
     };
-    serde_json::json!({
+    let asked = serde_json::json!({
         "kind": kind,
         "source": &**source,
         "size": f32::from(*size) / 100.0,
         "ink": format!("#{red:02x}{green:02x}{blue:02x}"),
         "dark": is_dark,
         "width": width,
-    })
-    .to_string()
+    });
+    Some(asked.to_string())
 }
 
 /// How large the page says that a drawing is, in CSS pixels, and how the view is to be for its picture.
@@ -145,15 +132,17 @@ mod tests {
 
     #[test]
     fn the_page_is_told_all_that_a_drawing_depends_on() {
-        let asked: serde_json::Value = serde_json::from_str(&request(&diagram())).unwrap_or_default();
+        let asked: serde_json::Value =
+            serde_json::from_str(&request(&diagram()).unwrap_or_default()).unwrap_or_default();
         let wanted = serde_json::json!({
             "kind": "diagram", "source": "flowchart TD\n  A[\"</script>\"] --> B",
             "size": 14.0, "ink": "#0102ff", "dark": true, "width": null,
         });
         assert_eq!(asked, wanted);
         let line = Drawing { kind: DrawingKind::Formula { is_apart: false }, width: Some(680), ..diagram() };
-        let asked: serde_json::Value = serde_json::from_str(&request(&line)).unwrap_or_default();
+        let asked: serde_json::Value = serde_json::from_str(&request(&line).unwrap_or_default()).unwrap_or_default();
         assert_eq!([&asked["kind"], &asked["width"]], [&serde_json::json!("line"), &serde_json::json!(680)]);
+        assert_eq!(request(&Drawing { kind: DrawingKind::Picture, ..diagram() }), None);
     }
 
     #[test]

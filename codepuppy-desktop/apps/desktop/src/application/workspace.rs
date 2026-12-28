@@ -15,8 +15,8 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::pty::{PtySessionSpec, interactive_shell};
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
 use codepuppy_platform::{
-    NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize, WebSurfaceError,
-    directory_identity,
+    DrawingDesk, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize,
+    WebSurfaceError, directory_identity,
 };
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
@@ -116,7 +116,8 @@ struct PreviewScope {
     reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
     views: Option<Arc<dyn PreviewViewsPort>>,
-    /// Has the formulas and diagrams of answers drawn, here and in the chats; `None` leaves their source.
+    /// Has the formulas and diagrams of answers drawn and their pictures loaded, here and in the chats; `None` leaves
+    /// their source.
     drawings: Option<Arc<DrawingDesk>>,
     /// Whether any pane had a native view when `views` was last brought up to date.
     had_views: bool,
@@ -136,7 +137,7 @@ pub(super) struct WorkspaceStart {
     pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
     pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
-    pub(super) drawing_page: Option<Arc<dyn DrawingPagePort>>,
+    pub(super) drawings: Option<Arc<DrawingDesk>>,
 }
 
 /// The window-local choices of the workspace page.
@@ -347,7 +348,7 @@ impl WorkspaceScope {
             authority,
             reader,
             views,
-            drawing_page,
+            drawings,
         } = parts;
         let mut previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
         if let Some(views) = &views {
@@ -375,7 +376,7 @@ impl WorkspaceScope {
                 effects: Vec::new(),
                 reader,
                 views,
-                drawings: drawing_page.map(DrawingDesk::new),
+                drawings,
                 had_views: false,
             },
             answers: answers::AnswerBlocks::default(),
@@ -419,7 +420,7 @@ impl WorkspaceScope {
         self.previews.views.as_ref()
     }
 
-    /// Who has the formulas and diagrams of answers drawn.
+    /// Who has the formulas and diagrams of answers drawn, and their pictures loaded.
     pub(super) const fn drawings(&self) -> Option<&Arc<DrawingDesk>> {
         self.previews.drawings.as_ref()
     }

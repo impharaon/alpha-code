@@ -1,6 +1,9 @@
 //! Every component of the design system in every state, a page for each group. The example draws the
 //! pages; `tests/gallery.rs` walks through them.
 
+use std::rc::Rc;
+
+use codepuppy_ui::components::drawings::{Drawing, DrawingKind, DrawingState, Drawings, Drawn, Sight};
 use codepuppy_ui::components::{
     AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, CommandPalette, ConsentDialog, ConsentItem,
     ContextMenu, Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark,
@@ -9,7 +12,7 @@ use codepuppy_ui::components::{
     Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs, TerminalTabs, Text, TextArea, TextField, TextSize,
     Toast, ToastLook, Toasts, Tooltip, UploadRing,
 };
-use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{BrandName, IconName, NativeSlots, Node, Tone, UiIntent, nodes};
 
 #[path = "chat.rs"]
 mod chat;
@@ -36,6 +39,38 @@ fn striped(width: u32, height: u32) -> Picture {
     };
     let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| pixel(x, y))).collect::<Vec<u8>>().into();
     Picture { width, height, rgba }
+}
+
+/// Loads the pictures of the page `pictures`; one of them never comes. Nobody draws here, so the source of a formula
+/// stays.
+struct Album;
+
+impl Drawings for Album {
+    fn find(&self, drawing: &Drawing) -> DrawingState {
+        let picture = match drawing.source.strip_prefix("https://pictures.test/") {
+            Some("small.png") if drawing.kind == DrawingKind::Picture => striped(240, 150),
+            Some("wide.png") if drawing.kind == DrawingKind::Picture => striped(1600, 500),
+            Some("late.png") => return DrawingState::Awaited,
+            _ => return DrawingState::Unloaded,
+        };
+        let [width, height] = [picture.width, picture.height].map(|side| side as f32);
+        DrawingState::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture) })
+    }
+
+    fn see(&self, _: &str, _: &[Drawing], _: Sight) {}
+
+    fn leave(&self, _: &str) {}
+
+    fn news(&self, _: &str) -> u64 {
+        0
+    }
+}
+
+/// What a window of the gallery is drawn with.
+pub fn slots() -> NativeSlots {
+    let slots = NativeSlots::default();
+    slots.draw_with(Rc::new(Album));
+    slots
 }
 
 /// An answer that is being written.
@@ -107,10 +142,7 @@ impl Gallery {
                 nodes![answer.opens("gallery/figures").export("gallery/tables")]
             }
             "pictures" => {
-                let known = [("small", Some(striped(240, 150))), ("wide", Some(striped(1600, 500))), ("none", None)];
-                let known = known.map(|(name, picture)| (format!("https://pictures.test/{name}.png"), picture));
-                let answer = Markdown::new("gallery/pictures", include_str!("pictures.txt"));
-                nodes![answer.pictures("gallery/saved", known)]
+                nodes![Markdown::new("gallery/pictures", include_str!("pictures.txt")).pictures("gallery/saved")]
             }
             "nodes" => patterns::plain(self.chosen, self.is_on),
             "palette" => nodes![behind(), palette(self.chosen)],

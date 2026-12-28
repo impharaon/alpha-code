@@ -64,7 +64,7 @@ pub(super) struct Page<'a> {
     /// The name the text sends under, and what is added to the numbers it sends.
     pub list: &'static str,
     pub first: usize,
-    /// The pictures, if the page loads any.
+    /// The pictures, if they are shown.
     pub pictures: Option<Pictures<'a>>,
     measures: &'static Measures,
     /// How the words look; in a quote and a note they look different.
@@ -73,7 +73,7 @@ pub(super) struct Page<'a> {
     press: LinkHandler,
     /// What copying puts before the next words: the mark of the item they begin.
     mark: RefCell<String>,
-    /// The formulas and diagrams that were asked for since somebody took them.
+    /// The formulas, diagrams and pictures that were asked for since somebody took them.
     pub asked: RefCell<Vec<Drawing>>,
 }
 

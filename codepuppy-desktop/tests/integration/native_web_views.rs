@@ -41,15 +41,16 @@ mod macos {
     use codepuppy_platform::crypto::sha256;
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
-        BackendOperation, DrawingFailure, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents,
-        SurfaceBounds, WebsiteSession, application_draws, preview_document_url, preview_page_url, web_view_storage,
-        web_view_stores,
+        BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
+        WebsiteSession, application_draws, preview_document_url, preview_page_url, web_view_storage, web_view_stores,
     };
     use codepuppy_platform::{
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
-    use codepuppy_preview::{Drawing, DrawingKind, Drawn, MediaFormat, OfficeFormat, PageFormat, PageZoom};
+    use codepuppy_preview::{
+        Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, OfficeFormat, PageFormat, PageZoom,
+    };
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};

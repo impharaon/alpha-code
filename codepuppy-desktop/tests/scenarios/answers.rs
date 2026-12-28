@@ -24,10 +24,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::SessionId;
-use codepuppy_desktop::{DesktopHost, DrawingPagePort, HostError, Surface, WindowShell};
-use codepuppy_platform::WebSurfaceHandle;
-use codepuppy_platform::web_surface::DrawingFailure;
-use codepuppy_preview::{Drawing, DrawingKind, Drawn, Picture};
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
+use codepuppy_platform::{DrawingDesk, DrawingPagePort, WebSurfaceHandle};
+use codepuppy_preview::{Drawing, DrawingFailure, DrawingKind, Drawn, Picture};
 use codepuppy_ui::Message;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
 use entrypoints::*;
@@ -229,7 +228,8 @@ fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
     let world = World::new("answers-drawn");
     let drawer = Arc::<Drawer>::default();
     let mut composed = world.compose();
-    composed.environment.drawing_page = Some(drawer.clone());
+    let desk = DrawingDesk::new(Some(drawer.clone()), None);
+    composed.environment.drawings = Some(desk.clone());
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, false);
     let held = drawer.gate.lock().unwrap();
@@ -276,6 +276,12 @@ fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
     press(&mut rt, &own);
     assert_eq!(copied(&mut rt), DIAGRAM);
     assert_eq!(error(&rt), None);
+
+    // A window that is closed waits for nothing any more.
+    let closed = id_of(&dark);
+    assert!(desk.news(closed, "") > 0);
+    host.close_window(closed);
+    assert_eq!(desk.news(closed, ""), 0);
     drop(dark);
     world.nothing_left_this_computer();
 }

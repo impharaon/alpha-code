@@ -81,7 +81,7 @@ fn diagram_fault(said: &str) -> Reason {
 }
 
 /// The pixels of `drawn`, and nothing to see while they are away.
-fn pixels(drawn: &Drawn) -> Pixels {
+pub(super) fn pixels(drawn: &Drawn) -> Pixels {
     match &drawn.picture {
         Some(Picture { width, height, rgba }) => raster_pixels(*width, *height, rgba),
         None => Pixels::from_shared(1, 1, Arc::new([0; 4])),

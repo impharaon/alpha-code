@@ -38,6 +38,7 @@ pub mod bindings {
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
+    pub(crate) mod drawings;
     pub mod gone;
     pub mod models;
     pub mod palette;
@@ -58,8 +59,8 @@ pub use application::automation_wakes::ScheduledWakes;
 pub use application::notices::{NoticeClicks, Notices};
 pub use application::pages::Place;
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, DrawingPagePort, EpochPropagation, HostError,
-    LinkOutcome, UpdateState, UserFiles, Woken,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    UpdateState, UserFiles, Woken,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{

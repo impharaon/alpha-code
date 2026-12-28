@@ -33,13 +33,15 @@ mod read;
 mod service;
 mod sheet;
 
-pub use answer::{answer_block, answer_language};
+pub use answer::{answer_block, answer_language, picture_ending};
 pub use content::{
     Carrier, ContentFacts, ContentKind, MediaFormat, OfficeFormat, PageFormat, RichBlockKind, classify, is_document,
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use drawing::{Drawing, DrawingKind, DrawingShelf, DrawingState, Drawn, Sight};
+pub use drawing::{
+    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureWork, Sight,
+};
 pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,

@@ -3291,6 +3291,15 @@ messages! {
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     AnswerPictureSave = "answer.picture.save" { zh: "保存到…", en: "Save Image As…" }
     AnswerPictureCopy = "answer.picture.copy" { zh: "复制图片", en: "Copy Image" }
+    AnswerPicture = "answer.picture" { zh: "图片", en: "Picture" }
+    AnswerPictureNotLoaded = "answer.picture.not-loaded" {
+        zh: "图片没有下载下来，请检查网络后重试",
+        en: "The picture didn’t download. Check your connection and try again."
+    }
+    AnswerPictureNotSaved = "answer.picture.not-saved" {
+        zh: "图片没有存下来，请换个位置重试",
+        en: "The picture wasn’t saved. Try another place."
+    }
     AnswerTable = "answer.table" { zh: "数据表", en: "Table" }
     AnswerTableExport = "answer.table.export" { zh: "导出 CSV", en: "Export CSV" }
     AnswerTableNotSaved = "answer.table.not-saved" {

@@ -1,11 +1,16 @@
-//! The blocks of an answer that are open by themselves in the preview. The history of a pane names them; their
-//! text is kept here, so that one is there again whatever became of the chat it is from.
+//! What an answer shows beside its words. Its blocks can be open by themselves in the preview: the history of a pane
+//! names them, and their text is kept here, so that one is there again whatever became of the chat it is from. Its
+//! numbers are saved as files.
+
+use std::rc::Rc;
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_ui::components::drawings::Drawings;
 use codepuppy_ui::components::markdown_table;
 use codepuppy_ui::{I18nCatalog, Message};
 
 use super::*;
+use crate::bindings::drawings::WindowDrawings;
 use crate::shell::SystemAsk;
 
 /// The texts, by what the resources say of them.
@@ -62,5 +67,14 @@ impl HostCore {
         opened?;
         self.switch_surface(window, Surface::Workspace);
         Ok(())
+    }
+}
+
+impl DesktopHost {
+    /// Who has the formulas and diagrams of `window` drawn and its pictures loaded; `None` where nobody does, and what
+    /// is written is shown.
+    pub(crate) fn drawings(&self, window: WindowId) -> Option<Rc<dyn Drawings>> {
+        let desk = self.core.borrow().workspace.drawings().cloned()?;
+        Some(Rc::new(WindowDrawings { desk, window }))
     }
 }

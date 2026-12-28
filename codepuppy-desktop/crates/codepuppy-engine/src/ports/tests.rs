@@ -1472,7 +1472,11 @@ fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
     let messages = vec![prompt_message(), answer("msg_3", 2), idle("succeeded", Value::Null)];
     let server = LoopbackServer::start(holding(None, messages, StillRuns::default()));
     let ended = external(&server);
-    assert_eq!((said(&ended, "msg_3"), said(&ended, "msg_7")), (Ok(Some(String::from("1"))), Ok(None)));
+    let unread = Err(AmbiguousCause::ServerError);
+    assert_eq!((said(&ended, "msg_3"), said(&ended, "msg_7")), (Ok(Some(String::from("1"))), unread));
+    // With its turn taken back there is no answer any more.
+    let taken_back = LoopbackServer::start(holding(None, Vec::new(), StillRuns::default()));
+    assert_eq!(said(&external(&taken_back), "msg_3"), Ok(None));
 
     let server = LoopbackServer::start(|_| Reply::Drop);
     let gone = external(&server);
@@ -1562,6 +1566,78 @@ fn doubt_131_completed_paid_answer_survives_transient_read_failure_and_deep_pagi
         (first_outcome, deletes_after_drop, second_outcome, draft.plan.schedule()),
         (None, 0, Some(Some(Ok(()))), Some(ScheduleSpec::cron("15 14 * * 2").unwrap())),
     );
+}
+
+/// A body that lacks a part of the answer once, whichever of its reads that is, says nothing about the answer: it was
+/// paid for, and whoever asked for it reads it again. Only a turn that has none is told as one without.
+#[test]
+fn a_paid_answer_that_one_body_does_not_show_in_full_is_read_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codepuppy_automation::{
+        AutomationService, NewTaskDraft, PendingScheduleQuestion, QuestionFailure, abandoned_questions,
+    };
+    use codepuppy_contracts::ports::{ClockPort, ManualClock};
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    const PAID: &str = r#"{"name":"检查","schedule":{"kind":"cron","expr":"15 14 * * 2"},"prompt":"检查部署"}"#;
+    type Damage = fn(&mut Vec<Value>);
+    let whole = |content: Value| {
+        vec![
+            json!({ "id": "msg_9", "type": "idle", "outcome": "succeeded" }),
+            json!({ "id": "msg_paid", "type": "assistant", "content": content }),
+            prompt_message(),
+        ]
+    };
+    let paid = json!([{ "type": "reasoning", "text": "hm" }, { "type": "text", "text": PAID }]);
+    // Asks once a second until the question is over, as long as it has not been for a minute.
+    let asked = |content: Value, damaged: usize, damage: Damage| {
+        let (messages, reads) = (whole(content), AtomicUsize::new(0));
+        let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+            "/api/session/active" => ok(json!({})),
+            "/api/experimental/job" | "/api/session/ses_1/inbox" => ok(json!([])),
+            "/api/session/ses_1/message/msg_1" => ok(prompt_message()),
+            "/api/session/ses_1/message" => {
+                let mut page = messages.clone();
+                if reads.fetch_add(1, Ordering::SeqCst) == damaged {
+                    damage(&mut page);
+                }
+                Reply::Json(200, json!({ "data": page, "cursor": { "previous": null, "next": null } }))
+            }
+            _ => no_content(),
+        });
+        let (engine, clock) = (external(&server), ManualClock::starting_at(UtcTimestamp::from_epoch_millis(0)));
+        let (item, mut draft) = (staged(), NewTaskDraft::default());
+        let mut question = PendingScheduleQuestion::new(item.clone(), clock.monotonic());
+        let ended = (0..60).find_map(|_| {
+            clock.advance_millis(1_000);
+            let answer = AutomationService::question_answer(Some(&*engine), &item);
+            question.on_answer(&mut draft, clock.monotonic(), answer)
+        });
+        let left = if ended == Some(Ok(())) { vec![item.clone()] } else { Vec::new() };
+        for gone in abandoned_questions(&[item], &left, &[]) {
+            engine.remove(&gone);
+        }
+        (ended, count(&server, "DELETE /api/session/ses_1"))
+    };
+    let damages: [(&str, Damage); 6] = [
+        ("its text", |page| page[1]["content"] = json!([{ "type": "text" }])),
+        ("what it consists of", |page| drop(page[1].as_object_mut().unwrap().remove("content"))),
+        ("the kind of a part", |page| page[1]["content"] = json!([{ "text": PAID }])),
+        ("the answer", |page| drop(page.remove(1))),
+        ("how the turn ended", |page| drop(page[0].as_object_mut().unwrap().remove("outcome"))),
+        ("everything", Vec::clear),
+    ];
+    let heard: Vec<_> = damages
+        .into_iter()
+        .flat_map(|(what, damage)| [0, 1, 2].map(|read| ((what, read), asked(paid.clone(), read, damage))))
+        .filter(|(_, ended)| *ended != (Some(Ok(())), 0))
+        .collect();
+    assert_eq!(heard, [], "the answer is there, whatever one read of it lacked");
+
+    // One that ended without a text has none, however often it is read.
+    let silent = asked(json!([{ "type": "reasoning", "text": "hm" }]), usize::MAX, |_| ());
+    assert_eq!(silent, (Some(Err(QuestionFailure::SaysNothing)), 1));
 }
 
 #[test]

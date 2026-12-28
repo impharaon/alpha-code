@@ -7,7 +7,7 @@ use codepuppy_contracts::entities::{
     AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
-use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::StorageFailure;
@@ -2506,4 +2506,31 @@ fn an_answer_that_could_not_be_read_is_read_again_until_it_was() {
     harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
     service.follow(&BTreeSet::new(), &harness.ctx());
     assert_eq!((&service.run(&run).unwrap().summary, service.has_unfinished_for(None, true)), (&None, false));
+}
+
+/// The chat of a question goes with it, and an answer that was paid for with that. One look the engine takes half a
+/// minute over is no silence yet.
+#[test]
+fn a_question_is_given_up_after_a_silence_and_not_after_one_look() {
+    use crate::{NewTaskDraft, PendingScheduleQuestion, QuestionAnswer, QuestionFailure};
+
+    let harness = Harness::at(START);
+    let staged = StagedPromptRef {
+        run_id: run_id_for(&automation("auto_question"), at(START)).unwrap(),
+        session_id: harness.ids.mint_session_id().unwrap(),
+        message_id: harness.ids.mint_message_id().unwrap(),
+    };
+    let (clock, mut draft) = (&harness.clock, NewTaskDraft::default());
+    let mut question = PendingScheduleQuestion::new(staged, clock.monotonic());
+    let mut hears = |after, answer| {
+        clock.advance_millis(after);
+        question.on_answer(&mut draft, clock.monotonic(), answer)
+    };
+    let given_up = Some(Err(QuestionFailure::Unavailable));
+    assert_eq!(hears(1_000, QuestionAnswer::Pending), None);
+    assert_eq!(hears(31_000, QuestionAnswer::Unheard), None);
+    assert_eq!(hears(29_000, QuestionAnswer::Unheard), None);
+    assert_eq!(hears(1_000, QuestionAnswer::Unheard), given_up);
+    assert_eq!(hears(1_000, QuestionAnswer::Pending), None, "it is counted anew");
+    assert_eq!(hears(40_000, QuestionAnswer::Unheard), None);
 }

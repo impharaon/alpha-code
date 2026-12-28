@@ -75,20 +75,29 @@ const fn read_cause(error: EngineReadError) -> AmbiguousCause {
     }
 }
 
-/// The report of a finished turn: the last text of its newest answer.
-fn report_of(answer: &Value) -> Option<PreviewResourceRef> {
-    let id = text(answer, "id")?;
-    answer.get("content").and_then(Value::as_array)?;
-    Some(PreviewResourceRef::RichBlock {
-        message_id: MessageId::new(id).ok()?,
-        part_id: PartId::new(format!("{id}:text:{}", texts_of(answer).count().saturating_sub(1))).ok()?,
+/// The report of a finished turn: the last text of its newest answer. One without a text names the `prompt`.
+fn report_of(answer: Option<&Value>, prompt: &MessageId) -> Result<PreviewResourceRef, EngineReadError> {
+    let texts = answer.map(texts_of).transpose()?.unwrap_or_default();
+    let id = match answer.filter(|_| !texts.is_empty()) {
+        Some(answer) => text(answer, "id").ok_or(EngineReadError::Malformed)?,
+        None => prompt.as_str(),
+    };
+    let part = format!("{id}:text:{}", texts.len().saturating_sub(1));
+    Ok(PreviewResourceRef::RichBlock {
+        message_id: MessageId::new(id).map_err(|_| EngineReadError::Malformed)?,
+        part_id: PartId::new(part).map_err(|_| EngineReadError::Malformed)?,
     })
 }
 
-/// The texts of an answer.
-fn texts_of(answer: &Value) -> impl Iterator<Item = &Value> {
-    let content = answer.get("content").and_then(Value::as_array).into_iter().flatten();
-    content.filter(|part| text(part, "type") == Some("text"))
+/// The texts of an answer (`Session.Message.Assistant`). A body that shows a part of it only does not say them.
+fn texts_of(answer: &Value) -> Result<Vec<&str>, EngineReadError> {
+    let content = answer.get("content").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
+    let texts = content.iter().filter_map(|part| match text(part, "type") {
+        Some("text") => Some(text(part, "text").ok_or(EngineReadError::Malformed)),
+        Some(_) => None,
+        None => Some(Err(EngineReadError::Malformed)),
+    });
+    texts.collect()
 }
 
 /// What of a session can still go on with a turn that has an idle mark.
@@ -109,38 +118,40 @@ fn from_a_person(message: &Value) -> bool {
 /// The turn `message` opened, from its messages newest first; `None` when they do not reach it. It
 /// goes to the next thing a person sent and ended the way its last idle mark says. A person who
 /// steered it before its first one is part of it.
-fn turn_probe(newest_first: &[Value], message: &MessageId, at_work: AtWork) -> Option<StagedProbe> {
-    let opened = newest_first.iter().position(|entry| text(entry, "id") == Some(message.as_str()))?;
+fn turn_probe(
+    newest_first: &[Value],
+    message: &MessageId,
+    at_work: AtWork,
+) -> Result<Option<StagedProbe>, EngineReadError> {
+    let opened = newest_first.iter().position(|entry| text(entry, "id") == Some(message.as_str()));
+    let Some(opened) = opened else { return Ok(None) };
     let after = || newest_first.iter().take(opened).rev();
-    let turn = TurnId::new(message.as_str()).ok()?;
+    let turn = TurnId::new(message.as_str()).map_err(|_| EngineReadError::Malformed)?;
     let is_idle = |entry: &Value| text(entry, "type") == Some("idle");
     let next = after().position(from_a_person);
     let own = next.unwrap_or(opened);
     let last = after().take(own).enumerate().rfind(|(_, entry)| is_idle(entry)).map(|(at, _)| at);
     // What runs in a session a person went on with may be the later turn.
     let goes_on = at_work.background || (at_work.session && next.is_none());
-    let Some(ended) = last.or_else(|| after().position(is_idle)).filter(|_| !goes_on) else {
-        return Some(StagedProbe::Running { turn });
+    let ended = last.or_else(|| after().position(is_idle)).filter(|_| !goes_on);
+    let Some((ended, idle)) = ended.and_then(|at| Some((at, after().nth(at)?))) else {
+        return Ok(Some(StagedProbe::Running { turn }));
     };
-    let idle = after().nth(ended)?;
     let answer = after().take(ended).rfind(|entry| text(entry, "type") == Some("assistant"));
     let outcome = match text(idle, "outcome") {
-        Some("succeeded") => TurnOutcome::Completed {
-            report: answer.and_then(report_of).or_else(|| {
-                let part_id = PartId::new(format!("{message}:text:0")).ok()?;
-                Some(PreviewResourceRef::RichBlock { message_id: message.clone(), part_id })
-            })?,
-        },
+        Some("succeeded") => TurnOutcome::Completed { report: report_of(answer, message)? },
         Some("interrupted") => TurnOutcome::Cancelled,
-        _ => {
+        Some("failed") => {
             let error = idle.get("error").or_else(|| answer.and_then(|answer| answer.get("error")));
             match error.and_then(|error| text(error, "type")) {
                 Some(CONTENT_FILTER) => TurnOutcome::BlockedByModeration,
                 _ => TurnOutcome::Failed,
             }
         }
+        // `Session.Message.Idle` always says one of the three.
+        _ => return Err(EngineReadError::Malformed),
     };
-    Some(StagedProbe::Finished { turn, outcome })
+    Ok(Some(StagedProbe::Finished { turn, outcome }))
 }
 
 impl EngineConnectionHandle {
@@ -188,7 +199,7 @@ impl EngineConnectionHandle {
         for _ in 0..MAX_PAGES {
             let (page, next) = read_messages(self, session, PAGE, cursor.as_deref())?;
             messages.extend(page);
-            match turn_probe(&messages, &staged.message_id, at_work) {
+            match turn_probe(&messages, &staged.message_id, at_work)? {
                 Some(StagedProbe::Running { turn }) if self.is_left_open(session, at_work) => {
                     return Ok(StagedProbe::Finished { turn, outcome: TurnOutcome::CutOff });
                 }
@@ -203,8 +214,8 @@ impl EngineConnectionHandle {
             }
             cursor = next;
             if cursor.is_none() {
-                // It was a message a moment ago: a revert took it back.
-                return Ok(StagedProbe::Absent);
+                // It was a message a moment ago. Whether a revert took it back is what the next look finds out.
+                break;
             }
         }
         Err(EngineReadError::Refused)
@@ -216,21 +227,39 @@ impl EngineConnectionHandle {
         is_quiet && read_info(self, session).and_then(|info| was_cut_off(self, session, &info)) == Ok(true)
     }
 
-    /// The last text of the answer `message`, paginating up to [`MAX_PAGES`] and distinguishing transient
-    /// read errors or truncation (`Err`) from a session read in full without text for `message` (`Ok(None)`).
-    fn read_answer(&self, session: &SessionId, message: &MessageId) -> Result<Option<String>, AmbiguousCause> {
+    /// The last text of the answer that `message` of the session of `staged` is. It had one as its turn was over, so a
+    /// body without it is one that could not be read. A turn has none (`None`) when a second look at it finds none
+    /// either, or when it was taken back.
+    fn read_answer(&self, staged: &StagedPromptRef, message: &MessageId) -> Result<Option<String>, EngineReadError> {
+        let is_answer = *message != staged.message_id;
         let mut cursor = None;
-        for _ in 0..MAX_PAGES {
-            let (page, next) = read_messages(self, session, PAGE, cursor.as_deref()).map_err(read_cause)?;
+        for _ in 0..if is_answer { MAX_PAGES } else { 0 } {
+            let (page, next) = read_messages(self, &staged.session_id, PAGE, cursor.as_deref())?;
             if let Some(answer) = page.iter().find(|entry| text(entry, "id") == Some(message.as_str())) {
-                return Ok(texts_of(answer).last().and_then(|part| text(part, "text")).map(str::to_owned));
+                let last = texts_of(answer)?.last().map(|text| (*text).to_owned());
+                return last.map(Some).ok_or(EngineReadError::Malformed);
             }
             cursor = next;
             if cursor.is_none() {
-                return Ok(None);
+                break;
             }
         }
-        Err(AmbiguousCause::ServerError)
+        match self.probe(staged) {
+            StagedProbe::Absent => Ok(None),
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. }
+                if !is_answer && names_answer(&report) == Some(message) =>
+            {
+                Ok(None)
+            }
+            _ => Err(EngineReadError::Malformed),
+        }
+    }
+}
+
+const fn names_answer(report: &PreviewResourceRef) -> Option<&MessageId> {
+    match report {
+        PreviewResourceRef::RichBlock { message_id, .. } => Some(message_id),
+        _ => None,
     }
 }
 
@@ -315,7 +344,7 @@ impl AutomationEnginePort for EngineConnectionHandle {
         staged: &StagedPromptRef,
         report: &PreviewResourceRef,
     ) -> Result<Option<String>, AmbiguousCause> {
-        let PreviewResourceRef::RichBlock { message_id, .. } = report else { return Ok(None) };
-        self.read_answer(&staged.session_id, message_id)
+        let Some(message) = names_answer(report) else { return Ok(None) };
+        self.read_answer(staged, message).map_err(read_cause)
     }
 }

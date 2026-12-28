@@ -442,14 +442,15 @@ pub enum QuestionFailure {
 pub struct PendingScheduleQuestion {
     pub staged: StagedPromptRef,
     pub looked: MonotonicInstant,
-    pub heard: MonotonicInstant,
+    /// When a look at it first heard nothing. One look that takes long is no silence yet.
+    pub silent_since: Option<MonotonicInstant>,
     pub is_looked_up: bool,
     pub completed: bool,
 }
 
 impl PendingScheduleQuestion {
     pub const fn new(staged: StagedPromptRef, now: MonotonicInstant) -> Self {
-        Self { staged, looked: now, heard: now, is_looked_up: false, completed: false }
+        Self { staged, looked: now, silent_since: None, is_looked_up: false, completed: false }
     }
 
     pub fn take_due(&mut self, now: MonotonicInstant) -> bool {
@@ -469,19 +470,16 @@ impl PendingScheduleQuestion {
         answer: QuestionAnswer,
     ) -> Option<Result<(), QuestionFailure>> {
         (self.is_looked_up, self.looked) = (false, now);
+        let is_silent = answer == QuestionAnswer::Unheard;
+        self.silent_since = if is_silent { self.silent_since.or(Some(now)) } else { None };
+        let silent_for = self.silent_since.map_or(0, |since| now.saturating_elapsed_since(since));
         match answer {
-            QuestionAnswer::Pending => {
-                self.heard = now;
-                None
-            }
+            QuestionAnswer::Pending => None,
             QuestionAnswer::Unread => {
-                (self.completed, self.heard) = (true, now);
+                self.completed = true;
                 None
             }
-            QuestionAnswer::Unheard
-                if self.completed
-                    || u128::from(now.saturating_elapsed_since(self.heard)) < QUESTION_SILENT_FOR.as_nanos() =>
-            {
+            QuestionAnswer::Unheard if self.completed || u128::from(silent_for) < QUESTION_SILENT_FOR.as_nanos() => {
                 None
             }
             QuestionAnswer::Said(text) => {

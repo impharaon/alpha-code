@@ -5124,18 +5124,41 @@ mod tests {
     }
 
     /// What became of a call is not what became of the answer: one that was let through can fail, and a program goes
-    /// on after one of its calls was refused. The engine says which it was, and the user is not asked twice.
+    /// on after one of its calls was refused. The engine says which it was, whatever comes before that: the end of the
+    /// call, or a look that finds nobody waiting. The user is not asked twice. Without its word nobody ever knows, so what
+    /// was written goes with that engine.
     #[test]
     fn an_answer_nobody_confirmed_stands_or_falls_with_the_engines_own_word() {
+        #[derive(Clone, Copy, Debug)]
+        enum Comes {
+            Look,
+            End,
+            Word,
+        }
+        use Comes::{End, Look, Word};
+        const ORDERS: [&[Comes]; 7] = [
+            &[Word, End],
+            &[Look, End, Word],
+            &[End, Look, Word],
+            &[Look, Word, End],
+            &[Word, Look, End],
+            &[End, Word, Look],
+            &[Word, End, Look],
+        ];
         let (host, engine, window) = chat("own-word");
         let shell = ("builtin:opencode:shell", ToolOrigin::Builtin);
         let generation = host.core.borrow().server.generation();
         let started = TimelineEvent::ExecutionStarted { turn_id: None };
         host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(2), event: started });
-        for (seq, command, is_allowed, status) in
-            [(3, "cargo bench", true, ToolCallStatus::Error), (5, "cargo doc", false, ToolCallStatus::Completed)]
-        {
-            report(&host, seq, command, reported(shell));
+        let policy = host.core.borrow().approvals.policy().clone();
+        // As the document on the disk has it.
+        let is_stored = |command: &str| format!("{:?}", policy.rules().unwrap()).contains(command);
+        let mut seq = 2;
+        let mut goes = |command: &str, ends: ToolCallStatus, is_allowed: bool, order: &[Comes]| {
+            let call = |status| ReportedToolCall { status, ..reported(shell) };
+            let mut now = ToolCallStatus::Running;
+            seq += 1;
+            report(&host, seq, command, call(now));
             engine.is_silent.store(true, Ordering::SeqCst);
             ask_for(&host, &engine, command, ("shell", &[command]), Some(command));
             host.run_command(window, Command::ApprovalAllowAlways).unwrap();
@@ -5143,23 +5166,59 @@ mod tests {
             let unconfirmed = ApprovalError::Permissions(Refusal::ReplyUnconfirmed);
             assert_eq!(host.job_error(window), Some(unconfirmed.into()), "{command}");
             engine.is_silent.store(false, Ordering::SeqCst);
-
-            engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalSettled {
-                request: ApprovalRequestId::new(command).unwrap(),
-                session: session("ses_1"),
-                is_allowed: Some(is_allowed),
-            });
-            settle(&host);
+            for comes in order {
+                seq += 1;
+                match comes {
+                    Look => {
+                        let execution = HistoryExecution::Running { turn_id: None };
+                        let mut read = HistorySnapshot { execution, ..history(seq) };
+                        let (id, payload) = (format!("tool:{command}"), PartPayload::ToolCall(call(now)));
+                        read.messages[0].parts.push(HistoryPart { id: PartId::new(id).unwrap(), payload });
+                        engine.histories.lock().unwrap().push_back(Ok(read));
+                        engine.says.lock().unwrap().push_back(EngineLiveNotification::GapDetected { cursor: None });
+                    }
+                    End => {
+                        now = ends;
+                        report(&host, seq, command, call(now));
+                    }
+                    Word => engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalSettled {
+                        request: ApprovalRequestId::new(command).unwrap(),
+                        session: session("ses_1"),
+                        is_allowed: Some(is_allowed),
+                    }),
+                }
+                settle(&host);
+            }
             assert_eq!(host.job_error(window), None, "{command}: no card is left to give the same answer to");
-            report(&host, seq + 1, command, ReportedToolCall { status, ..reported(shell) });
-            settle(&host);
-
-            engine.answers.lock().unwrap().clear();
-            ask_for(&host, &engine, "per_next", ("shell", &[command]), None);
-            let next = String::from("per_next");
-            let answered = if is_allowed { (vec![(next, true)], vec![]) } else { (vec![], vec![next]) };
-            assert_eq!(answered_and_waiting(&host, &engine), answered, "{command}");
+        };
+        let calls = [("bench", true, ToolCallStatus::Error), ("doc", false, ToolCallStatus::Completed)];
+        // Where the stored rule, or whether the user is asked about the next one, is not what the engine said.
+        let mut wrong = Vec::new();
+        for (name, is_allowed, ends) in calls {
+            for (nth, order) in ORDERS.into_iter().enumerate() {
+                let (command, next) = (format!("cargo {name} {nth}"), format!("per_{name}_{nth}"));
+                goes(&command, ends, is_allowed, order);
+                engine.answers.lock().unwrap().clear();
+                ask_for(&host, &engine, &next, ("shell", &[&command]), None);
+                let seen = (is_stored(&command), waits(&host) == [next]);
+                if seen != (is_allowed, !is_allowed) {
+                    wrong.push((name, order, seen));
+                }
+                if !waits(&host).is_empty() {
+                    host.run_command(window, Command::ApprovalDeny).unwrap();
+                    settle(&host);
+                }
+            }
         }
+        assert!(wrong.is_empty(), "(call, order, (is the rule stored, is the user asked again)): {wrong:?}");
+
+        let left = calls.map(|(name, _, ends)| (format!("cargo {name} last"), ends));
+        for (command, ends) in &left {
+            goes(command, *ends, false, &[Look, End]);
+        }
+        assert_eq!(left.each_ref().map(|(command, _)| is_stored(command)), [true, true], "nobody knows yet");
+        engine.breaks();
+        until(&host, "the user is asked again", || !left.iter().any(|(command, _)| is_stored(command)));
     }
 
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all

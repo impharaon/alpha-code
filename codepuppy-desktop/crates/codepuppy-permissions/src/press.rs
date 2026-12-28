@@ -7,9 +7,10 @@
 //! and a disk that can be written again. A [`PressChange`] is that and what ends with this run.
 //!
 //! It ends in one of two ways. The engine took an answer: everything stays, whatever becomes of another card. Nobody
-//! took one: exactly this is taken back, and only then the card goes. A reply whose outcome is not known is neither: the
-//! engine says what became of the request ([`PermissionsService::withdraw`]), or whoever follows the call finds out what
-//! became of that ([`PermissionsService::looked_up`]).
+//! took one: exactly this is taken back, and only then the card goes. A reply whose outcome is not known is neither, for
+//! as long as the engine that asked runs and says nothing: what it says of the answer decides, however late
+//! ([`PermissionsService::withdraw`]), and nobody confirms one any more once it is gone. How the call ended says nothing
+//! of it: one that was let through can fail, and one can go on although this answer never arrived.
 
 use std::collections::BTreeMap;
 
@@ -257,7 +258,7 @@ impl PermissionsService {
     /// Nobody waits for `request` any more: it was answered, here or elsewhere, or its deadline passed. It can no
     /// longer be decided, and nothing is replied. What was changed for it and never answered has to be taken back before
     /// its card goes ([`Self::settle_ended`]). An answer the engine may have taken stands or falls with its own word of
-    /// whether the call goes on (`is_allowed`); without one that is looked up ([`Self::looked_up`]).
+    /// whether the call goes on (`is_allowed`), which may come after it is known that nobody waits.
     pub fn withdraw(&mut self, request: &ApprovalRequestId, is_allowed: Option<bool>) {
         match self.snapshot.changes.get_mut(request) {
             Some(change) if change.sent.is_some() && change.matters() => {
@@ -272,9 +273,22 @@ impl PermissionsService {
             _ => drop(self.forget_change(request)),
         }
         self.forget_card(request);
-        if let Some(is_allowed) = is_allowed {
-            self.looked_up(request, is_allowed);
+        if let Some(is_allowed) = is_allowed.filter(|_| self.is_in_doubt(request)) {
+            self.hears(request, is_allowed);
         }
+    }
+
+    /// The engine says whether it took an answer to `request`, of which that was in doubt.
+    fn hears(&mut self, request: &ApprovalRequestId, was_taken: bool) {
+        let Some(change) = self.snapshot.changes.get_mut(request) else { return };
+        if was_taken && change.sent == change.record.decision.allows {
+            return self.settle(request);
+        }
+        if was_taken {
+            // It took one that only opened the folder; the rules were written for a later answer.
+            change.opened = None;
+        }
+        change.standing = Standing::NotTaken;
     }
 
     /// The engine that asked `request` is gone, and its card with it: no answer reaches anybody, which is what this says.
@@ -297,7 +311,7 @@ impl PermissionsService {
     }
 
     /// Whether something stands that was changed for `request`, which is over, and the engine may have taken an answer.
-    pub fn is_in_doubt(&self, request: &ApprovalRequestId) -> bool {
+    pub(crate) fn is_in_doubt(&self, request: &ApprovalRequestId) -> bool {
         self.snapshot.changes.get(request).is_some_and(|change| change.standing == Standing::InDoubt)
     }
 
@@ -311,22 +325,6 @@ impl PermissionsService {
         if let Some(change) = self.snapshot.changes.get_mut(request) {
             change.standing = Standing::Open;
         }
-    }
-
-    /// What became of the call that asked `request` tells whether the engine took an answer to it.
-    pub fn looked_up(&mut self, request: &ApprovalRequestId, was_taken: bool) {
-        if !self.is_in_doubt(request) {
-            return;
-        }
-        let Some(change) = self.snapshot.changes.get_mut(request) else { return };
-        if was_taken && change.sent == change.record.decision.allows {
-            return self.settle(request);
-        }
-        if was_taken {
-            // It took one that only opened the folder; the rules were written for a later answer.
-            change.opened = None;
-        }
-        change.standing = Standing::NotTaken;
     }
 
     /// The engine that could have taken an answer is gone, and with it everybody who waits.

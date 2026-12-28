@@ -247,6 +247,8 @@ type WrittenCustomList = (CustomSaveOutcome, Result<(), HostError>);
 #[derive(Clone)]
 pub(super) struct FormSave {
     window: WindowId,
+    /// The account it was pressed in, for every step of it.
+    asked: AccountEpoch,
     seq: u64,
     op: u64,
     pressed_rev: u64,
@@ -922,17 +924,17 @@ impl HostCore {
 
     fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
         let (window, tell) = (edit.window, move |stored| ModelsEffect::KeyEdited { edit, stored });
-        Ok(self.submit(self.keys_job(command, tell)?.asked_in(window))?)
+        Ok(self.submit(self.keys_job(self.account.epoch(), command, tell)?.asked_in(window))?)
     }
 
-    /// `command` to the keys of the user and to where they are stored, unless all are removed before its turn.
+    /// `command` to the keys of the user and to where they are stored, unless all were removed since it was `asked` for.
     fn keys_job(
         &self,
+        asked: AccountEpoch,
         command: codepuppy_account::Command,
         tell: impl FnOnce(Result<(), HostError>) -> ModelsEffect + Clone + Send + 'static,
     ) -> Result<Job<ModelsScope>, HostError> {
-        let (asked, account) = (self.account.epoch(), self.account.service().cloned());
-        let account = account.ok_or(HostError::AccountUnavailable)?;
+        let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let store = move || {
             let done = account.apply_to_keys(asked, command).ok_or(HostError::Interrupted)?;
             let stored = done.and_then(|done| done.persisted.map_err(codepuppy_account::DomainError::CredentialStore));
@@ -1011,6 +1013,10 @@ impl HostCore {
     }
 
     pub(super) fn save_custom_form(&mut self, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
+        self.save_form(self.account.epoch(), window, seen)
+    }
+
+    fn save_form(&mut self, asked: AccountEpoch, window: WindowId, seen: Option<FormSeen>) -> Result<(), HostError> {
         let (known, taken) = (self.models.latest_custom_list().unwrap_or_default(), self.models.taken_provider_ids());
         let mut own = self.own::<ModelsScope>();
         let Some(part) = own.window(window) else { return Ok(()) };
@@ -1043,7 +1049,8 @@ impl HostCore {
         });
         let (op, staged_key, changed_key) = (pending.op, pending.staged_key, pending.changed_key);
         let is_written = false;
-        let save = FormSave { window, seq, op, pressed_rev, typed, read, service, staged_key, changed_key, is_written };
+        let save =
+            FormSave { window, asked, seq, op, pressed_rev, typed, read, service, staged_key, changed_key, is_written };
         let begun = if staged_key {
             self.store_form_key(save.clone(), typed_key, move_from)
         } else {
@@ -1064,10 +1071,11 @@ impl HostCore {
         api_key: Option<Redacted<String>>,
         move_from: Option<ServiceAt>,
     ) -> Result<(), HostError> {
-        let (window, op, service, fingerprint) = (save.window, save.op, save.service.clone(), save.typed.pair_digest());
+        let (window, asked, op) = (save.window, save.asked, save.op);
+        let (service, fingerprint) = (save.service.clone(), save.typed.pair_digest());
         let cmd = codepuppy_account::Command::StageServiceKey { op, service, fingerprint, api_key, move_from };
         let tell = move |stored| ModelsEffect::FormKeyed { save: Box::new(save), stored };
-        Ok(self.submit(self.keys_job(cmd, tell)?.asked_in(window))?)
+        Ok(self.submit(self.keys_job(asked, cmd, tell)?.asked_in(window))?)
     }
 
     fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
@@ -1092,9 +1100,9 @@ impl HostCore {
             ServiceKeySettlement::Commit { op, replaced_address, saved, .. } => {
                 let provider = save.service.provider.clone();
                 let replaced = replaced_address.map(|address| ServiceAt { provider, address });
-                let commit = codepuppy_account::Command::CommitStagedServiceKey { op, replaced };
+                let (asked, commit) = (save.asked, codepuppy_account::Command::CommitStagedServiceKey { op, replaced });
                 let tell = move |stored| ModelsEffect::FormCommitted { save: Box::new(save), saved, stored };
-                self.go_on(self.keys_job(commit, tell)?)
+                self.go_on(self.keys_job(asked, commit, tell)?)
             }
             ServiceKeySettlement::Abort { op } => {
                 self.abort_staged_op(ServiceKeySettlement::Abort { op });
@@ -1163,7 +1171,7 @@ impl HostCore {
             self.windows.redraw(save.window);
         }
         if is_id_taken {
-            return self.save_custom_form(save.window, None);
+            return self.save_form(save.asked, save.window, None);
         }
         if save.is_written {
             if save.changed_key {
@@ -3413,6 +3421,20 @@ mod tests {
         );
     }
 
+    /// Until a save has stored the key and waits for its service to be written.
+    fn until_the_key_waits(host: &DesktopHost) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let waits = || {
+            host.poll_background();
+            host.account_service().unwrap().needs_service_reconcile(&BTreeMap::new())
+                && host.core.borrow().kernel.lanes.host.pending() > 1
+        };
+        while !waits() {
+            assert!(std::time::Instant::now() < deadline, "the key was not stored");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Own services and their keys are the user's, whoever is signed in, and a save is what the two stores have in the
     /// end: an account that changes while it is under way takes nothing from it, and a key the store refused after its
     /// service was written is told, stays typed, and is stored by whatever is saved next.
@@ -3449,15 +3471,7 @@ mod tests {
             page.draw();
             let written = host.core.borrow_mut().hold_lane(LaneName::Host);
             page.click("models/provider-save");
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let is_staged = || {
-                host.poll_background();
-                host.account_service().unwrap().needs_service_reconcile(&BTreeMap::new())
-                    && host.core.borrow().kernel.lanes.host.pending() > 1
-            };
-            while !is_staged() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until_the_key_waits(&host);
             happens(&host, &sealer);
             drop(written);
             page.settle();
@@ -3506,6 +3520,58 @@ mod tests {
                 (is_told(), Some(NEW_KEY.to_owned()), MOVED.to_owned(), stored()),
                 (is_told(), Some(NEW_KEY.to_owned()), MOVED.to_owned(), stored()),
             ]
+        );
+    }
+
+    /// Every credential is removed while a service is being saved, and its key goes with them. The form does not say that
+    /// it is saved: it stays with the key, which is stored once the user saves again. So it is, too, where the save goes
+    /// on under another id, as another program took the first one meanwhile.
+    #[test]
+    fn a_service_whose_key_went_with_every_credential_is_not_told_as_saved() {
+        const MINE: &str = "https://mine.example.com/v1";
+        const THEIRS: &str = "https://theirs.example.com/v1";
+        let saved_while = |theirs: Option<Value>| {
+            let root = Root::new();
+            let sealer = Arc::new(TestLockableSealer { locked: AtomicBool::new(false) });
+            let (engine, facts) = (Engine::over(&root, &[]), account(false, false, true));
+            let host = start_sealer_host(&root, &engine, Arc::clone(&sealer), facts, StartOrder::BeforeFirstFrame);
+            let mut page = Page::open(&host);
+            page.press("models/picker");
+            page.press("models/custom-add");
+            for (field, typed) in [("name", "Lab"), ("url", MINE), ("model", "lab-large"), ("key", API_KEY)] {
+                page.type_into(&format!("models/custom-{field}"), typed);
+            }
+            let written = host.core.borrow_mut().hold_lane(LaneName::Host);
+            page.click("models/custom-save");
+            until_the_key_waits(&host);
+            if let Some(theirs) = theirs {
+                let document = serde_json::json!({ "v": 1, "providers": [theirs] });
+                write(&root.document_path(), document.to_string().as_bytes());
+            }
+            host.account_service().unwrap().forget_all_credentials().persisted.unwrap();
+            // As the end of a clear does. The steps that are left come after it.
+            host.account_changed();
+            drop(written);
+            page.settle();
+            let left = page.form().map(|form| (form.problem, form.api_key.expose_secret().clone()));
+            let after_the_clear = raw_disk_service_keys(&root, &sealer);
+            if page.shows("models/custom-save") {
+                page.press("models/custom-save");
+            }
+            let addresses: Vec<_> = root.stored().iter().map(|of| of["baseURL"].as_str().unwrap().to_owned()).collect();
+            (left, after_the_clear, page.form().is_none(), addresses, raw_disk_service_keys(&root, &sealer))
+        };
+        let theirs = serde_json::json!({
+            "id": "lab", "name": "Lab", "compat": "openai", "baseURL": THEIRS, "models": ["lab-large"],
+        });
+        let ought = |id: &str, addresses: &[&str]| {
+            let left = Some((Some(FormProblem::Unconfirmed), API_KEY.to_owned()));
+            let addresses: Vec<_> = addresses.iter().map(|&address| address.to_owned()).collect();
+            (left, vec![], true, addresses, vec![(id.to_owned(), MINE.to_owned(), API_KEY.to_owned())])
+        };
+        assert_eq!(
+            [saved_while(None), saved_while(Some(theirs))],
+            [ought("lab", &[MINE]), ought("lab-2", &[THEIRS, MINE])]
         );
     }
 

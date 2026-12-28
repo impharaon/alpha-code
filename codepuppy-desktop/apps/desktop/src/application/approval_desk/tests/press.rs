@@ -227,7 +227,6 @@ impl World {
         self.replies.is_silent.store(false, Ordering::SeqCst);
         self.desk.settled_by_engine(&card.request, None);
         assert_eq!((self.settles(), self.desk.pending()), (false, &[][..]), "nobody knows yet whether it took it");
-        assert!(!self.desk.look_up_answers(|_| None));
     }
 
     fn tool_rules(&self) -> Vec<ToolPolicyRecord> {
@@ -257,12 +256,12 @@ fn a_tool_goes_by_the_rule_it_had_when_nobody_took_the_answer() {
     assert_eq!((world.tool_rules(), world.desk.pending().len()), (vec![off.clone()], 0));
     *lock(&world.replies.refusal) = None;
 
-    for (id, was_carried_out, then) in [("per_unanswered", false, &off), ("per_carried_out", true, &on)] {
+    for (id, was_taken, then) in [("per_unanswered", false, &off), ("per_taken", true, &on)] {
         let card = world.asks_tool(id);
         world.loses(&card, always());
         assert_eq!(world.tool_rules(), std::slice::from_ref(&on), "{id}: as the user pressed");
-        assert!(world.desk.look_up_answers(|asked| (asked.request == card.request).then_some(was_carried_out)));
-        assert_eq!((world.settles(), world.tool_rules()), (!was_carried_out, vec![then.clone()]), "{id}");
+        world.desk.settled_by_engine(&card.request, Some(was_taken));
+        assert_eq!((world.settles(), world.tool_rules()), (!was_taken, vec![then.clone()]), "{id}");
     }
 }
 
@@ -292,9 +291,9 @@ fn a_command_allowed_for_good_is_asked_about_again_when_nobody_took_the_answer()
     assert_eq!(world.desk.journaled(&card.request), None);
     assert_eq!(*lock(&world.replies.sent), Vec::<&str>::new(), "the engine heard of none of it");
 
-    let card = world.asks_command("per_carried_out");
+    let card = world.asks_command("per_taken");
     world.loses(&card, always());
-    assert!(world.desk.look_up_answers(|_| Some(true)));
+    world.desk.settled_by_engine(&card.request, Some(true));
     assert_eq!((world.settles(), world.commands()), (false, vec!["cargo check".to_owned()]));
 }
 

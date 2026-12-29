@@ -32,9 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
 use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
-use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, RunReturn, SOON, Tries};
+use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
 use crate::envelope;
 use crate::outcome::CloudCallFailure;
+use crate::returns::RunReturn;
 use crate::tasks::TaskOrder;
 use crate::tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey,
@@ -2298,8 +2299,8 @@ impl CloudJobService {
     }
 
     /// `account` wants `job` to end, which is on record before the cloud is told: until that has said what
-    /// became of it, [`Self::unwanted`] has it, also after a restart. One that is not on record has ended meanwhile, or
-    /// only the cloud knows it: there is nothing to put down then.
+    /// became of it, [`Self::unwanted`] has it, also after a restart. One that ended meanwhile keeps what it made, and
+    /// nobody goes on with that. Of one that is not on record there is nothing to put down.
     pub fn want_stop(
         &self,
         job: &CloudJobId,
@@ -2330,7 +2331,11 @@ impl CloudJobService {
         {
             let mut ledger = self.ledger();
             let runs = &mut ledger.document.runs;
-            let Some(run) = runs.iter_mut().find(|run| run.job() == Some(job)) else { return Ok(()) };
+            let Some(run) = runs.iter_mut().find(|run| run.job() == Some(job)) else {
+                drop(ledger);
+                self.comes_back_no_more(job, account, storage);
+                return Ok(());
+            };
             if run.account != *account {
                 return Err(DomainError::StaleEpoch);
             }

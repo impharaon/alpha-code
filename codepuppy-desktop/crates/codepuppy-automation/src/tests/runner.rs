@@ -16,8 +16,8 @@ use codepuppy_contracts::storage::StorageFailure;
 use super::{Harness, StageScript, at, automation};
 use crate::local_time::LocalZone;
 use crate::runner::{
-    AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, JobWaiter, LinkedCloudJob, RunFailureReason,
-    RunPhase, TaskEdit, TaskOptions, TickReport, run_id_for,
+    AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob, RunFailureReason, RunPhase,
+    TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 use crate::schedule::{CatchUpPolicy, DueSlot, ScheduleSpec};
 use crate::{AutomationService, Command, DomainError, RunRead, RunSheet, RunStage, TurnOutcome};
@@ -819,7 +819,8 @@ fn a_run_goes_on_with_what_its_cloud_job_made_and_is_over_after_that() {
             assert_eq!((gone.len(), asked.len()), (0, 0), "the cloud has said all it can");
             service.follow(&gone, &harness.ctx());
             assert!(service.run(&staged.run_id).unwrap().phase.is_sent());
-            assert_eq!(service.waiter_of(&job("job_7")), JobWaiter::Run);
+            assert!(service.goes_on(&staged.run_id));
+            assert_eq!(service.run_in(&staged.session_id), Some(&staged.run_id));
             assert_eq!(harness.engine.unattended(), std::slice::from_ref(&staged), "nobody attends that either");
         }
 
@@ -836,8 +837,9 @@ fn a_run_goes_on_with_what_its_cloud_job_made_and_is_over_after_that() {
         harness.engine.finish(&staged, TurnOutcome::Completed { report: said.clone() });
         service.follow(&BTreeSet::new(), &harness.ctx());
         assert_eq!(service.run(&staged.run_id).unwrap().phase, RunPhase::Succeeded { report: said });
-        assert_eq!(service.waiter_of(&job("job_7")), JobWaiter::Nobody, "what comes for it now comes too late");
-        assert_eq!(service.waiter_of(&job("job_of_a_chat")), JobWaiter::Chat);
+        assert!(!service.goes_on(&staged.run_id), "what comes for it now comes too late");
+        assert_eq!(service.run_in(&staged.session_id), None, "whoever goes on in its chat now reads it");
+        assert!(!service.goes_on(&AutomationRunId::new("run_not_on_record").unwrap()));
     }
 }
 
@@ -898,8 +900,8 @@ fn a_stopped_run_has_ended_once_its_cloud_jobs_have() {
 
         let abandoned = if let Some(end) = end {
             service.record_cloud_job(&staged.session_id, reported("job_7", end), &harness.ctx()).unwrap();
-            // Its chat does not go on with that, so nothing of it is waited for.
-            assert_eq!(service.waiter_of(&job("job_7")), JobWaiter::Nobody);
+            // It does not go on with that, so nothing of it is waited for.
+            assert!(!service.goes_on(&staged.run_id));
             BTreeSet::new()
         } else {
             BTreeSet::from([job("job_7")])

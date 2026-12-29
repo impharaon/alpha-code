@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{AccountId, CloudJobId, EngineGeneration, RequestId};
+use codepuppy_contracts::entities::{AccountId, AutomationRunId, CloudJobId, RequestId};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 
 use crate::AccountNow;
 use crate::activity::{JobStatus, Stopping};
-use crate::delivery::{DueRun, RunReturn};
+use crate::delivery::DueRun;
 use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome, PendingRun};
+use crate::returns::{BackDue, TakingEngine};
 use crate::tools::CloudRequestPlanner;
 
 /// How often the cloud is asked about one task: at first, and once the youngest of them is this old.
@@ -26,6 +27,8 @@ pub enum Errand {
     Files,
     /// Fetching one image that was paid for and is not saved.
     Image,
+    /// Giving those that are back to the engine that has their chats.
+    Back,
 }
 
 /// What this process knows of the tasks beyond the ledger.
@@ -38,8 +41,6 @@ pub struct TaskFollower {
     under_way: BTreeSet<Errand>,
     /// The jobs whose wish to end is on its way to the record.
     stops: BTreeSet<CloudJobId>,
-    /// The engine that was told last which tasks are back, and which.
-    told: Option<(EngineGeneration, BTreeSet<CloudJobId>)>,
 }
 
 impl TaskFollower {
@@ -71,27 +72,16 @@ impl TaskFollower {
         if self.under_way.contains(&Errand::Image) { None } else { jobs.due_images(account, now).into_iter().next() }
     }
 
-    /// The tasks of `account` that are back for a chat and that the engine of `generation` was not told of. It is told
-    /// of each once: from then on it knows which of its folders are open.
-    pub fn back(
-        &mut self,
+    /// What is to be done about the tasks of `account` that are back ([`CloudJobService::back_due`]).
+    pub fn back_due(
+        &self,
         jobs: &CloudJobService,
         account: &AccountId,
-        generation: EngineGeneration,
-    ) -> Vec<RunReturn> {
-        let mut back = jobs.returns(account);
-        if back.is_empty() {
-            return back;
-        }
-        let told = self.told.take().filter(|(told, _)| *told == generation);
-        let (_, told) = self.told.insert(told.unwrap_or((generation, BTreeSet::new())));
-        back.retain(|back| told.insert(back.job.clone()));
-        back
-    }
-
-    /// Nobody could tell it.
-    pub fn not_told(&mut self) {
-        self.told = None;
+        engine: &TakingEngine<'_>,
+        goes_on: &dyn Fn(&AutomationRunId) -> Option<bool>,
+        now: MonotonicInstant,
+    ) -> Option<BackDue> {
+        if self.under_way.contains(&Errand::Back) { None } else { jobs.back_due(account, engine, goes_on, now) }
     }
 
     /// `errand` is on its way. A look takes along whatever was to be told.

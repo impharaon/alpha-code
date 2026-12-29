@@ -252,6 +252,18 @@ impl ServerScope {
         self.control.as_ref()
     }
 
+    /// Whether this host makes the transcripts of attached files itself. A host whose engine controls
+    /// were given to it leaves them to that engine.
+    pub(super) const fn makes_transcripts(&self) -> bool {
+        self.engine.is_some() || self.control.is_none()
+    }
+
+    /// The engine does not wait for the answer to `request` any more; `is_allowed` is what it said of the call.
+    fn approval_over(&mut self, request: ApprovalRequestId, is_allowed: Option<bool>) {
+        self.news.settled.insert(request.clone());
+        self.news.approvals.push_back(ApprovalNews::Settled(request, is_allowed));
+    }
+
     /// How often the engine published what it registered.
     pub(super) const fn registrations(&self) -> u64 {
         self.registrations
@@ -360,7 +372,7 @@ impl HostCore {
                 let timeline = self.conversation.snapshot().timeline(&session);
                 if !timeline.is_some_and(SessionTimeline::is_running) {
                     for request in self.approvals.view().asked_by_engine(Some(&session)) {
-                        self.approval_over(request, None);
+                        self.server.approval_over(request, None);
                     }
                 }
                 self.server.news.histories.want(session);
@@ -523,7 +535,7 @@ impl HostCore {
         if is_lost || is_gone {
             self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
-                self.approval_over(request, None);
+                self.server.approval_over(request, None);
             }
             let questions: Vec<_> = self.server.news.questions.keys().cloned().collect();
             questions.into_iter().for_each(|id| self.question_over(id));
@@ -657,7 +669,7 @@ impl HostCore {
                 self.look_up_request(asked);
             }
             EngineLiveNotification::ApprovalSettled { request, is_allowed, .. } => {
-                self.approval_over(request, is_allowed);
+                self.server.approval_over(request, is_allowed);
             }
             EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
@@ -683,12 +695,6 @@ impl HostCore {
         }
     }
 
-    /// The engine does not wait for the answer to `request` any more; `is_allowed` is what it said of the call.
-    fn approval_over(&mut self, request: ApprovalRequestId, is_allowed: Option<bool>) {
-        self.server.news.settled.insert(request.clone());
-        self.server.news.approvals.push_back(ApprovalNews::Settled(request, is_allowed));
-    }
-
     /// Nobody waits for what a view of a connector asked that is not open any more. The engine takes its question back and
     /// does not say so.
     pub(super) fn only_open_views_ask(&mut self, is_open: impl Fn(&McpAppViewId) -> bool) {
@@ -696,7 +702,7 @@ impl HostCore {
         let asked = self.approvals.view().asked_by_views();
         let left = asked.filter(|(request, view)| !settled.contains(*request) && !is_open(view));
         for request in left.map(|(request, _)| request.clone()).collect::<Vec<_>>() {
-            self.approval_over(request, None);
+            self.server.approval_over(request, None);
         }
         self.tell_desk();
     }
@@ -1003,7 +1009,7 @@ impl HostCore {
         let Ok(approvals) = approvals else { return };
         // Nobody waits any more for those the engine does not name.
         for request in known.into_iter().filter(|request| approvals.iter().all(|asked| &asked.request != request)) {
-            self.approval_over(request, None);
+            self.server.approval_over(request, None);
         }
         for asked in approvals {
             if !self.approvals.has(&asked.request) && !self.server.news.settled.contains(&asked.request) {

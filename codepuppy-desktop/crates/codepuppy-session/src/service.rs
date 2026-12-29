@@ -628,6 +628,7 @@ impl SessionService {
                 self.account_changed(account);
                 self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
+                self.snapshot.begun.clear();
                 self.snapshot.tiers_asked.clear();
                 self.snapshot.turns.clear();
                 self.snapshot.sync_outgoing_to_unsent();
@@ -974,7 +975,8 @@ impl SessionService {
             self.snapshot.chat_used(session.clone(), directory, text);
         }
         if let Some(session) = submission.session_id.as_ref().filter(|_| starts_chat) {
-            // The prompt starts the session, so nobody gave it another agent or model before.
+            // The prompt starts the session, so nobody gave it another agent or model before, nor said anything there.
+            self.snapshot.begun.insert(session.clone());
             let started = LastAgent { message_id: message_id.clone(), agent: submission.agent.clone() };
             self.snapshot.last_agents.entry(session.clone()).or_insert((pressed, started));
             if let Some(started) = self.snapshot.last_model(&submission) {

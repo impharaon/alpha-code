@@ -411,7 +411,7 @@ fn trying_again_fetches_what_was_paid_for_and_sends_nothing() {
 
     let mut image = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, b"{}".to_vec());
     let folder = CanonicalDirectory::new("/work/out").unwrap();
-    image.order = Some(TaskOrder { kind: None, folder, session: None });
+    image.order = Some(TaskOrder { kind: None, folder, session: None, run: None });
     h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
     let answer = service.call(&image, Hearer::Engine, &planner, &h.ctx()).unwrap();
     let is_image = |entry: &RunActivity| entry.tool == FirstPartyCloudTool::ImageGenerate;

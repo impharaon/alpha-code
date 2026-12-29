@@ -27,7 +27,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use codepuppy_engine::SentFile;
 use codepuppy_engine::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CloudCallCertainty, CloudCallContext, CloudCallReply, CloudCallRequest,
-    CloudCallTool, CloudFailureNext, CloudToolFailure, JsonDocument,
+    CloudCallTool, CloudFailureNext, CloudRunAdmission, CloudRunStanding, CloudToolFailure, JsonDocument,
 };
 
 #[cfg(test)]
@@ -654,24 +654,30 @@ impl CloudHost {
 
     #[cfg(test)]
     fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
-        self.answer_call(&self.calls.accept(by, epoch), request, None)
+        self.answer_call(&self.calls.accept(by, epoch), request, None, None)
     }
 
-    /// Runs the cloud tool that the call which is `under_way` asks for. A task it starts comes back to `chat`.
+    /// Runs the cloud tool that the call which is `under_way` asks for. A task it starts comes back to `chat`, for `run`
+    /// where one works in it.
     pub(super) fn answer_call(
         &self,
         under_way: &CallUnderWay,
         request: &CloudCallRequest,
         chat: Option<SessionId>,
+        run: Option<AutomationRunId>,
     ) -> EngineCloudCall {
         let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
-        self.call_tool(under_way, first_party(request.tool), &request.call.directory, chat, &input, caller)
+        // The assistant was told so: what it makes is saved in the project of the chat.
+        let folder = CanonicalDirectory::new(&*request.call.directory).ok();
+        let order = folder.map(|folder| codepuppy_cloud::TaskOrder { kind: None, folder, session: chat, run });
+        self.call_tool(under_way, first_party(request.tool), &request.call.directory, order, &input, caller)
     }
 
-    /// See [`CloudJobService::returned`].
-    pub(super) fn returned(&self, job: &CloudJobId) {
-        if let Some(jobs) = self.read() {
-            jobs.returned(job, self.storage.as_ref());
+    /// See [`CloudJobService::back_answered`].
+    pub(super) fn back_answered(&self, by: EngineGeneration, said: &CloudRunAdmission) {
+        let is_taken = said.status != CloudRunStanding::Elsewhere;
+        if let Some((jobs, job)) = self.read().zip(CloudJobId::new(&*said.run_id).ok()) {
+            jobs.back_answered(&job, by, is_taken, self.clock.monotonic(), self.storage.as_ref());
         }
     }
 
@@ -682,13 +688,13 @@ impl CloudHost {
         }
     }
 
-    /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
+    /// Runs `tool` with the `input` a model wrote, for its session in `directory`. A task is started as `order` says.
     fn call_tool(
         &self,
         under_way: &CallUnderWay,
         tool: FirstPartyCloudTool,
         directory: &str,
-        chat: Option<SessionId>,
+        order: Option<codepuppy_cloud::TaskOrder>,
         input: &str,
         caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
@@ -706,9 +712,7 @@ impl CloudHost {
         };
         call.caller = caller;
         if tool == FirstPartyCloudTool::Dispatch {
-            // The assistant was told so: what it makes is saved in the project of the chat.
-            let folder = CanonicalDirectory::new(directory).ok();
-            call.order = folder.map(|folder| codepuppy_cloud::TaskOrder { kind: None, folder, session: chat });
+            call.order = order;
         }
         let mut desk = match self.desk(epoch) {
             Ok(desk) => desk,
@@ -735,7 +739,7 @@ impl CloudHost {
         if let Some(ref p) = place
             && let Ok(folder) = p.canonical_directory()
         {
-            call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None });
+            call.order = Some(codepuppy_cloud::TaskOrder { kind: None, folder, session: None, run: None });
             call.save_over = p.over();
         }
         let called = desk.run(|jobs, planner, ctx| jobs.call(&call, under_way.hearer(), planner, ctx));
@@ -1159,12 +1163,6 @@ impl HostCore {
             // A lane that is full leaves the turns to the next one that ends.
             self.submit_cloud::<CloudScope, _>(None, desk, move |desk| desk.archive_due(&cloud), |_, _, ()| None).ok();
         }
-    }
-
-    /// Whether this host makes the transcripts of attached files itself. A host whose engine controls
-    /// were given to it leaves them to that engine.
-    pub(super) const fn makes_transcripts(&self) -> bool {
-        self.server.engine().is_some() || self.server.control().is_none()
     }
 
     /// Starts the transcript `key` of the file at `url`, off the frame. The cloud takes videos, from
@@ -2524,7 +2522,7 @@ pub(super) mod tests {
         };
         let first = starts();
         let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
-        let order = codepuppy_cloud::TaskOrder { kind: Some(String::from("docs")), folder, session: None };
+        let order = codepuppy_cloud::TaskOrder { kind: Some(String::from("docs")), folder, session: None, run: None };
         let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
         first.0.desk(first.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
         assert_eq!(told("jobs-told-first", first), ["写文档"]);
@@ -2563,7 +2561,7 @@ pub(super) mod tests {
         });
         let (connected, project) = (connected(&cloud), Folder::new("fetched-from-the-page"));
         let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
-        let order = codepuppy_cloud::TaskOrder { kind: None, folder: folder.clone(), session: None };
+        let order = codepuppy_cloud::TaskOrder { kind: None, folder: folder.clone(), session: None, run: None };
         let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
         connected.0.desk(connected.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
         let (host, _engine) = application("fetched-from-the-page", connected);

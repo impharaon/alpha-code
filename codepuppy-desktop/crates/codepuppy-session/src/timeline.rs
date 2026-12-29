@@ -629,6 +629,11 @@ impl SessionTimeline {
         self.awaiting_snapshot
     }
 
+    /// Whether a history of it was read.
+    pub(crate) const fn is_read(&self) -> bool {
+        self.floor.is_some()
+    }
+
     pub fn buffered(&self) -> usize {
         self.buffer.len()
     }

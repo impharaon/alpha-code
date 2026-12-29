@@ -4,14 +4,13 @@
 
 use std::path::Path;
 
-use codepuppy_automation::JobWaiter;
-use codepuppy_cloud::delivery::{DeliveryOrder, RunDelivery, RunReturn, deliver_answer, deliver_run_files};
-use codepuppy_cloud::{Attempt, DueRun, Errand, Heard, MadeFile};
+use codepuppy_cloud::delivery::{DeliveryOrder, RunDelivery, deliver_answer, deliver_run_files};
+use codepuppy_cloud::{Attempt, DueRun, Errand, Heard, MadeFile, TakingEngine};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
-use crate::application::receipts::nothing;
+use crate::runtime::lock_at_once;
 
 /// The files of a run that were saved, and what became of the others.
 #[derive(Default)]
@@ -95,43 +94,37 @@ impl HostCore {
             | self.ask_admissions()
             | self.fetch_files(&jobs, account.as_ref())
             | self.look_at_tasks(&jobs, account.as_ref())
-            | self.tell_of_returns(&jobs, account.as_ref())
+            | self.give_back(&jobs, account.as_ref())
     }
 
-    /// Has the engine that runs take the tasks that are back to the chats that ordered them, as far as those go on.
-    fn tell_of_returns(&mut self, jobs: &CloudJobService, account: Option<&AccountId>) -> bool {
-        let running = self.server.engine().cloned().zip(self.server.live());
-        // Whether a chat is that of a run shows once those are read.
-        let Some(((engine, live), account)) = running.zip(account).filter(|_| self.automations().is_read()) else {
-            return false;
-        };
-        let generation = live.generation;
-        let back = self.cloud.follower.back(jobs, account, generation);
-        let runs = self.automations().service();
-        let waiter = |back: &RunReturn| runs.map_or(JobWaiter::Chat, |runs| runs.waiter_of(&back.job));
-        let (over, back): (Vec<_>, Vec<_>) = back.into_iter().partition(|back| waiter(back) == JobWaiter::Nobody);
-        let of_runs = back.iter().filter(|back| waiter(back) == JobWaiter::Run).map(|back| back.session.clone());
-        let of_runs: BTreeSet<_> = of_runs.collect();
-        if !over.is_empty() {
-            let cloud = Arc::clone(&self.cloud.host);
-            let forget = move || {
-                over.iter().for_each(|back| cloud.returned(&back.job));
-                nothing::<CloudScope>()
+    /// Has the engine that runs given the tasks that are back ([`CloudJobService::back_due`]).
+    fn give_back(&mut self, jobs: &CloudJobService, account: Option<&AccountId>) -> bool {
+        let running = self.server.live().map(|live| live.generation);
+        let live = running.zip(self.server.engine()).and_then(|(generation, engine)| engine.live_of(generation));
+        let Some((generation, live)) = running.zip(live) else { return false };
+        let now = self.cloud.host.clock.monotonic();
+        let due = {
+            let engine = TakingEngine {
+                generation,
+                openings: &|folder| live.openings(folder),
+                is_unattended: &|session| live.is_told_unattended(session),
             };
-            self.submit(Job::on(LaneName::Host, forget).within(&[])).ok();
-        }
-        if back.is_empty() {
-            return false;
-        }
-        let tell = Job::on(LaneName::Engine, move || {
-            engine.tasks_came_back(generation, &back, &of_runs);
-            nothing::<CloudScope>()
+            // Not their copy for the pages: a run that just began is not in that yet, and would be taken for one that is
+            // over.
+            let automations = lock_at_once(self.automation.shared());
+            let goes_on = |run: &AutomationRunId| automations.as_ref()?.goes_on(run);
+            account.and_then(|account| self.cloud.follower.back_due(jobs, account, &engine, &goes_on, now))
+        };
+        let Some(due) = due else { return false };
+        let (jobs, storage) = (jobs.clone(), Arc::clone(&self.cloud.host.storage));
+        let give = Job::on(LaneName::Engine, move || {
+            jobs.give_back(&due, |back| live.gives_task(back), now, storage.as_ref());
+            Box::new(|own: &mut Own<'_, CloudScope>, _, _: &mut Effects| {
+                own.follower.ended(Errand::Back);
+                None
+            })
         });
-        let is_told = self.submit(tell.within(&[Scope::Account])).is_ok();
-        if !is_told {
-            self.cloud.follower.not_told();
-        }
-        is_told
+        self.begin(Errand::Back, give)
     }
 
     /// Has the cloud lane do `work` for the tasks of the account, unless that one leaves. Returns whether it takes it.
@@ -147,6 +140,11 @@ impl HostCore {
             settle(own, effects, found);
             None
         });
+        self.begin(errand, job)
+    }
+
+    /// Puts `job` on its way as that `errand` of the account, unless that one leaves. Returns whether its lane takes it.
+    fn begin(&mut self, errand: Errand, job: Job<CloudScope>) -> bool {
         let job = job.within(&[Scope::Account]).lost_untold();
         let is_begun = self.submit(job.if_lost(move |own, _, _| own.follower.ended(errand))).is_ok();
         if is_begun {
@@ -383,6 +381,7 @@ mod tests {
                 kind: Some(String::from("research")),
                 folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
                 session: None,
+                run: None,
             };
             let call = CloudToolCall {
                 order: Some(order),
@@ -443,6 +442,7 @@ mod tests {
             kind: Some(String::from("research")),
             folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
             session: None,
+            run: None,
         };
         let call = CloudToolCall {
             order: Some(order),
@@ -576,6 +576,7 @@ mod tests {
             kind: Some(String::from("research")),
             folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
             session: None,
+            run: None,
         };
         let call = CloudToolCall {
             order: Some(order),

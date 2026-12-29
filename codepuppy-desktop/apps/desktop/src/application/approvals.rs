@@ -4,8 +4,6 @@
 //! folders, and the folders of an answered card are looked at before the desk decides it, so no decision
 //! waits for a disk that does not answer.
 
-use std::sync::TryLockError;
-
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, McpAppViewId, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_permissions::directory_fence::{
@@ -30,6 +28,7 @@ use super::*;
 use crate::bindings::{allowed, status};
 use crate::composition::engine::{AllowedInstallGrant, EngineToolRules};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
+use crate::runtime::lock_at_once;
 use crate::windows::ChatSlot;
 
 /// What the desk reads and writes, for a job of the decision lane.
@@ -665,12 +664,8 @@ impl HostCore {
     /// The desk, unless a decision is on its way or an engine is about to start: then it is theirs. No frame waits for what
     /// they write, the next one looks again.
     pub(super) fn desk_at_once(&self) -> Option<MutexGuard<'_, ApprovalDesk>> {
-        match self.approvals.desk.try_lock() {
-            _ if self.kernel.lanes.decision.pending() > 0 => None,
-            Ok(desk) => Some(desk),
-            Err(TryLockError::Poisoned(desk)) => Some(desk.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
+        let is_decided = self.kernel.lanes.decision.pending() == 0;
+        is_decided.then(|| lock_at_once(&self.approvals.desk)).flatten()
     }
 
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards

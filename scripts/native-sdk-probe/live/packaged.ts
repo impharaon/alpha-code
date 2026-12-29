@@ -16,7 +16,7 @@
 //
 // The package never gets the key, and the scene only a placeholder. The record has the numbers, the times and what was seen. What was
 // asked and answered goes away with the home of the run.
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -157,12 +157,12 @@ export async function packaged(args: string[], { play = scene, say = console.log
   let receipt: Awaited<ReturnType<Play>>
   try {
     const routes: Record<string, object> = {}
-    for (const { route, url, key, pick, model, standsIn } of ways) {
+    for (const { route, url, key, pick, model } of ways) {
       const relay = await startRelay({ target: url, credential: key, placeholder: PLACEHOLDER, limit: EACH, maxOutput, ledger, entry: { run, route, build: `${buildId} package`, model } })
       relays.push(relay)
       // The application asks for the model by the name DeepSeek has for it. Whoever stands in is asked by its own.
-      const asked = route === "byok" && standsIn ? { asked: model } : {}
-      routes[route] = { relay: `${relay.origin}${url.pathname.replace(/\/$/, "")}/chat/completions`, pick, ...asked }
+      const asks = route === "byok" ? pick : model
+      routes[route] = { relay: `${relay.origin}${url.pathname.replace(/\/$/, "")}/chat/completions`, pick, asks, ...(asks === model ? {} : { asked: model }) }
     }
     receipt = await play(bundle, evidence, JSON.stringify({ placeholder: PLACEHOLDER, facts: written, routes }))
   } finally {
@@ -190,7 +190,8 @@ export async function packaged(args: string[], { play = scene, say = console.log
   const text = `${JSON.stringify(record, null, 2)}\n`
   // Looked at before it is written, and what the run left behind too.
   const holdsKey = (said: string) => ways.some(({ key }) => said.includes(key()))
-  const leaks = [written, join(evidence, SUMMARY_FILE), file].filter((path) => existsSync(path) && holdsKey(readFileSync(path, "utf8")))
+  const left = readdirSync(evidence, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => join(one.parentPath, one.name))
+  const leaks = [...left, file].filter((path) => existsSync(path) && holdsKey(readFileSync(path, "utf8")))
   if (holdsKey(text) || holdsKey(JSON.stringify(receipt ?? null))) leaks.push("what is said of the run, which was not written")
   if (leaks.length > 0) throw new Error(`the key is in ${leaks.join(", ")}`)
   const path = join(evidence, `${run}.json`)

@@ -2,7 +2,7 @@
 // application: what it may send, what it writes down, and that neither the key nor a word is in that. Nothing leaves the computer.
 // The one place that runs it is `scripts/native-architecture/gates.test.ts`.
 import { afterEach, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
@@ -57,7 +57,7 @@ function computer(used = 0) {
   return { args, evidence, lines: () => readFileSync(ledger, "utf8").split("\n").filter(Boolean) }
 }
 
-interface Told { placeholder: string; facts: string; routes: Record<string, { relay: string; pick: string; asked?: string }> }
+interface Told { placeholder: string; facts: string; routes: Record<string, { relay: string; pick: string; asks: string; asked?: string }> }
 type Message = { role: string; content: string }
 /** What the scene has the application ask on each route: an answer, a tool, what came of it, and what is stopped. */
 const ASKED: Message[] = [{ role: "user", content: "days" }, { role: "user", content: "run" }, { role: "tool", content: "ran" }, { role: "user", content: "count" }]
@@ -65,10 +65,10 @@ const ASKED: Message[] = [{ role: "user", content: "days" }, { role: "user", con
 /** Asks `messages` over every route, each in a request of its own, as the scene does for the application. The counting is cut off. */
 const plays = ({ left }: Provider, messages: Message[], status: "passed" | "failed" = "passed"): Play => async (_bundle, _evidence, text) => {
   const { placeholder, facts, routes }: Told = JSON.parse(text)
-  for (const { relay, pick, asked } of Object.values(routes)) {
+  for (const { relay, asks, asked } of Object.values(routes)) {
     for (const message of messages) {
       const cut = new AbortController()
-      const body = JSON.stringify({ model: asked ?? pick, max_tokens: 393_216, messages: [message] })
+      const body = JSON.stringify({ model: asked ?? asks, max_tokens: 393_216, messages: [message] })
       const answer = await fetch(relay, { method: "POST", headers: { authorization: `Bearer ${placeholder}` }, body, signal: cut.signal })
       if (message.content !== "count") {
         await answer.text()
@@ -91,8 +91,7 @@ test("four requests go over each route, with the key put in on the way, and the 
   expect(said).toEqual(["At most 12 requests, 4 over each of: platform, byok, custom. 35 of 100 are used."])
   expect(problems).toEqual([])
   expect(far.asked.map(({ key, path }) => `${key} ${path}`)).toEqual(Array(12).fill(`Bearer ${KEY} /v1/chat/completions`))
-  // The scene asks for the model of the platform by its id, which the application has from the catalog.
-  expect(far.asked.slice(4).map(({ model }) => model)).toEqual(Array(8).fill("deepseek-v4-flash"))
+  expect(far.asked.map(({ model }) => model)).toEqual(Array(12).fill("deepseek-v4-flash"))
   expect(record.requests).toEqual({ atMost: 12, usedBefore: 35, usedAfter: 47, total: 100 })
   expect(record.routes.map(({ route, picked, model, standsIn, sent }) => [route, picked, model, standsIn, sent.map(({ round }) => round)])).toEqual([
     ["platform", "DeepSeek V4 Flash", "deepseek-v4-flash", false, [36, 37, 38, 39]],
@@ -123,6 +122,30 @@ test("a request too many is not sent, and that, one that is missing and a scene 
   expect(far.asked).toHaveLength(4)
   expect(await problems(plays(far, ASKED.slice(0, 3), "failed"))).toEqual(["the scene is failed", "platform: 3 requests were sent and not 4"])
   expect(await problems(async () => undefined)).toEqual(["the scene is not played", "the scene wrote nothing down", "platform: 0 requests were sent and not 4"])
+})
+
+test("the scene hears what the application has to ask for on each route, and what whoever stands in calls it", async () => {
+  const [far, { args }] = [await provider(), computer()]
+  let routes: Told["routes"] = {}
+  const play: Play = async (_bundle, _evidence, text) => void ({ routes } = JSON.parse(text) as Told)
+  await packaged(args(far.url, "--model", "glm-5.3"), { play, say: () => {} })
+  expect(Object.entries(routes).map(([route, { pick, asks, asked }]) => [route, pick, asks, asked])).toEqual([
+    ["platform", "GLM-5.3", "glm-5.3", undefined],
+    ["byok", "deepseek-flash", "deepseek-flash", "glm-5.3"],
+    ["custom", "glm-5.3", "glm-5.3", undefined],
+  ])
+})
+
+test("a key in any file the run left behind is told, and then there is no record", async () => {
+  const [far, { args, evidence }] = [await provider(), computer()]
+  const kept = join(evidence, "deep", "kept.txt")
+  const play: Play = async () => {
+    mkdirSync(join(evidence, "deep"))
+    writeFileSync(kept, `Bearer ${KEY}`)
+    return undefined
+  }
+  await expect(packaged(args(far.url, "--routes", "byok"), { play, say: () => {} })).rejects.toThrow(`the key is in ${kept}`)
+  expect(readdirSync(evidence)).toEqual(["deep"])
 })
 
 test("what the relay saw has to be an answer, a tool with what came of it, and one that was stopped", () => {

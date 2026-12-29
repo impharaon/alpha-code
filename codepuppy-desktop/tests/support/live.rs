@@ -4,6 +4,7 @@
 //! No key gets here. What is kept of a request are numbers, times and what became of it, and none of its words.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::channel;
@@ -16,13 +17,20 @@ use serde_json::{Value, json};
 use crate::entrypoints::{Asked, Reply};
 
 /// Holds what `packaged.ts` tells a scene, as JSON: the `placeholder` for the key, the file for the `facts`, and for each
-/// of the `routes` the address of its `relay`, the model to `pick` in the application and, where the provider calls it
-/// otherwise, the one that is `asked`.
+/// of the `routes` the address of its `relay`, the model to `pick` in the application, what that `asks` for then and, where
+/// the provider calls it otherwise, the one that is `asked`.
 pub const LIVE: &str = "CODEPUPPY_SCENE_LIVE";
 
 /// What a relay takes from no request, or puts in itself.
 const NOT_HANDED_ON: [&str; 6] =
     ["authorization", "host", "connection", "content-length", "transfer-encoding", "accept-encoding"];
+
+/// What the shell tool tells the model of a command that printed nothing and ended well
+/// (`packages/core/src/shell/result.ts`). One that was refused or failed is told otherwise.
+const ENDED_WELL: &str = "(no output, exit code 0)";
+
+/// The way of a request that belongs to none.
+const NO_WAY: &str = "none";
 
 /// One request of the application to a model, the naming of a chat aside.
 #[derive(Clone, Debug, Default)]
@@ -32,17 +40,20 @@ pub struct Sent {
     pub kept_back: Option<&'static str>,
     /// The most the application lets the model write.
     pub limit: Option<u64>,
-    /// It gives the model what came of a tool.
+    /// It tells the model that the command it wanted [ended well](ENDED_WELL).
     pub goes_on: bool,
     pub status: Option<u16>,
-    /// The pieces of the answer with a text in them.
+    /// The pieces of the answer with a text in them, and how many letters those have.
     pub pieces: usize,
+    pub letters: usize,
     /// What the provider counted: what it was sent, how much of that it had kept, what it wrote and how much of that it
     /// only thought.
     pub counted: Option<[u64; 4]>,
     pub first_piece_ms: Option<u64>,
     /// Set once nothing more comes of it.
     pub took_ms: Option<u64>,
+    /// When its connection to the relay ended.
+    pub ended: Option<Instant>,
     /// The provider said that this was all.
     pub is_whole: bool,
     /// The application left before.
@@ -68,8 +79,8 @@ struct Under {
     route: Option<&'static str>,
     left: usize,
     sent: Vec<Sent>,
-    /// How often the application had a chat named.
-    named: usize,
+    /// Over which way the application had a chat named, each time.
+    named: Vec<&'static str>,
 }
 
 pub struct Live {
@@ -102,8 +113,16 @@ impl Live {
         self.under().sent.clone()
     }
 
-    pub fn named(&self) -> usize {
-        self.under().named
+    /// How many requests came over each way, and how many more to have a chat named. A way that is not here had none.
+    pub fn tally(&self) -> BTreeMap<&'static str, [usize; 2]> {
+        let (under, mut tally) = (self.under(), BTreeMap::<_, [usize; 2]>::new());
+        for one in &under.sent {
+            tally.entry(one.route).or_default()[0] += 1;
+        }
+        for way in &under.named {
+            tally.entry(*way).or_default()[1] += 1;
+        }
+        tally
     }
 
     /// Writes down what was seen so far.
@@ -121,18 +140,21 @@ impl Live {
         let mut under = self.under();
         let says = last.to_string();
         if ["Reply with only the title.", "Reply with only a different title."].iter().any(|asks| says.contains(asks)) {
-            under.named += 1;
+            under.named.push(route.unwrap_or(NO_WAY));
             return None;
         }
         let kept_back = match route {
             None => Some("it carries a key that is not for whom it asks"),
             Some(route) if under.route != Some(route) => Some("nobody asked over this route"),
             Some(_) if under.left == 0 => Some("the press asks more than it may"),
+            Some(route) if asked.body["model"] != self.told["routes"][route]["asks"] => {
+                Some("it asks for another model than the one that was picked")
+            }
             Some(_) => None,
         };
         let limit = ["max_tokens", "max_completion_tokens"].iter().find_map(|name| asked.body[*name].as_u64());
-        let route = route.unwrap_or("none");
-        under.sent.push(Sent { route, kept_back, limit, goes_on: last["role"] == "tool", ..Sent::default() });
+        let (route, goes_on) = (route.unwrap_or(NO_WAY), last["role"] == "tool" && says.contains(ENDED_WELL));
+        under.sent.push(Sent { route, kept_back, limit, goes_on, ..Sent::default() });
         let at = under.sent.len() - 1;
         if let Some(why) = kept_back {
             under.sent[at].took_ms = Some(0);
@@ -210,7 +232,9 @@ impl Live {
                 }
             }
             drop(send);
-            live.under().sent[at].took_ms.get_or_insert(since());
+            let mut under = live.under();
+            under.sent[at].took_ms.get_or_insert(since());
+            under.sent[at].ended = Some(Instant::now());
         });
         Ok(Reply::Events(events))
     }
@@ -224,8 +248,9 @@ impl Live {
         }
         let Ok(piece) = serde_json::from_str::<Value>(event) else { return };
         let choice = &piece["choices"][0];
-        if choice["delta"]["content"].as_str().is_some_and(|text| !text.is_empty()) {
+        if let Some(text) = choice["delta"]["content"].as_str().filter(|text| !text.is_empty()) {
             sent.pieces += 1;
+            sent.letters += letters(text);
             sent.first_piece_ms.get_or_insert(now);
         }
         sent.is_whole |= choice["finish_reason"].is_string();
@@ -238,6 +263,11 @@ impl Live {
             sent.counted = Some([prompt, kept, written, thought]);
         }
     }
+}
+
+/// How many letters `text` has. What only divides or marks it is another thing on the page than on the way there.
+pub fn letters(text: &str) -> usize {
+    text.chars().filter(|letter| letter.is_alphabetic()).count()
 }
 
 /// A body that comes in chunks, without what stands between them.

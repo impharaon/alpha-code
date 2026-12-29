@@ -88,7 +88,6 @@ use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, Conv
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition, cloud_entries, connector_definitions,
 };
-use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
     CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, ForeignBatchItem, ForeignFailure, ForeignInstallDecision,
@@ -2357,10 +2356,9 @@ impl ExtensionsHost {
         mut made: ConvertedLocal,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        let (id, facts) = (made.plugin.package_id(), PackageFacts::of(&made.plugin.definition));
         let others = self.committed.packages.iter().filter(|row| !row.is_from_catalog);
         let others = others.map(|row| (&row.key.id, row.facts.as_ref()));
-        match InstalledAs::of((&id.map_err(CustomizationError::Import)?, &facts), &self.shelf, others) {
+        match InstalledAs::of(&made, &self.shelf, others).map_err(CustomizationError::Import)? {
             InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
             InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
             InstalledAs::Itself => {}

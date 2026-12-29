@@ -10,15 +10,19 @@ use std::sync::Mutex;
 
 use codepuppy_contracts::entities::InstallScope;
 use codepuppy_contracts::ports::ManualClock;
-use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::primitives::{AmbiguousCause, Redacted};
 use serde_json::{Value, json};
 
 use super::*;
 use crate::catalog_shelf::CatalogShelf;
 use crate::chat_install::ChatInstallFailure;
+use crate::conversion::ConvertedPlugin;
+use crate::conversion::local::{ConvertedLocal, ExtractedSecret};
 use crate::encoding::format_iso_utc;
 use crate::facts::PackageFacts;
+use crate::foreign::SecretValue;
 use crate::kept_catalog::KeptCatalog;
+use crate::provenance::InstalledAs;
 use crate::tests::Ledger;
 use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
 
@@ -667,6 +671,28 @@ fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
     assert!(refresh(&mut shelf, &w, &fourth.candidate(true)).is_err());
     assert!(!shelf.has_catalog() && shelf.packages().is_empty() && !shelf.is_withdrawn(&other.id));
     assert!(is_taken_back(&shelf, &one));
+}
+
+/// Somebody has the same from elsewhere: the one of the catalogue is installed in its place. Once theirs is there it goes
+/// on by the place it is from, and one that brings its key is not left for one that asks for it.
+#[test]
+fn what_somebody_chose_is_the_one_of_the_catalogue_unless_it_is_there_or_brings_a_key() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, 2);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let mut payload: Value = serde_json::from_slice(&w.first.payload).unwrap();
+    let mut definition = payload["packages"][1]["manifest"].take();
+    definition["id"] = json!("folder:fetch");
+    let plugin = ConvertedPlugin { definition, ..ConvertedPlugin::default() };
+    let mut found = ConvertedLocal { plugin, secrets: Vec::new() };
+    let (listed, own) = (&shelf.packages()[1], PackageId::new("folder:fetch").unwrap());
+    let there = |is_there: bool| is_there.then_some((&own, &listed.facts));
+    assert_eq!(InstalledAs::of(&found, &shelf, there(false)), Ok(InstalledAs::Listed(listed.definition.id.clone())));
+    assert_eq!(InstalledAs::of(&found, &shelf, there(true)), Ok(InstalledAs::Itself));
+    let value = SecretValue::new(Redacted::new(String::from("FAKE-in-the-folder")));
+    found.secrets.push(ExtractedSecret { need_id: String::from("need_1"), label: String::from("Key"), value });
+    assert_eq!(InstalledAs::of(&found, &shelf, there(false)), Ok(InstalledAs::Itself));
 }
 
 /// One that is denied, or has a command by the name of the application's own, cannot be installed here. A computer that

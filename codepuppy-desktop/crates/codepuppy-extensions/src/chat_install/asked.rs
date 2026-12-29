@@ -103,9 +103,14 @@ impl Named {
     /// What is said of it as long as nobody has read it.
     fn shown(&self) -> Shown {
         let found = &self.hit.found;
-        let said = canonical_json(&json!([found.id, found.source, self.needs]));
+        let said = canonical_json(&json!([found.id, found.source, self.hit.version(), self.needs]));
         let (digest, plan) = (Sha256Digest::hash_bytes(said.as_bytes()), InstallPlan::unread(found, &self.needs));
         Shown { id: found.package.clone(), digest, plan, rests_on: RestsOn::default() }
+    }
+
+    /// Whether `version` is the one its source lists, or says none that differs from it.
+    fn is_of(&self, version: &str) -> bool {
+        version.is_empty() || self.hit.version().is_none_or(|listed| listed == version)
     }
 }
 
@@ -187,8 +192,8 @@ impl ChatPackage {
     }
 
     /// Where it goes, if the user of `account` agreed to it for the chat called `session`, as [`AllowedInstalls::agreed`]
-    /// says it: to it as it is, or before anybody had read it. That counts as long as it goes to nothing of this computer
-    /// that was not said then.
+    /// says it: to it as it is, or before anybody had read it. That counts as long as it is of the version that was listed
+    /// then and does nothing unasked that was not said ([`InstallPlan::is_within`]).
     pub fn agreed(
         &self,
         allowed: &mut AllowedInstalls,
@@ -199,12 +204,13 @@ impl ChatPackage {
     ) -> Result<Option<InstallScope>, NotAsShown> {
         let own = self.shown(language);
         let as_it_is = allowed.agreed(session, account, &own.subject(project), shown);
-        let Some(unread) = self.named.as_ref().map(Named::shown) else { return as_it_is };
+        let Some(named) = &self.named else { return as_it_is };
+        let unread = named.shown();
         // One of the two is about it. Both are used up.
         match (as_it_is, allowed.agreed(session, account, &unread.subject(project), shown)) {
             (Ok(Some(scope)), _) => Ok(Some(scope)),
             (_, Ok(Some(scope))) => {
-                let is_covered = own.plan.reaches.iter().all(|reaches| reaches.is_among(&unread.plan.reaches));
+                let is_covered = named.is_of(&self.install.definition.version) && own.plan.is_within(&unread.plan);
                 is_covered.then_some(Some(scope)).ok_or(NotAsShown)
             }
             (Ok(None), _) | (_, Ok(None)) => Ok(None),
@@ -318,10 +324,11 @@ mod tests {
     use crate::chat_install::InstallCard;
     use crate::provenance::SourceKind;
     use crate::sources::FetchFault;
-    use crate::sources::tests::{FIGMA_ID, HUB_ID, SPOTDB_ID, SPOTDB_IMAGE, Web, XCODE_ID};
+    use crate::sources::tests::{FIGMA_ID, HUB_ID, SPOTDB_ID, SPOTDB_IMAGE, WEEK_ID, Web, XCODE_ID};
 
     const ALICE: AccountEpoch = AccountEpoch::new(1);
     const CHAT: &str = "ses_1";
+    const WEEK_ARCHIVE: &str = "codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main";
 
     /// What a chat wants of the sources, which answer as they were recorded, beside nothing that is installed.
     struct Chat {
@@ -482,6 +489,61 @@ mod tests {
         let shown = chat.allow(&spotdb);
         assert_ne!(shown, unread);
         assert_eq!(chat.agreed(&spotdb, Some(&shown)), Ok(Some(InstallScope::Global)));
+    }
+
+    /// The marketplace did not hand the plugin over in time, so its card said nothing of what is in it.
+    #[test]
+    fn what_runs_by_itself_a_command_and_another_version_are_shown_before_they_are_installed() {
+        let text = |text: &str| text.to_owned();
+        let hooks =
+            json!({ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "echo on" }] }] } });
+        let watches = json!([{ "name": "log", "command": "tail -f week.log", "description": "Tells of errors" }]);
+        let reads = json!({ "notes": { "command": "notes-server", "extensionToLanguage": { ".note": "notes" } } });
+        let version = |version: &str| json!({ "name": "week", "version": version }).to_string();
+        let more = [
+            ("nothing more", ("README.md", text("Notes.\n")), true),
+            ("the version that was listed", (".claude-plugin/plugin.json", version("1.0.0")), true),
+            ("a hook", ("hooks/hooks.json", hooks.to_string()), false),
+            ("a monitor", ("monitors/monitors.json", watches.to_string()), false),
+            ("a language server", (".lsp.json", reads.to_string()), false),
+            ("a command", ("commands/sum.md", text("---\ndescription: Sums up\n---\nSum it up.\n")), false),
+            ("another version", (".claude-plugin/plugin.json", version("1.1.0")), false),
+        ];
+        for (what, more, is_what_was_said) in more {
+            let (mut chat, week) = (Chat::new(), wants(WEEK_ID));
+            chat.web.lists_week("1.0.0");
+            chat.web.fail(&Web::here(WEEK_ARCHIVE), FetchFault::Network);
+            week.read(false, &chat.web);
+            assert!(chat.package(&week).is_err(), "{what}: nobody could read it");
+            let unread = chat.allow(&week);
+
+            chat.web.has_week("1.0.0", &[("skills/one/SKILL.md", text("---\nname: one\n---\nOne.\n")), more]);
+            assert_eq!(chat.goes(&week, false), Ok(true), "{what}");
+            week.read(true, &chat.web);
+            let expected = if is_what_was_said { Ok(Some(InstallScope::Global)) } else { Err(NotAsShown) };
+            assert_eq!(chat.agreed(&week, Some(&unread)), expected, "{what}");
+
+            // The next card is about all of it, and that is what the user gets.
+            let shown = chat.allow(&week);
+            assert_ne!(shown, unread, "{what}");
+            assert_eq!(chat.agreed(&week, Some(&shown)), Ok(Some(InstallScope::Global)), "{what}");
+        }
+    }
+
+    /// Its repository had moved on from the list, which was fetched again after the user had answered.
+    #[test]
+    fn a_card_of_one_version_is_none_of_the_version_that_is_listed_later() {
+        let (mut chat, week) = (Chat::new(), wants(WEEK_ID));
+        let skill = ("skills/one/SKILL.md", String::from("---\nname: one\n---\nOne.\n"));
+        chat.web.lists_week("1.0.0");
+        chat.web.has_week("2.0.0", std::slice::from_ref(&skill));
+        week.read(false, &chat.web);
+        assert_eq!(chat.goes(&week, true), Err(ChatInstallFailure::SourceChanged));
+        let unread = chat.allow(&week);
+        chat.web.lists_week("2.0.0");
+        week.read(true, &chat.web);
+        assert_eq!(chat.shown(&week).unwrap().plan.skills, 1);
+        assert_eq!(chat.agreed(&week, Some(&unread)), Err(NotAsShown));
     }
 
     #[test]

@@ -197,6 +197,12 @@ impl Hit {
         ["marketplace:", "npm:", "mcp-registry:"].iter().any(|source| id.starts_with(source))
     }
 
+    /// The version its source lists it with, where it names one.
+    pub(crate) fn version(&self) -> Option<&str> {
+        let What::Listed(market, at) = &self.what else { return self.found.version.as_deref() };
+        market.entries.get(*at)?.0.fields.as_ref()?.fields.get("version")?.as_str()
+    }
+
     /// Whether only a command of its marketplace says where it is, which runs on this computer.
     pub(super) fn runs_command(&self) -> bool {
         let What::Listed(market, at) = &self.what else { return false };

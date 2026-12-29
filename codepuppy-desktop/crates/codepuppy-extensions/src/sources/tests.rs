@@ -23,6 +23,8 @@ pub(super) const RELAY: &str = "https://relay.example.com";
 /// The package of npm that was recorded, and the plugin of the marketplace that a command finds.
 pub(crate) const HUB_ID: &str = "npm:opencode-skills-hub@0.0.5";
 pub(crate) const XCODE_ID: &str = "marketplace:claude:anthropics/claude-plugins-official#xcode";
+/// The plugin of [`Web::lists_week`].
+pub(crate) const WEEK_ID: &str = "marketplace:claude:anthropics/claude-plugins-official#week";
 /// A server of the registry that Docker runs, and where its image says what it holds.
 pub(crate) const SPOTDB_ID: &str = "mcp-registry:ai.aliengiraffe/spotdb@0.1.0";
 pub(crate) const SPOTDB_IMAGE: &str = "https://registry-1.docker.io/v2/aliengiraffe/spotdb/manifests/0.1.0";
@@ -84,6 +86,22 @@ impl Web {
         web
     }
 
+    /// The marketplace for Claude lists nothing but `week`, in `version`.
+    pub fn lists_week(&self, version: &str) {
+        self.put(
+            &Self::here("raw/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json"),
+            &week(version),
+        );
+    }
+
+    /// Its repository lists the same, with `files` as the plugin.
+    pub fn has_week(&self, version: &str, files: &[(&str, String)]) {
+        let mut members = vec![pax(b'g', "comment", CLAUDE_COMMIT)];
+        members.push(file("root/.claude-plugin/marketplace.json", &week(version)));
+        members.extend(files.iter().map(|(path, says)| file(&format!("root/plugins/week/{path}"), says.as_bytes())));
+        self.put(&Self::here("codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main"), &tar(&members));
+    }
+
     pub fn put(&self, url: &str, content: &[u8]) {
         self.answers.borrow_mut().insert(url.to_owned(), Ok(content.to_vec()));
     }
@@ -112,6 +130,12 @@ impl Web {
     pub fn went_by(&self) -> Duration {
         self.now.get()
     }
+}
+
+/// The list with only the plugin `week` in it. Its form is that of `security-guidance` in the recorded one.
+fn week(version: &str) -> Vec<u8> {
+    let entry = json!({ "name": "week", "description": "Notes", "version": version, "source": "./plugins/week" });
+    json!({ "name": "claude-plugins-official", "plugins": [entry] }).to_string().into_bytes()
 }
 
 /// In place of a SHA-512, which nothing here works out: the one npm names of the recorded package, and of anything else

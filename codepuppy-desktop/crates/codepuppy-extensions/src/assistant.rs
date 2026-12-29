@@ -95,6 +95,10 @@ impl RunsItself {
             language_servers: count(LedgerEntryKind::Lsp),
         }
     }
+
+    const fn is_within(&self, shown: &Self) -> bool {
+        self.hooks <= shown.hooks && self.monitors <= shown.monitors && self.language_servers <= shown.language_servers
+    }
 }
 
 /// What an install of a package brings along.
@@ -275,6 +279,14 @@ impl InstallPlan {
         needs.iter().for_each(|(member, value)| connector[member] = value.clone());
         let name = found.shown.name.clone();
         Self { from: found.from, kind: found.kind, reaches: reaches(&[connector], &name), name, ..Self::default() }
+    }
+
+    /// Whether whoever agreed to what was `shown` knows of all this does unasked: what of this computer it goes to, what of
+    /// it runs by itself, and the commands. Code of its own is asked about on the page in any case.
+    pub(crate) fn is_within(&self, shown: &Self) -> bool {
+        self.reaches.iter().all(|reaches| reaches.is_among(&shown.reaches))
+            && self.runs_itself.is_within(&shown.runs_itself)
+            && self.commands <= shown.commands
     }
 
     fn of_parts(

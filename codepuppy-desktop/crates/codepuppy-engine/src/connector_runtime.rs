@@ -821,6 +821,8 @@ mod tests {
                 assert_eq!(step(&mut book, Some(next)), Some(None));
             }
             book.put(next, seen(0, "reconnecting"));
+            assert_eq!(step(&mut book, Some(next)), Some(Some(next)), "{is_asked_for}");
+            book.end_answered("k/t1", false);
             assert_eq!(step(&mut book, Some(next)), None, "{is_asked_for}: its connector is not there yet");
             book.put(next, seen(1, "connected"));
             assert_eq!([(); 2].map(|()| step(&mut book, Some(next))), [Some(Some(next)), None], "{is_asked_for}");

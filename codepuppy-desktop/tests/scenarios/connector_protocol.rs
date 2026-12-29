@@ -296,18 +296,13 @@ fn a_task_the_user_ends_is_ended_although_the_engine_that_takes_it_up_is_lost_to
     run.quits();
 }
 
-/// So many in a row that none is started for it any more, which the user hears. What they pressed stands all the same: the
-/// next engine that runs, here for what they say in the chat, has the connector told.
+/// So many in a row that the user hears that it did not work. What they pressed stands all the same: the next engine that
+/// runs, whatever it is there for, has the connector told.
 #[test]
-fn a_task_the_user_ends_is_ended_by_the_next_engine_once_none_is_started_for_it_any_more() {
+fn a_task_the_user_ends_is_ended_by_the_next_engine_though_five_were_lost_in_a_row() {
     let machine = machine("connector-task-end-lost-often");
     let (mut run, stand_in) = ends_it_as_engines_are_lost(&machine, 5);
     until_card_alone_says(&mut run, &["Couldn’t cancel. Try again."]);
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the last", |_| machine.engine_processes().is_empty());
-    let waited = Instant::now();
-    until_within(&mut run.chat, ENGINE_PATIENCE, "a while", |_| waited.elapsed().as_secs() >= 3);
-    assert!(machine.engine_processes().is_empty(), "none is started for it any more");
-
     run.says("are you there?", "here");
     it_is_told_and_over(&mut run, &stand_in);
     run.quits();

@@ -24,7 +24,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
-import { Cause, Context, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { Agent } from "../../core/src/agent.ts"
 import { Location } from "../../core/src/location.ts"
 import { FileMutation } from "../../core/src/file-mutation.ts"
@@ -79,6 +79,7 @@ import { ConfigNormalize } from "../../core/src/config/normalize.ts"
 import { ConfigSkillPlugin } from "../../core/src/config/plugin/skill.ts"
 import { ConfigAgentPlugin } from "../../core/src/config/plugin/agent.ts"
 import { CODEPUPPY_PLUGIN } from "../../core/src/plugin/codepuppy-activation.ts"
+import { PluginModule } from "../../core/src/plugin/module.ts"
 import { PluginPromise } from "../../core/src/plugin/promise.ts"
 import { Document as ConfigDocument, Info as ConfigInfo } from "../../schema/src/config.ts"
 import { Schema } from "effect"
@@ -1463,6 +1464,7 @@ itWithPermission.live(
  */
 const RULES_MISSING =
   "Code Puppy's approval rules are not active in this folder, so nothing was run. Restarting the engine brings them back."
+const RULES_RELOADING = "Code Puppy's approval rules are being reloaded in this folder, so nothing was run. Try again."
 const editsUnderRules = Effect.gen(function* () {
   const account = `acct:${createHash("sha256").update(String(Math.random())).digest("hex")}`
   env({}, { policyAccount: account })
@@ -1610,6 +1612,68 @@ itWithPermission.live(
 
       yield* plugins.activate([other])
       expect(yield* edits("call_without_it_again")).toEqual(RAN_UNASKED)
+    }),
+)
+
+itWithPermission.live(
+  "权威 · Code Puppy 的模块在这个文件夹加载不了(只在失败列表里、没有 id,或入口文件不在、哪里都没有)⇒ 同样拒绝、没有运行,原因写明;宿主没给它时照上游判",
+  () =>
+    Effect.gen(function* () {
+      const edits = yield* editsUnderRules
+      const plugins = yield* Plugins.Service
+      const given = join(scratch, "ext-that-does-not-load")
+      const other = { id: "test.other", revision: "1", effect: () => Effect.void }
+      // supervisor 交给 activate 的样子:模块没成为一代插件,失败里只有它的来源。
+      const failure = {
+        source: PluginModule.source(given),
+        state: { status: "failed" as const, error: "Plugin failed to load" },
+        features: { server: true as const },
+      }
+      yield* plugins.activate([other], [failure])
+      expect(yield* edits("call_in_another_host")).toEqual(RAN_UNASKED)
+
+      env({}, { extPlugin: given, extBundledManifest: join(given, "bundled-tools.json") })
+      yield* plugins.activate([other], [failure])
+      expect(yield* edits("call_after_a_failed_load")).toEqual(REFUSED)
+      yield* plugins.activate([other])
+      expect(yield* edits("call_without_a_word_of_it")).toEqual(REFUSED)
+    }),
+)
+
+/**
+ * 引擎只让调用的开头等激活结束(core session/runner/llm.ts 的 executeTool);已经在运行的调用、程序里的嵌套调用到这里不再等。
+ * 前一代的清理没有时限,可能正等着这个调用结束 —— 这里就是这样,所以判断不能反过来等换代。
+ */
+itWithPermission.live(
+  "权威 · 换代途中(我们的登记已撤下,前一代的清理还在等这个调用)⇒ 这次判断当场被拒、没有运行,说明正在重新加载、请重试;换完之后照样先问",
+  () =>
+    Effect.gen(function* () {
+      const edits = yield* editsUnderRules
+      const plugins = yield* Plugins.Service
+      const cleaning = yield* Deferred.make<void>()
+      const ended = yield* Deferred.make<void>()
+      // 清理按登记的反序进行:先撤我们的,再轮到排在前面的这一个。
+      const activated = (revision: string) =>
+        plugins.activate([
+          {
+            id: "test.cleans-up-slowly",
+            revision,
+            effect: () =>
+              Effect.addFinalizer(() =>
+                Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(ended))),
+              ),
+          },
+          { ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" },
+        ])
+      yield* activated("1")
+      expect(yield* edits("call_while_active")).toEqual(ASKED_THEN_RAN)
+
+      const exchange = yield* activated("2").pipe(Effect.forkChild)
+      yield* Deferred.await(cleaning)
+      const during = yield* edits("call_during_the_exchange").pipe(Effect.ensuring(Deferred.succeed(ended, undefined)))
+      expect(during).toEqual({ ...REFUSED, reason: expect.stringContaining(RULES_RELOADING) })
+      yield* Fiber.join(exchange)
+      expect(yield* edits("call_after_the_exchange")).toEqual(ASKED_THEN_RAN)
     }),
 )
 

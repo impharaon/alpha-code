@@ -16,9 +16,10 @@ import { type Failure, type Generation, Service } from "./plugin/service.js"
 import {
   activatesIn,
   activationCaller,
-  CODEPUPPY_PLUGIN,
+  givenPlugin,
   InActivation,
-  setApprovalRulesStand,
+  isCodePuppyPlugin,
+  setApprovalRules,
 } from "./plugin/codepuppy-activation.js"
 import { State } from "./state.js"
 
@@ -77,8 +78,8 @@ const layer = Layer.effect(
     const judged = (named: boolean) =>
       Effect.sync(() => {
         if (closed) return
-        const ours = active.get(Plugin.ID.make(CODEPUPPY_PLUGIN))?.activation
-        setApprovalRulesStand(location, !named || (ours !== undefined && ours.failure === undefined))
+        const ours = Array.from(active.values()).find((slot) => isCodePuppyPlugin(slot.plugin))?.activation
+        setApprovalRules(location, !named || (ours && !ours.failure) ? "stand" : "missing")
       })
     const pendingFailures = yield* Queue.unbounded<PendingFailure>()
     let discovered: readonly Failure[] = []
@@ -122,7 +123,7 @@ const layer = Layer.effect(
           ref: `err_${crypto.randomUUID().slice(0, 8)}`,
         }
         // codepuppy(#366): at once. This runs as the group is taken out; its hooks go later, with the scope.
-        if (plugin.id === CODEPUPPY_PLUGIN && !closed) setApprovalRulesStand(location, false)
+        if (isCodePuppyPlugin(plugin) && !closed) setApprovalRules(location, "missing")
         Queue.offerUnsafe(pendingFailures, {
           plugin,
           scope: activation.scope,
@@ -167,6 +168,9 @@ const layer = Layer.effect(
         if (ids.has(definition.id)) yield* Effect.die(new Error(`Duplicate plugin ID: ${definition.id}`))
         ids.add(definition.id)
       }
+      // codepuppy(#366): a module that cannot be loaded is no definition. It stands among the failures, without an id, or
+      // nowhere when its entry file is gone (`ConfigPluginSource`). What the host gave has to be active all the same.
+      const named = givenPlugin() !== undefined || definitions.some(isCodePuppyPlugin)
 
       // codepuppy(#1963): 激活扣住就绪闩的跨度(零秘密:只有阶段与毫秒)。
       yield* Effect.acquireUseRelease(
@@ -197,6 +201,11 @@ const layer = Layer.effect(
 
               yield* State.batch(
                 Effect.gen(function* () {
+                  // codepuppy(#366): only the start of a call waits for the activation. One that runs already, and what
+                  // a program calls in its middle, would be judged without our rules from here on. It is refused, it
+                  // must not wait: a plugin's clean-up below has no time limit and may itself wait for that call.
+                  if (named && !definitions.slice(0, prefix).some(isCodePuppyPlugin))
+                    setApprovalRules(location, "reloading")
                   // Registrations are ordered by setup, so only the unchanged prefix can stay alive.
                   const previous = new Map(Array.from(active.entries()).slice(prefix))
                   yield* Effect.forEach(
@@ -253,7 +262,7 @@ const layer = Layer.effect(
                 // codepuppy(#1963): State 通知在本纤程里跑完,MCP 收敛据此记「落在激活内」。
               ).pipe(Effect.provideService(InActivation, true))
               yield* publish(inventory)
-            }).pipe(Effect.ensuring(judged(ids.has(Plugin.ID.make(CODEPUPPY_PLUGIN))))), // codepuppy(#366)
+            }).pipe(Effect.ensuring(judged(named))), // codepuppy(#366)
           ),
         ({ release, heldAt }) =>
           release.pipe(Effect.andThen(Effect.logInfo("plugin.activation", { phase: "released", heldMs: Date.now() - heldAt }))),

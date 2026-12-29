@@ -3,7 +3,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::entities::McpAppViewId;
+use codepuppy_contracts::entities::{McpAppViewId, ProjectId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
 use codepuppy_contracts::session::{
     AnsweredQuestion, ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
@@ -89,6 +89,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         work_model: None,
         chat: None,
         install: None,
+        sign_in: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -833,6 +834,46 @@ fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
     let child = FeatureAction::OpenChat(SessionId::new("ses_child").unwrap());
     assert_eq!(leads("task"), Some((text("打开子会话"), child)));
     assert_eq!(leads("lost"), None, "nobody was sent out");
+}
+
+/// `McpToolBlock` of the released client: the button stands on the step that failed, while the connector wants a sign-in.
+#[test]
+fn a_step_that_could_not_use_its_connector_has_the_button_that_signs_in_to_it() {
+    let notes = || ToolSourceView::Connector(text("Notes"));
+    let of = |scope, part: &str| {
+        let package = PackageId::new("acme:notes").unwrap();
+        Some(Box::new(StepSignIn { package, scope, part: text(part) }))
+    };
+    let own = InstallScope::Project { project_id: ProjectId::new("shop").unwrap() };
+    let step = |part: &str, card: ToolCardView| row(part, TimelineItemView::ToolCard(card));
+    let wants = |sign_in, card: ToolCardView| ToolCardView { sign_in, ..failed("401", card) };
+    let props = chat(vec![
+        asked("msg_1", "记一条"),
+        step(
+            "first",
+            wants(of(InstallScope::Global, "mcp:notes"), card("note_add", notes(), None, ToolStatusView::Done)),
+        ),
+        step("other", failed("no such note", card("note_get", notes(), None, ToolStatusView::Done))),
+        step("own", wants(of(own.clone(), "mcp:board"), card("card_add", notes(), None, ToolStatusView::Done))),
+        said("answer", "没记成。"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let mut offers = |part: &str| {
+        press(&mut rt, &format!("conversation/item-{part}"));
+        let act = rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":act"));
+        let found = act.map(|act| {
+            assert!(act.starts_with(&format!("conversation/item-{part}:")), "{act}");
+            assert_eq!(label(&rt, &act), "登录");
+            press(&mut rt, &act).and_then(|intent| page_action(&props, intent)).unwrap()
+        });
+        press(&mut rt, &format!("conversation/item-{part}"));
+        found
+    };
+    let asks = |sign_in: Option<Box<StepSignIn>>| Some(PageAction::SignInConnector(*sign_in.unwrap()));
+    assert_eq!(offers("first"), asks(of(InstallScope::Global, "mcp:notes")));
+    assert_eq!(offers("other"), None, "it failed at something else");
+    assert_eq!(offers("own"), asks(of(own, "mcp:board")), "the one of the project, by its own part");
 }
 
 /// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.

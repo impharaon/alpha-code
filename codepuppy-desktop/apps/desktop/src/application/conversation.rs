@@ -30,7 +30,7 @@ use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
-use crate::bindings::chat_installs;
+use crate::bindings::{chat_installs, connector_sign_in};
 use crate::composition::engine::EngineDemand;
 use crate::shell::DropTarget;
 use crate::windows::PageTextField;
@@ -1270,12 +1270,14 @@ impl HostCore {
             let project = self.chat_project(window).map(|(project, ..)| project);
             let (view, ledger) = (self.extensions.view(), self.extensions.reading());
             let known = chat_installs::Known { view, ledger, project: project.as_ref() };
+            let folder = self.chat_folder(window);
             let calls = conversation_binding::Calls {
                 opened: &part.opened_cards,
                 asked,
                 models,
                 child_waits: &child_waits,
                 installs: &|call| chat_installs::card(call, &known, &catalog),
+                sign_in: &|failed| connector_sign_in::of_step(failed, folder?, view),
             };
             conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }

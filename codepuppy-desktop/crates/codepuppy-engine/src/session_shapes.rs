@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use crate::attached;
 
+mod failed_connectors;
 pub(crate) mod failure;
 mod installs;
 mod readings;
@@ -350,10 +351,15 @@ pub(crate) fn connector_calls<'a>(
     if display.identity.source == ToolOrigin::Mcp {
         return CalledConnector::of(metadata, input).into_iter().collect();
     }
-    let is_script = display.is_builtin() && display.identity.name == "execute";
-    let rows = metadata.get("toolCalls").and_then(Value::as_array).filter(|_| is_script);
     let called = |row: &'a Value| CalledConnector::of(row.get("metadata")?, row.get("input"));
-    rows.into_iter().flatten().filter_map(called).collect()
+    script_calls(display, Some(metadata)).filter_map(called).collect()
+}
+
+/// What the script of an `execute` called, as the engine keeps it. Nothing for any other tool.
+fn script_calls<'a>(display: &ToolDisplay, metadata: Option<&'a Value>) -> impl Iterator<Item = &'a Value> + use<'a> {
+    let is_script = display.is_builtin() && display.identity.name == "execute";
+    let rows = metadata.filter(|_| is_script).and_then(|metadata| metadata.get("toolCalls")?.as_array());
+    rows.into_iter().flatten()
 }
 
 /// One tool call, as an event or the history has it.
@@ -413,6 +419,8 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         .flatten();
     let calls: Vec<_> = connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect();
     let connector_calls = Some(calls).filter(|calls| !calls.is_empty()).map(Box::new);
+    let failed = failed_connectors::failed_in(display, metadata, status);
+    let failed_connectors = Some(failed).filter(|failed| !failed.is_empty()).map(Box::new);
     let readings = Some(readings).filter(|readings| !readings.is_empty()).map(Box::new);
     Some(PartPayload::ToolCall(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
@@ -434,6 +442,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             install,
             subagent,
             connector_calls,
+            failed_connectors,
             readings,
         },
     }))

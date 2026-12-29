@@ -270,6 +270,9 @@ pub struct CallFacts {
     /// The calls of connectors in it. They say who was called and nothing of what was said, so a card that hides that
     /// has them too.
     pub connector_calls: Option<Box<Vec<ConnectorCallRef>>>,
+    /// The connectors a call in it failed of, by what the engine or its script calls them. A card that hides what was said
+    /// has them too.
+    pub failed_connectors: Option<Box<Vec<String>>>,
     /// The files of messages it was to read. They hold also for a tool nobody vouches for: nothing of them is shown,
     /// and a file is only looked up among them.
     pub readings: Option<Box<Vec<FileReading>>>,
@@ -366,8 +369,19 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Box<str>| Some(said(&text).into_boxed_str()).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, cause, result, made, install, subagent, connector_calls, readings } =
-            report.facts;
+        let CallFacts {
+            time,
+            purpose,
+            error,
+            cause,
+            result,
+            made,
+            install,
+            subagent,
+            connector_calls,
+            failed_connectors,
+            readings,
+        } = report.facts;
         let is_shown = redacted_reason.is_none();
         let facts = CallFacts {
             time,
@@ -383,6 +397,7 @@ impl ToolDisplaySnapshotV1 {
             }),
             subagent: subagent.filter(|_| is_shown),
             connector_calls,
+            failed_connectors,
             readings,
         };
         let summary = said(&report.summary);
@@ -459,6 +474,7 @@ impl ToolDisplaySnapshotV1 {
             self.title = later.title;
         }
         let connector_calls = later.facts.connector_calls.take().or(self.facts.connector_calls.take());
+        let failed_connectors = later.facts.failed_connectors.take().or(self.facts.failed_connectors.take());
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts { cause: later.facts.cause, ..CallFacts::default() }),
             false => {
@@ -475,7 +491,8 @@ impl ToolDisplaySnapshotV1 {
                 (later.summary, CallFacts { subagent, result, made, ..later.facts })
             }
         };
-        (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, readings, ..facts });
+        let facts = CallFacts { time, connector_calls, failed_connectors, readings, ..facts };
+        (self.summary, self.facts) = (summary, facts);
     }
 }
 

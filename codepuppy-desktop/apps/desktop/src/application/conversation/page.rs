@@ -4,7 +4,7 @@
 use codepuppy_session::composer::PLAN_AGENT;
 use codepuppy_ui::I18nCatalog;
 use feature_account::WebPage;
-use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewProps};
+use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, StepSignIn, ViewProps};
 use feature_customization::ItemRef;
 
 use super::*;
@@ -218,6 +218,10 @@ impl DesktopHost {
             }
             PageAction::SolvePackage { package: id, scope } => {
                 self.solve_problem(window, &package_key(&ItemRef { id, scope }), true)
+            }
+            PageAction::SignInConnector(StepSignIn { package: id, scope, part }) => {
+                let item = ItemRef { id, scope };
+                self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: Some(part) })
             }
             PageAction::ClearQueue => {
                 let key = self.draft_key(window).ok_or(HostError::NoChatSession)?;

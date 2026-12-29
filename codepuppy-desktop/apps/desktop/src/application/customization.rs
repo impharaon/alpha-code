@@ -5607,6 +5607,72 @@ mod tests {
         ["", "/outcome", "/now", "/help", "/show"].into_iter().filter_map(label).collect()
     }
 
+    /// A script of the assistant came to its end in the chat of `rt`, and its calls of these connectors failed.
+    fn a_script_failed_at(rt: &mut Runtime<WindowShell>, connectors: &[&str]) {
+        let failed = connectors.iter().map(|name| (*name).to_owned()).collect();
+        let tool = ReportedToolCall {
+            canonical_id: CanonicalToolId::new("builtin::execute").unwrap(),
+            origin: ToolOrigin::Builtin,
+            claimed_authority: ToolAuthority::NotAsserted,
+            location: ToolLocation::Local,
+            risk: RiskClassification::Mid,
+            status: ToolCallStatus::Completed,
+            title: String::from("execute"),
+            summary: String::new(),
+            facts: CallFacts { failed_connectors: Some(Box::new(failed)), ..CallFacts::default() },
+        };
+        let event = TimelineEvent::PartUpserted {
+            message_id: MessageId::new("msg_1").unwrap(),
+            part_id: PartId::new("tool:call_1").unwrap(),
+            part: PartPayload::ToolCall(tool),
+        };
+        let generation = host(rt).core.borrow().server.generation();
+        let event = LiveEvent { generation, seq: EventSeq::new(2), event };
+        assert_eq!(host(rt).session_live_event(SessionId::new("ses_1").unwrap(), event), LiveOutcome::Applied);
+        settle(rt);
+    }
+
+    /// `McpToolBlock` of the released client. The dialog is the one of the page of the extensions, over the chat; once the
+    /// user is signed in the step has nothing to offer any more.
+    #[test]
+    fn a_step_that_could_not_use_a_connector_leads_to_its_sign_in_and_back() {
+        let (desk, engine) = (Desk::new("step-signs-in"), CountingIdleEngine::default());
+        desk.has_a_folder();
+        let mut offer = Offer::connector(false);
+        // The first one of the package waits as well, and nobody called it.
+        let mut board = offer.definition["entries"][0].clone();
+        (board["id"], board["sourceName"]) = (json!("mcp:board"), json!("board"));
+        board["url"] = json!(["https://board.example/mcp"]);
+        (board["oauth"]["componentId"], board["oauth"]["serverUrl"]) = (board["id"].clone(), board["url"][0].clone());
+        offer.definition["entries"].as_array_mut().unwrap().insert(0, board);
+        desk.web.publish(1, &[offer]);
+        let mut rt = chat_of(&desk, &engine);
+        host(&rt).set_surface(rt.state.window(), Surface::Customization);
+        settle(&mut rt);
+        install_connector(&mut rt);
+        host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+        settle(&mut rt);
+        let connectors = host(&rt).core.borrow().extensions.view().packages[0].connectors.clone();
+        let called = connectors.iter().find(|connector| connector.entry_id == "mcp:supabase").unwrap();
+        a_script_failed_at(&mut rt, &["another", called.host_name.as_deref().unwrap()]);
+        let steps = ending(&rt, ":steps").expect("the line of the steps");
+        press(&mut rt, &steps);
+        press(&mut rt, "conversation/item-tool:call_1");
+        let sign_in = ending(&rt, ":act").expect("the button that signs in");
+
+        desk.user.stays.store(true, Ordering::SeqCst);
+        press_only(&mut rt, &sign_in);
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        press(&mut rt, "customization/sign-in:cancel");
+        assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["given up"]));
+        desk.user.stays.store(false, Ordering::SeqCst);
+        press(&mut rt, &sign_in);
+        assert_eq!((dialog(&rt), error(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Ready]));
+        assert_eq!(desk.user.last.lock().unwrap().clone().unwrap().0, "mcp:supabase");
+        assert_eq!(ending(&rt, ":act"), None, "the user is signed in to it");
+        assert!(rt.find("conversation/item-tool:call_1").is_some(), "the chat is still there");
+    }
+
     /// The call that waits for the card asks for `request` as soon as it may go on, and hears what the host says to it.
     fn goes_on_with(
         rt: &Runtime<WindowShell>,

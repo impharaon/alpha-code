@@ -256,6 +256,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             tool: String::from("draw"),
             view: None,
         }])),
+        failed_connectors: Some(Box::new(vec![String::from("feishu")])),
         readings: None,
     };
     let shown = |origin| {
@@ -289,9 +290,11 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.subagent, said.subagent);
     assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
     let (about, facts) = shown(ToolOrigin::Mcp);
-    // Which calls they were is said of a stranger too: what goes on after one is told by that.
-    let connector_calls = said.connector_calls;
-    let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
+    // Which calls they were is said of a stranger too: what goes on after one is told by that, and whom to sign in to
+    // after one that failed.
+    let CallFacts { connector_calls, failed_connectors, .. } = said;
+    let time = span(1_000, 13_000);
+    let nothing_else = CallFacts { time, connector_calls, failed_connectors, ..CallFacts::default() };
     assert_eq!((about.as_str(), facts), ("", nothing_else));
 }
 

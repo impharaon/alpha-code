@@ -286,8 +286,7 @@ pub(crate) fn opens(card: &ToolCardView) -> Option<(Message, FeatureAction)> {
     match does {
         Message::StepTask => Some((Message::StepOpenChat, FeatureAction::OpenChat(*card.chat.clone()?))),
         Message::StepEdit | Message::StepWrite if is_over => {
-            let file = card.summary.as_deref().filter(|path| !path.is_empty())?;
-            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(file))))
+            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(card.file.as_deref()?))))
         }
         _ => None,
     }

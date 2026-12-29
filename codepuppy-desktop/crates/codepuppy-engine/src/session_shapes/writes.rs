@@ -19,6 +19,12 @@ pub(crate) struct MessageWrites {
     pub children: Vec<SessionId>,
 }
 
+/// The file the engine's own `tool` was to change or write.
+pub(super) fn written_by<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+    let is_one = matches!(tool, "write" | "edit" | "multiedit");
+    text(input, "path").or_else(|| text(input, "filePath")).filter(|path| is_one && !path.is_empty())
+}
+
 pub(crate) fn writes_of(message: &Value) -> MessageWrites {
     let mut found = MessageWrites::default();
     for tool in message.get("content").and_then(Value::as_array).into_iter().flatten() {
@@ -61,7 +67,7 @@ fn read_ended(
     let is_own = matches!(identity.source, ToolOrigin::Builtin | ToolOrigin::BuiltinV2) && identity.origin.is_empty();
     match (is_own, identity.name.as_str(), authority) {
         (true, "write", _) => {
-            wrote(text(input, "path").or_else(|| text(input, "filePath"))?, WriteKind::Whole);
+            wrote(written_by("write", input)?, WriteKind::Whole);
         }
         (true, "patch" | "apply_patch", _) => {
             for file in metadata.get("files")?.as_array()? {

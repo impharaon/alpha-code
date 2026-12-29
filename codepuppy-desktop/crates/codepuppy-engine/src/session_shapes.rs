@@ -410,6 +410,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let made = display.filter(|_| status == ToolCallStatus::Completed && picture.is_none());
     let made = made.map(|display| writes::made_by(display, (input, metadata, content.unwrap_or_default())));
     let made = made.filter(|made| !made.is_empty()).map(Box::new);
+    let file = input.filter(|_| is_engines).and_then(|input| writes::written_by(tool, input));
     let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let said = || content?.iter().find_map(|item| text(item, "text"));
@@ -443,6 +444,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             cause: cause.map(Box::new),
             result,
             made,
+            file: file.map(|file| Box::new(file.to_owned())),
             install,
             subagent,
             connector_calls,

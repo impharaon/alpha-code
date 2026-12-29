@@ -241,6 +241,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         cause: Some(Box::new(FailureCause::BrokeOff)),
         result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
         made: Some(Box::new(vec![String::from("a.txt")])),
+        file: Some(Box::new(String::from("Q1  plan.md"))),
         install: Some(Box::new(install("GitHub token=abc123"))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
@@ -296,6 +297,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.error, Some(Box::new(format!("no such file\nsk-{REDACTED}").as_str().into())));
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!((facts.subagent, facts.video), (said.subagent.clone(), said.video.clone()));
+    assert_eq!(facts.file, said.file, "to the letter: it is opened by that");
     assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
     // Which calls they were is said of a stranger too: what goes on after one is told by that.
     let connector_calls = said.connector_calls;

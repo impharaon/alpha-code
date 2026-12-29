@@ -296,6 +296,8 @@ pub struct CallFacts {
     pub result: Option<Box<StepResult>>,
     /// The files it made or wrote as a whole, where its record says so.
     pub made: Option<Box<Vec<String>>>,
+    /// The file it was to change or write, as it was told its path: the text of the card may say that another way.
+    pub file: Option<Box<String>>,
     /// What a call says that looks for an extension or installs one.
     pub install: Option<Box<InstallCall>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
@@ -410,6 +412,7 @@ impl ToolDisplaySnapshotV1 {
             cause,
             result,
             made,
+            file,
             install,
             subagent,
             connector_calls,
@@ -430,6 +433,7 @@ impl ToolDisplaySnapshotV1 {
             cause: cause.filter(|cause| is_shown || **cause == FailureCause::NotAnswered),
             result: result.filter(|_| is_shown),
             made: made.filter(|_| is_shown),
+            file: file.filter(|_| is_shown),
             install: install.filter(|_| is_shown).map(|install| {
                 let name = card_text(&install.name, MAX_TOOL_TITLE_CHARS);
                 Box::new(InstallCall { name, ..*install })
@@ -527,7 +531,8 @@ impl ToolDisplaySnapshotV1 {
                 };
                 let result = later.facts.result.or(self.facts.result.take());
                 let made = later.facts.made.or(self.facts.made.take());
-                (later.summary, CallFacts { subagent, result, made, ..later.facts })
+                let file = later.facts.file.or(self.facts.file.take());
+                (later.summary, CallFacts { subagent, result, made, file, ..later.facts })
             }
         };
         (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, readings, ..facts });

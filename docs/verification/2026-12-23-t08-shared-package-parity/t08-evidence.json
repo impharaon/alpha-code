@@ -16,7 +16,7 @@
     "node": "v22.22.3"
   },
   "corpus": {
-    "definitions.json": "bb1245ce52ab7d2b6b16e53939aa344484efb5e09f6f80d5c9de910610244e9d",
+    "definitions.json": "a554c13152a681ab61febc0147d722c94ab6bfdd838c234c979e9bb0673d72b0",
     "conversions.json": "9ea2ec2c59fd9373e273c18ce409282da725461be2c12c2c206a9ef0c6fc9b07",
     "record-conversions.ts": "47fdb9f815e81e8ff55b40bd6d1fa86be14b8de004abbacda3e6f03176a8ba06"
   },
@@ -62,12 +62,6 @@
         "why": "a linked folder has no captured tree to judge"
       },
       {
-        "case": "Hangul beside Han",
-        "kernel": "accepts",
-        "desktop": "PathCollationUnsupported",
-        "why": "the order needs collation tables this crate does not carry"
-      },
-      {
         "case": "two paths that differ in case",
         "kernel": "accepts",
         "desktop": "CaseCollision",
@@ -111,7 +105,7 @@
     "variants": 69408,
     "refusedByKernel": 60934,
     "differ": 180,
-    "differenceClass": "tree digest whose node order needs Unicode collation; refused on install as PathCollationUnsupported",
+    "differenceClass": "tree digest whose node order needs Unicode collation; refused on install as PathCollationUnsupported then, installed since 2026-12-28",
     "differOtherThanTreeDigest": 0
   },
   "engineReader": {
@@ -235,7 +229,7 @@
       "callbackAddresses": 51,
       "conversions": 8,
       "staging": 2,
-      "namedDifferences": 9,
+      "namedDifferences": 8,
       "role": "a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact. It converts nothing and checks what the converter recorded"
     },
     "ext runtime snapshot reader": {

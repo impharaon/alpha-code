@@ -48,6 +48,7 @@
 //! * [`install_desk`]: the installs that wait for the user or are on their way, one of each at a time.
 //! * [`wants`]: what an installed package wants of the user, and whether it has it.
 //! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
+//! * [`heard`]: what the engines said of its parts, and which of them they do not run.
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
 //! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
@@ -80,6 +81,7 @@ pub mod facts;
 pub mod foreign;
 pub mod foreign_import;
 pub mod governance;
+pub mod heard;
 pub mod host_code;
 pub mod host_names;
 pub mod in_use;

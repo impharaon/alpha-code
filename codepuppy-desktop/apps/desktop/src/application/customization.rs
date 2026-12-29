@@ -2636,6 +2636,7 @@ mod tests {
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
+    mod plugin_code;
     mod sources;
 
     const NOW: i64 = 1_765_000_000_000;

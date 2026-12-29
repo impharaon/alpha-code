@@ -2940,7 +2940,7 @@
     "need_f056b11bfaa621d1": "me"
    }
   },
-  "claude with names in chinese": {
+  "claude with names in other scripts": {
    "source": {
     "kind": "folder",
     "locator": "/home/me/plugins/kit"
@@ -2953,13 +2953,17 @@
     "README.md": "说明\n",
     "skills/writing/references/说明.md": "说明\n",
     "skills/writing/references/示例.md": "示例\n",
-    "skills/writing/references/（旧）说明.md": "（旧）说明\n",
-    "skills/writing/references/第二章.md": "第二章\n",
-    "skills/writing/references/第一章.md": "第一章\n",
-    "skills/writing/references/第10章.md": "第10章\n",
-    "skills/writing/references/“引用”.md": "“引用”\n",
-    "skills/writing/references/《书》.md": "《书》\n",
-    "skills/writing/references/、.md": "、\n"
+    "skills/writing/references/ガイド.md": "ガイド\n",
+    "skills/writing/references/がいど.md": "がいど\n",
+    "skills/writing/references/안내.md": "안내\n",
+    "skills/writing/references/한국어.md": "한국어\n",
+    "skills/writing/references/été.md": "été\n",
+    "skills/writing/references/zoo.md": "zoo\n",
+    "skills/writing/references/Überblick.md": "Überblick\n",
+    "skills/writing/references/Обзор.md": "Обзор\n",
+    "skills/writing/references/введение.md": "введение\n",
+    "skills/writing/references/🐶.md": "🐶\n",
+    "skills/writing/references/✅ done.md": "✅ done\n"
    },
    "definition": {
     "defaults": {},
@@ -3042,25 +3046,60 @@
       "path": "skills/writing/list.txt"
      },
      {
-      "bytes": 13,
-      "digest": "sha256:196af1c7e01ec8f92d68564158a5f07bfcc84cbb8efdc0ea0cc3df3eeb407ec0",
+      "bytes": 4,
+      "digest": "sha256:9eb0294dc02883d2b8eefbbe5e9a54a2a1a0f37193b127a7d1dfb4cbd05f0ee6",
       "kind": "file",
       "mode": 420,
-      "path": "skills/writing/references/“引用”.md"
+      "path": "skills/writing/references/zoo.md"
      },
      {
-      "bytes": 4,
-      "digest": "sha256:6318f5b8f7ae52b0f9d8081508dd01eb70739a60d935932101c8acca05e091d0",
+      "bytes": 11,
+      "digest": "sha256:b41fb66f6f7b0cf9a6835f1d94d7371b6e0c0c800011ce7e56a451112f0bdce3",
       "kind": "file",
       "mode": 420,
-      "path": "skills/writing/references/、.md"
+      "path": "skills/writing/references/Überblick.md"
+     },
+     {
+      "bytes": 6,
+      "digest": "sha256:ac68ea8c75b70bbdab368d1d15defd92dbac45088a633fe8bab3355cb895dd77",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/été.md"
+     },
+     {
+      "bytes": 11,
+      "digest": "sha256:27ef122b2021ba661e26d9135b2712306b4e66a8830e3d0b1c93fdfa71dd3cb1",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/Обзор.md"
+     },
+     {
+      "bytes": 17,
+      "digest": "sha256:7dd66b8af8584c59576fbb20e9e9b397e0b8be1ed62e9e6509ba243a234ba7ab",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/введение.md"
+     },
+     {
+      "bytes": 9,
+      "digest": "sha256:a0996b10296cdac3705006785da4669388745d029adc320c6fa4c716762540b4",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/✅ done.md"
      },
      {
       "bytes": 10,
-      "digest": "sha256:a82f494c7db04bee936f1f6e790d733e200086cc338518e19b53f52991b54ed8",
+      "digest": "sha256:18c68c19ec5d995cda32793f1e84fb3b6faf693969234457a36e62202eb4966e",
       "kind": "file",
       "mode": 420,
-      "path": "skills/writing/references/《书》.md"
+      "path": "skills/writing/references/がいど.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:d1ccb795d15874af3e576fa885ebec990254b08495c1faaa3cd44b2834226811",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/ガイド.md"
      },
      {
       "bytes": 7,
@@ -3070,27 +3109,6 @@
       "path": "skills/writing/references/示例.md"
      },
      {
-      "bytes": 9,
-      "digest": "sha256:f5c307394bdb473f14e5d3bd853703dc9e9726db55d06a1e82f5616774a06dca",
-      "kind": "file",
-      "mode": 420,
-      "path": "skills/writing/references/第10章.md"
-     },
-     {
-      "bytes": 10,
-      "digest": "sha256:678f414c39e432e3b6f54228e2dde7a691fab5924430cd962bdf8f1cf13a8d96",
-      "kind": "file",
-      "mode": 420,
-      "path": "skills/writing/references/第一章.md"
-     },
-     {
-      "bytes": 10,
-      "digest": "sha256:4a4eaf276c3cdc1a21e09fd7fe5e8e137a3965f268e23d42649c0621f49b7b3d",
-      "kind": "file",
-      "mode": 420,
-      "path": "skills/writing/references/第二章.md"
-     },
-     {
       "bytes": 7,
       "digest": "sha256:70a1610f8f66a178a00932d433461ef2e1c6aa979c957e66896ee9ef1c9629e6",
       "kind": "file",
@@ -3098,14 +3116,28 @@
       "path": "skills/writing/references/说明.md"
      },
      {
-      "bytes": 16,
-      "digest": "sha256:61df112f5722b5cd2d6bdb2cc0d6a8d660c51ca5f3e02c6bda3745e5143bdc47",
+      "bytes": 7,
+      "digest": "sha256:e43f5363d9a32b85f56a4d2378283a647c698ecd597914847d974e67e97f7151",
       "kind": "file",
       "mode": 420,
-      "path": "skills/writing/references/（旧）说明.md"
+      "path": "skills/writing/references/안내.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:b1ba7b7e959f2e077fb23fb72f2e5d967153b1502e91dab90ffac9a27fbf6046",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/한국어.md"
+     },
+     {
+      "bytes": 5,
+      "digest": "sha256:8890ce374cabbc70638ffa32507e16ca240fd1631907897c65b3e439dc2fa131",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/🐶.md"
      }
     ],
-    "treeDigest": "sha256:eaec27a991fd0f44f580aacc96e20c8444bc726c5f5f0278555f0f0534b86341"
+    "treeDigest": "sha256:f010429eb044d29881140970ec039541e8e37e8121f44e8681ad7d061871ca7c"
    },
    "changed": {},
    "credentials": {}

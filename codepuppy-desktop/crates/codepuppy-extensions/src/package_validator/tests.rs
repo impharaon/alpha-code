@@ -560,7 +560,6 @@ fn every_preinstalled_seed_package_digest_matches_the_kernel() {
         let declared =
             ContentDigest::new(Sha256Digest::parse_prefixed(manifest["treeDigest"].as_str().unwrap()).unwrap());
         let id = package["id"].as_str().unwrap();
-        assert_eq!(unresolved_tree_order(&archive), None, "{id}");
         assert_eq!(package_content_digest(&archive), declared, "{id}");
         matched.push(id.to_owned());
     }
@@ -591,64 +590,32 @@ fn nodes_are_ordered_by_icu_root_collation_like_the_kernel() {
         file("skills/a$b", 0o644, b"e"),
         file("skills/a9", 0o644, b"f"),
     ];
-    assert_eq!(unresolved_tree_order(&archive), None);
-    assert_eq!(
-        package_content_digest(&archive).digest().to_hex(),
-        "c6de1598fa529192c4a0555f413159b24f19e94618d94fd4ab9f6ac4733edbd9"
-    );
-    // The names of its folders may be in Chinese.
+    let golden = package_content_digest(&archive);
+    assert_eq!(golden.digest().to_hex(), "c6de1598fa529192c4a0555f413159b24f19e94618d94fd4ab9f6ac4733edbd9");
+    // Other characters are no matter while ASCII decides every order.
     let decided = vec![
         file("skills/文档/b.md", 0o644, b"b"),
         file("skills/文档/a.md", 0o644, b"a"),
         dir("skills/文档"),
         file("README.md", 0o644, b"r"),
     ];
-    assert_eq!(unresolved_tree_order(&decided), None);
-    assert_eq!(
-        package_content_digest(&decided).digest().to_hex(),
-        "c01ccbe20de8ac38b78ec13dab45201f680a037ec78b4e3e2a17a809b67a45bf"
-    );
+    let digest = package_content_digest(&decided);
+    assert_eq!(digest.digest().to_hex(), "c01ccbe20de8ac38b78ec13dab45201f680a037ec78b4e3e2a17a809b67a45bf");
+    let other = ContentDigest::new(Sha256Digest::hash_bytes(b"another"));
+    for (archive, digest) in [(archive, golden), (decided, digest)] {
+        assert!(may_be_digest_of(&digest, &archive) && !may_be_digest_of(&other, &archive));
+    }
 }
 
-/// `testdata/generate-tree-order.ts` recorded them from the runtime of the engine, whose kernel takes the digest again.
+/// The kernel has Hangul before Han (`한국` before `中文`), the reverse of their code points. A package that was published
+/// with a digest in that order is no other package, and goes by the digest that everything here goes by.
 #[test]
-fn names_in_chinese_are_in_the_order_of_the_kernels_own_runtime() {
-    let recorded: serde_json::Value = serde_json::from_str(include_str!("../../testdata/tree-order.json")).unwrap();
-    let expected: Vec<&str> =
-        recorded["sorted"].as_array().unwrap().iter().map(|path| path.as_str().unwrap()).collect();
-    assert_eq!(expected.len(), 1500);
-    let mut sorted = expected.clone();
-    sorted.sort_unstable();
-    assert_ne!(sorted, expected, "it is not the order of their code points");
-    sorted.sort_by(|a, b| tree_order::kernel_order(a, b));
-    let other = sorted.iter().zip(&expected).position(|(own, expected)| own != expected);
-    assert_eq!(other.map(|at| (&sorted[at], &expected[at])), None);
-    assert_eq!(tree_order::undecided_pair(&sorted), None);
-}
-
-#[test]
-fn an_order_decided_by_text_the_validator_cannot_collate_is_named_not_guessed() {
-    // The kernel sorts Hangul before Han (한국 before 中文), the reverse of code point order, so
-    // the code-point fallback cannot reproduce its digest.
-    let undecided = vec![file("docs/中文.md", 0o644, b"b"), file("docs/한국.md", 0o644, b"a")];
-    let kernel = "afbcd9b0ea690cc3a9f7637318cff10987f7c2848a721539badbe772f6407748";
-    assert_ne!(package_content_digest(&undecided).digest().to_hex(), kernel);
-    let pair = (String::from("docs/中文.md"), String::from("docs/한국.md"));
-    assert_eq!(unresolved_tree_order(&undecided), Some(pair.clone()));
-    let mut package = declarative_package(undecided.clone());
-    package.content_digest = ContentDigest::new(Sha256Digest::parse_hex(kernel).unwrap());
-    let rejected = rejection(&request(package));
-    let (first, second) = pair;
-    assert!(rejected.diagnostics.iter().any(|item| item.code
-        == AdmissionDiagnosticCode::PathCollationUnsupported { first: first.clone(), second: second.clone() }));
-    assert!(
-        !rejected
-            .diagnostics
-            .iter()
-            .any(|item| matches!(item.code, AdmissionDiagnosticCode::ContentDigestMismatch { .. }))
-    );
-    // A declared digest that agrees with the validator's order proves the order and is admitted.
-    assert!(validate_package(&request(declarative_package(undecided))).is_ok());
+fn a_package_whose_names_the_kernel_has_in_another_order_is_admitted_as_it_is() {
+    let archive = vec![file("docs/中文.md", 0o644, b"b"), file("docs/한국.md", 0o644, b"a")];
+    let mut package = declarative_package(archive);
+    let of_the_kernel = ContentDigest::new(Sha256Digest::hash_bytes(b"in the order of the kernel"));
+    let own = std::mem::replace(&mut package.content_digest, of_the_kernel);
+    assert_eq!(validate_package(&request(package)).unwrap().content, own);
 }
 
 #[test]

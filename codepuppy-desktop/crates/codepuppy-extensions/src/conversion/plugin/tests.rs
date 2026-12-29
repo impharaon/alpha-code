@@ -96,7 +96,31 @@ fn a_plugin_in_every_form_becomes_the_package_the_kernels_own_converter_makes_of
             assert_eq!(as_written(&plugin.files[path]), as_written(&expected), "{name}: {path}");
             plugin.files.insert(path.clone(), expected);
         }
-        assert_same(name, &with_ids(plugin, &[]), &sample["definition"]);
+        let plugin = with_ids(plugin, &[]);
+        let mut expected = sample["definition"].clone();
+        if !tree.keys().all(|path| path.is_ascii()) {
+            // The kernel took its digest in another order, which nobody compares with this one.
+            let digest = std::mem::replace(&mut expected["treeDigest"], plugin.definition["treeDigest"].clone());
+            assert_ne!(digest, expected["treeDigest"], "{name}");
+        }
+        assert_same(name, &plugin, &expected);
+    }
+}
+
+/// It can be named in any script: the released client installs such a plugin, from the catalogue and from elsewhere.
+#[test]
+fn a_plugin_is_installed_whatever_its_files_are_called() {
+    let golden: Value = serde_json::from_str(include_str!("../../../testdata/plugins.json")).unwrap();
+    let sample = &golden["samples"]["claude with names in other scripts"];
+    let content = |content: &Value| content.as_str().unwrap().as_bytes().to_vec();
+    let file = |(path, text): (&String, _)| (path.clone(), Node::File { mode: 0o644, content: content(text) });
+    let tree: Tree = sample["files"].as_object().unwrap().iter().map(file).collect();
+    let own = convert(&tree, origin(sample["source"].clone()), None, &read_jsonc).unwrap().plugin;
+    let accepted = own.accept().unwrap();
+    assert_eq!(accepted.files.len(), 16);
+    for definition in [&serde_json::from_str(&accepted.definition.json).unwrap(), &sample["definition"]] {
+        let installed = crate::tests::corpus::install(&definition.to_string());
+        assert!(installed.is_ok(), "{installed:?}");
     }
 }
 

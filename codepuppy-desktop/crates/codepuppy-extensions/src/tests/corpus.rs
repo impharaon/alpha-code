@@ -9,6 +9,7 @@ use crate::admission::{
     AdmittedLedgerPackage, ClaimedComponent, ClaimedGrant, ClaimedMaterialization, HOST_CODE_CAPABILITY,
     InstallRefusal, LedgerEntryKind, PackageAdmissionInput, admit, canonical_json, ledger_entry_kind,
 };
+use crate::definition::PackageDefinition;
 use crate::package_validator::AdmissionDiagnosticCode;
 
 pub(crate) fn definitions() -> Value {
@@ -65,14 +66,15 @@ pub(crate) fn install(text: &str) -> Result<AdmittedLedgerPackage, InstallRefusa
     let value: Value = serde_json::from_str(text).unwrap();
     let host_code = value["risk"]["hostCode"] == true;
     let entries = value["entries"].as_array().cloned().unwrap_or_default();
-    let digest = |text: &str| Sha256Digest::parse_prefixed(text).ok();
-    let content = value["treeDigest"].as_str().and_then(digest).unwrap_or(Sha256Digest::hash_bytes(b""));
+    let content = PackageDefinition::read(&value).map(|definition| definition.content);
     admit(&PackageAdmissionInput {
         package_id: PackageId::new(value["id"].as_str().unwrap()).unwrap(),
         target_scope: InstallScope::Global,
         manifest_json: text,
         manifest_digest: Sha256Digest::hash_bytes(canonical_json(&value).as_bytes()),
-        materialization: ClaimedMaterialization::Copy { content: ContentDigest::new(content) },
+        materialization: ClaimedMaterialization::Copy {
+            content: content.unwrap_or(ContentDigest::new(Sha256Digest::hash_bytes(b""))),
+        },
         source_key: host_code.then_some("source:corpus"),
         components: entries
             .iter()

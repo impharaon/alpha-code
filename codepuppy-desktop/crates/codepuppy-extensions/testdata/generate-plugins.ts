@@ -135,16 +135,18 @@ await record("what a plugin tells of its connectors", {
   },
 })
 
-// What the kernel reads in the two official lists (recorded in packages/ext/test-fixtures/plugin-helper), one line for each entry,
-// and in the forms of a source that no entry of theirs has.
-// Their order goes into the digest of the package, and here only Chinese characters and marks decide it.
-await record("claude with names in chinese", {
+// The kernel sorts the files by `localeCompare` before it takes the digest of the package, and these names are in no order of
+// their code points.
+await record("claude with names in other scripts", {
   source: folder,
   files: {
     "skills/writing/SKILL.md": skill("Writing"), "skills/writing/list.txt": "a\n", "README.md": "说明\n",
-    ...Object.fromEntries(["说明", "示例", "（旧）说明", "第二章", "第一章", "第10章", "“引用”", "《书》", "、"].map((name) => ["skills/writing/references/" + name + ".md", name + "\n"])),
+    ...Object.fromEntries(["说明", "示例", "ガイド", "がいど", "안내", "한국어", "été", "zoo", "Überblick", "Обзор", "введение", "🐶", "✅ done"].map((name) => ["skills/writing/references/" + name + ".md", name + "\n"])),
   },
 })
+
+// What the kernel reads in the two official lists (recorded in packages/ext/test-fixtures/plugin-helper), one line for each entry,
+// and in the forms of a source that no entry of theirs has.
 const read = (content: Uint8Array, ecosystem: "claude" | "codex") => readMarketplace(content, ecosystem).entries.map(({ name, inline, source }) =>
   JSON.stringify([name, inline ? [inline.strict, Object.keys(inline.fields).sort()] : null, source]))
 const recorded = (archive: string, member: string) =>

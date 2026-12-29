@@ -1,12 +1,13 @@
 //! What a tool gave, as its step shows it.
 
 use codepuppy_contracts::session::{
-    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, StepFile, StepResult,
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, GivenFrom, LineChange, StepFile, StepResult,
 };
 
 use crate::tool_display::REDACTED;
 use crate::tool_result::{
-    answered, changed, error, files_changed, files_found, lines_found, pages_found, said_of_failure, written, wrote,
+    answered, changed, error, files_changed, files_found, files_given, files_of_task, lines_found, pages_found,
+    said_of_failure, written, wrote,
 };
 
 fn output(text: &str) -> Excerpt<str> {
@@ -190,6 +191,38 @@ fn a_page_that_was_found_opens_where_it_is_and_shows_no_query() {
     let many: Vec<String> = (0..12).map(|number| format!("https://example.com/{number}")).collect();
     let StepResult::Pages(pages) = pages_found(many.iter().map(|url| (url.as_str(), None))) else { panic!() };
     assert_eq!((pages.first().len(), pages.all.len()), (8, 12));
+}
+
+/// The bounds of the released client (`TOOL_ATTACHMENTS_MAX`, `TOOL_ATTACHMENTS_SCAN_MAX`, `ARTIFACT_LINKS_MAX`).
+#[test]
+fn a_file_a_call_gave_is_known_by_its_name_and_by_who_has_it() {
+    let given = |result: Option<StepResult>| {
+        let Some(StepResult::Given(files)) = result else { panic!("{result:?}") };
+        files.iter().map(|file| (file.index, file.name.clone(), file.from.clone())).collect::<Vec<_>>()
+    };
+    let call = |mime: &str| GivenFrom::Call { mime: mime.to_owned() };
+    let files = [
+        (1, "image/png", Some("/Users/ann/secret plan/chart.png")),
+        (2, "", Some("nothing.bin")),
+        (4, "application/pdf", None),
+        (5, "image/jpeg", Some("token=hunter2")),
+    ];
+    let expected = [
+        (1, String::from("chart.png"), call("image/png")),
+        (4, String::from("application/pdf"), call("application/pdf")),
+        (5, format!("token={REDACTED}"), call("image/jpeg")),
+    ];
+    assert_eq!(given(files_given(files)), expected);
+    assert_eq!(given(files_given((0..60).map(|index| (index, "image/png", Some("a.png"))))).len(), 6);
+    let late = (0..60).map(|index| (index, if index < 50 { "" } else { "image/png" }, None));
+    assert_eq!(files_given(late), None, "so many are not even looked at");
+
+    let task = |id: Option<&str>| GivenFrom::Task { run: String::from("job_1"), id: id.map(str::to_owned) };
+    let files = [(Some("art_a"), "out/report.md"), (Some("art_b"), " "), (None, "chart.png")];
+    let expected = [(0, String::from("report.md"), task(Some("art_a"))), (2, String::from("chart.png"), task(None))];
+    assert_eq!(given(files_of_task("job_1", files)), expected);
+    assert_eq!(given(files_of_task("job_1", (0..20).map(|_| (None, "a.md")))).len(), 12);
+    assert_eq!((files_of_task("job_1", []), files_of_task("", files)), (None, None));
 }
 
 /// What failed is told by a service or by the engine. It may repeat a key, and where a file is here helps nobody.

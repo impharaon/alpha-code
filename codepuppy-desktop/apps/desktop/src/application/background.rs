@@ -152,6 +152,7 @@ impl DesktopHost {
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
             core.follow_tool_rules();
+            core.follow_calls();
             core.follow_sites();
             core.follow_data_root();
             core.wipe_ended_epochs();
@@ -194,6 +195,8 @@ impl DesktopHost {
         core.tell_plugins();
         core.forget_outcomes();
         changed |= core.follow_runtimes();
+        changed |= core.follow_activity();
+        core.follow_pictures();
         core.follow_palette();
         core.follow_connector_views();
         core.follow_preview_views();

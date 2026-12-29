@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{ChatListing, HistorySnapshot};
-use codepuppy_workspace::{ChatWrites, TurnPatches};
+use codepuppy_workspace::{ChatWrites, ToolWrite, TurnPatches};
 use serde::Serialize;
 use serde_json::json;
 
@@ -51,7 +51,7 @@ mod slides;
 mod tool_rules;
 mod user_files;
 
-pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
+pub use self::connector_calls::ConnectorCalls;
 pub use self::connector_tools::ConnectorTool;
 pub use self::connector_views::ViewedCall;
 pub use self::connectors::{
@@ -94,6 +94,17 @@ impl ConnectionSpec {
             timeouts: ClientTimeouts::DEFAULT,
         }
     }
+}
+
+/// What one turn of a chat left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnLeft {
+    /// What it answered last; empty when it answered nothing.
+    pub said: String,
+    /// What its tools and those of its subagents wrote.
+    pub writes: Vec<ToolWrite>,
+    /// How many of its subagents could not be read. What they wrote is missing.
+    pub unread: usize,
 }
 
 /// Why a connection was not opened. None of these sent anything.
@@ -322,6 +333,11 @@ impl EngineConnectionHandle {
     /// What the tools of `session` and of the subagents it sent out wrote.
     pub fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         history::tool_writes(self, session)
+    }
+
+    /// What the turn left that the prompt `opened` of `session` began; `None` when that prompt is not there any more.
+    pub fn turn_left(&self, session: &SessionId, opened: &MessageId) -> Result<Option<TurnLeft>, EngineReadError> {
+        history::turn_left(self, session, opened)
     }
 
     /// The approvals a session waits for, as after events were missed.

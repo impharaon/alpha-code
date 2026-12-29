@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::image::{PictureRoom, SmallPicture, decode_small};
+use crate::image::{DrawSvg, PictureRoom, SmallPicture, decode_small};
 
 /// What there is to show of a file. Nothing, when it could not be read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,9 +15,9 @@ pub struct FileLook {
 }
 
 impl FileLook {
-    /// The look of a picture that `content` is, where it is seen in `rooms`.
-    pub fn of_picture(content: &[u8], rooms: &[PictureRoom]) -> FileLook {
-        FileLook { bytes: u64::try_from(content.len()).ok(), picture: decode_small(content, rooms) }
+    /// The look of a picture that `content` is, where it is seen in `rooms`: [`decode_small`].
+    pub fn of_picture(content: &[u8], rooms: &[PictureRoom], draw: DrawSvg) -> FileLook {
+        FileLook { bytes: u64::try_from(content.len()).ok(), picture: decode_small(content, rooms, draw) }
     }
 }
 
@@ -215,6 +215,6 @@ mod tests {
 
     #[test]
     fn a_picture_that_is_none_still_says_how_large_it_is() {
-        assert_eq!(FileLook::of_picture(b"no picture", &[PictureRoom::Whole(8, 8)]), look(10));
+        assert_eq!(FileLook::of_picture(b"no picture", &[PictureRoom::Whole(8, 8)], |_| None), look(10));
     }
 }

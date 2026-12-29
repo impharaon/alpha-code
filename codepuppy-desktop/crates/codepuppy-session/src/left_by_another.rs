@@ -1,8 +1,8 @@
 //! What an engine may have in its queue still that is not to be carried out: what an account sent that is not here any
-//! more, and what the user removed while no engine ran. That queue is on the disk and outlives every engine, and the
-//! next turn of a chat carries out what waits there, whoever is signed in and pays by then. So all of it is taken out
-//! before anything else goes to its chat. What another account wrote is in that chat to be sent since the account
-//! changed, and only the user sends it.
+//! more, and what the user removed or took back while no engine ran. That queue is on the disk and outlives every
+//! engine, and the next turn of a chat carries out what waits there, whoever is signed in and pays by then. So all of it
+//! is taken out before anything else goes to its chat. What another account wrote is in that chat to be sent since the
+//! account changed, and only the user sends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -179,6 +179,16 @@ impl LookedUp {
     }
 }
 
+/// Which of the `commands` of a chat left `id` in its queue: what was not there before a command, and was before the next
+/// one, is of that one.
+pub(crate) fn left_by<'a>(
+    commands: impl Iterator<Item = (&'a MessageId, &'a CommandSent)>,
+    id: &MessageId,
+) -> Option<MessageId> {
+    let since = commands.filter(|(_, command)| !command.sent.had(id.as_str()));
+    since.max_by_key(|(_, command)| command.pressed).map(|(command, _)| command.clone())
+}
+
 impl Snapshot {
     /// What is to be asked for `sent` now.
     pub fn look_up(&self, sent: &SubmissionRecord) -> LookUp {
@@ -201,8 +211,8 @@ impl Snapshot {
         left.map(|left| ToTakeOut { messages: left.messages.clone(), is_all: left.is_of_another }).unwrap_or_default()
     }
 
-    /// The user removed the message `rec`, and no engine is asked for it any more. The next one lets go of it first if the
-    /// last one had it, and of what it says again.
+    /// The user removed the message `rec` or goes on writing it, and no engine is asked for it any more. The next one lets
+    /// go of it first if the last one had it, and of what it says again.
     pub(crate) fn is_left_in_the_queue(&mut self, rec: &OutgoingRecord) {
         let Some(chat) = rec.submission.session_id.clone() else { return };
         let own = rec.may_be_with_an_engine().then_some(&rec.submission);
@@ -261,6 +271,17 @@ impl Snapshot {
     }
 }
 
+/// What this run knows of who is signed in, and so of whose the messages of an earlier one are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AccountSeen {
+    #[default]
+    NotYet,
+    /// The sign-in is there and could not be read.
+    Unread,
+    /// Who that is, or that it is nobody.
+    Known,
+}
+
 impl OutgoingRecord {
     /// Whether an engine has or had it, as far as anybody knows. What an earlier run handed over may have arrived.
     fn may_be_with_an_engine(&self) -> bool {
@@ -276,19 +297,32 @@ impl SessionService {
     /// It is known from now on that `account` is signed in, or nobody. What another one sent before the application was
     /// started does not go on for it, and what was written in this run already does.
     pub(crate) fn account_is(&mut self, account: Option<AccountId>) {
-        if std::mem::replace(&mut self.is_account_known, true) {
+        if std::mem::replace(&mut self.account_seen, AccountSeen::Known) == AccountSeen::Known {
             return;
         }
         if self.snapshot.unsent.account != account {
-            self.nothing_was_sent_for_this_account(|rec| rec.from_restart);
+            self.nothing_was_sent_for_this_account(|rec| rec.from_restart || rec.is_of_unread);
         }
+        self.snapshot.outgoing.values_mut().for_each(|rec| rec.is_of_unread = false);
         self.snapshot.unsent.account = account;
+    }
+
+    /// Somebody may be signed in, and nobody can read who. What an earlier run sent goes on waiting for whoever it is, and
+    /// what is written in this run goes its way.
+    pub(crate) fn account_unread(&mut self) {
+        if self.account_seen == AccountSeen::Known {
+            return;
+        }
+        self.account_seen = AccountSeen::Unread;
+        for rec in self.snapshot.outgoing.values_mut().filter(|rec| rec.from_restart) {
+            rec.is_of_unread = true;
+        }
     }
 
     /// Another account is here from now on, or none: nothing the one before sent goes on. The first one a run knows of
     /// is no other one for having been read.
     pub(crate) fn account_changed(&mut self, account: Option<AccountId>) {
-        if !self.is_account_known {
+        if self.account_seen != AccountSeen::Known {
             return self.account_is(account);
         }
         self.nothing_was_sent_for_this_account(|_| true);
@@ -299,7 +333,7 @@ impl SessionService {
     /// What an earlier run kept, as it is for the account that is known by now.
     pub(crate) fn for_this_account(&mut self, texts: UnsentTexts) -> UnsentTexts {
         let account = &self.snapshot.unsent.account;
-        if !self.is_account_known || texts.account == *account {
+        if self.account_seen != AccountSeen::Known || texts.account == *account {
             return texts;
         }
         let mut earlier = Self::default();
@@ -365,6 +399,8 @@ impl SessionService {
         taken: TakenOut,
         now_ms: u64,
     ) {
+        // What a command left there and the user took back before is a draft already.
+        let drafts: BTreeSet<_> = taken.gone.iter().filter(|id| self.snapshot.is_in_a_draft(id)).cloned().collect();
         let left = &mut self.snapshot.engines.left;
         let Some(of_chat) = left.get_mut(chat).filter(|left| left.asked == Some(engine)) else { return };
         let TakenOut { arrived, gone, made, has_no_summary, is_all } = taken;
@@ -373,12 +409,8 @@ impl SessionService {
         of_chat.messages.extend(made.iter().cloned());
         of_chat.made.extend(made);
         of_chat.messages.retain(|id| !arrived.contains(id) && !gone.contains(id));
-        // What was not in the chat before a command, and was before the next one, is of that command.
-        let of_command = |id: &MessageId| {
-            let before = of_chat.commands.iter().filter(|(_, command)| !command.sent.had(id.as_str()));
-            before.max_by_key(|(_, command)| command.pressed).map(|(command, _)| command.clone())
-        };
-        let back: Vec<_> = gone.iter().filter(|id| of_chat.made.contains(*id)).filter_map(of_command).collect();
+        let made = gone.iter().filter(|id| of_chat.made.contains(*id) && !drafts.contains(*id));
+        let back: Vec<_> = made.filter_map(|id| left_by(of_chat.commands.iter(), id)).collect();
         let mut back: Vec<_> = back.iter().filter_map(|id| of_chat.commands.get_mut(id)?.said.take()).collect();
         back.sort_by_key(|said| said.pressed);
         if is_all {

@@ -4,7 +4,7 @@
 use codepuppy_contracts::entities::{ConnectorCallRef, McpAppViewId, PreviewResourceRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_engine::connector_runtime::{ConnectorNews, ConnectorTask};
-use codepuppy_preview::{ConnectorView, NativeBounds, Picture, ViewStage, call_of_view, connector_view_of, view_in};
+use codepuppy_preview::{ConnectorView, Picture, ShownView, ViewStage, call_of_view, connector_view_of, view_in};
 use codepuppy_session::timeline::{PartContent, Span};
 use codepuppy_session::tool_display::CallFacts;
 use codepuppy_ui::ColorMode;
@@ -36,16 +36,6 @@ pub trait ConnectorAppsPort: Send + Sync {
     fn is_known_to_be_blocked(&self, view: &McpAppViewId);
     /// Asks for a `view` that failed or ended again.
     fn open_again(&self, view: &McpAppViewId);
-}
-
-/// A view a window is on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShownView {
-    pub view: McpAppViewId,
-    /// The window is a dark one.
-    pub is_dark: bool,
-    /// The room there is for it, once it was drawn.
-    pub room: Option<NativeBounds>,
 }
 
 /// Whether the window is a dark one.

@@ -52,7 +52,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert_eq!(label_of(&rt, GREETING).as_deref(), Some("What shall we work on?"));',
       ],
     },
-    seen: ["NoWorkspace"],
+    seen: ["NoWorkspace", "CONFIGURATION"],
     says: { gap: "首页" },
   },
   "route.directory": {
@@ -114,16 +114,17 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {
-    action: "prepare_channel_root",
+    action: "GuideAction",
     proof: {
       says: [
-        "prepare_channel_root(&world.root.layout()).unwrap();",
-        '.font_size, 14, "{channel:?}: a first run");',
-        'assert_eq!(tree(&computer.path), before, "the older clients are as they were");',
+        "press(&mut rt, SIGN_IN);",
+        'sign_in(&world, &mut rt, SIGN_IN, "sam");',
+        "press(&mut rt, GO_ON);",
+        "assert_eq!([guide_steps(&rt), guide_steps(&beside)], [None, None]);",
       ],
     },
-    seen: ["NoWorkspace"],
-    says: { justification: "引导" },
+    seen: ["guide_steps", "Welcome"],
+    says: { gap: "引导" },
   },
   "overlay.extensions": {
     action: "CustomizationChannel",
@@ -146,7 +147,7 @@ export const SURFACES: Record<string, Binding> = {
         'until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());',
       ],
     },
-    seen: ["app/automation/", "task_key"],
+    seen: ["app/automation/", "task_key", "automation/result#"],
     says: { gap: "设置页里的开关" },
   },
   "inline.composer": {
@@ -181,7 +182,6 @@ export const SURFACES: Record<string, Binding> = {
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
     seen: ["conversation/item-", "Markdown", ":steps", "left_files", "called(rt)"],
-    absent: ["TimelineMediaRow"],
     says: { gap: "Markdown" },
   },
   "overlay.settings": {
@@ -373,15 +373,22 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.cloud": {
     action: "CloudToolCall",
-    unserved: 13,
+    unserved: 9,
     proof: {
       says: [
         "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
         'assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);',
       ],
     },
-    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE", "cloud-task/"],
-    absent: ["quick_look", "cloud_git_diff"],
+    seen: [
+      "DispatchOutcome",
+      "cloud_dispatch",
+      "GENERATE",
+      "cloud-task/",
+      "CloudCallTool::CloudDispatch",
+      "dispatched(&world)",
+    ],
+    absent: ["quick_look"],
     says: { gap: "云端任务" },
     published:
       /^(codepuppy-moderation-check|cloud-(?!account-status$|open-billing-page$).+|run-artifacts?-.+|activity-.+)$/,
@@ -738,7 +745,7 @@ export const IPC: Record<string, Binding> = {
         'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
-    seen: ["import_file", "IMPORT_KEY", "FOREIGN_IMPORT_KEY"],
+    seen: ["import_file", "IMPORT_KEY", "IMPORT_CHOOSE_KEY", "FOREIGN_IMPORT_KEY"],
     absent: ["sources_search", "preflight_package_source"],
     says: { gap: "按路径导入" },
     published:

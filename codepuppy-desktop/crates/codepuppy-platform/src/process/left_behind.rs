@@ -282,6 +282,13 @@ mod tests {
             7,
         );
         assert_eq!((found, asked.get()), (Some(vec![15447]), 2));
+        // The last time it is asked for counts as well.
+        asked.set(0);
+        let last = |_: &[&str]| {
+            asked.set(asked.get() + 1);
+            Some(if asked.get() < ASKED_AGAIN.0 { String::from("15447 1 15447 S    (bun)") } else { told.clone() })
+        };
+        assert_eq!((leaders(last, MARK, 7), asked.get()), (Some(vec![15447]), ASKED_AGAIN.0));
         // Whatever goes on not saying it is none of ours, and holds nobody up.
         assert_eq!(leaders(|_| Some(String::from("46 1 46 ?E   (Other)")), MARK, 7), Some(Vec::new()));
     }

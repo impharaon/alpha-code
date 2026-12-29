@@ -24,7 +24,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
+use codepuppy_contracts::primitives::{ResourceLease, Sha256Digest, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
@@ -278,6 +278,9 @@ pub struct PlatformState {
     pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The permits for files that were given and not used yet, each with the list it is for, and how many there were.
+    pub permits: BTreeMap<String, String>,
+    pub permitted: usize,
     /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
     /// `packages/gateway/src/lib/cloud-core.ts`).
     pub taken: BTreeMap<String, String>,
@@ -449,6 +452,23 @@ impl Schedules {
         json!({ "artifacts": self.files.get(job).into_iter().flatten().map(file).collect::<Vec<_>>() })
     }
 
+    /// The answer of the gateway for a picture it had made (`cloud-native-tools.test.ts`): what `files` has of the job
+    /// `image_generate`.
+    fn picture(&self) -> Value {
+        let (id, name, bytes) = self.files["image_generate"].last().unwrap();
+        let artifact = json!({
+            "schemaVersion": 1, "id": id, "source": "cloud", "name": name, "size": bytes.len(), "trust": "platform",
+            "claimedMime": "image/png", "detectedMime": "image/png", "role": "primary",
+            "sha256": codepuppy_contracts::primitives::Sha256Digest::hash_bytes(bytes).to_hex(), "verification": { "status": "verified" },
+            "contentRef": { "kind": "http-stream", "url": format!("/v1/cloud/artifacts/{id}/content"), "auth": "bearer" },
+            "provenance": { "producer": "tool", "tool": "image_generate" },
+        });
+        json!({
+            "provider": "openai", "model": "gpt-image-2.5-flare", "width": 1024, "height": 512, "image_count": 1,
+            "reservation_id": "res_fixture", "input_tokens": 10, "output_tokens": 20, "artifacts": [artifact],
+        })
+    }
+
     fn content(&self, id: &str) -> Reply {
         let file = self.files.values().flatten().find(|(known, ..)| *known == id);
         file.map_or(Reply::Json(404, Value::Null), |(.., bytes)| Reply::Raw(200, Vec::new(), bytes.to_vec()))
@@ -549,6 +569,26 @@ impl PlatformState {
     }
 }
 
+/// What the platform says to the files of a task it does not take (alpha-platform
+/// `packages/gateway/src/lib/upload-consent.ts`): they are those of their list, which names whoever sends them, and a list
+/// the user had to agree to needs the permit for it, which counts once.
+fn refused_files(state: &mut PlatformState, asked: &Asked, subject: &str) -> Option<Reply> {
+    let upload = asked.body.get("upload")?;
+    let text = upload["manifest"].as_str().unwrap();
+    let list: Value = serde_json::from_str(text).unwrap();
+    let of = |file: &Value| {
+        let content = file["content"].as_str().unwrap().as_bytes();
+        let sha256 = Sha256Digest::hash_bytes(content).to_hex();
+        json!({ "path": file["path"], "size_bytes": content.len(), "sha256": sha256 })
+    };
+    let files: Vec<Value> = upload["files"].as_array().unwrap().iter().map(of).collect();
+    let is_theirs = list["files"] == json!(files) && list["tenant_id"] == json!(subject);
+    let permit = asked.headers.get("x-codepuppy-upload-consent").and_then(|permit| state.permits.remove(permit));
+    let is_permitted = list["consent_required"] == json!(false) || permit.as_deref() == Some(text);
+    let refused = json!({ "error": "refused", "code": "upload_consent_required" });
+    (!is_theirs || !is_permitted).then(|| Reply::Json(403, refused))
+}
+
 impl Platform {
     pub fn start() -> Platform {
         let state = PlatformState {
@@ -636,6 +676,9 @@ impl Platform {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
+        if is_dispatch && let Some(refused) = refused_files(&mut state.lock().unwrap(), asked, &subject) {
+            return refused;
+        }
         if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
@@ -711,6 +754,14 @@ impl Platform {
                 let cookie = ("Set-Cookie", String::from("alpha_session=ticket; Path=/; HttpOnly"));
                 Reply::Raw(200, vec![cookie], json!({ "expiresAt": NOW + 600_000 }).to_string().into_bytes())
             }
+            "POST /auth/upload-consent" => {
+                let list = asked.body["manifest"].as_str().unwrap();
+                assert_eq!(asked.body["manifest_sha256"], json!(Sha256Digest::hash_bytes(list.as_bytes()).to_hex()));
+                state.permitted += 1;
+                let permit = format!("permit-{}", state.permitted);
+                state.permits.insert(permit.clone(), list.to_owned());
+                Reply::Json(200, json!({ "upload_consent": permit }))
+            }
             "GET /v1/cloud/account-status" => {
                 let mut status = sample(ACCOUNT_STATUS);
                 let fen = state.wallets.get(&subject).copied().unwrap_or(100_000);
@@ -733,6 +784,7 @@ impl Platform {
             }
             "GET /v1/billing/transactions" => Reply::Json(200, ledger_page(&state.ledger, &asked.query)),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
+            "POST /v1/tools/image_generate" => Reply::Json(200, state.schedules.picture()),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             // It never comes: a page that asks for it is there and does not finish loading.
             "GET /held" => Reply::Later(channel().1, Arc::default()),
@@ -923,6 +975,8 @@ pub struct Chat {
     pub updated: Option<u64>,
     /// The files its last turn changed so far, each as `GET /api/session/{id}/diff` says it.
     pub changed: Vec<Value>,
+    /// The next message goes into the turn whose changes these are, so that they stay.
+    pub keeps_changes: bool,
     /// Where it was taken back to, as the engine says it.
     pub revert: Value,
     /// Who its turns go to, as the engine was told last.
@@ -1127,7 +1181,9 @@ impl EngineState {
             "metadata": payload["metadata"], "files": payload["files"], "skills": payload["skills"],
         }));
         (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
-        chat.changed.clear();
+        if !chat.keeps_changes {
+            chat.changed.clear();
+        }
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
     }

@@ -31,6 +31,20 @@ pub struct SlidesJob {
     pub cancel: CancellationToken,
 }
 
+impl SlidesJob {
+    /// What its pages are kept under as the office program `pin` draws them: neither other slides nor another program
+    /// makes the same.
+    pub fn kept_as(&self, pin: Sha256Digest) -> String {
+        format!("{}.{}.pdf", self.source_digest.to_hex(), pin.to_hex())
+    }
+}
+
+/// Whether a folder of this `name` is one the extension draws slides in (`DOCUMENT_PREVIEW_JOB_PREFIX`). One that is
+/// there while none are drawn was left behind.
+pub fn is_slides_folder(name: &str) -> bool {
+    name.starts_with("preview-")
+}
+
 /// The pages an office program made of a presentation: a PDF that can be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawnSlides {
@@ -65,4 +79,29 @@ pub trait SlidesPort: Send + Sync {
 
     /// Nobody waits for `request` any more: [`Self::draw`] returns soon. Called where windows are drawn.
     fn stop(&self, request: PreviewRequestId);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// The same slides drawn by the same program are kept under one name, and whatever differs has another.
+    #[test]
+    fn slides_are_kept_by_what_they_were_drawn_from_and_with() {
+        let [slides, others, pin, next] = ["a", "b", "1", "2"].map(|of| Sha256Digest::hash_bytes(of.as_bytes()));
+        let job = |source_digest| SlidesJob {
+            window: WindowId::new(1),
+            request: PreviewRequestId::new(1),
+            folder: CanonicalDirectory::new("/work").unwrap(),
+            file: PathBuf::from("/work/deck.pptx"),
+            source_digest,
+            cancel: CancellationToken::default(),
+        };
+        let kept = job(slides).kept_as(pin);
+        assert_eq!(kept, format!("{}.{}.pdf", slides.to_hex(), pin.to_hex()));
+        assert_eq!(SlidesJob { window: WindowId::new(2), ..job(slides) }.kept_as(pin), kept);
+        assert!(job(others).kept_as(pin) != kept && job(slides).kept_as(next) != kept);
+        assert_eq!(["preview-1a2b", "job-1", "preview"].map(is_slides_folder), [true, false, false]);
+    }
 }

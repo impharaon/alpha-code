@@ -330,6 +330,24 @@ impl SessionService {
         id
     }
 
+    /// The comments `lines` that went along with a message nobody here sent are the user's from here on.
+    pub(crate) fn claims_again(&mut self, lines: Vec<RestoredComment>) -> Claim {
+        let ours = lines.into_iter().map(|RestoredComment { line, note }| {
+            self.comments_written += 1;
+            ReviewComment { id: CommentId(self.comments_written), revision: 0, line, note }
+        });
+        Claim { taken: ours.collect(), is_sure: true, outdated: BTreeSet::new() }
+    }
+
+    /// Those of `comments` that are not over the composer of `key` are there again, before the others or behind them.
+    pub(crate) fn comments_come_back(&mut self, key: &DraftKey, mut comments: Vec<ReviewComment>, is_before: bool) {
+        self.snapshot.change_comments(key, |now| {
+            comments.retain(|old| !now.iter().any(|comment| comment.id == old.id));
+            let at = if is_before { 0 } else { now.len() };
+            now.splice(at..at, comments);
+        });
+    }
+
     /// The comment `id` says `note` now.
     pub fn rewrite_comment(&mut self, key: &DraftKey, id: CommentId, note: String) {
         self.snapshot.change_comments(key, |comments| {

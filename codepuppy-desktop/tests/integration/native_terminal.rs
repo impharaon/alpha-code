@@ -19,7 +19,7 @@ mod wave2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::terminal::TerminalRange;
+use codepuppy_contracts::terminal::{TerminalColor, TerminalRange, TerminalRun, TerminalView};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::components::close_key;
 use codepuppy_ui::host::{Env, Ime, Key, Mods, PhysicalInput, Runtime, WheelEvent};
@@ -59,12 +59,17 @@ fn area(rt: &Runtime<WindowShell>) -> [f32; 4] {
     element(rt, TERMINAL_SCREEN_KEY).unwrap().rect
 }
 
-/// What is selected in the terminal.
-fn selection(rt: &Runtime<WindowShell>) -> Vec<TerminalRange> {
+/// What the terminal draws.
+fn view(rt: &Runtime<WindowShell>) -> Arc<TerminalView> {
     match node(rt, TERMINAL_SCREEN_KEY) {
-        Some(Node::Terminal { view, .. }) => view.selected.clone(),
+        Some(Node::Terminal { view, .. }) => view,
         shown => panic!("{shown:?}"),
     }
+}
+
+/// What is selected in the terminal.
+fn selection(rt: &Runtime<WindowShell>) -> Vec<TerminalRange> {
+    view(rt).selected.clone()
 }
 
 /// An editor, a pager and a process list run in the window, inside the fence: each draws the whole screen,
@@ -204,6 +209,75 @@ fn long_output_is_kept_up_with_scrolled_copied_and_followed() {
     click(&mut rt, "see https", held);
     until(&mut rt, "the link", |rt| host_of(rt).pending_background_jobs() == 0);
     assert_eq!(rt.take_url_requests(), ["https://example.com/a_b?c=1"]);
+    // Another width cuts all the lines that are kept anew, ten thousand of them, beside the thread of the window.
+    let (had, above) = (size(&rt).0, view(&rt).above);
+    assert_eq!(above, codepuppy_workspace::TERMINAL_LINES);
+    let started = Instant::now();
+    rt.set_viewport((1150.0, 1800.0), 2.0);
+    until(&mut rt, "the new width", |rt| size(rt).0 < had && view(rt).columns == size(rt).0);
+    let taken = started.elapsed();
+    assert!(taken < Duration::from_secs(1), "{above} lines were cut anew in {taken:?}");
+    assert_eq!(view(&rt).above, above);
+    assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
+    world.nothing_left_this_computer();
+}
+
+/// The panel gets narrower and wide again: what a shell wrote is cut anew, also what went out of sight, in colour and in
+/// Chinese, and the prompt is where it was with what was typed there. The address under the pointer has a line under it.
+#[test]
+fn lines_are_cut_anew_when_the_panel_gets_another_width() {
+    let world = World::new("terminal-width");
+    let (host, mut rt) = page(&world);
+    terminal(&mut rt);
+    // Longer than either width, each in its way.
+    let path = format!("/usr/local/{}end", "a-long-folder/".repeat(12));
+    let chinese = "这一行中文比终端还要宽，".repeat(10);
+    let link = format!("https://example.com/{}end", "of/a/page/".repeat(14));
+    let lines = format!("{path}\n{chinese}\n\x1b[32m{}\x1b[0m\nsee {link}\n", "green ".repeat(30));
+    std::fs::write(world.folder.path.join("lines.txt"), lines).unwrap();
+    run(&mut rt, "seq 1 400; cat lines.txt; echo done=$((40+2)).", |text| text.contains("done=42."));
+    type_text(&mut rt, "echo half typed");
+    until(&mut rt, "what was typed", |rt| screen(rt).ends_with("$ echo half typed"));
+    let shown = screen(&rt);
+    let whole = |rt: &Runtime<WindowShell>| {
+        let shown = screen(rt);
+        let has = |line: &str| shown.lines().any(|shown| shown == line);
+        has(&path) && has(&chinese) && has(&format!("see {link}")) && shown.ends_with("$ echo half typed")
+    };
+    assert!(whole(&rt), "a line that goes on is one: {shown}");
+    let (wide, before) = (size(&rt).0, view(&rt));
+    assert!(before.above > 200, "the numbers are out of sight");
+    for viewport in [1150.0, 1280.0] {
+        let had = size(&rt).0;
+        rt.set_viewport((viewport, 1800.0), 2.0);
+        until(&mut rt, "the new width", |rt| size(rt).0 != had && whole(rt));
+        let columns = size(&rt).0;
+        let is_green = |run: &TerminalRun| run.look.foreground == TerminalColor::Indexed(2);
+        let green = view(&rt).lines.iter().filter(|line| line.runs.iter().any(is_green)).count();
+        assert_eq!(green, 180_usize.div_ceil(usize::from(columns)), "{columns} columns");
+        assert_eq!(view(&rt).above > before.above, columns < wide, "narrower rows push more of them out of sight");
+    }
+    assert_eq!((size(&rt).0, screen(&rt), view(&rt).above), (wide, shown, before.above));
+
+    // The address has a line under it in all its rows, while the pointer is on it.
+    let line_under = |rt: &Runtime<WindowShell>| view(rt).link.clone();
+    let row = view(&rt).lines.iter().position(|line| line.text().starts_with("see https")).unwrap();
+    let [left, top, width, height] = area(&rt);
+    let at = |column: f32, row: usize| {
+        (left + width / f32::from(wide) * (column + 0.5), top + height / f32::from(view(&rt).rows) * (row as f32 + 0.5))
+    };
+    let ((on, y), (off, _)) = (at(10.0, row), at(1.0, row));
+    rt.pointer_move(on, y);
+    until(&mut rt, "the line under it", |rt| !line_under(rt).is_empty());
+    let first = TerminalRange { row: row as u16, from: 4, until: wide };
+    let cells: usize = line_under(&rt).iter().map(|range| usize::from(range.until - range.from)).sum();
+    assert_eq!((line_under(&rt)[0], cells), (first, link.len()));
+    rt.pointer_move(off, y);
+    until(&mut rt, "no line under it", |rt| line_under(rt).is_empty());
+    rt.pointer_move(on, y);
+    until(&mut rt, "the line under it again", |rt| !line_under(rt).is_empty());
+    rt.pointer_move(5.0, 5.0);
+    until(&mut rt, "the pointer is gone", |rt| line_under(rt).is_empty());
     assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
     world.nothing_left_this_computer();
 }
@@ -214,6 +288,8 @@ fn a_killed_shell_says_so_and_the_next_one_works() {
     let world = World::new("terminal-killed");
     let (host, mut rt) = page(&world);
     let process = terminal(&mut rt);
+    let long = "of a line that goes on ".repeat(20);
+    run(&mut rt, &format!("echo {long}end=$((40+2))."), |text| text.contains("end=42."));
     type_text(&mut rt, "kill -9 $$");
     key(&mut rt, Key::Enter, Mods::NONE);
     until(&mut rt, "the end", |rt| element(rt, "workspace/terminal-ended").is_some());
@@ -222,6 +298,11 @@ fn a_killed_shell_says_so_and_the_next_one_works() {
     // It hears nothing any more, and nothing is lost by typing.
     type_text(&mut rt, "lost");
     assert!(!screen(&rt).contains("lost"));
+    // What it wrote is cut anew for another width.
+    let had = view(&rt).columns;
+    rt.set_viewport((1150.0, 1800.0), 2.0);
+    until(&mut rt, "the new width", |rt| view(rt).columns < had);
+    assert!(screen(&rt).lines().any(|line| line == format!("{long}end=42.")), "{}", screen(&rt));
 
     assert_ne!(terminal(&mut rt), process);
     assert!(element(&rt, "workspace/terminal-ended").is_none());

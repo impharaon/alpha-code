@@ -55,6 +55,33 @@ fn tabs(name: &str, labels: Vec<(Message, Option<usize>, Vec<Node>)>, chosen: us
     children
 }
 
+/// How `part`, which is a connector or another part without a page of its own, does in a word.
+pub(crate) fn standing(package: &InstalledPackage, part: &PartView) -> (Message, Status) {
+    if part.is_on && package.status.switched_on() {
+        part.connector.map_or(package.status, |connector| connector.status).word()
+    } else {
+        (Message::CustomizationWordOff, Status::Idle)
+    }
+}
+
+/// What gets the connector `part` going, or tests it: the `index`th part of the package, which is the `at`th. One that
+/// is off has its switch.
+pub(crate) fn way_on(package: &InstalledPackage, at: usize, index: usize, part: &PartView) -> Option<Node> {
+    let connector = part.connector.filter(|_| part.is_on && package.status.switched_on())?;
+    let part_at = part_index(at, index);
+    let (name, words, press) = match connector.needs {
+        Some(ConnectorNeed::Key) if package.has_options => {
+            ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
+        }
+        Some(ConnectorNeed::Key | ConnectorNeed::SignIn) => {
+            ("authorize", Message::CustomizationAuthorize, (PART_AUTHORIZE, part_at))
+        }
+        None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
+    };
+    let key = format!("{}:{name}", part_key(&package.item, &part.id));
+    Some(Button::ghost(key, words).sm().busy(package.is_busy).press(press).into())
+}
+
 /// The connectors of a package: how each is reached and is, what gets it going or tests it, and its switch.
 fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> Vec<Node> {
     let say = props.catalog_of();
@@ -65,29 +92,16 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let switch = Switch::bare(format!("{key}:switch"), name, is_on);
         let switch = switch.busy(package.is_busy).press((PART_SWITCH, part_index(at, index)));
         let mut control = nodes![switch];
+        if let Some(way_on) = way_on(package, at, index, part) {
+            control.insert(0, way_on);
+        }
         let mut badge = Vec::new();
         let mut failed_at = None;
-        let mut its = package.status;
-        if let Some(ConnectorView { transport, status, needs, failed_at: reason }) = part.connector {
-            its = status;
-            let part_at = part_index(at, index);
-            let (name, words, press) = match needs {
-                Some(ConnectorNeed::Key) if package.has_options => {
-                    ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
-                }
-                Some(ConnectorNeed::Key | ConnectorNeed::SignIn) => {
-                    ("authorize", Message::CustomizationAuthorize, (PART_AUTHORIZE, part_at))
-                }
-                None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
-            };
-            if is_on {
-                let way_on = Button::ghost(format!("{key}:{name}"), words).sm().busy(package.is_busy);
-                control.insert(0, way_on.press(press).into());
-            }
+        if let Some(ConnectorView { transport, failed_at: reason, .. }) = part.connector {
             badge.push(Badge::new(format!("{key}:transport"), transport.identifier().to_owned()).into());
             failed_at = reason.filter(|_| is_on);
         }
-        let (word, status) = if is_on { its.word() } else { (Message::CustomizationWordOff, Status::Idle) };
+        let (word, status) = standing(package, part);
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
         let logo = Glyph::new(format!("{key}:logo"), card::page_icon(part.kind)).framed(LogoSize::Medium).quiet();
         // What a test failed at is what the user goes by now.
@@ -161,8 +175,8 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     let crumbs = Breadcrumb::new(CRUMBS_KEY).to(props.channel.message(), BACK).here(about.name.clone());
     let (word, status) = package.status.word();
     let version = format!("v{}", about.version);
-    let source = if package.is_from_catalog { Message::NavCustomization } else { Message::CustomizationFromFolder };
-    let mut facts = nodes![meta("source", source)];
+    let origins = sources::origins(props, package).into_iter();
+    let mut facts: Vec<Node> = origins.map(|(part, words)| meta(part, words).into()).collect();
     facts.extend((!about.version.is_empty()).then(|| meta("version", version).into()));
     facts.extend((!about.licence.is_empty()).then(|| meta("licence", about.licence.clone()).into()));
     facts.push(meta("scope", applies(package)).into());
@@ -184,6 +198,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if package.is_withdrawn {
         children.push(InlineNotice::new("customization/detail-gone", Tone::Warning, Message::CustomizationGone).into());
     }
+    children.extend(sources::not_running(props, package));
     if package.status == RuntimeStatus::NotLoaded {
         children.push(prompt::not_loaded());
     }
@@ -203,26 +218,79 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
         children.extend(cloud_task::forms(&props.cloud_tasks));
         return Some(children);
     }
-    let count = |channel| about.parts.iter().filter(|part| part.kind.channel() == channel).count();
-    let mut labels = Vec::new();
-    let connectors = count(CustomizationChannel::Connectors);
-    if connectors > 0 {
-        let mut rows = connector_rows(props, at, package);
-        rows.extend(cloud_task::forms(&props.cloud_tasks));
-        labels.push((Message::CustomizationConnectors, Some(connectors), rows));
-    }
-    for (channel, kind) in
-        [(CustomizationChannel::Skills, PartKind::Skill), (CustomizationChannel::Agents, PartKind::Agent)]
-    {
-        if count(channel) > 0 {
-            let rows = part_rows(props, at, package, kind, channel.message());
-            labels.push((channel.message(), Some(count(channel)), rows));
+    let labels = package_tabs(package).into_iter().map(|tab| match tab {
+        PackageTab::Of(channel, count) => {
+            let label = channel.message();
+            let rows = match channel {
+                CustomizationChannel::Skills => part_rows(props, at, package, PartKind::Skill, label),
+                CustomizationChannel::Agents => part_rows(props, at, package, PartKind::Agent, label),
+                CustomizationChannel::Connectors | CustomizationChannel::Packages => connector_rows(props, at, package)
+                    .into_iter()
+                    .chain(cloud_task::forms(&props.cloud_tasks))
+                    .collect(),
+            };
+            (label, Some(count), rows)
         }
-    }
+        PackageTab::Tools => {
+            let tools = props.tools.as_ref();
+            let shown = tools.map(|tools| tools::panel(props, at, package, tools)).unwrap_or_default();
+            (Message::CustomizationTools, tools.and_then(ToolsView::count), shown)
+        }
+        PackageTab::Calls => {
+            let shown = props.calls.as_ref().map(|calls| calls::panel(&say, calls)).unwrap_or_default();
+            (Message::CustomizationCalls, None, shown)
+        }
+    });
+    let labels: Vec<_> = labels.collect();
     if !labels.is_empty() {
-        children.extend(tabs(&say.filled(Message::CustomizationManageNamed, &about.name), labels, props.tab));
+        let mut places = package_tabs(package).into_iter().enumerate();
+        let chosen = places.find(|(place, tab)| tab.turned_to(*place) == props.tab).map_or(0, |(place, _)| place);
+        children.extend(tabs(&say.filled(Message::CustomizationManageNamed, &about.name), labels, chosen));
     }
     Some(children)
+}
+
+/// A tab of the page of an installed package.
+enum PackageTab {
+    /// What of it this channel lists, and how many that are.
+    Of(CustomizationChannel, usize),
+    /// The tools of its connectors.
+    Tools,
+    /// Their calls.
+    Calls,
+}
+
+impl PackageTab {
+    /// What the page is turned to with it, where it stands at `place`.
+    const fn turned_to(&self, place: usize) -> PageTab {
+        match self {
+            Self::Of(..) => PageTab::At(place),
+            Self::Tools => PageTab::Tools,
+            Self::Calls => PageTab::Calls,
+        }
+    }
+}
+
+/// The tabs of the page of `package` in their order.
+fn package_tabs(package: &InstalledPackage) -> Vec<PackageTab> {
+    let count = |channel| package.about.parts.iter().filter(|part| part.kind.channel() == channel).count();
+    let of = |channel| (count(channel) > 0).then(|| PackageTab::Of(channel, count(channel)));
+    let has_connector = package.has_connector();
+    let tabs = [
+        of(CustomizationChannel::Connectors),
+        has_connector.then_some(PackageTab::Tools),
+        of(CustomizationChannel::Skills),
+        of(CustomizationChannel::Agents),
+        has_connector.then_some(PackageTab::Calls),
+    ];
+    tabs.into_iter().flatten().collect()
+}
+
+/// What the tab at `place` of the page that is shown turns it to.
+pub(crate) fn tab_at(props: &ViewProps, place: usize) -> PageTab {
+    let package = props.package().filter(|_| matches!(props.shown, Shown::Package(_)));
+    let tab = package.and_then(|(_, package)| package_tabs(package).into_iter().nth(place));
+    tab.map_or(PageTab::At(place), |tab| tab.turned_to(place))
 }
 
 /// What the released client calls the built-in tool `name` (`builtinToolTitle`).
@@ -298,6 +366,30 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// How much an agent thinks.
+pub fn effort_words(say: &I18nCatalog, effort: &str) -> ChoiceLabel {
+    let word = match effort {
+        "minimal" => Some(Message::CustomizationEffortMinimal),
+        "low" => Some(Message::CustomizationEffortLow),
+        "medium" => Some(Message::CustomizationEffortMedium),
+        "high" => Some(Message::CustomizationEffortHigh),
+        "xhigh" => Some(Message::CustomizationEffortXhigh),
+        "max" => Some(Message::CustomizationEffortMax),
+        _ => None,
+    };
+    say.filled(Message::CustomizationEffort, word.map_or(effort, |word| say.text(word))).into()
+}
+
+/// Where an agent keeps what it remembers.
+pub fn memory_words(memory: &str) -> Option<ChoiceLabel> {
+    match memory {
+        "user" => Some(Message::CustomizationMemoryUser.into()),
+        "project" => Some(Message::CustomizationMemoryProject.into()),
+        "local" => Some(Message::CustomizationMemoryLocal.into()),
+        _ => None,
+    }
+}
+
 /// How the agent `text` is about runs, one line for each thing it says.
 fn agent_facts(say: &I18nCatalog, text: &PartText) -> Vec<Node> {
     let of = |message, words: &str| say.filled(message, words);
@@ -305,26 +397,11 @@ fn agent_facts(say: &I18nCatalog, text: &PartText) -> Vec<Node> {
         || ChoiceLabel::from(Message::CustomizationModelOfChat),
         |model| of(Message::CustomizationModel, model).into(),
     );
-    let effort = text.effort.as_ref().map(|effort| {
-        let word = match effort.as_str() {
-            "minimal" => Some(Message::CustomizationEffortMinimal),
-            "low" => Some(Message::CustomizationEffortLow),
-            "medium" => Some(Message::CustomizationEffortMedium),
-            "high" => Some(Message::CustomizationEffortHigh),
-            "xhigh" => Some(Message::CustomizationEffortXhigh),
-            "max" => Some(Message::CustomizationEffortMax),
-            _ => None,
-        };
-        ChoiceLabel::from(of(Message::CustomizationEffort, word.map_or(effort.as_str(), |word| say.text(word))))
-    });
-    let memory = text.memory.as_deref().and_then(|memory| match memory {
-        "user" => Some(ChoiceLabel::from(Message::CustomizationMemoryUser)),
-        "project" => Some(Message::CustomizationMemoryProject.into()),
-        "local" => Some(Message::CustomizationMemoryLocal.into()),
-        _ => None,
-    });
+    let effort = text.effort.as_ref().map(|effort| effort_words(say, effort));
+    let memory = text.memory.as_deref().and_then(memory_words);
     let turns = text.turns.map(|turns| of(Message::CustomizationTurns, &turns.to_string()).into());
-    let facts = [("model", Some(model)), ("effort", effort), ("memory", memory), ("turns", turns)];
+    let mode = text.mode.map(ChoiceLabel::from);
+    let facts = [("mode", mode), ("model", Some(model)), ("effort", effort), ("memory", memory), ("turns", turns)];
     facts.into_iter().filter_map(|(part, words)| Some(meta(part, words?).into())).collect()
 }
 
@@ -333,40 +410,90 @@ pub(crate) fn part(props: &ViewProps, part: &str) -> Option<Vec<Node>> {
     let (at, package) = props.package()?;
     let (index, part) = package.about.parts.iter().enumerate().find(|(_, own)| own.id == part)?;
     let say = props.catalog_of();
-    let name = list::said(&say, &part.title);
     let from_package = matches!(props.shown, Shown::Part { from_package: true, .. });
     let crumbs = Breadcrumb::new(CRUMBS_KEY).to(props.channel.message(), BACK);
     let crumbs = if from_package { crumbs.to(package.about.name.clone(), BACK_TO_PACKAGE) } else { crumbs };
-    let is_on = part.is_on && package.status.switched_on();
-    let (word, status) = if is_on {
-        (Message::CustomizationStatusEnabled, Status::Success)
-    } else {
-        (Message::CustomizationStatusDisabled, Status::Idle)
-    };
-    let is_agent = part.kind == PartKind::Agent;
     let its = Button::ghost("customization/detail-package", package.about.name.clone()).xs();
     let of = nodes![meta("of-package", Message::CustomizationOfPackage), its.press((INSTALLED_OPEN, at))];
     let mut facts = nodes![Stack::row("customization/detail-of").children(of)];
-    if is_agent {
+    if part.kind == PartKind::Agent {
         facts.extend(agent_facts(&say, &props.part));
     } else {
         facts.push(meta("called", say.filled(Message::CustomizationCalledBy, &part.name)).into());
     }
     facts.push(meta("scope", applies(package)).into());
+    let head = TextHead {
+        title: part.title.clone(),
+        description: part.description.clone(),
+        kind: part.kind,
+        from: card::source(FROM.to_owned(), say.filled(Message::CustomizationFrom, &package.about.name)),
+        facts,
+        is_on: part.is_on && package.status.switched_on(),
+        is_busy: package.is_busy,
+        switch: (PART_SWITCH, part_index(at, index)).into(),
+        more: MenuItem::new(Message::CustomizationShowPackage).press((INSTALLED_OPEN, at)),
+    };
+    Some(text_page(props, crumbs, head))
+}
+
+/// The page of the agent called `name` the user wrote into the configuration themselves.
+pub(crate) fn written(props: &ViewProps, name: &str) -> Option<Vec<Node>> {
+    let is_shown = |own: &&WrittenView| matches!(&own.entry, Written::Agent(agent) if agent == name);
+    let at = props.written.iter().position(|own| is_shown(&own))?;
+    let own = &props.written[at];
+    let mut facts = agent_facts(&props.catalog_of(), &props.part);
+    facts.push(meta("scope", Message::CustomizationForAll).into());
+    let head = TextHead {
+        title: name.to_owned().into(),
+        description: written::description(own),
+        kind: PartKind::Agent,
+        from: card::source(FROM.to_owned(), Message::CustomizationSelfMade),
+        facts,
+        is_on: own.status.switched_on(),
+        is_busy: false,
+        switch: (WRITTEN_SWITCH, at).into(),
+        more: MenuItem::new(Message::CustomizationRemove).danger().press((WRITTEN_REMOVE, at)),
+    };
+    Some(text_page(props, Breadcrumb::new(CRUMBS_KEY).to(props.channel.message(), BACK), head))
+}
+
+/// The word that says where a skill or an agent is from, on its page.
+const FROM: &str = "customization/detail-from";
+
+/// What the page of a skill or an agent has over its text.
+struct TextHead {
+    title: ChoiceLabel,
+    description: ChoiceLabel,
+    kind: PartKind,
+    from: Node,
+    facts: Vec<Node>,
+    is_on: bool,
+    is_busy: bool,
+    switch: UiIntent,
+    /// What stands behind 「⋯」.
+    more: MenuItem,
+}
+
+/// The page of a skill or an agent, at the end of `crumbs`.
+fn text_page(props: &ViewProps, crumbs: Breadcrumb, head: TextHead) -> Vec<Node> {
+    let say = props.catalog_of();
+    let name = list::said(&say, &head.title);
+    let is_agent = head.kind == PartKind::Agent;
+    let (word, status) = if head.is_on {
+        (Message::CustomizationStatusEnabled, Status::Success)
+    } else {
+        (Message::CustomizationStatusDisabled, Status::Idle)
+    };
     let switch = say.filled(Message::CustomizationEnableNamed, &name);
-    let switch = Switch::bare("customization/detail-switch", switch, is_on).busy(package.is_busy);
+    let switch = Switch::bare("customization/detail-switch", switch, head.is_on).busy(head.is_busy);
     let more = say.filled(Message::CustomizationManageNamed, &name);
-    let more = Menu::new(IconButton::new("customization/detail:menu", IconName::More, more).sm());
-    let more = more.item(MenuItem::new(Message::CustomizationShowPackage).press((INSTALLED_OPEN, at)));
-    let from = say.filled(Message::CustomizationFrom, &package.about.name);
-    let head = EntityDetailHeader::new(KEY, part.title.clone())
-        .lead(nodes![Glyph::new(format!("{KEY}:logo"), card::page_icon(part.kind)).framed(LogoSize::Large).quiet()])
-        .badge(nodes![
-            card::source(String::from("customization/detail-from"), from),
-            StatusMark::new("customization/detail-status", status).label(word).pill(),
-        ])
-        .meta(summary(&part.description, facts))
-        .actions(nodes![switch.press((PART_SWITCH, part_index(at, index))), more]);
+    let more = Menu::new(IconButton::new("customization/detail:menu", IconName::More, more).sm()).item(head.more);
+    let title = head.title;
+    let head = EntityDetailHeader::new(KEY, title.clone())
+        .lead(nodes![Glyph::new(format!("{KEY}:logo"), card::page_icon(head.kind)).framed(LogoSize::Large).quiet()])
+        .badge(nodes![head.from, StatusMark::new("customization/detail-status", status).label(word).pill()])
+        .meta(summary(&head.description, head.facts))
+        .actions(nodes![switch.press(head.switch), more]);
     let PartText { instruction, files, rules, skills, .. } = &props.part;
     let nothing = if is_agent { Message::CustomizationNoRole } else { Message::CustomizationNoInstructions };
     let text = if instruction.trim().is_empty() {
@@ -400,9 +527,10 @@ pub(crate) fn part(props: &ViewProps, part: &str) -> Option<Vec<Node>> {
         let rows = CatalogCard::new("customization/part-skills", label, rows.collect()).one_column();
         labels.push((label, Some(skills.len()), nodes![rows]));
     }
-    let mut children = nodes![crumbs.here(part.title.clone()), head];
-    children.extend(tabs(&name, labels, props.tab));
-    Some(children)
+    let mut children = nodes![crumbs.here(title), head];
+    let place = if let PageTab::At(place) = props.tab { place } else { 0 };
+    children.extend(tabs(&name, labels, place));
+    children
 }
 
 /// The page of a package of the catalog, or of its cloud task `task`.

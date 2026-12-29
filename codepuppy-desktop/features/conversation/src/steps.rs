@@ -122,6 +122,12 @@ fn known(card: &ToolCardView) -> Option<(StepIcon, Message)> {
 
 /// The sign of `card` and the words before what it is about: what a tool of ours does, whose any other is.
 fn lead(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
+    let (icon, words) = names(card);
+    (icon, card.progress.as_ref().map(|progress| progress.does.into()).or(words))
+}
+
+/// [`lead`] of a call that does not tell how far it is.
+fn names(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
     if let Some((icon, does)) = known(card) {
         return (icon, Some(does.into()));
     }
@@ -140,6 +146,9 @@ fn lead(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
 /// What the call is about, short enough for its line, and whether that is code. A command is told by what the
 /// model says of it: the command itself stands behind the line.
 fn object(card: &ToolCardView) -> (&str, bool) {
+    if let Some(progress) = &card.progress {
+        return (&progress.amount, false);
+    }
     let Some((_, does)) = known(card) else { return (&card.name, false) };
     if let (Message::StepCommand, Some(purpose)) = (does, &card.purpose) {
         return (purpose, false);
@@ -248,7 +257,7 @@ fn work_model_words(work: &SubagentModelView, catalog: &I18nCatalog) -> String {
 /// What `card`, which `does` what there are words for, was about and what it gave.
 fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
     let about = card.summary.clone().filter(|about| !about.is_empty());
-    match (&card.result, does) {
+    match (card.result.as_deref(), does) {
         (Some(StepResult::Wrote { text, .. }), _) => {
             Some(StepDetail::Command { line: about.unwrap_or_default(), wrote: text.clone() })
         }
@@ -277,8 +286,7 @@ pub(crate) fn opens(card: &ToolCardView) -> Option<(Message, FeatureAction)> {
     match does {
         Message::StepTask => Some((Message::StepOpenChat, FeatureAction::OpenChat(*card.chat.clone()?))),
         Message::StepEdit | Message::StepWrite if is_over => {
-            let file = card.summary.as_deref().filter(|path| !path.is_empty())?;
-            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(file))))
+            Some((Message::StepOpenFile, FeatureAction::OpenLink(link_to(card.file.as_deref()?))))
         }
         _ => None,
     }
@@ -352,6 +360,7 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
                 TaskStateView::Reconnecting => Message::ConnectorTaskReconnecting,
                 TaskStateView::NeedsSignIn => Message::ConnectorTaskNeedsSignIn,
                 TaskStateView::Cancelling => Message::ConnectorTaskCancelling,
+                TaskStateView::NotCancelled => Message::ConnectorTaskNotCancelled,
                 TaskStateView::Done => Message::ConnectorTaskDone,
                 TaskStateView::Failed => Message::ConnectorTaskFailed,
                 TaskStateView::Cancelled => Message::ConnectorTaskCancelled,
@@ -369,9 +378,8 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
         _ => line("words", &words).into(),
     };
     let cancel = (!is_over).then(|| {
-        let is_cancelled = task.state == TaskStateView::Cancelling;
-        let words = if is_cancelled { Message::ConnectorTaskCancelling } else { Message::ConnectorTaskCancel };
-        Button::new(format!("{key}:cancel"), words).xs().enabled(!is_cancelled).press(cancel).into()
+        let words = if task.is_ending { Message::ConnectorTaskCancelling } else { Message::ConnectorTaskCancel };
+        Button::new(format!("{key}:cancel"), words).xs().enabled(!task.is_ending).press(cancel).into()
     });
     let head = Stack::row(format!("{key}:head"))
         .gap(8)
@@ -440,12 +448,12 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
     };
     let looks_for = known(card).is_some_and(|(_, does)| matches!(does, Message::StepGlob | Message::StepGrep));
     let is_nothing = looks_for
-        && match &card.result {
+        && match card.result.as_deref() {
             Some(StepResult::Files(files)) => files.all.is_empty(),
             Some(StepResult::Lines(lines)) => lines.all.is_empty(),
             _ => false,
         };
-    let (words, changed, gave) = match &card.result {
+    let (words, changed, gave) = match card.result.as_deref() {
         _ if is_nothing => (words, None, Some(Message::StepNotFound.into())),
         Some(StepResult::Written { text, lines, .. }) if !text.is_cut => {
             (words, u32::try_from(*lines).ok().map(|lines| (lines, 0)), None)
@@ -538,7 +546,12 @@ fn doing(steps: &[Step<'_>], catalog: &I18nCatalog) -> StepsNow {
     let (words, about) = match (running.last(), steps.last()) {
         (Some(last), _) => {
             let count = running.iter().filter(|card| is_alike(card, last)).count();
-            (uses(last, count, catalog), None)
+            match &last.progress {
+                Some(progress) if count == 1 => {
+                    (progress.does.into(), Some(progress.amount.clone()).filter(|amount| !amount.is_empty()))
+                }
+                _ => (uses(last, count, catalog), None),
+            }
         }
         (None, Some(Step::Thought { texts, is_over: false, .. })) => {
             (Message::StepNowThinking.into(), texts.last().and_then(|thought| heading(thought, false)))

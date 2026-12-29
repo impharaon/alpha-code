@@ -13,12 +13,13 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
-        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one"
+        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_configuration_without_effect_is_named_on_home_and_opened"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。首页没有工作区标签。"
+      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。全局配置没有生效，或者有一部分被忽略时，首页写出原因。首页没有工作区标签。"
     },
     {
       "id": "route.directory",
@@ -133,23 +134,23 @@
     },
     {
       "id": "overlay.onboarding",
-      "nativeOwnerCrate": "codepuppy-platform",
+      "nativeOwnerCrate": "feature-account",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
-        "codepuppy-desktop/features/workspace/src/lib.rs",
-        "codepuppy-desktop/crates/codepuppy-platform/src/data_root.rs"
+        "codepuppy-desktop/features/account/src/guide.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/welcome.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/welcome.rs"
       ],
-      "requiredSymbols": ["restore_last_folder", "WorkspaceChoose", "launch_config", "prepare_channel_root"],
+      "requiredSymbols": ["GuideAction", "Welcome", "leave_guide"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one",
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs::a_window_without_a_folder_stays_without_one_until_a_real_folder_is_opened",
-        "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::every_channel_starts_on_a_clean_owner_only_root_of_its_own"
+        "codepuppy-desktop/tests/scenarios/shell.rs::somebody_new_is_led_to_the_models_until_they_go_on",
+        "codepuppy-desktop/tests/scenarios/shell.rs::whoever_skips_the_guide_is_at_home",
+        "codepuppy-desktop/features/account/src/tests.rs::the_guide_says_how_far_it_is_and_its_button_does_what_comes_next",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/welcome.rs::who_was_here_or_may_have_been_is_not_somebody_new"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::every_channel_starts_on_a_clean_owner_only_root_of_its_own",
+      "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::somebody_new_is_led_to_the_models_until_they_go_on",
       "evidenceLevel": "④",
-      "status": "justified-not-applicable",
-      "justification": "U-15 不迁移旧版数据，每个渠道从干净的数据根开始，所以没有旧数据要引导。原生的首次启动由各页的空状态承担：没有文件夹就不开对话，页面给出打开文件夹的入口。数据里保留的 `onboarding_completed` 字段没有页面读取。"
+      "status": "partial-with-gap",
+      "gap": "第一次打开时有三步引导：登录、选择模型、打开第一个项目，写出走到哪一步；可以跳过，跳过或继续以后不再出现。还不知道有没有登录，或者状态文件读不出来时不出现。候选包上还没有走过，只走过测试引擎（④）。"
     },
     {
       "id": "overlay.extensions",
@@ -175,19 +176,22 @@
         "codepuppy-desktop/features/automation/src/lib.rs",
         "codepuppy-desktop/features/automation/src/side.rs",
         "codepuppy-desktop/features/automation/src/new.rs",
+        "codepuppy-desktop/features/automation/src/run.rs",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation/run_sheet.rs",
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar/automations.rs"
       ],
-      "requiredSymbols": ["AutomationAction", "automation_props", "SideView", "PAUSE_KEY", "CREATE"],
+      "requiredSymbols": ["AutomationAction", "automation_props", "SideView", "PAUSE_KEY", "CREATE", "RunSheetView"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
         "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_automations_with_what_is_next_for_each",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_run_is_looked_at_by_itself_with_its_answer_and_the_files_it_wrote",
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。任务结束的系统通知和声音按设置页里的开关发出。候选包上只走过让模型填好任务再新建，改、停、删和全部暂停没有走过。"
+      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。每次运行能单独打开，看到回答、写过的文件和参考号，结局不明时能重新查看；没有「在访达中显示」，因为原生端的运行没有自己的文件夹。任务结束的系统通知和声音按设置页里的开关发出。候选包上只走过让模型填好任务再新建，改、停、删和全部暂停没有走过。"
     },
     {
       "id": "inline.composer",
@@ -222,12 +226,19 @@
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::files_come_from_the_dialog_and_from_the_clipboard",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::the_keys_of_the_composer_do_what_they_did",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_waits_for_the_answer_or_steers_it",
-        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_chat_is_measured_summed_up_and_written_into_a_file"
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_chat_is_measured_summed_up_and_written_into_a_file",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_picture_that_goes_along_is_seen_small_and_large",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_picture_that_moves_and_a_photo_taken_on_its_side_are_there_to_see",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_drawing_is_seen_and_goes_along_as_text",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_document_nobody_read_says_so_and_is_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_waiting_message_is_written_on_in_the_composer_and_sent_as_it_is_then",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_that_waits_is_written_on_and_told_as_it_is_then",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_message_that_waits_for_an_engine_that_does_not_get_ready_goes_out_with_the_next"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用，模型和文件夹就在输入框里选。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
+      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用，模型和文件夹就在输入框里选。附上的图片能看到缩略图和大图，发出后每个附件写明有没有读成，没读成可以重新读取；SVG 按图显示，发给模型的是它的文字。排队的消息可以立即发送、退回输入框接着改，或者移除。引擎迟迟不来时写出已等多久，并能当场重启引擎。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
     },
     {
       "id": "overlay.model-picker",
@@ -242,12 +253,14 @@
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice",
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::two_windows_pick_their_own_model_and_each_sends_on_the_one_it_shows",
         "codepuppy-desktop/features/models/src/picker/tests.rs::search_matches_name_reference_and_group_name_in_either_language",
-        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_composer_offers_the_models_and_the_providers_that_need_a_key"
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_composer_offers_the_models_and_the_providers_that_need_a_key",
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_list_of_the_composer_says_what_pays_and_leads_to_where_one_pays",
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_list_of_the_composer_says_what_it_lacks_and_how_old_it_is"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "选择器在对话的输入框里和模型页都能打开，模型页只有命令能到。候选包上只走过模型页的，输入框里的只走过测试引擎（④）。列表里还没有价格倍数，内置供应商只有代号。"
+      "gap": "选择器在对话的输入框里和模型页都能打开，模型页只有命令能到。候选包上只走过模型页的，输入框里的只走过测试引擎（④）。列表写出每个模型的价格倍数和供应商名称，顶部写出用什么付费、缺了哪份清单。"
     },
     {
       "id": "inline.timeline",
@@ -257,6 +270,8 @@
         "codepuppy-desktop/features/conversation/src/turns.rs",
         "codepuppy-desktop/features/conversation/src/steps.rs",
         "codepuppy-desktop/features/conversation/src/files.rs",
+        "codepuppy-desktop/features/conversation/src/pictures.rs",
+        "codepuppy-desktop/features/conversation/src/given.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/turn_files.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/timeline.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/called.rs"
@@ -268,8 +283,10 @@
         "TurnSteps",
         "TurnFiles",
         "ProducedFile",
+        "GivenFileView",
         "finds_what_was_called",
-        "markdown_link"
+        "markdown_link",
+        "StepProgress"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
@@ -290,17 +307,20 @@
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_that_is_over_lists_the_files_it_changed_and_opens_them",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_in_a_folder_without_version_control_lists_the_documents_it_made",
         "codepuppy-desktop/tests/scenarios/conversation_steps.rs::a_question_the_user_answered_can_be_read_again_in_its_step",
+        "codepuppy-desktop/tests/scenarios/conversation_steps.rs::what_the_assistant_hands_over_is_seen_under_its_answer_and_opens_beside_it",
+        "codepuppy-desktop/features/conversation/src/tests.rs::the_files_the_assistant_hands_over_stand_under_the_answer_and_open_beside_the_chat",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_step_that_changed_files_opens_to_what_it_changed",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_search_opens_to_what_it_found_and_a_page_opens_from_there",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_turn_that_failed_says_what_is_wrong_and_offers_what_helps",
         "codepuppy-desktop/features/conversation/src/tests.rs::the_tasks_of_the_assistant_stand_over_the_composer",
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::the_step_of_a_video_says_what_it_is_at",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying_again",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::an_edited_message_takes_the_place_of_what_followed"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、流程图、图表和提示框都画出来：流程图和图表能放大、复制、在预览里单独打开，图表和数据表能存成文件；写错的留着原文并说明错在哪。网页图片直接显示，能复制和另存。预览里开着录音时，按一下回答里的时间点就从那里放。还没有的：助手交回的图片在回答里只有名字，没有缩略图，也点不开，云端产物没有自己的一行；AVIF、SVG 图片只显示说明文字，GIF 只显示第一张、不会动；Windows 上公式和流程图显示原文。用斜杠命令、技能和连接器提示词发出的消息写明叫了什么、说了什么，点开才看展开后的提示词；每个对话记最近 16 条，更早的、在别的电脑上发的和分叉出来的按原文显示，交给子任务做的命令没有自己的消息。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项；编辑一条命令时，放回输入框的是当初写的命令，不是展开后的提示词。",
-      "absentInNative": ["TimelineMediaRow"]
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、流程图、图表和提示框都画出来：流程图和图表能放大、复制、在预览里单独打开，图表和数据表能存成文件；写错的留着原文并说明错在哪。网页图片直接显示，能复制和另存。云端生成的图片显示在对话里，能放大、另存和打开，没存下来的能重新获取，后来才存下来的重启后仍在。视频工具运行时写出上传了多少，之后写出正在理解。预览里开着录音时，按一下回答里的时间点就从那里放。助手读到或连接器给的图片和 PDF、云端任务做出的文件在回答下各有一行，图片带缩略图，点开就在右栏；云端产物存进文件夹之前只写名字。还没有的：AVIF、SVG 图片只显示说明文字，GIF 只显示第一张、不会动；Windows 上公式和流程图显示原文。用斜杠命令、技能和连接器提示词发出的消息写明叫了什么、说了什么，点开才看展开后的提示词；每个对话记最近 16 条，更早的、在别的电脑上发的和分叉出来的按原文显示，交给子任务做的命令没有自己的消息。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；助手反复查询同一个云端任务时，它的文件只列一次；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项；编辑一条命令时，放回输入框的是当初写的命令，不是展开后的提示词。"
     },
     {
       "id": "overlay.settings",
@@ -319,12 +339,13 @@
         "codepuppy-desktop/tests/scenarios/own_updates.rs::the_page_of_the_runtimes_has_the_version_and_the_same_check",
         "codepuppy-desktop/features/settings/src/full/tests.rs::every_section_validates_resolves_and_renders_accessibly",
         "codepuppy-desktop/features/settings/src/full/tests.rs::every_part_of_the_computer_says_how_it_stands_and_what_can_be_done",
-        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_sound_is_tried_before_it_is_kept"
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_sound_is_tried_before_it_is_kept",
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::what_no_extension_needs_is_freed_where_the_page_says_how_much_is_kept"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，也有文档转换组件、本地语音识别模型和命令行工具三行，能下载、停止和重试。通知开关、「显示自定义助手」和「更新后显示版本说明」都起作用，提示音能试听。没有存储占用。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，也有文档转换组件、本地语音识别模型和命令行工具三行，能下载、停止和重试。通知开关、「显示自定义助手」和「更新后显示版本说明」都起作用，提示音能试听。「存储与记忆」写出本机存了多少，并能回收没有扩展再用的内容。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",
@@ -579,32 +600,33 @@
         "run-artifact-verify",
         "run-artifacts-usage",
         "run-artifact-save-copy",
-        "run-artifact-quick-look",
-        "activity-snapshot",
-        "activity-update",
-        "activity-cancel",
-        "cloud-git-diff"
+        "run-artifact-quick-look"
       ],
       "nativeOwnerCrate": "codepuppy-cloud",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-cloud/src/jobs.rs",
         "codepuppy-desktop/crates/codepuppy-cloud/src/tools.rs",
-        "codepuppy-desktop/apps/desktop/src/application/cloud.rs"
+        "codepuppy-desktop/apps/desktop/src/application/cloud.rs",
+        "codepuppy-desktop/apps/desktop/src/application/cloud/tasks.rs",
+        "codepuppy-desktop/apps/desktop/src/application/activity.rs"
       ],
-      "requiredSymbols": ["CloudToolCall", "DispatchOutcome", "draft_passes", "follow_runs", "answer_upload"],
+      "requiredSymbols": ["CloudToolCall", "DispatchOutcome", "draft_passes", "follow_runs", "answer_upload", "follow_activity"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::a_generated_image_is_charged_once_and_saved_where_the_model_asked",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::the_first_task_the_user_sends_to_the_cloud_is_their_consent_for_its_project",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_cloud_job_of_the_run_shows_its_progress_and_its_end_and_the_report_reopens_without_a_rerun",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_review_sends_the_changes_of_the_chosen_project_and_says_which",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::a_review_sends_the_files_the_user_chose_and_asks_about_what_may_have_to_be_protected",
+        "codepuppy-desktop/tests/scenarios/cloud_tasks.rs::the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_ambiguous_billable_cloud_dispatch_is_reconciled_by_request_id_after_a_restart_without_a_second_send"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "云端任务由模型的工具调用发起，也能在扩展包的页面上填表派发。状态靠轮询。任务完成后，产物自动存进用户选的文件夹，在表单下面逐个打开，没取成的能重试；不能另存一份、不能快速查看，也看不到取回的进度。没有云端代码审查，也没有合并各类任务的活动列表。云端由测试服务应答，没有产生过真实付费任务。从窗口看过填表派发的任务和自动运行派发的任务（④）。项目同意、生成图片和应答丢失后的核对只在宿主替身上验过（③）。",
-      "absentInNative": ["quick_look", "cloud_git_diff"]
+      "gap": "云端任务由模型的工具调用发起，也能在扩展包的页面上填表派发。状态靠轮询。任务完成后，产物自动存进用户选的文件夹，在表单下面逐个打开，没取成的能重试；不能另存一份（对话里的图片能），不能快速查看，也看不到取回的进度。项目改了的代码能发起审查，也能自己选文件发去审查：发现要保护的信息先问用户，同意后凭网站的一次性许可发出。顶栏列出正在进行的云端任务和组件下载，点开能回到对话或取消。任务做完后，原来的对话自己接着做；自动运行派出的，那次运行接着做完才算结束。云端由测试服务应答，没有产生过真实付费任务。从窗口看过填表派发的任务和自动运行派发的任务（④）。项目同意、生成图片和应答丢失后的核对只在宿主替身上验过（③）。",
+      "absentInNative": ["quick_look"]
     },
     {
       "id": "ipc.wallet",
@@ -1089,7 +1111,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/tool_rules.rs::a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。已允许的网站列在「工具与网络」页，收回后它的连接立即断开。自动和不受限两档不询问，去过哪里列在同一页。始终允许一个网站，同一主域名下的主机名都不再问，主域名按公共后缀表判断，和发布版一样；托管平台上各用户的网站各算一个。在候选包的引擎上走过，不在候选验收里。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理）不支持：连接失败并说明原因，不会绕过它直连。",
+      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。已允许的网站列在「工具与网络」页，收回后它的连接立即断开。自动和不受限两档不询问，去过哪里列在同一页。始终允许一个网站，同一主域名下的主机名都不再问，主域名按公共后缀表判断，和发布版一样；托管平台上各用户的网站各算一个。在候选包的引擎上走过，不在候选验收里。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理），macOS 上照常走它，证书按这台电脑信任的来判断；证书不受信任就连接失败并说明原因，不会绕过它直连。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {
@@ -1310,6 +1332,7 @@
       "verificationTests": [
         "codepuppy-desktop/tests/integration/native_terminal.rs::full_screen_programs_run_in_the_window_and_leave_the_shell_as_it_was",
         "codepuppy-desktop/tests/integration/native_terminal.rs::long_output_is_kept_up_with_scrolled_copied_and_followed",
+        "codepuppy-desktop/tests/integration/native_terminal.rs::lines_are_cut_anew_when_the_panel_gets_another_width",
         "codepuppy-desktop/tests/integration/native_terminal.rs::a_killed_shell_says_so_and_the_next_one_works",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
         "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_a_clear",
@@ -1319,7 +1342,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/native_terminal.rs::full_screen_programs_run_in_the_window_and_leave_the_shell_as_it_was",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "终端是真实 shell，有完整的屏幕：`vim`、`less` 能用，尺寸跟着面板走，能选中、复制、粘贴、滚动和打开链接。围栏里启动不了 `top` 这类以别的用户身份运行的程序，这是 macOS 的规定，已发布的客户端也一样。面板变窄时已有的行不重新折行，悬停链接不显示下划线。macOS 以外的终端没有围栏，沿用用户自己的代理。窗口用例把用户的 shell 换成 `/bin/sh`。经过策略代理只在没有窗口的用例里验过（③）。"
+      "gap": "终端是真实 shell，有完整的屏幕：`vim`、`less` 能用，尺寸跟着面板走，能选中、复制、粘贴、滚动和打开链接。面板变宽变窄时，折开的行都重新折，已经滚出屏幕的也一样；鼠标停在能打开的网址上时，网址下面有一道线。围栏里启动不了 `top` 这类以别的用户身份运行的程序，这是 macOS 的规定，已发布的客户端也一样。程序给一段文字另外附上的网址（OSC 8）还打不开，已发布的客户端可以。macOS 以外的终端没有围栏，沿用用户自己的代理。窗口用例把用户的 shell 换成 `/bin/sh`。经过策略代理只在没有窗口的用例里验过（③）。"
     },
     {
       "id": "ipc.memory",
@@ -1706,21 +1729,25 @@
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs",
+        "codepuppy-desktop/features/customization/src/import.rs",
         "codepuppy-desktop/apps/desktop/src/application/local_import.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
-      "requiredSymbols": ["read_import", "import_file", "LocalFile"],
+      "requiredSymbols": ["read_import", "import_file", "import_chosen", "convert_with_fields", "FieldLine", "LocalFile"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model",
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_file_chosen_in_the_window_of_the_system_is_imported_once_the_user_read_what_it_becomes",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs::each_field_is_what_the_package_has_of_it_or_is_left_behind"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能按路径导入一个连接器配置、技能文件夹或代理文件，也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。不能搜索来源，也不能从 Git、npm 或市场安装。候选包上只走过连接器配置。",
+      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装。不能搜索来源，也不能直接填 npm 包名。候选包上只走过连接器配置。",
       "absentInNative": ["sources_search", "preflight_package_source"]
     },
     {

@@ -1,4 +1,5 @@
-//! Tasks the user starts in the cloud from the page of an ability (`ipc.cloud`): the Production composition behind
+//! Tasks the user starts in the cloud from the page of an ability (`ipc.cloud`), and pictures the assistant has it make
+//! in a chat: the Production composition behind
 //! a real headless window, against a platform of the test that takes a task once for each key, as alpha-platform
 //! does. What counts is what the platform was asked, what the page says and what lies in the chosen folder.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -19,13 +20,22 @@ mod wave2;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_engine::sidecar_wire::{
+    CloudCallCertainty, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudToolFailure,
+    JsonDocument,
+};
+use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
-use codepuppy_ui::Message;
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_session::tool_display::{OwnTools, TrustedBindingSet};
 use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Message};
 use serde_json::{Value, json};
 
 use entrypoints::*;
@@ -35,19 +45,27 @@ use support::*;
 const WINDOW: (f32, f32) = (1280.0, 2600.0);
 /// What stands before the name of a cloud task in the key of its card.
 const ABILITY: &str = "customization/offer/package:cloud-tasks/";
-/// The forms of `package:cloud-tasks`, in the order of the page: a question, then code and the type of a document.
+/// The forms of `package:cloud-tasks`, in the order of the page: the review, which has no fields, then a question, then
+/// code and the type of a document.
+const REVIEW: &str = "cloud-task/start#0";
+const PICK: &str = "cloud-task/files#0";
+const AGREE: &str = "cloud-task/files-agree#0";
 const QUESTION: &str = "cloud-task/field-00";
 const CODE: &str = "cloud-task/field-01";
-const START: &str = "cloud-task/start#0";
-const START_DOCS: &str = "cloud-task/start#1";
-const CANCEL: &str = "cloud-task/cancel#0";
+const START: &str = "cloud-task/start#1";
+const START_DOCS: &str = "cloud-task/start#2";
+const CANCEL: &str = "cloud-task/cancel#1";
+const AGAIN: &str = "cloud-task/1:failure-way";
+const DISMISS: &str = "cloud-task/dismiss#1";
+const ACTIVITY: &str = "app/activity";
 const DISPATCH: &str = "POST /v1/cloud/jobs";
+const PERMIT: &str = "POST /auth/upload-consent";
 const ADMISSION: &str = "GET /v1/cloud/account-status";
 const REPORT: &[u8] = "# 结论\n三件事".as_bytes();
 
-/// Notes which file is opened.
+/// Notes which file is opened, and of which one a copy is made.
 #[derive(Default)]
-struct Opened(Mutex<Vec<PathBuf>>);
+struct Opened(Mutex<Vec<PathBuf>>, Mutex<Vec<PathBuf>>);
 
 impl SystemFilesPort for Opened {
     fn editors(&self) -> Vec<InstalledEditor> {
@@ -71,8 +89,10 @@ impl SystemFilesPort for Opened {
         Err(SystemFailure::Unsupported)
     }
 
-    fn save_copy(&self, _: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
-        Err(SystemFailure::Unsupported)
+    fn save_copy(&self, handed: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
+        let Handed::OfWorkspace { workspace, file } = handed else { return Err(SystemFailure::Unsupported) };
+        self.1.lock().unwrap().push(workspace.join(file));
+        Ok(())
     }
 }
 
@@ -189,8 +209,8 @@ fn a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder()
     assert!(reads(&rt, &run.display().to_string()) && reads(&rt, "Three things."), "{:?}", drawn(&rt));
     let answer = std::fs::read_to_string(run.join("artifacts/answer.md")).unwrap();
     assert!(answer.starts_with("Three things.") && answer.contains("https://example.com/news"), "{answer}");
-    press(&mut rt, "cloud-task/file#0");
-    press(&mut rt, "cloud-task/file#1");
+    press(&mut rt, "cloud-task/file#1000");
+    press(&mut rt, "cloud-task/file#1001");
     settled(&mut rt);
     let opened = applications.0.lock().unwrap().clone();
     assert_eq!(opened, ["artifacts/answer.md", "artifacts/report.md"].map(|file| run.join(file)));
@@ -200,6 +220,150 @@ fn a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder()
     assert_eq!(dispatched(&world).len(), 2);
     assert_eq!(value(&rt, CODE), "fn main() {}");
     world.nothing_left_this_computer();
+}
+
+/// The changes of a project go out as git has them, what is not committed first and else the last commit, and the page
+/// says which. What there is no change to send of is said, and nothing is sent. A review nobody heard of is the same
+/// one when the same changes are chosen again.
+#[test]
+fn a_review_sends_the_changes_of_the_chosen_project_and_says_which() {
+    let world = World::new("cloud-review");
+    let (_host, mut rt) = opened_on(&world);
+    let home = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = home.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let choose = |rt: &mut Runtime<WindowShell>, folder: Option<&Path>| {
+        press(rt, REVIEW);
+        refresh(rt);
+        let (_, options) = rt.file_dialog().unwrap_or_else(|| panic!("no project is asked for: {:?}", page(rt)));
+        assert_eq!(options.title, said(rt, Message::CloudReviewProject));
+        rt.resolve_file_dialog(folder.map(Path::to_owned)).unwrap();
+        settled(rt);
+    };
+    let git = |args: &[&str]| {
+        let run = std::process::Command::new("/usr/bin/git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"])
+            .args(args)
+            .current_dir(&project)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{args:?}: {run:?}");
+    };
+    assert!(tells(&rt, Message::CloudReviewStart), "{:?}", page(&rt));
+    choose(&mut rt, None);
+    choose(&mut rt, Some(&project));
+    assert!(tells(&rt, Message::CloudReviewUnread), "a folder without git: {:?}", page(&rt));
+    git(&["init", "-q"]);
+    std::fs::write(project.join("main.rs"), "fn one() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    choose(&mut rt, Some(&project));
+    assert!(tells(&rt, Message::CloudReviewNothing), "{:?}", page(&rt));
+    assert_eq!(world.platform.count(DISPATCH), 0);
+
+    let scope = |rt: &Runtime<WindowShell>, of: Message| {
+        let catalog = I18nCatalog::new(host_of(rt).window(id_of(rt)).unwrap().locale);
+        reads(rt, &catalog.filled(Message::CloudReviewScope, catalog.text(of)))
+    };
+    std::fs::write(project.join("main.rs"), "fn two() {}\n").unwrap();
+    std::fs::write(project.join("notes.txt"), "mine alone\n").unwrap();
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost, Fate::Lost, Fate::Lost].into());
+    choose(&mut rt, Some(&project));
+    assert!(tells(&rt, Message::CloudTaskUnknownSend), "{:?}", page(&rt));
+    choose(&mut rt, Some(&project));
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), world.platform.count(DISPATCH)), (1, 4), "the same changes are one review");
+    let diff = sent[0]["input"]["diff"].as_str().unwrap();
+    assert!(diff.contains("-fn one() {}\n+fn two() {}\n") && !diff.contains("mine alone"), "{diff}");
+    assert_eq!(sent[0]["kind"], json!("code-review"));
+    assert!(scope(&rt, Message::CloudReviewUncommitted), "{:?}", page(&rt));
+    done(&world, "job_acct_a_1", vec![("art_report", "review.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+    assert!(tells(&rt, Message::CloudTaskDone), "{:?}", page(&rt));
+    let kept = project.join(".codepuppy/runs/job_acct_a_1/artifacts/review.md");
+    assert_eq!(std::fs::read(kept).unwrap(), REPORT);
+
+    git(&["commit", "-qam", "second"]);
+    choose(&mut rt, Some(&project));
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), sent[1]["input"]["diff"].as_str().unwrap().contains("+fn two() {}")), (2, true));
+    assert!(scope(&rt, Message::CloudReviewLastCommit), "{:?}", page(&rt));
+}
+
+/// Files of a project go to a review as they are, and what it says comes to that project. What may have to be protected in
+/// them the user reads before, and it leaves once they agreed, with a permit for exactly that list each time. Nothing
+/// leaves of files from elsewhere, without an answer, and without a permit.
+#[test]
+fn a_review_sends_the_files_the_user_chose_and_asks_about_what_may_have_to_be_protected() {
+    let world = World::new("cloud-files");
+    let (_host, mut rt) = opened_on(&world);
+    let home = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = home.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(project.join("src/.env"), "MAIL=me@example.com\n").unwrap();
+    std::fs::write(home.join("elsewhere.txt"), "mine alone\n").unwrap();
+    let asked_for = |rt: &Runtime<WindowShell>, title: Message| {
+        let (_, options) = rt.file_dialog().unwrap_or_else(|| panic!("no dialog: {:?}", page(rt)));
+        assert_eq!(options.title, said(rt, title));
+        options.directory.clone()
+    };
+    let choose = |rt: &mut Runtime<WindowShell>, files: Option<&[&str]>| {
+        press(rt, PICK);
+        refresh(rt);
+        asked_for(rt, Message::CloudReviewProject);
+        rt.resolve_file_dialog(Some(project.clone())).unwrap();
+        refresh(rt);
+        assert_eq!(asked_for(rt, Message::CloudFilesChoose), Some(project.clone()));
+        let files = files.map(|files| files.iter().map(|file| project.join(file)).collect());
+        rt.resolve_file_dialog_files(files).unwrap();
+        settled(rt);
+    };
+    let asked = || [DISPATCH, PERMIT].map(|line| world.platform.count(line));
+    choose(&mut rt, None);
+    choose(&mut rt, Some(&["src/main.rs", "../elsewhere.txt"]));
+    assert!(tells(&rt, Message::CloudFilesUnread), "{:?}", page(&rt));
+    assert_eq!(asked(), [0, 0]);
+
+    let main = json!({ "path": "src/main.rs", "content": "fn main() {}\n" });
+    choose(&mut rt, Some(&["src/main.rs"]));
+    let sent = dispatched(&world);
+    assert_eq!(
+        (asked(), &sent[0]["kind"], &sent[0]["upload"]["files"]),
+        ([1, 0], &json!("code-review"), &json!([main]))
+    );
+    assert!(tells(&rt, Message::CloudFilesUnasked), "{:?}", page(&rt));
+    done(&world, "job_acct_a_1", vec![("art_report", "review.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+    let kept = project.join(".codepuppy/runs/job_acct_a_1/artifacts/review.md");
+    assert_eq!(std::fs::read(kept).unwrap(), REPORT, "{:?}", page(&rt));
+
+    let both = ["src/main.rs", "src/.env"];
+    choose(&mut rt, Some(&both));
+    assert!(tells(&rt, Message::CloudFilesFound) && element(&rt, AGREE).is_some(), "{:?}", page(&rt));
+    press(&mut rt, "cloud-task/files-decline#0");
+    settled(&mut rt);
+    assert!(element(&rt, AGREE).is_none(), "{:?}", page(&rt));
+    assert_eq!(asked(), [1, 0]);
+
+    choose(&mut rt, Some(&both));
+    world.platform.state().next.insert(PERMIT.into(), vec![Fate::Refused(503, "busy")].into());
+    press(&mut rt, AGREE);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudFilesNoPermit) && element(&rt, AGREE).is_none(), "{:?}", page(&rt));
+    assert_eq!(asked(), [1, 1]);
+
+    choose(&mut rt, Some(&both));
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost].into());
+    press(&mut rt, AGREE);
+    settled(&mut rt);
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), asked()), (2, [3, 3]), "one task, asked for twice: {:?}", page(&rt));
+    let settings = json!({ "path": "src/.env", "content": "MAIL=me@example.com\n" });
+    assert_eq!(sent[1]["upload"]["files"], json!([settings, main]));
+    assert!(tells(&rt, Message::CloudTaskQueued), "{:?}", page(&rt));
 }
 
 /// Nobody hears whether the cloud took the task. It is asked for under its key until somebody does, and pressed
@@ -289,6 +453,277 @@ fn a_task_is_stopped_when_the_cloud_says_so() {
     pass(&world, &mut rt, 3_100);
     assert!(!tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", drawn(&rt));
     assert!(tells(&rt, Message::CloudTaskRunFailed), "{:?}", drawn(&rt));
+}
+
+/// What goes on in the cloud is in the title bar, whatever page is open: how many tasks, which and for which project, with
+/// the way back to the chat that began one, and the way to stop it. What is over stays there for ten minutes.
+#[test]
+fn the_title_bar_says_what_goes_on_in_the_cloud_and_leads_back_to_its_chat() {
+    let world = World::new("cloud-activity");
+    let (host, mut rt) = opened_on(&world);
+    let count =
+        |rt: &Runtime<WindowShell>, count: &str| reads(rt, &said(rt, Message::ActivityGoesOn).replace("{}", count));
+    let row = |rt: &Runtime<WindowShell>, part: &str| {
+        let keys = rt.elements().into_iter().filter_map(|element| element.key.map(|key| key.to_string()));
+        keys.filter(|key| key.starts_with("app/activity-list/") && key.ends_with(part)).collect::<Vec<_>>()
+    };
+    assert!(element(&rt, ACTIVITY).is_none(), "nothing goes on");
+    fill(&mut rt, QUESTION, "What is new?");
+    start(&mut rt, START, Some(&world.folder.path));
+    assert!(count(&rt, "1"), "{:?}", drawn(&rt));
+
+    let review = CloudCallTool::CloudDispatch;
+    let answered = asks_the_cloud(&world, &host, "ses_cloud", "call_1", review, &json!({ "kind": "code-review" }));
+    assert!(matches!(answered, CloudCallReply::Succeeded { .. }), "{answered:?}");
+    go(&mut rt, Surface::Automations);
+    settled(&mut rt);
+    assert!(count(&rt, "2"), "{:?}", drawn(&rt));
+
+    press(&mut rt, ACTIVITY);
+    assert!(tells(&rt, Message::CloudKindResearch) && tells(&rt, Message::CloudKindReview), "{:?}", drawn(&rt));
+    let [back] = <[String; 1]>::try_from(row(&rt, "-open")).expect("only the chat has a way back");
+    press(&mut rt, &back);
+    settled(&mut rt);
+    assert_eq!(host.window(rt.state.window()).unwrap().surface, Surface::Conversation);
+    assert_eq!(host.chat(rt.state.window()).unwrap().session, Some(SessionId::new("ses_cloud").unwrap()));
+
+    press(&mut rt, ACTIVITY);
+    let stops = row(&rt, "-stop");
+    assert_eq!(stops.len(), 2, "{:?}", drawn(&rt));
+    press(&mut rt, &stops[0]);
+    settled(&mut rt);
+    assert_eq!(world.platform.count("POST /v1/cloud/jobs/job_acct_a_1/cancel"), 1);
+    for job in ["job_acct_a_1", "job_acct_a_2"] {
+        world.platform.state().jobs.insert(String::from(job), json!("cancelled"));
+    }
+    // Two of them are asked about half as often as one.
+    pass(&world, &mut rt, 6_100);
+    assert!(tells(&rt, Message::ActivityEnded) && !count(&rt, "1"), "{:?}", drawn(&rt));
+    pass(&world, &mut rt, 10 * 60_000);
+    assert!(element(&rt, ACTIVITY).is_none(), "{:?}", drawn(&rt));
+}
+
+/// The call `id` of the cloud's `tool` that an engine makes for the chat `session` in the folder of `world`.
+fn asks_the_cloud(
+    world: &World,
+    host: &DesktopHost,
+    session: &str,
+    id: &str,
+    tool: CloudCallTool,
+    input: &Value,
+) -> CloudCallReply {
+    let call = CloudCallContext {
+        directory: world.directory().as_str().to_owned(),
+        session_id: session.to_owned(),
+        agent: String::from("build"),
+        call_id: id.to_owned(),
+        message_id: format!("msg_{id}"),
+    };
+    let input = JsonDocument::from_json_text(&input.to_string()).unwrap();
+    // No engine that has ended: nobody waits for the calls of such a one.
+    let (generation, account_epoch) = (world.engine.next_generation(), host.account_snapshot().unwrap().epoch);
+    let engine = AskingEngine { generation, account_epoch, fence: None };
+    match host.sidecar_answers().answer(&engine, &SidecarInbound::CloudCall(CloudCallRequest { call, tool, input })) {
+        Some(HostReply::CloudCall(reply)) => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The model of the chat `session` calls the cloud for a picture, as the extension of the engine does, and the chat
+/// hears of the call. Returns what came of it, for [`has_drawn`].
+fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, input: &Value) -> CloudCallReply {
+    {
+        let mut engine = world.engine.state();
+        let mut tell = |kind: &str, mut data: Value| {
+            (data["sessionID"], data["assistantMessageID"]) = (json!(session), json!(format!("msg_{id}")));
+            (data["id"], data["name"]) = (json!(id), json!("cloud_image_generate"));
+            engine.publish(kind, &data, session);
+        };
+        tell("session.step.started", json!({}));
+        tell("session.tool.input.started", json!({}));
+        tell("session.tool.called", json!({ "input": input }));
+        tell("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": of_the_cloud() } }));
+    }
+    asks_the_cloud(world, host, session, id, CloudCallTool::CloudImageGenerate, input)
+}
+
+/// Whose the engine says the tool for pictures is.
+fn of_the_cloud() -> Value {
+    let name = "cloud_image_generate";
+    json!({
+        "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": name }, "technicalId": name,
+        "authority": {
+            "kind": "codepuppy-cloud", "bindingId": "native:codepuppy-cloud",
+            "evidenceDigest": format!("sha256:{}", "ab".repeat(32)),
+        },
+        "location": { "kind": "local" },
+    })
+}
+
+/// The call `id` of [`draws`] for `input` ends with `reply`, and the turn with it. The engine keeps it in its history.
+fn has_drawn(world: &World, session: &str, (id, input): (&str, &Value), reply: &CloudCallReply) {
+    let metadata = json!({ "codepuppyDisplay": of_the_cloud() });
+    let mut end = json!({ "metadata": metadata });
+    let (kind, status) = match reply {
+        CloudCallReply::Succeeded { output, .. } => {
+            end["content"] = json!([{ "type": "text", "text": output.to_json_text() }]);
+            ("session.tool.success", "completed")
+        }
+        CloudCallReply::Failed { failure, .. } => {
+            end["metadata"]["codepuppyCloudFailure"] = serde_json::to_value(failure).unwrap();
+            end["error"] = json!({ "type": "unknown", "message": "the cloud call failed" });
+            ("session.tool.failed", "error")
+        }
+    };
+    let (mut state, mut data) = (end.clone(), end);
+    (state["status"], state["input"]) = (json!(status), input.clone());
+    let call = json!({
+        "type": "tool", "id": id, "name": "cloud_image_generate", "state": state, "time": { "created": NOW, "ran": NOW },
+    });
+    let message =
+        json!({ "id": format!("msg_{id}"), "type": "assistant", "time": { "created": NOW }, "content": [call] });
+    (data["sessionID"], data["assistantMessageID"], data["id"]) = (json!(session), message["id"].clone(), json!(id));
+    let mut engine = world.engine.state();
+    engine.chats.get_mut(session).unwrap().messages.push(message);
+    engine.publish(kind, &data, session);
+    drop(engine);
+    world.engine.end_turn(session);
+}
+
+/// Four pixels by two, of one colour.
+const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\
+    \xf0\xca\xea4\x00\x00\x00\x10IDATx\xdac8Q\xa1\x01G\x0c\xc8\x1c\x00\x97Z\x0bA\x11UQ\xf5\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// The same in another colour.
+const OTHER_PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\xf0\xca\xea4\x00\x00\x00\x10\
+    IDATx\xdac\xe0:\x11\x05G\x0c\xc8\x1c\x00wz\x09a\x0a|\xc3\x93\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// The application over `world`, which knows the tool for pictures for its own.
+fn draws_with(world: &World) -> DesktopHost {
+    let host = world.start();
+    let of_the_cloud = [String::from("cloud_image_generate")].into();
+    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    host
+}
+
+/// A picture that was to be saved under a name of the user and got here only later stands in its chat, also in the next
+/// run of the application. Another file that lies there since is not taken for it.
+#[test]
+fn a_picture_that_came_later_stands_where_it_was_asked_to_be_after_a_restart() {
+    let world = World::new("cloud-picture-named");
+    let mut host = draws_with(&world);
+    let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    const ARTIFACT: &str = "art_tool_image_generate_0000000000000000000000000000000c";
+    world.platform.state().schedules.files.insert("image_generate".into(), vec![(ARTIFACT, "image.png", PNG)]);
+    let content = format!("GET /v1/cloud/artifacts/{ARTIFACT}/content");
+    world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
+    let card = |part: &str| format!("conversation/item-tool:call_1:picture{part}");
+    let place = world.folder.path.join("art/bird.png");
+
+    let session = send(&world, &mut rt, "draw a bird");
+    let bird = json!({ "prompt": "a bird", "output_path": "art/bird.png" });
+    let reply = draws(&world, &host, &session, "call_1", &bird);
+    has_drawn(&world, &session, ("call_1", &bird), &reply);
+    until(&mut rt, "that it can be fetched again", |rt| {
+        world.clock.advance_millis(1_000);
+        element(rt, &card(":again")).is_some()
+    });
+    settled(&mut rt);
+    world.platform.state().next.remove(&content);
+    press(&mut rt, &card(":again"));
+    until(&mut rt, "the picture", |rt| element(rt, &card(":picture")).is_some());
+    assert_eq!(std::fs::read(&place).unwrap(), PNG);
+
+    let chat = SessionId::new(&*session).unwrap();
+    for is_another in [false, true] {
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        if is_another {
+            std::fs::write(&place, OTHER_PNG).unwrap();
+        }
+        host = draws_with(&world);
+        rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+        settled(&mut rt);
+        host.open_chat_session(id_of(&rt), Some(chat.clone())).unwrap();
+        // Its step is there in either case, and its file is read once that is.
+        let step = said(&rt, Message::ConversationStepsFailed).replace("{}", "1");
+        until(&mut rt, "the chat", |rt| reads(rt, &step));
+        settled(&mut rt);
+        assert_eq!(element(&rt, &card(":picture")).is_some(), !is_another, "{:?}", drawn(&rt));
+        assert!(element(&rt, &card(":again")).is_none());
+    }
+    assert_eq!(world.platform.count("POST /v1/tools/image_generate"), 1);
+}
+
+/// A picture the cloud makes for the assistant stands in the chat: it is looked at, copied and opened there. One that
+/// was paid for and did not get here is fetched again from there, for nothing, and stands there then.
+#[test]
+fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying_again() {
+    const GENERATE: &str = "POST /v1/tools/image_generate";
+    let system = Arc::new(Opened::default());
+    let mut world = World::new("cloud-picture");
+    world.user_files.system = Some(system.clone());
+    let host = draws_with(&world);
+    let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let artifact = |last: char| format!("art_tool_image_generate_0000000000000000000000000000000{last}");
+    let put = |last: char| {
+        let id: &'static str = Box::leak(artifact(last).into_boxed_str());
+        world.platform.state().schedules.files.insert("image_generate".into(), vec![(id, "image.png", PNG)]);
+    };
+    let place = |last: char| format!(".codepuppy/runs/{}/artifacts/image.png", artifact(last));
+    let real = |last: char| Path::new(world.directory().as_str()).join(place(last));
+    let card = |id: &str, part: &str| format!("conversation/item-tool:{id}:picture{part}");
+
+    put('a');
+    let session = send(&world, &mut rt, "draw a cat");
+    let cat = json!({ "prompt": "a cat in the rain" });
+    let reply = draws(&world, &host, &session, "call_1", &cat);
+    assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
+    until(&mut rt, "that it is made", |rt| tells(rt, Message::PictureMaking));
+    assert!(reads(&rt, "a cat in the rain") && element(&rt, &card("call_1", ":view")).is_none(), "{:?}", drawn(&rt));
+    has_drawn(&world, &session, ("call_1", &cat), &reply);
+    until(&mut rt, "the picture", |rt| element(rt, &card("call_1", ":picture")).is_some());
+    assert!(reads(&rt, "1024 × 512") && !tells(&rt, Message::PictureMaking), "{:?}", drawn(&rt));
+    press(&mut rt, &card("call_1", ":open"));
+    settled(&mut rt);
+    assert_eq!(*system.0.lock().unwrap(), [real('a')]);
+    press(&mut rt, &card("call_1", ":save"));
+    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    rt.resolve_file_dialog(Some(world.folder.path.join("cat.png"))).unwrap();
+    until(&mut rt, "the copy", |_| !system.1.lock().unwrap().is_empty());
+    assert_eq!(*system.1.lock().unwrap(), [real('a')]);
+    press(&mut rt, &card("call_1", ":picture"));
+    until(&mut rt, "the picture in the preview", |rt| {
+        let pane = host_of(rt).preview_pane(id_of(rt)).unwrap();
+        matches!(pane.status, PreviewStatus::Ready(ready) if matches!(ready.body, PreviewBody::Image { .. }))
+    });
+
+    // It is made and paid for, and does not get here for a while.
+    put('b');
+    let content = format!("GET /v1/cloud/artifacts/{}/content", artifact('b'));
+    world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
+    let session = send(&world, &mut rt, "draw a dog");
+    let dog = json!({ "prompt": "a dog in the snow" });
+    let reply = draws(&world, &host, &session, "call_2", &dog);
+    let is_kept = |failure: &CloudToolFailure| failure.certainty == Some(CloudCallCertainty::ChargedUnsaved);
+    assert!(matches!(&reply, CloudCallReply::Failed { failure, .. } if is_kept(failure)), "{reply:?}");
+    has_drawn(&world, &session, ("call_2", &dog), &reply);
+    until(&mut rt, "that it can be fetched again", |rt| {
+        world.clock.advance_millis(1_000);
+        element(rt, &card("call_2", ":again")).is_some()
+    });
+    assert!(tells(&rt, Message::PictureKeptNetwork) && tells(&rt, Message::PictureKeptNetworkHelp), "{:?}", drawn(&rt));
+    assert!(element(&rt, &card("call_2", ":picture")).is_none() && !real('b').exists());
+    settled(&mut rt);
+    world.platform.state().next.remove(&content);
+    press(&mut rt, &card("call_2", ":again"));
+    until(&mut rt, "the picture", |rt| element(rt, &card("call_2", ":picture")).is_some());
+    assert_eq!(std::fs::read(real('b')).unwrap(), PNG);
+    assert!(element(&rt, &card("call_2", ":again")).is_none() && !tells(&rt, Message::PictureKeptNetwork));
+    assert!(element(&rt, &card("call_1", ":picture")).is_some(), "the first one is still there");
+    assert_eq!(world.platform.count(GENERATE), 2, "each was paid for once");
 }
 
 /// The wish to stop is kept, and told until the cloud has heard it. The page does not say before that the task is
@@ -896,7 +1331,7 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
         page(&rt)
     );
     assert!(
-        element(&rt, "cloud-task/0:failure-way").is_some() && tells(&rt, Message::CommonRetry),
+        element(&rt, AGAIN).is_some() && tells(&rt, Message::CommonRetry),
         "task page must offer the existing Retry button backed by hurry: {:?}",
         page(&rt)
     );
@@ -915,7 +1350,7 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
     // Restore write permission and press the Retry button on the page WITHOUT advancing clock:
     // hurry() clears the 2s backoff immediately and delivers all files.
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
-    press(&mut rt, "cloud-task/0:failure-way");
+    press(&mut rt, AGAIN);
     settled(&mut rt);
 
     assert!(tells(&rt, Message::CloudTaskDone), "pressing Retry must deliver the due run: {:?}", page(&rt));
@@ -1023,17 +1458,16 @@ fn i45_partial_delivery_shows_arrived_pieces_keeps_form_free_and_recovers_retry_
     press(&mut rt, "app/package/all/package:cloud-tasks");
     settled(&mut rt);
 
-    let recovered_after_restart =
-        tells(&rt, Message::WorkspaceFileNoPermission) && element(&rt, "cloud-task/0:failure-way").is_some();
+    let recovered_after_restart = tells(&rt, Message::WorkspaceFileNoPermission) && element(&rt, AGAIN).is_some();
 
     // Restore readability on `blocked_second`; if Retry is recovered, press it right on the page.
     std::fs::set_permissions(&blocked_second, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let retried_after_restart = if element(&rt, "cloud-task/0:failure-way").is_some() {
-        press(&mut rt, "cloud-task/0:failure-way");
+    let retried_after_restart = if element(&rt, AGAIN).is_some() {
+        press(&mut rt, AGAIN);
         settled(&mut rt);
         tells(&rt, Message::CloudTaskDone)
             && !tells(&rt, Message::WorkspaceFileNoPermission)
-            && element(&rt, "cloud-task/0:failure-way").is_none()
+            && element(&rt, AGAIN).is_none()
             && std::fs::read(folder_one.join(".codepuppy/runs/job_acct_a_1/artifacts/art_second-second.md"))
                 .ok()
                 .as_deref()
@@ -1144,10 +1578,10 @@ fn i45_quota_exceeded_from_storage_surfaces_disk_full_on_page_and_recovers_on_re
         "#10: QuotaExceeded in WorkspaceFileStore must surface as Message::WorkspaceDiskFull on page: {:?}",
         page(&rt)
     );
-    assert!(element(&rt, "cloud-task/0:failure-way").is_some(), "Retry button must be shown");
+    assert!(element(&rt, AGAIN).is_some(), "Retry button must be shown");
 
     quota_exceeded.store(false, Ordering::SeqCst);
-    press(&mut rt, "cloud-task/0:failure-way");
+    press(&mut rt, AGAIN);
     settled(&mut rt);
 
     assert!(tells(&rt, Message::CloudTaskDone), "{:?}", page(&rt));
@@ -1191,12 +1625,12 @@ fn i46_p0_3_unheard_task_returns_on_page_after_restart_and_resends_same_key_and_
         "persisted input must be restored on the page after restart"
     );
     assert!(
-        element(&rt, "cloud-task/0:failure-way").is_some(),
+        element(&rt, AGAIN).is_some(),
         "page must offer Retry to ask again under the same idempotency key: {:?}",
         page(&rt)
     );
 
-    press(&mut rt, "cloud-task/0:failure-way");
+    press(&mut rt, AGAIN);
     settled(&mut rt);
     assert!(is_running(&rt), "asking again must reattach the accepted running job: {:?}", page(&rt));
     assert_eq!(
@@ -1247,10 +1681,10 @@ fn i46_p0_8_failed_delivery_stays_across_restart_with_reason_and_button_until_pu
         page(&rt)
     );
     assert!(reads(&rt, "Three things."), "arrived answer must stay shown across restart: {:?}", page(&rt));
-    assert!(element(&rt, "cloud-task/0:failure-way").is_some(), "Retry button must stay across restart");
-    assert!(element(&rt, "cloud-task/dismiss#0").is_some(), "put-aside button must be offered");
+    assert!(element(&rt, AGAIN).is_some(), "Retry button must stay across restart");
+    assert!(element(&rt, DISMISS).is_some(), "put-aside button must be offered");
 
-    press(&mut rt, "cloud-task/dismiss#0");
+    press(&mut rt, DISMISS);
     settled(&mut rt);
     assert!(!tells(&rt, Message::CloudTaskSaveFailed), "putting it aside clears the failed row: {:?}", page(&rt));
 

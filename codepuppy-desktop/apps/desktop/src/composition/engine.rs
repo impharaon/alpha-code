@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::AccountService;
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe};
+use codepuppy_cloud::RunReturn;
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
     PreviewResourceRef, ProjectId, ServerOwner, SessionId, StagedPromptRef,
@@ -44,7 +45,7 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
-    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, TurnLeft, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
@@ -149,6 +150,11 @@ pub trait EngineLivePort: Send + Sync {
     fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.tool_writes(session)
     }
+    /// What the turn left that the prompt `opened` of `session` began; `None` when that prompt is gone. Waits for the
+    /// engine, so never on the UI thread.
+    fn turn_left(&self, session: &SessionId, opened: &MessageId) -> Result<Option<TurnLeft>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.turn_left(session, opened)
+    }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.fetch_pending_elicitations(directory)
@@ -249,6 +255,9 @@ pub trait EngineLivePort: Send + Sync {
     fn plugins_hear(&self, news: &NewsOfChat) {
         self.connection().map(|connection| connection.plugins_hear(news));
     }
+    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open, and
+    /// one of `_of_runs` as soon as the engine was told that nobody attends it.
+    fn tasks_came_back(&self, _back: &[RunReturn], _of_runs: &BTreeSet<SessionId>) {}
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -470,7 +479,7 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 purpose: *purpose,
                 account_epoch: *account_epoch,
                 generation: self.generations.next(),
-                cancel: context.cancel.of_an_attempt(),
+                cancel: context.cancel.clone(),
             };
             self.generations.starting(&start, context);
             if let Some(settle) = self.generations.settles_first.get() {
@@ -481,23 +490,18 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 Ok(ports) => ports,
                 Err(failure) => {
                     self.generations.not_started(&start);
-                    // The user has another one take its place. Whoever waits for this one gets that.
-                    if failure.cleaned_up && start.cancel.is_cancelled() && !context.cancel.is_cancelled() {
-                        continue;
-                    }
                     return Err(failure);
                 }
             };
             self.note_readiness(ports.live.as_ref());
-            // What the account calls models with may have changed while the engine started, or the user has another one
-            // take its place just as it comes up. Nobody was given this one yet, so the start goes on with another.
+            // What the account calls models with may have changed while the engine started. Nobody was given this one yet,
+            // so the start goes on with another.
             self.activator.refresh_models(ports.instance);
             let follows = || {
                 let generations = &self.generations;
                 generations.follows_for(self.activator.as_ref(), ports.generation, ports.instance, Need::Look)
             };
-            let gives_way = start.cancel.is_cancelled() || follows() == Some(Next::Now);
-            if context.cancel.is_cancelled() || !gives_way {
+            if context.cancel.is_cancelled() || follows() != Some(Next::Now) {
                 break ports;
             }
             self.generations.let_go(ports.generation);
@@ -563,8 +567,6 @@ struct Instance {
     generation: LeaseGeneration,
     /// Its name to the activator, once it runs.
     engine: Option<EngineInstanceId>,
-    /// Ends its start.
-    gives_up: CancelFlag,
     /// How it ended, once it has.
     end: Option<End>,
     /// What the engine reports, kept until it is stopped, so what it said last can still be
@@ -594,22 +596,14 @@ impl Generations {
     }
 
     fn starting(&self, start: &EngineStart, context: &StartContext) {
-        let (key, lease, gives_up) = (context.key.clone(), context.generation, start.cancel.clone());
+        let (key, lease) = (context.key.clone(), context.generation);
         let registers_for = self.registers_for.get().map(|now| now());
         let lists = self.lists.load(Ordering::SeqCst);
         let closings = self.projects.get().map_or(0, UserProjects::closings);
         let (engine, end, live, signs) = (None, None, None, None);
-        let instance =
-            Instance { key, generation: lease, engine, gives_up, end, live, registers_for, lists, closings, signs };
+        let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings, signs };
         self.instances().insert(start.generation, instance);
         self.note(Fact::Starts(start.generation));
-    }
-
-    /// The engine of `key` that is still starting gives way to another one.
-    fn starts_anew(&self, key: &ResourceKey) {
-        let instances = self.instances();
-        let starting = instances.values().filter(|instance| &instance.key == key && instance.engine.is_none());
-        starting.for_each(|instance| instance.gives_up.cancel());
     }
 
     fn life(&self) -> MutexGuard<'_, Life> {
@@ -1621,10 +1615,9 @@ impl LazyEngine {
         self.settle_losses();
         self.generations.note(Fact::Anew);
         let Ok(key) = self.key(demand.purpose) else { return };
-        let Some((engine, generation, _)) = self.generations.of_key(&key) else {
-            return self.generations.starts_anew(&key);
-        };
-        if self.registry.retire(&key, generation) {
+        let running = self.generations.of_key(&key);
+        let ran = self.registry.replace(&key);
+        if let Some((engine, ..)) = running.filter(|(_, generation, _)| Some(*generation) == ran) {
             self.turns_ended_with(engine);
         }
     }
@@ -2252,11 +2245,23 @@ impl LazyEngine {
         }
     }
 
+    /// Tells the engine of `generation` which cloud tasks are back. See [`EngineLivePort::tasks_came_back`].
+    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn], of_runs: &BTreeSet<SessionId>) {
+        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back, of_runs));
+    }
+
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not
     /// among the conversations this host follows. Never on the UI thread.
     pub fn run_history(&self, session: &SessionId) -> Option<HistorySnapshot> {
         let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
         self.with_engine_at_work(demand, |engine| engine.live.history(session)).ok()?.ok()
+    }
+
+    /// What an automation run left, which was the turn of the prompt `opened` in `session`: the outer `None` while
+    /// nobody answers, the inner one when that prompt is gone. Never on the UI thread.
+    pub fn run_left(&self, session: &SessionId, opened: &MessageId) -> Option<Option<TurnLeft>> {
+        let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        self.with_engine_at_work(demand, |engine| engine.live.turn_left(session, opened)).ok()?.ok()
     }
 
     /// Reads again what the engine of `generation` registered. Never on the UI thread.
@@ -2744,8 +2749,16 @@ pub(crate) mod tests {
     use codepuppy_permissions::partitions::account_partition;
 
     use super::*;
+    use crate::runtime::TaskSubmitError;
+    use crate::runtime::resource_registry::RuntimeWork;
 
-    struct StandInPorts(EngineGeneration);
+    struct StandInPorts {
+        generation: EngineGeneration,
+        reads_late: Mutex<Option<Late>>,
+    }
+
+    /// Says that it is there, and goes on once the other end is told or gone.
+    type Late = (Sender<()>, Receiver<()>);
 
     impl PromptTransportPort for StandInPorts {
         fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
@@ -2789,11 +2802,15 @@ pub(crate) mod tests {
 
     impl RegistrationSource for StandInPorts {
         fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+            if let Some((is_there, goes_on)) = self.reads_late.lock().unwrap().take() {
+                is_there.send(()).unwrap();
+                goes_on.recv().ok();
+            }
             let model = EngineModelRef {
                 provider_id: ProviderId::new("deepseek-byok").unwrap(),
                 model_id: ModelId::new("deepseek-chat").unwrap(),
             };
-            Ok(EngineModelsSnapshot { generation: self.0, facts: EngineModelFacts::Ready(vec![model]) })
+            Ok(EngineModelsSnapshot { generation: self.generation, facts: EngineModelFacts::Ready(vec![model]) })
         }
     }
 
@@ -2851,6 +2868,8 @@ pub(crate) mod tests {
         hangs_through: AtomicUsize,
         /// This one of them comes up just then all the same.
         comes_up: AtomicUsize,
+        /// What the next one registers is read late.
+        reads_late: Mutex<Option<Late>>,
     }
 
     impl EngineActivatorPort for StandInActivator {
@@ -2867,7 +2886,8 @@ pub(crate) mod tests {
                 }
             }
             let instance = EngineInstanceId(ordinal as u64);
-            let ports = Arc::new(StandInPorts(start.generation));
+            let reads_late = Mutex::new(self.reads_late.lock().unwrap().take());
+            let ports = Arc::new(StandInPorts { generation: start.generation, reads_late });
             Ok(EngineRuntimePorts {
                 instance,
                 generation: start.generation,
@@ -2935,6 +2955,20 @@ pub(crate) mod tests {
         (comes_up, go_on)
     }
 
+    /// The thread that ends the first engine is at it only once the other end is told or gone.
+    struct EndsLate(Mutex<Option<Receiver<()>>>);
+
+    impl TaskExecutor for EndsLate {
+        fn execute(&self, label: &'static str, work: RuntimeWork) -> Result<(), TaskSubmitError> {
+            let from = (label == "runtime-stop").then(|| self.0.lock().unwrap().take()).flatten();
+            let work = move || {
+                from.into_iter().for_each(|from| _ = from.recv());
+                work();
+            };
+            ThreadExecutor.execute(label, Box::new(work))
+        }
+    }
+
     fn by_and_by(what: &str, is_so: impl Fn() -> bool) {
         let began = std::time::Instant::now();
         while !is_so() {
@@ -2950,6 +2984,15 @@ pub(crate) mod tests {
 
     /// The same with the clock they go by.
     fn engines_at(activator: &Arc<StandInActivator>, data_root: &str) -> (LazyEngine, Arc<ManualClock>) {
+        engines_by(Arc::new(ThreadExecutor), activator, data_root)
+    }
+
+    /// The same with `executor` for what starts and ends them.
+    fn engines_by(
+        executor: Arc<dyn TaskExecutor>,
+        activator: &Arc<StandInActivator>,
+        data_root: &str,
+    ) -> (LazyEngine, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
         let ids = Arc::new(SequentialIdMint::default());
         let diagnostics = Arc::new(RuntimeDiagnostics::default());
@@ -2959,8 +3002,8 @@ pub(crate) mod tests {
             account_epoch: AccountEpoch::new(1),
             generation: EngineGeneration::new(1),
         };
-        let engine = LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock.clone(), ids, diagnostics);
-        (engine, clock)
+        let activator = Arc::<StandInActivator>::clone(activator);
+        (LazyEngine::run_by(executor, activator, site, clock.clone(), ids, diagnostics), clock)
     }
 
     /// An engine runs once it can be held. Before that nobody takes it for one: what is asked of it goes nowhere, and
@@ -3055,6 +3098,55 @@ pub(crate) mod tests {
         assert_eq!(starts(), 4);
     }
 
+    /// The user has another engine take the place of one that is as good as there: what it registered is still read, or
+    /// only nobody was given it yet. Whoever waited gets the next one and never that one.
+    #[test]
+    fn another_engine_takes_the_place_of_one_that_is_about_to_be_handed_out() {
+        let seen = [true, false].map(|is_still_read| {
+            let (activator, demand) = (Arc::new(StandInActivator::default()), EngineDemand::user("test"));
+            let engine = engines(&activator, "/test/at-the-end");
+            let (is_there, goes_on) = if is_still_read {
+                let ((there, is_there), (go_on, goes_on)) = (channel(), channel());
+                *activator.reads_late.lock().unwrap() = Some((there, goes_on));
+                (is_there, go_on)
+            } else {
+                come_up_late(&engine)
+            };
+            let asked = engine.request(LeaseOwner::Application, demand).unwrap();
+            let EngineAnswer::Starting(starting) = asked else { panic!("nobody can hold it yet") };
+            is_there.recv_timeout(Duration::from_secs(20)).unwrap();
+            engine.end_running(demand);
+            drop(goes_on);
+            let held = engine.wait(&starting).unwrap();
+            let got = held.ports().generation;
+            engine.give_back(held);
+            let count = |of: &AtomicUsize| of.load(Ordering::SeqCst);
+            (got.get(), engine.running_generation() == Some(got), count(&activator.starts), count(&activator.stops))
+        });
+        assert_eq!(seen, [(2, true, 2, 1); 2]);
+    }
+
+    /// The user has another engine take the place of one somebody waited for almost as long as they may. They wait for the
+    /// next one as long as for any.
+    #[test]
+    fn whoever_waits_for_an_engine_waits_anew_for_the_one_that_takes_its_place() {
+        let (activator, demand) = (Arc::new(StandInActivator::default()), EngineDemand::user("test"));
+        activator.hangs_through.store(2, Ordering::SeqCst);
+        let (engine, clock) = engines_at(&activator, "/test/waits-anew");
+        let asked = engine.request(LeaseOwner::Application, demand).unwrap();
+        let EngineAnswer::Starting(starting) = asked else { panic!("it hangs") };
+        let hangs = |nth| by_and_by("the start", || activator.starts.load(Ordering::SeqCst) == nth);
+        hangs(1);
+        clock.advance_millis(ENGINE_START_WAIT_MS - 2_000);
+        engine.end_running(demand);
+        hangs(2);
+        clock.advance_millis(2_001);
+        assert!(matches!(engine.poll(&starting), EnginePoll::Starting));
+        engine.end_running(demand);
+        engine.give_back(engine.wait(&starting).unwrap());
+        assert_eq!(activator.starts.load(Ordering::SeqCst), 3);
+    }
+
     /// Nobody can say what the user chose about a tool while the engine that keeps it cannot be asked. "None" is a choice
     /// as well, and nobody said that either.
     #[test]
@@ -3103,7 +3195,9 @@ pub(crate) mod tests {
     #[test]
     fn an_engine_that_was_told_to_stop_runs_no_more_before_its_end_has_begun() {
         let activator = Arc::new(StandInActivator::default());
-        let engine = engines(&activator, "/test/told-to-stop");
+        let (goes_on, ends_from) = channel::<()>();
+        let ends_late = Arc::new(EndsLate(Mutex::new(Some(ends_from))));
+        let (engine, _) = engines_by(ends_late, &activator, "/test/told-to-stop");
         let demand = EngineDemand::user("test");
         let start = || engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
         start().unwrap();
@@ -3112,12 +3206,10 @@ pub(crate) mod tests {
             let instances = engine.generations.instances();
             (instances[&first].key.clone(), instances[&first].generation)
         };
-        // Its end waits for this one.
-        let life = engine.generations.life();
         assert!(engine.registry.retire(&key, instance));
-        let seen = (engine.is_running(demand.purpose), engine.running_generation());
-        drop(life);
-        assert_eq!(seen, (false, None));
+        assert_eq!((engine.is_running(demand.purpose), engine.running_generation()), (false, None));
+        assert!(engine.generations.instances().contains_key(&first), "its end has not begun");
+        drop(goes_on);
         start().unwrap();
         assert!(engine.running_generation().is_some_and(|next| next > first));
     }

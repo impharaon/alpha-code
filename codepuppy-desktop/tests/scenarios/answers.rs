@@ -18,6 +18,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -29,12 +30,15 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::PreviewViewsPort;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_platform::web_surface::ViewContainer;
-use codepuppy_platform::{DrawingDesk, DrawingPagePort, PreviewDocumentSource, WebSurfaceError, WebSurfaceHandle};
+use codepuppy_platform::{
+    DrawingDesk, DrawingPagePort, PictureFilePort, PreviewDocumentSource, WebSurfaceError, WebSurfaceHandle,
+};
 use codepuppy_preview::{
-    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, Snapshot,
+    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, Snapshot, decode_icon,
 };
 use codepuppy_ui::Message;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
+use codepuppy_ui::system::png_of;
 use entrypoints::*;
 use feature_workspace::{FeatureAction as WorkspaceAction, MARKDOWN_KEY, PREVIEW_SURFACE_KEY};
 use support::*;
@@ -434,12 +438,10 @@ fn a_picture_is_shown_copied_and_saved_as_it_came_and_one_that_does_not_come_say
     asked.encode_image().unwrap();
     assert_eq!(asked.content().image().expect("a picture").size(), (40, 24));
 
-    // One that did not come is asked for once more when it is saved, and says that it is not there.
+    // One that did not come is asked for once more when it is saved. Nobody is asked where nothing goes.
     assert_eq!(picks(&mut rt, "Gone", "save"), [save, None]);
-    let gone = world.folder.path.join("gone.png");
-    save_to(&mut rt, Some(&gone));
     until(&mut rt, "the refusal", |rt| error(rt) == refused(Message::AnswerPictureNotLoaded));
-    assert!(!gone.exists());
+    assert!(rt.file_dialog().is_none());
 
     // Nobody learns who looks at it.
     let asked = world.platform.state().asked.clone();
@@ -448,6 +450,56 @@ fn a_picture_is_shown_copied_and_saved_as_it_came_and_one_that_does_not_come_say
     assert_eq!(asked.iter().filter(|asked| ***asked == cat).count(), 1, "{asked:?}");
     assert!(asked.iter().all(|(_, whose)| whose.is_none()), "{asked:?}");
     // What is not read in secret is not asked for at all.
+    world.nothing_left_this_computer();
+}
+
+/// What stands at the addresses of pictures.
+#[derive(Default)]
+struct Addresses(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl PictureFilePort for Addresses {
+    fn picture_file(&self, address: &str) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().get(address).cloned()
+    }
+}
+
+/// The user saves what they see. There is no room for the files of all pictures on the screen, and by the time they save
+/// one another picture stands at its address.
+#[test]
+fn a_picture_is_saved_as_it_is_shown_whatever_stands_at_its_address_by_then() {
+    const RED: [u8; 4] = [200, 40, 60, 255];
+    const BLUE: [u8; 4] = [40, 60, 200, 255];
+    let file = |colour: [u8; 4]| png_of(40, 24, &colour.repeat(40 * 24)).unwrap();
+    // Together they are more than the files that are kept.
+    let large = |colour| [file(colour), vec![0; 33 * 1024 * 1024]].concat();
+    let world = World::new("answers-pictures-renewed");
+    let at = |name: &str| format!("https://pictures.example.com/{name}.jpg");
+    let web = Arc::<Addresses>::default();
+    web.0.lock().unwrap().extend([(at("one"), large(RED)), (at("two"), large(BLUE))]);
+    let mut composed = world.compose();
+    composed.environment.drawings = Some(DrawingDesk::new(None, Some(web.clone())));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, false);
+    answered(&world, &mut rt, &format!("![One]({})\n\n![Two]({})", at("one"), at("two")));
+    by_itself(&mut rt, "both pictures", |rt| {
+        ["One", "Two"].iter().all(|words| picture(rt, words).is_some_and(|shown| shown.rect[2..] == [40.0, 24.0]))
+    });
+
+    let other = file([0, 0, 0, 255]);
+    web.0.lock().unwrap().extend([(at("one"), other.clone()), (at("two"), other)]);
+    let mut saved = Vec::new();
+    for words in ["One", "Two"] {
+        picks(&mut rt, words, "save");
+        until(&mut rt, "the question where it goes", |rt| rt.file_dialog().is_some());
+        let name = rt.file_dialog().unwrap().1.file_name.clone().unwrap();
+        let place = world.folder.path.join(words);
+        save_to(&mut rt, Some(&place));
+        until(&mut rt, "the file", |_| place.exists());
+        let there = decode_icon(&fs::read(&place).unwrap()).expect("a whole picture");
+        saved.push((name, there.width, <[u8; 4]>::try_from(&there.rgba[..4]).unwrap()));
+    }
+    assert_eq!(saved, [(String::from("one.png"), 40, RED), (String::from("two.png"), 40, BLUE)]);
+    assert_eq!(error(&rt), None);
     world.nothing_left_this_computer();
 }
 

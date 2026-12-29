@@ -222,6 +222,12 @@ impl ModelEngine {
         self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(outcome));
     }
 
+    /// Something woke the chat of the run, and its turn goes on.
+    pub fn goes_on(&self, staged: &StagedPromptRef) {
+        let turn = TurnId::new(format!("turn_{}", staged.message_id)).unwrap();
+        self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Running(turn));
+    }
+
     pub fn calls(&self) -> (usize, usize, usize, usize) {
         (
             self.stages.lock().unwrap().len(),

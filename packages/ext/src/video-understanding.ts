@@ -90,7 +90,12 @@ export function createCloudVideoTool(deps: {
     }
     context.signal.addEventListener("abort", cancel, { once: true })
     try {
-      let current = reply(await deps.bridge.video({ action: "start", call, request: await prepare() }))
+      const request = await prepare()
+      // The app may answer only once the cloud has the clip, so what goes out is told before.
+      await context.progress({
+        [VIDEO_PROGRESS_KEY]: { phase: "uploading", completed: 0, total: request.clip.bytes, unit: "bytes" },
+      })
+      let current = reply(await deps.bridge.video({ action: "start", call, request }))
       requestId = current.requestId
       if (context.signal.aborted) {
         await deps.bridge.video({ action: "cancel", call, requestId })

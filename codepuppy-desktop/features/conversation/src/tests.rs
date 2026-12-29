@@ -82,6 +82,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
     ToolCardView {
         name: text(name),
         summary: about.map(text),
+        file: None,
         purpose: None,
         error: None,
         cause: None,
@@ -89,14 +90,45 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         work_model: None,
         chat: None,
         install: None,
+        progress: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
         time: TimeView::default(),
+        picture: None,
         expanded: None,
         connector_calls: Vec::new(),
         tasks: Vec::new(),
+        given: Vec::new(),
     }
+}
+
+/// The call `part` that has the cloud make a picture, which is as `standing` says.
+fn made_picture(part: &str, standing: PictureStanding) -> TimelineRowView {
+    let call = card("cloud_image_generate", ToolSourceView::Cloud, Some("一只橘猫"), ToolStatusView::Done);
+    let picture = Some(Box::new(MadePictureView { prompt: text("一只橘猫"), standing }));
+    row(part, TimelineItemView::ToolCard(ToolCardView { picture, ..call }))
+}
+
+/// Every way it can be with a picture.
+fn standings() -> Vec<PictureStanding> {
+    let picture = codepuppy_ui::components::Picture { width: 1, height: 1, rgba: vec![255; 4].into() };
+    let digest = Some(codepuppy_contracts::primitives::Sha256Digest::from_bytes([0xab; 32]));
+    let (why, help) = (Message::PictureKeptNetwork, Message::PictureKeptNetworkHelp);
+    let refused =
+        |why, help, is_about_money| PictureStanding::Refused { why, help, is_about_money, is_fault: !is_about_money };
+    vec![
+        PictureStanding::Made,
+        PictureStanding::Fetched,
+        PictureStanding::Saved { path: text("a.png"), picture: Some(picture), pixels: Some((1024, 768)), digest },
+        PictureStanding::Saved { path: text("a.png"), picture: None, pixels: None, digest: None },
+        PictureStanding::Kept { why, help, is_had: true },
+        PictureStanding::Kept { why, help, is_had: false },
+        refused(Message::PictureRefusedWallet, Message::PictureRefusedWalletHelp, true),
+        refused(Message::PictureRefusedNetwork, Message::PictureRefusedNetworkHelp, false),
+        PictureStanding::Cancelled,
+        PictureStanding::Untold,
+    ]
 }
 
 /// `card` once it failed because of `why`.
@@ -373,6 +405,7 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         ViewProps { models: models_open(), ..typed("hi") },
         ViewProps { offers: Some(offers()), ..typed("/") },
         whole(),
+        chat((0..).zip(standings()).map(|(at, how)| made_picture(&format!("call_{at}"), how)).collect()),
     ];
     for state in states {
         for locale in Locale::ALL {
@@ -554,6 +587,34 @@ fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
     assert!(shows(&rt, "Code Puppy 云 · 云端"));
 }
 
+/// A picture stands under the answer of its turn, with what can be done with it as it is and nothing else.
+#[test]
+fn a_picture_stands_in_its_turn_with_what_can_be_done_with_it() {
+    use PicturePress::{FetchAgain, Open, SaveCopy, TopUp, View};
+    let every = [("view", View), ("save", SaveCopy), ("open", Open), ("again", FetchAgain), ("top-up", TopUp)];
+    let wanted: [&[PicturePress]; 10] =
+        [&[], &[], &[View, SaveCopy, Open], &[], &[FetchAgain], &[], &[TopUp], &[], &[], &[]];
+    let card = "conversation/item-call_1:picture";
+    for (standing, wanted) in standings().into_iter().zip(wanted) {
+        let is_told = standing != PictureStanding::Untold;
+        let rows = vec![asked("msg_1", "画一张"), made_picture("call_1", standing.clone()), said("answer", "画好了")];
+        let props = chat(rows);
+        let mut rt = runtime(&props);
+        assert_eq!((find(&rt, card).is_some(), shows(&rt, "一只橘猫")), (is_told, is_told), "{standing:?}");
+        if is_told {
+            let upper = |key: &str| element(&rt, key).rect[1];
+            assert!(upper("conversation/item-answer:body") < upper(card), "{standing:?}");
+        }
+        for (name, press) in every {
+            let key = format!("{card}:{name}");
+            let part = PartId::new("call_1").unwrap();
+            let does = find(&rt, &key).and_then(|_| does(&mut rt, &props, &key));
+            let offered = wanted.contains(&press).then_some(FeatureAction::Picture { part, press });
+            assert_eq!(does, offered, "{name} of {standing:?}");
+        }
+    }
+}
+
 /// Two turns: one that lists a folder, reads what is not there and another file for a while, and one that goes on.
 fn timed() -> ViewProps {
     let step = |part: &str, name: &str, about: &str, time| {
@@ -629,7 +690,7 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
 
 /// `card` with what it gave.
 fn gave(result: StepResult, card: ToolCardView) -> ToolCardView {
-    ToolCardView { result: Some(result), ..card }
+    ToolCardView { result: Some(Box::new(result)), ..card }
 }
 
 /// The words of what is open on the page.
@@ -800,18 +861,19 @@ fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
 /// A step leads to the file it wrote and to the chat of the subagent it sent out, whatever is in the name of the file.
 #[test]
 fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
-    let used = |part: &str, name: &str, about: &str, status| {
-        row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
+    let used = |part: &str, name: &str, file: Option<&str>, status| {
+        let called = card(name, ToolSourceView::Builtin, Some("docs/what it says.md"), status);
+        row(part, TimelineItemView::ToolCard(ToolCardView { file: file.map(text), ..called }))
     };
     let mut task = card("subagent", ToolSourceView::Builtin, Some("核对数字"), ToolStatusView::Done);
     task.chat = Some(Box::new(SessionId::new("ses_child").unwrap()));
     let props = chat(vec![
         asked("msg_1", "改一下"),
-        used("edit", "edit", "docs/100% #1?.md", ToolStatusView::Done),
-        used("write", "write", "/work/out.md", ToolStatusView::Error),
-        used("read", "read", "a.md", ToolStatusView::Done),
+        used("edit", "edit", Some("docs/100%  #1?.md"), ToolStatusView::Done),
+        used("write", "write", Some("/work/out.md"), ToolStatusView::Error),
+        used("read", "read", None, ToolStatusView::Done),
         row("task", TimelineItemView::ToolCard(task)),
-        used("lost", "subagent", "没开始", ToolStatusView::Error),
+        used("lost", "subagent", None, ToolStatusView::Error),
         said("answer", "好了"),
     ]);
     let mut rt = runtime(&props);
@@ -827,7 +889,7 @@ fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
         found
     };
     let file = |link: &str| Some((text("在面板打开"), FeatureAction::OpenLink(text(link))));
-    assert_eq!(leads("edit"), file("./docs/100%25 %231%3F.md"));
+    assert_eq!(leads("edit"), file("./docs/100%25  %231%3F.md"));
     assert_eq!(leads("write"), file("/work/out.md"));
     assert_eq!(leads("read"), None);
     let child = FeatureAction::OpenChat(SessionId::new("ses_child").unwrap());
@@ -887,7 +949,8 @@ fn a_step_shows_the_icon_of_the_tool_it_is_about() {
 
 fn task(id: &str, state: TaskStateView) -> TaskView {
     let tool = text("draw-c1");
-    TaskView { id: text(id), tool, state, percent: None, detail: None, result: None, made: Vec::new() }
+    let is_ending = state == TaskStateView::Cancelling;
+    TaskView { id: text(id), tool, state, is_ending, percent: None, detail: None, result: None, made: Vec::new() }
 }
 
 #[test]
@@ -909,6 +972,7 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
         (TaskStateView::NeedsInput, "等待你补充信息"),
         (TaskStateView::Reconnecting, "正在重新连接…"),
         (TaskStateView::NeedsSignIn, "需要重新登录该服务"),
+        (TaskStateView::NotCancelled, "没能取消，请再试一次"),
     ] {
         let (mut rt, props) = shown(task("k/t", state));
         assert_eq!(label(&rt, "conversation/item-step:task-0:words"), format!("draw-c1 · {words}"));
@@ -917,6 +981,13 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     let (mut rt, props) = shown(task("k/t", TaskStateView::Cancelling));
     assert_eq!(label(&rt, cancel), "正在取消…");
     assert_eq!(does(&mut rt, &props, cancel), None, "it is asked once");
+    let waits = TaskView { is_ending: true, ..task("k/t", TaskStateView::Reconnecting) };
+    let (mut rt, props) = shown(waits);
+    assert_eq!(label(&rt, "conversation/item-step:task-0:words"), "draw-c1 · 正在重新连接…", "that is why it waits");
+    assert_eq!((label(&rt, cancel).as_str(), does(&mut rt, &props, cancel)), ("正在取消…", None));
+    // A press that was on its way as the button changed asks for nothing more.
+    let late = choose(CONNECTOR_TASKS, turns::mark(&PartId::new("step").unwrap()));
+    assert_eq!(intent_action(&props, late), None);
 
     // It is over: what came of it is there, and nothing is left to end.
     let made = vec![text("图.svg")];
@@ -1619,6 +1690,65 @@ fn a_turn_that_is_over_lists_the_files_it_left() {
     assert!(find(&rt, &key(23)).is_some() && find(&rt, &key(24)).is_none() && shows(&rt, "另有 6 个文件"));
 }
 
+/// `TimelineMediaRow` and `TimelineArtifactRows` of the released client. What a task made is shown once however often the
+/// assistant asks about the task, and has no press before it is saved.
+#[test]
+fn the_files_the_assistant_hands_over_stand_under_the_answer_and_open_beside_the_chat() {
+    let given = |part: &str, name: &str, mime: Option<&str>, place: GivenPlace| {
+        let file = sent_as(part, AttachmentChipView { url: String::new(), ..file("", name) });
+        GivenFileView { file, mime: mime.map(text), place }
+    };
+    let task =
+        |path: Option<&str>| GivenPlace::Task { run: text("job_1"), id: Some(text("art_1")), path: path.map(text) };
+    let mut chart = given("tool:read:file:1", "chart.png", Some("image/png"), GivenPlace::Call);
+    chart.file = pictured((640, 480), chart.file);
+    let page = |files: [Option<&str>; 2]| {
+        let step = |part: &str, name: &str, given: Vec<GivenFileView>| {
+            row(
+                part,
+                TimelineItemView::ToolCard(ToolCardView {
+                    given,
+                    ..card(name, ToolSourceView::Builtin, None, ToolStatusView::Done)
+                }),
+            )
+        };
+        let [first, again] = files.map(|path| given("tool:status:file:0", "report.md", None, task(path)));
+        chat(vec![
+            asked("msg_1", "画一张图"),
+            step(
+                "tool:read",
+                "read",
+                vec![chart.clone(), given("tool:read:file:2", "a.pdf", Some("application/pdf"), GivenPlace::Call)],
+            ),
+            step("tool:status", "cloud_status", vec![first]),
+            step("tool:again", "cloud_status", vec![again]),
+            said("answer", "好了。"),
+        ])
+    };
+    let keys =
+        ["tool:read:given-0", "tool:read:given-1", "tool:status:given-0"].map(|key| format!("conversation/item-{key}"));
+    let saved = page([Some(".codepuppy/runs/job_1/artifacts/report.md"); 2]);
+    let mut rt = runtime(&saved);
+    assert!(["chart.png", "PNG", "a.pdf", "PDF", "report.md", "MD"].into_iter().all(|words| shows(&rt, words)));
+    let (answer, first) = (element(&rt, "conversation/item-answer:body"), element(&rt, &keys[0]));
+    assert!(answer.rect[1] < first.rect[1], "under the answer");
+    assert!(find(&rt, "conversation/item-tool:again:given-0").is_none(), "it is the same file");
+    assert_eq!(label(&rt, &keys[0]), "打开 chart.png");
+    let opens = |part: &str| {
+        let (message_id, part_id) = (message("msg_answer"), PartId::new(part).unwrap());
+        Some(FeatureAction::OpenPreview(PreviewResourceRef::RichBlock { message_id, part_id }))
+    };
+    assert_eq!(does(&mut rt, &saved, &keys[0]), opens("tool:read:file:1"));
+    assert_eq!(does(&mut rt, &saved, &keys[1]), opens("tool:read:file:2"));
+    let link = FeatureAction::OpenLink(text("./.codepuppy/runs/job_1/artifacts/report.md"));
+    assert_eq!(does(&mut rt, &saved, &keys[2]), Some(link));
+
+    let rt = runtime(&page([None; 2]));
+    assert!(shows(&rt, "report.md") && element(&rt, &keys[2]).role != "button", "it is not here yet");
+    assert_eq!(saved.message_of(&PartId::new("tool:read:file:1").unwrap()), Some(&message("msg_answer")));
+    assert_eq!(saved.message_of(&PartId::new("tool:read:file:9").unwrap()), None);
+}
+
 /// A press only carries a number, and other rows may stand there by the time it arrives.
 #[test]
 fn a_press_in_a_message_means_what_it_was_drawn_for() {
@@ -1980,12 +2110,13 @@ fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
     assert_eq!(label(&rt, QUEUE), "排队的输入");
     assert!(shows(&rt, "顺便列出待办") && shows(&rt, "正在插入"), "one of them goes into the answer already");
     let entry = |index: usize, entry: usize| menu_item_key(&queued_menu_key(QUEUE, index), entry);
-    // One that goes into the answer already has the same two: the press that made it so may have failed half way.
+    // One that goes into the answer already has the same three: the press that made it so may have failed half way.
     let does_each = |rt: &mut Runtime<Window>, props: &ViewProps| {
         for (index, id) in [(0, "in_1"), (1, "in_2")] {
             for (at, words, action) in [
                 (0, "立即发送", FeatureAction::SteerQueued(item(id))),
-                (2, "移除", FeatureAction::CancelQueued(item(id))),
+                (1, "退回编辑", FeatureAction::TakeBackQueued(item(id))),
+                (3, "移除", FeatureAction::CancelQueued(item(id))),
             ] {
                 press(rt, &queued_menu_key(QUEUE, index));
                 assert_eq!(label(rt, &entry(index, at)), words, "{id}");
@@ -2000,7 +2131,7 @@ fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
     // What a stop left waiting is sent or taken back all the same.
     let idle = ViewProps { execution: ExecutionView::Idle, approval: None, approval_subject: None, ..props };
     does_each(&mut runtime(&idle), &idle);
-    assert_eq!(intent_action(&idle, choose(QUEUE, 5)), None);
+    assert_eq!(intent_action(&idle, choose(QUEUE, 3 * idle.queued.len())), None);
 }
 
 #[test]
@@ -2055,9 +2186,11 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
     assert!(find(&runtime(&typed("hi")), HELD).is_none());
     let catalog = I18nCatalog::new(Locale::ZhCn);
     let follows = catalog.text(Message::ConversationFollows);
-    for (submission, why) in
-        [(SubmissionState::Held, "引擎正在启动，就绪后自动发送"), (SubmissionState::Follows, follows)]
-    {
+    for (submission, why) in [
+        (SubmissionState::Held, "引擎正在启动，就绪后自动发送"),
+        (SubmissionState::Follows, follows),
+        (SubmissionState::AwaitsAccount, "账户信息读取失败"),
+    ] {
         let held = ViewProps { submission, ..typed("hi") };
         let mut rt = runtime(&held);
         assert!(element(&rt, HELD).role == "status" && shows(&rt, why), "{submission:?}");
@@ -2068,6 +2201,17 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
         assert_eq!(intent_action(&emptied, ENTER), None);
         assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
     }
+}
+
+/// Nobody could read who is signed in, and the message waits for that: the line has the way to sign in.
+#[test]
+fn a_message_that_waits_for_the_sign_in_offers_that() {
+    let held = ViewProps { submission: SubmissionState::AwaitsAccount, ..typed("hi") };
+    let mut rt = runtime(&held);
+    assert!(shows(&rt, "就绪后自动发送"));
+    assert_eq!(does(&mut rt, &held, HELD_SIGN_IN), Some(FeatureAction::Page(PageAction::SignIn)));
+    let sign_in = UiIntent::from(Command::AccountSignIn);
+    assert_eq!(intent_action(&typed("hi"), sign_in), None, "nothing waits for it");
 }
 
 /// The engine does not come. Whatever waits for it goes on by itself, so the page says for how long that takes already,
@@ -2254,6 +2398,11 @@ fn a_file_says_how_it_gets_to_the_model() {
                 picture: Some(PictureView::Unseen),
                 ..file("file:///a/动图.gif", "动图.gif")
             },
+            // The model gets this one as the text it is written in.
+            AttachmentChipView {
+                way: Some(Message::ConversationAttachmentInline),
+                ..pictured((40, 30), file("file:///a/架构图.svg", "架构图.svg"))
+            },
         ],
         picture_route,
         ..chat(answered())
@@ -2261,7 +2410,7 @@ fn a_file_says_how_it_gets_to_the_model() {
     let props = attached(PictureRoute::Told);
     let mut rt = runtime(&props);
     let list = element(&rt, "conversation/composer:files");
-    assert_eq!((list.role, list.label.as_deref()), ("list", Some("4 个附件")));
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("5 个附件")));
     let at = |index: usize| format!("{ATTACHED_FILES}#{index}");
     let read_as = |rt: &Runtime<Window>, index: usize| read(rt, &at(index)).description().map(str::to_owned);
     assert_eq!([0, 3].map(|index| read_as(&rt, index)), [Some(text("本机读取 · 1.5 MB")), Some(text("2 KB"))]);
@@ -3034,6 +3183,32 @@ fn subagent_step_shows_work_model_payer_and_instead_of_without_collapsing_distin
     let second = label(&rt, "conversation/item-call_2");
     assert!(first.contains("Claude Sonnet 4 · 自带密钥"), "{first:?}");
     assert!(second.contains("DeepSeek V4 Flash · 平台计费 · 未用 Claude Opus 4"), "{second:?}");
+}
+
+/// A call that tells how far it is says so on its line and over the steps, in the place of what it does. Another tool of
+/// ours without words of its own does as well.
+#[test]
+fn a_step_says_how_far_it_is_with_a_video() {
+    let at = |name: &str, source: ToolSourceView, does: Message, amount: &str| ToolCardView {
+        progress: Some(Box::new(StepProgress { does, amount: text(amount) })),
+        ..card(name, source, Some("里面说了什么"), ToolStatusView::Running)
+    };
+    let shown = |call: ToolCardView| {
+        let rows = vec![asked("msg_1", "看看这个视频"), row("call_1", TimelineItemView::ToolCard(call))];
+        let props = ViewProps { execution: ExecutionView::Running, ..chat(rows) };
+        assert_eq!(view(&props).validate(), Ok(()));
+        // The steps of a turn that runs are shown already.
+        let rt = runtime(&props);
+        (label(&rt, "conversation/turn-msg_1:steps"), label(&rt, "conversation/item-call_1"))
+    };
+    let (now, step) =
+        shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUploading, "0 B / 3.5 MB"));
+    assert!(now.contains("正在上传") && now.contains("0 B / 3.5 MB"), "{now:?}");
+    assert!(step.contains("正在上传") && step.contains("0 B / 3.5 MB") && !step.contains("里面说了什么"), "{step:?}");
+    let (now, step) = shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUnderstanding, ""));
+    assert!(now.contains("正在理解视频") && step.contains("正在理解视频"), "{now:?} {step:?}");
+    let (now, step) = shown(at("transcript", ToolSourceView::Bundled, Message::StepVideoTranscribing, "01:05 / 10:00"));
+    assert!(now.contains("正在转写") && step.contains("01:05 / 10:00"), "{now:?} {step:?}");
 }
 
 #[test]

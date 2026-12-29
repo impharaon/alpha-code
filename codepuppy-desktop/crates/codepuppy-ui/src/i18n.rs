@@ -707,6 +707,25 @@ messages! {
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    ActivityTitle = "activity.title" { zh: "后台活动", en: "Background activity" }
+    ActivityGoesOn = "activity.goes-on" { zh: "{} 项进行中", en: "{} in progress" }
+    ActivityEnded = "activity.ended" { zh: "最近完成", en: "Recently finished" }
+    ActivityCloud = "activity.cloud" { zh: "云端", en: "Cloud" }
+    ActivityFor = "activity.for" { zh: "已用", en: "Running for" }
+    ActivityOpen = "activity.open" { zh: "回到对话", en: "Back to the conversation" }
+    ActivityStop = "activity.stop" { zh: "取消 {}", en: "Cancel {}" }
+    ActivityNotFetched = "activity.not-fetched" { zh: "结果没能取回本机", en: "The results couldn’t be brought to this computer" }
+    ActivityFetchAgain = "activity.fetch-again" {
+        zh: "取回结果没成功，正在重试",
+        en: "The results didn’t arrive. Trying again"
+    }
+    ActivityNotDone = "activity.not-done" { zh: "任务没有完成", en: "The task wasn’t finished" }
+    ActivityNotBegun = "activity.not-begun" { zh: "任务没能开始", en: "The task couldn’t be started" }
+    ActivitySignIn = "activity.sign-in" { zh: "需要重新登录", en: "Sign in again" }
+    ActivityAllowance = "activity.allowance" { zh: "会员额度已用完", en: "The plan allowance is used up" }
+    ActivityWallet = "activity.wallet" { zh: "钱包余额不够", en: "The wallet balance is too low" }
+    ActivitySuspended = "activity.suspended" { zh: "账户已被停用", en: "The account is suspended" }
+    ActivityRetired = "activity.retired" { zh: "这项云端功能已停用", en: "This cloud feature is no longer available" }
     ProblemsTitle = "problems.title" { zh: "未恢复问题", en: "Unresolved problems" }
     ProblemsNone = "problems.none" { zh: "当前没有未恢复的问题", en: "There are no unresolved problems" }
     ProblemsAllWell = "problems.all-well" { zh: "正常", en: "All well" }
@@ -1605,6 +1624,107 @@ messages! {
         zh: "没能打开这个文件夹，请重新选择。",
         en: "This folder could not be opened. Choose another one."
     }
+    CloudReviewStart = "cloud.review.start" { zh: "发送 Git 代码改动", en: "Send Git changes" }
+    CloudReviewProject = "cloud.review.project" {
+        zh: "选择要审查的项目目录",
+        en: "Pick the project directory to review"
+    }
+    CloudFilesChoose = "cloud.files.choose" { zh: "选择本次上传的文件", en: "Choose the files to send" }
+    CloudFilesPick = "cloud.files.pick" { zh: "选择文件并发送", en: "Select files & send" }
+    CloudFilesHint = "cloud.files.hint" {
+        zh: "只读取和发送你明确选择的文件。每次发现受保护信息都会请你确认；未发现时会直接发送。",
+        en: "Only the files you explicitly select are read and sent. Each time protected information is found, you are asked to confirm; otherwise, the files are sent directly."
+    }
+    CloudFilesTitle = "cloud.files.title" {
+        zh: "请确认发送到 Code Puppy 云的内容",
+        en: "Confirm what to send to Code Puppy Cloud"
+    }
+    CloudFilesIntro = "cloud.files.intro" {
+        zh: "本次代码审查任务只发送你明确选择的文件。其中发现了可能需要保护的信息，请确认后再发送。",
+        en: "The code review task sends only the files you explicitly selected. They contain information that may need protection. Please confirm before sending."
+    }
+    CloudFilesFound = "cloud.files.found" {
+        zh: "这次发送包含受隐私保护的信息",
+        en: "This upload contains protected information"
+    }
+    CloudFilesContact = "cloud.files.contact" {
+        zh: "{} 个文件可能含有邮箱或电话号码",
+        en: "{} files may contain email addresses or phone numbers"
+    }
+    CloudFilesIdentity = "cloud.files.identity" {
+        zh: "{} 个文件含疑似个人身份信息",
+        en: "{} file(s) contain possible personal identity information"
+    }
+    CloudFilesCredential = "cloud.files.credential" {
+        zh: "{} 个文件可能含有密码、令牌等登录凭据",
+        en: "{} files may contain credentials such as passwords or tokens"
+    }
+    CloudFilesProtected = "cloud.files.protected" {
+        zh: "{} 个文件位于存放凭据或其它受保护内容的路径",
+        en: "{} files are in paths used for credentials or other protected content"
+    }
+    CloudFilesOnly = "cloud.files.only" { zh: "仅发送明确选择的文件", en: "Only the selected files" }
+    CloudFilesOnlyHint = "cloud.files.only-hint" {
+        zh: "项目中的其它文件不会被发送",
+        en: "No other project files will be sent"
+    }
+    CloudFilesCount = "cloud.files.count" { zh: "{} 个文件，共 {}", en: "{} files, {} in total" }
+    CloudFilesList = "cloud.files.list" { zh: "查看清单", en: "View manifest" }
+    CloudFilesFlagged = "cloud.files.flagged" { zh: "含隐私信息", en: "Protected info" }
+    CloudFilesPurpose = "cloud.files.purpose" { zh: "用途", en: "Purpose" }
+    CloudFilesPurposeReview = "cloud.files.purpose-review" {
+        zh: "分析所选文件并提供整理后的审查意见。内容只用于本次任务，不用于训练。",
+        en: "Analyze the selected files and provide organized review feedback. The content is used only for this task, not for training."
+    }
+    CloudFilesRetention = "cloud.files.retention" { zh: "保留", en: "Retention" }
+    CloudFilesRetentionStandard = "cloud.files.retention-standard" {
+        zh: "内容按 Code Puppy 的标准任务保留策略保存，你可随时申请提前删除。",
+        en: "Content is stored under Code Puppy's standard task retention policy. You can request early deletion at any time."
+    }
+    CloudFilesCovers = "cloud.files.covers" {
+        zh: "同意仅对上面列出的文件有效。取消后，不会发送内容，也不会创建云端记录。",
+        en: "This consent applies only to the files listed above. Canceling sends no content and creates no cloud record."
+    }
+    CloudFilesSend = "cloud.files.send" { zh: "同意并发送", en: "Agree & send" }
+    CloudFilesUnasked = "cloud.files.unasked" {
+        zh: "检查未发现受保护信息，文件已直接发送。",
+        en: "The check found no protected information, so the files were sent without further confirmation."
+    }
+    CloudFilesUnread = "cloud.files.unread" {
+        zh: "无法读取或确认所选文件范围，本次没有发送内容。请重新选择文件。",
+        en: "The selected file scope could not be read or confirmed. Nothing was sent. Select the files again."
+    }
+    CloudFilesNoPermit = "cloud.files.no-permit" {
+        zh: "暂时无法取得本次上传所需的凭据，没有发送内容。请稍后重试。",
+        en: "Credentials for this upload could not be prepared. Nothing was sent. Try again later."
+    }
+    CloudFilesTooMany = "cloud.files.too-many" {
+        zh: "一次最多发送 256 个文件。请减少文件数量后重试。",
+        en: "You can send up to 256 files at a time. Select fewer files and try again."
+    }
+    CloudFilesTooMuch = "cloud.files.too-much" {
+        zh: "所选文件总量超过 100 MiB。请减少文件或缩小文件大小后重试。",
+        en: "The selected files exceed 100 MiB in total. Select fewer or smaller files and try again."
+    }
+    CloudFilesTooLarge = "cloud.files.too-large" {
+        zh: "本次上传请求超过 256 KiB。请减少所选文件或缩短文本内容后重试。",
+        en: "This upload request exceeds 256 KiB. Select fewer files or shorten the text content and try again."
+    }
+    CloudFilesNotText = "cloud.files.not-text" {
+        zh: "这里只支持上传 UTF-8 文本文件。请换用符合格式的文件。",
+        en: "Only UTF-8 text files can be uploaded here. Choose files in that format."
+    }
+    CloudReviewScope = "cloud.review.scope" { zh: "审查范围: {}", en: "Review scope: {}" }
+    CloudReviewUncommitted = "cloud.review.uncommitted" { zh: "未提交的改动", en: "uncommitted changes" }
+    CloudReviewLastCommit = "cloud.review.last-commit" { zh: "最近一次提交", en: "last commit" }
+    CloudReviewNothing = "cloud.review.nothing" {
+        zh: "没有找到可审查的代码改动：当前没有未提交的改动，也没有可用的最近一次提交改动。",
+        en: "No code changes were found to review: there are no uncommitted changes or available changes from the most recent commit."
+    }
+    CloudReviewUnread = "cloud.review.unread" {
+        zh: "无法读取所选项目的 Git 改动。请确认选择的是 Git 仓库并且可以读取。",
+        en: "Git changes could not be read from the selected project. Make sure it is a readable Git repository."
+    }
     CloudKindResearch = "cloud.kind.research" { zh: "调研", en: "Research" }
     CloudKindReview = "cloud.kind.review" { zh: "代码审查", en: "Code review" }
     CloudKindDocs = "cloud.kind.docs" { zh: "写文档", en: "Documentation" }
@@ -1684,6 +1804,21 @@ messages! {
     CustomizationScopeProject = "customization.scope.project" { zh: "当前项目", en: "This project" }
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
+    CustomizationWrittenReady = "customization.written.ready" { zh: "已开启，可以使用", en: "Enabled and ready to use" }
+    CustomizationSelfMade = "customization.written.self-made" { zh: "自建", en: "Self-authored" }
+    CustomizationNoDescription = "customization.written.no-description" {
+        zh: "尚未填写说明",
+        en: "No description provided"
+    }
+    CustomizationModePrimary = "customization.mode.primary" { zh: "可直接选用", en: "Pick it directly" }
+    CustomizationModeSubagent = "customization.mode.subagent" {
+        zh: "由其它助手调用",
+        en: "Called by other assistants"
+    }
+    CustomizationModeAll = "customization.mode.all" {
+        zh: "可直接选用，也可由其它助手调用",
+        en: "Pick it directly or let other assistants call it"
+    }
     CustomizationSearchConnectors = "customization.search.connectors" { zh: "搜索连接器", en: "Search connectors" }
     CustomizationSearchSkills = "customization.search.skills" { zh: "搜索技能", en: "Search skills" }
     CustomizationSearchAgents = "customization.search.agents" { zh: "搜索助手", en: "Search agents" }
@@ -1838,6 +1973,34 @@ messages! {
     CustomizationToolQuestion = "customization.tool.question" { zh: "向你提问", en: "Ask you questions" }
     CustomizationToolAgent = "customization.tool.agent" { zh: "调用子助手", en: "Use other agents" }
     CustomizationToolSkill = "customization.tool.skill" { zh: "使用技能", en: "Use skills" }
+    CustomizationCalls = "customization.calls" { zh: "调用记录", en: "Calls" }
+    CustomizationCallTime = "customization.call.time" { zh: "时间", en: "Time" }
+    CustomizationCallResult = "customization.call.result" { zh: "结果", en: "Result" }
+    CustomizationCallTook = "customization.call.took" { zh: "用时", en: "Duration" }
+    CustomizationCallDone = "customization.call.done" { zh: "成功", en: "Succeeded" }
+    CustomizationCallFailed = "customization.call.failed" { zh: "失败", en: "Failed" }
+    CustomizationCallRunning = "customization.call.running" { zh: "进行中", en: "Running" }
+    CustomizationCallsNone = "customization.calls.none" { zh: "还没有调用过", en: "No calls yet" }
+    CustomizationCallsUnread = "customization.calls.unread" {
+        zh: "没能读取调用记录，请重试。",
+        en: "Couldn’t read the calls. Try again."
+    }
+    CustomizationCallsRecent = "customization.calls.recent" { zh: "最近 {} 次", en: "Latest {}" }
+    CustomizationCallsMore = "customization.calls.more" { zh: "显示更多", en: "Show more" }
+    CustomizationToolsOf = "customization.tools.of" { zh: "筛选连接器", en: "Filter connectors" }
+    CustomizationToolsOfAll = "customization.tools.of-all" { zh: "全部连接器", en: "All connectors" }
+    CustomizationToolsWhole = "customization.tools.whole" { zh: "整组默认", en: "Group default" }
+    CustomizationToolsAllowed = "customization.tools.default-allowed" { zh: "默认（免问）", en: "Default (don’t ask)" }
+    CustomizationToolsAsked = "customization.tools.default-asked" { zh: "默认（询问）", en: "Default (ask)" }
+    CustomizationToolsDenied = "customization.tools.default-denied" { zh: "默认（停用）", en: "Default (off)" }
+    CustomizationToolFollows = "customization.tool.follows" { zh: "跟随默认", en: "Follow default" }
+    CustomizationToolAlways = "customization.tool.always" { zh: "始终启用", en: "Always allow" }
+    CustomizationToolRisk = "customization.tool.risk" { zh: "风险", en: "Risk" }
+    CustomizationToolReads = "customization.tool.reads" { zh: "只读", en: "Read-only" }
+    CustomizationToolChanges = "customization.tool.changes" { zh: "修改", en: "Makes changes" }
+    CustomizationToolDestroys = "customization.tool.destroys" { zh: "高危", en: "High risk" }
+    /// Leaves two places open: how many the search left, and how many there are.
+    CustomizationToolsFound = "customization.tools.found" { zh: "{} / {} 项", en: "{} / {} items" }
     CustomizationFiles = "customization.part.files" { zh: "附带文件", en: "Files" }
     CustomizationFile = "customization.part.file" { zh: "文件", en: "File" }
     CustomizationTool = "customization.part.tool" { zh: "工具", en: "Tool" }
@@ -2038,9 +2201,145 @@ messages! {
         en: "Language server diagnostics are ready"
     }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
+    CustomizationAddFolder = "customization.source.folder" { zh: "从文件夹导入", en: "Import from folder" }
+    CustomizationAddGit = "customization.source.git" { zh: "从 Git 地址导入", en: "Import from Git URL" }
+    CustomizationGitAddress = "customization.source.git.address" { zh: "Git 仓库地址", en: "Git repository address" }
+    CustomizationGitHint = "customization.source.git.hint" {
+        zh: "填写 Git 仓库地址，添加整个插件包。市场目录会列出插件，点选哪个就添加哪个。",
+        en: "Enter a Git repository address to add the whole plugin package. A marketplace lists individual plugins; only the one you select is added."
+    }
+    CustomizationGitAdd = "customization.source.git.add" { zh: "导入", en: "Import" }
+    CustomizationGitUnread = "customization.source.git.unread" {
+        zh: "未能读取 Git 插件来源，请检查地址后重试。原因：{}",
+        en: "Could not read the Git plugin source. Check the address and try again. Reason: {}"
+    }
+    CustomizationGitInvalid = "customization.source.git.invalid" {
+        zh: "请使用以 https:// 开头、受支持的 Git 仓库地址。",
+        en: "Use a supported Git repository address starting with https://."
+    }
+    CustomizationMarket = "customization.source.market" { zh: "市场插件", en: "Marketplace plugins" }
+    CustomizationChooseFolder = "customization.source.choose-folder" {
+        zh: "选择要添加的插件文件夹",
+        en: "Choose the plugin folder to add"
+    }
+    CustomizationFolderUnread = "customization.source.folder.unread" {
+        zh: "未能读取所选插件文件夹，请重试。",
+        en: "Could not read the selected plugin folder. Try again."
+    }
+    CustomizationSourceUnread = "customization.source.unread" {
+        zh: "未能读取插件来源，请重试。原因：{}",
+        en: "Could not read the plugin source. Try again. Reason: {}"
+    }
+    CustomizationSourceNetwork = "customization.source.network" {
+        zh: "网络连接失败，请重试。",
+        en: "Network connection failed. Try again."
+    }
+    CustomizationSourceTooLarge = "customization.source.too-large" {
+        zh: "来源内容过大，未能读取。",
+        en: "The source is too large to read."
+    }
+    CustomizationSourceContent = "customization.source.content" {
+        zh: "未能读取插件内容，请检查后重试。",
+        en: "Could not read the plugin content. Check it and try again."
+    }
+    CustomizationSourceNothing = "customization.source.nothing" {
+        zh: "此包没有可启用的技能或 MCP。",
+        en: "This package has no supported skills or MCP servers to enable."
+    }
+    CustomizationProgramsMissing = "customization.source.programs" {
+        zh: "这台电脑上没找到 {}：扩展照常安装，但相关连接器要等装好它之后才能启动。",
+        en: "{} was not found on this computer. The extension is installed all the same, but the related connectors cannot start until it is there."
+    }
+    CustomizationSourceOwn = "customization.source.own" { zh: "我的插件", en: "My plugin" }
+    CustomizationSourceGit = "customization.source.repository" { zh: "Git 仓库", en: "Git repository" }
+    CustomizationSourceClaude = "customization.source.claude" { zh: "Claude 插件市场", en: "Claude plugin marketplace" }
+    CustomizationSourceCodex = "customization.source.codex" { zh: "Codex 插件市场", en: "Codex plugin marketplace" }
+    CustomizationSourceNpm = "customization.source.npm" { zh: "npm 插件包", en: "npm plugin package" }
+    CustomizationSourceRegistry = "customization.source.registry" { zh: "官方 MCP", en: "Official MCP" }
+    CustomizationNotRunning = "customization.not-running" { zh: "未能启用：{}", en: "Could not enable: {}" }
+    CustomizationNotRunningDefinition = "customization.not-running.definition" {
+        zh: "来源提供的定义无效",
+        en: "The source provided an invalid definition"
+    }
+    CustomizationNotRunningMissing = "customization.not-running.missing" {
+        zh: "来源声明的内容不存在",
+        en: "The content declared by the source is missing"
+    }
+    CustomizationNotRunningAppId = "customization.not-running.app-id" {
+        zh: "应用编号未能解析为可连接的服务",
+        en: "The app ID could not be resolved to a connectable service"
+    }
+    CustomizationNotRunningCode = "customization.not-running.code" {
+        zh: "Code Puppy 不在引擎里运行第三方插件代码",
+        en: "Code Puppy does not run third-party plugin code in the engine"
+    }
+    CustomizationNotRunningTrigger = "customization.not-running.trigger" {
+        zh: "宿主没有对应的真实事件",
+        en: "The host has no corresponding event"
+    }
+    CustomizationNotRunningProtocol = "customization.not-running.protocol" {
+        zh: "此处理器需要宿主尚不支持的协议",
+        en: "This handler requires an unsupported host protocol"
+    }
+    CustomizationNotRunningSetting = "customization.not-running.setting" {
+        zh: "此设置尚不支持",
+        en: "This setting is unsupported"
+    }
+    CustomizationNoDeniedEvent = "customization.not-running.permission-denied" {
+        zh: "没有 auto 模式的模型分类器拒绝事件",
+        en: "The host has no auto-mode model classifier rejection event"
+    }
+    CustomizationNoFolderEvent = "customization.not-running.cwd-changed" {
+        zh: "shell 的工作目录不在工具调用之间持久保存",
+        en: "Shell cwd does not persist between tool calls"
+    }
+    CustomizationNoTaskEvent = "customization.not-running.task-created" {
+        zh: "没有带稳定身份的 TaskCreate",
+        en: "The host has no stable TaskCreate identity"
+    }
+    CustomizationNoTaskDoneEvent = "customization.not-running.task-completed" {
+        zh: "没有带稳定身份的 TaskUpdate 完成事件",
+        en: "The host has no stable TaskUpdate completion identity"
+    }
+    CustomizationNoTeamEvent = "customization.not-running.teammate-idle" {
+        zh: "没有具名团队成员生命周期",
+        en: "The host has no named team member lifecycle"
+    }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
         en: "Path of an MCP configuration, a SKILL.md or an agent’s Markdown file"
+    }
+    CustomizationImportChoose = "customization.import.choose" { zh: "选择文件…", en: "Choose file…" }
+    CustomizationImportTitle = "customization.import.title" {
+        zh: "选择 SKILL.md、助手的 .md 文件或 MCP 配置",
+        en: "Choose a SKILL.md, an agent’s .md file or an MCP configuration"
+    }
+    CustomizationFieldName = "customization.field.name" { zh: "名称：{}", en: "Name: {}" }
+    CustomizationFieldTitle = "customization.field.title" { zh: "显示名称：{}", en: "Shown as: {}" }
+    CustomizationFieldDescription = "customization.field.description" { zh: "用途说明", en: "Description" }
+    CustomizationFieldBackground = "customization.field.background" { zh: "在后台运行", en: "Runs in the background" }
+    CustomizationFieldForeground = "customization.field.foreground" {
+        zh: "运行完再继续对话",
+        en: "The chat waits until it is done"
+    }
+    CustomizationFieldTools = "customization.field.tools" { zh: "可用工具：{}", en: "Tools it has: {}" }
+    CustomizationFieldNoTools = "customization.field.no-tools" { zh: "不使用工具", en: "Has no tools" }
+    CustomizationFieldDenied = "customization.field.denied" { zh: "禁用工具：{}", en: "Tools it must not use: {}" }
+    CustomizationFieldSkills = "customization.field.skills" { zh: "预载技能：{}", en: "Preloaded skills: {}" }
+    CustomizationFieldArguments = "customization.field.arguments" { zh: "参数：{}", en: "Arguments: {}" }
+    CustomizationFieldAgent = "customization.field.agent" { zh: "由助手「{}」完成", en: "Done by the agent “{}”" }
+    CustomizationFieldApart = "customization.field.apart" { zh: "在单独的对话中运行", en: "Runs in a chat of its own" }
+    CustomizationFieldFiles = "customization.field.files" { zh: "适用文件：{}", en: "For the files: {}" }
+    CustomizationFieldConnectors = "customization.field.connectors" { zh: "配合连接器：{}", en: "Works with the connectors: {}" }
+    CustomizationFieldByUser = "customization.field.by-user" { zh: "你可以直接调用", en: "You can call it" }
+    CustomizationFieldNotByUser = "customization.field.not-by-user" {
+        zh: "不出现在你的命令列表中",
+        en: "Not in your list of commands"
+    }
+    CustomizationFieldByModel = "customization.field.by-model" { zh: "模型会自行使用", en: "The model uses it by itself" }
+    CustomizationFieldNotByModel = "customization.field.not-by-model" {
+        zh: "模型不会自行使用，由你调用",
+        en: "The model does not use it by itself; you call it"
     }
     CustomizationImportFailed = "customization.import.failed" {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
@@ -2168,8 +2467,8 @@ messages! {
         en: "Same name in both user and project scopes"
     }
     CustomizationForeignConflictBuiltin = "customization.foreign.conflict.builtin" {
-        zh: "与内置命令同名",
-        en: "Same name as a built-in command"
+        zh: "与内置内容同名",
+        en: "Same name as something built in"
     }
     CustomizationForeignMissingEnv = "customization.foreign.missing-env" {
         zh: "环境变量未设置：{}",
@@ -2395,6 +2694,87 @@ messages! {
     AutomationRunTimedOut = "automation.run.timed-out" { zh: "超时", en: "Timed out" }
     AutomationResultShow = "automation.result.show" { zh: "查看结果", en: "View result" }
     AutomationOpenChat = "automation.open-chat" { zh: "打开会话", en: "Open chat" }
+    AutomationRunLookAgain = "automation.run.look-again" { zh: "重新查看", en: "Check again" }
+    AutomationRunLooksAgain = "automation.run.looks-again" { zh: "正在重新查看", en: "Checking…" }
+    AutomationRunLooking = "automation.run.looking" {
+        zh: "正在重新查看原会话与已保存的文件，不会重新运行。",
+        en: "Checking the chat and the saved files of this run again. Nothing is run again."
+    }
+    AutomationRunLooked = "automation.run.looked" {
+        zh: "已重新查看原运行：{}，没有发起新的运行。",
+        en: "Checked this run again: {}. No new run was started."
+    }
+    AutomationRunLookedInVain = "automation.run.looked-in-vain" {
+        zh: "已重新查看原运行，仍没读到最终结果，不会判定为失败，也没有发起新的运行。",
+        en: "Checked this run again, and its result still can’t be read. It doesn’t count as failed, and no new run was started."
+    }
+    AutomationRunHalted = "automation.run.halted" {
+        zh: "停在「{}」，还没确认这次运行的结局，不会自动重新运行。",
+        en: "It got as far as “{}”. How it ended isn’t confirmed yet, and it isn’t run again by itself."
+    }
+    AutomationRunStops = "automation.run.stops" {
+        zh: "已发出停止请求，等待原运行确认结束，结果会更新在同一条记录。",
+        en: "Asked it to stop. Once the run confirms that it ended, the result shows in this same record."
+    }
+    AutomationRunGoesOn = "automation.run.goes-on" {
+        zh: "任务正在本机执行，结束后这里会显示本次的回复与文件。",
+        en: "The task is running on this Mac. When it ends, its reply and files show here."
+    }
+    AutomationRunWasStopped = "automation.run.was-stopped" {
+        zh: "这一轮已由你停止；已经产生的回复与文件仍列在下面。",
+        en: "You stopped this run. The reply and files it already made are still listed below."
+    }
+    AutomationRunBegunAgain = "automation.run.begun-again" {
+        zh: "已发起新的运行，这条记录保持不变。",
+        en: "A new run was started. This record stays as it is."
+    }
+    AutomationRunTook = "automation.run.took" { zh: "记录用时", en: "Recorded time" }
+    AutomationRunPlace = "automation.run.place" { zh: "执行位置", en: "Ran on" }
+    AutomationRunReply = "automation.run.reply" { zh: "本次回复", en: "Reply" }
+    AutomationRunNoReply = "automation.run.no-reply" { zh: "原回合里没有文字回复。", en: "The run gave no written reply." }
+    AutomationRunUnread = "automation.run.unread" {
+        zh: "暂时读不到原会话里的回复与文件。",
+        en: "The reply and files can’t be read from the chat right now."
+    }
+    AutomationRunUnreadSummary = "automation.run.unread-summary" {
+        zh: "暂时读不到原会话，下面是记录里保存的摘要：{}",
+        en: "The chat can’t be read right now. The summary saved in the record: {}"
+    }
+    AutomationRunGone = "automation.run.gone" {
+        zh: "原会话里已找不到这次运行的原输入（可能被编辑或删除），无法确认这次的回复与文件，也没有拿之后的内容代替。",
+        en: "What this run was asked is no longer in the chat (it may have been edited or deleted), so its reply and files can’t be confirmed. Nothing later is shown instead."
+    }
+    AutomationRunFiles = "automation.run.files" { zh: "已核实文件 {}", en: "Confirmed files {}" }
+    AutomationRunNoFiles = "automation.run.no-files" {
+        zh: "这次运行没有写成或修改文件。",
+        en: "This run wrote or changed no files."
+    }
+    AutomationRunHelpersUnread = "automation.run.helpers-unread" {
+        zh: "有 {} 个子任务的记录暂时读不到，下面只列出已核实的内容。",
+        en: "The records of {} subtasks can’t be read right now. Only what is confirmed is listed below."
+    }
+    AutomationRunDiagnosis = "automation.run.diagnosis" { zh: "执行记录与脱敏诊断", en: "Record and redacted diagnostics" }
+    AutomationRunDiagnosisCopy = "automation.run.diagnosis.copy" { zh: "复制脱敏诊断", en: "Copy redacted diagnostics" }
+    AutomationRunDiagnosisCopied = "automation.run.diagnosis.copied" {
+        zh: "已复制脱敏诊断",
+        en: "Redacted diagnostics copied"
+    }
+    AutomationRunKind = "automation.run.kind" { zh: "记录类别", en: "Kind of record" }
+    AutomationRunKindLocal = "automation.run.kind.local" { zh: "本机运行", en: "Run on this Mac" }
+    AutomationRunStage = "automation.run.stage" { zh: "所处环节", en: "Stage" }
+    AutomationRunOutcome = "automation.run.outcome" { zh: "结果归类", en: "Outcome" }
+    AutomationRunRecorded = "automation.run.recorded" { zh: "记录时刻", en: "Recorded at" }
+    AutomationRunReference = "automation.run.reference" { zh: "参考号", en: "Reference" }
+    AutomationRunTrace = "automation.run.trace" { zh: "关联线索", en: "Linked to" }
+    AutomationRunTraceChat = "automation.run.trace.chat" { zh: "已关联原会话", en: "The chat of the run" }
+    AutomationRunTraceNone = "automation.run.trace.none" { zh: "没有可打开的关联", en: "Nothing that can be opened" }
+    AutomationStagePrepares = "automation.stage.prepares" { zh: "准备会话", en: "Preparing the chat" }
+    AutomationStageSubmits = "automation.stage.submits" { zh: "提交任务", en: "Submitting the task" }
+    AutomationStageBegins = "automation.stage.begins" { zh: "开始执行", en: "Starting" }
+    AutomationStageWorks = "automation.stage.works" { zh: "等待执行完成", en: "Waiting for it to finish" }
+    AutomationStageCloud = "automation.stage.cloud" { zh: "等待后台作业", en: "Waiting for background jobs" }
+    AutomationStageStops = "automation.stage.stops" { zh: "停止收尾", en: "Stopping" }
+    AutomationStageOver = "automation.stage.over" { zh: "已结束", en: "Ended" }
     AutomationRunAgain = "automation.run-again" { zh: "重新运行", en: "Run again" }
     AutomationRunsNow = "automation.runs-now" { zh: "这条任务正在运行", en: "This automation is running" }
     AutomationName = "automation.name" { zh: "名称", en: "Name" }
@@ -2819,6 +3199,7 @@ messages! {
     ConversationQueuedMenu = "conversation.queued.menu" { zh: "排队消息操作", en: "Actions for the queued message" }
     ConversationQueuedSteering = "conversation.queued.steering" { zh: "正在插入", en: "Being inserted" }
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
+    ConversationQueuedEdit = "conversation.queued.edit" { zh: "退回编辑", en: "Back to composer" }
     ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
     ConversationQueuedTier = "conversation.queued.tier" { zh: "按「{}」运行", en: "Runs in {}" }
     ConversationNotSent = "conversation.queued.unsent" { zh: "未发送", en: "Not sent" }
@@ -3068,6 +3449,14 @@ messages! {
     StepCloudDecide = "step.cloud.decide" { zh: "云端判断", en: "Ask cloud to decide" }
     StepCloudAccount = "step.cloud.account" { zh: "查看云端账户", en: "Check cloud account" }
     StepCloudImage = "step.cloud.image" { zh: "云端生成图片", en: "Generate image in cloud" }
+    StepVideoPreparing = "step.video.preparing" { zh: "正在准备视频组件", en: "Preparing video components" }
+    StepVideoDecoding = "step.video.decoding" { zh: "正在读取音视频", en: "Decoding media" }
+    StepVideoTranscribing = "step.video.transcribing" { zh: "正在转写", en: "Transcribing" }
+    StepVideoDiarizing = "step.video.diarizing" { zh: "正在区分说话人", en: "Identifying speakers" }
+    StepVideoFrames = "step.video.frames" { zh: "正在取画面", en: "Extracting frames" }
+    StepVideoExporting = "step.video.exporting" { zh: "正在导出", en: "Exporting" }
+    StepVideoUploading = "step.video.uploading" { zh: "正在上传", en: "Uploading" }
+    StepVideoUnderstanding = "step.video.understanding" { zh: "正在理解视频", en: "Understanding video" }
     StepCloudVideo = "step.cloud.video" { zh: "云端理解视频", en: "Understand video in cloud" }
     StepCloudScheduleCreate = "step.cloud.schedule.create" { zh: "创建云端定时任务", en: "Create cloud schedule" }
     StepCloudScheduleList = "step.cloud.schedule.list" { zh: "查看云端定时任务", en: "List cloud schedules" }
@@ -3107,6 +3496,10 @@ messages! {
     }
     ConnectorTaskCancel = "connector.task.cancel" { zh: "取消", en: "Cancel" }
     ConnectorTaskCancelling = "connector.task.cancelling" { zh: "正在取消…", en: "Cancelling…" }
+    ConnectorTaskNotCancelled = "connector.task.not-cancelled" {
+        zh: "没能取消，请再试一次",
+        en: "Couldn’t cancel. Try again."
+    }
     ConnectorTaskDone = "connector.task.done" { zh: "已完成", en: "Done" }
     ConnectorTaskFailed = "connector.task.failed" { zh: "未能完成", en: "Couldn’t finish" }
     ConnectorTaskCancelled = "connector.task.cancelled" { zh: "已取消", en: "Cancelled" }
@@ -3128,6 +3521,115 @@ messages! {
     }
     ConnectorViewGotIt = "connector.view.got-it" { zh: "知道了", en: "Got it" }
     ConnectorViewClose = "connector.view.close" { zh: "关闭视图", en: "Close this view" }
+
+    PictureTitle = "picture.title" { zh: "生成图片", en: "Image" }
+    PictureMaking = "picture.state.running" { zh: "正在生成", en: "Generating" }
+    PictureSaving = "picture.state.saving" { zh: "已生成，正在存到本机", en: "Saving to this Mac" }
+    PictureRefused = "picture.state.refused" { zh: "没有开始", en: "Not started" }
+    PictureNotSaved = "picture.state.undelivered" { zh: "没存到本机", en: "Not saved" }
+    PictureCancelled = "picture.state.cancelled" { zh: "已取消", en: "Cancelled" }
+    PicturePlaceSaving = "picture.tray.saving" { zh: "正在存到本机", en: "Saving to this Mac" }
+    PicturePlaceInCloud = "picture.tray.undelivered" { zh: "图片还在云端", en: "The image is still in the cloud" }
+    PictureHint = "picture.hint" { zh: "好了会显示在这里", en: "It will show up here when ready." }
+    PictureView = "picture.view" { zh: "查看大图", en: "View larger" }
+    PictureViewOf = "picture.view-of" { zh: "查看大图：{}", en: "View larger: {}" }
+    PictureSaveTo = "picture.save-to" { zh: "保存到…", en: "Save to…" }
+    PictureOpen = "picture.open-preview" { zh: "用「预览」打开", en: "Open in Preview" }
+    PictureDetails = "picture.details" { zh: "详情", en: "Details" }
+    PictureHideDetails = "picture.hide-details" { zh: "收起详情", en: "Hide details" }
+    PictureTopUp = "picture.billing" { zh: "去充值", en: "Top up" }
+    PictureFetchAgain = "picture.retry" { zh: "重新下载", en: "Download again" }
+    PicturePromptMore = "picture.prompt-more" { zh: "展开全文", en: "Show full prompt" }
+    PicturePromptLess = "picture.prompt-less" { zh: "收起", en: "Show less" }
+    PictureFactFile = "picture.fact.file" { zh: "文件", en: "File" }
+    PictureFactCheck = "picture.fact.check" { zh: "校验", en: "Check" }
+    PictureFactCheckOk = "picture.fact.check-ok" { zh: "与云端一致", en: "Matches the cloud" }
+    PictureFactSource = "picture.fact.source" { zh: "来源", en: "Source" }
+    PictureFactSourceValue = "picture.fact.source-value" { zh: "Code Puppy 云 · 图片生成", en: "Code Puppy Cloud · Image" }
+    PictureRefusedAllowance = "picture.refused.allowance.title" {
+        zh: "本期的云端额度已经用完",
+        en: "This period’s cloud allowance is used up"
+    }
+    PictureRefusedAllowanceHelp = "picture.refused.allowance.body" { zh: "充值后让助手再画一次。", en: "Top up, then ask again." }
+    PictureRefusedWallet = "picture.refused.wallet.title" {
+        zh: "钱包余额不够画这张图",
+        en: "Not enough wallet balance for this image"
+    }
+    PictureRefusedWalletHelp = "picture.refused.wallet.body" { zh: "充值后让助手再画一次。", en: "Top up, then ask again." }
+    PictureRefusedSuspended = "picture.refused.suspended.title" {
+        zh: "账户暂时不能使用云端功能",
+        en: "This account can’t use cloud features right now"
+    }
+    PictureRefusedSuspendedHelp = "picture.refused.suspended.body" {
+        zh: "到账户页查看原因。",
+        en: "The account page shows why."
+    }
+    PictureRefusedRate = "picture.refused.rate.title" { zh: "提交得太频繁了", en: "Too many requests" }
+    PictureRefusedRateHelp = "picture.refused.rate.body" { zh: "稍等一分钟，再让助手试一次。", en: "Wait a minute, then ask again." }
+    PictureRefusedTooLong = "picture.refused.too-long.title" {
+        zh: "描述超过了 4000 字",
+        en: "The prompt is over 4000 characters"
+    }
+    PictureRefusedTooLongHelp = "picture.refused.too-long.body" {
+        zh: "让助手把描述写短一些再试。",
+        en: "Ask for a shorter prompt and try again."
+    }
+    PictureRefusedNetwork = "picture.refused.network.title" {
+        zh: "没有连上 Code Puppy 云",
+        en: "Couldn’t reach Code Puppy Cloud"
+    }
+    PictureRefusedNetworkHelp = "picture.refused.network.body" {
+        zh: "检查网络后，让助手再试一次。",
+        en: "Check the network, then ask again."
+    }
+    PictureRefusedOther = "picture.refused.other.title" { zh: "云端没有接受这次请求", en: "The cloud didn’t accept this request" }
+    PictureRefusedOtherHelp = "picture.refused.other.body" { zh: "让助手再试一次。", en: "Ask again." }
+    PictureCancelledTitle = "picture.cancelled.title" { zh: "这次生成已经取消", en: "This generation was cancelled" }
+    PictureKeptNetwork = "picture.undelivered.network.title" {
+        zh: "下载时网络中断了",
+        en: "The network dropped during download"
+    }
+    PictureKeptNetworkHelp = "picture.undelivered.network.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+    PictureKeptIncomplete = "picture.undelivered.incomplete.title" {
+        zh: "下载到的文件不完整",
+        en: "The downloaded file was incomplete"
+    }
+    PictureKeptIncompleteHelp = "picture.undelivered.incomplete.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+    PictureKeptSignedOut = "picture.undelivered.auth.title" {
+        zh: "登录已过期，下载被拒绝",
+        en: "Sign-in expired; the download was refused"
+    }
+    PictureKeptSignedOutHelp = "picture.undelivered.auth.body" {
+        zh: "重新登录后再点重新下载。",
+        en: "Sign in again, then download again."
+    }
+    PictureKeptGone = "picture.undelivered.gone.title" { zh: "云端的这张图已经不在了", en: "This image is no longer in the cloud" }
+    PictureKeptGoneHelp = "picture.undelivered.gone.body" {
+        zh: "需要的话，让助手重新生成一张。",
+        en: "Ask for a new one if you need it."
+    }
+    PictureKeptFull = "picture.undelivered.full.title" {
+        zh: "这个项目存放云端结果的空间满了",
+        en: "This project’s space for cloud results is full"
+    }
+    PictureKeptFullHelp = "picture.undelivered.full.body" {
+        zh: "腾出空间后点「重新下载」。",
+        en: "Free up space, then click Download again."
+    }
+    PictureKeptOther = "picture.undelivered.other.title" {
+        zh: "图片没能存到这台电脑",
+        en: "The image couldn’t be saved to this Mac"
+    }
+    PictureKeptOtherHelp = "picture.undelivered.other.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
@@ -4255,6 +4757,20 @@ impl I18nCatalog {
         }
     }
 
+    /// How long something short took: to the tenth of a second until it is a minute.
+    pub fn took(&self, millis: u64) -> String {
+        let tenths = millis.saturating_add(50) / 100;
+        let seconds = millis.saturating_add(500) / 1000;
+        match (self.locale, tenths < 600, tenths % 10) {
+            (Locale::ZhCn, true, 0) => format!("{} 秒", tenths / 10),
+            (Locale::ZhCn, true, tenth) => format!("{}.{tenth} 秒", tenths / 10),
+            (Locale::ZhCn, false, _) => format!("{} 分 {} 秒", seconds / 60, seconds % 60),
+            (Locale::EnUs, true, 0) => format!("{} s", tenths / 10),
+            (Locale::EnUs, true, tenth) => format!("{}.{tenth} s", tenths / 10),
+            (Locale::EnUs, false, _) => format!("{} min {} s", seconds / 60, seconds % 60),
+        }
+    }
+
     /// How long something took, in whole seconds.
     pub fn duration(&self, millis: i64) -> String {
         let seconds = millis.max(0) / 1000;
@@ -4583,6 +5099,16 @@ mod tests {
             [(-1, "0 秒", "0s"), (59_999, "59 秒", "59s"), (125_400, "2 分 5 秒", "2m 5s")]
         {
             assert_eq!([zh.duration(millis), en.duration(millis)], [chinese, english]);
+        }
+        for (millis, chinese, english) in [
+            (49, "0 秒", "0 s"),
+            (1_250, "1.3 秒", "1.3 s"),
+            (2_000, "2 秒", "2 s"),
+            (59_949, "59.9 秒", "59.9 s"),
+            (59_950, "1 分 0 秒", "1 min 0 s"),
+            (125_400, "2 分 5 秒", "2 min 5 s"),
+        ] {
+            assert_eq!([zh.took(millis), en.took(millis)], [chinese, english], "{millis}");
         }
     }
 

@@ -13,7 +13,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::ports::{IdMintPort, MonotonicInstant};
 use codepuppy_contracts::session::{
     CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
@@ -200,6 +200,11 @@ impl Engines {
         if self.newest < Some(generation) {
             (self.newest, self.ended_by_itself) = (Some(generation), false);
         }
+    }
+
+    /// The last one there was.
+    pub(crate) const fn last(&self) -> Option<EngineGeneration> {
+        self.newest
     }
 
     /// The engine of `generation` ended by itself.
@@ -433,6 +438,10 @@ pub struct OutgoingRecord {
     pub(crate) is_unclear: bool,
     pub(crate) model_decided: bool,
     pub(crate) from_restart: bool,
+    /// An earlier run sent it, and who is signed in is there and could not be read: whose it is shows once that is.
+    pub(crate) is_of_unread: bool,
+    /// From when on it waits for what holds the engine ([`SessionService::engine_is_held`]).
+    pub(crate) held_since: Option<MonotonicInstant>,
     pub(crate) saved_for: Option<EngineGeneration>,
     pub(crate) disk_dirty: bool,
     pub(crate) active_step: Option<ActiveStep>,
@@ -441,6 +450,8 @@ pub struct OutgoingRecord {
     pub(crate) chat_was: ChatWas,
     /// An engine has another message that says the same: out of its own engine it comes back into no draft.
     pub(crate) is_replaced: bool,
+    /// The user took it back to go on writing it: it goes on in the composer of `key`, whatever is written there.
+    pub(crate) is_to_edit: bool,
     /// The engine began what it calls ([`SessionService::call_begins`]).
     pub(crate) has_begun: bool,
     /// The commands an engine may have been at since this send began: what comes into the chat from then on can be
@@ -466,6 +477,8 @@ impl OutgoingRecord {
             is_unclear: prepared.is_unclear,
             model_decided,
             from_restart: false,
+            is_of_unread: false,
+            held_since: None,
             saved_for: None,
             disk_dirty: true,
             active_step: None,
@@ -473,6 +486,7 @@ impl OutgoingRecord {
             retry_at_ms: None,
             chat_was: ChatWas::AtRest,
             is_replaced: false,
+            is_to_edit: false,
             has_begun: false,
             beside: BTreeSet::new(),
         }
@@ -649,6 +663,17 @@ impl OutgoingRecord {
         Some((model, self.submission.variant.as_ref()))
     }
 
+    /// Whether nothing goes to its chat before it, for an engine may have it in its queue and nobody knows yet whose it is:
+    /// whatever goes there has that engine go on with it.
+    pub(crate) fn keeps_its_chat(&self) -> bool {
+        self.is_of_unread && self.place.engine().is_some() && !self.is_in_draft()
+    }
+
+    /// Whether it waits until it is known who is signed in. One that is taken back is taken back before.
+    pub(crate) fn waits_for_account(&self) -> bool {
+        self.keeps_its_chat() && matches!(self.wish, OutgoingWish::None | OutgoingWish::Now)
+    }
+
     pub const fn is_from_restart(&self) -> bool {
         self.from_restart
     }
@@ -670,7 +695,22 @@ impl OutgoingRecord {
     /// Whether it waits here, or is asked for or taken back before anything goes out: what the page shows as waiting,
     /// and what a stop takes back.
     pub(crate) fn waits_to_go_out(&self) -> bool {
-        self.from_restart || matches!(self.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. })
+        self.from_restart
+            || self.waits_for_account()
+            || matches!(self.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. })
+    }
+
+    /// Whether one that was sent before it in its chat goes out first.
+    fn is_behind_another(&self, records: &BTreeMap<MessageId, Self>) -> bool {
+        let mut earlier = records.values().filter(|earlier| earlier.pressed < self.pressed);
+        self.wish != OutgoingWish::Now
+            && earlier
+                .any(|earlier| (earlier.goes_out() || earlier.keeps_its_chat()) && earlier.is_of_the_chat_of(self))
+    }
+
+    /// From when on it waits for what holds the engine. It asks for one more than once, and waits for that once.
+    pub const fn held_since(&self) -> Option<MonotonicInstant> {
+        self.held_since
     }
 
     /// Whether this record belongs to the chat of `key`: by session when bound, else by exact window draft key.
@@ -690,6 +730,10 @@ impl OutgoingRecord {
         is_answered: bool,
         has_lazy: bool,
     ) -> PrepareDecision {
+        if matches!(self.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft) {
+            // An engine only lets go of it: it runs on nothing, and nobody pays for that.
+            return PrepareDecision::Proceed;
+        }
         if let Some((model, variant)) = ready {
             return if self.model_decided && self.submission.model == model && self.submission.variant == variant {
                 PrepareDecision::Proceed
@@ -734,18 +778,12 @@ pub fn plan_outgoing_steps(
     let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
     // In the order they were sent in: one that is sent once more is behind those sent since.
     ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, rec.pressed));
-    let is_behind = |rec: &OutgoingRecord| {
-        let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
-        earlier.any(|earlier| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
-    };
     // Whether an engine lets go of one the user removed is known first: what says it goes out whole then, or without it.
     let is_removed =
         |repeated: &Repeated| records.get(&repeated.message).is_some_and(|rec| rec.wish == OutgoingWish::Drop);
     let world = OutgoingWorld {
         blocked_by_call: &|id, rec| {
-            rec.repeats.iter().any(is_removed)
-                || rec.wish != OutgoingWish::Now && is_behind(rec)
-                || (world.blocked_by_call)(id, rec)
+            rec.repeats.iter().any(is_removed) || rec.is_behind_another(records) || (world.blocked_by_call)(id, rec)
         },
         ..*world
     };
@@ -757,7 +795,8 @@ pub fn plan_outgoing_steps(
 }
 
 fn plan_one_record(id: &MessageId, rec: &OutgoingRecord, world: &OutgoingWorld<'_>) -> Option<OutgoingStep> {
-    if rec.active_step.is_some() || rec.retry_at_ms.is_some_and(|w| world.now_ms < w.due_ms()) {
+    let is_due = rec.retry_at_ms.is_none_or(|wait| world.now_ms >= wait.due_ms());
+    if rec.active_step.is_some() || !is_due || rec.waits_for_account() {
         return None;
     }
     if rec.from_restart {
@@ -1165,6 +1204,7 @@ impl SessionService {
                 return true;
             }
             record.wish = wish;
+            record.is_to_edit &= wish == OutgoingWish::BackToDraft;
             record.retry_at_ms = None;
             record.disk_dirty = true;
             made_of.extend(record.repeats.iter().map(|repeated| repeated.message.clone()));
@@ -1651,6 +1691,7 @@ impl SessionService {
             self.snapshot.forget_admitted(session, id);
         }
         let is_said_again = rec.is_replaced || self.is_said_again(&rec);
+        let goes_on_in = std::mem::take(&mut rec.is_to_edit).then(|| rec.key.clone());
         if let Some(session) = rec.submission.session_id.as_ref().filter(|_| is_said_again) {
             // Another one has its words. The tier the user chose with it is the chat's until they choose again.
             let tier = self.snapshot.tier_after(&rec.submission);
@@ -1664,6 +1705,10 @@ impl SessionService {
             let cause = codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed;
             (sent.state, sent.unconfirmed) = (SubmissionState::Unconfirmed { cause }, Some(cause));
             self.snapshot.submissions.insert(id.clone(), sent);
+            if goes_on_in.is_some() {
+                // The user goes on writing it: the next engine that has it does not carry it out.
+                self.snapshot.is_left_in_the_queue(&rec);
+            }
             if !rec.is_in_draft() && !is_said_again {
                 rec.key = self.put_back(rec.to_prepared());
             }
@@ -1688,6 +1733,11 @@ impl SessionService {
             }
             self.snapshot.submissions.remove(id);
             self.release_unused_latest(id);
+        }
+        // A window that is closed has no composer to go on in.
+        let goes_on_in = goes_on_in.filter(|key| !self.closed.contains(&key.window));
+        if let Some((key, item)) = goes_on_in.zip(InboxItemId::new(id.as_str()).ok()) {
+            self.goes_on_from_beside(&key, &item);
         }
         self.snapshot.sync_outgoing_to_unsent();
     }
@@ -1961,6 +2011,21 @@ impl SessionService {
             .collect();
         let unsent = ids.iter().filter_map(|id| self.leave_unsent_outgoing(id)).last();
         self.leave_unanswered_chat(slot).or(unsent)
+    }
+
+    /// Something holds the engine the messages here are to go to, and only the one that asked for it waits there. Every
+    /// other one that would go out now waits for the same from `now` on, each chat for itself. `has_way` as in
+    /// [`Snapshot::has_to_follow`](crate::Snapshot::has_to_follow).
+    pub fn engine_is_held(&mut self, now: MonotonicInstant, has_way: bool) {
+        let snapshot = &self.snapshot;
+        let waits = |rec: &OutgoingRecord| {
+            let is_next = rec.place.is_here() && rec.goes_out() && rec.held_since.is_none();
+            is_next && !rec.is_behind_another(&snapshot.outgoing) && !snapshot.has_to_follow(rec, has_way)
+        };
+        let held: Vec<_> = snapshot.outgoing.iter().filter(|(_, rec)| waits(rec)).map(|(id, _)| id.clone()).collect();
+        for id in held {
+            self.snapshot.outgoing.entry(id).and_modify(|rec| rec.held_since = Some(now));
+        }
     }
 
     /// Returns all `Here` outgoing records matching `of` back to their draft.

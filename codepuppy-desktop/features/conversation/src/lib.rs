@@ -13,9 +13,11 @@ mod elicitation;
 mod ending;
 mod failure;
 mod files;
+mod given;
 mod helpers;
 mod installs;
 mod models;
+mod pictures;
 mod record;
 mod steps;
 mod turns;
@@ -47,12 +49,14 @@ pub use elicitation::{
     ElicitationControl, ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView,
     elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
+pub use given::{GivenFileView, GivenPlace};
 pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use installs::{InstallHelp, InstallView};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView, PurseView,
 };
+pub use pictures::{MadePictureView, PicturePress, PictureStanding};
 pub use record::tools;
 pub use turns::{item_key, turn_key};
 
@@ -84,6 +88,8 @@ const PICTURES: &str = "conversation/pictures";
 /// The times in the texts, which a recording plays from.
 const TIMES: &str = "conversation/times";
 const FILES: &str = "conversation/files";
+/// The files a step gave, each with its number there.
+const GIVEN: &str = "conversation/given";
 /// What a step made or began.
 const OPENS: &str = "conversation/opens";
 /// The buttons on the card of an extension.
@@ -108,6 +114,8 @@ const CHOOSE_FILES_COMMAND: &str = "conversation.attachment.choose";
 pub const OFFERS: &str = "conversation/offers";
 /// Says that the message waits, for the engine or for a command, and goes out by itself.
 pub const HELD: &str = "conversation/held";
+/// Signs in, for the last message waits for that.
+pub const HELD_SIGN_IN: &str = "conversation/held-sign-in";
 /// Says that it is not known whether the last message arrived.
 pub const RECONCILING: &str = "conversation/reconciling";
 /// Says that the engine did not take the last message.
@@ -198,6 +206,9 @@ pub enum SubmissionState {
     /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
     /// that is held.
     Follows,
+    /// The message waits for the sign-in, which could not be read, and goes out by itself once that is. It is taken back
+    /// and followed like one that is held.
+    AwaitsAccount,
     /// The message waits for the user, and nothing goes on with it by itself: it goes out with the next one. It is taken
     /// back while there is nothing else to send.
     Rests,
@@ -330,6 +341,8 @@ pub enum TaskStateView {
     NeedsSignIn,
     /// The user ended it, and the connector did not say yet that it is over.
     Cancelling,
+    /// The user wanted it ended, and nobody could tell the connector.
+    NotCancelled,
     Done,
     Failed,
     Cancelled,
@@ -348,6 +361,8 @@ pub struct TaskView {
     /// The tool whose call it goes on after.
     pub tool: String,
     pub state: TaskStateView,
+    /// The user wants it ended, whatever that waits for: they are not asked again.
+    pub is_ending: bool,
     /// How much of a hundred is done, where the connector says so.
     pub percent: Option<u8>,
     /// What the connector says of it.
@@ -355,6 +370,14 @@ pub struct TaskView {
     pub result: Option<String>,
     /// What it made, by name.
     pub made: Vec<String>,
+}
+
+/// What a call that goes on is at, and how far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepProgress {
+    pub does: Message,
+    /// `3.5 MB / 12 MB`; empty when there is nothing to count.
+    pub amount: String,
 }
 
 /// One call of a tool.
@@ -365,13 +388,15 @@ pub struct ToolCardView {
     pub source: ToolSourceView,
     /// What the call is about; `None` for a tool only its name is shown of.
     pub summary: Option<String>,
+    /// The file it was to change or write. The words above are none to open it by.
+    pub file: Option<String>,
     /// What the model says a command is for.
     pub purpose: Option<String>,
     /// Why it failed, in the words of the tool, and as far as that is known in ours.
     pub error: Option<Box<Excerpt<str>>>,
     pub cause: Option<FailureCause>,
     /// What it gave, for a tool whose step shows that.
-    pub result: Option<StepResult>,
+    pub result: Option<Box<StepResult>>,
     /// Which model a subagent works on and who pays when different from the chat's own (or when a
     /// requested model was not used).
     pub work_model: Option<Box<SubagentModelView>>,
@@ -379,6 +404,10 @@ pub struct ToolCardView {
     pub chat: Option<Box<SessionId>>,
     /// What became of the extension it looked for or installed.
     pub install: Option<Box<InstallView>>,
+    /// The picture it has the cloud make.
+    pub picture: Option<Box<MadePictureView>>,
+    /// How far it is, for one that tells it.
+    pub progress: Option<Box<StepProgress>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -389,6 +418,8 @@ pub struct ToolCardView {
     pub connector_calls: Vec<ConnectorCallView>,
     /// The tasks these go on with.
     pub tasks: Vec<TaskView>,
+    /// The files it gave. They stand under the answer.
+    pub given: Vec<GivenFileView>,
 }
 
 /// One row of a chat: a part of one of its messages.
@@ -888,7 +919,7 @@ impl ViewProps {
 
     /// Whether a message waits to be sent, and goes out by itself.
     const fn waits(&self) -> bool {
-        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
+        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows | SubmissionState::AwaitsAccount)
     }
 
     const fn running(&self) -> bool {
@@ -961,6 +992,8 @@ pub enum FeatureAction {
     ReconcileNow,
     /// Send a queued follow-up at once, whatever the chat does now.
     SteerQueued(InboxItemId),
+    /// Go on writing a queued follow-up: it is in the composer again once the engine does not have it any more.
+    TakeBackQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
     /// Take the chat back to before this message and put its text into the composer.
@@ -968,6 +1001,11 @@ pub enum FeatureAction {
     /// Leave the chat as it was before it was taken back.
     UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Do that with the picture of this call.
+    Picture {
+        part: PartId,
+        press: PicturePress,
+    },
     /// Open a block of an answer by itself in the preview: its text, and the words after its fence.
     OpenBlock {
         info: String,
@@ -1051,9 +1089,11 @@ impl FeatureAction {
             Self::Send | Self::SendWith(_) | Self::GoOn | Self::SteerQueued(_) | Self::Compact => {
                 &[DrawnFor::Account, DrawnFor::Chat]
             }
+            Self::Picture { .. } => &[DrawnFor::Account, DrawnFor::Chat],
             Self::Page(action) => action.depends_on(),
             Self::EditDraft(_)
             | Self::Stop
+            | Self::TakeBackQueued(_)
             | Self::CancelQueued(_)
             | Self::EditMessage(_)
             | Self::UndoEdit
@@ -1356,6 +1396,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             Command::ConversationReconcile => {
                 (props.submission == SubmissionState::Reconciling).then_some(FeatureAction::ReconcileNow)
             }
+            Command::AccountSignIn => {
+                (props.submission == SubmissionState::AwaitsAccount).then_some(FeatureAction::Page(PageAction::SignIn))
+            }
             Command::ApprovalAllowOnce => {
                 props.approval.as_ref().map(|_| FeatureAction::AnswerApproval(ApprovalAnswer::AllowOnce))
             }
@@ -1370,12 +1413,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             _ => None,
         },
         UiIntent::Choose { listbox: QUEUE, index } => {
-            let queued = props.queued.get(index / 2).filter(|queued| !queued.is_on_its_way)?;
-            Some(if index % 2 == 0 {
-                FeatureAction::SteerQueued(queued.id.clone())
-            } else {
-                FeatureAction::CancelQueued(queued.id.clone())
-            })
+            let queued = props.queued.get(index / 3).filter(|queued| !queued.is_on_its_way)?;
+            let does = [FeatureAction::SteerQueued, FeatureAction::TakeBackQueued, FeatureAction::CancelQueued];
+            Some(does[index % 3](queued.id.clone()))
         }
         UiIntent::Choose { listbox: OFFERS, index } => {
             let mut lines = props.offers.as_ref()?.groups.iter().flat_map(|group| &group.lines);
@@ -1413,13 +1453,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 return card.connector_calls.get(number)?.view.clone().map(FeatureAction::OpenPreview);
             }
             let task = card.tasks.get(number)?;
-            (!task.state.is_over() && task.state != TaskStateView::Cancelling)
-                .then(|| FeatureAction::CancelTask(task.id.clone()))
+            (!task.state.is_over() && !task.is_ending).then(|| FeatureAction::CancelTask(task.id.clone()))
         }
         UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES | TIMES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
-                TimelineItemView::ToolCard(ToolCardView { result: Some(StepResult::Pages(pages)), .. }) => {
+                TimelineItemView::ToolCard(card) => {
+                    let Some(StepResult::Pages(pages)) = card.result.as_deref() else { return None };
                     return pages.all.get(number).map(|page| FeatureAction::OpenLink(page.url.clone()));
                 }
                 TimelineItemView::AssistantText { text, .. } => text,
@@ -1435,6 +1475,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 _ => markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source }),
             }
         }
+        UiIntent::Choose { listbox: pictures::MADE_PICTURES, index } => {
+            let (row, number) = props.pressed(index)?;
+            let press = pictures::pressed(row, number)?;
+            Some(FeatureAction::Picture { part: row.part.clone(), press })
+        }
         UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),
             _ => None,
@@ -1442,6 +1487,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: FILES, index } => {
             let (row, number) = props.pressed(index)?;
             files::pressed(props.turns.get(&row.message)?, number).map(FeatureAction::OpenLink)
+        }
+        UiIntent::Choose { listbox: GIVEN, index } => {
+            let (row, number) = props.pressed(index)?;
+            given::pressed(row, number)
         }
         // Where the user scrolled is no action of the page (see `scroll_intent`).
         UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,

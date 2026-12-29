@@ -20,7 +20,7 @@ use codepuppy_cloud::{
     DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, Hearer, ImageSaveFailure, JobNews,
     JobStatus, ModerationRefresh, ModerationVerdict, NoTranscript, ReconcileFinding, RenewTarget, SendObservation,
     TaskFollower, TranscriptNews, TranscriptState, TranscriptWork, Transcripts, UploadIntent, VideoAction, VideoAnswer,
-    VideoFailure, VideoStanding, VideoTranscript, caller_of,
+    VideoFailure, VideoStanding, VideoState, VideoTranscript, caller_of,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
@@ -32,8 +32,6 @@ use codepuppy_engine::sidecar_wire::{
 
 #[cfg(test)]
 use codepuppy_cloud::EngineCall;
-#[cfg(test)]
-use codepuppy_cloud::VideoState;
 use codepuppy_platform::ContainmentError;
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
 use codepuppy_platform::network::cloud::clip::{duration_ms, project_clip};
@@ -656,13 +654,25 @@ impl CloudHost {
 
     #[cfg(test)]
     fn call_for(&self, by: EngineCall, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
-        self.answer_call(&self.calls.accept(by, epoch), request)
+        self.answer_call(&self.calls.accept(by, epoch), request, None)
     }
 
-    /// Runs the cloud tool that the call which is `under_way` asks for.
-    pub(super) fn answer_call(&self, under_way: &CallUnderWay, request: &CloudCallRequest) -> EngineCloudCall {
+    /// Runs the cloud tool that the call which is `under_way` asks for. A task it starts comes back to `chat`.
+    pub(super) fn answer_call(
+        &self,
+        under_way: &CallUnderWay,
+        request: &CloudCallRequest,
+        chat: Option<SessionId>,
+    ) -> EngineCloudCall {
         let (input, caller) = (request.input.to_json_text(), Some(asking(&request.call)));
-        self.call_tool(under_way, first_party(request.tool), &request.call.directory, &input, caller)
+        self.call_tool(under_way, first_party(request.tool), &request.call.directory, chat, &input, caller)
+    }
+
+    /// See [`CloudJobService::returned`].
+    pub(super) fn returned(&self, job: &CloudJobId) {
+        if let Some(jobs) = self.read() {
+            jobs.returned(job, self.storage.as_ref());
+        }
     }
 
     /// Confirms that a paid synchronous answer reached a live engine frame, removing it from `PendingRuns`.
@@ -678,6 +688,7 @@ impl CloudHost {
         under_way: &CallUnderWay,
         tool: FirstPartyCloudTool,
         directory: &str,
+        chat: Option<SessionId>,
         input: &str,
         caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
@@ -694,6 +705,11 @@ impl CloudHost {
             Err(refusal) => return unusable(refusal),
         };
         call.caller = caller;
+        if tool == FirstPartyCloudTool::Dispatch {
+            // The assistant was told so: what it makes is saved in the project of the chat.
+            let folder = CanonicalDirectory::new(directory).ok();
+            call.order = folder.map(|folder| codepuppy_cloud::TaskOrder { kind: None, folder, session: chat });
+        }
         let mut desk = match self.desk(epoch) {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
@@ -772,14 +788,16 @@ impl CloudHost {
     /// Whatever this sends and records happens on the calling thread, so the fence an answer writes
     /// the cloud state behind ([`super::sidecar_answers::FencedCloudState`]) holds for all of it: after
     /// a data clear nothing is written, and nothing that cannot be put on record is sent. Starting
-    /// waits for the upload; every other step waits for a short answer at most. A question that was
-    /// started is found again by its request id, whatever became of the one who waited.
+    /// waits for the upload, and `under_way` hears that it goes ([`Self::video_on_its_way`]); every other
+    /// step waits for a short answer at most. A question that was started is found again by its request
+    /// id, whatever became of the one who waited.
     pub fn video_understand(
         &self,
         epoch: AccountEpoch,
         media: &std::path::Path,
         call: &CloudCallContext,
         action: VideoAction,
+        under_way: UnderWay,
     ) -> EngineVideoAnswer {
         let mut desk = match self.desk(epoch) {
             Ok(desk) if self.access(epoch).state != CloudAccessState::LoggedOut => desk,
@@ -787,8 +805,21 @@ impl CloudHost {
             Err(HostError::Cloud(error)) => return EngineVideoAnswer::refused(error.into()),
             Err(_) => return EngineVideoAnswer::refused(VideoFailure::Unavailable),
         };
-        let reply = self.work_on_video(&mut desk, media, asking(call), action);
-        EngineVideoAnswer { reply, credentials_moved: desk.credentials_moved() }
+        let reply = self.work_on_video(&mut desk, media, asking(call), action, under_way);
+        let sent = reply.as_ref().ok().and_then(|standing| self.sent_of(standing));
+        EngineVideoAnswer { reply, sent, credentials_moved: desk.credentials_moved() }
+    }
+
+    /// The question of `call` whose clip goes to the cloud now.
+    pub fn video_on_its_way(&self, call: &CloudCallContext) -> Option<EngineVideoAnswer> {
+        let standing = self.read()?.video_on_its_way(asking(call))?;
+        Some(EngineVideoAnswer { sent: self.sent_of(&standing), reply: Ok(standing), credentials_moved: false })
+    }
+
+    /// How much of the clip of a question that is on its way has left, and of how much.
+    fn sent_of(&self, standing: &VideoStanding) -> Option<(usize, usize)> {
+        let VideoState::Sending { clip } = &standing.state else { return None };
+        self.uploads.sent(clip)
     }
 
     fn work_on_video(
@@ -797,6 +828,7 @@ impl CloudHost {
         media: &std::path::Path,
         caller: Sha256Digest,
         action: VideoAction,
+        under_way: UnderWay,
     ) -> Result<VideoStanding, VideoFailure> {
         let gives_up = matches!(action, VideoAction::Cancel(_));
         let standing = match action {
@@ -807,7 +839,7 @@ impl CloudHost {
                 // As in `ask_about`: the user, or a rule of theirs, let this call ask about the video,
                 // and that covers what was cut out of it, for this call.
                 desk.consents.grant(desk.line.epoch, file.digest);
-                let _uploads = Arc::clone(&self.uploads).hold([Arc::clone(&clip)]);
+                let _uploads = Arc::clone(&self.uploads).hold_one(Arc::clone(&clip), under_way);
                 desk.run(|jobs, planner, ctx| jobs.start_video(caller, &call, &clip, planner, ctx))?
             }
             VideoAction::Query(request) => {
@@ -824,13 +856,15 @@ impl CloudHost {
 /// What came of one step of a video question ([`CloudHost::video_understand`]).
 pub(super) struct EngineVideoAnswer {
     pub(super) reply: Result<VideoStanding, VideoFailure>,
+    /// How much of its clip has left, and of how much, while that goes.
+    pub(super) sent: Option<(usize, usize)>,
     /// As in [`EngineCloudCall`].
     pub(super) credentials_moved: bool,
 }
 
 impl EngineVideoAnswer {
     const fn refused(failure: VideoFailure) -> Self {
-        Self { reply: Err(failure), credentials_moved: false }
+        Self { reply: Err(failure), sent: None, credentials_moved: false }
     }
 }
 
@@ -915,6 +949,11 @@ impl CloudScope {
         if let Some(jobs) = self.host.read() {
             jobs.account_changed(epoch);
         }
+    }
+
+    /// Whether the user wants `job` to end, and that is not on record yet.
+    pub(super) fn is_stop_asked(&self, job: &CloudJobId) -> bool {
+        self.follower.is_stop_asked(job)
     }
 
     /// The domain over `state`, whose runs are read later ([`HostCore::read_cloud_runs`]) or by
@@ -2690,6 +2729,7 @@ pub(super) mod tests {
                 &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
+                None,
                 &input.to_string(),
                 None,
             )
@@ -2712,6 +2752,7 @@ pub(super) mod tests {
             &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
             FirstPartyCloudTool::Status,
             directory,
+            None,
             r#"{"job_id":"job_clip"}"#,
             None,
         );
@@ -2744,6 +2785,7 @@ pub(super) mod tests {
                 &host.calls.accept(EngineCall { generation: EngineGeneration::new(0), frame: None }, epoch),
                 FirstPartyCloudTool::VideoUnderstand,
                 directory,
+                None,
                 &input.to_string(),
                 None,
             );
@@ -2795,7 +2837,7 @@ pub(super) mod tests {
         id: &str,
         action: VideoAction,
     ) -> Result<VideoStanding, VideoFailure> {
-        host.video_understand(*epoch, &media.0, &tool_call(id), action).reply
+        host.video_understand(*epoch, &media.0, &tool_call(id), action, Box::new(|| ())).reply
     }
 
     #[test]
@@ -2832,7 +2874,7 @@ pub(super) mod tests {
         assert!(matches!(again.state, VideoState::Answered { cached: true, .. }), "{again:?}");
         assert_eq!(cloud.bodies(DISPATCH).len(), 1);
         // Another account hears nothing of it.
-        let other = host.0.video_understand(host.1.next(), &media.0, &tool_call("call_1"), query());
+        let other = host.0.video_understand(host.1.next(), &media.0, &tool_call("call_1"), query(), Box::new(|| ()));
         assert_eq!((other.reply, other.credentials_moved), (Err(VideoFailure::Unauthorized), false));
 
         // A clear of the data root holds what an answer writes on its own thread.

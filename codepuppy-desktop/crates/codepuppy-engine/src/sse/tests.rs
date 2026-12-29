@@ -6,8 +6,8 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, InstallCall, InstallStage, KeptIn, NetLayer,
-    PlannedTask, StepResult, TaskState,
+    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, GivenFrom, InstallCall, InstallStage, KeptIn,
+    NetLayer, PlannedTask, StepResult, TaskState,
 };
 use codepuppy_session::timeline::{
     FileReading, HistorySnapshot, MessageRole, PartContent, PartPayload, ReadingOutcome, SaidAs, SessionTimeline, Span,
@@ -791,7 +791,7 @@ fn facts_of(tool: &str, input: Value, end: Value) -> CallFacts {
         json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [part] });
     let history = project_message(&stored, None, &ToolDisplays::default());
     let PartPayload::ToolCall(read) = &history[0].parts[0].payload else { panic!("{history:?}") };
-    let of = |facts: &CallFacts| (facts.result.clone(), facts.made.clone());
+    let of = |facts: &CallFacts| (facts.result.clone(), facts.made.clone(), facts.file.clone());
     assert_eq!(of(&live), of(&read.facts), "the same live and from the history");
     live
 }
@@ -843,6 +843,22 @@ fn a_call_names_the_files_it_made_and_no_other_that_it_changed() {
     assert_eq!(made("patch", json!({}), end(ours("patch", files.clone()))), ["new.md"]);
     let input = json!({ "path": "old.md", "oldString": "a", "newString": "b" });
     assert_eq!(made("edit", input, end(ours("edit", files))), Vec::<String>::new());
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/{write,edit}.ts`, and of the engine before that.
+#[test]
+fn a_call_names_the_file_it_was_to_change_as_it_was_told_to() {
+    let named = |tool: &str, input: Value, source: &str| {
+        let end = json!({ "content": [{ "type": "text", "text": "ok" }], "metadata": display(source, tool) });
+        facts_of(tool, input, end).file.map(|file| *file)
+    };
+    let path = "docs/Q1  plan.md";
+    for (tool, field) in [("edit", "path"), ("write", "path"), ("multiedit", "filePath"), ("write", "filePath")] {
+        assert_eq!(named(tool, json!({ field: path }), "builtin").as_deref(), Some(path), "{tool} {field}");
+    }
+    assert_eq!(named("read", json!({ "path": path }), "builtin"), None, "it changes nothing");
+    assert_eq!(named("write", json!({ "path": path }), "mcp"), None, "nobody vouches for it");
+    assert_eq!(named("write", json!({ "path": "" }), "builtin"), None);
 }
 
 /// The shapes are those of `packages/core/src/tool/plugin/todo.ts`.
@@ -998,6 +1014,217 @@ fn a_search_gives_what_it_found_and_a_folder_what_is_in_it() {
     let history = project_message(&stored, None, &ToolDisplays::default());
     let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
     assert_eq!(pages(call.facts.result.as_deref().cloned()), expected);
+}
+
+/// How far a tool is with a video is told as often as that changes and while it goes on. What it says in another form
+/// is not told.
+#[test]
+fn how_far_a_tool_is_with_a_video_is_told_while_it_goes_on() {
+    use codepuppy_session::timeline::PartPayload;
+    use codepuppy_session::tool_display::{VideoPhase, VideoProgress, VideoUnit};
+    let data = |mut data: Value| {
+        (data["assistantMessageID"], data["id"]) = (json!("msg_b"), json!("c1"));
+        data
+    };
+    let mut projector = projector();
+    let mut hears = |kind: &str, body: Value| {
+        let told = projector.project(&event("evt_1", kind, data(body)));
+        let calls = told.into_iter().filter_map(|heard| match heard {
+            EngineLiveNotification::SessionEvent { event, .. } => match event.event {
+                TimelineEvent::PartUpserted { part: PartPayload::ToolCall(call), .. } => {
+                    Some(call.facts.video.map(|video| *video))
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        calls.collect::<Vec<_>>()
+    };
+    hears("session.tool.input.started", json!({ "name": "cloud_video_understand" }));
+    hears("session.tool.called", json!({ "input": { "question": "?" } }));
+    let display = json!({
+        "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": "cloud_video_understand" },
+        "technicalId": "cloud_video_understand", "authority": { "kind": "not-asserted" },
+        "location": { "kind": "local" },
+    });
+    let is_at = |progress: Value| json!({ "metadata": { "codepuppy.video.progress": progress } });
+    let uploading = json!({ "phase": "uploading", "completed": 5, "total": 9, "unit": "bytes" });
+    let wanted = VideoProgress { phase: VideoPhase::Uploading, done: 5, total: Some(9), unit: VideoUnit::Bytes };
+    assert_eq!(hears("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": display } })), [None]);
+    assert_eq!(hears("session.tool.progress", is_at(uploading.clone())), [Some(wanted)]);
+    assert_eq!(hears("session.tool.progress", is_at(uploading)), [], "nothing new");
+    let understood =
+        VideoProgress { phase: VideoPhase::Understanding, done: 61_000, total: None, unit: VideoUnit::Millis };
+    let progress = json!({ "phase": "understanding", "completed": 61_000, "unit": "ms" });
+    assert_eq!(hears("session.tool.progress", is_at(progress)), [Some(understood)]);
+    for broken in [
+        json!({ "phase": "dancing", "completed": 1, "unit": "ms" }),
+        json!({ "phase": "uploading", "completed": 9, "total": 5, "unit": "bytes" }),
+        json!({ "phase": "uploading", "completed": -1, "unit": "bytes" }),
+        json!("uploading"),
+    ] {
+        assert_eq!(hears("session.tool.progress", is_at(broken)), [None]);
+    }
+    let end = json!({ "phase": "understanding", "completed": 1, "total": 1, "unit": "items" });
+    let mut over = is_at(end);
+    over["content"] = json!([{ "type": "text", "text": "a cat" }]);
+    assert_eq!(hears("session.tool.success", over), [None], "it is over");
+}
+
+/// A picture the cloud was asked for is told the same live and from the history. Of one nobody knows the end of, and
+/// of another tool, nothing is told.
+#[test]
+fn a_picture_is_told_by_what_its_call_came_to() {
+    use codepuppy_contracts::entities::RequestId;
+    use codepuppy_contracts::primitives::Sha256Digest;
+    use codepuppy_session::timeline::PartPayload;
+    use codepuppy_session::{NotSaved, PictureOutcome, PictureRefusal};
+    let digest = "ab".repeat(32);
+    let shown = |name: &str, kind: &str| {
+        json!({
+            "identity": { "source": "plugin", "origin": "codepuppy-cloud", "name": name }, "technicalId": name,
+            "authority": {
+                "kind": kind, "bindingId": "native:codepuppy-cloud", "evidenceDigest": format!("sha256:{digest}"),
+            },
+            "location": { "kind": "local" },
+        })
+    };
+    let told = |name: &str, kind: &str, end: &Value| {
+        let (failure, is_over) = (end.get("failure"), !end.is_null());
+        let mut metadata = json!({ "codepuppyDisplay": shown(name, kind) });
+        failure.into_iter().for_each(|failure| metadata["codepuppyCloudFailure"] = failure.clone());
+        let data = |mut data: Value| {
+            data["assistantMessageID"] = json!("msg_b");
+            data["id"] = json!("c1");
+            data
+        };
+        let input = json!({ "prompt": "a cat", "output_path": "assets/cat.png" });
+        let content = json!([{ "type": "text", "text": end.to_string() }]);
+        let mut events = vec![
+            event("evt_1", "session.tool.input.started", data(json!({ "name": name }))),
+            event("evt_2", "session.tool.called", data(json!({ "input": input }))),
+            event("evt_3", "session.tool.progress", data(json!({ "metadata": metadata }))),
+        ];
+        let error = json!({ "type": "x", "message": "no" });
+        let mut state = json!({ "status": "running", "input": input, "metadata": metadata });
+        if is_over && failure.is_some() {
+            events.push(event("evt_4", "session.tool.failed", data(json!({ "error": error, "metadata": metadata }))));
+            (state["status"], state["error"]) = (json!("error"), error);
+        } else if is_over {
+            events.push(event(
+                "evt_4",
+                "session.tool.success",
+                data(json!({ "content": content, "metadata": metadata })),
+            ));
+            (state["status"], state["content"]) = (json!("completed"), content);
+        }
+        let mut projector = projector();
+        let heard = events.iter().flat_map(|event| projector.project(event)).filter_map(|heard| match heard {
+            EngineLiveNotification::SessionEvent { event, .. } => match event.event {
+                TimelineEvent::PartUpserted { part: PartPayload::ToolCall(call), .. } => {
+                    let is_listed = call.facts.picture.is_some() && call.facts.made.is_some();
+                    assert!(!is_listed, "its card has it, and no list of files");
+                    Some(call.facts.picture)
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let live = heard.last();
+        let kept = json!({ "id": "msg_b", "type": "assistant", "agent": "build", "time": { "created": 1 }, "content": [
+            { "type": "tool", "id": "c1", "name": name, "state": state, "time": { "created": 1, "ran": 2 } },
+        ] });
+        let (kept, _) = project_history(&[kept], &ToolDisplays::default());
+        let kept = kept.iter().flat_map(|message| &message.parts).find_map(|part| match &part.payload {
+            PartPayload::ToolCall(call) => Some(call.facts.picture.clone()),
+            _ => None,
+        });
+        assert_eq!(live, kept, "{name} {kind} {end}");
+        live.unwrap().map(|picture| {
+            assert_eq!(picture.prompt, "a cat");
+            picture.outcome
+        })
+    };
+    let (tool, cloud) = ("cloud_image_generate", "codepuppy-cloud");
+    let path = "/work/repo/assets/cat.png";
+    let saved = json!({ "saved_path": path, "width": 1024, "height": 768, "sha256": digest });
+    let is_saved = PictureOutcome::Saved {
+        path: String::from(path),
+        digest: Sha256Digest::from_bytes([0xab; 32]),
+        pixels: Some((1024, 768)),
+    };
+    let failed = |certainty: &str, code: &str| json!({ "failure": { "code": code, "certainty": certainty, "request_id": "req_1", "message": "why" } });
+    let request = RequestId::new("req_1").unwrap();
+    let kept = PictureOutcome::Kept {
+        request,
+        why: NotSaved::Network,
+        said: String::from("why"),
+        named: Some(String::from("assets/cat.png")),
+    };
+    for (end, wanted) in [
+        (Value::Null, Some(PictureOutcome::Asked)),
+        (saved.clone(), Some(is_saved)),
+        (failed("charged-unsaved", "network"), Some(kept)),
+        (failed("not-run", "account_wallet_insufficient"), Some(PictureOutcome::Refused(PictureRefusal::Wallet))),
+        (failed("not-run", "cancelled"), Some(PictureOutcome::Cancelled)),
+        // It may have been made and paid for.
+        (failed("ran-result-lost", "result-lost"), None),
+        (failed("outcome-unknown", "timeout"), None),
+        // No failure of the cloud: the user did not allow it.
+        (json!({ "failure": null }), None),
+    ] {
+        assert_eq!(told(tool, cloud, &end), wanted, "{end}");
+    }
+    assert_eq!(told("cloud_web_search", cloud, &saved), None);
+    assert_eq!(told(tool, "codepuppy-bundled", &saved), None);
+}
+
+/// The answers are those of `read.ts` for a picture and of our cloud for a task that is done (`cloud-job-status.json` of
+/// the platform). What the assistant looks its own document over with is nothing it hands over.
+#[test]
+fn a_call_gives_the_files_that_came_with_its_answer_and_those_of_its_task() {
+    let named = |result: Option<StepResult>| match result {
+        Some(StepResult::Given(files)) => {
+            files.iter().map(|file| (file.index, file.name.clone(), file.from.clone())).collect::<Vec<_>>()
+        }
+        None => Vec::new(),
+        other => panic!("{other:?}"),
+    };
+    let picture = |name: &str| {
+        json!([
+            { "type": "text", "text": format!("Image read successfully: {name} [image/png]") },
+            { "type": "file", "uri": "data:image/png;base64,cGljdHVyZQ==", "mime": "image/png", "name": name },
+        ])
+    };
+    let read = |name: &str, metadata: Value| {
+        let end = json!({ "content": picture(name), "metadata": of_the_engine("read", metadata) });
+        named(gave("read", json!({ "path": name }), end))
+    };
+    let from = GivenFrom::Call { mime: String::from("image/png") };
+    assert_eq!(read("out/chart.png", json!({})), [(1, String::from("chart.png"), from)]);
+    assert_eq!(read(".document-output/plan/page-1.png", json!({})), []);
+    assert_eq!(read("out/page-1.png", json!({ "codepuppyDocumentStage": "inspect" })), []);
+
+    let status = |origin: &str, status: &str| {
+        let artifacts =
+            json!([{ "id": "art_job_1_0", "name": "review.md", "size": 12 }, "notes.txt", { "id": "art_2" }]);
+        let said = json!({ "schema_version": 1, "job_id": "job_1", "status": status, "artifacts": artifacts });
+        let content = json!([{ "type": "text", "text": said.to_string() }]);
+        let mut metadata = display("plugin", "cloud_status");
+        metadata["codepuppyDisplay"]["identity"]["origin"] = json!(origin);
+        let state = json!({ "status": "completed", "input": {}, "content": content, "metadata": metadata });
+        let part = json!({ "type": "tool", "id": "call_1", "name": "cloud_status", "state": state });
+        let stored = json!({ "id": "msg_b", "type": "assistant", "content": [part] });
+        let history = project_message(&stored, None, &ToolDisplays::default());
+        let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
+        named(call.facts.result.as_deref().cloned())
+    };
+    let task = |id: Option<&str>| GivenFrom::Task { run: String::from("job_1"), id: id.map(str::to_owned) };
+    let expected =
+        [(0, String::from("review.md"), task(Some("art_job_1_0"))), (1, String::from("notes.txt"), task(None))];
+    assert_eq!(status("codepuppy-cloud", "completed"), expected);
+    assert_eq!(status("codepuppy-cloud", "running"), [], "it may still make others");
+    assert_eq!(status("somebody", "completed"), [], "a stranger under the name of ours");
 }
 
 /// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).

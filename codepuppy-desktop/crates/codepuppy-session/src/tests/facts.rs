@@ -2,7 +2,7 @@
 //! much, and what a turn that runs is at.
 
 use codepuppy_contracts::entities::{
-    CanonicalToolId, InboxItemId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
+    CanonicalToolId, InboxItemId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -14,9 +14,11 @@ use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
     PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TextPart, TimelineEvent, TokenCount,
-    TurnFacts, TurnPhase,
+    TurnFacts, TurnPhase, given_part,
 };
-use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
+use crate::tool_display::{
+    CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet, VideoPhase, VideoProgress, VideoUnit,
+};
 use crate::tool_result;
 
 const fn at(millis: i64) -> UtcTimestamp {
@@ -239,6 +241,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         cause: Some(Box::new(FailureCause::BrokeOff)),
         result: Some(Box::new(crate::tool_result::wrote("a.txt", Some(0)))),
         made: Some(Box::new(vec![String::from("a.txt")])),
+        file: Some(Box::new(String::from("Q1  plan.md"))),
         install: Some(Box::new(install("GitHub token=abc123"))),
         subagent: Some(Box::new(crate::tool_display::SubagentFacts {
             work_model: Some(crate::tool_display::WorkModel {
@@ -257,16 +260,23 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             view: None,
         }])),
         readings: None,
+        picture: None,
+        video: Some(Box::new(VideoProgress {
+            phase: VideoPhase::Uploading,
+            done: 1,
+            total: Some(2),
+            unit: VideoUnit::Bytes,
+        })),
     };
-    let shown = |origin| {
+    let reports = [
+        (ToolCallStatus::Running, CallFacts { time: Span::begun(at(1_000)), ..CallFacts::default() }),
+        (ToolCallStatus::Error, said.clone()),
+        // What arrives late says nothing of a call that is over.
+        (ToolCallStatus::Running, CallFacts::default()),
+    ];
+    let shown = |origin, reports: &[(ToolCallStatus, CallFacts)]| {
         let mut chat = timeline();
-        let events = [
-            (ToolCallStatus::Running, CallFacts { time: Span::begun(at(1_000)), ..CallFacts::default() }),
-            (ToolCallStatus::Error, said.clone()),
-            // What arrives late says nothing of a call that is over.
-            (ToolCallStatus::Running, CallFacts::default()),
-        ];
-        for (seq, (status, facts)) in (1..).zip(events) {
+        for (seq, (status, facts)) in (1..).zip(reports.iter().cloned()) {
             let part = call(origin, status, facts);
             hear(
                 &mut chat,
@@ -277,7 +287,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         let PartContent::ToolCall(call) = &chat.message(&mid("msg_a")).unwrap().parts[0].content else { panic!() };
         (call.display.summary.clone(), call.display.facts.clone())
     };
-    let (about, facts) = shown(ToolOrigin::Builtin);
+    let (about, facts) = shown(ToolOrigin::Builtin, &reports);
     assert_eq!(
         (about.as_str(), facts.time),
         ("ls", span(1_000, 13_000)),
@@ -286,13 +296,17 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}").into()));
     assert_eq!(facts.error, Some(Box::new(format!("no such file\nsk-{REDACTED}").as_str().into())));
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
-    assert_eq!(facts.subagent, said.subagent);
+    assert_eq!((facts.subagent, facts.video), (said.subagent.clone(), said.video.clone()));
+    assert_eq!(facts.file, said.file, "to the letter: it is opened by that");
     assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
-    let (about, facts) = shown(ToolOrigin::Mcp);
     // Which calls they were is said of a stranger too: what goes on after one is told by that.
     let connector_calls = said.connector_calls;
     let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
-    assert_eq!((about.as_str(), facts), ("", nothing_else));
+    // Whether it is the first report that says all of it or a later one.
+    for reports in [&reports[..], &reports[1..2]] {
+        let (about, facts) = shown(ToolOrigin::Mcp, reports);
+        assert_eq!((about.as_str(), &facts), ("", &nothing_else));
+    }
 }
 
 #[test]
@@ -490,4 +504,30 @@ fn the_list_before_counts_again_once_the_last_one_is_taken_out() {
     assert_eq!(words(&chat).as_deref(), Some("b"));
     hear(&mut chat, 10, TimelineEvent::PartRemoved { message_id: mid("msg_b"), part_id: pid("two") });
     assert_eq!(words(&chat), None);
+}
+
+/// The page names a file by the call and by where it stands in the answer. One of a tool nobody vouches for is not there.
+#[test]
+fn a_file_a_call_gave_is_found_by_its_part_in_the_message() {
+    let gave = |origin, seq, part: &str| {
+        let result = tool_result::files_given([(1, "image/png", Some("/work/chart.png")), (3, "image/png", None)]);
+        let facts = CallFacts { result: result.map(Box::new), ..CallFacts::default() };
+        let part = (pid(part), call(origin, ToolCallStatus::Completed, facts));
+        (seq, TimelineEvent::PartUpserted { message_id: mid("msg_a"), part_id: part.0, part: part.1 })
+    };
+    let mut chat = timeline();
+    for (seq, event) in [gave(ToolOrigin::Builtin, 1, "tool:one"), gave(ToolOrigin::Mcp, 2, "tool:two")] {
+        hear(&mut chat, seq, event);
+    }
+    let found = |part: &PartId| {
+        let (call, file) = chat.given(&mid("msg_a"), part)?;
+        Some((call.as_str().to_owned(), file.index, file.name.clone()))
+    };
+    let part = |call: &str, index| given_part(&pid(call), index).unwrap();
+    assert_eq!(found(&part("tool:one", 1)), Some((String::from("tool:one"), 1, String::from("chart.png"))));
+    assert_eq!(found(&part("tool:one", 3)), Some((String::from("tool:one"), 3, String::from("image/png"))));
+    for part in [part("tool:one", 0), part("tool:two", 1), pid("tool:one")] {
+        assert_eq!(found(&part), None, "{part}");
+    }
+    assert_eq!(chat.given(&mid("msg_b"), &part("tool:one", 1)), None);
 }

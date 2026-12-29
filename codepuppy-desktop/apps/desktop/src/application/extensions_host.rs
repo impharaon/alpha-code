@@ -51,6 +51,7 @@ use codepuppy_contracts::runtime::{
 };
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_engine::configuration::{ConfigurationUse, HandOver, InEffect};
+use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
@@ -82,22 +83,25 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
-use codepuppy_extensions::conversion::local::LocalFileRefusal;
+use codepuppy_extensions::conversion::local::{ConvertedLocal, FieldMatch, LocalFileRefusal};
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition, cloud_entries, connector_definitions,
 };
+use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
     CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, ForeignBatchItem, ForeignFailure, ForeignInstallDecision,
     ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
-    project_existing_entries,
+    prepare_foreign_secrets, project_existing_entries,
 };
 use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
+use codepuppy_extensions::heard::{Heard, PartKey};
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
+use codepuppy_extensions::host_names::{Part, host_names};
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
 use codepuppy_extensions::install_desk::{self, InstallDesk};
 use codepuppy_extensions::kept_catalog;
@@ -106,6 +110,7 @@ use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
 use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
+use codepuppy_extensions::provenance::InstalledAs;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
 pub use codepuppy_extensions::secrets::PackageCredential;
@@ -122,7 +127,9 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
+use codepuppy_extensions::written::WrittenConnectors;
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
+use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
     make_executable,
@@ -313,7 +320,9 @@ pub struct PackageView {
 pub struct ConsentView {
     pub key: PackageKey,
     pub definition: Arc<PackageDefinition>,
-    /// What did not survive the conversion of an external plugin.
+    /// What the fields of a skill or an agent from a file are here.
+    pub fields: Vec<FieldMatch>,
+    /// What did not survive the conversion of an external plugin, beside those of the `fields` that did not.
     pub notices: Vec<ConversionNotice>,
 }
 
@@ -354,6 +363,8 @@ pub struct ExtensionsView {
     pub skills: Vec<AskedSkill>,
     /// From when the user's own configuration counts as it is stored.
     pub configuration: InEffect,
+    /// How the connectors work that are on in it, by name.
+    pub written: BTreeMap<String, Works>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
@@ -458,17 +469,29 @@ impl ConnectorLaunch {
     }
 }
 
-/// What an engine said of a connector of a package.
-pub struct ConnectorWord {
-    package: PackageKey,
-    entry: String,
-    seen: Seen,
+/// What an engine said of a connector.
+pub enum ConnectorWord {
+    OfPackage {
+        package: PackageKey,
+        entry: String,
+        seen: Seen,
+    },
+    /// Of the one of this name in the user's own configuration.
+    Written(String, Seen),
 }
 
 impl ConnectorWord {
     pub fn is_starting(&self) -> bool {
-        self.seen.works == Works::Loading
+        let (Self::OfPackage { seen, .. } | Self::Written(_, seen)) = self;
+        seen.works == Works::Loading
     }
+}
+
+/// How an engine says connectors are, each in the place of the one it was asked about.
+pub struct ListedConnectors {
+    pub by: EngineGeneration,
+    pub of_packages: Vec<Works>,
+    pub written: Vec<Works>,
 }
 
 fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) -> Option<&'a RuntimeEntry> {
@@ -515,9 +538,10 @@ pub trait ConnectorLauncher: Send + Sync {
         None
     }
 
-    /// How the engine that runs now says each of `on` is, and which engine that is. One it has not taken up as it is
-    /// set now it says nothing of. Runs off the frame, starts nothing and keeps no engine from ending.
-    fn listed(&self, _on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
+    /// How the engine that runs now says each of `on` is, and each connector the user has in the configuration
+    /// themselves under a name of `written`. One it has not taken up as it is set now it says nothing of. Runs off the
+    /// frame, starts nothing and keeps no engine from ending.
+    fn listed(&self, _on: &[ConnectorLaunch], _written: &[String]) -> Option<ListedConnectors> {
         None
     }
 
@@ -616,6 +640,8 @@ pub struct CustomizationServices {
     pub launcher: Option<Arc<dyn ConnectorLauncher>>,
     /// The folder of the packages this app comes with.
     pub preinstalled: Option<PathBuf>,
+    /// On what terms the command of a marketplace says where a plugin is.
+    pub terms: Option<Arc<OutsideTerms>>,
 }
 
 impl Default for CustomizationServices {
@@ -627,6 +653,7 @@ impl Default for CustomizationServices {
             authorizer: None,
             launcher: None,
             preinstalled: None,
+            terms: None,
         }
     }
 }
@@ -826,12 +853,13 @@ impl CatalogFetch {
 }
 
 type Files = BTreeMap<String, Vec<u8>>;
+type Keys = BTreeMap<String, Redacted<String>>;
 
 /// Where the files of a package come from.
 enum PackageSource {
     Catalog(Offer),
-    /// The user picked a file; they are what it was converted to.
-    Import(Files),
+    /// From elsewhere: they are what it was converted to, and these are the keys that stood in it.
+    Import(Files, Keys),
 }
 
 /// What an install was agreed to as. It goes with the install through every step of it.
@@ -864,6 +892,7 @@ pub struct PackageFiles {
     code: Option<(HostCodeRuntime, String)>,
     /// The publication it was taken from; `None` for an import.
     set: Option<Arc<CoherentCatalogSet>>,
+    keys: Keys,
     order: InstallOrder,
 }
 
@@ -904,7 +933,7 @@ fn checked_files(
     packages: &Path,
 ) -> Result<CheckedFiles, CustomizationError> {
     let files = match source {
-        PackageSource::Import(files) => files,
+        PackageSource::Import(files, _) => files,
         PackageSource::Catalog(Offer { package, .. }) => {
             let here = unpacked(&packages.join(definition.content.digest().to_hex()), definition);
             here.map_or_else(|| fetch_files(http, &package), Ok)?
@@ -926,9 +955,9 @@ impl PackageFetch {
     /// installed: the ledger names it once it is committed, and sweeps it away otherwise.
     pub fn run(self) -> Result<PackageFiles, CustomizationError> {
         let Self { http, definition, source, packages, runtime, order } = self;
-        let set = match &source {
-            PackageSource::Import(_) => None,
-            PackageSource::Catalog(offer) => Some(Arc::clone(&offer.set)),
+        let (set, keys) = match &source {
+            PackageSource::Import(_, keys) => (None, keys.clone()),
+            PackageSource::Catalog(offer) => (Some(Arc::clone(&offer.set)), Keys::new()),
         };
         let (files, code) = match checked_files(http.as_ref(), &definition, source, &packages) {
             Ok(checked) => checked,
@@ -937,7 +966,7 @@ impl PackageFetch {
                 return Err(error);
             }
         };
-        let package = PackageFiles { definition, files, code, set, order };
+        let package = PackageFiles { definition, files, code, set, keys, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
         package
             .trees(&packages, &runtime)
@@ -987,13 +1016,20 @@ fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
     ForeignFailure::from_install_error(kind)
 }
 
-fn component_records(definition: &PackageDefinition, runtime: Option<&HostCodeRuntime>) -> Vec<ComponentRecord> {
+/// The parts of `definition`, each under the one of `names` at its place, or else as its author calls it.
+fn component_records(
+    definition: &PackageDefinition,
+    names: Vec<String>,
+    runtime: Option<&HostCodeRuntime>,
+) -> Vec<ComponentRecord> {
+    let names = names.into_iter().map(Some).chain(std::iter::repeat(None));
     definition
         .entries
         .iter()
-        .map(|entry| ComponentRecord {
+        .zip(names)
+        .map(|(entry, name)| ComponentRecord {
             kind: entry.kind,
-            name: entry.name.clone(),
+            name: name.unwrap_or_else(|| entry.name.clone()),
             entry_id: entry.id.clone(),
             component_digest: definition.digest,
             enabled: true,
@@ -1067,9 +1103,26 @@ impl PackageCredentials {
 /// What an install goes on with once the user agrees to it.
 struct PendingConsent {
     definition: Arc<PackageDefinition>,
+    fields: Vec<FieldMatch>,
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
+}
+
+/// A `plugin` from elsewhere, as it is installed in `scope`: with what became of its `fields`, as far as somebody asked,
+/// and the `keys` that stood in it. What a field says of itself is not noted a second time.
+fn imported(
+    plugin: ConvertedPlugin,
+    fields: Vec<FieldMatch>,
+    keys: Keys,
+    scope: LedgerScope,
+) -> Result<PendingConsent, CustomizationError> {
+    let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+    let source = PackageSource::Import(accepted.files, keys);
+    let mut notices = accepted.notices;
+    let is_said = |field: &String| fields.iter().any(|own| own.field == *field && own.becomes.is_err());
+    notices.retain(|notice| !notice.field.as_ref().is_some_and(is_said));
+    Ok(PendingConsent { definition: Arc::new(accepted.definition), fields, notices, scope, source })
 }
 
 /// Where the packages of the data root live.
@@ -1089,13 +1142,15 @@ pub struct ExtensionsHost {
     roots: Option<PackageRoots>,
     /// Whether the engines that run work by the user's own configuration, which they load with the packages.
     configuration: ConfigurationUse,
+    /// The connectors in it.
+    written: WrittenConnectors,
     supervisor: HostCodeSupervisor,
     /// The latest time this host was told, for changes asked for without one.
     last_seen: UtcTimestamp,
     /// What the engines that run have read of the packages.
     loads: Loads,
-    /// What an engine said last of each part that is more than read, by its package and entry.
-    seen: HashMap<(PackageKey, String), Seen>,
+    /// What they said of each part that is more than read.
+    heard: Heard,
     /// What the engines said of the language services, which they start by themselves.
     languages: LanguageServices,
     services: CustomizationServices,
@@ -1374,11 +1429,12 @@ impl ExtensionsHost {
             store,
             roots,
             configuration: ConfigurationUse::default(),
+            written: WrittenConnectors::default(),
             supervisor,
             looks: 0,
             last_seen: now,
             loads: Loads::default(),
-            seen: HashMap::new(),
+            heard: Heard::default(),
             languages: LanguageServices::default(),
             services: CustomizationServices::default(),
             runtime: None,
@@ -1486,38 +1542,43 @@ impl ExtensionsHost {
         self.services.launcher.as_ref()?.present()
     }
 
-    /// Keeps what an engine `seen` says of the part `entry` of the package `key`. Returns whether that is news.
-    fn hear(&mut self, key: &PackageKey, entry: &str, seen: Seen) -> bool {
-        let part = (key.clone(), entry.to_owned());
-        seen.takes_over(self.seen.get(&part), self.present()) && self.seen.insert(part, seen) != Some(seen)
-    }
-
     /// What asks the engine that runs how the connectors are that are on; what it says is for
     /// [`Self::engine_said`]. `None` when none is on, or no engine runs.
     pub fn ask_engine(&self) -> Option<impl FnOnce() -> Vec<ConnectorWord> + Send + 'static> {
         let launcher = self.services.launcher.clone().filter(|launcher| launcher.present().is_some())?;
-        let on = Some(self.launches()).filter(|on| !on.is_empty())?;
+        let on = self.launches();
+        // Of what it has not loaded yet it would say how that was before.
+        let is_loaded = self.reads_configuration() == Works::Unseen;
+        let (names, written): (Vec<_>, Vec<_>) = self.written.on().clone().into_iter().filter(|_| is_loaded).unzip();
+        if on.is_empty() && names.is_empty() {
+            return None;
+        }
         Some(move || {
-            let Some((by, works)) = launcher.listed(&on) else { return Vec::new() };
-            let said = on.iter().zip(works).filter_map(|(launch, works)| {
-                let revision = setup_of(&launch.package, launch.entry()?);
-                let seen = Seen { by: Some(by), revision, works };
-                Some(ConnectorWord {
-                    package: key_of(&launch.package)?,
-                    entry: launch.connector.entry_id.clone(),
-                    seen,
-                })
+            let Some(listed) = launcher.listed(&on, &names) else { return Vec::new() };
+            let seen = |revision, works| Seen { by: Some(listed.by), revision, works };
+            let of_packages = on.iter().zip(listed.of_packages).filter_map(|(launch, works)| {
+                let seen = seen(setup_of(&launch.package, launch.entry()?), works);
+                let (package, entry) = (key_of(&launch.package)?, launch.connector.entry_id.clone());
+                Some(ConnectorWord::OfPackage { package, entry, seen })
             });
-            said.collect()
+            let written = names.into_iter().zip(written).zip(listed.written);
+            let written = written.map(|((name, revision), works)| ConnectorWord::Written(name, seen(revision, works)));
+            of_packages.chain(written).collect()
         })
     }
 
     /// Takes in what the engine `said` of what still is on. Returns whether any of it is news.
     pub fn engine_said(&mut self, said: Vec<ConnectorWord>) -> bool {
         let now = self.now_in_use();
-        said.into_iter().fold(false, |is_news, ConnectorWord { package, entry, seen }| {
-            let word = Begun { package, entry, step: BegunStep::Word(seen) };
-            now.holds(&word) && self.hear(&word.package, &word.entry, seen) || is_news
+        said.into_iter().fold(false, |is_news, word| {
+            let is_new = match word {
+                ConnectorWord::OfPackage { package, entry, seen } => {
+                    let word = Begun { package, entry, step: BegunStep::Word(seen) };
+                    now.holds(&word) && self.heard.hear((word.package, word.entry), seen, self.present())
+                }
+                ConnectorWord::Written(name, seen) => self.written.hear(&name, seen, self.present()),
+            };
+            is_new || is_news
         })
     }
 
@@ -1529,8 +1590,7 @@ impl ExtensionsHost {
             LedgerComponentKind::HostPlugin => code_of(entry)?,
             _ => return None,
         };
-        let seen = self.seen.get(&(key.clone(), id.to_owned()));
-        Some(seen.map_or(Works::Unseen, |seen| seen.now(self.present(), &revision)))
+        Some(self.heard.works(&(key.clone(), id.to_owned()), &revision, self.present()))
     }
 
     /// How `package` stands.
@@ -1557,13 +1617,26 @@ impl ExtensionsHost {
         }
     }
 
-    /// Has the engines that run load the user's own configuration, where it says something else by now.
-    pub fn follow_configuration(&mut self) {
-        let Some(launcher) = self.services.launcher.clone() else { return };
+    /// Has the engines that run load the user's own configuration, where it says something else by now. The connectors
+    /// that are on in it are those of `written`. Returns whether these are others than before.
+    pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>) -> bool {
+        let are_others = self.written.now_on(written);
+        let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
             // It is no other code of a package, so the engine that runs can load it.
             self.configuration.asked(launcher.load_packages(builtin, false));
+        }
+        are_others
+    }
+
+    /// How far the engine that runs works by the user's own configuration as it is stored: nothing is to be said of that
+    /// where it does.
+    const fn reads_configuration(&self) -> Works {
+        match self.configuration.in_effect() {
+            InEffect::Now => Works::Unseen,
+            InEffect::OnceIdle => Works::Loading,
+            InEffect::NextMessage | InEffect::NextStart => Works::NotLoaded,
         }
     }
 
@@ -1861,7 +1934,8 @@ impl ExtensionsHost {
         let consents = self.installs.asked_in_windows().map(|(window, waiting)| {
             let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
             let definition = Arc::clone(&waiting.definition);
-            (window, ConsentView { key, definition, notices: waiting.notices.clone() })
+            let (fields, notices) = (waiting.fields.clone(), waiting.notices.clone());
+            (window, ConsentView { key, definition, fields, notices })
         });
         let requested = self.installs.asked_in_chats().map(|(request, subject, offer)| RequestedView {
             request: request.to_owned(),
@@ -1880,6 +1954,7 @@ impl ExtensionsHost {
             in_chats: self.chat_installs.in_chats(|account| self.installs.is_here(account)),
             skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
+            written: self.written.works(self.present(), self.reads_configuration()),
             turned: self.turns.turned().to_vec(),
             builtin: self.builtin().clone(),
             is_not_loaded: self.loads.is_behind(),
@@ -2021,12 +2096,21 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_loads(at);
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
         let (options, secrets) = entered.saved_over(&package.options);
-        self.db(at)?.save_package_config(key, &PackageConfig { options, secrets }, at)?;
+        self.save_config(key, &PackageConfig { options, secrets }, at)
+    }
+
+    fn save_config(
+        &mut self,
+        key: &PackageKey,
+        config: &PackageConfig,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
+        self.save_loads(at);
+        self.db(at)?.save_package_config(key, config, at)?;
         self.settle(at)
     }
 
@@ -2144,6 +2228,7 @@ impl ExtensionsHost {
         self.shelf = std::mem::take(&mut previous.shelf);
         self.installs.follow(&mut previous.installs);
         self.sign_ins = std::mem::take(&mut previous.sign_ins);
+        self.written = std::mem::take(&mut previous.written);
         self.runtime = previous.runtime.take();
         self.runtime.iter().for_each(|runtime| runtime.retire(|_| true));
         // Whoever was told of a skill counts on what changes about it after that.
@@ -2165,6 +2250,12 @@ impl ExtensionsHost {
     /// Drops the questions about skills with everything else the application kept: whatever is seen of one now is new.
     pub(super) fn forget_skills(&mut self) {
         self.skills = SkillConsents::default();
+    }
+
+    /// What extensions from outside the catalogue are read by.
+    pub(super) fn sources(&self) -> SystemSources {
+        let CustomizationServices { http, terms, .. } = &self.services;
+        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone())
     }
 
     /// What a refresh asks the published catalog for.
@@ -2291,55 +2382,76 @@ impl ExtensionsHost {
     /// are; what a closed one was asked is dropped.
     pub fn request_install(
         &mut self,
-        (window, account): (WindowId, AccountEpoch),
+        by: (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         id: &PackageId,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        if !self.installs.is_here(account) {
-            return Err(CustomizationError::ConsentChanged);
-        }
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let subject = InstallSubject::of(&definition, scope.project_path());
-        if let Some(install) = self.installs.on_its_way(&subject, account) {
-            return Ok(InstallStep::OnItsWay(install));
-        }
-        let consent = InstallConsent::Package;
-        let asks = self.decide(&definition, scope.project_path(), consent, false) == InstallDecision::AsksUser;
         let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, notices: Vec::new(), scope, source };
-        if !asks {
-            let answer = self.installs.take_question(&subject, account);
-            return self.go_on(install, answer, consent, account);
-        }
-        self.installs.ask((window, account), open, subject, install);
-        Ok(InstallStep::AwaitsConsent)
+        let install = PendingConsent { definition, fields: Vec::new(), notices: Vec::new(), scope, source };
+        self.request(by, open, install, false)
     }
 
-    /// Asks `window` to agree to a plugin converted from another ecosystem. Nothing of it is written
+    /// Asks a window to agree to a plugin converted from another ecosystem. Nothing of it is written
     /// before (ADR-023#import).
     pub fn request_import(
         &mut self,
-        (window, account): (WindowId, AccountEpoch),
+        by: (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         plugin: ConvertedPlugin,
+        fields: Vec<FieldMatch>,
         scope: LedgerScope,
+    ) -> Result<InstallStep, CustomizationError> {
+        self.request(by, open, imported(plugin, fields, Keys::new(), scope)?, true)
+    }
+
+    /// Starts the install of an extension a window got from a source as [`Self::request_install`] starts one: as the
+    /// catalogue's own where that is the same, or in the place of one from elsewhere that is.
+    pub fn request_found(
+        &mut self,
+        by: (WindowId, AccountEpoch),
+        open: &BTreeSet<WindowId>,
+        mut made: ConvertedLocal,
+        scope: LedgerScope,
+    ) -> Result<InstallStep, CustomizationError> {
+        let (id, facts) = (made.plugin.package_id(), PackageFacts::of(&made.plugin.definition));
+        let others = self.committed.packages.iter().filter(|row| !row.is_from_catalog);
+        let others = others.map(|row| (&row.key.id, row.facts.as_ref()));
+        match InstalledAs::of((&id.map_err(CustomizationError::Import)?, &facts), &self.shelf, others) {
+            InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
+            InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
+            InstalledAs::Itself => {}
+        }
+        let keys = prepare_foreign_secrets(&made.secrets).map_err(CustomizationError::Setting)?;
+        self.request(by, open, imported(made.plugin, Vec::new(), keys, scope)?, false)
+    }
+
+    /// Goes on with `install`, once the user of `window` agreed where that `needs_consent` or runs its own code.
+    fn request(
+        &mut self,
+        (window, account): (WindowId, AccountEpoch),
+        open: &BTreeSet<WindowId>,
+        install: PendingConsent,
+        needs_consent: bool,
     ) -> Result<InstallStep, CustomizationError> {
         if !self.installs.is_here(account) {
             return Err(CustomizationError::ConsentChanged);
         }
-        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
-        let source = PackageSource::Import(accepted.files);
-        let definition = Arc::new(accepted.definition);
-        let subject = InstallSubject::of(&definition, scope.project_path());
+        let (definition, project) = (&install.definition, install.scope.project_path());
+        let subject = InstallSubject::of(definition, project);
         if let Some(install) = self.installs.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let install = PendingConsent { definition, notices: accepted.notices, scope, source };
-        self.installs.ask((window, account), open, subject, install);
-        Ok(InstallStep::AwaitsConsent)
+        let consent = InstallConsent::Package;
+        if needs_consent || self.decide(definition, project, consent, false) == InstallDecision::AsksUser {
+            self.installs.ask((window, account), open, subject, install);
+            return Ok(InstallStep::AwaitsConsent);
+        }
+        let answer = self.installs.take_question(&subject, account);
+        self.go_on(install, answer, consent, account)
     }
 
     /// Goes on with an install the user of `account` agreed to as `consent` says, unless there is nothing to install.
@@ -2351,14 +2463,20 @@ impl ExtensionsHost {
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
         let PendingConsent { definition, scope, source, .. } = agreed;
+        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         if self.decide_now(&definition, scope.project_path(), consent, false)? == InstallDecision::IsThere {
+            // A key that is another one by now changes nothing else about it.
+            if let PackageSource::Import(_, keys) = source
+                && !keys.is_empty()
+            {
+                self.save_config(&key, &PackageConfig { options: BTreeMap::new(), secrets: keys }, self.last_seen)?;
+            }
             answer.installed();
             return Ok(InstallStep::IsThere);
         }
         // The ledger is there before any file is: its next recovery clears what an end in between leaves.
         self.db(self.last_seen)?;
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
-        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let removals = self.removals.stamp(&key);
         self.installs.begin(InstallSubject::of(&definition, scope.project_path()), account, &answer);
         Ok(InstallStep::Fetch(Box::new(PackageFetch {
@@ -2382,7 +2500,8 @@ impl ExtensionsHost {
     ) -> Result<InstallStep, CustomizationError> {
         let (offer, answer) = self.installs.confirm(request, account).ok_or(CustomizationError::RequestGone)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source: PackageSource::Catalog(offer) };
+        let source = PackageSource::Catalog(offer);
+        let agreed = PendingConsent { definition, fields: Vec::new(), notices: Vec::new(), scope, source };
         self.go_on(agreed, answer, InstallConsent::Definition, account)
     }
 
@@ -2436,7 +2555,7 @@ impl ExtensionsHost {
 
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
-        let PackageFiles { definition, code, set, order, .. } = package;
+        let PackageFiles { definition, code, set, keys, order, .. } = package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
@@ -2457,6 +2576,20 @@ impl ExtensionsHost {
             _ => {}
         }
         let previous = self.committed.packages.iter().find(|row| row.key == key);
+        // The packages of the app itself are of the catalogue and come without a publication.
+        let is_listed = set.is_some() || account.is_none();
+        let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != key);
+        // What the catalogue lists is made to go together.
+        let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
+        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).collect();
+        let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
+        let parts = definition.entries.iter().map(|part| Part {
+            id: &part.id,
+            kind: part.kind,
+            name: &part.name,
+            held: held(&part.id),
+        });
+        let names = host_names(&definition.id, is_listed, &parts.collect::<Vec<_>>(), &others);
         let (runtime, source_key) = code.as_ref().map(|(runtime, source)| (runtime, source.clone())).unzip();
         let grants = source_key.iter().filter(|_| *consent == InstallConsent::Definition).map(|source| GrantRecord {
             capability: HOST_CODE_CAPABILITY.to_owned(),
@@ -2478,14 +2611,15 @@ impl ExtensionsHost {
             preinstalled: *scope == LedgerScope::Global
                 && PREINSTALL_SEED.contains(&definition.id.as_str())
                 && !self.is_tombstoned(&definition.id)?,
-            components: component_records(definition, runtime),
+            components: component_records(definition, names, runtime),
             grants: grants.collect(),
             source_key,
             scope: scope.clone(),
         };
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let trees = package.trees(&roots.packages, &roots.runtime);
-        self.install_with(&install, &trees, None, at)?;
+        let config = PackageConfig { options: BTreeMap::new(), secrets: keys.clone() };
+        self.install_with(&install, &trees, Some(&config).filter(|config| !config.secrets.is_empty()), at)?;
         Ok(true)
     }
 
@@ -2620,7 +2754,7 @@ impl ExtensionsHost {
             desired_state: if is_on { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
-            components: component_records(definition, None),
+            components: component_records(definition, Vec::new(), None),
             grants: Vec::new(),
             source_key: None,
             scope,
@@ -2763,8 +2897,9 @@ fn seen_skill(key: &SkillKey, server_name: &str, entry: &RemoteSkill, root: Opti
 // ledger's types to it and back.
 
 /// Admits `install` through the extensions domain and returns the row it derived, with the fields
-/// admission passes through unchanged taken from `install`.
+/// admission passes through unchanged taken from `install`, and what its parts are called here.
 fn admit(install: &PackageInstall) -> Result<PackageInstall, InstallRefusal> {
+    let called = |id: &str| install.components.iter().find(|part| part.entry_id == id).map(|part| part.name.clone());
     let admitted = admission::admit(&PackageAdmissionInput {
         package_id: install.package_id.clone(),
         target_scope: install.scope.install_scope(),
@@ -2805,7 +2940,7 @@ fn admit(install: &PackageInstall) -> Result<PackageInstall, InstallRefusal> {
             .into_iter()
             .map(|component| ComponentRecord {
                 kind: component.kind,
-                name: component.name,
+                name: called(&component.entry_id).unwrap_or(component.name),
                 entry_id: component.entry_id,
                 component_digest: component.component_digest,
                 enabled: component.enabled,

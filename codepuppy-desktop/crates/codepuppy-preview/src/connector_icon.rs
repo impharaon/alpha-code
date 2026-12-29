@@ -2,6 +2,9 @@
 //! is ever asked for one, so none tells its connector who looks, and a drawing, which can do things, is none. A tool
 //! without one keeps the sign every connector has (`packages/ui-mac/src/shared/mcp-safe-icons.ts`).
 
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -46,6 +49,43 @@ impl ConnectorIcon {
 
     pub fn in_window(&self, is_dark: bool) -> &Picture {
         if is_dark { &self.dark } else { &self.light }
+    }
+}
+
+/// The icons of the tools of the connectors in every folder. Each engine is asked for them once, and what one said stays
+/// until another says something else.
+#[derive(Default)]
+pub struct IconBook(BTreeMap<(CanonicalDirectory, String), Known>);
+
+/// What a connector said its tools look like, and the engine that was asked for it last.
+#[derive(Default)]
+struct Known {
+    asked: Option<EngineGeneration>,
+    of: BTreeMap<String, ConnectorIcon>,
+}
+
+impl IconBook {
+    /// The icon of `tool` of `connector` in `folder` for a dark window or a light one, as far as it is known, and the
+    /// engine to ask for those of the connector now, of the one that `runs`.
+    pub fn icon(
+        &mut self,
+        (folder, connector): (&CanonicalDirectory, &str),
+        tool: &str,
+        is_dark: bool,
+        runs: Option<EngineGeneration>,
+    ) -> (Option<Picture>, Option<EngineGeneration>) {
+        let known = self.0.entry((folder.clone(), connector.to_owned())).or_default();
+        let asks = runs.filter(|_| known.asked != runs);
+        if asks.is_some() {
+            known.asked = runs;
+        }
+        (known.of.get(tool).map(|icon| icon.in_window(is_dark).clone()), asks)
+    }
+
+    /// `connector` in `folder` has the icons `of` its tools. Returns whether that is news.
+    pub fn put(&mut self, folder: &CanonicalDirectory, connector: &str, of: BTreeMap<String, ConnectorIcon>) -> bool {
+        let known = self.0.get_mut(&(folder.clone(), connector.to_owned())).filter(|known| known.of != of);
+        known.map(|known| known.of = of).is_some()
     }
 }
 
@@ -105,6 +145,25 @@ mod tests {
 
     const BLACK: Option<[u8; 4]> = Some([0, 0, 0, 255]);
     const WHITE: Option<[u8; 4]> = Some([255; 4]);
+
+    #[test]
+    fn each_engine_is_asked_once_for_the_icons_of_a_connector_and_what_is_known_stays_meanwhile() {
+        let folder = CanonicalDirectory::new("/work").unwrap();
+        let (first, place) = (EngineGeneration::new(1), (&folder, "standin"));
+        let mut book = IconBook::default();
+        assert_eq!(book.icon(place, "chart", false, None), (None, None));
+        assert_eq!(book.icon(place, "chart", false, Some(first)), (None, Some(first)));
+        assert_eq!(book.icon(place, "chart", false, Some(first)), (None, None), "it is asked already");
+        let drawn = read(json!([{ "src": "data:image/png;base64,black" }])).unwrap();
+        let icons = BTreeMap::from([(String::from("chart"), drawn.clone())]);
+        assert!(book.put(&folder, "standin", icons.clone()));
+        assert!(!book.put(&folder, "standin", icons), "nothing new");
+        let shown = Some(drawn.in_window(false).clone());
+        assert_eq!(book.icon(place, "chart", false, None), (shown.clone(), None));
+        assert_eq!(book.icon(place, "chart", false, Some(first.next())), (shown, Some(first.next())));
+        assert_eq!(book.icon(place, "note", false, None), (None, None));
+        assert!(!book.put(&folder, "other", BTreeMap::new()), "nobody looks at it");
+    }
 
     #[test]
     fn a_tool_shows_the_first_icon_that_is_for_its_window() {

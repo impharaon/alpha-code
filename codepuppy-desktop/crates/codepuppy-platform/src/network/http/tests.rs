@@ -97,9 +97,26 @@ fn a_silent_server_times_out_a_closed_port_is_unreachable_and_a_drop_is_lost() {
 
 #[test]
 fn a_response_past_the_cap_is_refused() {
-    let server = TestServer::start(vec![Reply::json(200, "0123456789")]);
+    let server = TestServer::start([(); 3].map(|()| Reply::json(200, "0123456789")).into());
     let request = HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_secs(5));
     assert_eq!(LoopbackHttpClient::with_response_cap(4).exchange(&request), Err(TransportFailure::ResponseTooLarge));
+    // A request that expects more, or wants less, says so itself.
+    let keeping = |bytes, cap| LoopbackHttpClient::with_response_cap(cap).exchange(&request.clone().keeping(bytes));
+    assert_eq!(keeping(10, 4).unwrap().body, b"0123456789");
+    assert_eq!(keeping(9, 64), Err(TransportFailure::ResponseTooLarge));
+}
+
+#[test]
+fn a_server_of_somebody_else_is_reached_as_the_user_reaches_it() {
+    assert_eq!(proxy_config(None).unwrap(), "", "there is none");
+    let proxy = |url: &str| UserProxy {
+        url: Redacted::new(url.to_owned()),
+        bypass: vec![String::from("localhost"), String::from(".example.com")],
+    };
+    let told = proxy_config(Some(&proxy("http://me:pa\"ss@proxy.example:3128"))).unwrap();
+    assert_eq!(told, "proxy = \"http://me:pa\\\"ss@proxy.example:3128\"\nnoproxy = \"localhost,.example.com\"\n");
+    let told = proxy_config(Some(&proxy("http://proxy\nurl = \"https://else.example\""))).unwrap();
+    assert_eq!(told.lines().count(), 2, "an address never becomes another instruction");
 }
 
 #[test]
@@ -138,6 +155,52 @@ fn a_body_curl_cannot_be_told_inline_travels_in_a_private_file() {
         drop(file);
         assert!(!path.exists());
     }
+}
+
+/// Hears how much of a body has left.
+fn hears() -> (SentPort, Arc<std::sync::Mutex<Vec<usize>>>) {
+    let heard = Arc::<std::sync::Mutex<Vec<usize>>>::default();
+    let hears = Arc::clone(&heard);
+    (Arc::new(move |sent| hears.lock().unwrap().push(sent)), heard)
+}
+
+#[test]
+fn whoever_waits_for_a_body_hears_how_much_of_it_has_left() {
+    let server = TestServer::start(vec![Reply::json(200, "{}"), Reply::json(200, "{}")]);
+    let to = || {
+        HttpRequest::new(HttpVerb::Post, url(&format!("http://127.0.0.1:{}/v1", server.port)), Duration::from_secs(5))
+    };
+    let (sent, heard) = hears();
+    let body = vec![b'a'; 2 * BODY_PART + 1];
+    LoopbackHttpClient::default().exchange(&to().body(body.clone()).telling(sent)).unwrap();
+    assert_eq!(*heard.lock().unwrap(), [BODY_PART, 2 * BODY_PART, 2 * BODY_PART + 1]);
+    assert!(server.next_request().body == body, "the body arrives whole");
+}
+
+/// What curl 8.7.1 of macOS 26 wrote to its error output for a body of 20 MB, sent over the loopback with a limit on the
+/// speed on 2026-12-28: a bar about every tenth of a second, over the one before.
+#[test]
+fn the_bar_curl_draws_says_how_much_of_the_body_has_left() {
+    let (sent, heard) = hears();
+    let mut bar = bar_of(sent, 20_000_000);
+    let said = b"\r                                                                           0.0%\r##########                                                                14.4%\r####################################################################### 100.0%\n";
+    // It comes in pieces, wherever they end.
+    let (first, rest) = said.split_at(150);
+    bar(first);
+    assert_eq!(*heard.lock().unwrap(), [0]);
+    bar(rest);
+    assert_eq!(*heard.lock().unwrap(), [0, 2_880_000, 20_000_000]);
+    // What is no bar says nothing.
+    bar(b"curl: (60) 12 % of nothing\r##### 250.0%\n");
+    assert_eq!(heard.lock().unwrap().len(), 3);
+
+    let plain = HttpRequest::new(HttpVerb::Post, url("https://cloud.example.dev/v1"), Duration::from_secs(1));
+    let options = |request: &HttpRequest| {
+        let config = curl_config(request, None).unwrap();
+        ["silent", "progress-bar"].map(|option| config.lines().any(|line| line == option))
+    };
+    assert_eq!(options(&plain), [true, false]);
+    assert_eq!(options(&plain.telling(hears().0)), [false, true], "it draws none while it is silent");
 }
 
 #[test]

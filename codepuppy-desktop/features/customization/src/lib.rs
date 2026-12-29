@@ -11,27 +11,39 @@ use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Locale, Message, Node, UiIntent, nodes};
 
 mod builtin;
+mod calls;
 mod card;
 pub mod cloud_task;
 mod detail;
 mod field;
 mod foreign;
+mod import;
 mod list;
 mod options;
 mod own_connector;
 mod prompt;
+mod sources;
+mod tools;
+mod written;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
+pub use calls::{CALLS_AGAIN, CALLS_MORE, CallView, CallsPress, CallsView};
 pub use card::{installed_key, offer_key, part_key};
+pub use detail::{effort_words, memory_words};
 pub use field::NumberedField;
 pub use foreign::{
     FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, FOREIGN_TOGGLE, ForeignImportView, ForeignPhase, ForeignRowStatus,
     ForeignRowView, foreign_check_key, foreign_row_key,
 };
+pub use import::{FieldLine, IMPORT_CHOOSE_KEY};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
+pub use sources::{NotRunning, Origin, SOURCE_ADD_KEY, SOURCE_ADDRESS_KEY, SourceOffer, SourcesView, source_offer_key};
+pub use tools::{ConnectorTools, RulesHeld, TOOL_SEARCH, ToolList, ToolRuleView, ToolView, ToolsPress, ToolsView};
+use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
+pub use written::{Written, WrittenView, written_key};
 
 /// The search of the list. What is typed closes the page of a package.
 pub const SEARCH_KEY: &str = "customization/search";
@@ -322,6 +334,9 @@ pub struct InstalledPackage {
     pub update: Option<String>,
     /// It was installed from the catalog.
     pub is_from_catalog: bool,
+    pub origin: Origin,
+    /// What of it does not run here.
+    pub not_running: Vec<NotRunning>,
     /// The catalog it came from does not offer it any more.
     pub is_withdrawn: bool,
     /// It runs its own code inside the engine, which no sandbox holds (ADR-040#host-code).
@@ -378,6 +393,25 @@ pub enum Shown {
         package: PackageId,
         part: Option<String>,
     },
+    /// The agent of this name in the user's own configuration.
+    Written(String),
+}
+
+/// The tab a page is turned to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTab {
+    /// The one at this place.
+    At(usize),
+    /// The tools of the connectors of a package.
+    Tools,
+    /// Their calls.
+    Calls,
+}
+
+impl Default for PageTab {
+    fn default() -> Self {
+        Self::At(0)
+    }
 }
 
 /// A dialog the user opened on the page.
@@ -388,6 +422,8 @@ pub enum PageDialog {
     Import,
     /// A connector of the user's own.
     OwnConnector,
+    /// What is added from outside the catalog ([`SourcesView`]).
+    Source,
     /// The words the user puts in place of those of the ability of the engine at this index.
     Rewrite(usize),
     /// Whether the engine shall do without the agent it works with.
@@ -396,7 +432,7 @@ pub enum PageDialog {
     Defaults,
 }
 
-/// What a skill or an agent says about a tool.
+/// What a skill or an agent says about a tool, or the user chose for one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolRule {
     Allowed,
@@ -421,6 +457,8 @@ pub struct PartText {
     /// The files that come with it, with their bytes.
     pub files: Vec<(String, u64)>,
     pub rules: Vec<RuleView>,
+    /// Who an agent that says so works for: the user, other agents, or both.
+    pub mode: Option<Message>,
     /// What an agent asks for: the model, how hard it thinks, what it remembers, how many turns it takes.
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -446,6 +484,8 @@ pub struct ConsentPrompt {
     /// One-line description; may be empty.
     pub description: String,
     pub runs_code: bool,
+    /// What the fields of the skill or the agent are here, when it comes from a file.
+    pub fields: Vec<FieldLine>,
     /// What of the original plugin did not survive the conversion, one line each.
     pub notes: Vec<String>,
 }
@@ -511,6 +551,8 @@ pub struct ViewProps {
     /// The packages installed for every project and for the one that is open, by name.
     pub installed: Vec<InstalledPackage>,
     pub ledger: Reading,
+    /// What the user wrote into the configuration themselves, by name.
+    pub written: Vec<WrittenView>,
     /// The abilities the engine brings itself, once it is known what the user changed about them.
     pub builtin: Vec<BuiltinView>,
     /// What stands in the field of [`PageDialog::Rewrite`].
@@ -523,8 +565,11 @@ pub struct ViewProps {
     pub is_signed_in: bool,
     /// The catalog is being asked for what is new.
     pub is_checking: bool,
-    /// The tab of the page that is shown.
-    pub tab: usize,
+    pub tab: PageTab,
+    /// The tools of the connectors of the package that is shown, once they are asked for.
+    pub tools: Option<ToolsView>,
+    /// The calls of those, while the page is turned to them.
+    pub calls: Option<CallsView>,
     /// More about the part that is shown.
     pub part: PartText,
     pub dialog: Option<PageDialog>,
@@ -532,6 +577,8 @@ pub struct ViewProps {
     pub import_path: String,
     /// What was typed of a connector of the user's own.
     pub own_connector: OwnConnectorView,
+    /// What is added from outside the catalog.
+    pub sources: SourcesView,
     /// Discovered Claude Code and Codex setups shown on the import page.
     pub foreign: ForeignImportView,
     /// The options of the package that is shown.
@@ -578,7 +625,14 @@ pub enum FeatureAction {
     SelectChannel(CustomizationChannel),
     /// Shows a package, a part of one, or the list again.
     Show(Shown),
-    ShowTab(usize),
+    ShowTab(PageTab),
+    /// A press on the tools of the connectors of this package.
+    Tools {
+        of: ItemRef,
+        press: ToolsPress,
+    },
+    /// A press on the calls of the connectors of the package that is shown.
+    Calls(CallsPress),
     ClearSearch,
     /// Opens the dialog, for the options after showing their package.
     Open(PageDialog),
@@ -598,6 +652,12 @@ pub enum FeatureAction {
         enabled: bool,
     },
     Uninstall(ItemRef),
+    /// Switches what the user wrote into the configuration themselves, or takes it out.
+    ToggleWritten {
+        entry: Written,
+        enabled: bool,
+    },
+    RemoveWritten(Written),
     GrantProjectTrust(ProjectId),
     /// Signs in with the service of this connector, or without one of the first that waits for it.
     AuthorizeConnector {
@@ -616,12 +676,20 @@ pub enum FeatureAction {
     SignIn,
     /// Reads the file whose path was typed and asks for consent to what it becomes.
     Import,
+    /// The same for the file the user chooses in the window of the system.
+    ChooseImport,
     /// The connector that is typed is a service at an address, or a program on this computer.
     ChooseConnectorKind {
         is_remote: bool,
     },
     /// Adds the connector that was typed.
     AddConnector,
+    /// The user chooses a folder with a plugin in the system's own window.
+    ChooseFolder,
+    /// Adds what is at the address that was typed.
+    AddFromAddress,
+    /// Adds the one at this index of the list a marketplace has.
+    AddFromMarket(usize),
     /// Toggles selection of the discovered Claude Code / Codex entry at this index.
     ToggleForeign(usize),
     /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
@@ -656,13 +724,19 @@ impl FeatureAction {
     pub const fn depends_on(&self) -> &'static [DrawnFor] {
         match self {
             Self::GrantProjectTrust(_) => &[DrawnFor::Project],
-            Self::Install(_) | Self::AllowConsent(_) | Self::ConfirmInstall(_) => &[DrawnFor::Account],
-            Self::UpdateAll => &[DrawnFor::Account, DrawnFor::Folder],
+            Self::Install(_)
+            | Self::AllowConsent(_)
+            | Self::ConfirmInstall(_)
+            | Self::AddFromAddress
+            | Self::AddFromMarket(_) => &[DrawnFor::Account],
+            // The rules of the tools are those of an account, for every folder or for one.
+            Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
             Self::Task(action) => action.depends_on(),
             Self::SelectChannel(_)
             | Self::Show(_)
             | Self::ShowTab(_)
+            | Self::Calls(_)
             | Self::ClearSearch
             | Self::Open(_)
             | Self::OpenOptions(_)
@@ -670,13 +744,17 @@ impl FeatureAction {
             | Self::ToggleEnabled { .. }
             | Self::TogglePart { .. }
             | Self::Uninstall(_)
+            | Self::ToggleWritten { .. }
+            | Self::RemoveWritten(_)
             | Self::AuthorizeConnector { .. }
             | Self::ResetQuarantine(_)
             | Self::RefreshCatalog
             | Self::ReadAgain
             | Self::SignIn
+            | Self::ChooseImport
             | Self::ChooseConnectorKind { .. }
             | Self::AddConnector
+            | Self::ChooseFolder
             | Self::ToggleForeign(_)
             | Self::RefreshForeign
             | Self::SwitchOption { .. }
@@ -695,6 +773,7 @@ pub fn view(props: &ViewProps) -> Node {
         Shown::Package(_) => detail::package(props),
         Shown::Part { part, .. } => detail::part(props, part),
         Shown::Offer { package, part } => detail::offer(props, package, part.as_deref()),
+        Shown::Written(name) => detail::written(props, name),
         Shown::List => None,
     }
     .unwrap_or_else(|| list::view(props));
@@ -713,11 +792,18 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => pressed(props, id),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
-    own.or_else(|| options::intent_action(props, intent))
-        .or_else(|| own_connector::intent_action(props, intent))
-        .or_else(|| foreign::intent_action(props, intent))
-        .or_else(|| builtin::intent_action(props, intent))
-        .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
+    own.or_else(|| match intent {
+        UiIntent::Command(id) => calls::pressed(props, id),
+        _ => None,
+    })
+    .or_else(|| tools::intent_action(props, intent))
+    .or_else(|| options::intent_action(props, intent))
+    .or_else(|| own_connector::intent_action(props, intent))
+    .or_else(|| sources::intent_action(props, intent))
+    .or_else(|| foreign::intent_action(props, intent))
+    .or_else(|| written::intent_action(props, intent))
+    .or_else(|| builtin::intent_action(props, intent))
+    .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }
 
 fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {
@@ -727,7 +813,7 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
     let everywhere = |package: &PackageId| ItemRef { id: package.clone(), scope: InstallScope::Global };
     let is = |status| move |package: &&InstalledPackage| package.status == status;
     Some(match listbox {
-        TABS_KEY => FeatureAction::ShowTab(index),
+        TABS_KEY => FeatureAction::ShowTab(detail::tab_at(props, index)),
         INSTALLED_OPEN => FeatureAction::Show(Shown::Package(item()?)),
         INSTALLED_SWITCH => {
             let package = installed().filter(|package| package.status != RuntimeStatus::Quarantined)?;
@@ -798,6 +884,9 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         CLOSE_DIALOG => FeatureAction::CloseDialog,
         IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
         own_connector::OPEN => FeatureAction::Open(PageDialog::OwnConnector),
+        sources::FOLDER => FeatureAction::ChooseFolder,
+        sources::ADDRESS => FeatureAction::Open(PageDialog::Source),
+        import::IMPORT_CHOOSE => (props.dialog == Some(PageDialog::Import)).then_some(FeatureAction::ChooseImport)?,
         IMPORT => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import)?,
         REQUEST_CONFIRM => FeatureAction::ConfirmInstall(requested()?),
         REQUEST_DECLINE => FeatureAction::DeclineInstall(requested()?),

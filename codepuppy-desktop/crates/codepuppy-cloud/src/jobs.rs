@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
 use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
-use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, SOON, Tries};
+use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, RunReturn, SOON, Tries};
+use crate::envelope;
 use crate::outcome::CloudCallFailure;
 use crate::tasks::TaskOrder;
 use crate::tools::{
@@ -301,6 +302,9 @@ pub struct PendingRunsDocument {
     /// The jobs that ended and whose files are not saved yet, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub due: Vec<DueRun>,
+    /// The tasks whose files are here and whose chat has not gone on with them yet, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<RunReturn>,
     /// Scoped synchronous calls the cloud confirmed it ran whose answer was lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost_results: Vec<LostResult>,
@@ -313,6 +317,7 @@ impl Default for PendingRunsDocument {
             runs: Vec::new(),
             ended: Vec::new(),
             due: Vec::new(),
+            returns: Vec::new(),
             lost_results: Vec::new(),
         }
     }
@@ -433,6 +438,9 @@ pub(crate) struct Ledger {
     pub(crate) phases: BTreeMap<CloudJobId, JobPhase>,
     /// When a call that waits for a video job last asked about it.
     pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
+    /// The video questions that came to nothing on their way to the cloud, for each call that waited: the code of why. It
+    /// may have been told before that they go.
+    pub(crate) unheard: BTreeMap<(RequestId, Sha256Digest), String>,
     /// The attempts at the files of jobs that ended.
     pub(crate) tries: BTreeMap<CloudJobId, Tries>,
     /// The attempts at fetching/saving paid generated images whose bytes are not on disk yet.
@@ -567,7 +575,10 @@ impl Ledger {
         if !allowed {
             return Ok(false);
         }
-        self.document.runs.remove(index);
+        let run = self.document.runs.remove(index);
+        if exit == LedgerExit::ProvenNeverSent {
+            self.came_to_nothing(&run, None);
+        }
         self.image_tries.remove(request_id);
         Ok(true)
     }
@@ -807,6 +818,13 @@ enum NeverSentReason {
 }
 
 impl NeverSentReason {
+    const fn refusal(&self) -> Option<&CloudFailure> {
+        match self {
+            Self::Refused(failure) => Some(failure),
+            Self::Unreachable => None,
+        }
+    }
+
     fn into_outcome(self, request_id: RequestId, prior_unconfirmed: bool) -> DispatchOutcome {
         match self {
             Self::Refused(failure) => DispatchOutcome::Refused { request_id, failure, prior_unconfirmed },
@@ -1109,36 +1127,31 @@ impl CloudJobService {
             return Err(CloudCallFailure::unsaved_image(
                 refusal.code(),
                 &refusal.to_string(),
-                image.artifact.id(),
+                &image.artifact,
                 request_id,
             ));
         }
         if ctx.account.current_epoch() != origin_epoch {
-            return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+            return Err(CloudCallFailure::unsaved_image_account_changed(&image.artifact, request_id));
         }
         let place = match open_place(&image.artifact) {
             Ok(place) => place,
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
-                return Err(CloudCallFailure::unsaved_image(
-                    save_err.code,
-                    &save_err.why,
-                    image.artifact.id(),
-                    request_id,
-                ));
+                return Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, &image.artifact, request_id));
             }
         };
         let bytes = match self.read_artifact_bytes(&image.artifact, ctx) {
             Ok(bytes) => bytes,
             Err(DomainError::StaleEpoch) => {
-                return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+                return Err(CloudCallFailure::unsaved_image_account_changed(&image.artifact, request_id));
             }
             Err(DomainError::Refused(CloudFailure::Unauthorized)) => {
                 record_attempt(Attempt::Unanswered);
                 return Err(CloudCallFailure::unsaved_image(
                     "not-authenticated",
                     &CloudFailure::Unauthorized.to_string(),
-                    image.artifact.id(),
+                    &image.artifact,
                     request_id,
                 ));
             }
@@ -1148,14 +1161,14 @@ impl CloudJobService {
                     DomainError::Refused(f) => f.to_string(),
                     _ => err.to_string(),
                 };
-                return Err(CloudCallFailure::unsaved_image("not-found", &why, image.artifact.id(), request_id));
+                return Err(CloudCallFailure::unsaved_image("not-found", &why, &image.artifact, request_id));
             }
             Err(_) => {
                 record_attempt(Attempt::Unanswered);
                 return Err(CloudCallFailure::unsaved_image(
                     "network",
                     "the cloud did not answer",
-                    image.artifact.id(),
+                    &image.artifact,
                     request_id,
                 ));
             }
@@ -1165,12 +1178,12 @@ impl CloudJobService {
             return Err(CloudCallFailure::unsaved_image(
                 refusal.code(),
                 &refusal.to_string(),
-                image.artifact.id(),
+                &image.artifact,
                 request_id,
             ));
         }
         if ctx.account.current_epoch() != origin_epoch {
-            return Err(CloudCallFailure::unsaved_image_account_changed(image.artifact.id(), request_id));
+            return Err(CloudCallFailure::unsaved_image_account_changed(&image.artifact, request_id));
         }
         match write_file(place, &image.artifact, &bytes) {
             Ok((full_path, rel_path)) => {
@@ -1198,7 +1211,7 @@ impl CloudJobService {
             }
             Err(save_err) => {
                 record_attempt(save_err.local.map_or(Attempt::Failed, Attempt::LocalFailed));
-                Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, image.artifact.id(), request_id))
+                Err(CloudCallFailure::unsaved_image(save_err.code, &save_err.why, &image.artifact, request_id))
             }
         }
     }
@@ -1423,6 +1436,7 @@ impl CloudJobService {
             }
             BudgetOutcome::NeverSent(reason) => {
                 let request_id = request.request_id().clone();
+                self.is_refused(&request_id, reason.refusal());
                 let _ = self.exit_run(&request_id, LedgerExit::ProvenNeverSent, ctx.storage);
                 drop(claim);
                 let raw = Ok(reason.into_outcome(request_id.clone(), false));
@@ -1658,7 +1672,8 @@ impl CloudJobService {
     ) -> Result<DispatchOutcome, DomainError> {
         let (_, run) = self.current_run(request_id, ctx)?;
         let body = run.request_body.ok_or(DomainError::InvalidCall)?;
-        let call = CloudToolCall { order: run.order, ..CloudToolCall::new(run.tool, body) };
+        let has_files = envelope::has_files(&body);
+        let call = CloudToolCall { order: run.order, has_files, ..CloudToolCall::new(run.tool, body) };
         self.send_again_inner(request_id, &call, planner, false, false, ctx)
     }
 
@@ -1783,6 +1798,7 @@ impl CloudJobService {
                     flight_guard.finish(&res);
                     res.map(|o| heard(o, request_id, epoch, ctx))
                 } else {
+                    self.is_refused(request_id, reason.refusal());
                     let _ = self.exit_run(request_id, LedgerExit::ProvenNeverSent, ctx.storage);
                     drop(claim);
                     let res = Ok(reason.into_outcome(request_id.clone(), false));
@@ -2640,6 +2656,7 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Answered { request_id, body })
             }
             Err(MutationFailure::Definite { error }) => {
+                self.is_refused(&request_id, Some(&error));
                 self.exit_run(&request_id, LedgerExit::ProvenNeverSent, ctx.storage)?;
                 Ok(DispatchOutcome::Refused { request_id, failure: error, prior_unconfirmed: false })
             }

@@ -624,8 +624,13 @@ impl HostCore {
     fn engine_reported(&mut self, generation: EngineGeneration, report: EngineLiveNotification) {
         match report {
             EngineLiveNotification::SessionEvent { session, event, .. } => {
+                use TimelineEvent::{ExecutionCutOff, ExecutionIdle, ExecutionInterrupted};
+
                 self.place(&session);
-                let waits = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
+                let is_over = matches!(event.event, ExecutionIdle | ExecutionInterrupted | ExecutionCutOff);
+                let is_buffered = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
+                // After a turn the page shows that alone where it could not be read what was said before.
+                let waits = is_buffered || is_over && self.server.is_awaited(&session);
                 if waits && !self.server.news.histories.is_on_its_way(&session) {
                     self.server.news.histories.want(session);
                 }
@@ -1036,7 +1041,7 @@ impl HostCore {
     }
 
     /// The history of `session` could not be read. A window that opened it and has nothing of it to
-    /// show says so once; it can be opened again there.
+    /// show says so once; it can be opened again there, and it is asked for again after the next turn.
     fn history_unread(&mut self, session: &SessionId, failure: HostError) {
         let shown = self.conversation.snapshot().timeline(session).is_some_and(|held| !held.messages().is_empty());
         let Some(opened) = self.server.news.opened.get_mut(session) else { return };
@@ -2007,6 +2012,44 @@ mod tests {
     /// How a window comes to show a chat.
     type Open = fn(&DesktopHost, WindowId, &str);
 
+    /// What a chat holds could not be read as it was opened. The user goes on there, and after the turn the page shows
+    /// that and what was said before.
+    #[test]
+    fn a_chat_that_could_not_be_read_is_whole_after_the_next_turn() {
+        let engine = Arc::<Engine>::default();
+        let too_late = EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout));
+        engine.histories.lock().unwrap().push_back(Err(too_late));
+        let host = application("unread-before", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+        settle(&host);
+        let holds = |id: &str| {
+            let core = host.core.borrow();
+            let timeline = core.conversation.snapshot().timeline(&session("ses_1"));
+            timeline.is_some_and(|timeline| timeline.messages().iter().any(|message| message.id.as_str() == id))
+        };
+        send(&host, &engine, window, "go on");
+        let sent = engine.prompts.lock().unwrap()[0].message_id.clone();
+        let says = |seq, event| {
+            let event = LiveEvent { generation: host.core.borrow().server.generation, seq: EventSeq::new(seq), event };
+            let directory = Ok(host.chat(window).unwrap().directory);
+            let said = EngineLiveNotification::SessionEvent { session: session("ses_1"), directory, event };
+            engine.says.lock().unwrap().push_back(said);
+            settle(&host);
+        };
+        says(2, TimelineEvent::MessageStarted { message_id: sent.clone(), role: MessageRole::User, turn_id: None });
+        says(3, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert_eq!([holds("msg_1"), holds(sent.as_str())], [false, true]);
+        let mut whole = history(4);
+        whole.messages.push(HistoryMessage { id: sent.clone(), ..whole.messages[0].clone() });
+        engine.histories.lock().unwrap().push_back(Ok(whole));
+        says(4, TimelineEvent::ExecutionIdle);
+        assert_eq!([holds("msg_1"), holds(sent.as_str())], [true, true]);
+        says(5, TimelineEvent::ExecutionStarted { turn_id: None });
+        says(6, TimelineEvent::ExecutionIdle);
+        assert_eq!(host.job_error(window), None, "it is there, and nobody asks again");
+    }
+
     #[test]
     fn a_chat_whose_history_cannot_be_read_says_so_where_it_was_opened_and_can_be_opened_again() {
         let by_link = |host: &DesktopHost, window, id: &str| {
@@ -2060,6 +2103,23 @@ mod tests {
             open(&host, other, id);
             settle(&host);
             assert_eq!((shown(), host.job_error(other)), (1, None), "{id}");
+        }
+    }
+
+    /// A page that asked for an engine says of the one before that it may still run, whether the system does not say so or
+    /// its stop failed or is overdue. Any other start that failed left none behind.
+    #[test]
+    fn a_page_names_an_engine_before_that_may_still_run_and_no_other_reason_for_it() {
+        for (error, message) in [
+            (AcquireError::Quarantined, Some(Message::AppEngineUnconfirmed)),
+            (AcquireError::StopTimedOut, Some(Message::AppEngineUnconfirmed)),
+            (StartFailure::clean("engine-predecessor-running").into(), Some(Message::AppEngineUnconfirmed)),
+            (StartFailure::clean("engine-exited").into(), None),
+            (AcquireError::TimedOut, None),
+            (AcquireError::Invalidated, None),
+        ] {
+            let said = message.map_or(ControlFailure::EngineOffline.into(), HostError::OperationRefused);
+            assert_eq!(not_started(&error), said, "{error:?}");
         }
     }
 
@@ -3561,6 +3621,37 @@ mod tests {
         clock.advance_millis(1);
         until(&host, "it goes out", || !told(&engine).1.is_empty());
         assert_eq!(told(&engine).1, [1]);
+        drop(task);
+    }
+
+    /// Two chats send while something holds the engine, one a moment after the other. Each waits for that from its own press
+    /// on, also when the other one is taken back meanwhile.
+    #[test]
+    fn a_message_waits_no_longer_for_what_holds_an_engine_when_another_chat_waited_before_it() {
+        let clock = standing_clock();
+        let (host, engine, window, item) = chat_with_package_at("held-beside", true, Some(Arc::clone(&clock)));
+        let other = chat_in(&host, &host.chat(window).unwrap().directory, "ses_2");
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        let task = lazy.hold(lazy.running_generation().unwrap()).unwrap();
+        press_extensions(&host, window, "off", Some(&item));
+        until(&host, "it is on record", || host.core.borrow().kernel.lanes.host.pending() == 0);
+        sends(&host, window);
+        until(&host, "it asks for an engine", || host.core.borrow().conversation.is_starting());
+        clock.advance_millis(100);
+        sends(&host, other);
+        let looks = || (0..3).for_each(|_| _ = host.poll_background());
+        looks();
+        clock.advance_millis(2_800);
+        assert!(host.core.borrow_mut().take_back_sends(|chat| chat.window == window));
+        until(&host, "the other one asks for it now", || host.core.borrow().conversation.is_starting());
+        clock.advance_millis(199);
+        looks();
+        assert_eq!((told(&engine).1, host.core.borrow().conversation.is_starting()), (vec![], true));
+        clock.advance_millis(1);
+        soon(&host, || !told(&engine).1.is_empty());
+        let sent: Vec<_> =
+            engine.submitted_on.lock().unwrap().iter().map(|(_, sent)| sent.session_id.clone()).collect();
+        assert_eq!((told(&engine).1, sent), (vec![1], vec![Some(session("ses_2"))]));
         drop(task);
     }
 

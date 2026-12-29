@@ -22,7 +22,8 @@ use crate::{
 
 /// Its tab: the mark of its kind, its name and the button that closes it.
 pub(crate) fn tab(props: &ViewProps) -> Item {
-    let name = props.preview.file.as_deref().map(|path| path.rsplit('/').next().unwrap_or(path));
+    let file = props.preview.file.as_deref().or(props.preview.given.as_deref());
+    let name = file.map(|path| path.rsplit('/').next().unwrap_or(path));
     Item::new(title(&props.preview)).mark(mark(&props.preview, name)).closes(CLOSE_PREVIEW_COMMAND)
 }
 
@@ -137,10 +138,10 @@ const LAID_OUT_LINES: usize = 6;
 const VIEW_LINES: usize = 4;
 
 /// Whether something the chat produced is what was recorded of it. A file of the folder has no record, and
-/// neither has a block of an answer.
+/// neither has a block of an answer or what a call gave.
 fn checked(preview: &PreviewPaneView, integrity: Option<IntegrityBadge>) -> Option<(Status, Message)> {
     match integrity? {
-        _ if preview.file.is_some() || preview.answer.is_some() => None,
+        _ if preview.file.is_some() || preview.answer.is_some() || preview.given.is_some() => None,
         IntegrityBadge::Verified => Some((Status::Success, Message::WorkspacePreviewVerified)),
         IntegrityBadge::Unverified => Some((Status::Warning, Message::WorkspacePreviewUnverified)),
     }
@@ -243,6 +244,9 @@ fn title(preview: &PreviewPaneView) -> ChoiceLabel {
     if let Some(path) = &preview.file {
         return ChoiceLabel::Text(path.rsplit('/').next().unwrap_or(path).to_owned());
     }
+    if let Some(name) = &preview.given {
+        return ChoiceLabel::Text(name.clone());
+    }
     if let Some(title) = preview.view.as_ref().and_then(|view| view.title.clone()) {
         return ChoiceLabel::Text(title);
     }
@@ -267,7 +271,7 @@ fn ending(preview: &PreviewPaneView) -> Option<String> {
     if let Some(language) = &preview.answer {
         return Some(language.clone()).filter(|language| !language.is_empty());
     }
-    let name = preview.file.as_deref()?.rsplit('/').next()?;
+    let name = preview.file.as_deref().or(preview.given.as_deref())?.rsplit('/').next()?;
     name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase())
 }
 

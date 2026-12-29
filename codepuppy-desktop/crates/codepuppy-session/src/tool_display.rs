@@ -23,12 +23,15 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{Excerpt, FailureCause, InstallCall, StepResult};
 use serde::Deserialize;
 
+use crate::made_picture::MadePicture;
 use crate::timeline::{FileReading, Span};
 
 /// Longest tool title a card shows, in characters.
 pub const MAX_TOOL_TITLE_CHARS: usize = 120;
 /// Longest tool summary a card shows, in characters.
 pub const MAX_TOOL_SUMMARY_CHARS: usize = 400;
+/// The most a picture is described with (`ImageGenerationInputV1`), in characters.
+pub const MAX_PICTURE_PROMPT_CHARS: usize = 4_000;
 
 /// Lifecycle of one tool call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -249,6 +252,36 @@ pub struct SubagentFacts {
     pub child_session: Option<SessionId>,
 }
 
+/// What a tool does with a video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoPhase {
+    Preparing,
+    Decoding,
+    Transcribing,
+    Diarizing,
+    Frames,
+    Exporting,
+    Uploading,
+    Understanding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoUnit {
+    Bytes,
+    Millis,
+    Items,
+}
+
+/// How far a tool is that works on a video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoProgress {
+    pub phase: VideoPhase,
+    pub done: u64,
+    /// Never less than `done`.
+    pub total: Option<u64>,
+    pub unit: VideoUnit,
+}
+
 /// What else is known of a call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallFacts {
@@ -263,6 +296,8 @@ pub struct CallFacts {
     pub result: Option<Box<StepResult>>,
     /// The files it made or wrote as a whole, where its record says so.
     pub made: Option<Box<Vec<String>>>,
+    /// The file it was to change or write, as it was told its path: the text of the card may say that another way.
+    pub file: Option<Box<String>>,
     /// What a call says that looks for an extension or installs one.
     pub install: Option<Box<InstallCall>>,
     /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
@@ -273,6 +308,10 @@ pub struct CallFacts {
     /// The files of messages it was to read. They hold also for a tool nobody vouches for: nothing of them is shown,
     /// and a file is only looked up among them.
     pub readings: Option<Box<Vec<FileReading>>>,
+    /// The picture the cloud was asked for.
+    pub picture: Option<Box<MadePicture>>,
+    /// How far it is with a video while it goes on.
+    pub video: Option<Box<VideoProgress>>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -366,9 +405,26 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Box<str>| Some(said(&text).into_boxed_str()).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error, cause, result, made, install, subagent, connector_calls, readings } =
-            report.facts;
+        let CallFacts {
+            time,
+            purpose,
+            error,
+            cause,
+            result,
+            made,
+            file,
+            install,
+            subagent,
+            connector_calls,
+            readings,
+            picture,
+            video,
+        } = report.facts;
         let is_shown = redacted_reason.is_none();
+        let is_of_the_cloud = matches!(authority, ToolAuthority::CodepuppyCloud { .. });
+        let picture = picture.filter(|_| is_of_the_cloud).map(|picture| {
+            Box::new(MadePicture { prompt: card_text(&picture.prompt, MAX_PICTURE_PROMPT_CHARS), ..*picture })
+        });
         let facts = CallFacts {
             time,
             purpose: purpose.and_then(told),
@@ -377,6 +433,7 @@ impl ToolDisplaySnapshotV1 {
             cause: cause.filter(|cause| is_shown || **cause == FailureCause::NotAnswered),
             result: result.filter(|_| is_shown),
             made: made.filter(|_| is_shown),
+            file: file.filter(|_| is_shown),
             install: install.filter(|_| is_shown).map(|install| {
                 let name = card_text(&install.name, MAX_TOOL_TITLE_CHARS);
                 Box::new(InstallCall { name, ..*install })
@@ -384,6 +441,8 @@ impl ToolDisplaySnapshotV1 {
             subagent: subagent.filter(|_| is_shown),
             connector_calls,
             readings,
+            picture,
+            video: video.filter(|_| is_shown),
         };
         let summary = said(&report.summary);
         Self {
@@ -472,7 +531,8 @@ impl ToolDisplaySnapshotV1 {
                 };
                 let result = later.facts.result.or(self.facts.result.take());
                 let made = later.facts.made.or(self.facts.made.take());
-                (later.summary, CallFacts { subagent, result, made, ..later.facts })
+                let file = later.facts.file.or(self.facts.file.take());
+                (later.summary, CallFacts { subagent, result, made, file, ..later.facts })
             }
         };
         (self.summary, self.facts) = (summary, CallFacts { time, connector_calls, readings, ..facts });

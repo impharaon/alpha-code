@@ -8,8 +8,8 @@
 use core::net::Ipv6Addr;
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
 use serde::de::{DeserializeOwned, IntoDeserializer, value};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::host::is_web_host;
@@ -120,9 +120,9 @@ fn one_of(value: Option<&Value>, allowed: &[&str]) -> bool {
 }
 
 /// A plugin ecosystem whose own syntax a package keeps.
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Ecosystem {
+pub(crate) enum Ecosystem {
     Claude,
     Codex,
     Opencode,

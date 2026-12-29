@@ -13,6 +13,7 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
+use codepuppy_platform::plugin_sources::OutsideTerms;
 use codepuppy_platform::proxy::proxy_variables;
 use codepuppy_platform::pty::{SessionTerms, SystemPtySupervisor};
 use codepuppy_platform::{
@@ -82,9 +83,25 @@ fn terminal_partitions(account: &AccountPartition, folder: &CanonicalDirectory) 
     workspaces.map(|workspace| PolicyPartition { account: account.clone(), workspace }).collect()
 }
 
+/// The terms of this data root for whatever runs beside a folder, with the folders `granted` to it. `is_shell` when it is
+/// one of the user's own. Nothing is looked at before the first one asks.
+fn terms_of(
+    layout: ResolvedDataLayout,
+    egress: Arc<EngineEgress>,
+    is_shell: bool,
+    granted: impl Fn(&CanonicalDirectory) -> Vec<CanonicalDirectory> + Send + Sync + 'static,
+) -> impl Fn(&Path) -> Result<SessionTerms, PtyError> + Send + Sync + 'static {
+    move |folder| {
+        let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
+        let home = user_home().ok().filter(|_| is_shell);
+        terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
+            data_root_fence(&layout, &granted(&scratch), real(layout.root()).ok()?, scratch)
+        })
+    }
+}
+
 /// The terminals of this data root, each with the folders granted to its own project (and user-global)
-/// for the account that is signed in as it opens, plus the projects of the user. Nothing is looked at
-/// before the first one does.
+/// for the account that is signed in as it opens, plus the projects of the user.
 pub(super) fn terminals(
     layout: ResolvedDataLayout,
     policy: PolicyJsonStores,
@@ -92,15 +109,15 @@ pub(super) fn terminals(
     account: Arc<AccountLink>,
     egress: Arc<EngineEgress>,
 ) -> SystemPtySupervisor {
-    SystemPtySupervisor::new(move |folder| {
-        let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
-        let home = user_home().ok();
-        terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
-            let partitions = terminal_partitions(&account.policy_partition(), &scratch);
-            let folders = [policy.folders_in(&partitions), projects.folders()].concat();
-            data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)
-        })
-    })
+    SystemPtySupervisor::new(terms_of(layout, egress, true, move |folder| {
+        let partitions = terminal_partitions(&account.policy_partition(), folder);
+        [policy.folders_in(&partitions), projects.folders()].concat()
+    }))
+}
+
+/// The terms on which a program runs that somebody else had us start: a terminal's, with nothing that was granted.
+pub(super) fn outside_terms(layout: ResolvedDataLayout, egress: Arc<EngineEgress>) -> Arc<OutsideTerms> {
+    Arc::new(terms_of(layout, egress, false, |_| Vec::new()))
 }
 
 #[cfg(test)]

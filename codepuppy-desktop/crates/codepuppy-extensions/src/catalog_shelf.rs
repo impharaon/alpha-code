@@ -12,6 +12,7 @@ use crate::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use crate::catalog_trust::{CatalogTrustState, CoherentCatalogSet, SignatureVerifierPort, TrustRoot, version_less};
 use crate::chat_install::ChatInstallFailure;
 use crate::definition::PackageDefinition;
+use crate::facts::PackageFacts;
 use crate::kept_catalog::KeptCatalog;
 
 /// A package a verified catalog offers, with the publication that vouches for it.
@@ -63,6 +64,14 @@ impl CatalogShelf {
         let (set, packages) = self.held.as_ref()?;
         let package = packages.iter().find(|package| package.definition.id.as_str() == id)?;
         Some(Offer { package: Arc::clone(package), set: Arc::clone(set) })
+    }
+
+    /// The package that is the same extension as `found`, which is from elsewhere, and has all that has.
+    pub fn stands_for(&self, found: &PackageFacts) -> Option<&PackageId> {
+        let is_it = |package: &&Arc<CatalogPackage>| {
+            found.provenance.is_all_in(&package.facts) && !self.is_denied(&package.definition)
+        };
+        self.packages().iter().find(is_it).map(|package| &package.definition.id)
     }
 
     /// Whether what is listed as `definition` can be installed: it is not denied, and it has no name that this

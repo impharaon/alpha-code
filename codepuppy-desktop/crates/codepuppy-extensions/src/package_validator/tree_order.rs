@@ -1,15 +1,10 @@
-//! The order `pluginTreeDigest` (`packages/codepuppy-kernel/src/plugin-package.ts`) sorts tree
-//! nodes in: `a.path.localeCompare(b.path)`, which is ICU root collation (CLDR, punctuation not
-//! ignorable, compared at tertiary strength).
+//! The order a package's files stand in for its digest: `a.path.localeCompare(b.path)` as `pluginTreeDigest`
+//! (`packages/codepuppy-kernel/src/plugin-package.ts`) sorts them, which the published packages have theirs of.
 //!
-//! Printable ASCII is modelled exactly: every character has one primary weight, letters share a
-//! primary with their other case, and lowercase comes before uppercase at the tertiary level.
-//! Other characters need the CLDR tables this crate does not carry: an accented letter sorts with
-//! its base letter (`é` before `f`), full-width punctuation with ASCII punctuation (`（` before
-//! `a`), Hangul before Han and CJK Extension A after the unified Han block. They are given a
-//! primary after every ASCII character, ordered by code point, which keeps [`kernel_order`] a
-//! total order. [`undecided_pair`] reports when such a character decides the order of two
-//! paths, so the order is not proven to be the kernel's.
+//! That is ICU root collation (CLDR, punctuation not ignorable, compared at tertiary strength), and printable ASCII is
+//! modelled exactly: every character has one primary weight, letters share a primary with their other case, and lowercase
+//! comes before uppercase at the tertiary level. Other characters would need tables this crate does not carry. They come
+//! after all of ASCII by their code points, which is one order on every computer and not the kernel's ([`is_kernels`]).
 
 use std::cmp::Ordering;
 
@@ -35,9 +30,8 @@ fn modelled(c: char) -> bool {
     c.is_ascii() && ASCII_PRIMARY_ORDER.contains(c.to_ascii_lowercase())
 }
 
-/// Total order matching `localeCompare` whenever [`undecided_pair`] finds no undecided pair:
-/// primaries first, then tertiaries, then the code points as a final tie-break.
-pub(super) fn kernel_order(a: &str, b: &str) -> Ordering {
+/// Primaries first, then tertiaries, then the code points as a final tie-break.
+pub(super) fn order(a: &str, b: &str) -> Ordering {
     let primaries = |text: &str| text.chars().map(|c| weights(c).0).collect::<Vec<_>>();
     let tertiaries = |text: &str| text.chars().map(|c| weights(c).1).collect::<Vec<_>>();
     primaries(a).cmp(&primaries(b)).then_with(|| tertiaries(a).cmp(&tertiaries(b))).then_with(|| a.cmp(b))
@@ -61,11 +55,8 @@ fn decided(a: &str, b: &str) -> bool {
     }
 }
 
-/// The first adjacent pair of `sorted` (sorted by [`kernel_order`]) whose order depends on a
-/// character this module does not model. If no adjacent pair does, no pair does.
-pub(super) fn undecided_pair<'a>(sorted: &[&'a str]) -> Option<(&'a str, &'a str)> {
-    sorted.windows(2).find_map(|pair| match pair {
-        [a, b] if !decided(a, b) => Some((*a, *b)),
-        _ => None,
-    })
+/// Whether paths in this [`order`] are in that of the kernel too: no character that is not modelled decides it. If it does
+/// not for any two that follow each other, it does not for any.
+pub(super) fn is_kernels(sorted: &[&str]) -> bool {
+    sorted.windows(2).all(|pair| !matches!(pair, [a, b] if !decided(a, b)))
 }

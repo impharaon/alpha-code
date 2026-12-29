@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use catalog::{Offer, Publisher};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{
+    AutomationTask, CatchUpPolicy, RunFailureReason, RunPhase, RunRecord, RunStage, ScheduleSpec,
+};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalScope, AutomationId, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId,
     SessionId,
@@ -51,6 +53,7 @@ use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key, chat_part_key
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_engine::ToolRulesOf;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::encoding::decode_base64;
@@ -61,7 +64,7 @@ use codepuppy_platform::SystemHttpClient;
 use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
 use codepuppy_session::{EngineControl, LastAgent};
-use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{ApprovalTarget, Select, StatusMark, Tabs, Text, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, ElementInfo, Env, Key, Mods, Runtime, Tx};
 use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
@@ -70,7 +73,7 @@ use feature_conversation::{
     COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF, EXPORT_MARKDOWN, EXPORTED, HELD,
     INFO_BUTTON, INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
-use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, TABS_KEY, TOOL_SEARCH};
 use feature_settings::allowed::ALLOWED;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use packages::repo;
@@ -78,9 +81,10 @@ use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
 use support::*;
 
-/// Where the menu of a message that waits has it go out at once, and where it is taken back.
+/// Where the menu of a message that waits has it go out at once, where it goes on in the composer, and where it goes away.
 const AT_ONCE: usize = 0;
-const REMOVE: usize = 2;
+const BACK: usize = 1;
+const REMOVE: usize = 3;
 const RECONCILE: &str = "conversation/reconcile";
 
 /// What stands before the id of a package in the key of its card.
@@ -184,7 +188,7 @@ impl<'a> Run<'a> {
         self.wait("the queue", |rt| waiting(rt) == queue);
     }
 
-    /// Presses what the menu of the message `text` that waits has at `item`: [`AT_ONCE`], [`REMOVE`].
+    /// Presses what the menu of the message `text` that waits has at `item`: [`AT_ONCE`], [`BACK`], [`REMOVE`].
     fn asks_of(&mut self, text: &str, item: usize) {
         let place = waiting(&self.rt).iter().position(|queued| queued == text).unwrap();
         let menu = queued_menu_key(QUEUE, place);
@@ -238,19 +242,25 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
-    /// runs. The clock goes as fast as the one of the machine meanwhile. Returns how many milliseconds went by.
-    fn gets_another_than(&mut self, process: u32) -> u32 {
+    /// Waits for `done` while the clock goes as fast as the one of the machine. Returns how many milliseconds went by.
+    fn wait_by_the_clock(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) -> u32 {
         let (clock, began, passed) = (Arc::clone(&self.machine.world.clock), Instant::now(), std::cell::Cell::new(0));
-        self.wait("what became of the turn", |rt| {
+        self.wait(what, |rt| {
             let now = u32::try_from(began.elapsed().as_millis()).unwrap();
             clock.advance_millis(now - passed.replace(now));
-            node(rt, CUT_OFF).is_some()
+            done(rt)
         });
+        passed.get()
+    }
+
+    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
+    /// runs. Returns how many milliseconds went by.
+    fn gets_another_than(&mut self, process: u32) -> u32 {
+        let passed = self.wait_by_the_clock("what became of the turn", |rt| node(rt, CUT_OFF).is_some());
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
         assert!(element(&self.rt, WINDOW_ERROR_KEY).is_none());
         assert_ne!(self.engine.process(EnginePurpose::Interactive).unwrap().pid(), process);
-        passed.get()
+        passed
     }
 
     /// Ends the application and with it its engine.
@@ -307,6 +317,45 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     assert_eq!(rows(&run.rt), ["the plan", "first", "now", "second", "later", "third"]);
     assert_eq!(called(&run.rt), ["/note it down"], "a command reads as it was written");
     assert_eq!(waiting(&run.rt), Vec::<String>::new());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// What waits in the queue of the engine is written on in the composer, and what a command left there is the command again,
+/// as the user typed it. The model hears what became of either, once, and nothing of what it was before.
+#[test]
+fn a_message_that_waits_is_written_on_and_told_as_it_is_then() {
+    let machine = machine("chat-written-on");
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    write(&commands.join("note.md"), b"Note $ARGUMENTS\n");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let held = run.is_answered("the plan", "first");
+    run.queues("half a thought", &[]);
+    fill(&mut run.rt, COMPOSER, "/note it down");
+    key(&mut run.rt, Key::Enter, Mods::NONE);
+    run.wait("the command", |rt| waiting(rt) == ["half a thought", "Note it down"]);
+    for (waits, back, more, then) in [
+        ("half a thought", "half a thought", " is enough", ["Note it down", "half a thought is enough"]),
+        ("Note it down", "/note it down", " too", ["half a thought is enough", "Note it down too"]),
+    ] {
+        run.asks_of(waits, BACK);
+        run.wait("it is in the composer", |rt| value(rt, COMPOSER) == back && waiting(rt) == then[..1]);
+        assert_eq!(focused(&run.rt).as_deref(), Some(COMPOSER));
+        type_text(&mut run.rt, more);
+        key(&mut run.rt, Key::Enter, Mods::NONE);
+        run.wait("it waits again", |rt| waiting(rt) == then && value(rt, COMPOSER).is_empty());
+    }
+    assert_eq!(told(&machine), [["the plan"]], "nothing is told while the answer is on its way");
+
+    machine.gateway.says_next("second");
+    machine.gateway.says_next("third");
+    held.end();
+    run.ends_with("third");
+    let first = ["the plan", "half a thought is enough"];
+    assert_eq!(told(&machine)[1..], [first.to_vec(), [&first[..], &["Note it down too"]].concat()]);
+    assert_eq!(called(&run.rt), ["/note it down too"]);
+    assert_eq!((waiting(&run.rt), value(&run.rt, COMPOSER).as_str()), (Vec::<String>::new(), ""));
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }
@@ -1469,6 +1518,17 @@ fn card_of(name: &str) -> String {
     format!("{PACKAGES}package:{name}")
 }
 
+/// The calls of a connector the page has, the newest first: which tool, and how it went.
+fn calls_on_page(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let Some(table) = node(rt, "customization/calls") else { return Vec::new() };
+    let row = |at: usize| {
+        let tool = format!("{}:words1", list_item_key("customization/calls", at));
+        let went = table.component::<StatusMark>(&format!("customization/call{at}"))?.label.clone()?;
+        Some((words_of(&table.component::<Text>(&tool)?.words), words_of(&went)))
+    };
+    (0..).map_while(row).collect()
+}
+
 impl<'a> Run<'a> {
     /// The user talks to the model and installs [`notes`], whose code they are asked about.
     fn begins_with_notes(&mut self) {
@@ -1499,6 +1559,13 @@ impl<'a> Run<'a> {
     fn shows_package(&mut self, name: &str) {
         self.shows_packages();
         press(&mut self.rt, &card_of(name));
+    }
+
+    /// Turns the page of the package that is shown to the calls of its connector, its last tab.
+    fn turns_to_the_calls(&mut self) {
+        let page = self.host.page(id_of(&self.rt)).unwrap();
+        let last = page.component::<Tabs>(TABS_KEY).unwrap().items.len() - 1;
+        press(&mut self.rt, &list_item_key(TABS_KEY, last));
     }
 
     /// Switches `package:<name>` on, or off when it is on.
@@ -1852,6 +1919,12 @@ fn what_is_on_this_computer_is_installed_and_works_without_a_network() {
         assert!(machine.egress_dialer.set(Arc::new(DirectDialer::default())).is_ok());
         let mut run = Run::starts_again(machine, &session);
         assert_eq!((run.gets(), servers()), (of_notes.to_vec(), 1), "what was installed before");
+        run.shows_package("notes");
+        run.turns_to_the_calls();
+        let done = (String::from("reach"), words_of(&Message::CustomizationCallDone.into()));
+        run.wait("its calls, that of before this start with them", |rt| {
+            calls_on_page(rt) == [done.clone(), done.clone()]
+        });
         run.shows_packages();
         run.installs("Filing");
         let failed = said(&run.rt, Message::CustomizationConnectorFailed);
@@ -1876,6 +1949,68 @@ fn what_is_on_this_computer_is_installed_and_works_without_a_network() {
         run.quits();
         assert_eq!(servers(), 0);
     });
+}
+
+/// What the page has about each tool of its package that it lists: the name of the tool and the control of its rule.
+fn tool_rules(rt: &Runtime<WindowShell>) -> Vec<(String, Select)> {
+    let Some(table) = node(rt, "customization/tools") else { return Vec::new() };
+    let rule = |at: usize| table.component::<Select>(&list_item_key("customization/tool-rule", at)).cloned();
+    // The first is about all tools of the connector.
+    (1..).map_while(rule).map(|rule| (words_of(&rule.label), rule)).collect()
+}
+
+/// The page of a package has the tools of its connector as the engine has them: they come and go with it while the page
+/// is open. What the user chooses there about one of them counts from the next call on, about that one alone, and until
+/// they take it back.
+#[test]
+fn the_page_of_a_package_has_the_tools_of_its_connector_and_what_is_chosen_there_counts_at_once() {
+    let machine = machine("chat-package-tools");
+    let publisher = Publisher::new();
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    publisher.publishes(&machine.world.platform, &[&notes(&machine), &filing()]);
+    let mut run = Run::start(&machine);
+    run.begins_with_notes();
+    let (engine, folder) = (Arc::clone(&run.engine), machine.world.directory());
+    // Of the engine that runs now: the one before made room for one with the code of the package.
+    let has_them = || {
+        let runs = engine.process(EnginePurpose::Interactive)?;
+        let found = runs.connection()?.tool_inventory(Some(&folder), ToolRulesOf::Everywhere).ok()?;
+        Some(found.services.iter().any(|service| service.origin == "notes"))
+    };
+    let tools = |rt: &Runtime<WindowShell>| node(rt, TABS_KEY)?.component::<Tabs>(TABS_KEY)?.items[1].count;
+    run.shows_package("notes");
+    run.wait_by_the_clock("its tools", |rt| tools(rt) == Some(2));
+    let switch = format!("{}/mcp:notes:switch", card_of("notes"));
+    press(&mut run.rt, &switch);
+    run.wait("their end", |_| has_them() == Some(false));
+    run.shows_package("notes");
+    run.wait("a page without them", |rt| tools(rt) == Some(0));
+    press(&mut run.rt, &switch);
+    run.wait_by_the_clock("its tools again", |rt| tools(rt) == Some(2));
+
+    let of_notes = &BROUGHT[..4];
+    let without: Vec<_> = of_notes.iter().copied().filter(|part| *part != "its connector").collect();
+    let choices = [(Message::SettingsToolsStateDisabled, &without[..]), (Message::CustomizationToolFollows, of_notes)];
+    for (choice, gets) in choices {
+        run.shows_package("notes");
+        run.wait("its tools", |rt| tools(rt) == Some(2));
+        press(&mut run.rt, &list_item_key(TABS_KEY, 1));
+        let names = |rt: &Runtime<WindowShell>| tool_rules(rt).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(&run.rt), ["ask_day", "reach"]);
+        fill(&mut run.rt, TOOL_SEARCH, "Reac");
+        assert_eq!(names(&run.rt), ["reach"]);
+
+        let (key, words) = (tool_rules(&run.rt)[0].1.key.as_str().to_owned(), said(&run.rt, choice));
+        press(&mut run.rt, &key);
+        choose(&mut run.rt, "customization/tool-rule", &words);
+        run.wait("the choice", |rt| {
+            let (_, rule) = &tool_rules(rt)[0];
+            let chosen = rule.chosen.map(|at| words_of(&rule.items[at].label));
+            chosen.as_deref() == Some(choice.key()) && element(rt, &key).is_some_and(|info| !info.disabled)
+        });
+        assert_eq!(run.gets(), gets, "{choice:?}");
+    }
+    run.quits();
 }
 
 // ── what the product takes from the engine ───────────────────────────────────────────────────
@@ -2092,6 +2227,68 @@ fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
     assert_eq!((rows(&run.rt), told(&machine).len()), (vec!["a long story".to_owned(), "once upon".to_owned()], 1));
     run.asks("go on", "and so they did");
     assert_eq!(told(&machine)[1], ["a long story", "go on"]);
+    run.quits();
+}
+
+/// What the engine of this repository runs before anything of its own: while the file `holds` is there, it hears whoever
+/// asks what a chat holds and says nothing to that. It does whatever else it is asked. The file `asked` has the process
+/// of every engine that was asked that, a line for each time.
+const HOLDS_HISTORIES: &str = r#"
+import { appendFileSync, existsSync } from "node:fs"
+import { Server } from "node:http"
+
+const emit = Server.prototype.emit
+Server.prototype.emit = function (event, ...rest) {
+  const [request] = rest
+  if (event !== "request" || request.method !== "GET" || !/^\/api\/session\/[^/]+\/message(\?|$)/.test(request.url))
+    return emit.call(this, event, ...rest)
+  appendFileSync(asked, `${process.pid}\n`)
+  return existsSync(holds) || emit.call(this, event, ...rest)
+}
+"#;
+
+/// `engineRestart`: the engine is gone before it said what the chat holds that was just opened, and the next one takes too
+/// long to say it. What the user sends there meanwhile goes out all the same, once, and the chat is whole after it.
+#[test]
+fn a_message_goes_out_although_the_next_engine_does_not_say_in_time_what_the_chat_holds() {
+    let machine = machine("chat-unread");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("the plan", "first");
+    let session = run.session();
+    run.quits();
+
+    let entry = &machine.install.entry;
+    let [holds, asked, program] = ["holds", "asked.txt", "holds-histories.ts"].map(|name| entry.with_file_name(name));
+    let begin = format!("const [holds, asked] = {}\n", json!([holds, asked]));
+    write(&program, format!("{HOLDS_HISTORIES}\n{begin}").as_bytes());
+    let engine = std::fs::read_to_string(entry).unwrap();
+    write(entry, format!("import {}\n{engine}", json!(program)).as_bytes());
+    write(&holds, b"");
+    let asks = || -> Vec<u32> {
+        let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+        asked.lines().map(|process| process.parse().unwrap()).collect()
+    };
+
+    let mut run = Run::start(&machine);
+    run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
+    run.wait("the chat is asked for", |_| !asks().is_empty());
+    let gone = run.kills_its_engine();
+    run.send("go on", SEND);
+    machine.gateway.says_next("second");
+    let (clock, began, passed) = (Arc::clone(&machine.world.clock), Instant::now(), std::cell::Cell::new(0));
+    run.wait("it goes out", |_| {
+        let now = u32::try_from(began.elapsed().as_millis()).unwrap();
+        clock.advance_millis(now - passed.replace(now));
+        told(&machine).len() == 2
+    });
+    assert!(asks().iter().any(|process| *process != gone), "the next one was asked: {:?}", asks());
+    std::fs::remove_file(&holds).unwrap();
+    run.ends_with("second");
+    // Only the end of the turn has the chat read once more.
+    run.wait("the chat is whole", |rt| rows(rt) == ["the plan", "first", "go on", "second"]);
+    assert_eq!(told(&machine), [vec!["the plan"], vec!["the plan", "go on"]]);
+    assert_eq!(waiting(&run.rt), Vec::<String>::new());
     run.quits();
 }
 
@@ -2558,6 +2755,7 @@ fn a_run_whose_receipt_was_lost_is_looked_up_and_runs_once_also_across_a_restart
     show_automation(&mut run.rt, "brief");
     assert_eq!(text_of(&run.rt, "automation/run-0-result").as_deref(), Some("a long day"));
     press(&mut run.rt, "automation/result#0");
+    press(&mut run.rt, "automation/run-report");
     run.wait("the result", |rt| rail::reads(rt).as_deref() == Some("a long day"));
     assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (2, 2));
 
@@ -3213,6 +3411,140 @@ fn what_was_removed_while_no_engine_ran_is_carried_out_by_none() {
         let told: Vec<usize> = told(&machine).into_iter().map(of_it).collect();
         assert_eq!((told, still_there.unwrap_or_default()), (vec![0; 3], Vec::<String>::new()), "{what_follows}");
         assert_eq!(waiting(&run.rt), Vec::<String>::new(), "{what_follows}");
+        run.quits();
+    }
+}
+
+/// The assistant hands a task to the cloud and ends its turn. Once the task is done and its files are here, the chat
+/// goes on with them by itself, once; also where the application was closed meanwhile and the chat is opened again. A
+/// task that failed comes back as well: the assistant has to say so.
+#[test]
+fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
+    const DISPATCH: &str = "POST /v1/cloud/jobs";
+    let of_task = |turn: &Vec<String>| turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count();
+    for (is_closed, is_done) in [(false, true), (true, true), (false, false)] {
+        let machine = machine(&format!("chat-cloud-{is_closed}-{is_done}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        choose_tier(&mut run.rt, PermissionTier::Ask);
+        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
+        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
+        machine.gateway.says_next("it is on its way");
+        run.send("look it up in the cloud", SEND);
+        run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+        assert_eq!(machine.world.platform.count(DISPATCH), 0);
+        press(&mut run.rt, &card("allow-once"));
+        run.ends_with("it is on its way");
+        let session = run.session();
+        assert_eq!(machine.world.platform.count(DISPATCH), 1);
+        let still_runs = if is_closed {
+            run.quits();
+            None
+        } else {
+            Some(run)
+        };
+
+        let job = "job_acct_a_1";
+        let files = if is_done { vec![("art_report", "report.md", &b"three things"[..])] } else { Vec::new() };
+        {
+            let mut platform = machine.world.platform.state();
+            platform.schedules.files.insert(String::from(job), files);
+            let ended = if is_done { json!({ "finalAnswer": "Three things." }) } else { json!("failed") };
+            platform.jobs.insert(String::from(job), ended);
+        }
+        machine.gateway.says_next("three things came back");
+        let mut run = still_runs.unwrap_or_else(|| Run::starts_again(&machine, &session));
+        let clock = Arc::clone(&machine.world.clock);
+        run.wait("the chat goes on", |rt| {
+            clock.advance_millis(50);
+            shows(rt, "three things came back")
+        });
+        run.ends_with("three things came back");
+        let turns = told(&machine);
+        let last = turns.last().unwrap();
+        assert_eq!((turns.len(), of_task(last)), (3, 1), "{turns:?}");
+        let folder = format!("{}/.codepuppy/runs/{job}", machine.world.directory().as_str());
+        let here = |file: &str| last.iter().any(|text| text.contains(&format!("{folder}/{file}")));
+        assert!(here("status.json") && Path::new(&folder).join("status.json").exists(), "{last:?}");
+        let report = std::fs::read_to_string(Path::new(&folder).join("artifacts/report.md"));
+        assert_eq!((here("artifacts/report.md"), report.ok().as_deref()), (is_done, is_done.then_some("three things")));
+
+        // Nobody is told of it again, neither by this engine nor by the next one.
+        run.asks("thanks", "gladly");
+        run.quits();
+        let mut run = Run::starts_again(&machine, &session);
+        run.asks("still there?", "yes");
+        run.waits(20);
+        let turns = told(&machine);
+        assert_eq!((turns.len(), of_task(turns.last().unwrap())), (5, 1), "{turns:?}");
+        assert_eq!(machine.world.platform.count(DISPATCH), 1);
+        assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none(), "{:?}", drawn(&run.rt));
+        run.quits();
+    }
+}
+
+/// A run of an automation hands a task to the cloud and ends its turn. It is over only once its chat went on with what
+/// came back, and that is what it answers. Nobody is asked for anything on the way, also where the application was closed
+/// meanwhile and nobody opens the chat again.
+#[test]
+fn a_run_of_an_automation_goes_on_with_what_its_cloud_task_made() {
+    for is_closed in [false, true] {
+        let machine = machine(&format!("run-cloud-{is_closed}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        go(&mut run.rt, Surface::Automations);
+        fill(&mut run.rt, "automation/sentence", "每天 9 点汇总周报");
+        press(&mut run.rt, "automation/new-create");
+        run.wait("the automation", |rt| automation_row(rt, "汇总周报").is_some());
+        show_automation(&mut run.rt, "汇总周报");
+        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
+        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
+        machine.gateway.says_next("it is on its way");
+        press(&mut run.rt, "automation/run-now");
+        let clock = Arc::clone(&machine.world.clock);
+        let goes_on = |rt: &Runtime<WindowShell>| {
+            clock.advance_millis(50);
+            host_of(rt).poll_automation_schedule();
+        };
+        let stage = |rt: &Runtime<WindowShell>| runs_of(host_of(rt))[0].stage();
+        run.wait("the end of its turn", |rt| {
+            goes_on(rt);
+            told(&machine).len() == 2 && stage(rt) == RunStage::AwaitsCloud
+        });
+        run.waits(20);
+        assert_eq!(stage(&run.rt), RunStage::AwaitsCloud);
+        let still_runs = if is_closed {
+            run.quits();
+            None
+        } else {
+            Some(run)
+        };
+
+        let job = "job_acct_a_1";
+        {
+            let mut platform = machine.world.platform.state();
+            platform.schedules.files.insert(String::from(job), vec![("art_report", "report.md", &b"three things"[..])]);
+            platform.jobs.insert(String::from(job), json!({ "finalAnswer": "Three things." }));
+        }
+        let folder = format!("{}/.codepuppy/runs/{job}", machine.world.directory().as_str());
+        let written = Path::new(machine.world.directory().as_str()).join("weekly.md");
+        let notes = json!({ "path": written, "content": "three things came back" });
+        machine.gateway.calls_next("call_write", "write", &notes);
+        machine.gateway.says_next("the weekly notes are written");
+        let mut run = still_runs.unwrap_or_else(|| Run::start(&machine));
+        run.wait("the end of the run", |rt| {
+            goes_on(rt);
+            runs_of(host_of(rt)).first().is_some_and(|run| run.phase.is_terminal())
+        });
+        let [ended] = <[RunRecord; 1]>::try_from(runs_of(&run.host)).unwrap();
+        assert!(matches!(ended.phase, RunPhase::Succeeded { .. }), "{:?}", ended.phase);
+        assert_eq!(ended.summary.as_deref(), Some("the weekly notes are written"));
+        assert_eq!(std::fs::read_to_string(&written).ok().as_deref(), Some("three things came back"));
+        let turns = told(&machine);
+        let of_task = |turn: &Vec<String>| turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count();
+        assert_eq!((turns.len(), of_task(&turns[2])), (4, 1), "{turns:?}");
+        assert!(turns[2].iter().any(|text| text.contains(&format!("{folder}/artifacts/report.md"))), "{turns:?}");
+        assert_eq!(machine.world.platform.count("POST /v1/cloud/jobs"), 1);
         run.quits();
     }
 }

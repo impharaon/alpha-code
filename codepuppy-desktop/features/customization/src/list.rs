@@ -27,6 +27,7 @@ enum Card {
     Part(usize, usize),
     Offer(usize),
     Cloud(usize, usize),
+    Written(usize),
     Builtin(usize),
 }
 
@@ -37,6 +38,7 @@ impl Card {
             Self::Part(package, part) => card::part(props, package, part),
             Self::Offer(at) => card::offer(props, at),
             Self::Cloud(offer, part) => card::cloud(props, offer, part),
+            Self::Written(at) => written::card(props, at),
             Self::Builtin(at) => builtin::card(props, at),
         }
     }
@@ -56,6 +58,7 @@ impl Card {
             Self::Offer(at) => props.offers.get(at).map(|offer| about(&offer.package, &offer.about)),
             Self::Part(at, of) => props.installed.get(at).map(|row| part(&row.about.parts, of)),
             Self::Cloud(at, of) => props.offers.get(at).map(|offer| part(&offer.about.parts, of)),
+            Self::Written(at) => written::words(props, at),
             Self::Builtin(at) => builtin::words(props, at),
         }
         .unwrap_or_default()
@@ -116,6 +119,12 @@ fn installed_parts(props: &ViewProps, kind: PartKind) -> Vec<Card> {
     parts.filter(|(_, (_, part))| part.kind == kind).map(|(at, (part, _))| Card::Part(at, part)).collect()
 }
 
+/// What the user wrote into the configuration themselves of what `channel` lists.
+fn written(props: &ViewProps, channel: CustomizationChannel) -> impl Iterator<Item = Card> {
+    let own = props.written.iter().enumerate().filter(move |(_, own)| own.entry.channel() == channel);
+    own.map(|(at, _)| Card::Written(at))
+}
+
 /// The packages of the catalog the channel recommends: with one part of its kind, or on the page of the
 /// packages all of them. Cloud tasks have a group of their own.
 fn recommended(props: &ViewProps) -> Vec<Card> {
@@ -133,6 +142,7 @@ fn connectors(props: &ViewProps) -> Vec<Group> {
     let installed = || props.installed.iter().enumerate().filter(|(_, row)| own(row));
     let mut here: Vec<Card> = installed().filter(|(_, row)| !stays(row)).map(|(at, _)| Card::Package(at)).collect();
     here.extend(installed_parts(props, PartKind::Connector));
+    here.extend(written(props, CustomizationChannel::Connectors));
     let mut shelves: [Vec<(usize, Card)>; SHELVES.len()] = Default::default();
     for (at, row) in installed().filter(|(_, row)| stays(row)) {
         shelves[shelf_of(&row.about)].push((row.place.unwrap_or(usize::MAX), Card::Package(at)));
@@ -164,6 +174,7 @@ fn connectors(props: &ViewProps) -> Vec<Group> {
 fn groups(props: &ViewProps) -> Vec<Group> {
     let parts = |kind, title| {
         let mut installed = installed_parts(props, kind);
+        installed.extend(written(props, kind.channel()));
         let own = props.builtin.iter().enumerate();
         let own = own.filter(|(_, own)| matches!(own.ability, Builtin::Agent(_)) == (kind == PartKind::Agent));
         installed.extend(own.map(|(at, _)| Card::Builtin(at)));
@@ -230,6 +241,7 @@ fn head(props: &ViewProps) -> Node {
     if props.channel == CustomizationChannel::Connectors {
         menu = menu.item(MenuItem::new(Message::CustomizationOwn).press(own_connector::OPEN));
     }
+    menu = menu.items(sources::menu(props.channel));
     children.push(menu.item(MenuItem::new(Message::CustomizationImport).press(IMPORT_OPEN)).into());
     Stack::row("customization/head").gap(12).align(Align::Center).children(children).into()
 }
@@ -259,7 +271,7 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     }
     // The channel of the packages says it only when it has nothing else to show, those of their parts never.
     let says_none = match props.channel {
-        CustomizationChannel::Connectors => true,
+        CustomizationChannel::Connectors => written(props, props.channel).next().is_none(),
         CustomizationChannel::Packages => cards.is_empty(),
         CustomizationChannel::Skills | CustomizationChannel::Agents => false,
     };

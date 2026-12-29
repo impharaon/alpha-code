@@ -233,6 +233,7 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         can_forward: pane.can_go_forward(),
         file,
         answer,
+        given: None,
         view: None,
         zoom: zoom_view(pane),
         laying_out: pane.laying_out.is_some(),

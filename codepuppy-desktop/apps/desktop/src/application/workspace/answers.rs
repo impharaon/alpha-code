@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::GivenFrom;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::picture_name;
 use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
@@ -13,6 +14,7 @@ use codepuppy_ui::components::markdown_table;
 use codepuppy_ui::{I18nCatalog, Message};
 
 use super::*;
+use crate::application::use_cases::HostEffect;
 use crate::bindings::drawings::WindowDrawings;
 use crate::shell::SystemAsk;
 
@@ -29,7 +31,32 @@ impl AnswerBlocks {
     }
 }
 
+/// The file a call gave that `resource` names: the chat it is in, and what tells its kind.
+pub(super) fn given_in<'a>(
+    session: &'a codepuppy_session::Snapshot,
+    resource: &PreviewResourceRef,
+) -> Option<(&'a SessionId, codepuppy_preview::ContentFacts)> {
+    let PreviewResourceRef::RichBlock { message_id, part_id } = resource else { return None };
+    let (chat, _, file) = session.given(message_id, part_id)?;
+    // What a task made is a file of the folder.
+    let GivenFrom::Call { mime } = &file.from else { return None };
+    let (name, claimed_media_type) = (file.name.clone(), Some(mime.clone()));
+    Some((chat, codepuppy_preview::ContentFacts { name, claimed_media_type, ..Default::default() }))
+}
+
 impl HostCore {
+    /// What reads the file of a call that `resource` names.
+    pub(super) fn given_source(&self, resource: &PreviewResourceRef) -> Option<PreviewSource> {
+        let PreviewResourceRef::RichBlock { message_id, part_id } = resource else { return None };
+        let (chat, _) = given_in(self.conversation.snapshot(), resource)?;
+        let content = self.stored_file(chat, message_id, part_id)?;
+        Some(Box::new(move |_, cancel| {
+            let content = content().ok_or(codepuppy_preview::PreviewReadError::NotFound)?;
+            let part = codepuppy_preview::ReadPart { chunks: vec![content], more: false, ..Default::default() };
+            Ok((!cancel.is_cancelled()).then_some(part))
+        }))
+    }
+
     /// Has the system ask where the numbers of a table or a chart go: the one in the answer `text` whose button sent
     /// `number`.
     pub(in crate::application) fn save_answer_table(
@@ -45,18 +72,32 @@ impl HostCore {
         Ok(())
     }
 
-    /// Has the system ask where the file of the picture at `address` goes.
+    /// Has the system ask where the file of the picture at `address` goes, as the page shows that now. It is there first,
+    /// so that the user is asked by its right name.
     pub(in crate::application) fn save_answer_picture(
         &mut self,
         window: WindowId,
         address: String,
     ) -> Result<(), HostError> {
         let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
-        let file = self.workspace.drawings().and_then(|desk| desk.kept(&address));
-        let otherwise = I18nCatalog::new(locale).text(Message::AnswerPicture).to_owned();
-        let name = picture_name(&address, file.as_deref(), &otherwise);
-        self.windows.ask_system(window, SystemAsk::SavePicture { name, address });
-        Ok(())
+        let not_loaded = || HostError::OperationRefused(Message::AnswerPictureNotLoaded);
+        let desk = self.workspace.drawings().cloned().ok_or_else(not_loaded)?;
+        let (seen, otherwise) = (desk.seen(&address), I18nCatalog::new(locale).text(Message::AnswerPicture).to_owned());
+        let asks =
+            move |file: Arc<[u8]>| SystemAsk::SavePicture { name: picture_name(&address, &file, &otherwise), file };
+        if let Some(file) = seen.file.clone() {
+            self.windows.ask_system(window, asks(file));
+            return Ok(());
+        }
+        let load = move || -> Settle<WorkspaceScope> {
+            let asks = desk.saved(seen).map(asks);
+            Box::new(move |_, _, effects| {
+                let Some(ask) = asks else { return Some(not_loaded()) };
+                effects.raise(HostEffect::AskSystem { window, ask });
+                None
+            })
+        };
+        self.submit(Job::on(LaneName::Folder, load).asked_in(window).within(&[])).map_err(HostError::from)
     }
 
     /// Opens a block of an answer by itself in the preview of `window`: `source`, with the words `info` after its
@@ -102,21 +143,14 @@ impl DesktopHost {
         Some(Rc::new(WindowDrawings { desk, window }))
     }
 
-    /// The user said where the picture at `address` goes, in a dialog of `window`. The file is the one that came, whether
-    /// it could be shown or not.
-    pub(crate) fn save_picture(&self, window: WindowId, place: PathBuf, address: String) {
+    /// The user said where the picture `file` goes, in a dialog of `window`.
+    pub(crate) fn save_picture(&self, window: WindowId, place: PathBuf, file: Arc<[u8]>) {
         let place = CopyPlace::chosen_now(place);
-        let (store, desk) = {
-            let core = self.core.borrow();
-            (core.cloud.file_store(), core.workspace.drawings().cloned())
-        };
+        let store = self.core.borrow().cloud.file_store();
         let save = move || -> Settle<WorkspaceScope> {
-            let file = desk.and_then(|desk| desk.file(&address)).ok_or(Message::AnswerPictureNotLoaded);
-            let saved = file.and_then(|file| {
-                save_bytes_with(&file, &place, Some(store.as_ref())).map_err(|failure| match failure {
-                    SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
-                    _ => Message::AnswerPictureNotSaved,
-                })
+            let saved = save_bytes_with(&file, &place, Some(store.as_ref())).map_err(|failure| match failure {
+                SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
+                _ => Message::AnswerPictureNotSaved,
             });
             Box::new(move |_, _, _| saved.err().map(HostError::OperationRefused))
         };

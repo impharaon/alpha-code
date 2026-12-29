@@ -1,6 +1,6 @@
 //! What a task made stays on record until it is saved where it was ordered for.
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
@@ -11,8 +11,8 @@ use super::{Harness, account, epoch, job};
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
     Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec,
-    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunDelivery, RunFolderPort, RunOpenError, TrackedFile,
-    decide_file_delivery, deliver_answer, deliver_file,
+    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunDelivery, RunFolderPort, RunOpenError, RunReturn,
+    TrackedFile, decide_file_delivery, deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
@@ -40,15 +40,19 @@ fn asks<T>(ask: impl FnOnce(&CloudRequestPlanner<'_>) -> T) -> T {
 
 /// A ledger with the ordered task `job_1`, which ended as `phase` with `result`.
 fn ended(h: &Harness, phase: &str, result: &Value) -> CloudJobService {
+    ended_for(h, order(), phase, result)
+}
+
+fn ended_for(h: &Harness, order: TaskOrder, phase: &str, result: &Value) -> CloudJobService {
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
     let call = CloudToolCall {
-        order: Some(order()),
+        order: Some(order.clone()),
         ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
     };
     let sent = asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
     assert!(matches!(sent, DispatchOutcome::Accepted { .. }));
-    assert_eq!(service.activity(&account(1))[0].order, Some(order()));
+    assert_eq!(service.activity(&account(1))[0].order, Some(order));
     service.record_status(&status(phase, result), &h.ctx()).unwrap();
     service
 }
@@ -71,6 +75,38 @@ fn a_task_that_ended_is_due_until_its_files_are_saved_also_over_a_restart() {
     assert!(service.due(&account(1), h.clock.monotonic()).is_empty());
     assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Saved));
     assert!(!h.storage.text(CloudStateFile::PendingRuns).contains("job_1"));
+}
+
+/// A chat goes on with what it ordered once that is here, and nobody but the account that paid for it. A form has no
+/// chat, and one whose files are not here has nothing to go on with.
+#[test]
+fn a_task_of_a_chat_waits_for_it_once_its_files_are_here_also_over_a_restart() {
+    let h = Harness::new(1);
+    let service = ended(&h, "failed", &Value::Null);
+    let attempted = |service: &CloudJobService, attempt| {
+        let now = h.clock.monotonic();
+        service.attempted(&job("job_1"), epoch(1), attempt, now, h.account.as_ref(), h.storage.as_ref()).unwrap();
+    };
+    attempted(&service, Attempt::Saved);
+    assert_eq!(service.returns(&account(1)), [], "nobody waits for the task of a form");
+
+    let session = SessionId::new("ses_1").unwrap();
+    let service = ended_for(&h, TaskOrder { session: Some(session.clone()), ..order() }, "failed", &Value::Null);
+    attempted(&service, Attempt::Unanswered);
+    assert_eq!(service.returns(&account(1)), []);
+    attempted(&service, Attempt::Saved);
+
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let [back] = <[RunReturn; 1]>::try_from(service.returns(&account(1))).unwrap();
+    assert_eq!((&back.session, &back.folder, &back.job), (&session, &order().folder, &job("job_1")));
+    // It made nothing, and how it ended is what the chat goes on with.
+    assert_eq!(back.saved_in(), [".codepuppy", "runs", "job_1"]);
+    assert_eq!(back.files, ["status.json"]);
+    assert_eq!(service.returns(&account(2)), []);
+
+    service.returned(&job("job_1"), h.storage.as_ref());
+    assert_eq!(service.returns(&account(1)), []);
+    assert_eq!(CloudJobService::load(h.storage.as_ref()).unwrap().returns(&account(1)), []);
 }
 
 #[test]

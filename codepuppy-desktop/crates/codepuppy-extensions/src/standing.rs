@@ -2,7 +2,7 @@
 //!
 //! That it is *installed* is its row in the ledger ([`crate::key`]). That it is *on* is a switch of the user. Whether
 //! it is *allowed* follows from what the user agreed to and from what its code did to an engine ([`allowed`]). That it
-//! *works* only the engine says that runs now, and only of what is installed now ([`Seen::now`]): what another engine
+//! *works* only the engine says that runs now, and only of what is installed now ([`crate::heard`]): what another engine
 //! said, or this one of an earlier revision, says nothing of it. Until then nothing is known against it, and nothing
 //! is said for it either. The page, the title bar and the engine's own tools read the one [`PackageRuntimeState`]
 //! that comes of the four.

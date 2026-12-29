@@ -18,7 +18,7 @@ use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Number, Value, json};
 
-use crate::admission::canonical_json;
+use crate::admission::{LedgerEntryKind, canonical_json};
 use crate::conversion::frontmatter::frontmatter;
 use crate::conversion::local::{
     CommandSyntax, ConvertedLocal, LocalFile, ServerRefusal, convert_server_with_secrets, convert_with_secrets,
@@ -234,6 +234,17 @@ pub enum ForeignKind {
     McpServer,
     Agent,
     Command,
+}
+
+impl ForeignKind {
+    /// The kind of part it becomes.
+    pub const fn part(self) -> LedgerEntryKind {
+        match self {
+            Self::McpServer => LedgerEntryKind::Mcp,
+            Self::Agent => LedgerEntryKind::Agent,
+            Self::Command => LedgerEntryKind::Command,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1213,7 +1224,7 @@ fn classify_mcp_field(tool: ForeignTool, is_stdio: bool, has_headers: bool, key:
     }
 }
 
-fn classify_md_field(key: &str) -> Option<UnmappedFieldKind> {
+pub(crate) fn classify_md_field(key: &str) -> Option<UnmappedFieldKind> {
     const KNOWN: &str = "name title description model effort memory maxTurns background tools allowed-tools \
         disallowed-tools disallowedTools skills context user-invocable disable-model-invocation \
         allow_implicit_invocation arguments argument-hint agent paths";

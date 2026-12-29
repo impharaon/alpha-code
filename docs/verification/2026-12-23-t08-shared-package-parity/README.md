@@ -6,7 +6,7 @@ scope: native
 status: active
 summary: "用同一份包语料对照内核与 Rust 桌面的摘要、准入、拒绝和转换结果，另用其中一部分定义检查引擎 ext 的快照读取器，修复桌面放行畸形包与误拒有效包的差异，并给出同步、异步、字节、诊断、版本顺序与 Wasm 的结论。"
 owners: [owner]
-last_reviewed: 2026-12-23
+last_reviewed: 2026-12-28
 ---
 
 # T08：同一批插件包在内核、引擎与原生桌面的对照
@@ -16,7 +16,7 @@ last_reviewed: 2026-12-23
 ## 结论
 
 <!-- 结论开始：由 t08-evidence.json 的 consumers 生成，t08-consumers.ts 逐字核对 -->
-**对语料里的每一例，`@codepuppy/kernel` 与 Rust 桌面的 `codepuppy-extensions` 给出同一个摘要、同一个准入结果和同一组拒绝原因，9 处具名差异除外。** 这是这两者在语料范围内的等价。引擎 `ext` 的快照读取器只核对了其中 28 份定义，与前两者不等价。
+**对语料里的每一例，`@codepuppy/kernel` 与 Rust 桌面的 `codepuppy-extensions` 给出同一个摘要、同一个准入结果和同一组拒绝原因，8 处具名差异除外。** 这是这两者在语料范围内的等价。引擎 `ext` 的快照读取器只核对了其中 28 份定义，与前两者不等价。
 
 | 消费者 | 跑过什么 | 没跑什么 |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ gate slot -- cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --
 
 这些畸形包装上之后并不能用。把 6 份定义交给引擎真实的快照读取器，3 份被整包跳过，只在日志里留下 `package_invalid`，用户却会看到“已安装”。另外 3 份会被读入。
 
-桌面的规则在 [decoder.rs](../../../codepuppy-desktop/crates/codepuppy-extensions/src/decoder.rs)，逐条对应内核的 `decodePluginPackageV2`。为检查移植有没有漏项，另做了一次性对照：对 6 份基础定义和 22 份有效定义的每个位置做删除、替换和追加，得到 69,408 份变体，内核拒绝其中 60,934 份。两边只有 180 份不同，全部是非 ASCII 文件名排序无法判断、因而没有报摘要不符的情形，桌面在安装时以 `PathCollationUnsupported` 拒绝。
+桌面的规则在 [decoder.rs](../../../codepuppy-desktop/crates/codepuppy-extensions/src/decoder.rs)，逐条对应内核的 `decodePluginPackageV2`。为检查移植有没有漏项，另做了一次性对照：对 6 份基础定义和 22 份有效定义的每个位置做删除、替换和追加，得到 69,408 份变体，内核拒绝其中 60,934 份。两边只有 180 份不同，全部是文件名里有 ASCII 以外的字符、桌面分不出先后，因而没有报摘要不符的情形。当时桌面在安装时以 `PathCollationUnsupported` 拒绝，2026-12-28 起照常安装。
 
 登录回调地址另做了一次性对照：146,531 个生成的地址里，只含 ASCII 的没有一个不同。含国际化域名时没有唯一的标准答案：Bun 1.4.4 与 Node 22.22.3 之间就有 4,705 个不同。例如 `xn--abc-`，Bun 与现行规范拒绝，Node 接受，桌面随规范拒绝。桌面有 393 个地址比两者都宽，原因见下表最后一行；有 2 个比两者都严（切罗基文大写字母），当场修正，修正后由语料核对，没有重跑整个对照。
 
@@ -93,7 +93,7 @@ gate slot -- cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --
 | --- | --- | --- | --- |
 | 分平台可执行文件 | 接受 | 拒绝 `platformTrees` | 桌面准入还没有对应的模型 |
 | 链接到本机目录的包 | 接受 | 拒绝 `materialization` | 没有可核对的内容树 |
-| 非 ASCII 文件名的排序与码位顺序不同，如韩文与汉字并列 | 接受 | `PathCollationUnsupported` | 排序需要完整的 Unicode 排序表，桌面不猜 |
+| 文件的先后由 ASCII 以外的字符决定，如韩文与汉字并列，而声明的内容摘要不对 | 拒绝 | 接受，只用自己算出的摘要 | 排序需要完整的 Unicode 排序表。每个文件仍按各自的摘要核对，不因文件名拒绝一个包 |
 | 只差大小写的两个路径 | 接受 | `CaseCollision` | 在不区分大小写的磁盘上会互相覆盖 |
 | 路径里有控制字符 | 接受 | `InvalidArchivePath` | Windows 存不下 |
 | 宿主代码包里的链接 | 接受 | `SymlinkInHostCodePackage` | 沿用桌面原有规则 |

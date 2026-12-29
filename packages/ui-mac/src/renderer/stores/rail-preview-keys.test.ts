@@ -73,6 +73,10 @@ describe("focus handoff around a forwarded shortcut", () => {
   let release: (() => void) | undefined
   afterEach(() => release?.())
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+  /** 等到成立为止,最多一秒。机器忙时固定的几十毫秒会比还焦点的两拍先到(2026-12-29 的 PR 门这样红过)。 */
+  const until = async (done: () => boolean) => {
+    for (let turn = 0; turn < 100 && !done(); turn++) await wait(10)
+  }
 
   function setup() {
     const { state } = shell()
@@ -111,7 +115,7 @@ describe("focus handoff around a forwarded shortcut", () => {
     await wait(30)
     expect(calls).toEqual([["rp_1", "host"]])
     exit()
-    await wait(30)
+    await until(() => calls.length > 1)
     expect(calls).toEqual([["rp_1", "host"], ["rp_1", "preview"]])
   })
 

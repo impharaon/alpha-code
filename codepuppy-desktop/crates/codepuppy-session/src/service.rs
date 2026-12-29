@@ -37,6 +37,7 @@ use crate::composer::{
 use crate::dock::{CancelQueuedRequest, SendNow};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
+use crate::left_by_another::AccountSeen;
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, joined, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
@@ -47,7 +48,7 @@ use crate::timeline::{
 };
 use crate::tool_display::{ToolDisplaySnapshotV1, ToolProvenance, TrustedBindingSet};
 use crate::unsent::beside::Lifted;
-use crate::unsent::{Aside, ShownChats, TypedTexts, Written};
+use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, CommandSent, DomainError, Draft,
     DraftKey, HandOver, LastAgent, LastModel, LastPress, MovingChat, MovingPhase, Ports, Press, PromptReconcilePort,
@@ -403,7 +404,7 @@ pub struct SessionService {
     /// The chats an engine let go of a request to sum up in, as another account had made it.
     pub(crate) dropped_summaries: Vec<SessionId>,
     /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
-    pub(crate) is_account_known: bool,
+    pub(crate) account_seen: AccountSeen,
     pub(crate) attended: Attended,
 }
 
@@ -612,6 +613,7 @@ impl SessionService {
                 self.snapshot.sync_outgoing_to_unsent();
             }
             Command::AccountIs(account) => self.account_is(account),
+            Command::AccountUnread => self.account_unread(),
             Command::AccountChanged(account) => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
@@ -932,6 +934,8 @@ impl SessionService {
                 is_unclear: prepared.is_unclear,
                 model_decided: submission.model.is_some(),
                 from_restart: false,
+                is_of_unread: false,
+                held_since: None,
                 saved_for: Some(engine_gen),
                 disk_dirty: true,
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
@@ -939,6 +943,7 @@ impl SessionService {
                 retry_at_ms: None,
                 chat_was: ChatWas::AtRest,
                 is_replaced: false,
+                is_to_edit: false,
                 has_begun: false,
                 beside: BTreeSet::new(),
             };
@@ -1715,18 +1720,8 @@ impl SessionService {
             self.take(id, key);
             return self.release_attachments(key);
         }
-        let Written { draft, comments, back, .. } = before.and_then(|id| self.joins(id)).unwrap_or_default();
-        if !comments.is_empty() {
-            self.snapshot.change_comments(key, |now| {
-                let is_there = |old: &&crate::ReviewComment| now.iter().any(|comment| comment.id == old.id);
-                let back: Vec<_> = comments.iter().filter(|old| !is_there(old)).cloned().collect();
-                now.splice(..0, back);
-            });
-        }
-        self.back.entry(key.clone()).or_default().splice(..0, back.into_iter().map(Repeated::from));
-        self.back.retain(|_, back| !back.is_empty());
-        let Draft { text, attachments, mentions, revisions, .. } = draft;
-        self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions, revisions));
+        let written = before.and_then(|id| self.joins(id)).unwrap_or_default();
+        self.goes_before(written, key);
     }
 
     /// The user took an edit back and nobody heard what became of it: the chat `session` says it. One that is at its end
@@ -1747,7 +1742,7 @@ impl SessionService {
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, mut since: SessionService) {
         since.put_comments_down();
-        if since.is_account_known && since.snapshot.unsent.account != self.snapshot.unsent.account {
+        if since.account_seen == AccountSeen::Known && since.snapshot.unsent.account != self.snapshot.unsent.account {
             self.account_changed(since.snapshot.unsent.account.clone());
         }
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
@@ -1761,26 +1756,7 @@ impl SessionService {
         self.snapshot.turns.extend(since.turns);
         self.snapshot.goes_on.extend(since.goes_on);
         for (key, draft) in since.drafts {
-            self.edit_draft(key, |had| {
-                let before = had.text.trim();
-                if !draft.text.trim().is_empty() {
-                    had.text = if before.is_empty() { draft.text } else { format!("{before}\n\n{}", draft.text) };
-                }
-                for file in draft.attachments {
-                    if !had.attachments.iter().any(|kept| kept.url == file.url) {
-                        had.attachments.push(file);
-                    }
-                }
-                had.revisions.extend(draft.revisions);
-                had.prune_revisions();
-                draft.mentions.into_iter().for_each(|mention| had.mention(mention));
-                if draft.agent.is_some() {
-                    (had.agent, had.agent_of) = (draft.agent, draft.agent_of);
-                }
-                if draft.model.is_some() {
-                    (had.model, had.variant) = (draft.model, draft.variant);
-                }
-            });
+            self.edit_draft(key, |had| had.goes_on_with(draft));
         }
         self.comments_join(since.comments);
         since.writing.into_values().for_each(|writing| self.leave_writing(writing));
@@ -1798,7 +1774,7 @@ impl SessionService {
         self.keep_drafts();
     }
 
-    fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {
+    pub(crate) fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {
         let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
         let before = draft.text.clone();
         edit(&mut draft);

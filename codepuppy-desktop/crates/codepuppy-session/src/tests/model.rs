@@ -359,6 +359,61 @@ fn a_message_that_came_back_takes_its_model_with_it_and_leaves_none_behind() {
     assert_eq!(next_model(&sessions, &chat).as_deref(), Some(PRO), "it was the last one");
 }
 
+/// Two windows show the chat, and each may be on a model of its own: the first on that of a message that came back into
+/// it or is on its way, the second on the one it sent with since. That the turn goes on is pressed in the first, also
+/// after a part of it failed, and goes out on what is seen there, which is who pays. It chooses nothing for what is
+/// written next in either: once the first message is with the engine too, they are on what they would be on without it.
+#[test]
+fn a_turn_goes_on_with_the_model_that_is_seen_where_it_is_pressed() {
+    let unknown = PromptReceipt {
+        probed: Some(ReconcileOutcome::StillUnknown),
+        ..PromptReceipt::from(ambiguous(AmbiguousCause::Timeout))
+    };
+    let receipts = [
+        ("it was refused", Some(definite(DefiniteSendError::Conflict).into())),
+        ("nobody knows of it", Some(unknown)),
+        ("it is on its way", None),
+    ];
+    for (what, receipt) in receipts {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let (chat, elsewhere) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+        let first = prepare(&mut sessions, &chat, "one", FLASH, variant("high"), &ids);
+        let first = begin(&mut sessions, first);
+        let is_on_its_way = receipt.is_none();
+        if let Some(receipt) = receipt {
+            sessions.settle_prompt_submission(&first.message_id, receipt).unwrap();
+        }
+        let second = prepare(&mut sessions, &elsewhere, "two", PRO, None, &ids);
+        let second = begin(&mut sessions, second);
+        sessions.settle_prompt_submission(&second.message_id, admitted()).unwrap();
+        let seen = |sessions: &SessionService| {
+            [&chat, &elsewhere].map(|key| {
+                let next = sessions.snapshot().next_model(key);
+                next.map(|(model, variant)| (model.clone(), variant.cloned()))
+            })
+        };
+        let had = seen(&sessions);
+        assert_eq!(had, [Some((reference(FLASH), variant("high"))), Some((reference(PRO), None))], "{what}");
+        let mut without = sessions.clone();
+
+        sessions.lift_to_go_on(&chat, "go on", None);
+        // The host asks for the model as for any other message.
+        let [on, _] = seen(&sessions);
+        let (model, of_it) = on.unwrap();
+        let on = Command::SetDraftModel { key: chat.clone(), model: Some(model), variant: of_it };
+        sessions.apply(on).unwrap();
+        let goes_on = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        sessions.lower();
+        let sent = begin(&mut sessions, goes_on);
+        assert_eq!((sent.model, sent.variant), (Some(reference(FLASH)), variant("high")), "{what}");
+        sessions.settle_prompt_submission(&sent.message_id, admitted()).unwrap();
+        for sessions in [&mut sessions, &mut without].into_iter().filter(|_| is_on_its_way) {
+            sessions.settle_prompt_submission(&first.message_id, admitted()).unwrap();
+        }
+        assert_eq!(seen(&sessions), seen(&without), "{what}: for what is written next it says nothing");
+    }
+}
+
 /// The clock was turned back between two runs. A chat goes on with the model of the message that was sent last, whatever
 /// the ids say: with that model goes who pays.
 #[test]

@@ -20,7 +20,8 @@
 //!
 //! From then on [`AutomationService::follow`] looks the unfinished runs up until each has ended.
 //! A run whose turn completed while a cloud job it started has not ended is not done: that the
-//! cloud accepted a job is no result. A turn that is at work for longer than its task lets one run is
+//! cloud accepted a job is no result. Nor is it done before its chat went on with what the job made, which
+//! is the same turn. A turn that is at work for longer than its task lets one run is
 //! stopped there.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,6 +248,17 @@ impl ScheduleCadence {
     pub const fn look_schedules_now(&mut self) {
         self.looked_schedules = None;
     }
+}
+
+/// Who goes on with what a cloud job made, in the chat that started it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobWaiter {
+    /// The user reads that chat, or will.
+    Chat,
+    /// A run that is not over. Nobody attends its chat.
+    Run,
+    /// Nobody: the run is over, and its chat with it.
+    Nobody,
 }
 
 /// Remembers the last unattended session list published to a running engine instance `K` so identical
@@ -569,6 +581,9 @@ pub struct RunRecord {
     /// The cloud jobs it started, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cloud_jobs: Vec<LinkedCloudJob>,
+    /// The ended ones of them nobody waits for any more: its chat went on with what they made, or never will.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub taken_in: BTreeSet<CloudJobId>,
     /// The first line of what it answered, once it succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -661,6 +676,11 @@ impl RunRecord {
         self.cloud_jobs
             .iter()
             .any(|linked| !linked.state.is_terminal() && (!is_own_account || !abandoned.contains(&linked.job)))
+    }
+
+    /// Whether a cloud job of it ended and its chat is still to go on with what that made. Its turn goes on then.
+    pub(crate) fn waits_for_return(&self) -> bool {
+        self.cloud_jobs.iter().any(|linked| linked.state.is_terminal() && !self.taken_in.contains(&linked.job))
     }
 
     /// The phase of a run whose turn is over and whose cloud jobs are not.
@@ -935,8 +955,8 @@ impl AutomationService {
 
     /// Splits awaited linked cloud jobs against `tracked` (`None` while cloud runs are not loaded yet,
     /// or `Some` pairs of `(job, owner_account)`):
-    /// - `abandoned`: jobs absent for ALL accounts (safe to stop waiting for);
-    /// - `follow_now`: jobs tracked under `signed_in` (or all awaited jobs while `tracked` is `None`).
+    /// - `abandoned`: jobs absent for ALL accounts (safe to stop waiting for, also for what they made);
+    /// - `follow_now`: jobs tracked under `signed_in` that have not ended (or all of those while `tracked` is `None`).
     pub fn partition_awaited_cloud_jobs(
         &self,
         tracked: Option<&[(CloudJobId, AccountId)]>,
@@ -944,10 +964,13 @@ impl AutomationService {
     ) -> (BTreeSet<CloudJobId>, Vec<CloudJobId>) {
         let mut abandoned = BTreeSet::new();
         let mut follow_now = Vec::new();
-        for job in self.awaited_cloud_jobs() {
+        let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
+        let linked =
+            unfinished.flat_map(|run| run.cloud_jobs.iter().filter(|linked| !run.taken_in.contains(&linked.job)));
+        for LinkedCloudJob { job, state, .. } in linked {
             if tracked.is_some_and(|known| !known.iter().any(|(k, _)| k == job)) {
                 abandoned.insert(job.clone());
-            } else if Self::is_cloud_job_followed(tracked, job, signed_in) {
+            } else if !state.is_terminal() && Self::is_cloud_job_followed(tracked, job, signed_in) {
                 follow_now.push(job.clone());
             }
         }
@@ -1328,7 +1351,8 @@ impl AutomationService {
             if self.rests(run, account, account_known) {
                 return false;
             }
-            let is_at_work = !run.waits_for_cloud(&BTreeSet::new(), true) || self.at_work.contains_key(&run.run_id);
+            let only_waits = run.waits_for_cloud(&BTreeSet::new(), true) || run.waits_for_return();
+            let is_at_work = !only_waits || self.at_work.contains_key(&run.run_id);
             let limit_ms = self.options(&run.automation).limit().as_millis();
             let wall_ms = u128::try_from(now.epoch_millis().saturating_sub(run.started_at.epoch_millis())).unwrap_or(0);
             let mono_ms = self
@@ -1354,19 +1378,20 @@ impl AutomationService {
         })
     }
 
-    /// The cloud jobs unfinished runs wait for.
-    pub fn awaited_cloud_jobs(&self) -> impl Iterator<Item = &CloudJobId> {
-        let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
-        unfinished
-            .flat_map(|run| &run.cloud_jobs)
-            .filter(|linked| !linked.state.is_terminal())
-            .map(|linked| &linked.job)
-    }
-
     /// The cloud jobs of runs nobody wants any more, as far as they are not known to have ended.
     pub fn unwanted_cloud_jobs(&self) -> impl Iterator<Item = &CloudJobId> {
         let unwanted = self.document.runs.iter().filter(|run| !run.cloud_jobs.is_empty() && self.is_unwanted(run));
         unwanted.flat_map(|run| &run.cloud_jobs).filter(|linked| !linked.state.is_terminal()).map(|linked| &linked.job)
+    }
+
+    /// Who goes on with what `job` made.
+    pub fn waiter_of(&self, job: &CloudJobId) -> JobWaiter {
+        let of = self.document.runs.iter().find(|run| run.cloud_jobs.iter().any(|linked| linked.job == *job));
+        match of {
+            None => JobWaiter::Chat,
+            Some(run) if run.phase.is_terminal() || self.is_unwanted(run) => JobWaiter::Nobody,
+            Some(_) => JobWaiter::Run,
+        }
     }
 
     /// What a tick at `clock` has to do (signed-out / account-less view). Changes nothing.
@@ -1796,6 +1821,7 @@ impl AutomationService {
                 started_at: at,
                 updated_at: at,
                 cloud_jobs: Vec::new(),
+                taken_in: BTreeSet::new(),
                 summary: None,
                 is_answer_unread: false,
                 was_sign_in_unreadable: false,
@@ -1885,6 +1911,7 @@ impl AutomationService {
             started_at: now,
             updated_at: now,
             cloud_jobs: Vec::new(),
+            taken_in: BTreeSet::new(),
             summary: None,
             is_answer_unread: false,
             was_sign_in_unreadable: false,
@@ -2080,7 +2107,7 @@ impl AutomationService {
     }
 
     /// Records the end of a run's turn. A completed turn does not end the run while a cloud job it
-    /// started has not ended.
+    /// started has not ended, or its chat is still to go on with one that has.
     pub fn settle(
         &mut self,
         run_id: &AutomationRunId,
@@ -2091,8 +2118,9 @@ impl AutomationService {
         if run.phase.is_terminal() {
             return Err(DomainError::InvalidState);
         }
-        let waits = matches!(outcome, TurnOutcome::Completed { .. }) || self.is_unwanted(run);
-        let waits = waits && run.waits_for_cloud(&BTreeSet::new(), true);
+        let (is_unwanted, is_done) = (self.is_unwanted(run), matches!(outcome, TurnOutcome::Completed { .. }));
+        let waits = (is_done || is_unwanted) && run.waits_for_cloud(&BTreeSet::new(), true)
+            || is_done && !is_unwanted && run.waits_for_return();
         let phase = if waits { run.waiting_for_cloud(None) } else { RunPhase::settled(outcome) };
         if phase.is_sent() {
             self.seen_since.entry(run_id.clone()).or_insert_with(|| ctx.clock.monotonic());
@@ -2155,6 +2183,12 @@ impl AutomationService {
         self.note_seen_sent(ctx.clock.monotonic());
         if self.release_other_clock_runs(ctx.clock.now_utc()) {
             self.unsaved = true;
+        }
+        for run in self.document.runs.iter_mut().filter(|run| !run.phase.is_terminal()) {
+            let ended = run.cloud_jobs.iter().filter(|linked| linked.state.is_terminal()).map(|linked| &linked.job);
+            for job in ended.filter(|job| abandoned.contains(*job)) {
+                self.unsaved |= run.taken_in.insert(job.clone());
+            }
         }
         // A state that still cannot be written stays marked as unsaved.
         self.flush(ctx).ok();
@@ -2539,7 +2573,7 @@ impl AutomationService {
             }
             (StagedProbe::Running { turn }, _) => RunPhase::Running { session_id, turn_id: Some(turn) },
             (StagedProbe::Finished { turn, outcome: TurnOutcome::Completed { .. } }, _)
-                if run.waits_for_cloud(abandoned, is_own_account) =>
+                if run.waits_for_cloud(abandoned, is_own_account) || !is_unwanted && run.waits_for_return() =>
             {
                 run.waiting_for_cloud(Some(turn))
             }

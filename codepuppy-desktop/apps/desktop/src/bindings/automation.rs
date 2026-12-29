@@ -29,6 +29,10 @@ use crate::application::automation::page::{Change, NewTask, Page, Press, Saving,
 use crate::application::automation_host::{AutomationError, AutomationView};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 
+mod run;
+
+pub use run::copied;
+
 /// Translates a cloud schedule domain error into the user-facing `HostError` shown on the automations page.
 pub(crate) fn cloud_schedule_refusal(error: CloudError) -> HostError {
     let words = match &error {
@@ -532,6 +536,7 @@ impl Shown<'_> {
                 prompt: typed(page.and_then(|page| page.prompt.as_ref()), &task.prompt),
             },
             settings: settings.view(rows, self.account.is_some(), self.locale),
+            run: self.run_sheet(id, &task.name).map(Box::new),
         })
     }
 
@@ -654,7 +659,7 @@ impl Shown<'_> {
                     },
                     cloud_jobs: run.cloud_jobs.iter().rev().map(|job| self.cloud_job(job)).collect(),
                     is_running,
-                    has_result: matches!(run.phase, RunPhase::Succeeded { .. }),
+                    has_result: true,
                     has_chat: run.chat().is_some(),
                     fetches: None,
                 }
@@ -757,7 +762,7 @@ impl Shown<'_> {
 }
 
 /// `02:14`, or `1:02:14` from an hour on.
-fn clock_text(millis: i64) -> String {
+pub(super) fn clock_text(millis: i64) -> String {
     let seconds = (millis.max(0) + 500) / 1000;
     let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
     if hours > 0 { format!("{hours}:{minutes:02}:{rest:02}") } else { format!("{minutes:02}:{rest:02}") }
@@ -861,7 +866,7 @@ const fn unsandboxed_note(locale: Locale) -> &'static str {
 }
 
 /// `今天 09:00`, `昨天 09:00` or `12-20 09:00`: when `at` was on the clock on the wall.
-fn past_label(at: UtcTimestamp, now: UtcTimestamp, zone: &LocalZone, locale: Locale) -> String {
+pub(super) fn past_label(at: UtcTimestamp, now: UtcTimestamp, zone: &LocalZone, locale: Locale) -> String {
     let (then, today) = (zone.local(at), zone.local(now));
     let LocalTime { month, day, hour, minute, .. } = then;
     match (today.day_number() - then.day_number(), locale) {

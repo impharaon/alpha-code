@@ -81,7 +81,7 @@ use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
     DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
 };
-use crate::composition::uploads::UploadShelf;
+use crate::composition::uploads::{UnderWay, UploadShelf};
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
     WalletPagePort,
@@ -129,6 +129,7 @@ use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 pub(crate) mod account;
+mod activity;
 pub mod approval_desk;
 pub(crate) mod approvals;
 pub(crate) mod automation;

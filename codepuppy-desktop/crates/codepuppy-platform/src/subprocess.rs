@@ -20,8 +20,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const REST: Duration = Duration::from_millis(200);
 /// How long a killed tool is given to be reaped before it is left behind.
 const KILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
-/// Bytes of stderr kept; stderr is never surfaced, only its presence.
+/// Bytes read of what a program complains of when that is told ([`printed_or_complained`]).
 const STDERR_CAP: usize = 64 * 1024;
+
+/// Hears what a tool writes to its stderr, part by part. Nothing of that is kept or surfaced.
+pub(crate) type Complaints = Box<dyn FnMut(&[u8]) + Send>;
 
 /// A finished run.
 #[derive(Debug)]
@@ -58,8 +61,17 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
     run_while(tool, &mut || true)
 }
 
+/// [`run`], and what the tool complains of is told to `hears` as it comes.
+pub(crate) fn run_hearing(tool: ToolRun<'_>, hears: Complaints) -> Result<RunOutput, RunError> {
+    run_with(tool, &mut || true, hears)
+}
+
 /// [`run`] for as long as `goes_on`, which is asked again and again while the tool works.
 pub(crate) fn run_while(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool) -> Result<RunOutput, RunError> {
+    run_with(tool, goes_on, Box::new(|_| ()))
+}
+
+fn run_with(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool, hears: Complaints) -> Result<RunOutput, RunError> {
     let mut child = Command::new(tool.program)
         .args(&tool.args)
         .stdin(Stdio::piped())
@@ -68,7 +80,7 @@ pub(crate) fn run_while(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool) ->
         .spawn()
         .map_err(|error| RunError::Spawn(error.kind()))?;
     let stdout = child.stdout.take().map(|pipe| drain(pipe, tool.stdout_cap));
-    let stderr = child.stderr.take().map(drain_stderr);
+    let stderr = child.stderr.take().map(|pipe| drain_stderr(pipe, hears));
     // Written on its own thread so a tool that stops reading cannot hold the caller past the
     // deadline; a tool that exits without reading closes the pipe and the exit status decides.
     let writer = child.stdin.take().map(|mut pipe| {
@@ -107,15 +119,32 @@ pub(crate) fn printed_by(
     is_waited_for: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, Silent> {
     let mut child = ManagedChild::spawn(spec).map_err(|_| Silent::Failed)?;
+    // What it complains about is read so that it never waits for that, and kept nowhere.
+    drop(child.take_stderr().map(|pipe| follow(pipe, usize::MAX)));
+    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or(Silent::Failed)?;
+    if ended_well(&mut child, limit, is_waited_for)? { Ok(heard(&printed)) } else { Err(Silent::Failed) }
+}
+
+/// [`printed_by`] for a program whose failure is told: with what it complained about, which is nothing when it never
+/// came to say why.
+pub(crate) fn printed_or_complained(spec: &ProcessSpec, limit: Duration, cap: usize) -> Result<Vec<u8>, Vec<u8>> {
+    let mut child = ManagedChild::spawn(spec).map_err(|error| error.to_string().into_bytes())?;
+    let complaints = child.take_stderr().map(|pipe| follow(pipe, STDERR_CAP)).ok_or_else(Vec::new)?;
+    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or_else(Vec::new)?;
+    match ended_well(&mut child, limit, &|| true) {
+        Ok(true) => Ok(heard(&printed)),
+        Ok(false) | Err(Silent::Failed) => Err(heard(&complaints)),
+        Err(Silent::TooLate) => Err(Vec::new()),
+    }
+}
+
+/// Waits for the end of `child`, which gets nothing to read, and says whether that went well.
+fn ended_well(child: &mut ManagedChild, limit: Duration, is_waited_for: &dyn Fn() -> bool) -> Result<bool, Silent> {
     let deadline = Instant::now() + limit;
     drop(child.take_stdin());
-    // What it complains about is read so that it never waits for that, and kept nowhere.
-    let complaints = child.take_stderr().map(|pipe| follow(pipe, usize::MAX));
-    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or(Silent::Failed)?;
-    drop(complaints);
-    let status = loop {
+    loop {
         match child.try_status() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => return Ok(status.success()),
             Ok(None) if is_waited_for() && Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
             Ok(None) => {
                 child.stop(Duration::ZERO);
@@ -123,12 +152,16 @@ pub(crate) fn printed_by(
             }
             Err(_) => return Err(Silent::Failed),
         }
-    };
+    }
+}
+
+/// All that came through a pipe of a program that ended.
+fn heard(told: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
     let mut said = Vec::new();
-    while let Ok(part) = printed.recv_timeout(REST) {
+    while let Ok(part) = told.recv_timeout(REST) {
         said.extend(part);
     }
-    if status.success() { Ok(said) } else { Err(Silent::Failed) }
+    said
 }
 
 /// Reads `pipe` on a thread of its own up to its end, or until it told more than `cap` bytes.
@@ -197,17 +230,11 @@ fn drain(mut pipe: ChildStdout, cap: usize) -> JoinHandle<(Vec<u8>, bool)> {
     })
 }
 
-fn drain_stderr(mut pipe: ChildStderr) -> JoinHandle<()> {
+fn drain_stderr(mut pipe: ChildStderr, mut hears: Complaints) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut sink = Vec::new();
         let mut chunk = [0u8; 4 * 1024];
-        while let Ok(read) = pipe.read(&mut chunk) {
-            if read == 0 {
-                break;
-            }
-            if sink.len() < STDERR_CAP {
-                sink.extend_from_slice(&chunk[..read.min(STDERR_CAP - sink.len())]);
-            }
+        while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+            hears(&chunk[..read]);
         }
     })
 }

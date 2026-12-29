@@ -9,11 +9,11 @@ use codepuppy_ui::components::{
     AttachmentState, Button, CallLook, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
     CommentCard, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel,
     ComposerSurface, ComposerTray, DockLine, ExtensionCard, Glyph, Item, LogoSize, Mark, Markdown, MenuItem, ModeDot,
-    NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide,
-    PictureDialog, PicturePlace, PictureRoute, ProducedFile, QuestionBubble, QuestionCall, QuestionCard, QuestionPart,
-    QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack, Status, StatusMark, StepDetail,
-    StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
-    offer_row_key,
+    NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, Picture,
+    PictureCard, PictureDialog, PicturePlace, PictureRoute, PictureSign, PictureTray, ProducedFile, QuestionBubble,
+    QuestionCall, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState,
+    Stack, Status, StatusMark, StepDetail, StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice,
+    TurnStep, TurnStepState, TurnSteps, offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, Tone, nodes};
 
@@ -343,6 +343,36 @@ pub fn first(chosen: usize) -> Node {
     ChatPage::first("gallery/chat", say("我们要处理什么？")).composer(nodes![composer("", chosen, true, "")]).into()
 }
 
+/// Pictures the assistant had made: one that is here, one that is made and one that did not get here.
+fn made_pictures() -> Vec<Node> {
+    let words =
+        "一只在雨里奔跑的橘猫，背后是傍晚的霓虹灯街道，地面积水映出招牌的颜色，画面偏暖，留出右侧三分之一给标题文字";
+    let rgba: Vec<u8> = (0..64).flat_map(|y| (0..96).flat_map(move |x| [40 + x, 90, 40 + y * 2, 255])).collect();
+    let picture = Picture { width: 96, height: 64, rgba: rgba.into() };
+    let place = PictureTray::Shown { picture, name: say("查看图片").into(), press: GO.into() };
+    let press = |key: &'static str, words: &str| Button::new(key, say(words)).sm().press(GO);
+    let card = |key: &'static str| PictureCard::new(key, say("生成图片"), words);
+    let facts = vec![(say("文件").into(), say("assets/cat.png").into())];
+    nodes![
+        card("gallery/picture")
+            .place(place)
+            .measures(Some(say("1024 × 1024")))
+            .details(facts.clone())
+            .actions(nodes![press("gallery/picture-view", "查看大图"), press("gallery/picture-save", "另存为…"),]),
+        card("gallery/picture-made")
+            .state(PictureSign::Live, say("正在生成"))
+            .since(*BEGAN)
+            .place(PictureTray::Empty(None))
+            .hint(say("可以先继续聊，图片好了会显示在这里")),
+        card("gallery/picture-kept")
+            .state(PictureSign::Failed, say("图片没有保存到本机"))
+            .place(PictureTray::Empty(Some(say("图片还在云端").into())))
+            .notice(Tone::Danger, say("网络中断，图片没有下载完"), say("重新获取不会再次扣费。"))
+            .actions(nodes![press("gallery/picture-again", "重新获取")])
+            .details(facts),
+    ]
+}
+
 /// Turns that are over: one with everything, one that was stopped, one that failed, one without an answer.
 pub fn over(chosen: usize) -> Node {
     let sent = |at: usize, mark: Option<Tone>, words: &str| {
@@ -377,6 +407,8 @@ pub fn over(chosen: usize) -> Node {
             .took(say("1 分 12 秒"))
             .steps(steps(false)),
         Markdown::new("gallery/answered", answer),
+        ProducedFile::new("gallery/handed", "状态胶囊.png").handed("PNG", Some(striped(320, 200))).press(GO),
+        ProducedFile::new("gallery/handed-file", "验收记录.pdf").handed("PDF", None).press(GO),
         ProducedFile::new("gallery/produced", "计划表对比.pdf").size("48 KB").press(GO),
         ProducedFile::new("gallery/produced-gone", "旧计划.md").lines((0, 12)),
         extension("gallery/installed", "GitHub", "需要登录", Status::Warning)
@@ -433,6 +465,7 @@ pub fn over(chosen: usize) -> Node {
                     .way("gallery/empty-go", say("修改后再试"), GO),
             ]
         ),
+        turn("gallery/turn-3", made_pictures()),
     ];
     page(turns, composer("", chosen, false, "")).into()
 }

@@ -15,7 +15,7 @@ use super::video::{SourceRange, VideoAnswer, VideoSource, VideoTranscript};
 use crate::DomainError;
 use crate::activity::JobPhase;
 use crate::jobs::{
-    CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument, PendingState,
+    CloudContext, CloudFailure, CloudJobService, DispatchOutcome, Ledger, PendingRun, PendingRunsDocument, PendingState,
 };
 use crate::tools::{CloudRequestPlanner, CloudToolCall};
 
@@ -100,8 +100,8 @@ impl Question {
 /// How far a video question is for the call that asked it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoState {
-    /// It is on its way to the cloud, sent by another call that asks the same.
-    Sending,
+    /// It is on its way to the cloud with the footage `clip`, sent by this call or by another one that asks the same.
+    Sending { clip: Sha256Digest },
     /// The answer to sending it was lost. It is only looked up, never sent again.
     Unconfirmed,
     /// The cloud never received it. Starting it again sends it as it was.
@@ -182,6 +182,13 @@ pub enum VideoAction {
     },
     Query(RequestId),
     Cancel(RequestId),
+}
+
+impl VideoAction {
+    /// Whether it takes footage to the cloud, which takes a while.
+    pub const fn sends(&self) -> bool {
+        matches!(self, Self::Start { .. })
+    }
 }
 
 /// Why a call gets no answer to its video question.
@@ -290,6 +297,25 @@ pub(crate) fn failure_code(phase: JobPhase, result: Option<&[u8]>) -> String {
     failure.map_or_else(|| FAILED.to_owned(), |failure| failure.failure_code)
 }
 
+impl Ledger {
+    /// The question `run` leaves the record without an answer. Whoever waits for it may have been told that it goes, and
+    /// hears `why` by its id from the moment it is not found any more; without one, what was said before counts.
+    pub(crate) fn came_to_nothing(&mut self, run: &PendingRun, why: Option<VideoFailure>) {
+        if run.video.is_none() {
+            return;
+        }
+        for caller in run.asked_by.iter().filter(|ask| !ask.gave_up).filter_map(|ask| ask.caller) {
+            let heard = self.unheard.entry((run.request_id.clone(), caller));
+            let code = why.as_ref().unwrap_or(&VideoFailure::Unavailable).code().to_owned();
+            if why.is_some() {
+                heard.insert_entry(code);
+            } else {
+                heard.or_insert(code);
+            }
+        }
+    }
+}
+
 impl CloudJobService {
     /// Asks the question `call` about `clip` for `caller`, the way [`Self::ask_video`] does. A question
     /// that was asked before is joined, wherever it is by now. `caller` gets a request id only once it
@@ -310,7 +336,12 @@ impl CloudJobService {
             // This very call paid for it, and does not pay a second time.
             return self.video_standing(caller, &lost.request_id, ctx);
         }
-        match self.ask(Some(caller), call, clip, planner, ctx) {
+        let asked = self.ask(Some(caller), call, clip, planner, ctx);
+        if let Some(request_id) = self.is_left_by(&question, caller) {
+            // While its footage went. The job it has by now is nobody's, unless another call waits for it.
+            return self.cancel_video(caller, &request_id, planner, ctx);
+        }
+        match asked {
             Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
                 return Err(DomainError::Refused(failure));
             }
@@ -333,6 +364,35 @@ impl CloudJobService {
         }
         let request_id = self.join(&question, Some(caller), ctx)?.ok_or(DomainError::UnknownRequest)?;
         self.video_standing(caller, &request_id, ctx)
+    }
+
+    /// The question of `caller` that is on its way to the cloud now. Its footage takes a while, and whoever asked can be
+    /// told meanwhile that it goes: [`Self::follow_video`] says how it went on, also when nothing is left of it.
+    pub fn video_on_its_way(&self, caller: Sha256Digest) -> Option<VideoStanding> {
+        let ledger = self.ledger();
+        let waits = |run: &&PendingRun| run.asked_by.iter().any(|ask| ask.caller == Some(caller) && !ask.gave_up);
+        let run = ledger.document.runs.iter().filter(waits).find(|run| ledger.busy.contains(&run.request_id))?;
+        Some(VideoStanding {
+            request_id: run.request_id.clone(),
+            state: VideoState::Sending { clip: run.video?.digest },
+        })
+    }
+
+    /// The request of `question` that `caller` waited for and does no more.
+    fn is_left_by(&self, question: &Question, caller: Sha256Digest) -> Option<RequestId> {
+        let ledger = self.ledger();
+        let run = ledger.document.runs.iter().find(|run| question.is_run(run))?;
+        let has_left = run.asked_by.iter().any(|ask| ask.caller == Some(caller) && ask.gave_up);
+        has_left.then(|| run.request_id.clone())
+    }
+
+    /// The cloud, or the way to it, said no to the request `request_id`, which is on record for now: `why`, or nobody was
+    /// there.
+    pub(crate) fn is_refused(&self, request_id: &RequestId, why: Option<&CloudFailure>) {
+        let mut ledger = self.ledger();
+        if let Some(run) = ledger.document.runs.iter().find(|run| run.request_id == *request_id).cloned() {
+            ledger.came_to_nothing(&run, why.cloned().map(VideoFailure::from));
+        }
     }
 
     /// How far the question `request_id` of `caller` is. The cloud is asked where that can have
@@ -373,6 +433,9 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
         self.video_standing(caller, request_id, ctx)?;
+        if self.ledger().unheard.remove(&(request_id.clone(), caller)).is_some() {
+            return Ok(VideoStanding { request_id: request_id.clone(), state: VideoState::Cancelled });
+        }
         if let Some(job) = self.give_up(caller, request_id, ctx) {
             self.stop(&job, planner, ctx).ok();
         }
@@ -496,18 +559,22 @@ impl CloudJobService {
                 if !now.is(&run.account) {
                     return Err(DomainError::StaleEpoch);
                 }
-                return standing(match &run.state {
+                let on_its_way = run.video.filter(|_| ledger.busy.contains(request_id));
+                return standing(match (&run.state, on_its_way) {
                     _ if gave_up => VideoState::Cancelled,
                     _ if run.is_lost() => {
                         VideoState::Failed { code: VideoFailure::from(CloudFailure::NotFound).code().to_owned() }
                     }
-                    PendingState::Accepted { job, .. } => {
+                    (PendingState::Accepted { job, .. }, _) => {
                         VideoState::Running { job: job.clone(), phase: ledger.phases.get(job).copied() }
                     }
-                    _ if ledger.busy.contains(request_id) => VideoState::Sending,
-                    PendingState::NotReceived => VideoState::NotReceived,
+                    (_, Some(video)) => VideoState::Sending { clip: video.digest },
+                    (PendingState::NotReceived, _) => VideoState::NotReceived,
                     _ => VideoState::Unconfirmed,
                 });
+            }
+            if let Some(code) = ledger.unheard.get(&(request_id.clone(), caller)) {
+                return standing(VideoState::Failed { code: code.clone() });
             }
             let ended = ledger.document.ended.iter().find(|ended| ended.request_id == *request_id);
             ended.cloned().ok_or(DomainError::UnknownRequest)?

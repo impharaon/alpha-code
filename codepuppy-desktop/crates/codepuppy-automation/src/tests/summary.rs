@@ -73,6 +73,7 @@ fn run(of: &str, name: &str, minutes: i64, phase: RunPhase) -> RunRecord {
         started_at: at(began),
         updated_at: at(began + 2 * MINUTE),
         cloud_jobs: Vec::new(),
+        taken_in: BTreeSet::new(),
         summary: None,
         is_answer_unread: false,
         was_sign_in_unreadable: false,

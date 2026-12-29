@@ -13,6 +13,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
+use crate::chosen_files;
 use crate::envelope;
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
@@ -169,6 +170,8 @@ pub enum CloudRoute {
     ScheduleRuns,
     /// What a job made.
     JobFiles,
+    /// The permit for files the user agreed to send. Whatever sends them asks for it itself.
+    UploadPermit,
 }
 
 impl CloudRoute {
@@ -217,7 +220,8 @@ impl CloudRoute {
             | Self::ScheduleEnd
             | Self::FiredJobs
             | Self::ScheduleRuns
-            | Self::JobFiles => PayloadClass::Control,
+            | Self::JobFiles
+            | Self::UploadPermit => PayloadClass::Control,
         }
     }
 
@@ -244,7 +248,7 @@ impl IdempotencyKey {
         Self::of(automation.as_str())
     }
 
-    fn of(id: &str) -> Self {
+    pub(crate) fn of(id: &str) -> Self {
         Self(format!("cp-{}", Sha256Digest::hash_bytes(id.as_bytes()).to_hex()))
     }
 
@@ -355,6 +359,8 @@ pub struct CloudToolCall {
     pub job: Option<CloudJobId>,
     /// The video a video understanding call is about; its digest is one of `uploads`.
     pub video: Option<VideoSource>,
+    /// The task has files the user chose. No model says so of its own.
+    pub has_files: bool,
     /// The clip a model asks about, as it named it. It is not sent: the host reads the file and
     /// [`Self::with_clip`] puts it into the call.
     pub clip: Option<ClipRequest>,
@@ -385,6 +391,7 @@ impl CloudToolCall {
             uploads: Vec::new(),
             job: None,
             video: None,
+            has_files: false,
             clip: None,
             wall_clock_s: None,
             project: None,
@@ -411,7 +418,7 @@ impl CloudToolCall {
             || dispatches
             || (self.tool == FirstPartyCloudTool::ImageGenerate
                 && self.order.as_ref().is_some_and(|o| o.kind.is_none() && o.session.is_none()));
-        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
+        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none() && !self.has_files);
         let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
         let save_ok = self.save_to.is_none() || self.tool == FirstPartyCloudTool::ImageGenerate;
         job_ok && video_ok && dispatch_ok && order_ok && task_ok && save_ok
@@ -433,6 +440,7 @@ pub struct DirectCloudHttpRequest {
     query: Vec<(&'static str, String)>,
     body: Vec<u8>,
     uploads: Vec<UploadIntent>,
+    agreed: Option<String>,
 }
 
 impl DirectCloudHttpRequest {
@@ -488,6 +496,11 @@ impl DirectCloudHttpRequest {
     pub fn uploads(&self) -> &[UploadIntent] {
         &self.uploads
     }
+
+    /// The list of files the user had to agree to. The request goes with a permit for exactly this text.
+    pub fn agreed(&self) -> Option<&str> {
+        self.agreed.as_deref()
+    }
 }
 
 impl fmt::Debug for DirectCloudHttpRequest {
@@ -504,6 +517,7 @@ impl fmt::Debug for DirectCloudHttpRequest {
             .field("query", &self.query)
             .field("body_bytes", &self.body.len())
             .field("uploads", &self.uploads.len())
+            .field("is_agreed", &self.agreed.is_some())
             .finish()
     }
 }
@@ -557,11 +571,12 @@ impl<'a> CloudRequestPlanner<'a> {
             return Err(DomainError::ProjectConsentMissing);
         }
         let body = if call.tool == FirstPartyCloudTool::Dispatch {
-            envelope::seal(&call.body, &IdempotencyKey::for_request(&request_id))?
+            envelope::seal(&call.body, &IdempotencyKey::for_request(&request_id), call.has_files)?
         } else {
             call.body.clone()
         };
-        self.plan(RequestSpec {
+        let agreed = call.has_files.then(|| chosen_files::agreed(&call.body)).flatten();
+        let request = self.plan(RequestSpec {
             epoch,
             request_id,
             route: call.tool.route(),
@@ -571,7 +586,8 @@ impl<'a> CloudRequestPlanner<'a> {
             query: call.task.iter().map(|task| ("task", task.clone())).collect(),
             body,
             uploads: call.uploads.clone(),
-        })
+        })?;
+        Ok(DirectCloudHttpRequest { agreed, ..request })
     }
 
     /// Plans the question what the account of `epoch` has: its balance, its plan and its usage.
@@ -618,6 +634,7 @@ impl<'a> CloudRequestPlanner<'a> {
             query: spec.query,
             body: spec.body,
             uploads: spec.uploads,
+            agreed: None,
         })
     }
 }

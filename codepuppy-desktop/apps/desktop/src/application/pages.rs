@@ -6,6 +6,7 @@ use codepuppy_ui::components::Stack;
 use codepuppy_ui::{Command, DrawnFor};
 
 use super::*;
+use crate::bindings::activity as activity_binding;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::problems as problems_binding;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
@@ -149,10 +150,11 @@ impl HostCore {
                 let news = || Some(updates_binding::news(self.system.news().offered()?, &catalog));
                 let update = updates_binding::update(updates, listens, &catalog).or_else(news);
                 let problems = problems_binding::title_bar(drawing.problems, &catalog);
+                let goes_on = activity_binding::title_bar(self.shell.goes_on(), &self.activity_folders(), &catalog);
                 let chat = drawing.page.and_then(PresentedPage::conversation).and_then(feature_conversation::tools);
                 // The problems keep a little away from what comes after them, and so does the list that hangs there.
-                let end = if problems.is_some() && chat.is_none() { 4 } else { 0 };
-                let tools: Vec<Node> = update.into_iter().chain(problems).chain(chat).collect();
+                let end = if (problems.is_some() || goes_on.is_some()) && chat.is_none() { 4 } else { 0 };
+                let tools: Vec<Node> = update.into_iter().chain(goes_on).chain(problems).chain(chat).collect();
                 let row = Stack::row("app/tools").gap(8).one_line().padding([0, end, 0, 0]);
                 (!tools.is_empty()).then(|| row.children(tools).into())
             }
@@ -204,7 +206,8 @@ impl Unsent {
             SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
             SendNotice::ChatsNotCopied => Some(HostError::OperationRefused(Message::ConversationChatsNotCopied)),
             SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
-            SendNotice::Held | SendNotice::Follows | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+            SendNotice::Held | SendNotice::Follows | SendNotice::AwaitsAccount => None,
+            SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
         }
     }
 }
@@ -244,6 +247,7 @@ impl DesktopHost {
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Account => self.account_menu_intent(window, intent),
+            Place::Tools if let Some(press) = activity_binding::press(intent) => self.activity_intent(window, press),
             Place::Tools => match problems_binding::press(intent) {
                 Some(index) => self.solve_listed(window, index),
                 None if updates_binding::press(intent).is_some() => self.update_intent(window, intent),

@@ -257,7 +257,7 @@ impl HostCore {
 
     /// Asks where a copy of the file at `path` goes, when there is one to copy: the file, or what `window`
     /// typed in it and did not save.
-    pub(super) fn save_copy(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
+    pub(in crate::application) fn save_copy(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         let (file, disk) = (self.file_in(window, path)?, self.workspace.disk.clone());
         let is_typed = self.workspace.service.with_work(window, |work| work.is_changed(&file));
         let look = move || -> Settle<WorkspaceScope> {

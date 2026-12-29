@@ -8,8 +8,8 @@
 //!
 //! It is stricter than the kernel where a valid definition could not be installed as it was
 //! digested: paths that collide on a case-insensitive volume or carry a control character, links in
-//! a host-code package, a plain default on a sensitive option, and an order of paths it cannot
-//! collate. The shared corpus names each (`docs/verification/2026-12-23-t08-shared-package-parity`).
+//! a host-code package, and a plain default on a sensitive option. The shared corpus names each
+//! (`docs/verification/2026-12-23-t08-shared-package-parity`).
 //!
 //! The validator is pure: it reads only the request it is given and reports every finding as a
 //! typed [`AdmissionDiagnostic`]. Diagnostics are sorted and deduplicated, so the same package
@@ -305,13 +305,6 @@ pub enum AdmissionDiagnosticCode {
         declared: ContentDigest,
         computed: ContentDigest,
     },
-    /// The declared digest differs from the computed one and the kernel's order of these two
-    /// paths depends on a character this validator cannot collate, so it cannot tell a different
-    /// node order from different content. The package is refused either way.
-    PathCollationUnsupported {
-        first: String,
-        second: String,
-    },
     TooManyComponents {
         max: usize,
         found: usize,
@@ -415,20 +408,19 @@ fn canonical_node(entry: &ArchiveEntry, out: &mut String) {
     out.push_str(&node);
 }
 
-/// The archive entries in the kernel's node order.
-fn kernel_sorted(archive: &[ArchiveEntry]) -> Vec<&ArchiveEntry> {
+/// The archive entries in the order their digest is taken in.
+fn sorted(archive: &[ArchiveEntry]) -> Vec<&ArchiveEntry> {
     let mut sorted: Vec<&ArchiveEntry> = archive.iter().collect();
-    sorted.sort_by(|a, b| tree_order::kernel_order(&a.path, &b.path));
+    sorted.sort_by(|a, b| tree_order::order(&a.path, &b.path));
     sorted
 }
 
-/// Package content digest, byte for byte `pluginTreeDigest` of the kernel
-/// (`packages/codepuppy-kernel/src/plugin-package.ts`): the nodes sorted by `localeCompare` of
-/// their paths, the canonical JSON array of the sorted nodes, SHA-256. The order is exact for
-/// printable-ASCII paths; see [`unresolved_tree_order`] for the rest.
+/// What the content of a package is known by: the canonical JSON array of its nodes in the [order](tree_order) of their
+/// paths, SHA-256. It is `pluginTreeDigest` of the kernel (`packages/codepuppy-kernel/src/plugin-package.ts`), byte for
+/// byte, unless characters beyond printable ASCII decide that order.
 pub fn package_content_digest(archive: &[ArchiveEntry]) -> ContentDigest {
     let mut canonical = String::from("[");
-    for (index, entry) in kernel_sorted(archive).into_iter().enumerate() {
+    for (index, entry) in sorted(archive).into_iter().enumerate() {
         if index > 0 {
             canonical.push(',');
         }
@@ -438,12 +430,12 @@ pub fn package_content_digest(archive: &[ArchiveEntry]) -> ContentDigest {
     ContentDigest::new(sha256(canonical.as_bytes()))
 }
 
-/// Two paths whose kernel order depends on a character the validator cannot collate (accented
-/// letters, Han, Hangul and other non-ASCII text); `None` when [`package_content_digest`] is
-/// exactly the kernel's digest.
-pub fn unresolved_tree_order(archive: &[ArchiveEntry]) -> Option<(String, String)> {
-    let paths: Vec<&str> = kernel_sorted(archive).into_iter().map(|entry| entry.path.as_str()).collect();
-    tree_order::undecided_pair(&paths).map(|(first, second)| (first.to_owned(), second.to_owned()))
+/// Whether `declared` may be the digest of `archive`. It is not where the two differ, except that nobody can tell where the
+/// kernel had another order than this one: a package is not refused for what its files are called. It is known by
+/// [`package_content_digest`] here all the same, and each of its files is held to a digest of its own.
+pub(crate) fn may_be_digest_of(declared: &ContentDigest, archive: &[ArchiveEntry]) -> bool {
+    let is_kernels = || tree_order::is_kernels(&sorted(archive).iter().map(|entry| &*entry.path).collect::<Vec<_>>());
+    *declared == package_content_digest(archive) || !is_kernels()
 }
 
 // ── path rules ───────────────────────────────────────────────────────────────────────────
@@ -1037,11 +1029,8 @@ fn check_definition(pkg: &PluginPackageV2, target: &InstallScope, findings: &mut
     let host_code = pkg.components.iter().any(|component| component.host_code.is_some());
     let contents = check_archive(&pkg.archive, host_code, findings);
     let computed = package_content_digest(&pkg.archive);
-    if computed != pkg.content_digest {
-        let code = match unresolved_tree_order(&pkg.archive) {
-            Some((first, second)) => AdmissionDiagnosticCode::PathCollationUnsupported { first, second },
-            None => AdmissionDiagnosticCode::ContentDigestMismatch { declared: pkg.content_digest, computed },
-        };
+    if !may_be_digest_of(&pkg.content_digest, &pkg.archive) {
+        let code = AdmissionDiagnosticCode::ContentDigestMismatch { declared: pkg.content_digest, computed };
         findings.push("/contentDigest", code);
     }
     let components = check_components(pkg, &contents, findings);

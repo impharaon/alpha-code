@@ -98,6 +98,31 @@ fn task(tab: DetailTab) -> TaskView {
         },
         content: ContentView { name: String::from("每日站会摘要"), prompt: String::from("汇总") },
         settings: settings(),
+        run: None,
+    }
+}
+
+fn sheet() -> RunSheetView {
+    RunSheetView {
+        run: run_id("run_2"),
+        title: String::from("每日整理 · 今天 09:00"),
+        standing: Standing { status: Status::Success, word: Message::AutomationRunSucceeded },
+        at: String::from("2026-12-28 09:00:05"),
+        started: String::from("今天 09:00"),
+        time: String::from("02:14"),
+        is_running: false,
+        is_stopping: false,
+        looks: None,
+        has_chat: true,
+        has_report: true,
+        notices: Vec::new(),
+        left: RunLeft::Is {
+            said: String::from("三项提交"),
+            files: Some((String::from("已核实文件 2"), vec![String::from("out/a.md"), String::from("out/b.csv")])),
+            unread: None,
+        },
+        facts: vec![(Message::AutomationRunReference, String::from("run_2").into())],
+        is_copied: false,
     }
 }
 
@@ -224,6 +249,30 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
         let never = TaskView { succeeded: None, average: None, runs: RunsView::default(), ..task(tab) };
         pages.push(PageView::Task(Box::new(never)));
     }
+    let unread = RunLeft::Unread(Message::AutomationRunUnread.into());
+    let read = |files: &[&str], unread: Option<&str>| RunLeft::Is {
+        said: String::from(if files.is_empty() { "" } else { "三项提交" }),
+        files: Some((format!("已核实文件 {}", files.len()), files.iter().map(|path| (*path).to_owned()).collect())),
+        unread: unread.map(str::to_owned),
+    };
+    let lefts = [
+        RunLeft::Nothing,
+        RunLeft::Reading,
+        unread,
+        RunLeft::Gone,
+        read(&[], None),
+        RunLeft::Is { said: String::from("好"), files: None, unread: None },
+        read(&["out/plan.md"], Some("有 2 个子任务的记录暂时读不到，下面只列出已核实的内容。")),
+    ];
+    for left in lefts {
+        for is_running in [false, true] {
+            let notices = Tone::ALL.map(|tone| (tone, Message::AutomationRunGoesOn.into())).to_vec();
+            let looks = is_running.then_some(true);
+            let of = RunSheetView { left: left.clone(), is_running, looks, notices, ..sheet() };
+            let run = Some(Box::new(RunSheetView { is_copied: is_running, ..of }));
+            pages.push(PageView::Task(Box::new(TaskView { run, ..task(DetailTab::Runs) })));
+        }
+    }
     for tree in pages.into_iter().map(|page| view(&on(page))) {
         assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
@@ -315,6 +364,49 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     let mut rt = runtime(view(&props));
     press(&mut rt, &menu_item_key("automation/run-1-menu", 2));
     assert_eq!(meant(&mut rt, &props), [FeatureAction::RunNow(id("daily"))]);
+}
+
+/// A run by itself: what it answered and the files it left with a way to each of them, what can be done with it, and
+/// what is copied. While nobody knows how it ended there is a way to look again, which is no way to run it again.
+#[test]
+fn a_run_by_itself_has_its_answer_its_files_and_what_can_be_done_with_it() {
+    let shown = |run: RunSheetView| shows(TaskView { run: Some(Box::new(run)), ..task(DetailTab::Runs) });
+    let run = || run_id("run_2");
+    let props = shown(sheet());
+    let rt = runtime(view(&props));
+    assert_eq!(text(&rt, "automation/run-said").as_deref(), Some("三项提交"));
+    assert_eq!(text(&rt, "automation/run-files-title").as_deref(), Some("已核实文件 2"));
+    assert!(rt.find("automation/run-look").is_none() && rt.find("automation/run-end").is_none());
+    let file = FeatureAction::OpenRunFile { run: run(), path: String::from("out/b.csv") };
+    assert_eq!(pressed(&props, "automation/run-file#1"), [file]);
+    assert_eq!(pressed(&props, "automation/run-report"), [FeatureAction::ShowReport(run())]);
+    assert_eq!(pressed(&props, "automation/run-open-chat"), [FeatureAction::OpenRunChat(run())]);
+    let mut rt = runtime(view(&props));
+    press(&mut rt, "automation/run-more");
+    press(&mut rt, &menu_item_key("automation/run-more", 0));
+    assert_eq!(meant(&mut rt, &props), [FeatureAction::RunNow(id("daily"))]);
+    press(&mut rt, "automation/run-diagnosis");
+    assert_eq!(text(&rt, "automation/run-notice-0"), None);
+    press(&mut rt, "automation/run-copy");
+    assert_eq!(meant(&mut rt, &props), [FeatureAction::CopyRun(run())]);
+
+    let halted = RunSheetView {
+        is_running: true,
+        looks: Some(false),
+        has_chat: false,
+        has_report: false,
+        left: RunLeft::Nothing,
+        ..sheet()
+    };
+    let props = shown(halted.clone());
+    assert_eq!(pressed(&props, "automation/run-look"), [FeatureAction::LookAtRun(run())]);
+    assert_eq!(pressed(&props, "automation/run-end"), [FeatureAction::CancelRun(run())]);
+    assert!(runtime(view(&props)).find("automation/run-more").is_none(), "nothing else begins from here");
+    let props = shown(RunSheetView { looks: Some(true), ..halted });
+    assert_eq!(pressed(&props, "automation/run-look"), [], "it is being looked at");
+
+    let props = shown(RunSheetView { left: RunLeft::Unread(Message::AutomationRunUnread.into()), ..sheet() });
+    assert_eq!(pressed(&props, "automation/run-read"), [FeatureAction::ReadRun(run())]);
 }
 
 /// The columns are as wide as in the released client, and what stands in them has its room in both languages. Only

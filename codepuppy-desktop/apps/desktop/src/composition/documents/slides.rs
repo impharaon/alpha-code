@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_engine::{EngineConnectionHandle, SlidesMade, SlidesToDraw};
 use codepuppy_platform::own_files;
-use codepuppy_preview::{DrawnSlides, PreviewRequestId, SlidesJob, SlidesPort};
+use codepuppy_preview::{DrawnSlides, PreviewRequestId, SlidesJob, SlidesPort, is_slides_folder};
 use codepuppy_storage::relative_path;
 
 use super::super::engine::{EngineDemand, LazyEngine};
@@ -17,9 +18,6 @@ use super::super::services::platform_of;
 use super::office::{JOBS, made_pdf};
 use super::{OFFICE_PYTHON, office_file, own_folder, put, unpacked_office};
 use crate::runtime::lock;
-
-/// How the extension calls the folders it draws slides in (`DOCUMENT_PREVIEW_JOB_PREFIX`).
-const JOB: &str = "preview-";
 
 /// What an installation draws slides with, and where in the data root.
 pub struct SlideKit {
@@ -33,7 +31,7 @@ pub struct SlideKit {
 pub(super) struct Programs {
     pub python: PathBuf,
     pub office: PathBuf,
-    pin: String,
+    pin: Sha256Digest,
 }
 
 impl SlideKit {
@@ -53,7 +51,7 @@ impl SlideKit {
         let file = office_file(self.files.listed()?, platform_of(&self.resources)?)?;
         let office = unpacked_office(documents, &file).ok()?.entry()?;
         let python = own_files::real(&self.resources.join(OFFICE_PYTHON)).ok()?;
-        Some(Programs { python, office, pin: file.sha256.to_hex() })
+        Some(Programs { python, office, pin: file.sha256 })
     }
 
     /// The slides of `job`: those that were drawn before, or those `draws` makes now.
@@ -68,13 +66,13 @@ impl SlideKit {
         let documents = self.folder(LayoutKey::DocumentRuntime)?;
         let programs = self.programs(&documents)?;
         let cache = self.folder(LayoutKey::OfficePreview)?;
-        let name = format!("{}.{}.pdf", job.source_digest.to_hex(), programs.pin);
+        let name = job.kept_as(programs.pin);
         if let Some(slides) = kept(&cache, &name) {
             return Some(slides);
         }
         let jobs = own_folder(&documents, JOBS).ok()?;
         // Nothing is drawn now: what is there was left by an application that is gone.
-        for left in own_files::entries(&jobs).into_iter().filter(|entry| entry.name.starts_with(JOB)) {
+        for left in own_files::entries(&jobs).into_iter().filter(|entry| is_slides_folder(&entry.name)) {
             own_files::remove_folder(&jobs.join(left.name)).ok();
         }
         let slides = taken(&jobs, &draws(&programs)?)?;
@@ -94,7 +92,7 @@ fn kept(folder: &Path, name: &str) -> Option<DrawnSlides> {
 /// Takes the PDF out of the folder of `jobs` it was `made` in, which goes. The engine is not believed.
 fn taken(jobs: &Path, made: &SlidesMade) -> Option<DrawnSlides> {
     let job = own_files::real(Path::new(&made.job_root)).ok()?;
-    let is_one = job.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(JOB));
+    let is_one = job.file_name().and_then(|name| name.to_str()).is_some_and(is_slides_folder);
     if !is_one || job.parent() != Some(jobs) {
         return None;
     }

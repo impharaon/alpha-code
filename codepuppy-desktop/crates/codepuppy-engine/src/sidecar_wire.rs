@@ -163,6 +163,8 @@ pub mod kind {
     pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
     pub const CLOUD_CALL_REPLY: &str = "codepuppy.cloud.call.reply";
     pub const CLOUD_CALL_CANCEL: &str = "codepuppy.cloud.call.cancel";
+    pub const CLOUD_RUN_READY: &str = "codepuppy.cloud.run-ready";
+    pub const CLOUD_RUN_ADMISSION: &str = "codepuppy.cloud.run-admission";
     /// Whether a model somebody else than the user names counts in a chat. Answered by the engine's own adapter.
     pub const MODEL_SUGGESTION: &str = "codepuppy.model.suggestion.request";
     pub const MODEL_SUGGESTION_REPLY: &str = "codepuppy.model.suggestion.reply";
@@ -667,6 +669,8 @@ pub enum HostNotice {
     ConnectorGivenUp {
         request: u64,
     },
+    /// Answered by a [`SidecarInbound::CloudRunAdmitted`] that names it.
+    CloudRunReady(CloudRunReady),
     /// Close the engine and exit.
     Stop,
 }
@@ -711,6 +715,9 @@ impl HostNotice {
                     id: u64,
                 }
                 mux.notify(kind::CONNECTOR_ABORT, &GivenUp { message_type: kind::CONNECTOR_ABORT, id: *request })?
+            }
+            Self::CloudRunReady(run) => {
+                mux.notify(kind::CLOUD_RUN_READY, &CloudRunReadyBody { message_type: kind::CLOUD_RUN_READY, run })?
             }
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
@@ -956,6 +963,14 @@ pub enum HostCodeError {
     Quarantined,
     RuntimeUnavailable,
     TransactionFailed,
+}
+
+impl HostCodeError {
+    /// Whether the package is held back: the user did not agree to it, or its code broke. That the host knows by itself;
+    /// anything else keeps an engine from code that may run.
+    pub const fn is_held(self) -> bool {
+        matches!(self, Self::ConsentRequired | Self::ProjectUntrusted | Self::Quarantined)
+    }
 }
 
 /// Reply to a [`HostCodeBeginRequest`]: admitted with an attempt id, or refused with a reason.
@@ -1348,6 +1363,48 @@ pub struct CloudCallRequest {
     pub call: CloudCallContext,
     pub tool: CloudCallTool,
     pub input: JsonDocument,
+}
+
+/// The files of a cloud task a chat ordered are on this computer (`CloudRunReady`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRunReady {
+    /// The folder of the chat, as the engine calls it.
+    pub directory: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub run_id: String,
+    /// Where the files are.
+    pub dir: String,
+    /// Each of them, from there on.
+    pub files: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CloudRunReadyBody<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    run: &'a CloudRunReady,
+}
+
+/// What an engine says to a [`CloudRunReady`] (`CloudRunAdmission`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRunAdmission {
+    pub directory: String,
+    pub run_id: String,
+    pub status: CloudRunStanding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudRunStanding {
+    /// The chat goes on with it, now or when it is free.
+    Admitted,
+    /// The chat is gone.
+    Missing,
+    /// The engine does not work in that folder, or could not say.
+    Elsewhere,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1751,6 +1808,8 @@ pub enum SidecarInbound {
     CloudCallCancelled {
         request: u64,
     },
+    /// Whether a chat goes on with the cloud task the engine was told of.
+    CloudRunAdmitted(CloudRunAdmission),
     PackageSource(NativeFileSync),
     UnattendedAck(UnattendedAck),
     ConnectorLaunch(ConnectorLaunchRequest),
@@ -1838,6 +1897,7 @@ impl SidecarInbound {
             | Self::DocumentCancelled { .. }
             | Self::CloudCallCancelled { .. }
             | Self::OfficeTried(_)
+            | Self::CloudRunAdmitted(_)
             | Self::CheckAdmitted { .. }
             | Self::CredentialsUnavailable
             | Self::CredentialsPublished(_)
@@ -1969,6 +2029,7 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             let _: NoBodyIn = family2(control)?;
             SidecarInbound::CloudCallCancelled { request: control.request_id }
         }
+        kind::CLOUD_RUN_ADMISSION => SidecarInbound::CloudRunAdmitted(uncorrelated(control)?),
         kind::PACKAGE_SOURCE => {
             let body: NativeFileSyncBody = family2(control)?;
             let SyncOperation::Sync = body.operation;

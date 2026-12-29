@@ -71,14 +71,20 @@ pub(crate) enum SystemAsk {
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
+    /// The user chooses the file of a skill, an agent or connectors to take over.
+    ChooseImport,
     /// The user chooses the folder for what this task in the cloud makes.
-    TaskFolder(TaskKey),
+    TaskFolder { task: TaskKey, title: Message },
+    /// The user chooses the folder of an extension.
+    ExtensionFolder,
+    /// The user chooses a project and then files of it, which go with this task to the cloud.
+    TaskFiles { task: TaskKey },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`. `failed` is said when it is not there.
     SaveText { name: String, text: String, failed: Message },
     /// The user says where the picture at `address` goes, which is called `name` to begin with.
-    SavePicture { name: String, address: String },
+    SavePicture { name: String, file: Arc<[u8]> },
     /// The user says where `wanted` goes, beginning in `directory` and called `name` unless they say otherwise.
     Place { wanted: Placed, title: String, directory: PathBuf, name: String },
     /// The application quits.
@@ -981,11 +987,11 @@ impl WindowShell {
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
             // The form it is for goes on as if none was chosen.
-            SystemAsk::TaskFolder(task) if self.has_dialog => {
+            SystemAsk::TaskFolder { task, .. } | SystemAsk::TaskFiles { task } if self.has_dialog => {
                 self.host.task_folder_chosen(self.window, task, Ok(None));
             }
-            SystemAsk::TaskFolder(task) => {
-                let title = I18nCatalog::new(locale).text(Message::CloudTaskFolder).to_owned();
+            SystemAsk::TaskFolder { task, title } => {
+                let title = I18nCatalog::new(locale).text(title).to_owned();
                 self.has_dialog = true;
                 let options = FileDialogOptions { title, ..FileDialogOptions::default() };
                 tx.open_folder(options, move |shell: &mut Self, chosen, _| {
@@ -993,8 +999,35 @@ impl WindowShell {
                     shell.host.task_folder_chosen(shell.window, task, chosen.map_err(|error| error.kind()));
                 });
             }
+            SystemAsk::TaskFiles { task } => {
+                let catalog = I18nCatalog::new(locale);
+                let [title, next] =
+                    [Message::CloudReviewProject, Message::CloudFilesChoose].map(|own| catalog.text(own));
+                self.has_dialog = true;
+                let options = FileDialogOptions { title: title.to_owned(), ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, tx| {
+                    let folder = match chosen {
+                        Ok(Some(folder)) => folder,
+                        none => {
+                            shell.has_dialog = false;
+                            let none = none.map_err(|error| error.kind());
+                            return shell.host.task_folder_chosen(shell.window, task, none);
+                        }
+                    };
+                    let directory = Some(folder.clone());
+                    let options =
+                        FileDialogOptions { title: next.to_owned(), directory, ..FileDialogOptions::default() };
+                    tx.open_files(options, move |shell: &mut Self, chosen, _| {
+                        shell.has_dialog = false;
+                        let chosen = chosen.map_err(|error| error.kind());
+                        shell.host.task_files_chosen(shell.window, task, folder, chosen);
+                    });
+                });
+            }
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
+            | SystemAsk::ExtensionFolder
+            | SystemAsk::ChooseImport
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
             | SystemAsk::SavePicture { .. }
@@ -1007,6 +1040,23 @@ impl WindowShell {
                 tx.open_folder(options, |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
                     shell.host.folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::ExtensionFolder => {
+                let title = I18nCatalog::new(locale).text(Message::CustomizationChooseFolder).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+                tx.open_folder(options, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.extension_folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::ChooseImport => {
+                let title = I18nCatalog::new(locale).text(Message::CustomizationImportTitle).to_owned();
+                self.has_dialog = true;
+                choose_files(tx, title, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.import_chosen(shell.window, chosen);
                 });
             }
             SystemAsk::SaveCopy { file, name } => {
@@ -1030,13 +1080,13 @@ impl WindowShell {
                     }
                 });
             }
-            SystemAsk::SavePicture { name, address } => {
+            SystemAsk::SavePicture { name, file } => {
                 self.has_dialog = true;
                 let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
                 tx.save_file(options, move |shell: &mut Self, place, _| {
                     shell.has_dialog = false;
                     match place {
-                        Ok(Some(place)) => shell.host.save_picture(shell.window, place, address),
+                        Ok(Some(place)) => shell.host.save_picture(shell.window, place, file),
                         // Closed without a place.
                         Ok(None) => {}
                         Err(_) => shell.host.text_not_saved(shell.window, Message::AnswerPictureNotSaved),

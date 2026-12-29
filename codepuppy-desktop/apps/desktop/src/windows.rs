@@ -29,6 +29,7 @@ use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
 use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, ProjectQuestion, WindowParts, WorkspacePart};
+use crate::bindings::activity::Activity;
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
@@ -151,6 +152,8 @@ pub struct Presented {
     pub sidebar: Sidebar,
     /// What does not work, as the title bar listed it: a press finds its problem by position.
     pub problems: Vec<ProblemView>,
+    /// What goes on in the background, as the title bar listed it: a press finds it by position.
+    pub activity: Vec<Activity>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
     /// Where the rows of the open search led: a press finds its own by position.
@@ -214,6 +217,8 @@ pub(crate) enum PageTextField {
     Import,
     /// What the user types of a connector of their own.
     OwnConnector(OwnConnectorField),
+    /// The address of an extension from outside the catalogue.
+    SourceAddress,
     /// The search of the Customization Center.
     PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
@@ -235,6 +240,8 @@ pub(crate) enum PageTextField {
     Palette,
     /// The search of the tools in the settings.
     ToolSearch,
+    /// The search of the tools of a package.
+    PackageTools,
 }
 
 impl PageTextField {
@@ -251,6 +258,7 @@ impl PageTextField {
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::OwnConnector(field) => field.key(),
+            Self::SourceAddress => feature_customization::SOURCE_ADDRESS_KEY,
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
@@ -258,6 +266,7 @@ impl PageTextField {
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
             Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
+            Self::PackageTools => feature_customization::TOOL_SEARCH,
         }
     }
 
@@ -444,6 +453,12 @@ impl WindowState {
                 }
                 feature_customization::BUILTIN_TEXT_KEY => {
                     Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
+                }
+                feature_customization::TOOL_SEARCH => {
+                    Some((PageTextField::PackageTools, &self.parts.extensions().tools().query))
+                }
+                feature_customization::SOURCE_ADDRESS_KEY => {
+                    Some((PageTextField::SourceAddress, self.parts.extensions().sources().address()))
                 }
                 key => {
                     let field = OwnConnectorField::from_key(key)?;

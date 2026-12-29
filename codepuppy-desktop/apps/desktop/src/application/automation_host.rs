@@ -775,6 +775,14 @@ impl AutomationHost {
         self.tick(owner, ids, clock).map(|_| ())
     }
 
+    /// Looks up every unfinished run now, whenever the next look would be, and starts none.
+    pub(crate) fn look_up(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<(), AutomationError> {
+        self.with(true, ids, clock, |service, ctx| Ok(service.follow(&BTreeSet::new(), ctx)))?;
+        self.watch.watched().cadence.note_followed(clock.monotonic());
+        self.close_ended(ids, clock);
+        Ok(())
+    }
+
     /// Puts on record that what was due at `at` got no engine because of `reason`. It stays due.
     pub(crate) fn record_unstarted(
         &mut self,
@@ -795,6 +803,13 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(false, ids, clock, |service, ctx| service.record_cloud_job(session, report, ctx).map(|_| ()))
+    }
+
+    /// Whether a run works in the chat `session` and nobody attends it.
+    pub(crate) fn is_unattended(&self, session: &SessionId) -> bool {
+        self.service
+            .as_ref()
+            .is_ok_and(|service| service.unattended().iter().any(|run| run.staged.session_id == *session))
     }
 
     /// Records how far a cloud job is, for every run that started it. A job no run started changes

@@ -1,0 +1,4136 @@
+{
+ "source": "packages/codepuppy-kernel/src/plugin-conversion.ts",
+ "samples": {
+  "claude with everything": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [
+    "commands",
+    "scripts"
+   ],
+   "links": {
+    "latest": "commands"
+   },
+   "files": {
+    ".claude-plugin/plugin.json": "{\n  \"agents\": \"./other-agents\",\n  \"commands\": [\n    \"./extra/one.md\",\n    \"more/\"\n  ],\n  \"description\": \"A kit\",\n  \"experimental\": {\n    \"monitors\": [\n      {\n        \"command\": \"${CLAUDE_PLUGIN_ROOT}/scripts/check.sh\",\n        \"description\": \"Watches\",\n        \"name\": \"watch\"\n      },\n      {\n        \"command\": \"c\",\n        \"description\": \"d\",\n        \"name\": \"on skill\",\n        \"when\": \"on-skill-invoke:notes\"\n      },\n      {\n        \"name\": \"no\"\n      }\n    ]\n  },\n  \"hooks\": [\n    \"./hooks/extra.json\",\n    {\n      \"CwdChanged\": [\n        {\n          \"hooks\": [\n            {\n              \"async\": true,\n              \"asyncRewake\": true,\n              \"command\": \"x\",\n              \"type\": \"command\"\n            }\n          ]\n        }\n      ],\n      \"PreToolUse\": [\n        {\n          \"hooks\": [\n            {\n              \"args\": [\n                \"--region\",\n                \"${user_config.region}\"\n              ],\n              \"command\": \"${CLAUDE_PLUGIN_ROOT}/scripts/check.sh\",\n              \"if\": \"Bash(git *)\",\n              \"onFailure\": \"block\",\n              \"timeout\": 5,\n              \"type\": \"command\"\n            }\n          ],\n          \"matcher\": \"Bash\"\n        }\n      ],\n      \"SessionStart\": [\n        {\n          \"hooks\": [\n            {\n              \"type\": \"http\"\n            },\n            {\n              \"command\": 3,\n              \"type\": \"command\"\n            },\n            {\n              \"command\": \"x\",\n              \"timeout\": 0,\n              \"type\": \"command\"\n            },\n            {\n              \"prompt\": \"no\",\n              \"type\": \"prompt\"\n            }\n          ]\n        }\n      ],\n      \"Stop\": [\n        {\n          \"hooks\": [\n            {\n              \"continueOnBlock\": true,\n              \"model\": \"haiku\",\n              \"prompt\": \"Is ${CLAUDE_PROJECT_DIR} done? ${HOME}\",\n              \"type\": \"prompt\"\n            }\n          ]\n        },\n        {\n          \"hooks\": 3\n        }\n      ],\n      \"Unknown\": []\n    }\n  ],\n  \"lspServers\": {\n    \"bad\": {\n      \"command\": \"x\",\n      \"extensionToLanguage\": {\n        \"py\": \"python\"\n      }\n    },\n    \"py\": {\n      \"args\": [\n        \"--stdio\"\n      ],\n      \"command\": \"pyright\",\n      \"env\": {\n        \"P\": \"${CLAUDE_PLUGIN_ROOT}/x\"\n      },\n      \"extensionToLanguage\": {\n        \".py\": \"python\"\n      },\n      \"maxRestarts\": 0,\n      \"restartOnCrash\": false,\n      \"settings\": {\n        \"python\": {\n          \"list\": [\n            \"a\",\n            \"${HOME}\"\n          ],\n          \"path\": \"${CLAUDE_PROJECT_DIR}/.venv\"\n        }\n      },\n      \"startupTimeout\": 10,\n      \"workspaceFolder\": \"${CLAUDE_PROJECT_DIR}\"\n    }\n  },\n  \"mcpServers\": {\n    \"broken\": {\n      \"command\": \"\"\n    },\n    \"remote\": {\n      \"headers\": {\n        \"Authorization\": \"Bearer ${EXAMPLE_PAT}\",\n        \"X-Api-Key\": \"key-${ID}\",\n        \"X-Team\": \"red\"\n      },\n      \"type\": \"http\",\n      \"url\": \"https://mcp.example.com/mcp\"\n    },\n    \"tracker\": {\n      \"args\": [\n        \"-y\",\n        \"@tracker/server\"\n      ],\n      \"command\": \"npx\",\n      \"env\": {\n        \"API_KEY\": \"${TRACKER_KEY}\",\n        \"MODE\": \"${MODE:-fast}\",\n        \"REGION\": \"${user_config.region}\",\n        \"TRACKER_TOKEN\": \"${user_config.token}\"\n      }\n    }\n  },\n  \"name\": \"Kit für alle\",\n  \"outputStyles\": \"./styles\",\n  \"skills\": [\n    \"./other-skills\",\n    \"../outside\"\n  ],\n  \"userConfig\": {\n    \"Quiet\": {\n      \"type\": \"boolean\"\n    },\n    \"broken\": {\n      \"type\": \"list\"\n    },\n    \"pin\": {\n      \"default\": 4711,\n      \"sensitive\": true,\n      \"type\": \"number\"\n    },\n    \"quiet\": {\n      \"default\": false,\n      \"type\": \"boolean\"\n    },\n    \"region\": {\n      \"default\": \"cn\",\n      \"description\": \"Where\",\n      \"required\": true,\n      \"title\": \"Region\",\n      \"type\": \"string\"\n    },\n    \"token\": {\n      \"description\": \"The key\",\n      \"sensitive\": true,\n      \"type\": \"string\"\n    },\n    \"wrong\": {\n      \"default\": \"x\",\n      \"type\": \"number\"\n    }\n  },\n  \"version\": \"1.2.0\"\n}\n",
+    ".mcp.json": "{\n  \"mcpServers\": {\n    \"notes\": {\n      \"command\": \"notes\",\n      \"env\": {\n        \"LEVEL\": \"2\",\n        \"NOTES_TOKEN\": \"ghp_literal\"\n      }\n    },\n    \"tracker\": {\n      \"command\": \"old\"\n    }\n  }\n}\n",
+    ".lsp.json": "{\n  \"go\": {\n    \"command\": \"gopls\",\n    \"diagnostics\": false,\n    \"extensionToLanguage\": {\n      \".go\": \"go\"\n    },\n    \"transport\": \"socket\"\n  },\n  \"py\": {\n    \"command\": \"old\",\n    \"extensionToLanguage\": {\n      \".py\": \"python\"\n    }\n  }\n}\n",
+    "hooks/hooks.json": "{\n  \"description\": \"all\",\n  \"hooks\": {\n    \"PostToolUse\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"echo ${CLAUDE_PLUGIN_ROOT}\",\n            \"type\": \"command\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
+    "hooks/extra.json": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"bye\",\n            \"type\": \"command\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
+    "settings.json": "{\n  \"agent\": \"helper\",\n  \"theme\": \"dark\"\n}\n",
+    "styles/short.md": "---\nname: Short\ndescription: Few words\nkeep-coding-instructions: true\n---\nBe short.\n",
+    "styles/deep/not.md": "Not one.\n",
+    "output-styles/not.md": "Not one either.\n",
+    "commands/one.md": "---\ndescription: One\nargument-hint: \"[file]\"\n---\nDo $ARGUMENTS\n",
+    "commands/git/two.md": "---\ntitle: Two\n---\nTwo\n",
+    "extra/one.md": "Extra\n",
+    "more/three.md": "Three\n",
+    "commands/broken.md": "---\nname: x\nbody",
+    "agents/helper.md": "---\nname: helper\ntools: Read, Grep\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: ./done.sh\n---\nHelp.\n",
+    "other-agents/second.md": "Second\n",
+    "skills/notes/SKILL.md": "---\nname: Notes\ndescription: What Notes does\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: ./a.sh\ndependencies:\n  mcp: [notes]\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "skills/notes/list.txt": "a\n",
+    "other-skills/more/SKILL.md": "---\ndescription: No name\n---\nx\n",
+    "skills/bad/SKILL.md": "---\nname: x\nbody",
+    "scripts/check.sh": "#!/bin/sh\n",
+    "README.md": "# Kit\n"
+   },
+   "definition": {
+    "defaults": {
+     "agent": "agent:agents/helper.md"
+    },
+    "description": "A kit",
+    "diagnostics": [
+     {
+      "code": "invalid-definition",
+      "field": "/userConfig/broken",
+      "message": "Invalid plugin option type or default",
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "/userConfig/wrong",
+      "message": "Invalid plugin option type or default",
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "/userConfig",
+      "message": "Plugin option environment name is ambiguous: CLAUDE_PLUGIN_OPTION_QUIET",
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "skills",
+      "message": "Declared path is not a relative tree path",
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Skill frontmatter is invalid",
+      "path": "skills/bad/SKILL.md"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Markdown definition is invalid",
+      "path": "commands/broken.md"
+     },
+     {
+      "code": "unavailable-trigger",
+      "message": "Shell cwd does not persist between tool calls",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "CwdChanged"
+     },
+     {
+      "code": "unsupported-host-capability",
+      "message": "Hook handler protocol is unsupported",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "SessionStart"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Hook command or arguments are invalid",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "SessionStart"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Hook timeout must be positive",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "SessionStart"
+     },
+     {
+      "code": "unsupported-host-capability",
+      "message": "Prompt hooks have no source protocol for this event",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "SessionStart"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Hook group is invalid",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "Stop"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Hook event definition is invalid",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "Unknown"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "Monitor name, command, description or trigger is invalid",
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "/lspServers/bad",
+      "message": "Language server command, extensions or protocol fields are invalid",
+      "path": ".claude-plugin/plugin.json",
+      "sourceName": "bad"
+     },
+     {
+      "code": "unsupported-setting",
+      "field": "/theme",
+      "message": "Plugin setting is not applied by Claude Code",
+      "path": "settings.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "/mcpServers/broken",
+      "message": "MCP definition has invalid connection fields",
+      "path": ".claude-plugin/plugin.json"
+     }
+    ],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "other-skills/more",
+      "display": {
+       "shortDescription": "No name"
+      },
+      "id": "skill:other-skills/more/SKILL.md",
+      "instruction": [
+       "---\ndescription: No name\n---\nx\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "more",
+      "sourcePath": "other-skills/more/SKILL.md"
+     },
+     {
+      "dependencies": [],
+      "directory": "skills/notes",
+      "display": {
+       "shortDescription": "What Notes does"
+      },
+      "id": "skill:skills/notes/SKILL.md",
+      "instruction": [
+       "---\nname: Notes\ndescription: What Notes does\nhooks:\n  PreToolUse:\n    - matcher: Read\n      hooks:\n        - type: command\n          command: ./a.sh\ndependencies:\n  mcp: [notes]\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [
+       "notes"
+      ],
+      "sourceName": "Notes",
+      "sourcePath": "skills/notes/SKILL.md"
+     },
+     {
+      "id": "agent:agents/helper.md",
+      "instruction": [
+       "---\nname: helper\ntools: Read, Grep\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: ./done.sh\n---\nHelp.\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "literal",
+       "arguments": [],
+       "availableTools": [
+        {
+         "tool": "Read"
+        },
+        {
+         "tool": "Grep"
+        }
+       ],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "agent",
+      "sourceName": "helper",
+      "sourcePath": "agents/helper.md"
+     },
+     {
+      "display": {
+       "displayName": "Two"
+      },
+      "id": "command:commands/git/two.md",
+      "instruction": [
+       "---\ntitle: Two\n---\nTwo\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "git/two",
+      "sourcePath": "commands/git/two.md"
+     },
+     {
+      "id": "command:commands/one.md",
+      "instruction": [
+       "---\ndescription: One\nargument-hint: \"[file]\"\n---\nDo $ARGUMENTS\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentHint": "[file]",
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "one",
+      "sourcePath": "commands/one.md"
+     },
+     {
+      "id": "command:extra/one.md",
+      "instruction": [
+       "Extra\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "one",
+      "sourcePath": "extra/one.md"
+     },
+     {
+      "id": "command:more/three.md",
+      "instruction": [
+       "Three\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "three",
+      "sourcePath": "more/three.md"
+     },
+     {
+      "id": "agent:other-agents/second.md",
+      "instruction": [
+       "Second\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "literal",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "agent",
+      "sourceName": "second",
+      "sourcePath": "other-agents/second.md"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "echo ",
+        {
+         "binding": "pluginRoot"
+        }
+       ],
+       "event": "PostToolUse",
+       "onFailure": "continue",
+       "order": 0,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:hooks/hooks.json#PostToolUse/0/0",
+      "kind": "hook",
+      "sourceName": "PostToolUse",
+      "sourcePath": "hooks/hooks.json"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "bye"
+       ],
+       "event": "SessionEnd",
+       "onFailure": "continue",
+       "order": 1,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:hooks/extra.json#SessionEnd/0/0",
+      "kind": "hook",
+      "sourceName": "SessionEnd",
+      "sourcePath": "hooks/extra.json"
+     },
+     {
+      "hook": {
+       "async": true,
+       "asyncRewake": true,
+       "command": [
+        "x"
+       ],
+       "event": "CwdChanged",
+       "onFailure": "continue",
+       "order": 2,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/plugin.json#CwdChanged/0/0",
+      "kind": "hook",
+      "sourceName": "CwdChanged",
+      "sourcePath": ".claude-plugin/plugin.json"
+     },
+     {
+      "hook": {
+       "args": [
+        [
+         "--region"
+        ],
+        [
+         {
+          "option": "region"
+         }
+        ]
+       ],
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        {
+         "binding": "pluginRoot"
+        },
+        "/scripts/check.sh"
+       ],
+       "event": "PreToolUse",
+       "if": "Bash(git *)",
+       "matcher": "Bash",
+       "onFailure": "block",
+       "order": 3,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 5,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/plugin.json#PreToolUse/0/0",
+      "kind": "hook",
+      "sourceName": "PreToolUse",
+      "sourcePath": ".claude-plugin/plugin.json"
+     },
+     {
+      "hook": {
+       "continueOnBlock": true,
+       "event": "Stop",
+       "model": {
+        "alias": "haiku"
+       },
+       "onFailure": "continue",
+       "order": 6,
+       "prompt": [
+        "Is ",
+        {
+         "binding": "projectDir"
+        },
+        " done? ${HOME}"
+       ],
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 30,
+       "type": "prompt"
+      },
+      "id": "hook:.claude-plugin/plugin.json#Stop/0/0",
+      "kind": "hook",
+      "sourceName": "Stop",
+      "sourcePath": ".claude-plugin/plugin.json"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "./a.sh"
+       ],
+       "event": "PreToolUse",
+       "matcher": "Read",
+       "onFailure": "continue",
+       "order": 7,
+       "scope": {
+        "entryId": "skill:skills/notes/SKILL.md",
+        "kind": "skill"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:skills/notes/SKILL.md#skill:skills/notes/SKILL.md/PreToolUse/0/0",
+      "kind": "hook",
+      "sourceName": "PreToolUse",
+      "sourcePath": "skills/notes/SKILL.md"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "./done.sh"
+       ],
+       "event": "Stop",
+       "onFailure": "continue",
+       "order": 8,
+       "scope": {
+        "entryId": "agent:agents/helper.md",
+        "kind": "agent"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:agents/helper.md#agent:agents/helper.md/Stop/0/0",
+      "kind": "hook",
+      "sourceName": "Stop",
+      "sourcePath": "agents/helper.md"
+     },
+     {
+      "command": [
+       {
+        "binding": "pluginRoot"
+       },
+       "/scripts/check.sh"
+      ],
+      "description": "Watches",
+      "id": "monitor:.claude-plugin/plugin.json#watch",
+      "kind": "monitor",
+      "sourceName": "watch",
+      "sourcePath": ".claude-plugin/plugin.json",
+      "when": {
+       "kind": "always"
+      }
+     },
+     {
+      "command": [
+       "c"
+      ],
+      "description": "d",
+      "id": "monitor:.claude-plugin/plugin.json#on skill",
+      "kind": "monitor",
+      "sourceName": "on skill",
+      "sourcePath": ".claude-plugin/plugin.json",
+      "when": {
+       "kind": "skill",
+       "sourceName": "notes"
+      }
+     },
+     {
+      "id": "lsp:.lsp.json#go",
+      "kind": "lsp",
+      "server": {
+       "args": [],
+       "command": [
+        "gopls"
+       ],
+       "diagnostics": false,
+       "env": {},
+       "extensionToLanguage": {
+        ".go": "go"
+       },
+       "restartOnCrash": true,
+       "transport": "socket"
+      },
+      "sourceName": "go",
+      "sourcePath": ".lsp.json"
+     },
+     {
+      "id": "lsp:.claude-plugin/plugin.json#py",
+      "kind": "lsp",
+      "server": {
+       "args": [
+        [
+         "--stdio"
+        ]
+       ],
+       "command": [
+        "pyright"
+       ],
+       "diagnostics": true,
+       "env": {
+        "P": [
+         {
+          "binding": "pluginRoot"
+         },
+         "/x"
+        ]
+       },
+       "extensionToLanguage": {
+        ".py": "python"
+       },
+       "maxRestarts": 0,
+       "restartOnCrash": false,
+       "settings": {
+        "bindings": {
+         "/python/list/1": [
+          {
+           "environment": {
+            "name": "HOME"
+           }
+          }
+         ],
+         "/python/path": [
+          {
+           "binding": "projectDir"
+          },
+          "/.venv"
+         ]
+        },
+        "value": {
+         "python": {
+          "list": [
+           "a",
+           "${HOME}"
+          ],
+          "path": "${CLAUDE_PROJECT_DIR}/.venv"
+         }
+        }
+       },
+       "startupTimeout": 10,
+       "transport": "stdio",
+       "workspaceFolder": [
+        {
+         "binding": "projectDir"
+        }
+       ]
+      },
+      "sourceName": "py",
+      "sourcePath": ".claude-plugin/plugin.json"
+     },
+     {
+      "description": "Few words",
+      "id": "output-style:styles/short.md",
+      "instruction": [
+       "---\nname: Short\ndescription: Few words\nkeep-coding-instructions: true\n---\nBe short.\n"
+      ],
+      "keepCodingInstructions": true,
+      "kind": "output-style",
+      "sourceName": "Short",
+      "sourcePath": "styles/short.md"
+     },
+     {
+      "command": [
+       [
+        "notes"
+       ]
+      ],
+      "environment": {
+       "LEVEL": [
+        "2"
+       ],
+       "NOTES_TOKEN": [
+        {
+         "secret": "need_2ab325a0e31b8ef4"
+        }
+       ]
+      },
+      "forwardEnvironment": [],
+      "id": "mcp:notes",
+      "kind": "mcp",
+      "sourceName": "notes",
+      "sourcePath": ".mcp.json",
+      "transport": "stdio"
+     },
+     {
+      "headers": {
+       "Authorization": [
+        "Bearer ",
+        {
+         "environment": {
+          "default": [
+           {
+            "secret": "need_db5bbf327f7be8f2"
+           }
+          ],
+          "name": "EXAMPLE_PAT"
+         }
+        }
+       ],
+       "X-Api-Key": [
+        "key-",
+        {
+         "environment": {
+          "default": [
+           {
+            "secret": "need_d1cf2234ebd5de85"
+           }
+          ],
+          "name": "ID"
+         }
+        }
+       ],
+       "X-Team": [
+        "red"
+       ]
+      },
+      "id": "mcp:remote",
+      "kind": "mcp",
+      "sourceName": "remote",
+      "sourcePath": ".claude-plugin/plugin.json",
+      "transport": "http",
+      "url": [
+       "https://mcp.example.com/mcp"
+      ]
+     },
+     {
+      "command": [
+       [
+        "npx"
+       ],
+       [
+        "-y"
+       ],
+       [
+        "@tracker/server"
+       ]
+      ],
+      "environment": {
+       "API_KEY": [
+        {
+         "environment": {
+          "default": [
+           {
+            "secret": "need_1f9432599d10faea"
+           }
+          ],
+          "name": "TRACKER_KEY"
+         }
+        }
+       ],
+       "MODE": [
+        {
+         "environment": {
+          "default": [
+           "fast"
+          ],
+          "name": "MODE"
+         }
+        }
+       ],
+       "REGION": [
+        {
+         "option": "region"
+        }
+       ],
+       "TRACKER_TOKEN": [
+        {
+         "option": "token"
+        }
+       ]
+      },
+      "floatingVersion": {
+       "commandIndex": 2,
+       "token": "@tracker/server"
+      },
+      "forwardEnvironment": [],
+      "id": "mcp:tracker",
+      "kind": "mcp",
+      "sourceName": "tracker",
+      "sourcePath": ".claude-plugin/plugin.json",
+      "transport": "stdio"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "Kit-f-r-alle",
+    "options": {
+     "Quiet": {
+      "description": "",
+      "required": false,
+      "sensitive": false,
+      "title": "Quiet",
+      "type": "boolean"
+     },
+     "pin": {
+      "default": {
+       "secret": "need_722dbb8ae9faf584"
+      },
+      "description": "",
+      "required": false,
+      "sensitive": true,
+      "title": "pin",
+      "type": "number"
+     },
+     "quiet": {
+      "default": false,
+      "description": "",
+      "required": false,
+      "sensitive": false,
+      "title": "quiet",
+      "type": "boolean"
+     },
+     "region": {
+      "default": "cn",
+      "description": "Where",
+      "required": true,
+      "sensitive": false,
+      "title": "Region",
+      "type": "string"
+     },
+     "token": {
+      "description": "The key",
+      "required": false,
+      "sensitive": true,
+      "title": "token",
+      "type": "string"
+     }
+    },
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 8
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [
+     {
+      "componentId": "$package",
+      "id": "need_722dbb8ae9faf584",
+      "label": "pin",
+      "targets": [
+       {
+        "file": ".claude-plugin/plugin.json",
+        "pointer": "/userConfig/pin/default"
+       }
+      ]
+     },
+     {
+      "componentId": "$package",
+      "id": "need_9adce299589b1a63",
+      "label": "token",
+      "targets": [
+       {
+        "file": ".claude-plugin/plugin.json",
+        "pointer": "/userConfig/token/default"
+       },
+       {
+        "file": ".claude-plugin/plugin.json",
+        "pointer": "/mcpServers/tracker/env/TRACKER_TOKEN"
+       }
+      ]
+     },
+     {
+      "componentId": "mcp:notes",
+      "id": "need_2ab325a0e31b8ef4",
+      "label": "NOTES_TOKEN",
+      "targets": [
+       {
+        "file": ".mcp.json",
+        "pointer": "/mcpServers/notes/env/NOTES_TOKEN"
+       }
+      ]
+     },
+     {
+      "componentId": "mcp:remote",
+      "id": "need_db5bbf327f7be8f2",
+      "label": "EXAMPLE_PAT",
+      "targets": [
+       {
+        "file": ".claude-plugin/plugin.json",
+        "pointer": "/mcpServers/remote/headers/Authorization"
+       }
+      ]
+     },
+     {
+      "componentId": "mcp:remote",
+      "id": "need_d1cf2234ebd5de85",
+      "label": "ID",
+      "targets": [
+       {
+        "file": ".claude-plugin/plugin.json",
+        "pointer": "/mcpServers/remote/headers/X-Api-Key"
+       }
+      ]
+     },
+     {
+      "componentId": "mcp:tracker",
+      "id": "need_1f9432599d10faea",
+      "label": "TRACKER_KEY",
+      "targets": [
+       {
+        "file": ".claude-plugin/plugin.json",
+        "pointer": "/mcpServers/tracker/env/API_KEY"
+       }
+      ]
+     }
+    ],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 4083,
+      "digest": "sha256:eed50562c44319b2185c55343eae6034e78c5db30fb62747d4ba6379c7315236",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "bytes": 242,
+      "digest": "sha256:f39bfcbc9e244d27c1d76c48bce660f94bc77f19ef9ee2e6c0079a01135ace50",
+      "kind": "file",
+      "mode": 420,
+      "path": ".lsp.json"
+     },
+     {
+      "bytes": 221,
+      "digest": "sha256:88c7f7df8c0624aa4d5e7d29f0b6ac6160d01c5e6546896c9459079fd1572dd4",
+      "kind": "file",
+      "mode": 420,
+      "path": ".mcp.json"
+     },
+     {
+      "bytes": 6,
+      "digest": "sha256:4845d7f12918cd6dcf4447ffe305204ae7d76334c486ebe0e319f9cb95abe182",
+      "kind": "file",
+      "mode": 420,
+      "path": "README.md"
+     },
+     {
+      "bytes": 126,
+      "digest": "sha256:949f7cd1dd98a112935193ea086f3af9c7ac4382b1f3b96e268aa4abbd03dd61",
+      "kind": "file",
+      "mode": 420,
+      "path": "agents/helper.md"
+     },
+     {
+      "kind": "directory",
+      "mode": 493,
+      "path": "commands"
+     },
+     {
+      "bytes": 16,
+      "digest": "sha256:542fb4fff239e06a337118445b9bf34cc3756686afe0b5396871d0bd22ce8796",
+      "kind": "file",
+      "mode": 420,
+      "path": "commands/broken.md"
+     },
+     {
+      "bytes": 23,
+      "digest": "sha256:a4f3303c9f9d97f5ccaac190b7bada49aa84ce19f158974e3fb71a64c95a07b7",
+      "kind": "file",
+      "mode": 420,
+      "path": "commands/git/two.md"
+     },
+     {
+      "bytes": 63,
+      "digest": "sha256:5e44e5f564ab90a0b77d12bafb1bfef568cf097d11c0204f8ae27bf10566528a",
+      "kind": "file",
+      "mode": 420,
+      "path": "commands/one.md"
+     },
+     {
+      "bytes": 6,
+      "digest": "sha256:a10c2f755740709dd6e3437cf8b74dbd9e42e5de41ff6ff0f3f0c0bb70bbc30d",
+      "kind": "file",
+      "mode": 420,
+      "path": "extra/one.md"
+     },
+     {
+      "bytes": 176,
+      "digest": "sha256:75b50449c13e0580ed23dd32fcbdbcdea18ff8f84117cc8fc192379506bb9dbf",
+      "kind": "file",
+      "mode": 420,
+      "path": "hooks/extra.json"
+     },
+     {
+      "bytes": 224,
+      "digest": "sha256:66e7211df874c48cfdaf7110ffb62b5a6ebb14548b33eba52da5ebb53d676f0e",
+      "kind": "file",
+      "mode": 420,
+      "path": "hooks/hooks.json"
+     },
+     {
+      "kind": "symlink",
+      "path": "latest",
+      "target": "commands"
+     },
+     {
+      "bytes": 6,
+      "digest": "sha256:4402d5082284307af0d4441cbf2829d9251785d8ace571fd1a7c6fc064ff839b",
+      "kind": "file",
+      "mode": 420,
+      "path": "more/three.md"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:8d9adfcada83dd7ef5567582febcfd834a9e4d799ddea8b5845432ae2fb3c93a",
+      "kind": "file",
+      "mode": 420,
+      "path": "other-agents/second.md"
+     },
+     {
+      "bytes": 31,
+      "digest": "sha256:0a70af471bbb7118db4bc71a789e029ffd7521571ca09ce82166450eb56e5839",
+      "kind": "file",
+      "mode": 420,
+      "path": "other-skills/more/SKILL.md"
+     },
+     {
+      "bytes": 16,
+      "digest": "sha256:607b823dae35de5fe85b032b09cb9fea2e1497acb672e85b924762ed204e9e98",
+      "kind": "file",
+      "mode": 420,
+      "path": "output-styles/not.md"
+     },
+     {
+      "kind": "directory",
+      "mode": 493,
+      "path": "scripts"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf",
+      "kind": "file",
+      "mode": 493,
+      "path": "scripts/check.sh"
+     },
+     {
+      "bytes": 43,
+      "digest": "sha256:186024fbfacb42d0484cdbec897c062e28b53bd6df23da4f027a59af46e0bdff",
+      "kind": "file",
+      "mode": 420,
+      "path": "settings.json"
+     },
+     {
+      "bytes": 16,
+      "digest": "sha256:542fb4fff239e06a337118445b9bf34cc3756686afe0b5396871d0bd22ce8796",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/bad/SKILL.md"
+     },
+     {
+      "bytes": 216,
+      "digest": "sha256:07a69c7f3a1f25c32003bcbc1a0e50ba13c7adeda55e442945e1607a5bb8f3d9",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/notes/SKILL.md"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/notes/list.txt"
+     },
+     {
+      "bytes": 9,
+      "digest": "sha256:fb61ce918ea3d864f526a546f90c19dbacf76029b3735b96b0b37266a0ddcd9a",
+      "kind": "file",
+      "mode": 420,
+      "path": "styles/deep/not.md"
+     },
+     {
+      "bytes": 84,
+      "digest": "sha256:ade241c06111777ee10008826cf253cb23c0707a50442779be41c4adab6ce168",
+      "kind": "file",
+      "mode": 420,
+      "path": "styles/short.md"
+     }
+    ],
+    "treeDigest": "sha256:7f4eec4e62dee22a14fd568b480ea480e79e0133319348b5f1497d76c8e6c144",
+    "version": "1.2.0"
+   },
+   "changed": {
+    ".claude-plugin/plugin.json": "ewogICJhZ2VudHMiOiAiLi9vdGhlci1hZ2VudHMiLAogICJjb21tYW5kcyI6IFsKICAgICIuL2V4dHJhL29uZS5tZCIsCiAgICAibW9yZS8iCiAgXSwKICAiZGVzY3JpcHRpb24iOiAiQSBraXQiLAogICJleHBlcmltZW50YWwiOiB7CiAgICAibW9uaXRvcnMiOiBbCiAgICAgIHsKICAgICAgICAiY29tbWFuZCI6ICIke0NMQVVERV9QTFVHSU5fUk9PVH0vc2NyaXB0cy9jaGVjay5zaCIsCiAgICAgICAgImRlc2NyaXB0aW9uIjogIldhdGNoZXMiLAogICAgICAgICJuYW1lIjogIndhdGNoIgogICAgICB9LAogICAgICB7CiAgICAgICAgImNvbW1hbmQiOiAiYyIsCiAgICAgICAgImRlc2NyaXB0aW9uIjogImQiLAogICAgICAgICJuYW1lIjogIm9uIHNraWxsIiwKICAgICAgICAid2hlbiI6ICJvbi1za2lsbC1pbnZva2U6bm90ZXMiCiAgICAgIH0sCiAgICAgIHsKICAgICAgICAibmFtZSI6ICJubyIKICAgICAgfQogICAgXQogIH0sCiAgImhvb2tzIjogWwogICAgIi4vaG9va3MvZXh0cmEuanNvbiIsCiAgICB7CiAgICAgICJDd2RDaGFuZ2VkIjogWwogICAgICAgIHsKICAgICAgICAgICJob29rcyI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJhc3luYyI6IHRydWUsCiAgICAgICAgICAgICAgImFzeW5jUmV3YWtlIjogdHJ1ZSwKICAgICAgICAgICAgICAiY29tbWFuZCI6ICJ4IiwKICAgICAgICAgICAgICAidHlwZSI6ICJjb21tYW5kIgogICAgICAgICAgICB9CiAgICAgICAgICBdCiAgICAgICAgfQogICAgICBdLAogICAgICAiUHJlVG9vbFVzZSI6IFsKICAgICAgICB7CiAgICAgICAgICAiaG9va3MiOiBbCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAiYXJncyI6IFsKICAgICAgICAgICAgICAgICItLXJlZ2lvbiIsCiAgICAgICAgICAgICAgICAiJHt1c2VyX2NvbmZpZy5yZWdpb259IgogICAgICAgICAgICAgIF0sCiAgICAgICAgICAgICAgImNvbW1hbmQiOiAiJHtDTEFVREVfUExVR0lOX1JPT1R9L3NjcmlwdHMvY2hlY2suc2giLAogICAgICAgICAgICAgICJpZiI6ICJCYXNoKGdpdCAqKSIsCiAgICAgICAgICAgICAgIm9uRmFpbHVyZSI6ICJibG9jayIsCiAgICAgICAgICAgICAgInRpbWVvdXQiOiA1LAogICAgICAgICAgICAgICJ0eXBlIjogImNvbW1hbmQiCiAgICAgICAgICAgIH0KICAgICAgICAgIF0sCiAgICAgICAgICAibWF0Y2hlciI6ICJCYXNoIgogICAgICAgIH0KICAgICAgXSwKICAgICAgIlNlc3Npb25TdGFydCI6IFsKICAgICAgICB7CiAgICAgICAgICAiaG9va3MiOiBbCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAidHlwZSI6ICJodHRwIgogICAgICAgICAgICB9LAogICAgICAgICAgICB7CiAgICAgICAgICAgICAgImNvbW1hbmQiOiAzLAogICAgICAgICAgICAgICJ0eXBlIjogImNvbW1hbmQiCiAgICAgICAgICAgIH0sCiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAiY29tbWFuZCI6ICJ4IiwKICAgICAgICAgICAgICAidGltZW91dCI6IDAsCiAgICAgICAgICAgICAgInR5cGUiOiAiY29tbWFuZCIKICAgICAgICAgICAgfSwKICAgICAgICAgICAgewogICAgICAgICAgICAgICJwcm9tcHQiOiAibm8iLAogICAgICAgICAgICAgICJ0eXBlIjogInByb21wdCIKICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0KICAgICAgXSwKICAgICAgIlN0b3AiOiBbCiAgICAgICAgewogICAgICAgICAgImhvb2tzIjogWwogICAgICAgICAgICB7CiAgICAgICAgICAgICAgImNvbnRpbnVlT25CbG9jayI6IHRydWUsCiAgICAgICAgICAgICAgIm1vZGVsIjogImhhaWt1IiwKICAgICAgICAgICAgICAicHJvbXB0IjogIklzICR7Q0xBVURFX1BST0pFQ1RfRElSfSBkb25lPyAke0hPTUV9IiwKICAgICAgICAgICAgICAidHlwZSI6ICJwcm9tcHQiCiAgICAgICAgICAgIH0KICAgICAgICAgIF0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJob29rcyI6IDMKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJVbmtub3duIjogW10KICAgIH0KICBdLAogICJsc3BTZXJ2ZXJzIjogewogICAgImJhZCI6IHsKICAgICAgImNvbW1hbmQiOiAieCIsCiAgICAgICJleHRlbnNpb25Ub0xhbmd1YWdlIjogewogICAgICAgICJweSI6ICJweXRob24iCiAgICAgIH0KICAgIH0sCiAgICAicHkiOiB7CiAgICAgICJhcmdzIjogWwogICAgICAgICItLXN0ZGlvIgogICAgICBdLAogICAgICAiY29tbWFuZCI6ICJweXJpZ2h0IiwKICAgICAgImVudiI6IHsKICAgICAgICAiUCI6ICIke0NMQVVERV9QTFVHSU5fUk9PVH0veCIKICAgICAgfSwKICAgICAgImV4dGVuc2lvblRvTGFuZ3VhZ2UiOiB7CiAgICAgICAgIi5weSI6ICJweXRob24iCiAgICAgIH0sCiAgICAgICJtYXhSZXN0YXJ0cyI6IDAsCiAgICAgICJyZXN0YXJ0T25DcmFzaCI6IGZhbHNlLAogICAgICAic2V0dGluZ3MiOiB7CiAgICAgICAgInB5dGhvbiI6IHsKICAgICAgICAgICJsaXN0IjogWwogICAgICAgICAgICAiYSIsCiAgICAgICAgICAgICIke0hPTUV9IgogICAgICAgICAgXSwKICAgICAgICAgICJwYXRoIjogIiR7Q0xBVURFX1BST0pFQ1RfRElSfS8udmVudiIKICAgICAgICB9CiAgICAgIH0sCiAgICAgICJzdGFydHVwVGltZW91dCI6IDEwLAogICAgICAid29ya3NwYWNlRm9sZGVyIjogIiR7Q0xBVURFX1BST0pFQ1RfRElSfSIKICAgIH0KICB9LAogICJtY3BTZXJ2ZXJzIjogewogICAgImJyb2tlbiI6IHsKICAgICAgImNvbW1hbmQiOiAiIgogICAgfSwKICAgICJyZW1vdGUiOiB7CiAgICAgICJoZWFkZXJzIjogewogICAgICAgICJBdXRob3JpemF0aW9uIjogIkJlYXJlciAke0VYQU1QTEVfUEFUOi17c2VjcmV0Om5lZWRfZGI1YmJmMzI3ZjdiZThmMn19IiwKICAgICAgICAiWC1BcGktS2V5IjogImtleS0ke0lEOi17c2VjcmV0Om5lZWRfZDFjZjIyMzRlYmQ1ZGU4NX19IiwKICAgICAgICAiWC1UZWFtIjogInJlZCIKICAgICAgfSwKICAgICAgInR5cGUiOiAiaHR0cCIsCiAgICAgICJ1cmwiOiAiaHR0cHM6Ly9tY3AuZXhhbXBsZS5jb20vbWNwIgogICAgfSwKICAgICJ0cmFja2VyIjogewogICAgICAiYXJncyI6IFsKICAgICAgICAiLXkiLAogICAgICAgICJAdHJhY2tlci9zZXJ2ZXIiCiAgICAgIF0sCiAgICAgICJjb21tYW5kIjogIm5weCIsCiAgICAgICJlbnYiOiB7CiAgICAgICAgIkFQSV9LRVkiOiAiJHtUUkFDS0VSX0tFWTote3NlY3JldDpuZWVkXzFmOTQzMjU5OWQxMGZhZWF9fSIsCiAgICAgICAgIk1PREUiOiAiJHtNT0RFOi1mYXN0fSIsCiAgICAgICAgIlJFR0lPTiI6ICIke3VzZXJfY29uZmlnLnJlZ2lvbn0iLAogICAgICAgICJUUkFDS0VSX1RPS0VOIjogIiR7dXNlcl9jb25maWcudG9rZW59IgogICAgICB9CiAgICB9CiAgfSwKICAibmFtZSI6ICJLaXQgZsO8ciBhbGxlIiwKICAib3V0cHV0U3R5bGVzIjogIi4vc3R5bGVzIiwKICAic2tpbGxzIjogWwogICAgIi4vb3RoZXItc2tpbGxzIiwKICAgICIuLi9vdXRzaWRlIgogIF0sCiAgInVzZXJDb25maWciOiB7CiAgICAiUXVpZXQiOiB7CiAgICAgICJ0eXBlIjogImJvb2xlYW4iCiAgICB9LAogICAgImJyb2tlbiI6IHsKICAgICAgInR5cGUiOiAibGlzdCIKICAgIH0sCiAgICAicGluIjogewogICAgICAiZGVmYXVsdCI6ICJ7c2VjcmV0Om5lZWRfNzIyZGJiOGFlOWZhZjU4NH0iLAogICAgICAic2Vuc2l0aXZlIjogdHJ1ZSwKICAgICAgInR5cGUiOiAibnVtYmVyIgogICAgfSwKICAgICJxdWlldCI6IHsKICAgICAgImRlZmF1bHQiOiBmYWxzZSwKICAgICAgInR5cGUiOiAiYm9vbGVhbiIKICAgIH0sCiAgICAicmVnaW9uIjogewogICAgICAiZGVmYXVsdCI6ICJjbiIsCiAgICAgICJkZXNjcmlwdGlvbiI6ICJXaGVyZSIsCiAgICAgICJyZXF1aXJlZCI6IHRydWUsCiAgICAgICJ0aXRsZSI6ICJSZWdpb24iLAogICAgICAidHlwZSI6ICJzdHJpbmciCiAgICB9LAogICAgInRva2VuIjogewogICAgICAiZGVzY3JpcHRpb24iOiAiVGhlIGtleSIsCiAgICAgICJzZW5zaXRpdmUiOiB0cnVlLAogICAgICAidHlwZSI6ICJzdHJpbmciCiAgICB9LAogICAgIndyb25nIjogewogICAgICAiZGVmYXVsdCI6ICJ4IiwKICAgICAgInR5cGUiOiAibnVtYmVyIgogICAgfQogIH0sCiAgInZlcnNpb24iOiAiMS4yLjAiCn0K",
+    ".mcp.json": "ewogICJtY3BTZXJ2ZXJzIjogewogICAgIm5vdGVzIjogewogICAgICAiY29tbWFuZCI6ICJub3RlcyIsCiAgICAgICJlbnYiOiB7CiAgICAgICAgIkxFVkVMIjogIjIiLAogICAgICAgICJOT1RFU19UT0tFTiI6ICJ7c2VjcmV0Om5lZWRfMmFiMzI1YTBlMzFiOGVmNH0iCiAgICAgIH0KICAgIH0sCiAgICAidHJhY2tlciI6IHsKICAgICAgImNvbW1hbmQiOiAib2xkIgogICAgfQogIH0KfQo="
+   },
+   "credentials": {
+    "need_722dbb8ae9faf584": "4711",
+    "need_2ab325a0e31b8ef4": "ghp_literal"
+   }
+  },
+  "codex": {
+   "source": {
+    "kind": "marketplace",
+    "locator": "https://github.com/openai/plugins",
+    "repository": "https://github.com/openai/plugins",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "pluginPath": "plugins/desk",
+    "ecosystem": "codex",
+    "entryName": "desk"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    ".codex-plugin/plugin.json": "{\n  \"description\": \"Desk\",\n  \"extensions\": {\n    \"com.openai\": {\n      \"mcpServers\": \"./more.json\"\n    }\n  },\n  \"mcpServers\": [\n    \"./servers.json\",\n    \"./missing.json\"\n  ],\n  \"name\": \"desk\",\n  \"skills\": \"./skills/\",\n  \"version\": \"0.1.0\"\n}\n",
+    ".app.json": "{\n  \"apps\": {\n    \"mail\": {\n      \"id\": \"asdk_app_1\"\n    },\n    \"other\": {}\n  }\n}\n",
+    "servers.json": "{\n  \"mcpServers\": {\n    \"signed\": {\n      \"bearer_token_env_var\": \"DESK_TOKEN\",\n      \"url\": \"https://desk.example.com/mcp\"\n    },\n    \"slow\": {\n      \"args\": [\n        \"slow-server\"\n      ],\n      \"command\": \"uvx\",\n      \"env_vars\": [\n        \"HOME\",\n        {\n          \"name\": \"X\",\n          \"source\": \"remote\"\n        }\n      ],\n      \"startup_timeout_sec\": 20,\n      \"tool_timeout_sec\": 60\n    }\n  },\n  \"mcp_servers\": 1\n}\n",
+    "more.json": "{\n  \"extra\": {\n    \"type\": \"sse\",\n    \"url\": \"https://extra.example.com/sse\"\n  }\n}\n",
+    "skills/a/SKILL.md": "---\nname: a\ndescription: What a does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "skills/a/agents/openai.yaml": "interface:\n  display_name: Alpha\n  short_description: In short\n  icon_small: ./small.svg\n  icon_large: ../large.svg\n  brand_color: \"#112233\"\n  default_prompt: Go\npolicy:\n  allow_implicit_invocation: false\ndependencies:\n  tools:\n    - type: mcp\n      value: docs\n      description: The docs\n      transport: streamable_http\n      url: https://docs.example.com/mcp\n    - type: env_var\n      value: X\n    - type: mcp\n      value: slow\n",
+    ".agents/skills/b/SKILL.md": "---\nname: b\ndescription: What b does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "commands/run.md": "Run $1\n"
+   },
+   "definition": {
+    "defaults": {},
+    "description": "Desk",
+    "diagnostics": [
+     {
+      "code": "unresolved-app-id",
+      "field": "/apps/mail",
+      "message": "An application identifier is not an MCP definition",
+      "path": ".app.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "interface/icon_large",
+      "message": "Skill icon must be relative to its skill directory",
+      "path": "skills/a/agents/openai.yaml"
+     },
+     {
+      "code": "missing-entry",
+      "message": "Declared file is missing",
+      "path": "missing.json"
+     }
+    ],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": ".agents/skills/b",
+      "display": {
+       "shortDescription": "What b does"
+      },
+      "id": "skill:.agents/skills/b/SKILL.md",
+      "instruction": [
+       "---\nname: b\ndescription: What b does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "literal",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "b",
+      "sourcePath": ".agents/skills/b/SKILL.md"
+     },
+     {
+      "dependencies": [
+       {
+        "description": "The docs",
+        "transport": "http",
+        "type": "mcp",
+        "url": [
+         "https://docs.example.com/mcp"
+        ],
+        "value": "docs"
+       },
+       {
+        "type": "mcp",
+        "value": "slow"
+       }
+      ],
+      "directory": "skills/a",
+      "display": {
+       "brandColor": "#112233",
+       "defaultPrompt": "Go",
+       "displayName": "Alpha",
+       "iconSmall": "small.svg",
+       "shortDescription": "In short"
+      },
+      "id": "skill:skills/a/SKILL.md",
+      "instruction": [
+       "---\nname: a\ndescription: What a does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "literal",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": false,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [
+       "docs",
+       "slow"
+      ],
+      "sourceName": "a",
+      "sourcePath": "skills/a/SKILL.md"
+     },
+     {
+      "id": "command:commands/run.md",
+      "instruction": [
+       "Run $1\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "codex",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "run",
+      "sourcePath": "commands/run.md"
+     },
+     {
+      "headers": {
+       "Authorization": [
+        "Bearer ",
+        {
+         "environment": {
+          "name": "DESK_TOKEN"
+         }
+        }
+       ]
+      },
+      "id": "mcp:signed",
+      "kind": "mcp",
+      "sourceName": "signed",
+      "sourcePath": "servers.json",
+      "transport": "http",
+      "url": [
+       "https://desk.example.com/mcp"
+      ]
+     },
+     {
+      "command": [
+       [
+        "uvx"
+       ],
+       [
+        "slow-server"
+       ]
+      ],
+      "environment": {},
+      "floatingVersion": {
+       "commandIndex": 1,
+       "token": "slow-server"
+      },
+      "forwardEnvironment": [
+       {
+        "name": "HOME",
+        "source": "local"
+       },
+       {
+        "name": "X",
+        "source": "remote"
+       }
+      ],
+      "id": "mcp:slow",
+      "kind": "mcp",
+      "sourceName": "slow",
+      "sourcePath": "servers.json",
+      "timeouts": {
+       "executionMs": 60000,
+       "startupMs": 20000
+      },
+      "transport": "stdio"
+     },
+     {
+      "headers": {},
+      "id": "mcp:extra",
+      "kind": "mcp",
+      "oauth": {
+       "componentId": "mcp:extra",
+       "id": "login_e527d65e846dea82",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serverUrl": "https://extra.example.com/sse",
+       "serviceId": "extra"
+      },
+      "sourceName": "extra",
+      "sourcePath": "more.json",
+      "transport": "sse",
+      "url": [
+       "https://extra.example.com/sse"
+      ]
+     },
+     {
+      "headers": {},
+      "id": "mcp:docs",
+      "kind": "mcp",
+      "oauth": {
+       "componentId": "mcp:docs",
+       "id": "login_aac59c8b868d9f89",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serverUrl": "https://docs.example.com/mcp",
+       "serviceId": "docs"
+      },
+      "sourceName": "docs",
+      "sourcePath": "skills/a/agents/openai.yaml",
+      "transport": "http",
+      "url": [
+       "https://docs.example.com/mcp"
+      ]
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "desk",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "codex",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "ecosystem": "codex",
+     "entryName": "desk",
+     "kind": "marketplace",
+     "locator": "https://github.com/openai/plugins",
+     "pluginPath": "plugins/desk",
+     "repository": "https://github.com/openai/plugins"
+    },
+    "tree": [
+     {
+      "bytes": 75,
+      "digest": "sha256:65d5ba314537b0bcc718c0d40c8bc64d2f1f80af26118150ed909c70ff1a05d3",
+      "kind": "file",
+      "mode": 420,
+      "path": ".agents/skills/b/SKILL.md"
+     },
+     {
+      "bytes": 82,
+      "digest": "sha256:69292797f93aa9647904be7dd28152c8d6280907e77006e16016c133050ea209",
+      "kind": "file",
+      "mode": 420,
+      "path": ".app.json"
+     },
+     {
+      "bytes": 242,
+      "digest": "sha256:f9943fa404a3465c4b9f558797e758ea949d8dea1502a6d745434266bdc6c5f8",
+      "kind": "file",
+      "mode": 420,
+      "path": ".codex-plugin/plugin.json"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:6bb6e5d222cbef6a7a82082ea44d8b44248930c1c9198fa6ccdc8591eaa1bcb2",
+      "kind": "file",
+      "mode": 420,
+      "path": "commands/run.md"
+     },
+     {
+      "bytes": 83,
+      "digest": "sha256:e54600d94dc5b61e64dd725e7c437d12071a35d79dd407b94d142efa4951a407",
+      "kind": "file",
+      "mode": 420,
+      "path": "more.json"
+     },
+     {
+      "bytes": 427,
+      "digest": "sha256:5a0b41c1818924b228bed1ebf0e465b38246d37b000f8dcd5d0d3db02077b46a",
+      "kind": "file",
+      "mode": 420,
+      "path": "servers.json"
+     },
+     {
+      "bytes": 75,
+      "digest": "sha256:5ad28cc0c8e927167440c14bae0bf3f869bccc200d217da9fde77d610ffabe15",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/a/SKILL.md"
+     },
+     {
+      "bytes": 432,
+      "digest": "sha256:62c9bb34bc220b4c961e5edafa1e15f780d3f55cb77ab77fd0be77d045926231",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/a/agents/openai.yaml"
+     }
+    ],
+    "treeDigest": "sha256:e76d0acfe0ee947f8bb8852ebf250d2e66897eea0fe7fbab4f1b92a90480a433",
+    "version": "0.1.0"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "a portable manifest beside Claude's": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "plugin.json": "{\n  \"description\": \"Portable\",\n  \"name\": \"both\"\n}\n",
+    ".claude-plugin/plugin.json": "{\n  \"mcpServers\": {\n    \"a\": {\n      \"type\": \"http\",\n      \"url\": \"https://a.example.com/mcp\"\n    }\n  },\n  \"name\": \"claude's\",\n  \"version\": \"3.0.0\"\n}\n",
+    "skills/a/SKILL.md": "---\nname: a\ndescription: What a does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n"
+   },
+   "definition": {
+    "defaults": {},
+    "description": "Portable",
+    "diagnostics": [],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "skills/a",
+      "display": {
+       "shortDescription": "What a does"
+      },
+      "id": "skill:skills/a/SKILL.md",
+      "instruction": [
+       "---\nname: a\ndescription: What a does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "literal",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "a",
+      "sourcePath": "skills/a/SKILL.md"
+     },
+     {
+      "headers": {},
+      "id": "mcp:a",
+      "kind": "mcp",
+      "oauth": {
+       "componentId": "mcp:a",
+       "id": "login_be093045049c64a9",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serverUrl": "https://a.example.com/mcp",
+       "serviceId": "a"
+      },
+      "sourceName": "a",
+      "sourcePath": ".claude-plugin/plugin.json",
+      "transport": "http",
+      "url": [
+       "https://a.example.com/mcp"
+      ]
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "both",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "codex",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 150,
+      "digest": "sha256:fb057a145d76d70f1f7c30ca9cfb44caac967a1325b59b6db8c2ab3fc105abc8",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "bytes": 50,
+      "digest": "sha256:2151250c132b6c65ba5557d91724332416c3a3e4b14b86908b7d1c87e9a0035b",
+      "kind": "file",
+      "mode": 420,
+      "path": "plugin.json"
+     },
+     {
+      "bytes": 75,
+      "digest": "sha256:5ad28cc0c8e927167440c14bae0bf3f869bccc200d217da9fde77d610ffabe15",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/a/SKILL.md"
+     }
+    ],
+    "treeDigest": "sha256:fd3a4d042ea1381606a084faa465a3ddbbdadd5a842d7fa0fd09daa04b48b5ff",
+    "version": "3.0.0"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "opencode in a folder": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "opencode.jsonc": "{\n  \"mcp\": {\n    \"a\": {\n      \"command\": [\n        \"new\",\n        \"${user_config.key}\"\n      ],\n      \"environment\": {\n        \"TOKEN\": \"Bearer t\"\n      },\n      \"type\": \"local\"\n    },\n    \"servers\": {\n      \"a\": {\n        \"command\": [\n          \"old\"\n        ],\n        \"type\": \"local\"\n      },\n      \"b\": {\n        \"transport\": \"sse\",\n        \"type\": \"remote\",\n        \"url\": \"https://b.example.com/mcp\"\n      }\n    },\n    \"timeout\": 3\n  }\n}\n",
+    "package.json": "{\n  \"description\": \"For OpenCode\",\n  \"exports\": {\n    \".\": {\n      \"default\": \"./missing.js\",\n      \"import\": \"./index.js\"\n    }\n  },\n  \"main\": \"./index.js\",\n  \"name\": \"opencode-kit\",\n  \"version\": \"1.2.3\"\n}\n",
+    "index.js": "export default {}\n",
+    ".opencode/plugins/other.ts": "export default {}\n",
+    "plugin/deep/one.mjs": "export default {}\n",
+    ".opencode/agent/helper.md": "---\ndescription: d\n---\nHelp\n",
+    "commands/git/push.md": "Push\n",
+    "skill/a/SKILL.md": "---\nname: a\ndescription: What a does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "agents.md": "None\n"
+   },
+   "definition": {
+    "defaults": {},
+    "description": "For OpenCode",
+    "diagnostics": [
+     {
+      "code": "missing-entry",
+      "message": "Native module entry is missing",
+      "path": "missing.js"
+     }
+    ],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "skill/a",
+      "display": {
+       "shortDescription": "What a does"
+      },
+      "id": "skill:skill/a/SKILL.md",
+      "instruction": [
+       "---\nname: a\ndescription: What a does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "opencode",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "a",
+      "sourcePath": "skill/a/SKILL.md"
+     },
+     {
+      "id": "opencode-plugin:.opencode/plugins/other.ts",
+      "kind": "opencode-plugin",
+      "sourceName": "other",
+      "sourcePath": ".opencode/plugins/other.ts",
+      "target": {
+       "entry": ".opencode/plugins/other.ts",
+       "kind": "file"
+      }
+     },
+     {
+      "id": "opencode-plugin:plugin/deep/one.mjs",
+      "kind": "opencode-plugin",
+      "sourceName": "one",
+      "sourcePath": "plugin/deep/one.mjs",
+      "target": {
+       "entry": "plugin/deep/one.mjs",
+       "kind": "file"
+      }
+     },
+     {
+      "id": "opencode-plugin:index.js",
+      "kind": "opencode-plugin",
+      "sourceName": "opencode-kit",
+      "sourcePath": "index.js",
+      "target": {
+       "entry": "index.js",
+       "kind": "file"
+      }
+     },
+     {
+      "id": "agent:.opencode/agent/helper.md",
+      "instruction": [
+       "---\ndescription: d\n---\nHelp\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "literal",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "agent",
+      "sourceName": "helper",
+      "sourcePath": ".opencode/agent/helper.md"
+     },
+     {
+      "id": "command:commands/git/push.md",
+      "instruction": [
+       "Push\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "opencode",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "git/push",
+      "sourcePath": "commands/git/push.md"
+     },
+     {
+      "headers": {},
+      "id": "mcp:b",
+      "kind": "mcp",
+      "oauth": {
+       "componentId": "mcp:b",
+       "id": "login_f1c77a910e419acd",
+       "kind": "mcp-oauth",
+       "required": false,
+       "serverUrl": "https://b.example.com/mcp",
+       "serviceId": "b"
+      },
+      "sourceName": "b",
+      "sourcePath": "opencode.jsonc",
+      "transport": "sse",
+      "url": [
+       "https://b.example.com/mcp"
+      ]
+     },
+     {
+      "command": [
+       [
+        "new"
+       ],
+       [
+        {
+         "option": "key"
+        }
+       ]
+      ],
+      "environment": {
+       "TOKEN": [
+        "Bearer ",
+        {
+         "secret": "need_69e5d8a01fe099aa"
+        }
+       ]
+      },
+      "forwardEnvironment": [],
+      "id": "mcp:a",
+      "kind": "mcp",
+      "sourceName": "a",
+      "sourcePath": "opencode.jsonc",
+      "transport": "stdio"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "opencode-kit",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "opencode",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": true
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [
+     {
+      "componentId": "mcp:a",
+      "id": "need_69e5d8a01fe099aa",
+      "label": "TOKEN",
+      "targets": [
+       {
+        "file": "opencode.jsonc",
+        "pointer": "/mcp/a/environment/TOKEN"
+       }
+      ]
+     }
+    ],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 28,
+      "digest": "sha256:9a04f4bc3fa4804e1352e855afc3b3936e6604d9ff7bbc92a094ca4cdfb03ef4",
+      "kind": "file",
+      "mode": 420,
+      "path": ".opencode/agent/helper.md"
+     },
+     {
+      "bytes": 18,
+      "digest": "sha256:fc00d19bc94e10c24f07bd9be1c2bb24d4978856963c5a68745338ecbf131dfc",
+      "kind": "file",
+      "mode": 420,
+      "path": ".opencode/plugins/other.ts"
+     },
+     {
+      "bytes": 5,
+      "digest": "sha256:af5d8a21858f42808c9bcc17012b77bcc2fd6ab3b071dbd4a05f13f410470541",
+      "kind": "file",
+      "mode": 420,
+      "path": "agents.md"
+     },
+     {
+      "bytes": 5,
+      "digest": "sha256:bd311aa15cabe748670d5b0ed81d3da8be6ef8a21810db3311c573d066aca6ea",
+      "kind": "file",
+      "mode": 420,
+      "path": "commands/git/push.md"
+     },
+     {
+      "bytes": 18,
+      "digest": "sha256:fc00d19bc94e10c24f07bd9be1c2bb24d4978856963c5a68745338ecbf131dfc",
+      "kind": "file",
+      "mode": 420,
+      "path": "index.js"
+     },
+     {
+      "bytes": 473,
+      "digest": "sha256:873af7af68041d96a5a5fa738623c0216b907674d13c92c34c32bcc5b82b1014",
+      "kind": "file",
+      "mode": 420,
+      "path": "opencode.jsonc"
+     },
+     {
+      "bytes": 207,
+      "digest": "sha256:6c708cfdb1c093ea36da7ee443dac027084957970b527a4ffbaf4452df5a43fb",
+      "kind": "file",
+      "mode": 420,
+      "path": "package.json"
+     },
+     {
+      "bytes": 18,
+      "digest": "sha256:fc00d19bc94e10c24f07bd9be1c2bb24d4978856963c5a68745338ecbf131dfc",
+      "kind": "file",
+      "mode": 420,
+      "path": "plugin/deep/one.mjs"
+     },
+     {
+      "bytes": 75,
+      "digest": "sha256:5ad28cc0c8e927167440c14bae0bf3f869bccc200d217da9fde77d610ffabe15",
+      "kind": "file",
+      "mode": 420,
+      "path": "skill/a/SKILL.md"
+     }
+    ],
+    "treeDigest": "sha256:f89ccd335e432061d937768771f6908565dee115d8275c00bfae0a5edbd08019",
+    "version": "1.2.3"
+   },
+   "changed": {
+    "opencode.jsonc": "ewogICJtY3AiOiB7CiAgICAiYSI6IHsKICAgICAgImNvbW1hbmQiOiBbCiAgICAgICAgIm5ldyIsCiAgICAgICAgIiR7dXNlcl9jb25maWcua2V5fSIKICAgICAgXSwKICAgICAgImVudmlyb25tZW50IjogewogICAgICAgICJUT0tFTiI6ICJCZWFyZXIge3NlY3JldDpuZWVkXzY5ZTVkOGEwMWZlMDk5YWF9IgogICAgICB9LAogICAgICAidHlwZSI6ICJsb2NhbCIKICAgIH0sCiAgICAic2VydmVycyI6IHsKICAgICAgImEiOiB7CiAgICAgICAgImNvbW1hbmQiOiBbCiAgICAgICAgICAib2xkIgogICAgICAgIF0sCiAgICAgICAgInR5cGUiOiAibG9jYWwiCiAgICAgIH0sCiAgICAgICJiIjogewogICAgICAgICJ0cmFuc3BvcnQiOiAic3NlIiwKICAgICAgICAidHlwZSI6ICJyZW1vdGUiLAogICAgICAgICJ1cmwiOiAiaHR0cHM6Ly9iLmV4YW1wbGUuY29tL21jcCIKICAgICAgfQogICAgfSwKICAgICJ0aW1lb3V0IjogMwogIH0KfQo="
+   },
+   "credentials": {
+    "need_69e5d8a01fe099aa": "t"
+   }
+  },
+  "opencode from npm": {
+   "source": {
+    "kind": "npm",
+    "locator": "opencode-kit",
+    "ecosystem": "opencode",
+    "entryName": "opencode-kit",
+    "version": "1.2.3",
+    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "package.json": "{\n  \"description\": \"For OpenCode\",\n  \"exports\": {\n    \".\": {\n      \"default\": \"./missing.js\",\n      \"import\": \"./index.js\"\n    }\n  },\n  \"main\": \"./index.js\",\n  \"name\": \"opencode-kit\",\n  \"version\": \"1.2.3\"\n}\n",
+    "index.js": "export default {}\n"
+   },
+   "definition": {
+    "defaults": {},
+    "description": "For OpenCode",
+    "diagnostics": [
+     {
+      "code": "missing-entry",
+      "message": "Native module entry is missing",
+      "path": "missing.js"
+     }
+    ],
+    "entries": [
+     {
+      "id": "opencode-plugin:index.js",
+      "kind": "opencode-plugin",
+      "sourceName": "opencode-kit",
+      "sourcePath": "index.js",
+      "target": {
+       "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+       "kind": "npm",
+       "package": "opencode-kit",
+       "version": "1.2.3"
+      }
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "opencode-kit",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "opencode",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": true
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "ecosystem": "opencode",
+     "entryName": "opencode-kit",
+     "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+     "kind": "npm",
+     "locator": "opencode-kit",
+     "version": "1.2.3"
+    },
+    "tree": [
+     {
+      "bytes": 18,
+      "digest": "sha256:fc00d19bc94e10c24f07bd9be1c2bb24d4978856963c5a68745338ecbf131dfc",
+      "kind": "file",
+      "mode": 420,
+      "path": "index.js"
+     },
+     {
+      "bytes": 207,
+      "digest": "sha256:6c708cfdb1c093ea36da7ee443dac027084957970b527a4ffbaf4452df5a43fb",
+      "kind": "file",
+      "mode": 420,
+      "path": "package.json"
+     }
+    ],
+    "treeDigest": "sha256:6411808271b738f37f67428d0ad6d90e8b3c7c25b316521b2dedfdf32abd0313",
+    "version": "1.2.3"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "opencode from npm without an exact version": {
+   "source": {
+    "kind": "npm",
+    "locator": "opencode-kit",
+    "ecosystem": "opencode",
+    "entryName": "opencode-kit",
+    "version": "^1.2.3",
+    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "package.json": "{\n  \"description\": \"For OpenCode\",\n  \"exports\": {\n    \".\": {\n      \"default\": \"./missing.js\",\n      \"import\": \"./index.js\"\n    }\n  },\n  \"main\": \"./index.js\",\n  \"name\": \"opencode-kit\",\n  \"version\": \"1.2.3\"\n}\n",
+    "index.js": "export default {}\n"
+   },
+   "definition": {
+    "defaults": {},
+    "description": "For OpenCode",
+    "diagnostics": [
+     {
+      "code": "missing-entry",
+      "message": "Native module entry is missing",
+      "path": "missing.js"
+     },
+     {
+      "code": "invalid-definition",
+      "message": "OpenCode npm plugin requires an exact version and sha512 integrity",
+      "path": "index.js",
+      "sourceName": "opencode-kit"
+     }
+    ],
+    "entries": [],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "opencode-kit",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "opencode",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "ecosystem": "opencode",
+     "entryName": "opencode-kit",
+     "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+     "kind": "npm",
+     "locator": "opencode-kit",
+     "version": "^1.2.3"
+    },
+    "tree": [
+     {
+      "bytes": 18,
+      "digest": "sha256:fc00d19bc94e10c24f07bd9be1c2bb24d4978856963c5a68745338ecbf131dfc",
+      "kind": "file",
+      "mode": 420,
+      "path": "index.js"
+     },
+     {
+      "bytes": 207,
+      "digest": "sha256:6c708cfdb1c093ea36da7ee443dac027084957970b527a4ffbaf4452df5a43fb",
+      "kind": "file",
+      "mode": 420,
+      "path": "package.json"
+     }
+    ],
+    "treeDigest": "sha256:6411808271b738f37f67428d0ad6d90e8b3c7c25b316521b2dedfdf32abd0313",
+    "version": "1.2.3"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "a marketplace entry that is the manifest": {
+   "source": {
+    "kind": "marketplace",
+    "locator": "https://github.com/anthropics/skills",
+    "repository": "https://github.com/anthropics/skills",
+    "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "pluginPath": ".",
+    "ecosystem": "claude",
+    "entryName": "documents"
+   },
+   "entry": {
+    "strict": false,
+    "fields": {
+     "hooks": {
+      "Stop": [
+       {
+        "hooks": [
+         {
+          "command": "done",
+          "type": "command"
+         }
+        ]
+       }
+      ]
+     },
+     "mcpServers": {
+      "files": {
+       "command": "files",
+       "env": {
+        "FILES_TOKEN": "ghp_entry"
+       }
+      }
+     },
+     "skills": [
+      "./skills/a"
+     ],
+     "version": "2.0.0"
+    }
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "skills/a/SKILL.md": "---\nname: a\ndescription: What a does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "skills/b/SKILL.md": "---\nname: b\ndescription: What b does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "LICENSE": "x\n",
+    ".claude-plugin/marketplace.json": "{}\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "skills/a",
+      "display": {
+       "shortDescription": "What a does"
+      },
+      "id": "skill:skills/a/SKILL.md",
+      "instruction": [
+       "---\nname: a\ndescription: What a does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "a",
+      "sourcePath": "skills/a/SKILL.md"
+     },
+     {
+      "dependencies": [],
+      "directory": "skills/b",
+      "display": {
+       "shortDescription": "What b does"
+      },
+      "id": "skill:skills/b/SKILL.md",
+      "instruction": [
+       "---\nname: b\ndescription: What b does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "b",
+      "sourcePath": "skills/b/SKILL.md"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "done"
+       ],
+       "event": "Stop",
+       "onFailure": "continue",
+       "order": 0,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/marketplace.json#Stop/0/0",
+      "kind": "hook",
+      "sourceName": "Stop",
+      "sourcePath": ".claude-plugin/marketplace.json"
+     },
+     {
+      "command": [
+       [
+        "files"
+       ]
+      ],
+      "environment": {
+       "FILES_TOKEN": [
+        {
+         "secret": "need_49165697c2aea20c"
+        }
+       ]
+      },
+      "forwardEnvironment": [],
+      "id": "mcp:files",
+      "kind": "mcp",
+      "sourceName": "files",
+      "sourcePath": ".claude-plugin/marketplace.json",
+      "transport": "stdio"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "documents",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [
+     {
+      "componentId": "mcp:files",
+      "id": "need_49165697c2aea20c",
+      "label": "FILES_TOKEN",
+      "targets": [
+       {
+        "file": ".claude-plugin/marketplace.json",
+        "pointer": "/mcpServers/files/env/FILES_TOKEN"
+       }
+      ]
+     }
+    ],
+    "source": {
+     "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "ecosystem": "claude",
+     "entryName": "documents",
+     "kind": "marketplace",
+     "locator": "https://github.com/anthropics/skills",
+     "pluginPath": ".",
+     "repository": "https://github.com/anthropics/skills"
+    },
+    "tree": [
+     {
+      "bytes": 378,
+      "digest": "sha256:77372de5d70b10fdae52a8e75e8085b4cc8185cdbde6ef4c05a1c6231d30d312",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/marketplace.json"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac",
+      "kind": "file",
+      "mode": 420,
+      "path": "LICENSE"
+     },
+     {
+      "bytes": 75,
+      "digest": "sha256:5ad28cc0c8e927167440c14bae0bf3f869bccc200d217da9fde77d610ffabe15",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/a/SKILL.md"
+     },
+     {
+      "bytes": 75,
+      "digest": "sha256:65d5ba314537b0bcc718c0d40c8bc64d2f1f80af26118150ed909c70ff1a05d3",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/b/SKILL.md"
+     }
+    ],
+    "treeDigest": "sha256:82c8ac31ebef8e00b21bdab9decd0b5479532a60f2f499f352afb201e33792b3",
+    "version": "2.0.0"
+   },
+   "changed": {
+    ".claude-plugin/marketplace.json": "ewogICJob29rcyI6IHsKICAgICJTdG9wIjogWwogICAgICB7CiAgICAgICAgImhvb2tzIjogWwogICAgICAgICAgewogICAgICAgICAgICAiY29tbWFuZCI6ICJkb25lIiwKICAgICAgICAgICAgInR5cGUiOiAiY29tbWFuZCIKICAgICAgICAgIH0KICAgICAgICBdCiAgICAgIH0KICAgIF0KICB9LAogICJtY3BTZXJ2ZXJzIjogewogICAgImZpbGVzIjogewogICAgICAiY29tbWFuZCI6ICJmaWxlcyIsCiAgICAgICJlbnYiOiB7CiAgICAgICAgIkZJTEVTX1RPS0VOIjogIntzZWNyZXQ6bmVlZF80OTE2NTY5N2MyYWVhMjBjfSIKICAgICAgfQogICAgfQogIH0sCiAgInNraWxscyI6IFsKICAgICIuL3NraWxscy9hIgogIF0sCiAgInZlcnNpb24iOiAiMi4wLjAiCn0K"
+   },
+   "credentials": {
+    "need_49165697c2aea20c": "ghp_entry"
+   }
+  },
+  "a marketplace entry that adds to the manifest": {
+   "source": {
+    "kind": "marketplace",
+    "locator": "https://github.com/anthropics/skills",
+    "repository": "https://github.com/anthropics/skills",
+    "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "pluginPath": ".",
+    "ecosystem": "claude",
+    "entryName": "documents"
+   },
+   "entry": {
+    "strict": true,
+    "fields": {
+     "commands": "./x.md",
+     "hooks": {
+      "hooks": {
+       "Stop": [
+        {
+         "hooks": [
+          {
+           "command": "theirs",
+           "type": "command"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "mcpServers": {
+      "left": {
+       "command": "out"
+      }
+     }
+    }
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    ".claude-plugin/plugin.json": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"end\",\n            \"type\": \"command\"\n          }\n        ]\n      }\n    ],\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"mine\",\n            \"type\": \"command\"\n          }\n        ]\n      }\n    ]\n  },\n  \"name\": \"mine\"\n}\n",
+    "x.md": "X\n",
+    ".claude-plugin/marketplace.json": "{}\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [],
+    "entries": [
+     {
+      "id": "command:x.md",
+      "instruction": [
+       "X\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "command",
+      "sourceName": "x",
+      "sourcePath": "x.md"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "end"
+       ],
+       "event": "SessionEnd",
+       "onFailure": "continue",
+       "order": 0,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/plugin.json#SessionEnd/0/0",
+      "kind": "hook",
+      "sourceName": "SessionEnd",
+      "sourcePath": ".claude-plugin/plugin.json"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "theirs"
+       ],
+       "event": "Stop",
+       "onFailure": "continue",
+       "order": 1,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/marketplace.json#Stop/0/0",
+      "kind": "hook",
+      "sourceName": "Stop",
+      "sourcePath": ".claude-plugin/marketplace.json"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "mine",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "ecosystem": "claude",
+     "entryName": "documents",
+     "kind": "marketplace",
+     "locator": "https://github.com/anthropics/skills",
+     "pluginPath": ".",
+     "repository": "https://github.com/anthropics/skills"
+    },
+    "tree": [
+     {
+      "bytes": 3,
+      "digest": "sha256:ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/marketplace.json"
+     },
+     {
+      "bytes": 345,
+      "digest": "sha256:09d6beb32e47f147ae7d642c61f34b6808667b2a239b14ed6a1561f317f8e242",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:7058299627365fc7a3dd7840fd3d56f29306cd30c0f2c13cb500fe79617290ff",
+      "kind": "file",
+      "mode": 420,
+      "path": "x.md"
+     }
+    ],
+    "treeDigest": "sha256:2b56fe46e940c3d6a7ea0364be127cddc89b781189167bfbde717b0959efcce7"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "a marketplace entry that contradicts the manifest": {
+   "source": {
+    "kind": "marketplace",
+    "locator": "https://github.com/anthropics/skills",
+    "repository": "https://github.com/anthropics/skills",
+    "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "pluginPath": ".",
+    "ecosystem": "claude",
+    "entryName": "documents"
+   },
+   "entry": {
+    "strict": false,
+    "fields": {
+     "commands": "./x.md",
+     "hooks": "./hooks.json"
+    }
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    ".claude-plugin/plugin.json": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"end\",\n            \"type\": \"command\"\n          }\n        ]\n      }\n    ],\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"command\": \"mine\",\n            \"type\": \"command\"\n          }\n        ]\n      }\n    ]\n  },\n  \"name\": \"mine\"\n}\n",
+    "x.md": "X\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [
+     {
+      "code": "invalid-definition",
+      "message": "Plugin has conflicting manifests: both plugin.json and marketplace entry specify components",
+      "path": ".claude-plugin/marketplace.json"
+     }
+    ],
+    "entries": [
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "end"
+       ],
+       "event": "SessionEnd",
+       "onFailure": "continue",
+       "order": 0,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/plugin.json#SessionEnd/0/0",
+      "kind": "hook",
+      "sourceName": "SessionEnd",
+      "sourcePath": ".claude-plugin/plugin.json"
+     },
+     {
+      "hook": {
+       "async": false,
+       "asyncRewake": false,
+       "command": [
+        "mine"
+       ],
+       "event": "Stop",
+       "onFailure": "continue",
+       "order": 1,
+       "scope": {
+        "kind": "package"
+       },
+       "timeoutSeconds": 600,
+       "type": "command"
+      },
+      "id": "hook:.claude-plugin/plugin.json#Stop/0/0",
+      "kind": "hook",
+      "sourceName": "Stop",
+      "sourcePath": ".claude-plugin/plugin.json"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "mine",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "ecosystem": "claude",
+     "entryName": "documents",
+     "kind": "marketplace",
+     "locator": "https://github.com/anthropics/skills",
+     "pluginPath": ".",
+     "repository": "https://github.com/anthropics/skills"
+    },
+    "tree": [
+     {
+      "bytes": 345,
+      "digest": "sha256:09d6beb32e47f147ae7d642c61f34b6808667b2a239b14ed6a1561f317f8e242",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:7058299627365fc7a3dd7840fd3d56f29306cd30c0f2c13cb500fe79617290ff",
+      "kind": "file",
+      "mode": 420,
+      "path": "x.md"
+     }
+    ],
+    "treeDigest": "sha256:b198e1656404bac425eda303d29a7f6e57498c2d3c7e3d566ff86d506876866c"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "a folder with one skill in a folder": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "notes/SKILL.md": "---\nname: notes\ndescription: What notes does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "notes/list.txt": "a\n",
+    "README.md": "x\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "notes",
+      "display": {
+       "shortDescription": "What notes does"
+      },
+      "id": "skill:notes/SKILL.md",
+      "instruction": [
+       "---\nname: notes\ndescription: What notes does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "notes",
+      "sourcePath": "notes/SKILL.md"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "notes",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 2,
+      "digest": "sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac",
+      "kind": "file",
+      "mode": 420,
+      "path": "README.md"
+     },
+     {
+      "bytes": 83,
+      "digest": "sha256:406d6565028798b204da54856c9bc47705a372a69bd623cf94134488429b82f8",
+      "kind": "file",
+      "mode": 420,
+      "path": "notes/SKILL.md"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "kind": "file",
+      "mode": 420,
+      "path": "notes/list.txt"
+     }
+    ],
+    "treeDigest": "sha256:0f1f4a3c6be20a308a721807c121e8ee42c46c59f1a26ff0d731485cd92a67aa"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "a folder that is a skill": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit",
+    "entryName": "kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "SKILL.md": "---\nname: Notes skill\ndescription: What Notes skill does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "list.txt": "a\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "",
+      "display": {
+       "shortDescription": "What Notes skill does"
+      },
+      "id": "skill:SKILL.md",
+      "instruction": [
+       "---\nname: Notes skill\ndescription: What Notes skill does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "Notes skill",
+      "sourcePath": "SKILL.md"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "kit",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "skill",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "entryName": "kit",
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 95,
+      "digest": "sha256:d5eb90b97686d67d25edd92cbd6e0aa3d161e888d1080a83190a5d737471361d",
+      "kind": "file",
+      "mode": 420,
+      "path": "SKILL.md"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "kind": "file",
+      "mode": 420,
+      "path": "list.txt"
+     }
+    ],
+    "treeDigest": "sha256:c8e9966e0697c95563528b625347c168efabd893955c4907d656810c09346cfa"
+   },
+   "changed": {},
+   "credentials": {}
+  },
+  "what a plugin tells of its connectors": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    ".claude-plugin/plugin.json": "{\n  \"name\": \"told\"\n}\n",
+    ".mcp.json": "{\n  \"mcpServers\": {\n    \"account\": {\n      \"type\": \"http\",\n      \"url\": \"https://account.example.com/mcp\"\n    },\n    \"app\": {\n      \"command\": \"app-server\"\n    },\n    \"header\": {\n      \"headers\": {\n        \"X-Who\": \"me\"\n      },\n      \"type\": \"http\",\n      \"url\": \"https://header.example.com/mcp\"\n    },\n    \"key\": {\n      \"command\": \"key-server\"\n    },\n    \"open\": {\n      \"type\": \"http\",\n      \"url\": \"https://open.example.com/mcp\"\n    },\n    \"unfit\": {\n      \"command\": \"unfit\"\n    },\n    \"wrong\": {\n      \"command\": \"wrong\"\n    }\n  }\n}\n",
+    ".codepuppy-plugin/connectors.json": "{\n  \"connectors\": {\n    \"account\": {\n      \"auth\": {\n        \"mode\": \"oauth\",\n        \"required\": true\n      },\n      \"displayName\": \"Account\"\n    },\n    \"app\": {\n      \"declaredTools\": [\n        {\n          \"name\": \"render\",\n          \"readOnlyHint\": false,\n          \"title\": \"Render\"\n        }\n      ],\n      \"localApp\": {\n        \"bundleId\": \"org.blender.app\",\n        \"loopbackPorts\": [\n          9876\n        ],\n        \"name\": \"Blender\"\n      }\n    },\n    \"header\": {\n      \"auth\": {\n        \"header\": \"X-Who\",\n        \"label\": \"Who\",\n        \"mode\": \"secret\"\n      }\n    },\n    \"key\": {\n      \"auth\": {\n        \"description\": \"From the settings\",\n        \"env\": \"WHO_AM_I\",\n        \"helpUrl\": \"https://key.example.com/help\",\n        \"label\": \"Your key\",\n        \"mode\": \"secret\",\n        \"optional\": true\n      }\n    },\n    \"open\": {\n      \"auth\": {\n        \"mode\": \"none\"\n      },\n      \"defaultEnabled\": false,\n      \"shortDescription\": \"Open\"\n    },\n    \"unfit\": {\n      \"localApp\": {\n        \"name\": \"\"\n      }\n    },\n    \"wrong\": {\n      \"colour\": \"red\"\n    }\n  },\n  \"schemaVersion\": 1\n}\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [
+     {
+      "code": "invalid-definition",
+      "field": "/connectors/unfit",
+      "message": "Invalid connector metadata",
+      "path": ".codepuppy-plugin/connectors.json"
+     },
+     {
+      "code": "invalid-definition",
+      "field": "/connectors/wrong",
+      "message": "Invalid connector metadata",
+      "path": ".codepuppy-plugin/connectors.json"
+     }
+    ],
+    "entries": [
+     {
+      "display": {
+       "displayName": "Account"
+      },
+      "headers": {},
+      "id": "mcp:account",
+      "kind": "mcp",
+      "oauth": {
+       "componentId": "mcp:account",
+       "id": "login_1c96556eb820edc6",
+       "kind": "mcp-oauth",
+       "oauth": {},
+       "required": true,
+       "serverUrl": "https://account.example.com/mcp",
+       "serviceId": "account"
+      },
+      "sourceName": "account",
+      "sourcePath": ".mcp.json",
+      "transport": "http",
+      "url": [
+       "https://account.example.com/mcp"
+      ]
+     },
+     {
+      "command": [
+       [
+        "app-server"
+       ]
+      ],
+      "declaredTools": [
+       {
+        "name": "render",
+        "readOnlyHint": false,
+        "title": "Render"
+       }
+      ],
+      "environment": {},
+      "forwardEnvironment": [],
+      "id": "mcp:app",
+      "kind": "mcp",
+      "localApp": {
+       "bundleId": "org.blender.app",
+       "name": "Blender"
+      },
+      "loopbackPorts": [
+       9876
+      ],
+      "sourceName": "app",
+      "sourcePath": ".mcp.json",
+      "transport": "stdio"
+     },
+     {
+      "headers": {
+       "X-Who": [
+        {
+         "secret": "need_f056b11bfaa621d1"
+        }
+       ]
+      },
+      "id": "mcp:header",
+      "kind": "mcp",
+      "oauth": false,
+      "sourceName": "header",
+      "sourcePath": ".mcp.json",
+      "transport": "http",
+      "url": [
+       "https://header.example.com/mcp"
+      ]
+     },
+     {
+      "command": [
+       [
+        "key-server"
+       ]
+      ],
+      "environment": {
+       "WHO_AM_I": [
+        {
+         "environment": {
+          "default": [
+           {
+            "secret": "need_bc892b6e5d28a707"
+           }
+          ],
+          "name": "WHO_AM_I"
+         }
+        }
+       ]
+      },
+      "forwardEnvironment": [],
+      "id": "mcp:key",
+      "kind": "mcp",
+      "sourceName": "key",
+      "sourcePath": ".mcp.json",
+      "transport": "stdio"
+     },
+     {
+      "defaultEnabled": false,
+      "display": {
+       "shortDescription": "Open"
+      },
+      "headers": {},
+      "id": "mcp:open",
+      "kind": "mcp",
+      "oauth": false,
+      "sourceName": "open",
+      "sourcePath": ".mcp.json",
+      "transport": "http",
+      "url": [
+       "https://open.example.com/mcp"
+      ]
+     },
+     {
+      "command": [
+       [
+        "unfit"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": [],
+      "id": "mcp:unfit",
+      "kind": "mcp",
+      "sourceName": "unfit",
+      "sourcePath": ".mcp.json",
+      "transport": "stdio"
+     },
+     {
+      "command": [
+       [
+        "wrong"
+       ]
+      ],
+      "environment": {},
+      "forwardEnvironment": [],
+      "id": "mcp:wrong",
+      "kind": "mcp",
+      "sourceName": "wrong",
+      "sourcePath": ".mcp.json",
+      "transport": "stdio"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "told",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 8
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [
+     {
+      "componentId": "mcp:header",
+      "id": "need_f056b11bfaa621d1",
+      "label": "Who",
+      "targets": [
+       {
+        "file": ".mcp.json",
+        "pointer": "/mcpServers/header/headers/X-Who"
+       }
+      ]
+     },
+     {
+      "componentId": "mcp:key",
+      "description": "From the settings",
+      "helpUrl": "https://key.example.com/help",
+      "id": "need_bc892b6e5d28a707",
+      "label": "Your key",
+      "optional": true,
+      "targets": [
+       {
+        "file": ".mcp.json",
+        "pointer": "/mcpServers/key/env/WHO_AM_I"
+       }
+      ]
+     }
+    ],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 21,
+      "digest": "sha256:2abefc78d716c7ae5596eea4acc3c74424e196cc5f752324e23454cd3f5f4180",
+      "kind": "file",
+      "mode": 420,
+      "path": ".claude-plugin/plugin.json"
+     },
+     {
+      "bytes": 1101,
+      "digest": "sha256:72ad6d3adbd93214a694bd3d24d1ecb75e3b8b51ebf224220beaf705b45435bd",
+      "kind": "file",
+      "mode": 420,
+      "path": ".codepuppy-plugin/connectors.json"
+     },
+     {
+      "bytes": 743,
+      "digest": "sha256:75d02851329e9fc31b386d6ead4bbdb859911a9e647b8d716ffc8826d5b0fccc",
+      "kind": "file",
+      "mode": 420,
+      "path": ".mcp.json"
+     }
+    ],
+    "treeDigest": "sha256:fb3b0a96ca661fce0cf79e8d11c93b01bf310f4507c987a2193df6682b15f4fe"
+   },
+   "changed": {
+    ".mcp.json": "ewogICJtY3BTZXJ2ZXJzIjogewogICAgImFjY291bnQiOiB7CiAgICAgICJ0eXBlIjogImh0dHAiLAogICAgICAidXJsIjogImh0dHBzOi8vYWNjb3VudC5leGFtcGxlLmNvbS9tY3AiLAogICAgICAib2F1dGgiOiB7fQogICAgfSwKICAgICJhcHAiOiB7CiAgICAgICJjb21tYW5kIjogImFwcC1zZXJ2ZXIiCiAgICB9LAogICAgImhlYWRlciI6IHsKICAgICAgImhlYWRlcnMiOiB7CiAgICAgICAgIlgtV2hvIjogIntzZWNyZXQ6bmVlZF9mMDU2YjExYmZhYTYyMWQxfSIKICAgICAgfSwKICAgICAgInR5cGUiOiAiaHR0cCIsCiAgICAgICJ1cmwiOiAiaHR0cHM6Ly9oZWFkZXIuZXhhbXBsZS5jb20vbWNwIiwKICAgICAgIm9hdXRoIjogZmFsc2UKICAgIH0sCiAgICAia2V5IjogewogICAgICAiY29tbWFuZCI6ICJrZXktc2VydmVyIiwKICAgICAgIm9hdXRoIjogZmFsc2UsCiAgICAgICJlbnYiOiB7CiAgICAgICAgIldIT19BTV9JIjogIiR7V0hPX0FNX0k6LXtzZWNyZXQ6bmVlZF9iYzg5MmI2ZTVkMjhhNzA3fX0iCiAgICAgIH0KICAgIH0sCiAgICAib3BlbiI6IHsKICAgICAgInR5cGUiOiAiaHR0cCIsCiAgICAgICJ1cmwiOiAiaHR0cHM6Ly9vcGVuLmV4YW1wbGUuY29tL21jcCIsCiAgICAgICJvYXV0aCI6IGZhbHNlCiAgICB9LAogICAgInVuZml0IjogewogICAgICAiY29tbWFuZCI6ICJ1bmZpdCIKICAgIH0sCiAgICAid3JvbmciOiB7CiAgICAgICJjb21tYW5kIjogIndyb25nIgogICAgfQogIH0KfQo="
+   },
+   "credentials": {
+    "need_f056b11bfaa621d1": "me"
+   }
+  },
+  "claude with names in other scripts": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "skills/writing/SKILL.md": "---\nname: Writing\ndescription: What Writing does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "skills/writing/list.txt": "a\n",
+    "README.md": "说明\n",
+    "skills/writing/references/说明.md": "说明\n",
+    "skills/writing/references/示例.md": "示例\n",
+    "skills/writing/references/ガイド.md": "ガイド\n",
+    "skills/writing/references/がいど.md": "がいど\n",
+    "skills/writing/references/안내.md": "안내\n",
+    "skills/writing/references/한국어.md": "한국어\n",
+    "skills/writing/references/été.md": "été\n",
+    "skills/writing/references/zoo.md": "zoo\n",
+    "skills/writing/references/Überblick.md": "Überblick\n",
+    "skills/writing/references/Обзор.md": "Обзор\n",
+    "skills/writing/references/введение.md": "введение\n",
+    "skills/writing/references/🐶.md": "🐶\n",
+    "skills/writing/references/✅ done.md": "✅ done\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "skills/writing",
+      "display": {
+       "shortDescription": "What Writing does"
+      },
+      "id": "skill:skills/writing/SKILL.md",
+      "instruction": [
+       "---\nname: Writing\ndescription: What Writing does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "Writing",
+      "sourcePath": "skills/writing/SKILL.md"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "Writing",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 7,
+      "digest": "sha256:70a1610f8f66a178a00932d433461ef2e1c6aa979c957e66896ee9ef1c9629e6",
+      "kind": "file",
+      "mode": 420,
+      "path": "README.md"
+     },
+     {
+      "bytes": 87,
+      "digest": "sha256:ecf79f4fd57b1b5bf4ef9f12f3b5e452483e7ea2620e3196201fc27df2ad5f70",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/SKILL.md"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/list.txt"
+     },
+     {
+      "bytes": 4,
+      "digest": "sha256:9eb0294dc02883d2b8eefbbe5e9a54a2a1a0f37193b127a7d1dfb4cbd05f0ee6",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/zoo.md"
+     },
+     {
+      "bytes": 11,
+      "digest": "sha256:b41fb66f6f7b0cf9a6835f1d94d7371b6e0c0c800011ce7e56a451112f0bdce3",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/Überblick.md"
+     },
+     {
+      "bytes": 6,
+      "digest": "sha256:ac68ea8c75b70bbdab368d1d15defd92dbac45088a633fe8bab3355cb895dd77",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/été.md"
+     },
+     {
+      "bytes": 11,
+      "digest": "sha256:27ef122b2021ba661e26d9135b2712306b4e66a8830e3d0b1c93fdfa71dd3cb1",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/Обзор.md"
+     },
+     {
+      "bytes": 17,
+      "digest": "sha256:7dd66b8af8584c59576fbb20e9e9b397e0b8be1ed62e9e6509ba243a234ba7ab",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/введение.md"
+     },
+     {
+      "bytes": 9,
+      "digest": "sha256:a0996b10296cdac3705006785da4669388745d029adc320c6fa4c716762540b4",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/✅ done.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:18c68c19ec5d995cda32793f1e84fb3b6faf693969234457a36e62202eb4966e",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/がいど.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:d1ccb795d15874af3e576fa885ebec990254b08495c1faaa3cd44b2834226811",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/ガイド.md"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:44c4fe9da3b31b716330ca925aa533679a09b7647fd5c193497712c226bd6cc1",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/示例.md"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:70a1610f8f66a178a00932d433461ef2e1c6aa979c957e66896ee9ef1c9629e6",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/说明.md"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:e43f5363d9a32b85f56a4d2378283a647c698ecd597914847d974e67e97f7151",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/안내.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:b1ba7b7e959f2e077fb23fb72f2e5d967153b1502e91dab90ffac9a27fbf6046",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/한국어.md"
+     },
+     {
+      "bytes": 5,
+      "digest": "sha256:8890ce374cabbc70638ffa32507e16ca240fd1631907897c65b3e439dc2fa131",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/🐶.md"
+     }
+    ],
+    "treeDigest": "sha256:f010429eb044d29881140970ec039541e8e37e8121f44e8681ad7d061871ca7c"
+   },
+   "changed": {},
+   "credentials": {}
+  }
+ },
+ "markets": {
+  "claude": [
+   "[\"42crunch-api-security-testing\",null,{\"kind\":\"git\",\"url\":\"https://github.com/42Crunch-AI/claude-plugins.git\",\"commit\":\"faf5305385de8afed9468904e8639be737aff39e\",\"ref\":\"v1.5.5\",\"path\":\"plugins/api-security-testing\"}]",
+   "[\"adobe-for-creativity\",null,{\"kind\":\"git\",\"url\":\"https://github.com/adobe/skills.git\",\"commit\":\"0f487c9b1b98d8e62dfc80ee4d28b29f5471261f\",\"ref\":\"main\",\"path\":\"plugins/creative-cloud/adobe-for-creativity\"}]",
+   "[\"agent-sdk-dev\",null,{\"kind\":\"path\",\"path\":\"plugins/agent-sdk-dev\"}]",
+   "[\"agentforce-adlc\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SalesforceAIResearch/agentforce-adlc.git\",\"commit\":\"09bf1539d41f9ff355ba3eb5d05d4a75813423bb\"}]",
+   "[\"ai-plugins\",null,{\"kind\":\"git\",\"url\":\"https://github.com/endorlabs/ai-plugins.git\",\"commit\":\"2de00883bd2be8b8578b46ab09baf2c8731376de\"}]",
+   "[\"aikido\",null,{\"kind\":\"git\",\"url\":\"https://github.com/AikidoSec/aikido-claude-plugin.git\",\"commit\":\"75e45f337568bf3e0f5d99bc1b41d8844492df19\"}]",
+   "[\"airtable\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Airtable/skills.git\",\"commit\":\"812ee67f1fd3d76fb45ff8df40afaa0448602ba8\",\"ref\":\"main\",\"path\":\"plugins/airtable\"}]",
+   "[\"airwallex-agentos\",null,{\"kind\":\"git\",\"url\":\"https://github.com/airwallex/airwallex-marketplace.git\",\"commit\":\"877551077786664d1cbeb32013443291c66e69e6\",\"ref\":\"master\",\"path\":\"plugins/airwallex-agentos\"}]",
+   "[\"aiven\",null,{\"kind\":\"git\",\"url\":\"https://github.com/aiven/aiven-ai-plugins.git\",\"commit\":\"634f41d6852957cb9280e9245f2ea6f74645b4f1\"}]",
+   "[\"alloydb\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/alloydb.git\",\"commit\":\"f9b3280bdcfe8910451f00b2a40eb32685766cd1\"}]",
+   "[\"alloydb-omni\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/alloydb-omni.git\",\"commit\":\"37101e3f9aaf0bd4d0acaeee540a0da2fd773d00\"}]",
+   "[\"altimate-code\",null,{\"kind\":\"git\",\"url\":\"https://github.com/AltimateAI/altimate-claude-plugin.git\",\"commit\":\"b7c8f68b3dfd303ab3ccf2f43934098811dfe2aa\",\"ref\":\"main\",\"path\":\"plugins/altimate-code\"}]",
+   "[\"amazon-location-service\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"097fe8ad56d8a1d5e2c81d7880adf145553cf244\",\"ref\":\"main\",\"path\":\"plugins/amazon-location-service\"}]",
+   "[\"amd-skills\",[false,[\"skills\"]],{\"kind\":\"git\",\"url\":\"https://github.com/amd/skills.git\",\"commit\":\"6916fb371d1cba40757b223cf16b4cd4912b202f\",\"ref\":\"main\",\"path\":\"skills\"}]",
+   "[\"amplitude\",null,{\"kind\":\"git\",\"url\":\"https://github.com/amplitude/mcp-marketplace.git\",\"commit\":\"c4bcb5feff54cf3332290ee0071a2def2b1f149d\",\"ref\":\"main\",\"path\":\"plugins/amplitude\"}]",
+   "[\"apollo\",null,{\"kind\":\"git\",\"url\":\"https://github.com/apolloio/apollo-mcp-plugin.git\",\"commit\":\"bd0513c961f02105492fcff0d7d29c9cccf1ed23\"}]",
+   "[\"apollo-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/apollographql/skills.git\",\"commit\":\"c288eb80629dd2309eed81f23d693f66a452d043\"}]",
+   "[\"appwrite\",null,{\"kind\":\"git\",\"url\":\"https://github.com/appwrite/claude-plugin.git\",\"commit\":\"ab3c90b37c95b7068f0c064dc562cf21958e8e19\"}]",
+   "[\"asana\",null,{\"kind\":\"path\",\"path\":\"external_plugins/asana\"}]",
+   "[\"astronomer-data-agents\",null,{\"kind\":\"git\",\"url\":\"https://github.com/astronomer/agents.git\",\"commit\":\"35b9610bb2710c37ca11326c4cbf7818b6725fec\"}]",
+   "[\"atlan\",null,{\"kind\":\"git\",\"url\":\"https://github.com/atlanhq/agent-toolkit.git\",\"commit\":\"17b7ae3b4852a24a9271a55eb339dea0b38f1f60\"}]",
+   "[\"atlassian\",null,{\"kind\":\"git\",\"url\":\"https://github.com/atlassian/atlassian-mcp-server.git\",\"commit\":\"b74220d41142fae52b4f680c805b2ab81050991a\"}]",
+   "[\"atlassian-twg-cli\",null,{\"kind\":\"git\",\"url\":\"https://github.com/atlassian-labs/twg-plugins.git\",\"commit\":\"b3336ef63d45e2636ff411a922ed602244e0f3db\"}]",
+   "[\"atomic-agents\",null,{\"kind\":\"git\",\"url\":\"https://github.com/BrainBlend-AI/atomic-agents.git\",\"commit\":\"33d2ec94f42d4a65393a336e35edf21ee5700303\",\"path\":\"claude-plugin/atomic-agents\"}]",
+   "[\"auth0\",null,{\"kind\":\"git\",\"url\":\"https://github.com/auth0/agent-skills.git\",\"commit\":\"7b3821d533430eef35fd7406a87b7b8d02302bdf\",\"ref\":\"main\",\"path\":\"plugins/auth0\"}]",
+   "[\"aws-agents\",null,{\"kind\":\"git\",\"url\":\"https://github.com/aws/agent-toolkit-for-aws.git\",\"commit\":\"0d6167ad2e6dfb858098c4162fe74d04c975532f\",\"ref\":\"main\",\"path\":\"plugins/aws-agents\"}]",
+   "[\"aws-agents-for-devsecops\",null,{\"kind\":\"git\",\"url\":\"https://github.com/aws/agent-toolkit-for-aws.git\",\"commit\":\"7bde20faede49dd5764c02b54f5e306849f7e3ca\",\"ref\":\"main\",\"path\":\"plugins/aws-agents-for-devsecops\"}]",
+   "[\"aws-amplify\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"097fe8ad56d8a1d5e2c81d7880adf145553cf244\",\"ref\":\"main\",\"path\":\"plugins/aws-amplify\"}]",
+   "[\"aws-core\",null,{\"kind\":\"git\",\"url\":\"https://github.com/aws/agent-toolkit-for-aws.git\",\"commit\":\"34b3eccfd8b619ea0cb4ba04a9be9dfefebd94e7\",\"ref\":\"main\",\"path\":\"plugins/aws-core\"}]",
+   "[\"aws-data-analytics\",null,{\"kind\":\"git\",\"url\":\"https://github.com/aws/agent-toolkit-for-aws.git\",\"commit\":\"0d6167ad2e6dfb858098c4162fe74d04c975532f\",\"ref\":\"main\",\"path\":\"plugins/aws-data-analytics\"}]",
+   "[\"aws-serverless\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"097fe8ad56d8a1d5e2c81d7880adf145553cf244\",\"ref\":\"main\",\"path\":\"plugins/aws-serverless\"}]",
+   "[\"aws-startup-advisor\",null,{\"kind\":\"git\",\"url\":\"https://github.com/aws/agent-toolkit-for-aws.git\",\"commit\":\"b310d1c46b4ced6423a737542c92a3a22cfe9e96\",\"ref\":\"main\",\"path\":\"plugins/aws-startup-advisor\"}]",
+   "[\"aws-transform\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"097fe8ad56d8a1d5e2c81d7880adf145553cf244\",\"ref\":\"main\",\"path\":\"plugins/aws-transform\"}]",
+   "[\"azure\",null,{\"kind\":\"git\",\"url\":\"https://github.com/microsoft/azure-skills.git\",\"commit\":\"5b4f0c0778079a2f568581107f23349ce9a0a9b2\"}]",
+   "[\"azure-cosmos-db-assistant\",null,{\"kind\":\"git\",\"url\":\"https://github.com/AzureCosmosDB/cosmosdb-claude-code-plugin.git\",\"commit\":\"f1e0498579a9251e5f3179b92d25d6ce3409bae5\"}]",
+   "[\"azure-sql-developer\",null,{\"kind\":\"git\",\"url\":\"https://github.com/microsoft/azure-sql-database-container.git\",\"commit\":\"c1e8167e4c1d5979d7fc4a6ea11a6ce885a9398b\"}]",
+   "[\"base44\",null,{\"kind\":\"git\",\"url\":\"https://github.com/base44/skills.git\",\"commit\":\"8548a482f606751c55dcdb1365398fbec2fcb64d\"}]",
+   "[\"bigdata-com\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Bigdata-com/bigdata-plugins-marketplace.git\",\"commit\":\"43777fbdb9298ea8f5cbc001d18144e95346df93\",\"ref\":\"main\",\"path\":\"plugins/bigdata-com\"}]",
+   "[\"bigquery-data-analytics\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/bigquery-data-analytics.git\",\"commit\":\"6f9b35627d208b03e840271f6522a28f76e7f8df\"}]",
+   "[\"boltz\",null,{\"kind\":\"git\",\"url\":\"https://github.com/boltz-bio/boltz-api-skills.git\",\"commit\":\"beafb3c16236347ab10fb54f78a5da49cbf7c7bb\",\"ref\":\"main\",\"path\":\"plugins/boltz\"}]",
+   "[\"blackrock-advisor-center-plugin\",null,{\"kind\":\"git\",\"url\":\"https://github.com/blackrock/advisor-center-agent-skills.git\",\"commit\":\"736344f85fd43d5038f35170abd034f8fd0e1684\"}]",
+   "[\"box\",[true,[\"skills\"]],{\"kind\":\"git\",\"url\":\"https://github.com/box/skills.git\",\"commit\":\"84320fd8984b95cab430335cd341d8314c14bbcb\"}]",
+   "[\"brightdata-plugin\",null,{\"kind\":\"git\",\"url\":\"https://github.com/brightdata/skills.git\",\"commit\":\"37503c1ba31056370323a9d5ba88dd003a280008\"}]",
+   "[\"browser-use\",null,{\"kind\":\"git\",\"url\":\"https://github.com/browser-use/plugins.git\",\"commit\":\"4749bcbfe456e5384b98281a8a66119352197f59\",\"ref\":\"main\",\"path\":\"browser-use\"}]",
+   "[\"buildkite\",null,{\"kind\":\"git\",\"url\":\"https://github.com/buildkite/skills.git\",\"commit\":\"d29b846ecbb64817642fd3bd62c3cf53c703423e\"}]",
+   "[\"canva\",null,{\"kind\":\"git\",\"url\":\"https://github.com/canva-sdks/canva-skills.git\",\"commit\":\"bfcbc681560f6031e9949ea52f81e20beb87e39e\",\"ref\":\"main\",\"path\":\"plugins/canva\"}]",
+   "[\"carbone-skill\",null,{\"kind\":\"git\",\"url\":\"https://github.com/carboneio/carbone-skill.git\",\"commit\":\"25207b3f52b97872312eab997ee5c62cc5c9542d\"}]",
+   "[\"carta-cap-table\",null,{\"kind\":\"git\",\"url\":\"https://github.com/carta/plugins.git\",\"commit\":\"ea7fe1d4db0f0f273799ec4b40070c3c6b00fdcc\",\"ref\":\"main\",\"path\":\"plugins/carta-cap-table\"}]",
+   "[\"carta-crm\",null,{\"kind\":\"git\",\"url\":\"https://github.com/carta/plugins.git\",\"commit\":\"ea7fe1d4db0f0f273799ec4b40070c3c6b00fdcc\",\"ref\":\"main\",\"path\":\"plugins/carta-crm\"}]",
+   "[\"carta-investors\",null,{\"kind\":\"git\",\"url\":\"https://github.com/carta/plugins.git\",\"commit\":\"ea7fe1d4db0f0f273799ec4b40070c3c6b00fdcc\",\"ref\":\"main\",\"path\":\"plugins/carta-investors\"}]",
+   "[\"catalyst-by-zoho\",null,{\"kind\":\"git\",\"url\":\"https://github.com/catalystbyzoho/claude-plugin.git\",\"commit\":\"9670b79d72fe4923cc845ca0414d009ef3684ccb\"}]",
+   "[\"cds-mcp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/cap-js/mcp-server.git\",\"commit\":\"52ca3304342db99c27a3f2a0cd765af42980b955\"}]",
+   "[\"champion-kit\",null,{\"kind\":\"path\",\"path\":\"plugins/champion-kit\"}]",
+   "[\"chrome-devtools-mcp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ChromeDevTools/chrome-devtools-mcp.git\",\"commit\":\"a878bcad39584337e055778353246820deafa7c0\"}]",
+   "[\"chronograph-gp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/chronograph-pe/chronograph-gp-claude-plugin.git\",\"commit\":\"35cb3d12cf4e24823c0efca4abe6f13c2fd0e5f5\"}]",
+   "[\"chronograph-lp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/chronograph-pe/chronograph-lp-claude-plugin.git\",\"commit\":\"322b2d3fbd4db0a2eeed117e3b3c31522408ae6f\"}]",
+   "[\"circle-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/circlefin/skills.git\",\"commit\":\"58ab8648bb1ae9d037a3bf5197ad3bb01262f5b1\",\"ref\":\"master\",\"path\":\"plugins/circle\"}]",
+   "[\"circleback\",null,{\"kind\":\"git\",\"url\":\"https://github.com/circlebackai/claude-code-plugin.git\",\"commit\":\"a610634c95ab310accf20a0cabdf0fa7ab784fa3\"}]",
+   "[\"ckeditor\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ckeditor/skills.git\",\"commit\":\"261766a0d70fe88c34d34336acbd293c69048a62\"}]",
+   "[\"clangd-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/clangd-lsp\"}]",
+   "[\"claude-code-setup\",null,{\"kind\":\"path\",\"path\":\"plugins/claude-code-setup\"}]",
+   "[\"claude-md-management\",null,{\"kind\":\"path\",\"path\":\"plugins/claude-md-management\"}]",
+   "[\"claude-security\",null,{\"kind\":\"path\",\"path\":\"plugins/claude-security\"}]",
+   "[\"clay\",null,{\"kind\":\"git\",\"url\":\"https://github.com/clay-run/agent-plugins.git\",\"commit\":\"769514a3a23683fcc7cbbf32067538d17e465381\",\"ref\":\"main\",\"path\":\"clay\"}]",
+   "[\"clickhouse\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ClickHouse/clickhouse-claude-code-plugin.git\",\"commit\":\"652664c8924c5a9454d9a7a5f6191944b4adfb11\"}]",
+   "[\"clickhouse-best-practices\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ClickHouse/agent-skills.git\",\"commit\":\"356a8c1b9a7392adb389a132f5ad3fec38532a03\"}]",
+   "[\"cloud-sql-mysql\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/cloud-sql-mysql.git\",\"commit\":\"51aa269094a89b5eca705792705a3b507486b2d7\"}]",
+   "[\"cloud-sql-postgresql\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/cloud-sql-postgresql.git\",\"commit\":\"1d758bb34795a37a29f543e78910eb7414927ac8\"}]",
+   "[\"cloud-sql-sqlserver\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/cloud-sql-sqlserver.git\",\"commit\":\"7efeaaf026b3ad8cabb973eded693428dae81179\"}]",
+   "[\"cloudflare\",null,{\"kind\":\"git\",\"url\":\"https://github.com/cloudflare/skills.git\",\"commit\":\"b052c32bab7dd493513260228a36c88294f343f1\"}]",
+   "[\"cloudinary\",null,{\"kind\":\"git\",\"url\":\"https://github.com/cloudinary-devs/cloudinary-plugin.git\",\"commit\":\"86be53409e3fb1c465cd5ff4d1dc937a2860f45c\"}]",
+   "[\"cockroachdb\",null,{\"kind\":\"git\",\"url\":\"https://github.com/cockroachdb/claude-plugin.git\",\"commit\":\"6c96c6394a61f366e8ec1b7cec2281e97507cbff\"}]",
+   "[\"code-modernization\",null,{\"kind\":\"path\",\"path\":\"plugins/code-modernization\"}]",
+   "[\"code-review\",null,{\"kind\":\"path\",\"path\":\"plugins/code-review\"}]",
+   "[\"code-simplifier\",null,{\"kind\":\"path\",\"path\":\"plugins/code-simplifier\"}]",
+   "[\"coderabbit\",null,{\"kind\":\"git\",\"url\":\"https://github.com/coderabbitai/skills.git\",\"commit\":\"3e8763d24d543b48615b82535d02288de3ddae40\"}]",
+   "[\"codspeed\",null,{\"kind\":\"git\",\"url\":\"https://github.com/CodSpeedHQ/codspeed.git\",\"commit\":\"59cfc90540bb3717d8acf4ad03f7b5531c8e1a3d\"}]",
+   "[\"commit-commands\",null,{\"kind\":\"path\",\"path\":\"plugins/commit-commands\"}]",
+   "[\"confidence\",null,{\"kind\":\"git\",\"url\":\"https://github.com/spotify/confidence-ai-plugins.git\",\"commit\":\"f416826fde819978ab90f1d7ae27513667aa5d0f\"}]",
+   "[\"context7\",null,{\"kind\":\"path\",\"path\":\"external_plugins/context7\"}]",
+   "[\"convex\",null,{\"kind\":\"git\",\"url\":\"https://github.com/get-convex/convex-backend-skill.git\",\"commit\":\"6ca54f6e2e7582812187b8a5a4783fb4dff52692\"}]",
+   "[\"crowdsec\",null,{\"kind\":\"git\",\"url\":\"https://github.com/crowdsecurity/crowdsec-skill.git\",\"commit\":\"9bca8a76de2cbf5e6b70a8b2cfeadeffe53512da\"}]",
+   "[\"crowdstrike-falcon-foundry\",null,{\"kind\":\"git\",\"url\":\"https://github.com/CrowdStrike/foundry-skills.git\",\"commit\":\"90082f829c6c2c4192b1459a01488863a1e82d1e\"}]",
+   "[\"crowdstrike-falcon-fusion\",null,{\"kind\":\"git\",\"url\":\"https://github.com/CrowdStrike/fusion-skills.git\",\"commit\":\"d4e2abf93b1f0900fcc67fe040e98d086fa1fb0c\"}]",
+   "[\"csharp-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/csharp-lsp\"}]",
+   "[\"cwc-makers\",[true,[\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/cwc-makers\"}]",
+   "[\"dash0\",null,{\"kind\":\"git\",\"url\":\"https://github.com/dash0hq/dash0-agent-plugin.git\",\"commit\":\"72a84179e6c64871ad5b6fceb09e00f502de415a\"}]",
+   "[\"data\",null,{\"kind\":\"git\",\"url\":\"https://github.com/astronomer/agents.git\",\"commit\":\"35b9610bb2710c37ca11326c4cbf7818b6725fec\"}]",
+   "[\"data-agent-kit\",null,{\"kind\":\"git\",\"url\":\"https://github.com/GoogleCloudPlatform/data-agent-kit-plugin.git\",\"commit\":\"83c53b5f129cdeecabe149ff4ba82645d3e51745\"}]",
+   "[\"data-engineering\",null,{\"kind\":\"git\",\"url\":\"https://github.com/astronomer/agents.git\",\"commit\":\"35b9610bb2710c37ca11326c4cbf7818b6725fec\"}]",
+   "[\"databases-on-aws\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"fbefb3764e67558fe10ac834dd85db49734aa9b6\",\"ref\":\"main\",\"path\":\"plugins/databases-on-aws\"}]",
+   "[\"databricks\",null,{\"kind\":\"git\",\"url\":\"https://github.com/databricks/databricks-agent-skills.git\",\"commit\":\"c1964266c7aa6063d89036691d0594420ffa0129\",\"ref\":\"main\",\"path\":\"plugins/databricks/claude\"}]",
+   "[\"datadog\",null,{\"kind\":\"git\",\"url\":\"https://github.com/datadog-labs/claude-code-plugin.git\",\"commit\":\"195f570c002beab3d7bd342739034d0019aa4863\"}]",
+   "[\"datahub-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/datahub-project/datahub-skills.git\",\"commit\":\"a27f8e7bb514591a3ccecd7598e4056989c0db9b\"}]",
+   "[\"dataproc\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/dataproc.git\",\"commit\":\"18534a9bfe0d03801643d5b7d28c0cec08bb7ba5\"}]",
+   "[\"datarobot-agent-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/datarobot-oss/datarobot-agent-skills.git\",\"commit\":\"53a4dacc6b55f4fe3ab4840829ebf2d1ea1477dc\"}]",
+   "[\"dataverse\",null,{\"kind\":\"git\",\"url\":\"https://github.com/microsoft/Dataverse-skills.git\",\"commit\":\"669e71519886d4602753c34bff3db787d616d761\",\"ref\":\"main\",\"path\":\".github/plugins/dataverse\"}]",
+   "[\"deepeval\",null,{\"kind\":\"git\",\"url\":\"https://github.com/confident-ai/deepeval.git\",\"commit\":\"da9b2c969f8a15e8aa4ef67c372157ce060cd63e\"}]",
+   "[\"deploy-on-aws\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"fbefb3764e67558fe10ac834dd85db49734aa9b6\",\"ref\":\"main\",\"path\":\"plugins/deploy-on-aws\"}]",
+   "[\"desktop-commander\",null,{\"kind\":\"git\",\"url\":\"https://github.com/wonderwhy-er/DesktopCommanderMCP.git\",\"commit\":\"75048278f4866f0d8bde26f6f9aa3b8d39dca870\",\"ref\":\"main\",\"path\":\"plugins/claude\"}]",
+   "[\"discord\",null,{\"kind\":\"path\",\"path\":\"external_plugins/discord\"}]",
+   "[\"dominodatalab\",null,{\"kind\":\"git\",\"url\":\"https://github.com/dominodatalab/domino-claude-plugin.git\",\"commit\":\"7949e3ac470cf2f3b1c97a790c571032c844a5a3\"}]",
+   "[\"dropbox\",null,{\"kind\":\"git\",\"url\":\"https://github.com/dropbox/dropbox-ai-plugins.git\",\"commit\":\"078f0ca36df40f054829b58731a5f86a561d9668\",\"ref\":\"main\",\"path\":\"claude\"}]",
+   "[\"duckdb-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/duckdb/duckdb-skills.git\",\"commit\":\"7feda8e01e22bc0886c86123f3884947e36d8c69\"}]",
+   "[\"duende-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/DuendeSoftware/duende-skills.git\",\"commit\":\"fb32edc51982bf1c600e21ba91df32c903098a9c\"}]",
+   "[\"exa\",null,{\"kind\":\"git\",\"url\":\"https://github.com/exa-labs/exa-mcp-server.git\",\"commit\":\"15ffb50519e719dc791cdc750ce5ed1934c0a1ed\"}]",
+   "[\"explanatory-output-style\",null,{\"kind\":\"path\",\"path\":\"plugins/explanatory-output-style\"}]",
+   "[\"expo\",null,{\"kind\":\"git\",\"url\":\"https://github.com/expo/skills.git\",\"commit\":\"d4f484024fec15196bfd3c272e953e3f983972cf\",\"ref\":\"main\",\"path\":\"plugins/expo\"}]",
+   "[\"fakechat\",null,{\"kind\":\"path\",\"path\":\"external_plugins/fakechat\"}]",
+   "[\"fastly-agent-toolkit\",null,{\"kind\":\"git\",\"url\":\"https://github.com/fastly/fastly-agent-toolkit.git\",\"commit\":\"6db70eaf54ba885d56091861224987d6cf06c429\"}]",
+   "[\"feature-dev\",null,{\"kind\":\"path\",\"path\":\"plugins/feature-dev\"}]",
+   "[\"fiftyone\",null,{\"kind\":\"git\",\"url\":\"https://github.com/voxel51/fiftyone-skills.git\",\"commit\":\"8b87befcce6cfb86e73b4ccc1f692a0a2b6a4218\"}]",
+   "[\"figma\",null,{\"kind\":\"git\",\"url\":\"https://github.com/figma/mcp-server-guide.git\",\"commit\":\"f2789420e7e8b4e2465dfeb1e12e1fc6a31397e5\"}]",
+   "[\"firebase\",null,{\"kind\":\"path\",\"path\":\"external_plugins/firebase\"}]",
+   "[\"firecrawl\",null,{\"kind\":\"git\",\"url\":\"https://github.com/firecrawl/firecrawl-claude-plugin.git\",\"commit\":\"3e1fb0c319d71b067906b8b602208dded3932cdb\"}]",
+   "[\"firestore-native\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/firestore-native.git\",\"commit\":\"6e6a841c2173b1fa1f95a9743f589bdbaa275caf\"}]",
+   "[\"forge-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/atlassian/forge-skills.git\",\"commit\":\"4f04ae02879435f23808a4798da28f75d3ab74c3\"}]",
+   "[\"frontend-design\",null,{\"kind\":\"path\",\"path\":\"plugins/frontend-design\"}]",
+   "[\"fullstory\",null,{\"kind\":\"git\",\"url\":\"https://github.com/fullstorydev/fullstory-skills.git\",\"commit\":\"ca872d97f5c35dc41ee2eecfc6e392a5895ac171\"}]",
+   "[\"gc-ai\",null,{\"kind\":\"git\",\"url\":\"https://github.com/GC-AI-Inc/gc-ai-claude-plugin.git\",\"commit\":\"efda779972c7b7162e79234e164bc2f359a8a518\"}]",
+   "[\"github\",null,{\"kind\":\"path\",\"path\":\"external_plugins/github\"}]",
+   "[\"gitkraken\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gitkraken/claude-plugin.git\",\"commit\":\"f7a53b2cd138c22eccb977b9d93494ea6d423d12\"}]",
+   "[\"gitlab\",null,{\"kind\":\"path\",\"path\":\"external_plugins/gitlab\"}]",
+   "[\"google-cloud-storage\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/google-cloud-storage.git\",\"commit\":\"c7e3eeefa14ac0492a024458061d662e8b04c891\"}]",
+   "[\"gopls-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/gopls-lsp\"}]",
+   "[\"govtribe\",null,{\"kind\":\"git\",\"url\":\"https://github.com/GovTribe/claude-plugin.git\",\"commit\":\"41cb943db7f96e33f0255f46c882742cb92cb909\"}]",
+   "[\"grafana-assistant\",null,{\"kind\":\"git\",\"url\":\"https://github.com/grafana/ai-marketplace.git\",\"commit\":\"12be5634a492f73c189d466c5449d09b853ad7a4\",\"ref\":\"main\",\"path\":\"plugins/grafana-assistant\"}]",
+   "[\"grafana-cloud-mcp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/grafana/ai-marketplace.git\",\"commit\":\"6c28ba1961d502d82301cbd64d2322e6e960477c\",\"ref\":\"main\",\"path\":\"plugins/grafana-cloud-mcp\"}]",
+   "[\"grafana-mcp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/grafana/ai-marketplace.git\",\"commit\":\"6c28ba1961d502d82301cbd64d2322e6e960477c\",\"ref\":\"main\",\"path\":\"plugins/grafana-mcp\"}]",
+   "[\"greptile\",null,{\"kind\":\"git\",\"url\":\"https://github.com/greptileai/skills.git\",\"commit\":\"4a13eb124ab175d018869fe7cc4d203e374571dc\",\"ref\":\"greptile--v1.3.1\",\"path\":\"plugins/greptile\"}]",
+   "[\"growthbook\",null,{\"kind\":\"git\",\"url\":\"https://github.com/growthbook/skills.git\",\"commit\":\"7a84f338fe217b20641cdc5c01b5b37f0b950527\"}]",
+   "[\"honeycomb\",null,{\"kind\":\"git\",\"url\":\"https://github.com/honeycombio/agent-skill.git\",\"commit\":\"6bb09279fc3fb69abf113228be939dbb929e34f1\",\"ref\":\"main\",\"path\":\"honeycomb\"}]",
+   "[\"hookify\",null,{\"kind\":\"path\",\"path\":\"plugins/hookify\"}]",
+   "[\"hostinger\",null,{\"kind\":\"git\",\"url\":\"https://github.com/hostinger/claude-plugin.git\",\"commit\":\"569880c60681a7068b3ca8ca84e2fe7ab6cfa7ff\"}]",
+   "[\"huggingface-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/huggingface/skills.git\",\"commit\":\"c3ff942be3e07116b475253f0a8fc4f54682c1a8\"}]",
+   "[\"hunter\",null,{\"kind\":\"git\",\"url\":\"https://github.com/hunter-io/claude-plugin.git\",\"commit\":\"44f0f5689d2d5cc2de2470550225a16447cb9a80\"}]",
+   "[\"hyperframes\",null,{\"kind\":\"git\",\"url\":\"https://github.com/heygen-com/hyperframes.git\",\"commit\":\"8d2b6e7bdc1c2c26d1abf64ef075c00a1bb230a2\"}]",
+   "[\"idmp-plugin\",null,{\"kind\":\"git\",\"url\":\"https://github.com/taosdata/agent-skills.git\",\"commit\":\"bf5197716bacc38908cf8025e594d15be9e00b8c\",\"ref\":\"main\",\"path\":\"plugins/idmp-plugin\"}]",
+   "[\"imessage\",null,{\"kind\":\"path\",\"path\":\"external_plugins/imessage\"}]",
+   "[\"incident-io\",null,{\"kind\":\"git\",\"url\":\"https://github.com/incident-io/skills.git\",\"commit\":\"00f7d1dc80892deb1656f1cf577dd073a4a2de10\",\"ref\":\"main\",\"path\":\"plugins/incident-io\"}]",
+   "[\"informatica-for-claude-platform\",null,{\"kind\":\"git\",\"url\":\"https://github.com/forcedotcom/informatica-claude-plugins.git\",\"commit\":\"554d02e0f7f2adafeaeeedbde04435b7bd310a47\",\"ref\":\"main\",\"path\":\"informatica-for-claude-platform\"}]",
+   "[\"intercom\",null,{\"kind\":\"git\",\"url\":\"https://github.com/intercom/claude-plugin-external.git\",\"commit\":\"62773a7d4b8aac31545d6888fe6479be3bc53804\"}]",
+   "[\"intuit-quickbooks\",null,{\"kind\":\"git\",\"url\":\"https://github.com/intuit/quickbooks-claude-plugin.git\",\"commit\":\"c8daa17a64d4d0fdeabdf0516524f72549b6ad19\"}]",
+   "[\"jdtls-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/jdtls-lsp\"}]",
+   "[\"jfrog\",null,{\"kind\":\"git\",\"url\":\"https://github.com/jfrog/claude-plugin.git\",\"commit\":\"9b1f8f6c883522a87502e5155abd593a8befe3c5\"}]",
+   "[\"knowledge-catalog\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/knowledge-catalog.git\",\"commit\":\"630397520359ca4594d9133c147c6e25f8b52125\"}]",
+   "[\"kotlin-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/kotlin-lsp\"}]",
+   "[\"langfuse-observability\",null,{\"kind\":\"git\",\"url\":\"https://github.com/langfuse/claude-observability-plugin.git\",\"commit\":\"b5211009698fdfe79c6bbe90d6901ad255ea65d3\"}]",
+   "[\"laravel-boost\",null,{\"kind\":\"path\",\"path\":\"external_plugins/laravel-boost\"}]",
+   "[\"leadfeeder\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Leadfeeder/leadfeeder-mcp-plugin.git\",\"commit\":\"cddf27f0771393b01a9a91335b8972e44f48cf45\"}]",
+   "[\"learn-with-coursera\",[false,[\"skills\"]],{\"kind\":\"git\",\"url\":\"https://github.com/coursera/skills.git\",\"commit\":\"ac28fd6ebf8584e3ee196159bd6d4514fa07de0f\",\"ref\":\"main\",\"path\":\"skills\"}]",
+   "[\"learning-output-style\",null,{\"kind\":\"path\",\"path\":\"plugins/learning-output-style\"}]",
+   "[\"legalzoom\",null,{\"kind\":\"git\",\"url\":\"https://github.com/legalzoom/claude-plugins.git\",\"commit\":\"f9fd8a0ca6e1421bc1aacb113a109663a7a6f6d8\",\"ref\":\"main\",\"path\":\"plugins/legalzoom\"}]",
+   "[\"linear\",null,{\"kind\":\"path\",\"path\":\"external_plugins/linear\"}]",
+   "[\"linq-alpha\",null,{\"kind\":\"git\",\"url\":\"https://github.com/linq-lab/linq-alpha-plugin.git\",\"commit\":\"bfb594b7ccca28dfdcbdb0a64673dfe2e819fd87\",\"ref\":\"main\",\"path\":\"plugins/linq-alpha\"}]",
+   "[\"liquid-lsp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Shopify/liquid-skills.git\",\"commit\":\"ae3e4cc3f454923e388bbd841fd931f0c7bf5be4\",\"ref\":\"main\",\"path\":\"plugins/liquid-lsp\"}]",
+   "[\"liquid-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Shopify/liquid-skills.git\",\"commit\":\"ae3e4cc3f454923e388bbd841fd931f0c7bf5be4\",\"ref\":\"main\",\"path\":\"plugins/liquid-skills\"}]",
+   "[\"logfire\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pydantic/skills.git\",\"commit\":\"238d97102650c1caa51f35027aee13c469c59542\",\"ref\":\"main\",\"path\":\"plugins/logfire\"}]",
+   "[\"logrocket\",null,{\"kind\":\"git\",\"url\":\"https://github.com/LogRocket/logrocket-claude-plugin.git\",\"commit\":\"2e44dbb47faf9bb54e3405a8ae2714e7c5ce9791\",\"ref\":\"main\",\"path\":\"plugins/logrocket\"}]",
+   "[\"looker\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/looker.git\",\"commit\":\"13ed738a97a13efae7a408439dea3d43cff6f224\"}]",
+   "[\"lovable\",null,{\"kind\":\"git\",\"url\":\"https://github.com/lovablelabs/mcp.git\",\"commit\":\"0336e6db8026b0f02cb89d1451cc48ea3f469791\"}]",
+   "[\"lua-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/lua-lsp\"}]",
+   "[\"lumen\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ory/lumen.git\",\"commit\":\"f60f9ecee41723b42f3758e9a9409141881ac7d5\"}]",
+   "[\"lusha\",null,{\"kind\":\"git\",\"url\":\"https://github.com/lusha-oss/lusha-mcp-plugin.git\",\"commit\":\"4bcf5c743d5799d7c02727dd991585208f7a47b1\"}]",
+   "[\"mapbox\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mapbox/mapbox-agent-skills.git\",\"commit\":\"f71cd72b8d8937b06db440538bd65559eb792c49\"}]",
+   "[\"math-olympiad\",null,{\"kind\":\"path\",\"path\":\"plugins/math-olympiad\"}]",
+   "[\"math-proof\",null,{\"kind\":\"path\",\"path\":\"plugins/math-proof\"}]",
+   "[\"mattpocock-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mattpocock/skills.git\",\"commit\":\"49dd158d1076134a641b33efb035946536778336\"}]",
+   "[\"mcp-apps\",null,{\"kind\":\"git\",\"url\":\"https://github.com/modelcontextprotocol/ext-apps.git\",\"commit\":\"6d9bdc7babf275b759225aa722cbf5510c4c6021\",\"ref\":\"main\",\"path\":\"plugins/mcp-apps\"}]",
+   "[\"mcp-server-dev\",null,{\"kind\":\"path\",\"path\":\"plugins/mcp-server-dev\"}]",
+   "[\"mcp-tunnels\",null,{\"kind\":\"path\",\"path\":\"plugins/mcp-tunnels\"}]",
+   "[\"mercadopago\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mercadopago/mercadopago-claude-marketplace.git\",\"commit\":\"755d33740af23351b4ca7043c51077ce67ebf4d1\",\"ref\":\"main\",\"path\":\"plugins/mercadopago\"}]",
+   "[\"mergify\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mergifyio/mergify-cli.git\",\"commit\":\"6307ed10e8628c6fefe408e398ea48af16c94cfd\"}]",
+   "[\"microsoft-docs\",null,{\"kind\":\"git\",\"url\":\"https://github.com/MicrosoftDocs/mcp.git\",\"commit\":\"f0a9478a954c9b3a7c6525a5183466902ca60731\"}]",
+   "[\"migration-to-aws\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/startups.git\",\"commit\":\"ec681ba5d49b039dbf1ef9d87d3304205b824f3d\",\"ref\":\"main\",\"path\":\"migrate/plugins/migration-to-aws\"}]",
+   "[\"mintlify\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mintlify/mintlify-claude-plugin.git\",\"commit\":\"c1c1700d405dc375c2d90a1d4f8b283e6422b7ec\"}]",
+   "[\"miro\",null,{\"kind\":\"git\",\"url\":\"https://github.com/miroapp/miro-ai.git\",\"commit\":\"b6408e1bdfe0c842f209d40b52e92caf118a4d39\",\"ref\":\"main\",\"path\":\"claude-plugins/miro\"}]",
+   "[\"modern-web-guidance\",null,{\"kind\":\"git\",\"url\":\"https://github.com/GoogleChrome/modern-web-guidance.git\",\"commit\":\"b31dc0a43ff5d19bcf386a3476a216f3b39a6f55\"}]",
+   "[\"mlflow\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mlflow/skills.git\",\"commit\":\"51a42ea2b07fadb45fb34c7cecf0c87edbe05686\"}]",
+   "[\"monday-crm\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mondaycom/mcp.git\",\"commit\":\"8fdc0b4af07a4b7e1059ca3f8320d64968737b8e\",\"ref\":\"master\",\"path\":\"plugins/monday-crm\"}]",
+   "[\"mongodb\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mongodb/agent-skills.git\",\"commit\":\"c370a63b27075008a92134686b24af3817edeb00\",\"ref\":\"main\",\"path\":\"plugins/mongodb\"}]",
+   "[\"mongodb-atlas\",null,{\"kind\":\"git\",\"url\":\"https://github.com/mongodb/agent-skills.git\",\"commit\":\"c370a63b27075008a92134686b24af3817edeb00\",\"ref\":\"main\",\"path\":\"plugins/mongodb-atlas\"}]",
+   "[\"neon\",null,{\"kind\":\"git\",\"url\":\"https://github.com/neondatabase/agent-skills.git\",\"commit\":\"827249744ed96416d799b68fb6bf033f4068b18a\",\"ref\":\"main\",\"path\":\"plugins/neon-postgres\"}]",
+   "[\"netlify-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/netlify/context-and-tools.git\",\"commit\":\"dc9ebf1b994420a4791e9d5d7cd68f62e07a0a41\"}]",
+   "[\"netsuite-ai-companion\",null,{\"kind\":\"git\",\"url\":\"https://github.com/oracle/netsuite-suitecloud-sdk.git\",\"commit\":\"23793a10a9bb557c684c5cb8a97f926eb3463f12\",\"ref\":\"ai-plugins-dist\",\"path\":\"anthropic/netsuite-ai-companion\"}]",
+   "[\"netsuite-finance-analyst\",null,{\"kind\":\"git\",\"url\":\"https://github.com/oracle/netsuite-suitecloud-sdk.git\",\"commit\":\"23793a10a9bb557c684c5cb8a97f926eb3463f12\",\"ref\":\"ai-plugins-dist\",\"path\":\"anthropic/netsuite-finance-analyst\"}]",
+   "[\"netsuite-suitecloud\",null,{\"kind\":\"git\",\"url\":\"https://github.com/oracle/netsuite-suitecloud-sdk.git\",\"commit\":\"23793a10a9bb557c684c5cb8a97f926eb3463f12\",\"ref\":\"ai-plugins-dist\",\"path\":\"anthropic/netsuite-suitecloud\"}]",
+   "[\"newrelic\",null,{\"kind\":\"git\",\"url\":\"https://github.com/newrelic/claude-code-plugin.git\",\"commit\":\"f8e5f8b62139072a22153ec92de1c0cc1af2f56a\"}]",
+   "[\"nightvision\",null,{\"kind\":\"git\",\"url\":\"https://github.com/nvsecurity/nightvision-skills.git\",\"commit\":\"957db6bb934839275c0f643042101bbb675ddbf7\"}]",
+   "[\"nimble\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Nimbleway/agent-skills.git\",\"commit\":\"fdb077c7220ae19bddfc2a35cf6eb70cbf4577ef\"}]",
+   "[\"noibu\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Noibu/ai-plugin.git\",\"commit\":\"9fa2eddc3a86937b7956dedfaab32fac6cabf868\",\"ref\":\"main\",\"path\":\"src\"}]",
+   "[\"notion\",null,{\"kind\":\"git\",\"url\":\"https://github.com/makenotion/claude-code-notion-plugin.git\",\"commit\":\"9847f2aa1a15f25df35ed1fb7b4557dbb60cd651\"}]",
+   "[\"nvidia-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/NVIDIA/skills.git\",\"commit\":\"029363a2023c0b24b1a75ddbeac11cd286d74afb\",\"ref\":\"main\",\"path\":\"plugins/nvidia-skills\"}]",
+   "[\"oracle-ai-data-platform-workbench-databricks-migrator\",null,{\"kind\":\"git\",\"url\":\"https://github.com/oracle-samples/oracle-aidp-samples.git\",\"commit\":\"a7225cbdd935ad47ed9a17ee8f1533e324f42623\",\"ref\":\"main\",\"path\":\"ai/claude-code-plugins/oracle-ai-data-platform-workbench-databricks-migrator\"}]",
+   "[\"oracle-ai-data-platform-workbench-engineer-agent\",null,{\"kind\":\"git\",\"url\":\"https://github.com/oracle-samples/oracle-aidp-samples.git\",\"commit\":\"a7225cbdd935ad47ed9a17ee8f1533e324f42623\",\"ref\":\"main\",\"path\":\"ai/claude-code-plugins/oracle-ai-data-platform-workbench-engineer-agent\"}]",
+   "[\"oracle-ai-data-platform-workbench-spark-connectors\",null,{\"kind\":\"git\",\"url\":\"https://github.com/oracle-samples/oracle-aidp-samples.git\",\"commit\":\"a7225cbdd935ad47ed9a17ee8f1533e324f42623\",\"ref\":\"main\",\"path\":\"ai/claude-code-plugins/oracle-ai-data-platform-workbench-spark-connectors\"}]",
+   "[\"oracledb\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/oracledb.git\",\"commit\":\"8d24bdc3185c1bc8e0d81bb9fb2618e6e124c060\"}]",
+   "[\"outputai\",null,{\"kind\":\"git\",\"url\":\"https://github.com/growthxai/output.git\",\"commit\":\"2032ff617a62840ae786f0721ebb2941c5e2bd00\",\"ref\":\"main\",\"path\":\"coding_assistants/claude/plugins/outputai\"}]",
+   "[\"pagerduty\",null,{\"kind\":\"git\",\"url\":\"https://github.com/PagerDuty/claude-code-plugins.git\",\"commit\":\"761cba75bd50fd561405c3b173ecf36084432089\"}]",
+   "[\"paypal\",null,{\"kind\":\"git\",\"url\":\"https://github.com/paypal/AI-Toolkit.git\",\"commit\":\"5dce83d8243f87eb37ac7cbd6711bc090fe042f8\"}]",
+   "[\"pendo-analytics\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pendo-io/claude-pendo-plugin.git\",\"commit\":\"a0f85260c61b93c4511f59545612323a41c3f845\",\"ref\":\"main\",\"path\":\"plugins/pendo-analytics\"}]",
+   "[\"pendo-guides\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pendo-io/claude-pendo-plugin.git\",\"commit\":\"340d503c23eed487be83693aa4c1837df4a7dcd4\",\"ref\":\"main\",\"path\":\"plugins/pendo-guides\"}]",
+   "[\"pendo-orchestrate\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pendo-io/claude-pendo-plugin.git\",\"commit\":\"a0f85260c61b93c4511f59545612323a41c3f845\",\"ref\":\"main\",\"path\":\"plugins/pendo-orchestrate\"}]",
+   "[\"php-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/php-lsp\"}]",
+   "[\"pigment\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gopigment/ai-plugins.git\",\"commit\":\"8a2c2d734f945c8450521c55dafd7f83f033fe53\"}]",
+   "[\"pinecone\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pinecone-io/pinecone-claude-code-plugin.git\",\"commit\":\"c383d38b5cc3c5ec219f2e68026e47ffbf46524a\"}]",
+   "[\"pixeltable\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pixeltable/pixeltable-skill.git\",\"commit\":\"c471dbb262b6bc135e903fefd36c6f354101c6b8\"}]",
+   "[\"planetscale\",null,{\"kind\":\"git\",\"url\":\"https://github.com/planetscale/claude-plugin.git\",\"commit\":\"95c80f9f391be9b1b6172bf82d4191e1ec11b637\"}]",
+   "[\"playground\",null,{\"kind\":\"path\",\"path\":\"plugins/playground\"}]",
+   "[\"playwright\",null,{\"kind\":\"path\",\"path\":\"external_plugins/playwright\"}]",
+   "[\"plugin-dev\",null,{\"kind\":\"path\",\"path\":\"plugins/plugin-dev\"}]",
+   "[\"posthog\",null,{\"kind\":\"git\",\"url\":\"https://github.com/PostHog/ai-plugin.git\",\"commit\":\"e0fbf5e742fb4242c4ea509b395b2e343642f0b7\"}]",
+   "[\"postiz\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gitroomhq/postiz-agent.git\",\"commit\":\"86e02524377cc60a6cd6ef67fd10a3caeade8d2c\"}]",
+   "[\"postman\",null,{\"kind\":\"git\",\"url\":\"https://github.com/postmanlabs/postman-plugin.git\",\"commit\":\"1fdd3f1e2736c7cb83780a221cb9f83641215ab7\"}]",
+   "[\"pr-review-toolkit\",null,{\"kind\":\"path\",\"path\":\"plugins/pr-review-toolkit\"}]",
+   "[\"preset-cli-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/preset-io/agent-skills.git\",\"commit\":\"838f0a408dc1a50adc94175b387550c81371554e\",\"ref\":\"master\",\"path\":\"plugins/preset-cli-skills\"}]",
+   "[\"prisma\",null,{\"kind\":\"git\",\"url\":\"https://github.com/prisma/claude-plugin.git\",\"commit\":\"82edd74d81892bcccf7294cbbf76752d76391da5\"}]",
+   "[\"project-artifact\",null,{\"kind\":\"path\",\"path\":\"plugins/project-artifact\"}]",
+   "[\"pydantic-ai\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pydantic/skills.git\",\"commit\":\"238d97102650c1caa51f35027aee13c469c59542\",\"ref\":\"main\",\"path\":\"plugins/ai\"}]",
+   "[\"pyright-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/pyright-lsp\"}]",
+   "[\"qdrant-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/qdrant/skills.git\",\"commit\":\"d2127f6e1b9c6611fff10fe939c6fb17761aaec2\"}]",
+   "[\"qodo\",null,{\"kind\":\"git\",\"url\":\"https://github.com/qodo-ai/qodo-skills.git\",\"commit\":\"588e413a73b466ec4fe9cec79a34051d13f06ab3\",\"ref\":\"main\",\"path\":\"packages/qodo\"}]",
+   "[\"qodo-standards\",null,{\"kind\":\"git\",\"url\":\"https://github.com/qodo-ai/qodo-skills.git\",\"commit\":\"b8c21854199c538b1c35c981c12a93bab4839ef2\",\"ref\":\"main\",\"path\":\"packages/qodo-standards\"}]",
+   "[\"qt-development-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/TheQtCompanyRnD/agent-skills.git\",\"commit\":\"a784c48445e34f126760f17ba0600a25f2d19968\"}]",
+   "[\"quarkus-agent\",null,{\"kind\":\"git\",\"url\":\"https://github.com/quarkusio/quarkus-agent-mcp.git\",\"commit\":\"73cef3b2564d8debf787c3c05bee28b8539ae657\"}]",
+   "[\"railway\",null,{\"kind\":\"git\",\"url\":\"https://github.com/railwayapp/railway-skills.git\",\"commit\":\"a100f93e482c5153774fed74d0b3fb8f8ca63342\",\"ref\":\"main\",\"path\":\"plugins/railway\"}]",
+   "[\"ralph-loop\",null,{\"kind\":\"path\",\"path\":\"plugins/ralph-loop\"}]",
+   "[\"rc\",null,{\"kind\":\"git\",\"url\":\"https://github.com/RevenueCat/rc-claude-code-plugin.git\",\"commit\":\"ccfc038185ec457b2ac9077f3bbf1ba947a44dbb\",\"path\":\"revenuecat\"}]",
+   "[\"receipts\",null,{\"kind\":\"path\",\"path\":\"plugins/receipts\"}]",
+   "[\"redis-development\",null,{\"kind\":\"git\",\"url\":\"https://github.com/redis/agent-skills.git\",\"commit\":\"a84871d065f398fed55e1633f66b66f731eb4e2b\",\"ref\":\"main\",\"path\":\"plugins/redis-development\"}]",
+   "[\"remember\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Digital-Process-Tools/claude-remember.git\",\"commit\":\"ccd45061ee4b0dcf0a8245ca1d344ab61d4e110b\"}]",
+   "[\"render\",null,{\"kind\":\"git\",\"url\":\"https://github.com/render-oss/render-plugin-claude-code.git\",\"commit\":\"d7ecf826c5971eb7dfdb5aed79fa838a8d67ff46\"}]",
+   "[\"resend\",null,{\"kind\":\"git\",\"url\":\"https://github.com/resend/resend-skills.git\",\"commit\":\"fd14937dba5a99de5dba902808f70fa575513cc5\"}]",
+   "[\"revenuecat\",null,{\"kind\":\"git\",\"url\":\"https://github.com/RevenueCat/rc-claude-code-plugin.git\",\"commit\":\"ccfc038185ec457b2ac9077f3bbf1ba947a44dbb\",\"path\":\"revenuecat\"}]",
+   "[\"rill\",null,{\"kind\":\"git\",\"url\":\"https://github.com/rilldata/agent-skills.git\",\"commit\":\"adfce5762be435c026f4731f72e388520cb133cc\"}]",
+   "[\"rootly\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Rootly-AI-Labs/rootly-claude-plugin.git\",\"commit\":\"65832aa6ff7a7b39c6bd64899a7a64646e3948ed\"}]",
+   "[\"ruby-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/ruby-lsp\"}]",
+   "[\"runway-api\",null,{\"kind\":\"git\",\"url\":\"https://github.com/runwayml/skills.git\",\"commit\":\"6e98d3f3540705331acd748d75427f4bd7c90ce1\",\"ref\":\"main\",\"path\":\"claude\"}]",
+   "[\"rust-analyzer-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/rust-analyzer-lsp\"}]",
+   "[\"sagemaker-ai\",null,{\"kind\":\"git\",\"url\":\"https://github.com/awslabs/agent-plugins.git\",\"commit\":\"097fe8ad56d8a1d5e2c81d7880adf145553cf244\",\"ref\":\"main\",\"path\":\"plugins/sagemaker-ai\"}]",
+   "[\"salesforce-development\",null,{\"kind\":\"git\",\"url\":\"https://github.com/forcedotcom/sf-skills.git\",\"commit\":\"d3088edf8776a3c23f55aadead587eb3903be2d3\",\"ref\":\"main\",\"path\":\"plugins/builder/salesforce-development\"}]",
+   "[\"sanity\",null,{\"kind\":\"git\",\"url\":\"https://github.com/sanity-io/agent-toolkit.git\",\"commit\":\"88d6cdfa7cb06c99edd5f376efa4dac21ae3f877\"}]",
+   "[\"sap-cds-mcp\",null,{\"kind\":\"git\",\"url\":\"https://github.com/cap-js/mcp-server.git\",\"commit\":\"52ca3304342db99c27a3f2a0cd765af42980b955\"}]",
+   "[\"sap-ux-fiori-tools\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SAP/open-ux-tools.git\",\"commit\":\"08afc41ddb24c1be3142c4fe609971c7f3501ca1\",\"ref\":\"main\",\"path\":\"plugins-coding-agents/fiori\"}]",
+   "[\"sap-hana-cli\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SAP-samples/hana-cli-claude-plugin.git\",\"commit\":\"abadd0aba32792b6378ed784e9f6d3e5b25dfc2a\"}]",
+   "[\"sap-mdk-server\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SAP/mdk-mcp-server.git\",\"commit\":\"ce65cbf22089787599370938f43ca4b9f4567027\"}]",
+   "[\"save-to-spotify\",null,{\"kind\":\"git\",\"url\":\"https://github.com/spotify/save-to-spotify.git\",\"commit\":\"9d05c8cd8c8559552f84e27fe30f46b7693ce69a\",\"ref\":\"main\",\"path\":\"plugin\"}]",
+   "[\"scandit-sdk\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Scandit/skills.git\",\"commit\":\"2f0731a090eb9c23a64b6dcd9559cf113df3313f\"}]",
+   "[\"security-guidance\",[true,[\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/security-guidance\"}]",
+   "[\"semgrep\",null,{\"kind\":\"git\",\"url\":\"https://github.com/semgrep/mcp-marketplace.git\",\"commit\":\"b58f407c6ac0f5fe47dee8301602f2e290a8ecfb\",\"path\":\"plugin\"}]",
+   "[\"sentry\",null,{\"kind\":\"git\",\"url\":\"https://github.com/getsentry/plugin-claude.git\",\"commit\":\"73e53541d7af21672e27428c7067f4264b8a3d65\"}]",
+   "[\"sentry-cli\",null,{\"kind\":\"git\",\"url\":\"https://github.com/getsentry/cli.git\",\"commit\":\"3567c3c937b5cc06667d5b023bda0b2d3f472c54\",\"ref\":\"main\",\"path\":\"packages/cli/plugins/sentry-cli\"}]",
+   "[\"serena\",null,{\"kind\":\"path\",\"path\":\"external_plugins/serena\"}]",
+   "[\"servicenow-sdk\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ServiceNow/sdk.git\",\"commit\":\"6f01c0e26cbe597b8a129de0bd2706ec1c0e327c\",\"ref\":\"master\",\"path\":\"providers/claude/plugin\"}]",
+   "[\"session-report\",null,{\"kind\":\"path\",\"path\":\"plugins/session-report\"}]",
+   "[\"setup-agent-analytics\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pendo-io/claude-pendo-plugin.git\",\"commit\":\"340d503c23eed487be83693aa4c1837df4a7dcd4\",\"ref\":\"main\",\"path\":\"plugins/setup-agent-analytics\"}]",
+   "[\"setup-mcp-agent-analytics\",null,{\"kind\":\"git\",\"url\":\"https://github.com/pendo-io/claude-pendo-plugin.git\",\"commit\":\"a0f85260c61b93c4511f59545612323a41c3f845\",\"ref\":\"main\",\"path\":\"plugins/setup-mcp-agent-analytics\"}]",
+   "[\"shippo\",null,{\"kind\":\"git\",\"url\":\"https://github.com/goshippo/ai.git\",\"commit\":\"cf8e96532f243883ff84f6d4035e72884b46d132\",\"ref\":\"main\",\"path\":\"providers/claude/plugin\"}]",
+   "[\"shopify-ai-toolkit\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Shopify/Shopify-AI-Toolkit.git\",\"commit\":\"3c32168c6e4cb73f0b46243c82586176ca58bb48\"}]",
+   "[\"skill-creator\",null,{\"kind\":\"path\",\"path\":\"plugins/skill-creator\"}]",
+   "[\"slack\",null,{\"kind\":\"git\",\"url\":\"https://github.com/slackapi/slack-mcp-plugin.git\",\"commit\":\"ad6be88096678812c448b0279390b4d25bce0164\"}]",
+   "[\"snowflake-cortex-code\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Snowflake-Labs/snowflake-ai-kit.git\",\"commit\":\"e2a3cbb45a9a62b5648266c5777c1b2edb3f8579\",\"ref\":\"main\",\"path\":\"plugins/cortex-code\"}]",
+   "[\"sonarqube\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SonarSource/sonarqube-agent-plugins.git\",\"commit\":\"5a9356d957db063e4d2cf87511b44cc1ba88dc99\"}]",
+   "[\"sonatype-guide\",null,{\"kind\":\"git\",\"url\":\"https://github.com/sonatype/sonatype-guide-claude-plugin.git\",\"commit\":\"1dae73980f591d3196f5532ac72186513563d028\"}]",
+   "[\"sourcegraph\",null,{\"kind\":\"git\",\"url\":\"https://github.com/sourcegraph-community/sourcegraph-claudecode-plugin.git\",\"commit\":\"674a05e2e28677fc3fdce7491063459455ded573\"}]",
+   "[\"spanner\",null,{\"kind\":\"git\",\"url\":\"https://github.com/gemini-cli-extensions/spanner.git\",\"commit\":\"d4db42a2708045d66e70f52610a6d27889e457bc\"}]",
+   "[\"spotify-ads-api\",null,{\"kind\":\"git\",\"url\":\"https://github.com/spotify/ads-claude-plugin.git\",\"commit\":\"532b47af3d2eb10708b38733d07a5b1433c17e82\"}]",
+   "[\"stackhawk-hawkscan\",null,{\"kind\":\"git\",\"url\":\"https://github.com/stackhawk/agent-skills.git\",\"commit\":\"66cac9baa5883a1007575faf1b22855a1124834a\",\"ref\":\"main\",\"path\":\"plugins/hawkscan\"}]",
+   "[\"stackhawk-api\",null,{\"kind\":\"git\",\"url\":\"https://github.com/stackhawk/agent-skills.git\",\"commit\":\"d0eea864c42f7c2e872334bb3df424daa1fbaadc\",\"ref\":\"main\",\"path\":\"plugins/api\"}]",
+   "[\"streaming-skills-plugin\",null,{\"kind\":\"git\",\"url\":\"https://github.com/confluentinc/agent-skills.git\",\"commit\":\"204b36f10e9be41819557988e8f5291711fda986\"}]",
+   "[\"stripe\",null,{\"kind\":\"git\",\"url\":\"https://github.com/stripe/ai.git\",\"commit\":\"deae744bc0cbf6034b4b6f22f51c690b71a4e779\",\"ref\":\"main\",\"path\":\"providers/claude/plugin\"}]",
+   "[\"sumup\",null,{\"kind\":\"git\",\"url\":\"https://github.com/sumup/sumup-skills.git\",\"commit\":\"6922c7052ae9d0be834f27361b785bd80e0829cc\"}]",
+   "[\"supabase\",null,{\"kind\":\"git\",\"url\":\"https://github.com/supabase-community/supabase-plugin.git\",\"commit\":\"2c6d02d4565babe784103ee4d446a93ae9b24151\"}]",
+   "[\"superdesign\",null,{\"kind\":\"git\",\"url\":\"https://github.com/superdesigndev/superdesign-skill.git\",\"commit\":\"f9f05cd988c247dce6c072eaf9ac6b162f2ffc4b\"}]",
+   "[\"superpowers\",null,{\"kind\":\"git\",\"url\":\"https://github.com/obra/superpowers.git\",\"commit\":\"22f0b463e7a5e579904dd6211a520321035526f7\"}]",
+   "[\"swift-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/swift-lsp\"}]",
+   "[\"synthflow\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SynthFlowAI/AnthropicPlugin.git\",\"commit\":\"205871ee83508502d2c982ee1bb7e65a2a29190b\",\"ref\":\"main\",\"path\":\"plugins/synthflow\"}]",
+   "[\"tavily\",null,{\"kind\":\"git\",\"url\":\"https://github.com/tavily-ai/skills.git\",\"commit\":\"778122e5f9c680f541eeceda5a5b36405eb7980c\"}]",
+   "[\"teamcity-cli\",null,{\"kind\":\"git\",\"url\":\"https://github.com/JetBrains/teamcity-cli.git\",\"commit\":\"ac6c1fd83300b2e42df48fcfff365ba03f73bb92\"}]",
+   "[\"telegram\",null,{\"kind\":\"path\",\"path\":\"external_plugins/telegram\"}]",
+   "[\"terraform\",null,{\"kind\":\"path\",\"path\":\"external_plugins/terraform\"}]",
+   "[\"theme-examples\",null,{\"kind\":\"path\",\"path\":\"plugins/theme-examples\"}]",
+   "[\"togetherai-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/togethercomputer/skills.git\",\"commit\":\"644d38225bbdef0318462fe222f6f9883c8addcd\"}]",
+   "[\"twilio-developer-kit\",null,{\"kind\":\"git\",\"url\":\"https://github.com/twilio/ai.git\",\"commit\":\"803790a281f0ef11d2928ffb41bc8422237fb434\"}]",
+   "[\"typescript-lsp\",[false,[\"lspServers\",\"version\"]],{\"kind\":\"path\",\"path\":\"plugins/typescript-lsp\"}]",
+   "[\"ui-theme-designer\",null,{\"kind\":\"git\",\"url\":\"https://github.com/SAP/ui-theme-designer-plugins-for-coding-agents.git\",\"commit\":\"3eff5832700d85e550b28a3ae58c1763382e405a\",\"ref\":\"main\",\"path\":\"plugins/ui-theme-designer\"}]",
+   "[\"ui5\",null,{\"kind\":\"git\",\"url\":\"https://github.com/UI5/plugins-coding-agents.git\",\"commit\":\"a99b882ce364ef4b9f52fb4054f5f410c1636563\",\"ref\":\"main\",\"path\":\"plugins/ui5\"}]",
+   "[\"ui5-modernization\",null,{\"kind\":\"git\",\"url\":\"https://github.com/UI5/plugins-coding-agents.git\",\"commit\":\"2b8c4a944e39609214bce7aef3b05260985f0e91\",\"ref\":\"main\",\"path\":\"plugins/ui5-modernization\"}]",
+   "[\"ui5-typescript-conversion\",null,{\"kind\":\"git\",\"url\":\"https://github.com/UI5/plugins-coding-agents.git\",\"commit\":\"2b8c4a944e39609214bce7aef3b05260985f0e91\",\"ref\":\"main\",\"path\":\"plugins/ui5-typescript-conversion\"}]",
+   "[\"unity\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Unity-Technologies/unity-agent-plugin.git\",\"commit\":\"81b6079e465246dbca42987469e80b71c2cca9d2\"}]",
+   "[\"unreal-engine-skills-for-claude-code\",null,{\"kind\":\"git\",\"url\":\"https://github.com/EpicGames/unreal-engine-skills-for-claude-code-plugin.git\",\"commit\":\"0e27bde2b55c5d3f6948532f4296aaa3654d8f4b\"}]",
+   "[\"valtown\",null,{\"kind\":\"git\",\"url\":\"https://github.com/val-town/plugins.git\",\"commit\":\"555ff7492c9c70ada2c4e9b66d7dea9367d7ce71\",\"ref\":\"main\",\"path\":\"plugin\"}]",
+   "[\"vanguard-advisor-tools\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Vanguard-oss/vanguard-advisor-tools.git\",\"commit\":\"328fe9f61fe7a375b87a6492e265b4a5a955b0ce\"}]",
+   "[\"vanta\",null,{\"kind\":\"git\",\"url\":\"https://github.com/VantaInc/vanta-mcp-plugin.git\",\"commit\":\"345d86b55faa649e955b7ea5569cf52d8425c2d5\"}]",
+   "[\"vanta-mcp-plugin\",null,{\"kind\":\"git\",\"url\":\"https://github.com/VantaInc/vanta-mcp-plugin.git\",\"commit\":\"345d86b55faa649e955b7ea5569cf52d8425c2d5\"}]",
+   "[\"vercel\",null,{\"kind\":\"git\",\"url\":\"https://github.com/vercel/vercel-plugin.git\",\"commit\":\"882e66c2698689324c341b7bb8fd8beb92c27bf6\"}]",
+   "[\"vibe-prospecting\",null,{\"kind\":\"git\",\"url\":\"https://github.com/explorium-ai/vibeprospecting-plugin.git\",\"commit\":\"ca43f6d92395462d8915dc31364bbce6a83e4006\"}]",
+   "[\"vsql-extension-builder\",null,{\"kind\":\"git\",\"url\":\"https://github.com/villagesql/villagesql-skills.git\",\"commit\":\"18f7d68673e2bd5d400b4ee91298e5a4b9e8d24e\"}]",
+   "[\"windsor-ai\",null,{\"kind\":\"git\",\"url\":\"https://github.com/windsor-ai/claude-windsor-ai-plugin.git\",\"commit\":\"d7ba1cb036c7ca765536355fb85f13a3237ea3f9\"}]",
+   "[\"wix\",null,{\"kind\":\"git\",\"url\":\"https://github.com/wix/skills.git\",\"commit\":\"8fc544d319c4a4dfc7ccf3ba4adf328e1fa9866f\"}]",
+   "[\"build-with-wordpress\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Automattic/claude-code-wordpress.com.git\",\"commit\":\"052ca970df2c577d7c651e784935186ff93e6779\"}]",
+   "[\"workos\",null,{\"kind\":\"git\",\"url\":\"https://github.com/workos/skills.git\",\"commit\":\"e25141bae047a7c837d93817347f95977598720f\",\"ref\":\"main\",\"path\":\"plugins/workos\"}]",
+   "[\"xcode\",null,{\"kind\":\"command\",\"command\":\"xcrun agent plugin path --plugin-format claude\",\"timeoutSeconds\":60,\"mode\":\"link\"}]",
+   "[\"youdotcom-agent-skills\",null,{\"kind\":\"git\",\"url\":\"https://github.com/youdotcom-oss/agent-skills.git\",\"commit\":\"a692b6f34fac566c72bc7fcc6cafbd7c0f7889c1\"}]",
+   "[\"zapier\",null,{\"kind\":\"git\",\"url\":\"https://github.com/zapier/zapier-mcp.git\",\"commit\":\"54a12277a12c60df51ec16cf4e4ef0b27b166649\",\"ref\":\"main\",\"path\":\"plugins/zapier\"}]",
+   "[\"zilliz\",null,{\"kind\":\"git\",\"url\":\"https://github.com/zilliztech/zilliz-plugin.git\",\"commit\":\"35c86c000c91abb35f3eeed5cca15ebd69cba4d5\",\"path\":\"plugins/zilliz\"}]",
+   "[\"zocks-advisor\",null,{\"kind\":\"git\",\"url\":\"https://github.com/zocks-communications/zocks-agent-plugins.git\",\"commit\":\"a3e445c139665055c2f22f25c9a9f8721a7c6355\"}]",
+   "[\"zoom-plugin\",null,{\"kind\":\"git\",\"url\":\"https://github.com/zoom/zoom-plugin.git\",\"commit\":\"86e2592334f5fb563ed273e26035844004e66165\"}]",
+   "[\"zoominfo\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Zoominfo/zoominfo-mcp-plugin.git\",\"commit\":\"31a1ec506078e0aaf4e14e098e39865f32777d8a\"}]",
+   "[\"zscaler\",null,{\"kind\":\"git\",\"url\":\"https://github.com/zscaler/zscaler-mcp-server.git\",\"commit\":\"6340cd24087a5681bc9ca2ba1c477748fbcc7bcb\"}]",
+   "[\"langfuse\",null,{\"kind\":\"git\",\"url\":\"https://github.com/langfuse/skills.git\",\"commit\":\"b86532b77f16f1e27c7cffa32bb632aa3cd9a352\"}]",
+   "[\"zyte-web-data\",null,{\"kind\":\"git\",\"url\":\"https://github.com/zytedata/claude-skills.git\",\"commit\":\"d03e241729ebc3bf397e4303d654e8189b9e8185\"}]",
+   "[\"activecampaign\",null,{\"kind\":\"git\",\"url\":\"https://github.com/ActiveCampaign/activecampaign-plugin.git\",\"commit\":\"0ff858728bc52aee335d5475b0d4eb5f3a9589b0\"}]",
+   "[\"hubspot-sales\",null,{\"kind\":\"git\",\"url\":\"https://github.com/HubSpot/hubspot-mcp-plugins.git\",\"commit\":\"a0c59600fc1ddcf03ceca71aebf0c28aa55f49e3\",\"ref\":\"main\",\"path\":\"HubSpot-Sales\"}]",
+   "[\"dynatrace\",null,{\"kind\":\"git\",\"url\":\"https://github.com/Dynatrace/dynatrace-for-ai.git\",\"commit\":\"4f9aa71f9802aa6db0a4069ae5619eb3392ff411\"}]",
+   "[\"wingspan\",null,{\"kind\":\"git\",\"url\":\"https://github.com/wingspanHQ/mcp-claude-plugin.git\",\"commit\":\"7f99cb3d1789a91390fa7abf1571328736b5e0a6\"}]",
+   "[\"amazon-selling-partner\",null,{\"kind\":\"git\",\"url\":\"https://github.com/amzn/selling-partner-agentic-toolkit.git\",\"commit\":\"10573bac239b7062a476667eaa574d400335c70e\"}]"
+  ],
+  "codex": [
+   "[\"linear\",null,{\"kind\":\"path\",\"path\":\"plugins/linear\"}]",
+   "[\"atlassian-rovo\",null,{\"kind\":\"path\",\"path\":\"plugins/atlassian-rovo\"}]",
+   "[\"google-calendar\",null,{\"kind\":\"path\",\"path\":\"plugins/google-calendar\"}]",
+   "[\"gmail\",null,{\"kind\":\"path\",\"path\":\"plugins/gmail\"}]",
+   "[\"slack\",null,{\"kind\":\"path\",\"path\":\"plugins/slack\"}]",
+   "[\"teams\",null,{\"kind\":\"path\",\"path\":\"plugins/teams\"}]",
+   "[\"sharepoint\",null,{\"kind\":\"path\",\"path\":\"plugins/sharepoint\"}]",
+   "[\"outlook-email\",null,{\"kind\":\"path\",\"path\":\"plugins/outlook-email\"}]",
+   "[\"outlook-calendar\",null,{\"kind\":\"path\",\"path\":\"plugins/outlook-calendar\"}]",
+   "[\"canva\",null,{\"kind\":\"path\",\"path\":\"plugins/canva\"}]",
+   "[\"figma\",null,{\"kind\":\"path\",\"path\":\"plugins/figma\"}]",
+   "[\"stripe\",null,{\"kind\":\"path\",\"path\":\"plugins/stripe\"}]",
+   "[\"vercel\",null,{\"kind\":\"path\",\"path\":\"plugins/vercel\"}]",
+   "[\"game-studio\",null,{\"kind\":\"path\",\"path\":\"plugins/game-studio\"}]",
+   "[\"superpowers\",null,{\"kind\":\"path\",\"path\":\"plugins/superpowers\"}]",
+   "[\"github\",null,{\"kind\":\"path\",\"path\":\"plugins/github\"}]",
+   "[\"circleci\",null,{\"kind\":\"path\",\"path\":\"plugins/circleci\"}]",
+   "[\"google-drive\",null,{\"kind\":\"path\",\"path\":\"plugins/google-drive\"}]",
+   "[\"notion\",null,{\"kind\":\"path\",\"path\":\"plugins/notion\"}]",
+   "[\"cloudflare\",null,{\"kind\":\"path\",\"path\":\"plugins/cloudflare\"}]",
+   "[\"sentry\",null,{\"kind\":\"path\",\"path\":\"plugins/sentry\"}]",
+   "[\"build-ios-apps\",null,{\"kind\":\"path\",\"path\":\"plugins/build-ios-apps\"}]",
+   "[\"build-macos-apps\",null,{\"kind\":\"path\",\"path\":\"plugins/build-macos-apps\"}]",
+   "[\"build-web-apps\",null,{\"kind\":\"path\",\"path\":\"plugins/build-web-apps\"}]",
+   "[\"build-web-data-visualization\",null,{\"kind\":\"path\",\"path\":\"plugins/build-web-data-visualization\"}]",
+   "[\"test-android-apps\",null,{\"kind\":\"path\",\"path\":\"plugins/test-android-apps\"}]",
+   "[\"life-science-research\",null,{\"kind\":\"path\",\"path\":\"plugins/life-science-research\"}]",
+   "[\"zotero\",null,{\"kind\":\"path\",\"path\":\"plugins/zotero\"}]",
+   "[\"expo\",null,{\"kind\":\"path\",\"path\":\"plugins/expo\"}]",
+   "[\"coderabbit\",null,{\"kind\":\"path\",\"path\":\"plugins/coderabbit\"}]",
+   "[\"remotion\",null,{\"kind\":\"path\",\"path\":\"plugins/remotion\"}]",
+   "[\"plugin-eval\",null,{\"kind\":\"path\",\"path\":\"plugins/plugin-eval\"}]",
+   "[\"granola\",null,{\"kind\":\"path\",\"path\":\"plugins/granola\"}]",
+   "[\"monday-com\",null,{\"kind\":\"path\",\"path\":\"plugins/monday-com\"}]",
+   "[\"temporal\",null,{\"kind\":\"path\",\"path\":\"plugins/temporal\"}]",
+   "[\"hyperframes\",null,{\"kind\":\"path\",\"path\":\"plugins/hyperframes\"}]",
+   "[\"supabase\",null,{\"kind\":\"path\",\"path\":\"plugins/supabase\"}]",
+   "[\"codex-security\",null,{\"kind\":\"path\",\"path\":\"plugins/codex-security\"}]",
+   "[\"twilio-developer-kit\",null,{\"kind\":\"path\",\"path\":\"plugins/twilio-developer-kit\"}]",
+   "[\"openai-developers\",null,{\"kind\":\"path\",\"path\":\"plugins/openai-developers\"}]",
+   "[\"datadog\",null,{\"kind\":\"path\",\"path\":\"plugins/datadog\"}]",
+   "[\"zoom\",null,{\"kind\":\"path\",\"path\":\"plugins/zoom\"}]",
+   "[\"mixpanel-headless\",null,{\"kind\":\"path\",\"path\":\"plugins/mixpanel-headless\"}]",
+   "[\"airtable\",null,{\"kind\":\"path\",\"path\":\"plugins/airtable\"}]",
+   "[\"nvidia\",null,{\"kind\":\"path\",\"path\":\"plugins/nvidia\"}]",
+   "[\"posthog\",null,{\"kind\":\"path\",\"path\":\"plugins/posthog\"}]",
+   "[\"ngs-analysis\",null,{\"kind\":\"path\",\"path\":\"plugins/ngs-analysis\"}]",
+   "[\"shopify\",null,{\"kind\":\"path\",\"path\":\"plugins/shopify\"}]",
+   "[\"magicpath\",null,{\"kind\":\"path\",\"path\":\"plugins/magicpath\"}]",
+   "[\"openai-ads-conversions\",null,{\"kind\":\"path\",\"path\":\"plugins/openai-ads-conversions\"}]",
+   "[\"boltz-api-cli\",null,{\"kind\":\"path\",\"path\":\"plugins/boltz-api-cli\"}]",
+   "[\"dropbox\",null,{\"kind\":\"path\",\"path\":\"plugins/dropbox\"}]",
+   "[\"product-design\",null,{\"kind\":\"path\",\"path\":\"plugins/product-design\"}]",
+   "[\"data-analytics\",null,{\"kind\":\"path\",\"path\":\"plugins/data-analytics\"}]",
+   "[\"creative-production\",null,{\"kind\":\"path\",\"path\":\"plugins/creative-production\"}]",
+   "[\"public-equity-investing\",null,{\"kind\":\"path\",\"path\":\"plugins/public-equity-investing\"}]",
+   "[\"adobe\",null,{\"kind\":\"path\",\"path\":\"plugins/adobe\"}]",
+   "[\"lovable\",null,{\"kind\":\"path\",\"path\":\"plugins/lovable\"}]",
+   "[\"clickup\",null,{\"kind\":\"path\",\"path\":\"plugins/clickup\"}]",
+   "[\"consensus\",null,{\"kind\":\"path\",\"path\":\"plugins/consensus\"}]",
+   "[\"chatcut\",null,{\"kind\":\"path\",\"path\":\"plugins/chatcut\"}]",
+   "[\"higgsfield\",null,{\"kind\":\"path\",\"path\":\"plugins/higgsfield\"}]",
+   "[\"crowdstrike-falcon-foundry\",null,{\"kind\":\"git\",\"url\":\"https://github.com/CrowdStrike/foundry-skills.git\"}]",
+   "[\"crowdstrike-falcon-fusion\",null,{\"kind\":\"git\",\"url\":\"https://github.com/CrowdStrike/fusion-skills.git\"}]",
+   "[\"qodo\",null,{\"kind\":\"git\",\"url\":\"https://github.com/qodo-ai/qodo-skills.git\",\"path\":\"codex-packages/qodo\"}]"
+  ],
+  "forms": [
+   {
+    "ecosystem": "claude",
+    "source": ".",
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\".\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": ".",
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\".\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": "./",
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\".\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": "./",
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\".\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": "./a/b/",
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\"a/b\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": "./a/b/",
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\"a/b\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": "",
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid marketplace path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": "",
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid marketplace path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": "../x",
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid marketplace path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": "../x",
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid marketplace path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": "/x",
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid marketplace path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": "/x",
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid marketplace path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": 3,
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": 3,
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": null,
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": null,
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {},
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {},
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "hg",
+     "url": "https://github.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "hg",
+     "url": "https://github.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "local",
+     "path": "./x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "local",
+     "path": "./x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"path\",\"path\":\"x\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "github",
+     "repo": "a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "github",
+     "repo": "a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "github",
+     "repo": "a/b.git",
+     "ref": "v1",
+     "path": "x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"ref\":\"v1\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "github",
+     "repo": "a/b.git",
+     "ref": "v1",
+     "path": "x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"ref\":\"v1\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "github",
+     "repo": "https://github.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"GitHub source must name owner/repo\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "github",
+     "repo": "https://github.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"GitHub source must name owner/repo\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "github"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"GitHub source must name owner/repo\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "github"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"GitHub source must name owner/repo\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": "https://github.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": "https://github.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": 3
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": 3
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Source is not a Git repository or local path\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": "git@github.com:a/b.git"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": "git@github.com:a/b.git"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": "ssh://git@github.com/a/b/"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": "ssh://git@github.com/a/b/"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": "https://gitlab.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://gitlab.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": "https://gitlab.com/a/b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://gitlab.com/a/b\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": "https://github.com/a/b",
+     "ref": "release/2",
+     "sha": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+     "path": "./x/"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"commit\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"ref\":\"release/2\",\"path\":\"x\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": "https://github.com/a/b",
+     "ref": "release/2",
+     "sha": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+     "path": "./x/"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"commit\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\",\"ref\":\"release/2\",\"path\":\"x\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "url",
+     "url": "https://github.com/a/b",
+     "path": "../x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid Git subdirectory\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "url",
+     "url": "https://github.com/a/b",
+     "path": "../x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Invalid Git subdirectory\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "git-subdir",
+     "url": "a/b",
+     "path": "x/y"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"path\":\"x/y\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "git-subdir",
+     "url": "a/b",
+     "path": "x/y"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"path\":\"x/y\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "git-subdir",
+     "url": "git@github.com:a/b.git",
+     "path": "x",
+     "ref": "main"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"ref\":\"main\",\"path\":\"x\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "git-subdir",
+     "url": "git@github.com:a/b.git",
+     "path": "x",
+     "ref": "main"
+    },
+    "read": "[\"one\",null,{\"kind\":\"git\",\"url\":\"https://github.com/a/b\",\"ref\":\"main\",\"path\":\"x\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "@s/p"
+    },
+    "read": "[\"one\",null,{\"kind\":\"npm\",\"package\":\"@s/p\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "@s/p"
+    },
+    "read": "[\"one\",null,{\"kind\":\"npm\",\"package\":\"@s/p\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "@s/p@1.0.0"
+    },
+    "read": "[\"one\",null,{\"kind\":\"npm\",\"package\":\"@s/p@1.0.0\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "@s/p@1.0.0"
+    },
+    "read": "[\"one\",null,{\"kind\":\"npm\",\"package\":\"@s/p@1.0.0\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "p",
+     "version": "^1",
+     "registry": "https://registry.npmjs.org/"
+    },
+    "read": "[\"one\",null,{\"kind\":\"npm\",\"package\":\"p\",\"version\":\"^1\",\"registry\":\"https://registry.npmjs.org\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "p",
+     "version": "^1",
+     "registry": "https://registry.npmjs.org/"
+    },
+    "read": "[\"one\",null,{\"kind\":\"npm\",\"package\":\"p\",\"version\":\"^1\",\"registry\":\"https://registry.npmjs.org\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "p",
+     "registry": "https://npm.example.com"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm registry is not allowlisted\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "p",
+     "registry": "https://npm.example.com"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm registry is not allowlisted\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "../x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "../x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "a..b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "a..b"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "-x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "-x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm",
+     "package": "https://x.example/p"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm",
+     "package": "https://x.example/p"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "npm"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "npm"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"npm source must name a public registry package\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "command",
+     "command": "x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":60,\"mode\":\"copy\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "command",
+     "command": "x"
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":60,\"mode\":\"copy\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "command",
+     "command": " "
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Command source has no command\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "command",
+     "command": " "
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Command source has no command\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "mode": "link",
+     "timeout": 5
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":5,\"mode\":\"link\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "mode": "link",
+     "timeout": 5
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":5,\"mode\":\"link\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "mode": "else"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Command source mode is unknown\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "mode": "else"
+    },
+    "read": "[\"one\",null,{\"kind\":\"unsupported\",\"detail\":\"Command source mode is unknown\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "timeout": 0
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":60,\"mode\":\"copy\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "timeout": 0
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":60,\"mode\":\"copy\"}]"
+   },
+   {
+    "ecosystem": "claude",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "timeout": 1.5
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":60,\"mode\":\"copy\"}]"
+   },
+   {
+    "ecosystem": "codex",
+    "source": {
+     "source": "command",
+     "command": "x",
+     "timeout": 1.5
+    },
+    "read": "[\"one\",null,{\"kind\":\"command\",\"command\":\"x\",\"timeoutSeconds\":60,\"mode\":\"copy\"}]"
+   }
+  ]
+ }
+}

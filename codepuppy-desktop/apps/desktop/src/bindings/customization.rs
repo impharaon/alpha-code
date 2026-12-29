@@ -3,15 +3,16 @@
 //! Center page. The ledger, its recovery and admission belong to the extensions host; this binding
 //! decides nothing.
 
+use codepuppy_automation::LocalZone;
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_contracts::session::NetLayer;
 use codepuppy_extensions::admission::LedgerEntryKind;
-use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
+use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS, is_agent};
+use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
 use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
-use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::foreign::{
     ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind, Unread,
@@ -22,22 +23,31 @@ use codepuppy_extensions::foreign_import::{
 use codepuppy_extensions::language_service::LanguageState;
 use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
-use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
+use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Standing, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
+use codepuppy_settings::{
+    Written as WrittenEntries, WrittenAgent, WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule,
+};
 use codepuppy_storage::packages_db::LedgerPackage;
-use codepuppy_ui::components::ToastLook;
+use codepuppy_ui::components::{Status, ToastLook};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
-    CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
-    InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind, PartText, PartView,
-    ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, CallView, CallsView, ConnectorNeed, ConnectorView,
+    ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
+    InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
+    PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
+    ToolRule, ToolsView, ViewProps, Written, WrittenView,
 };
 
+use super::automation::past_label;
+use super::package_tools::{self, KnownTools};
+use super::sources;
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
+
+mod fields;
 
 /// Translated toast payload `(look, message, optional fill value)` for the Customization Center.
 pub type ToastNotice = (ToastLook, Message, Option<ChoiceLabel>);
@@ -115,12 +125,6 @@ pub(super) const fn status(state: PackageRuntimeState) -> RuntimeStatus {
     }
 }
 
-/// One line for something a conversion could not carry over: where it was and what it was about.
-fn note(notice: &ConversionNotice) -> String {
-    let about = if notice.message.trim().is_empty() { &notice.code } else { &notice.message };
-    if notice.path.trim().is_empty() { about.clone() } else { format!("{}: {about}", notice.path) }
-}
-
 /// The content of a skill the user can agree to; `None` while nothing of it was read.
 pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
     let AskedSkill { key: SkillKey { scope, server, uri }, content, revision, .. } = asked;
@@ -158,6 +162,8 @@ pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
 /// What of the host the page shows, beside what is the window's own.
 pub struct Known<'a> {
     pub view: &'a ExtensionsView,
+    /// What the user wrote into the configuration themselves.
+    pub written: &'a WrittenEntries,
     /// How far the installed packages were read.
     pub ledger: Reading,
     pub catalog: Reading,
@@ -165,8 +171,12 @@ pub struct Known<'a> {
     pub project: Option<(ProjectId, CanonicalDirectory)>,
     /// What the window was asked to agree to.
     pub asked: Option<&'a ConsentView>,
+    /// The tools of the package the window shows, once they are asked for.
+    pub tools: Option<KnownTools<'a>>,
     pub is_signed_in: bool,
     pub is_checking: bool,
+    /// The time, and what the clock on the wall makes of it.
+    pub clock: (UtcTimestamp, &'a LocalZone),
     pub locale: Locale,
 }
 
@@ -195,7 +205,7 @@ fn cloud_words(id: &str) -> Option<(Message, Message)> {
 }
 
 /// The first line of `text`, which is all a card has room for.
-fn first_line(text: &str) -> String {
+pub(super) fn first_line(text: &str) -> String {
     text.trim().lines().next().unwrap_or_default().trim_end().to_owned()
 }
 
@@ -266,11 +276,67 @@ fn connector(held: &HeldConnector) -> ConnectorView {
             ConnectorWait::Key => ConnectorNeed::Key,
             ConnectorWait::SignIn => ConnectorNeed::SignIn,
         }),
-        failed_at: match held.standing.works {
-            Works::Failed(Some(failure)) => failure_words(failure),
-            _ => None,
-        },
+        failed_at: failed_at(held.standing.works),
     }
+}
+
+fn failed_at(works: Works) -> Option<Message> {
+    if let Works::Failed(Some(failure)) = works { failure_words(failure) } else { None }
+}
+
+/// What the user wrote into the configuration themselves, by name. An agent that is called like one of the engine is a
+/// change of that, which is listed as such.
+fn written(known: &Known<'_>) -> Vec<WrittenView> {
+    let view = |entry, description: &str, is_on, works| WrittenView {
+        entry,
+        description: first_line(description),
+        status: status(Standing::of_written(is_on, works).state()),
+        failed_at: failed_at(works),
+    };
+    let connectors = known.written.connectors.iter().map(|own| {
+        let works = known.view.written.get(&own.name).copied().unwrap_or(Works::Unseen);
+        view(Written::Connector(own.name.clone()), "", own.is_on, works)
+    });
+    let agents = known.written.agents.iter().filter(|own| !is_agent(&own.name));
+    let agents = agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen));
+    let mut entries: Vec<_> = connectors.chain(agents).collect();
+    entries.sort_by_cached_key(|own| own.entry.name().to_lowercase());
+    entries
+}
+
+/// What an agent of the user's own says of itself, for its page.
+fn written_text(agent: &WrittenAgent) -> PartText {
+    let rule = |own: &WrittenRule| RuleView {
+        tool: own.tool.clone(),
+        pattern: (own.resource != "*").then(|| own.resource.clone()),
+        rule: match own.effect {
+            WrittenEffect::Allow => ToolRule::Allowed,
+            WrittenEffect::Ask => ToolRule::Asked,
+            WrittenEffect::Deny => ToolRule::Denied,
+        },
+    };
+    PartText {
+        instruction: agent.instruction.clone(),
+        rules: agent.rules.iter().map(rule).collect(),
+        mode: Some(match agent.mode {
+            WrittenMode::Primary => Message::CustomizationModePrimary,
+            WrittenMode::Subagent => Message::CustomizationModeSubagent,
+            WrittenMode::All => Message::CustomizationModeAll,
+        }),
+        model: agent.model.clone(),
+        effort: agent.variant.clone(),
+        turns: agent.steps,
+        ..PartText::default()
+    }
+}
+
+/// What the page calls `entry`, as the settings domain does.
+pub fn written_ref(entry: &Written) -> WrittenRef {
+    let (kind, name) = match entry {
+        Written::Connector(name) => (WrittenKind::Connector, name),
+        Written::Agent(name) => (WrittenKind::Agent, name),
+    };
+    WrittenRef { kind, name: name.clone() }
 }
 
 fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&str) -> bool) -> AboutPackage {
@@ -329,6 +395,8 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,
+        origin: sources::origin(&package.facts.provenance),
+        not_running: package.facts.provenance.not_running.iter().map(sources::not_running).collect(),
         is_withdrawn: row.is_withdrawn,
         runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
         place: shelf.position(|id| *id == package.key.id),
@@ -363,6 +431,7 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
         memory: agent.memory.clone(),
         turns: agent.turns,
         skills: agent.skills.iter().map(title).collect(),
+        mode: None,
     }
 }
 
@@ -414,6 +483,9 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     }
     let part = match (shown, window.shown()) {
         (Some(row), Shown::Part { part, .. }) => part_text(&row.package, part),
+        (_, Shown::Written(name)) => {
+            known.written.agents.iter().find(|own| own.name == *name).map(written_text).unwrap_or_default()
+        }
         _ => PartText::default(),
     };
 
@@ -453,7 +525,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
             name: text.name.clone(),
             description: text.description.clone(),
             runs_code: asked.definition.host_code,
-            notes: asked.notices.iter().map(note).collect(),
+            fields: asked.fields.iter().map(|own| fields::line(&say, own)).collect(),
+            notes: asked.notices.iter().map(|notice| sources::note(&say, notice)).collect(),
         }
     });
     let requested = view.requested.first().map(|asked| {
@@ -483,6 +556,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         search: window.search().to_owned(),
         installed: packages,
         ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
+        written: written(known),
         builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
         builtin_text: window.builtin_text().to_owned(),
         offers: offers.collect(),
@@ -494,10 +568,17 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         is_signed_in: known.is_signed_in,
         is_checking: known.is_checking,
         tab: window.tab(),
+        tools: shown.zip(known.tools.as_ref()).map(|(row, tools)| ToolsView {
+            query: window.tools().query.clone(),
+            only: window.tools().only.clone(),
+            list: package_tools::list(&row.package, tools, say, language),
+        }),
+        calls: window.calls().is_open().then(|| calls(&say, known, window, shown)),
         part,
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
         own_connector: own_connector(window),
+        sources: sources::view(&say, window),
         foreign: foreign_import_view(&say, known, window),
         options,
         project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),
@@ -507,6 +588,36 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         requested,
         skills: view.skills.iter().filter_map(prompt).collect(),
         cloud_tasks: Vec::new(),
+    }
+}
+
+/// The calls of the package `shown` that `window` is turned to.
+fn calls(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow, shown: Option<&PackageView>) -> CallsView {
+    let (now, zone) = known.clock;
+    let title = |call: &ConnectorCall| {
+        let called =
+            |row: &PackageView| package_tools::called(&row.package, known.tools.as_ref(), call, language(known.locale));
+        shown.map_or_else(|| call.tool.clone(), called)
+    };
+    let row = |call: &ConnectorCall| {
+        let (word, status, took) = match call.end {
+            CallEnd::Running => (Message::CustomizationCallRunning, Status::Running, None),
+            CallEnd::Done(took) => (Message::CustomizationCallDone, Status::Success, took),
+            CallEnd::Failed(took) => (Message::CustomizationCallFailed, Status::Error, took),
+        };
+        CallView {
+            at: past_label(call.at, now, zone, known.locale),
+            tool: title(call),
+            went: (word, status),
+            took: took.map(|took| say.took(took)).unwrap_or_default(),
+        }
+    };
+    let log = window.calls();
+    CallsView {
+        rows: log.calls().iter().map(row).collect(),
+        has_more: log.has_more(),
+        is_reading: log.is_reading(),
+        is_unread: log.is_unread(),
     }
 }
 

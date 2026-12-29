@@ -37,6 +37,24 @@ pub(super) struct UnixProcess {
     pub started_key: u64,
     /// True when the kernel records that PID 1 (`launchd`) forked this process directly.
     pub is_born_of_system: bool,
+    /// What the system knows it by.
+    pub names: Names,
+    /// What it knows whoever started it by. That stays on record when that one has gone.
+    pub started_by: Names,
+}
+
+/// The names of one process, as far as the system keeps any.
+pub(super) type Names = [Option<Name>; 2];
+
+/// A number macOS gives to one process, and to nothing else until the next start of the computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "no other system keeps them"))]
+pub(super) enum Name {
+    /// The same whatever programs it runs one after the other. Once whoever started a process has gone and that begins
+    /// another program, it names launchd here.
+    Lifelong(u64),
+    /// Another one with every program it begins. Whoever started a process is named for good here, as it was then.
+    OfProgram(u32),
 }
 
 /// The process that listens at the other end of `stream`. `None` where the system does not say.
@@ -192,7 +210,7 @@ pub(crate) mod unsaid {
 mod imp {
     use std::ffi::{c_int, c_uint, c_void};
 
-    use super::{ProcessStamp, UnixProcess};
+    use super::{Name, Names, ProcessStamp, UnixProcess};
 
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDTBSDINFO: c_int = 3;
@@ -210,6 +228,7 @@ mod imp {
     const OFFSET_PGID: usize = 100;
     const OFFSET_START_SEC: usize = 120;
     const OFFSET_START_USEC: usize = 128;
+    const OFFSET_P_UNIQUEID: usize = 16;
     const OFFSET_P_PUNIQUEID: usize = 24;
     const OFFSET_IDVERSION: usize = 32;
     const OFFSET_ORIG_PPIDVERSION: usize = 36;
@@ -257,19 +276,29 @@ mod imp {
         u64_at(&raw, OFFSET_BORN_ABSTIME).filter(|&t| t != 0)
     }
 
-    /// Whether launchd itself started it. One whose parent has gone names launchd as its parent as well as soon as it begins
-    /// another program, but keeps on record who did start it. `None` when the system does not say.
-    fn is_born_of_launchd(id: c_int) -> Option<bool> {
+    /// Its names, those of whoever started it, and whether that was launchd. One whose parent has gone names launchd as its
+    /// parent as well as soon as it begins another program, but keeps on record who did start it. `None` when the system
+    /// does not say.
+    fn origin_of(id: c_int) -> Option<(Names, Names, bool)> {
         if id <= 1 {
-            return Some(true);
+            return Some(([None; 2], [None; 2], true));
         }
         let own = identity_of(id)?;
-        if u64_at(&own, OFFSET_P_PUNIQUEID)? != LAUNCHD_UNIQUEID {
-            return Some(false);
-        }
-        let started_by = u32_at(&own, OFFSET_ORIG_PPIDVERSION)?;
-        // A system that keeps no such record says 0.
-        Some(started_by == 0 || started_by == u32_at(&identity_of(1)?, OFFSET_IDVERSION)?)
+        let names = |lifelong: usize, of_program: usize| {
+            let (lifelong, of_program) = (u64_at(&own, lifelong)?, u32_at(&own, of_program)?);
+            // A system that keeps no such record says 0.
+            Some([Some(Name::Lifelong(lifelong)), Some(of_program).filter(|&at| at != 0).map(Name::OfProgram)])
+        };
+        let (itself, started_by) =
+            (names(OFFSET_P_UNIQUEID, OFFSET_IDVERSION)?, names(OFFSET_P_PUNIQUEID, OFFSET_ORIG_PPIDVERSION)?);
+        let is_born_of_launchd = match started_by {
+            [Some(Name::Lifelong(LAUNCHD_UNIQUEID)), None] => true,
+            [Some(Name::Lifelong(LAUNCHD_UNIQUEID)), by] => {
+                by == Some(Name::OfProgram(u32_at(&identity_of(1)?, OFFSET_IDVERSION)?))
+            }
+            _ => false,
+        };
+        Some((itself, started_by, is_born_of_launchd))
     }
 
     fn identity_of(id: c_int) -> Option<Vec<u8>> {
@@ -344,8 +373,8 @@ mod imp {
         let start_us = tvsec.saturating_mul(1_000_000).saturating_add(tvusec);
         // Without its ticks it would match no other look at the same process, and count as another one.
         let stamp = ProcessStamp { abstime: Some(born_abstime(id)?), start_us };
-        let is_born_of_system = is_born_of_launchd(id)?;
-        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec, is_born_of_system })
+        let (names, started_by, is_born_of_system) = origin_of(id)?;
+        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec, is_born_of_system, names, started_by })
     }
 
     pub(super) fn pids() -> Option<Vec<u32>> {
@@ -474,7 +503,10 @@ mod imp {
         // Field 22 of `/proc/<pid>/stat` is 19 fields after `state` (field 3): `ppid`(4), `pgrp`(5), then 16 more.
         let starttime: u64 = fields.nth(16)?.parse().ok()?;
         let stamp = ProcessStamp { abstime: Some(starttime), start_us: starttime };
-        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: starttime, is_born_of_system: false })
+        // Who started it is not on record here once that one has gone. Its environment tells whose it is.
+        let (names, started_by) = ([None; 2], [None; 2]);
+        let is_born_of_system = false;
+        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: starttime, is_born_of_system, names, started_by })
     }
 
     pub(super) fn pids() -> Option<Vec<u32>> {

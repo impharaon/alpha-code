@@ -14,6 +14,7 @@
 //! is a message that came back while something newer was written, the chat shows it [beside] the composer.
 
 pub mod beside;
+mod taken_back;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::called::{self, KeptCall};
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
-use crate::left_by_another::Left;
+use crate::left_by_another::{AccountSeen, Left};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::service::PreparedPrompt;
@@ -347,12 +348,15 @@ impl PersistedOutgoing {
             model_decided: self.model_decided,
             is_replaced: self.is_replaced,
             from_restart: true,
+            is_of_unread: false,
+            held_since: None,
             saved_for: None,
             disk_dirty: false,
             active_step: None,
             failures: 0,
             retry_at_ms: None,
             chat_was: ChatWas::AtWork,
+            is_to_edit: false,
             has_begun: false,
             beside: BTreeSet::new(),
         }
@@ -1396,7 +1400,7 @@ impl SessionService {
         } = texts;
         called::go_on_with(called, &mut self.snapshot.unsent.called);
         self.snapshot.unsent.summaries.extend(texts.summaries);
-        if !self.is_account_known {
+        if self.account_seen != AccountSeen::Known {
             self.snapshot.unsent.account = texts.account;
         }
         self.snapshot.presses_go_on_from(pressed);
@@ -1450,6 +1454,7 @@ impl SessionService {
                 continue;
             }
             let mut rec = persisted.into_record();
+            rec.is_of_unread = self.account_seen == AccountSeen::Unread;
             closed(&mut rec.key);
             if !self.snapshot.may_have_gone(&id) && matches!(rec.place, OutgoingPlace::Going { .. }) {
                 // Its chat was looked at and it never went out, so no engine is asked for it: what another command left

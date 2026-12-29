@@ -123,7 +123,7 @@ impl ExtensionsHost {
     /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: they
     /// were started without what the user signed in to since, or with what they took back.
     pub(super) fn forget_connectors(&mut self, is_meant: impl Fn(&PackageKey, &str) -> bool) {
-        self.seen.retain(|(key, entry), _| !is_meant(key, entry));
+        self.heard.forget(&is_meant);
         if let Some(runtime) = &self.runtime {
             runtime.retire(|begun| is_meant(&begun.package, &begun.entry));
         }
@@ -150,8 +150,8 @@ impl ExtensionsHost {
             let key = key_of(package);
             live.filter_map(|entry| Some((key.clone()?, id_of(entry)?.to_owned()))).collect::<Vec<_>>()
         };
-        let in_use: HashSet<_> = self.in_use().flat_map(live).collect();
-        self.seen.retain(|part, _| in_use.contains(part));
+        let in_use = self.in_use().flat_map(live).collect();
+        self.heard.keep(&in_use);
         if self.sign_ins.end_what_is_over(&now) {
             self.next_turn();
         }
@@ -170,11 +170,9 @@ impl ExtensionsHost {
         let candidates =
             meant.filter(|connector| part.is_none_or(|part| part == connector.entry_id)).map(|connector| {
                 let waits = unmet.iter().position(|(own, _)| *own == connector);
-                let seen = self.seen.get(&(key.clone(), connector.entry_id.clone()));
                 SignInCandidate {
                     waits_for: waits.map(|at| unmet.swap_remove(at).1).unwrap_or_default(),
-                    // That stays so with another engine.
-                    is_asked: seen.is_some_and(|seen| seen.works == Works::NeedsSignIn),
+                    is_asked: self.heard.wants_sign_in(&(key.clone(), connector.entry_id.clone())),
                     connector,
                 }
             });
@@ -312,7 +310,7 @@ impl ExtensionsHost {
         let verdict = Verdict::of_all(found.into_iter().filter_map(|(entry, verdict, seen)| {
             let word = Begun { package: key.clone(), entry, step: BegunStep::Word(seen) };
             if now.holds(&word) {
-                self.hear(&key, &word.entry, seen);
+                self.heard.hear((key.clone(), word.entry.clone()), seen, self.present());
             }
             now.says(&word, verdict)
         }));
@@ -324,6 +322,6 @@ impl ExtensionsHost {
     pub fn reclaim_idle_connectors(&self) -> bool {
         let Some(runtime) = &self.runtime else { return false };
         runtime.registry.tick();
-        !self.seen.is_empty()
+        !self.heard.is_empty()
     }
 }

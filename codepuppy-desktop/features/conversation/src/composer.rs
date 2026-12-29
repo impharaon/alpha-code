@@ -13,10 +13,10 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, n
 
 use crate::{
     ADD, ADD_ROWS, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER, ExecutionView, FOLDER,
-    FOLDERS, HELD, HistoryView, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH, OffersView, PLAN,
-    PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING, REJECTED,
-    RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND, TIERS,
-    ViewProps, attachments, comments, models, record,
+    FOLDERS, HELD, HELD_SIGN_IN, HistoryView, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH,
+    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING,
+    REJECTED, RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND,
+    TIERS, ViewProps, attachments, comments, models, record,
 };
 
 /// Says that the chat goes on by itself as soon as the engine answers.
@@ -220,6 +220,9 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
         SubmissionState::Follows => {
             waits_for_engine(props, HELD, Message::ConversationFollows, Some(Message::ConversationFollows))
         }
+        SubmissionState::AwaitsAccount => ComposerNotice::new(HELD, Message::ModelsPurseUnread)
+            .detail(Message::ConversationHeldUntilReady)
+            .action(HELD_SIGN_IN, Message::AccountSignInShort, Command::AccountSignIn),
         // Of one that rests the message itself says that it waits.
         SubmissionState::Idle | SubmissionState::Sending | SubmissionState::Rests => match props.execution {
             ExecutionView::Disconnected { pending_reconcile: true } => {
@@ -257,8 +260,8 @@ fn send(props: &ViewProps) -> SendButton {
     }
 }
 
-/// The messages that wait. A row sends its place twice over: to go out at once, whatever the chat does now and again
-/// after a press that failed, and one more to be taken back.
+/// The messages that wait. A row sends its place three times over: to go out at once, whatever the chat does now and
+/// again after a press that failed, one more to go on writing it, and two more to be taken away.
 fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
     let rows = props.queued.iter().enumerate().map(|(index, queued)| {
         let mut notes = Vec::new();
@@ -289,9 +292,11 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if queued.is_on_its_way {
             row
         } else {
-            let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 2));
+            let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 3));
+            let edit = MenuItem::new(Message::ConversationQueuedEdit).icon(IconName::CornerUpLeft);
             let remove = MenuItem::new(Message::ConversationQueuedRemove).icon(IconName::Trash).danger();
-            row.items(vec![now]).removes(remove.press((QUEUE, index * 2 + 1)))
+            let items = vec![now, edit.press((QUEUE, index * 3 + 1))];
+            row.items(items).removes(remove.press((QUEUE, index * 3 + 2)))
         }
     });
     let rows: Vec<QueuedInput> = rows.collect();

@@ -31,9 +31,12 @@ use crate::attached;
 
 pub(crate) mod failure;
 mod installs;
+mod pictures;
 mod readings;
 mod results;
+mod video;
 mod writes;
+pub(crate) use video::VIDEO_PROGRESS_KEY;
 pub(crate) use writes::writes_of;
 
 /// The member of a tool call's metadata the shipped extension writes its provenance to.
@@ -174,6 +177,12 @@ pub fn file_part(message: &MessageId, index: usize) -> Option<PartId> {
 pub(crate) fn file_of<'a>(message: &'a Value, part: &PartId) -> Option<&'a Value> {
     let (id, files) = (text(message, "id")?, message.get("files")?.as_array()?);
     files.iter().enumerate().find(|(index, _)| file_part_id(id, *index) == part.as_str()).map(|(_, file)| file)
+}
+
+/// What stands at `index` in the answer of `call` in `message`, as the engine stores it.
+pub(crate) fn given_of<'a>(message: &'a Value, call: &PartId, index: usize) -> Option<&'a Value> {
+    let is_it = |item: &&Value| text(item, "id").is_some_and(|id| tool_part_id(id) == call.as_str());
+    message.get("content")?.as_array()?.iter().find(is_it)?.pointer("/state/content")?.get(index)
 }
 
 fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
@@ -382,6 +391,7 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
+    let picture = pictures::picture_of(&report).map(Box::new);
     let readings = readings::readings_of(&report);
     let ToolReport { name, display, input, metadata, content, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
@@ -396,9 +406,11 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let is_ours = is_engines || is_clouds;
     let cause = words.and_then(|words| failure::of_call(words, metadata, input, is_ours));
     let error = words.map(tool_result::error);
-    let made = display.filter(|_| status == ToolCallStatus::Completed);
+    // A picture has a card of its own, which says where it is.
+    let made = display.filter(|_| status == ToolCallStatus::Completed && picture.is_none());
     let made = made.map(|display| writes::made_by(display, (input, metadata, content.unwrap_or_default())));
     let made = made.filter(|made| !made.is_empty()).map(Box::new);
+    let file = input.filter(|_| is_engines).and_then(|input| writes::written_by(tool, input));
     let gave = content.filter(|_| is_ours && status == ToolCallStatus::Completed);
     let result = gave.and_then(|content| results::result_of(tool, input, metadata, content)).map(Box::new);
     let said = || content?.iter().find_map(|item| text(item, "text"));
@@ -414,6 +426,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let calls: Vec<_> = connector_calls(display, metadata, input).into_iter().map(|called| called.call).collect();
     let connector_calls = Some(calls).filter(|calls| !calls.is_empty()).map(Box::new);
     let readings = Some(readings).filter(|readings| !readings.is_empty()).map(Box::new);
+    let video = video::video_progress(metadata, status).map(Box::new);
     Some(PartPayload::ToolCall(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
@@ -431,12 +444,20 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             cause: cause.map(Box::new),
             result,
             made,
+            file: file.map(|file| Box::new(file.to_owned())),
             install,
             subagent,
             connector_calls,
             readings,
+            picture,
+            video,
         },
     }))
+}
+
+/// The document a tool of ours answered with.
+fn answer_of(content: &[Value]) -> Option<Value> {
+    serde_json::from_str(content.iter().find_map(|item| text(item, "text"))?).ok()
 }
 
 pub(crate) fn tool_part_id(call: &str) -> String {

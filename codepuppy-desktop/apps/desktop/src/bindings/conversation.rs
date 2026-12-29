@@ -16,7 +16,7 @@ use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, FailureCause,
     InstallCall, PromptDelivery,
 };
-use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskStatus};
+use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskEnd, TaskStatus};
 use codepuppy_engine::life::Delay;
 use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
 use codepuppy_models::service::CatalogFacts;
@@ -35,11 +35,12 @@ use codepuppy_session::timeline::{
     ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
 };
 use codepuppy_session::tool_display::{
-    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
+    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, VideoPhase, VideoProgress, VideoUnit,
+    sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Called, CalledOf, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay,
-    OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Called, CalledOf, DraftKey, Elicitation, ElicitationState, Helper, MadePicture, MovingChat,
+    OnItsWay, OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{CallLook, ChatStatus, OfferIcon, OfferLook, Picture, QuestionCall};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
@@ -50,11 +51,11 @@ use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ConnectorCallView,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
-    InstallView, LateEngine, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView,
-    OffersView, ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView, SubagentModelView,
-    SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView,
-    TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps,
-    WaitsFor,
+    InstallView, LateEngine, MadePictureView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView,
+    OfferLineView, OffersView, ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView,
+    StepProgress, SubagentModelView, SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor,
+    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView,
+    TurnFileView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -64,7 +65,7 @@ use crate::bindings::{chat_installs, models as models_binding, providers as prov
 
 mod files;
 
-pub use files::{KnownFiles, large_picture, picture_route, show_files};
+pub use files::{KnownFiles, find_task_files, large_picture, picture_route, show_files};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -310,6 +311,8 @@ pub struct Calls<'a> {
     pub child_waits: &'a dyn Fn(&SessionId) -> bool,
     /// The card of a call that looks for an extension or installs one.
     pub installs: &'a dyn Fn(&InstallCall) -> InstallView,
+    /// How it is with a picture the cloud was asked for.
+    pub picture: &'a dyn Fn(&MadePicture) -> feature_conversation::PictureStanding,
 }
 
 /// Display name of `model` from `models`, falling back to its raw id.
@@ -358,6 +361,32 @@ const fn time(span: Span) -> TimeView {
     TimeView { began: span.began, took: span.millis() }
 }
 
+/// How far a call is with a video.
+fn video_progress(video: &VideoProgress) -> StepProgress {
+    let does = match video.phase {
+        VideoPhase::Preparing => Message::StepVideoPreparing,
+        VideoPhase::Decoding => Message::StepVideoDecoding,
+        VideoPhase::Transcribing => Message::StepVideoTranscribing,
+        VideoPhase::Diarizing => Message::StepVideoDiarizing,
+        VideoPhase::Frames => Message::StepVideoFrames,
+        VideoPhase::Exporting => Message::StepVideoExporting,
+        VideoPhase::Uploading => Message::StepVideoUploading,
+        VideoPhase::Understanding => Message::StepVideoUnderstanding,
+    };
+    let count = |count: u64| match video.unit {
+        VideoUnit::Bytes => super::dialog::size_text(count),
+        VideoUnit::Millis => super::automation::clock_text(i64::try_from(count).unwrap_or(i64::MAX)),
+        VideoUnit::Items => count.to_string(),
+    };
+    let amount = match (video.unit, video.total) {
+        // One thing that is not done yet is nothing to count.
+        (VideoUnit::Items, Some(1)) => String::new(),
+        (_, Some(total)) => format!("{} / {}", count(video.done), count(total)),
+        (_, None) => count(video.done),
+    };
+    StepProgress { does, amount }
+}
+
 fn tool_card(
     id: &PartId,
     tool: &ToolDisplaySnapshotV1,
@@ -387,13 +416,15 @@ fn tool_card(
         name: if name.is_empty() { String::from("?") } else { name },
         source: tool_source(tool, owner),
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
+        file: tool.facts.file.as_deref().cloned(),
         purpose: tool.facts.purpose.as_deref().map(str::to_owned),
         error: tool.facts.error.clone(),
         cause: tool.facts.cause.as_deref().cloned(),
-        result: tool.facts.result.as_deref().cloned(),
+        result: tool.facts.result.clone(),
         work_model,
         chat: subagent.and_then(|facts| facts.child_session.clone()).map(Box::new),
         install: tool.facts.install.as_deref().map(|call| Box::new((calls.installs)(call))),
+        progress: tool.facts.video.as_deref().map(|video| Box::new(video_progress(video))),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,
@@ -405,9 +436,14 @@ fn tool_card(
             status => status,
         },
         time: time(tool.facts.time),
+        // The cloud is not asked for one before the user allowed it.
+        picture: tool.facts.picture.as_ref().filter(|_| !calls.asked.contains(id)).map(|picture| {
+            Box::new(MadePictureView { prompt: picture.prompt.clone(), standing: (calls.picture)(picture) })
+        }),
         expanded: folds(tool).then(|| calls.opened.contains(id)),
         connector_calls: Vec::new(),
         tasks: Vec::new(),
+        given: files::given(id, tool),
     }
 }
 
@@ -454,11 +490,15 @@ fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
             (TaskStatus::Failed, _) => TaskStateView::Failed,
             (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
             _ if task.cancel_requested => TaskStateView::Cancelling,
-            (TaskStatus::InputRequired, _) => TaskStateView::NeedsInput,
+            _ if task.end == TaskEnd::Failed => TaskStateView::NotCancelled,
+            // A wish the connector does not know of waits for it, and the user sees why.
+            (TaskStatus::InputRequired, _) if task.end == TaskEnd::Settled => TaskStateView::NeedsInput,
             (_, TaskConnection::Reconnecting) => TaskStateView::Reconnecting,
             (_, TaskConnection::NeedsAuth) => TaskStateView::NeedsSignIn,
-            (TaskStatus::Working, TaskConnection::Connected) => TaskStateView::Working,
+            (_, TaskConnection::Connected) if task.end == TaskEnd::Wanted => TaskStateView::Cancelling,
+            (_, TaskConnection::Connected) => TaskStateView::Working,
         },
+        is_ending: task.cancel_requested || task.end == TaskEnd::Wanted,
         percent: task.presentation.percent.filter(|_| !task.status.is_over()),
         detail: match task.status {
             TaskStatus::Completed | TaskStatus::Cancelled => None,
@@ -1514,6 +1554,7 @@ mod tests {
                 models: &models,
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
+                picture: &|_| feature_conversation::PictureStanding::Made,
             };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
@@ -1663,6 +1704,7 @@ mod tests {
                 models: &models,
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
+                picture: &|_| feature_conversation::PictureStanding::Made,
             };
             let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
@@ -1818,7 +1860,7 @@ mod tests {
     #[test]
     fn a_task_says_first_what_the_user_should_know_of_it() {
         // As `McpTasks.viewOf` (`packages/core/src/mcp/tasks.ts`) tells it, with `change`.
-        let shown = |change: Value| {
+        let told = |change: Value| {
             let mut told = json!({
                 "owner": {
                     "serverKey": "k", "taskId": "t", "sessionID": "ses_1", "messageID": "msg_1", "toolCallID": "c1",
@@ -1831,8 +1873,9 @@ mod tests {
                 },
             });
             told.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            task_view("count", &serde_json::from_value(told).unwrap())
+            told
         };
+        let shown = |change: Value| task_view("count", &serde_json::from_value(told(change)).unwrap());
         let working = shown(json!({}));
         assert_eq!((working.id.as_str(), working.state, working.percent), ("k/t", TaskStateView::Working, Some(40)));
         assert_eq!((working.detail.as_deref(), working.result, working.made.len()), (Some("第 2 页 共 5 页"), None, 0));
@@ -1843,6 +1886,22 @@ mod tests {
         assert_eq!((state(waits.clone()), shown(waits).detail.as_deref()), (TaskStateView::NeedsInput, Some("答不了")));
         let ending = json!({ "status": "input_required", "cancelRequested": true });
         assert_eq!(state(ending), TaskStateView::Cancelling);
+        // Until its connector knows, the user sees what their wish waits for.
+        let wanted = |end: TaskEnd, connection: TaskConnection| {
+            let mut task: ConnectorTask = serde_json::from_value(told(json!({}))).unwrap();
+            (task.end, task.connection) = (end, connection);
+            let view = task_view("count", &task);
+            (view.state, view.is_ending)
+        };
+        for (end, connection, seen) in [
+            (TaskEnd::Wanted, TaskConnection::Connected, (TaskStateView::Cancelling, true)),
+            (TaskEnd::Wanted, TaskConnection::Reconnecting, (TaskStateView::Reconnecting, true)),
+            (TaskEnd::Wanted, TaskConnection::NeedsAuth, (TaskStateView::NeedsSignIn, true)),
+            (TaskEnd::Failed, TaskConnection::Connected, (TaskStateView::NotCancelled, false)),
+            (TaskEnd::Settled, TaskConnection::Connected, (TaskStateView::Working, false)),
+        ] {
+            assert_eq!(wanted(end, connection), seen, "{end:?} {connection:?}");
+        }
         // What is over is over, whatever was asked for before.
         let done = shown(json!({ "status": "completed", "cancelRequested": true, "transport": "reconnecting" }));
         assert_eq!((done.state, done.percent, done.detail), (TaskStateView::Done, None, None));

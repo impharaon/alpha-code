@@ -493,6 +493,31 @@ impl FileReplacePort for TestGitStore {
     }
 }
 
+/// What is not committed is looked through first, whichever folder of the repository was chosen, and the last commit
+/// once nothing is open. A file git does not know stays here.
+#[test]
+fn what_is_to_be_looked_through_is_what_is_open_or_else_the_last_commit() {
+    let (scratch, git) = repository("review", &[("src/a.txt", "one\n"), ("b.txt", "b\n")]);
+    assert_eq!(git.to_review(), Ok(None), "the first commit follows on none");
+    put(&scratch, "src/a.txt", "two\n");
+    put(&scratch, "secret.txt", "not for anybody\n");
+    let below = WorkspaceGit::new(CanonicalDirectory::new(format!("{}/src", git.root.as_str())).unwrap()).unwrap();
+    for git in [&git, &below] {
+        let (of, changes) = git.to_review().unwrap().unwrap();
+        assert_eq!(of, ReviewOf::Uncommitted);
+        assert!(changes.contains("-one\n+two\n") && !changes.contains("secret"), "{changes}");
+    }
+    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"];
+    let commit = [&identity[..], &["commit", "-qam", "second"]].concat();
+    assert!(git.run(&commit, GIT_WRITE_TIMEOUT).unwrap().0.success());
+    let (of, changes) = git.to_review().unwrap().unwrap();
+    assert_eq!((of, changes.contains("-one\n+two\n")), (ReviewOf::LastCommit, true), "{changes}");
+
+    let plain = Scratch::new("review-none");
+    let nowhere = WorkspaceGit::new(root(&plain)).unwrap().to_review();
+    assert_eq!(nowhere, Err(GitError::NoRepository));
+}
+
 fn git_revert(git: &WorkspaceGit, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
     git.revert_with(path, seen, &TestGitStore, &PlatformWorkspaceFs)
 }

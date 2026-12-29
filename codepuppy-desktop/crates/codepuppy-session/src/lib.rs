@@ -15,6 +15,7 @@ pub mod elicitation;
 pub mod engine_control;
 pub mod helpers;
 mod left_by_another;
+pub mod made_picture;
 pub mod media_prefetch;
 pub mod on_its_way;
 pub mod outgoing;
@@ -56,6 +57,7 @@ pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, Elicitatio
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
 pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, take_out};
+pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
@@ -185,6 +187,28 @@ impl Draft {
             self.revisions.entry(url).or_insert(version);
         }
         self.prune_revisions();
+    }
+
+    /// What was written `later` goes behind what is here, with everything it takes along. What was chosen for it counts.
+    pub(crate) fn goes_on_with(&mut self, later: Self) {
+        let before = self.text.trim();
+        if !later.text.trim().is_empty() {
+            self.text = if before.is_empty() { later.text } else { format!("{before}\n\n{}", later.text) };
+        }
+        for file in later.attachments {
+            if !self.attachments.iter().any(|kept| kept.url == file.url) {
+                self.attachments.push(file);
+            }
+        }
+        self.revisions.extend(later.revisions);
+        self.prune_revisions();
+        later.mentions.into_iter().for_each(|mention| self.mention(mention));
+        if later.agent.is_some() {
+            (self.agent, self.agent_of) = (later.agent, later.agent_of);
+        }
+        if later.model.is_some() {
+            (self.model, self.variant) = (later.model, later.variant);
+        }
     }
 
     /// What was in its files is known now, as far as those are the ones it has. `parts` are what goes out of it: what was
@@ -845,6 +869,24 @@ impl Snapshot {
         sent.and_then(|record| self.model_after(&record.submission)).or_else(last)
     }
 
+    /// The model of the last press in the chat of `key` that is on its way or that its session took, in whatever window
+    /// that was.
+    pub(crate) fn pressed_on(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
+        let taken = key.session.as_ref().and_then(|session| self.last_models.get(session));
+        let is_later = |rec: &&OutgoingRecord| taken.is_none_or(|(pressed, _)| rec.pressed > *pressed);
+        match (self.last_to_go_out(key).filter(is_later), taken) {
+            (Some(rec), _) => self.model_after(&rec.submission),
+            (None, taken) => taken.map(|(_, last)| (&last.model, last.variant.as_ref())),
+        }
+    }
+
+    /// The last press in the chat of `key` that is on its way and says a model.
+    fn last_to_go_out(&self, key: &DraftKey) -> Option<&OutgoingRecord> {
+        let goes_out = |rec: &&OutgoingRecord| rec.wish != OutgoingWish::Drop && !rec.is_in_draft();
+        let of_chat = self.outgoing.values().filter(goes_out).filter(|rec| rec.belongs_to_chat(key));
+        of_chat.filter(|rec| self.model_after(&rec.submission).is_some()).max_by_key(|rec| rec.pressed)
+    }
+
     /// The model the next message of `key` goes on when none is picked for it, and its variant, which is who pays. A
     /// message that came back into the composer has its own for as long as anything of it is there; whatever else is
     /// written goes on the one of the chat.
@@ -1056,6 +1098,8 @@ pub enum Command {
     AccountChanged(Option<AccountId>),
     /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that.
     AccountIs(Option<AccountId>),
+    /// The sign-in is there and could not be read, so it is not known who that is.
+    AccountUnread,
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,

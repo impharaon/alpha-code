@@ -3,23 +3,22 @@
 //! one consumer reads is one every consumer reads: the engine leaves out a package with an entry it
 //! cannot decode, so an install must not commit it first.
 //!
-//! Four things are judged elsewhere or not at all, because this crate carries no Unicode tables:
-//! a tree digest whose node order needs collation is left to
-//! [`validate_package`](crate::package_validator::validate_package), which names it; localized text is
-//! not checked for NFC; a sign-in callback may have a host name whose letters the tables would refuse
+//! Four things are not judged as the kernel does, because this crate carries no Unicode tables: a tree
+//! digest counts as it is declared where the order of the nodes needs collation; localized text is not
+//! checked for NFC; a sign-in callback may have a host name whose letters the tables would refuse
 //! (`host.rs`); and an unknown field is named in key order when an object has several.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use codepuppy_contracts::entities::ContentDigest;
+use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::admission::{PACKAGE_SCHEMA, archive_tree};
-use crate::package_validator::{
-    KERNEL_REVISION, extension_name, package_content_digest, package_id_form, symlink_fault, unresolved_tree_order,
-};
-use shape::{Ecosystem, Object, UnknownField, names, optional_string, pointer, relative};
-pub(crate) use shape::{integer, pinned_image};
+use crate::package_validator::{KERNEL_REVISION, extension_name, may_be_digest_of, package_id_form, symlink_fault};
+pub(crate) use shape::{Ecosystem, integer, pinned_image};
+use shape::{Object, UnknownField, names, optional_string, pointer, relative};
 
 mod host;
 mod shape;
@@ -142,6 +141,11 @@ fn one_of(object: &Object, field: &str, allowed: &[&str]) -> bool {
 /// `Number.isSafeInteger(value) && value >= 1`.
 fn revision(value: Option<&Value>) -> Option<i64> {
     integer(value).filter(|revision| *revision >= 1)
+}
+
+/// Whether `value` is a part a package can have.
+pub(crate) fn is_entry(value: &Value) -> bool {
+    matches!(shape::entry(value), Ok(true))
 }
 
 /// The revision a definition asks for when it is newer than this app's: nothing else of it may be
@@ -389,13 +393,12 @@ fn check_tree(package: &Object, errors: &mut Errors) {
     errors.add_if(valid && !digest_matches(package.get("treeDigest"), nodes), Code::Schema, "/treeDigest");
 }
 
-/// Whether `declared` is the digest of `nodes`, a valid tree. An order this crate cannot decide is
-/// not a finding here: admission names it.
+/// Whether `declared` is the digest of `nodes`, a valid tree, as far as that can be told.
 fn digest_matches(declared: Option<&Value>, nodes: &[Value]) -> bool {
     let Ok(archive) = archive_tree(nodes) else { return false };
-    let digest = format!("sha256:{}", package_content_digest(&archive).digest().to_hex());
-    declared.and_then(Value::as_str) == Some(digest.as_str())
-        || (shape::digest(declared) && unresolved_tree_order(&archive).is_some())
+    let declared = declared.filter(|declared| shape::digest(Some(declared))).and_then(Value::as_str);
+    let declared = declared.and_then(|declared| Sha256Digest::parse_prefixed(declared).ok());
+    declared.is_some_and(|declared| may_be_digest_of(&ContentDigest::new(declared), &archive))
 }
 
 /// Revision 5: each platform adds files to the common tree and names its native executables.

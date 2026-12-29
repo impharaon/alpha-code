@@ -6,7 +6,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_workspace::{ToolWrite, WriteKind};
 use serde_json::Value;
 
-use super::{StoredTool, StoredToolStatus, ToolDisplay, text};
+use super::{StoredTool, StoredToolStatus, ToolDisplay, answer_of, text};
 
 /// The tool that makes and checks documents, as its provenance names it.
 const DOCUMENT_TOOL: (&str, &str) = ("codepuppy_document", "codepuppy:document");
@@ -17,6 +17,12 @@ const DOCUMENT_KEY: &str = "codepuppyDocument";
 pub(crate) struct MessageWrites {
     pub writes: Vec<ToolWrite>,
     pub children: Vec<SessionId>,
+}
+
+/// The file the engine's own `tool` was to change or write.
+pub(super) fn written_by<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+    let is_one = matches!(tool, "write" | "edit" | "multiedit");
+    text(input, "path").or_else(|| text(input, "filePath")).filter(|path| is_one && !path.is_empty())
 }
 
 pub(crate) fn writes_of(message: &Value) -> MessageWrites {
@@ -61,7 +67,7 @@ fn read_ended(
     let is_own = matches!(identity.source, ToolOrigin::Builtin | ToolOrigin::BuiltinV2) && identity.origin.is_empty();
     match (is_own, identity.name.as_str(), authority) {
         (true, "write", _) => {
-            wrote(text(input, "path").or_else(|| text(input, "filePath"))?, WriteKind::Whole);
+            wrote(written_by("write", input)?, WriteKind::Whole);
         }
         (true, "patch" | "apply_patch", _) => {
             for file in metadata.get("files")?.as_array()? {
@@ -88,8 +94,7 @@ fn read_ended(
         }
         // The host answers a cloud tool with the file it saved, after it compared it with the cloud's own.
         (_, _, ToolAuthority::CodepuppyCloud { .. }) => {
-            let said = content.iter().find_map(|item| text(item, "text"))?;
-            let said: Value = serde_json::from_str(said).ok()?;
+            let said = answer_of(content)?;
             let passed = text(&said, "sha256").and_then(|digest| Sha256Digest::parse_hex(digest).ok());
             wrote(text(&said, "saved_path")?, WriteKind::Document { passed });
         }

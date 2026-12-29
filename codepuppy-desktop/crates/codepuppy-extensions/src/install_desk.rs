@@ -3,7 +3,7 @@
 //! at a time: the user is asked about it in one place and once, and whoever asks for the same, on the page or in a
 //! chat, waits for the answer the first of them waits for. It ends with the account it is for.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, WindowId};
@@ -122,7 +122,8 @@ pub enum ChatStep<W, E> {
 /// on with once they agree), asked for by a chat and shown on the page (`C`), or on its way.
 pub struct InstallDesk<W, C, E> {
     accounts: InstallAccount,
-    windows: BTreeMap<WindowId, Question<W, E>>,
+    /// The oldest first: a window is asked about one after the other.
+    windows: Vec<(WindowId, Question<W, E>)>,
     /// By the name the tool gave each, the oldest first.
     chats: Vec<(String, Question<C, E>)>,
     running: Vec<Running<E>>,
@@ -130,7 +131,7 @@ pub struct InstallDesk<W, C, E> {
 
 impl<W, C, E> Default for InstallDesk<W, C, E> {
     fn default() -> Self {
-        Self { accounts: InstallAccount::default(), windows: BTreeMap::new(), chats: Vec::new(), running: Vec::new() }
+        Self { accounts: InstallAccount::default(), windows: Vec::new(), chats: Vec::new(), running: Vec::new() }
     }
 }
 
@@ -142,11 +143,11 @@ impl<W, C, E> InstallDesk<W, C, E> {
     /// back.
     pub fn account_changed(&mut self, epoch: AccountEpoch, previous: Option<AccountId>, current: Option<AccountId>) {
         let had_waiting = self.chats.iter().any(|(_, asked)| asked.account != epoch)
-            || self.windows.values().any(|asked| asked.account != epoch);
+            || self.windows.iter().any(|(_, asked)| asked.account != epoch);
         if self.accounts.changed(epoch, previous, current, had_waiting) {
             let is_here = |account| self.accounts.standing(account) == AccountStanding::Current;
             self.chats.retain(|(_, asked)| is_here(asked.account));
-            self.windows.retain(|_, asked| is_here(asked.account));
+            self.windows.retain(|(_, asked)| is_here(asked.account));
             self.running.retain(|run| is_here(run.account));
         }
     }
@@ -208,16 +209,14 @@ impl<W, C, E> InstallDesk<W, C, E> {
         if let Some(at) = self.chats.iter().position(|(_, asked)| self.is_same(asks, (&asked.subject, asked.account))) {
             return self.chats.remove(at).1.answer;
         }
-        let mut windows = self.windows.iter();
-        let window = windows.find(|(_, asked)| self.is_same(asks, (&asked.subject, asked.account)));
-        let asked = window.map(|(window, _)| *window).and_then(|window| self.windows.remove(&window));
-        asked.map(|asked| asked.answer).unwrap_or_default()
+        let window = self.windows.iter().position(|(_, asked)| self.is_same(asks, (&asked.subject, asked.account)));
+        window.map(|at| self.windows.remove(at).1.answer).unwrap_or_default()
     }
 
     // ── asking the user ──────────────────────────────────────────────────────────────────────
 
-    /// Asks the user of `window` about the install of `subject`, and nobody else about it any more. `open` are the
-    /// windows there are: what a closed one was asked is dropped.
+    /// Asks the user of `window` about the install of `subject`, and nobody else about it any more: after what the window
+    /// was asked before and has not answered. `open` are the windows there are: what a closed one was asked is dropped.
     pub fn ask(
         &mut self,
         (window, account): (WindowId, AccountEpoch),
@@ -226,13 +225,20 @@ impl<W, C, E> InstallDesk<W, C, E> {
         of: W,
     ) {
         let answer = self.take_question(&subject, account);
-        self.windows.retain(|asked, _| open.contains(asked));
-        self.windows.insert(window, Question { subject, account, of, answer });
+        self.windows.retain(|(asked, _)| open.contains(asked));
+        self.windows.push((window, Question { subject, account, of, answer }));
     }
 
-    /// What the windows were asked.
+    /// What each window is asked now.
     pub fn asked_in_windows(&self) -> impl Iterator<Item = (WindowId, &W)> {
-        self.windows.iter().map(|(window, asked)| (*window, &asked.of))
+        let is_next = |at: usize, window| self.windows[..at].iter().all(|(before, _)| *before != window);
+        let asked = self.windows.iter().enumerate().filter(move |(at, (window, _))| is_next(*at, *window));
+        asked.map(|(_, (window, asked))| (*window, &asked.of))
+    }
+
+    /// The place of what `window` is asked now.
+    fn asked_now(&self, window: WindowId) -> Option<usize> {
+        self.windows.iter().position(|(asked, _)| *asked == window)
     }
 
     /// The user of `window` agreed to the definition `digest` names. `None` where anything else waits there by now, or
@@ -242,17 +248,21 @@ impl<W, C, E> InstallDesk<W, C, E> {
         (window, account): (WindowId, AccountEpoch),
         digest: &Sha256Digest,
     ) -> Option<(W, InstallAnswer<E>)> {
-        let asked = self.windows.get(&window)?;
+        let at = self.asked_now(window)?;
+        let asked = &self.windows[at].1;
         let may_confirm = self.accounts.may_confirm(account, asked.account) == AccountStanding::Current;
         if asked.subject.digest != *digest || !may_confirm {
             return None;
         }
-        self.windows.remove(&window).map(|asked| (asked.of, asked.answer))
+        let (_, asked) = self.windows.remove(at);
+        Some((asked.of, asked.answer))
     }
 
     /// The user of `window` does not agree to what it was asked, or closed it.
     pub fn dismiss(&mut self, window: WindowId) {
-        self.windows.remove(&window);
+        if let Some(at) = self.asked_now(window) {
+            self.windows.remove(at);
+        }
     }
 
     /// How an install goes on that a chat asks for. One that is there or on its way is not asked about again. One the
@@ -274,7 +284,7 @@ impl<W, C, E> InstallDesk<W, C, E> {
             return ChatStep::Begins(allowed, answer, goes);
         }
         let in_chats = self.chats.iter().map(|(_, asked)| (&asked.subject, asked.account, &asked.answer));
-        let in_windows = self.windows.values().map(|asked| (&asked.subject, asked.account, &asked.answer));
+        let in_windows = self.windows.iter().map(|(_, asked)| (&asked.subject, asked.account, &asked.answer));
         let mut asked = in_chats.chain(in_windows);
         let same = asked.find(|(held, owner, _)| self.is_same((&subject, account), (held, *owner)));
         if let Some(install) = same.map(|(.., answer)| answer.awaited()) {
@@ -399,6 +409,27 @@ mod tests {
         desk.ask((other, ALICE), &BTreeSet::from([other]), notes(Some("/work/shop")), "in the other");
         assert_eq!(windows(&desk), [(other, "in the other")]);
         assert_eq!([lost, dismissed, closed].map(|install| install.end()), [const { Some(InstallEnd::Dropped) }; 3]);
+    }
+
+    #[test]
+    fn a_window_that_is_asked_about_several_answers_one_after_the_other() {
+        let (one, other) = (WindowId::new(1), WindowId::new(2));
+        let open = BTreeSet::from([one, other]);
+        let digest = notes(None).digest;
+        let mut desk = Desk::default();
+        desk.ask((one, ALICE), &open, notes(None), "first");
+        desk.ask((one, ALICE), &open, notes(Some("/work/shop")), "second");
+        desk.ask((other, ALICE), &open, notes(Some("/work/till")), "elsewhere");
+        desk.ask((one, ALICE), &open, notes(Some("/work/yard")), "third");
+        assert_eq!(windows(&desk), [(one, "first"), (other, "elsewhere")]);
+        assert_eq!(desk.agree((one, ALICE), &digest).unwrap().0, "first");
+        assert_eq!(windows(&desk), [(one, "second"), (other, "elsewhere")]);
+        // What is pressed for again waits behind the others.
+        desk.ask((one, ALICE), &open, notes(Some("/work/shop")), "second again");
+        assert_eq!(windows(&desk), [(other, "elsewhere"), (one, "third")]);
+        desk.dismiss(one);
+        assert_eq!(desk.agree((one, ALICE), &digest).unwrap().0, "second again");
+        assert_eq!(windows(&desk), [(other, "elsewhere")]);
     }
 
     #[test]

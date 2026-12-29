@@ -13,8 +13,12 @@ use crate::known::{Known, Unread};
 /// by itself, for a title or a summary, and those of this application are not among them: without them the
 /// functions that need them break.
 pub const AGENTS: [&str; 4] = [DEFAULT_AGENT, "explore", "general", "plan"];
+/// The agents the engine uses by itself.
+const INNER_AGENTS: [&str; 3] = ["compaction", "title", "summary"];
 /// The agent an engine works with unless it is told another. Without it chats may fail.
 pub const DEFAULT_AGENT: &str = "build";
+/// Those it uses by itself.
+pub(crate) const HIDDEN_AGENTS: [&str; 3] = ["compaction", "summary", "title"];
 /// The commands of the engine (`packages/core/src/plugin/command.ts`).
 pub const COMMANDS: [&str; 2] = ["init", "review"];
 
@@ -53,6 +57,12 @@ pub struct BuiltinPolicy {
     pub instructions: BTreeMap<String, String>,
     /// Templates of commands, by their name.
     pub templates: BTreeMap<String, String>,
+}
+
+/// Whether the engine brings an agent called `name`: what a configuration says of that is a change of it, and no agent
+/// of the user's own.
+pub fn is_agent(name: &str) -> bool {
+    AGENTS.contains(&name) || INNER_AGENTS.contains(&name)
 }
 
 fn put(names: &mut BTreeSet<String>, name: &str, is_in: bool) {
@@ -216,11 +226,12 @@ mod tests {
             include_str!("../../../../packages/core/src/plugin/plan.ts")
         );
         let named = |name: &str| agents.contains(&format!("Agent.ID.make(\"{name}\")"));
-        for name in AGENTS.into_iter().filter(|name| *name != DEFAULT_AGENT).chain(["compaction", "title", "summary"]) {
-            assert!(named(name), "{name}");
+        for name in AGENTS.into_iter().filter(|name| *name != DEFAULT_AGENT).chain(INNER_AGENTS) {
+            assert!(named(name) && is_agent(name), "{name}");
         }
-        assert_eq!(agents.matches("Agent.ID.make(\"").count(), AGENTS.len() - 1 + 3, "another agent");
+        assert_eq!(agents.matches("Agent.ID.make(\"").count(), AGENTS.len() - 1 + INNER_AGENTS.len(), "another agent");
         assert!(agents.contains("editor.update(Agent.defaultID"));
+        assert!(is_agent(DEFAULT_AGENT) && !is_agent("reviewer"));
         let commands = include_str!("../../../../packages/core/src/plugin/command.ts");
         for name in COMMANDS {
             assert!(commands.contains(&format!("\"{name}\"")), "{name}");

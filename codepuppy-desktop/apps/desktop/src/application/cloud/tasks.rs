@@ -6,10 +6,14 @@
 
 use std::path::PathBuf;
 
+use codepuppy_cloud::chosen_files::UploadPreview;
 use codepuppy_cloud::{PreparedTask, Retry, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_platform::filesystem::{ReviewOf, WorkspaceGit};
+use codepuppy_platform::network::cloud::chosen::chosen_files;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
-use codepuppy_ui::I18nCatalog;
+use codepuppy_ui::{I18nCatalog, Message};
 use feature_account::WebPage;
 pub(crate) use feature_customization::cloud_task::CloudTaskId as TaskKey;
 use feature_customization::cloud_task::{
@@ -34,8 +38,11 @@ pub(crate) struct ShownTask {
 pub(crate) enum TaskStep {
     #[default]
     Open,
-    /// The user chooses the folder for the results of this domain-prepared task bound to its originating sign-in.
+    /// The user chooses the folder for the results of this domain-prepared task bound to its originating sign-in, or
+    /// files of a project that go with it.
     Choosing { prepared: PreparedTask },
+    /// The user is asked whether the files they chose for it may leave.
+    Asking { prepared: Box<PreparedTask>, preview: UploadPreview },
     /// The task is on its way.
     Sending,
     /// The cloud took the task under this request of `account`.
@@ -49,6 +56,8 @@ pub(crate) struct TaskPage {
     pub(crate) typed: BTreeMap<String, String>,
     pub(crate) step: TaskStep,
     pub(crate) failure: Option<CloudTaskFailure>,
+    /// What of a project the last task of it works on.
+    pub(crate) went: Option<binding::Went>,
     /// The task itself was refused. What the platform said before it counts again after the next change.
     pub(crate) is_quiet: bool,
     pub(crate) is_copied: bool,
@@ -69,7 +78,7 @@ impl WindowPart for CloudWindow {
         self.copied.extend(left.copied);
         for (key, mut page) in left.tasks {
             // Nobody heard meanwhile what came of it. The ledger knows, and a task is started once.
-            if matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending) {
+            if matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Asking { .. } | TaskStep::Sending) {
                 page.step = TaskStep::Open;
             }
             self.tasks.entry(key).or_insert(page);
@@ -82,8 +91,30 @@ fn shows_standalone(state: &WindowState) -> bool {
         && match state.parts.extensions().shown() {
             Shown::List => state.parts.extensions().channel() == CustomizationChannel::Connectors,
             Shown::Package(_) | Shown::Offer { .. } => true,
-            Shown::Part { .. } => false,
+            Shown::Part { .. } | Shown::Written(_) => false,
         }
+}
+
+/// `prepared` with what it works on of the project `folder`, where it takes that, and which changes these are.
+fn with_changes(
+    prepared: PreparedTask,
+    folder: &CanonicalDirectory,
+) -> Result<(PreparedTask, Option<ReviewOf>), CloudTaskFailure> {
+    if !prepared.lacks_changes() {
+        return Ok((prepared, None));
+    }
+    let found = WorkspaceGit::new(folder.clone()).and_then(|git| git.to_review());
+    let (of, changes) =
+        found.map_err(|error| binding::no_changes(Some(&error)))?.ok_or_else(|| binding::no_changes(None))?;
+    let prepared = prepared.with_changes(&changes, folder).ok_or_else(|| binding::no_changes(None))?;
+    Ok((prepared, Some(of)))
+}
+
+impl CloudDesk {
+    /// Sends `prepared`, which has all that goes with it: of a project that is what `went`.
+    fn send_kept(&self, prepared: PreparedTask, went: Option<binding::Went>, catalog: &I18nCatalog) -> binding::Sent {
+        binding::sent(self.run(|jobs, planner, ctx| jobs.send_task_kept(prepared, planner, ctx)), went, catalog)
+    }
 }
 
 fn task_send_job(
@@ -97,16 +128,17 @@ fn task_send_job(
     cloud_job(Some(window), desk, work, move |own: &mut Own<'_, CloudScope>, effects, came| {
         own.admissions.invalidate_all();
         effects.look_again(CloudEffect::FollowTasks);
-        let (step, failure, error) = match came {
-            binding::Sent::Taken(request) => (TaskStep::Sent { request, account }, None, None),
-            binding::Sent::Failed(f) => (TaskStep::Open, Some(f), None),
-            binding::Sent::Left => (TaskStep::Open, None, None),
-            binding::Sent::Error(e) => (TaskStep::Open, None, Some(e.into())),
+        let (step, failure, went, error) = match came {
+            binding::Sent::Taken { request, went } => (TaskStep::Sent { request, account }, None, went, None),
+            binding::Sent::Asks(prepared, preview) => (TaskStep::Asking { prepared, preview }, None, None, None),
+            binding::Sent::Failed(f) => (TaskStep::Open, Some(f), None, None),
+            binding::Sent::Left => (TaskStep::Open, None, None, None),
+            binding::Sent::Error(e) => (TaskStep::Open, None, None, Some(e.into())),
         };
         if let Some(page) = own_key.as_ref().and_then(|k| own.window(window)?.tasks.get_mut(k))
             && page.step == TaskStep::Sending
         {
-            (page.step, page.is_quiet, page.failure) = (step, failure.is_some(), failure);
+            (page.step, page.is_quiet, page.failure, page.went) = (step, failure.is_some(), failure, went);
         }
         error
     })
@@ -169,7 +201,7 @@ impl TaskPage {
     ) -> Option<&'a RunActivity> {
         match &self.step {
             TaskStep::Sent { request, account } => form.attached_run(Some((request, account)), None, runs),
-            TaskStep::Open => form.attached_run(None, account, runs),
+            TaskStep::Open | TaskStep::Asking { .. } => form.attached_run(None, account, runs),
             TaskStep::Choosing { .. } | TaskStep::Sending => None,
         }
     }
@@ -182,8 +214,7 @@ impl HostCore {
         known.map(|(jobs, account)| jobs.activity(&account)).unwrap_or_default()
     }
 
-    /// The forms the abilities page of `window` shows, in their order. The one that checks code takes it from
-    /// a project and has no fields.
+    /// The forms the abilities page of `window` shows, in their order.
     pub(super) fn shown_tasks(&self, window: WindowId) -> Vec<ShownTask> {
         let state = self.windows.get(&window).filter(|state| state.shows(Surface::Customization));
         let Some(shown) = state.map(|state| state.parts.extensions().shown()) else { return Vec::new() };
@@ -197,7 +228,7 @@ impl HostCore {
                 let offered = view.catalog.iter().find(|offer| offer.definition.id == *package);
                 (package, part.as_deref(), offered.map(|offer| &offer.definition.cloud))
             }
-            Shown::List | Shown::Part { .. } => return Vec::new(),
+            Shown::List | Shown::Part { .. } | Shown::Written(_) => return Vec::new(),
         };
         entries
             .into_iter()
@@ -288,8 +319,9 @@ impl HostCore {
         }
     }
 
-    /// Asks for the folder of the results of `task` when it still needs one, and sends it.
-    fn begin_task(&mut self, window: WindowId, task: &TaskKey) -> Result<(), HostError> {
+    /// Asks for the folder of the results of `task` when it still needs one, and sends it. With `of_files` the user
+    /// chooses files of that folder to go with it.
+    fn begin_task(&mut self, window: WindowId, task: &TaskKey, of_files: bool) -> Result<(), HostError> {
         let shown = self.shown_tasks(window).into_iter().find(|shown| shown.key == *task);
         let Some(ShownTask { key, form }) = shown.filter(|_| self.task_gate() == CloudTaskGate::Ready) else {
             return Ok(());
@@ -305,13 +337,17 @@ impl HostCore {
                 let values = form.effective_values(&page.typed, run);
                 let prepared = form.prepare_or_reask(&values, run, &current).filter(|_| !is_busy)?;
                 let needs_folder = prepared.needs_folder();
-                (page.step, page.failure, page.is_quiet, page.is_copied) =
-                    (TaskStep::Choosing { prepared }, None, false, false);
+                (page.step, page.failure, page.is_quiet, page.is_copied, page.went) =
+                    (TaskStep::Choosing { prepared }, None, false, false, None);
                 Some(needs_folder)
             })
             .flatten();
         match needs_folder {
-            Some(true) => self.windows.ask_system(window, SystemAsk::TaskFolder(key)),
+            Some(true) if of_files => self.windows.ask_system(window, SystemAsk::TaskFiles { task: key }),
+            Some(true) => {
+                let title = if form.takes_changes() { Message::CloudReviewProject } else { Message::CloudTaskFolder };
+                self.windows.ask_system(window, SystemAsk::TaskFolder { task: key, title });
+            }
             Some(false) => return self.send_task(window, key, None),
             None => {}
         }
@@ -325,26 +361,65 @@ impl HostCore {
         if prepared.needs_folder() && folder.is_none() {
             return Ok(());
         }
+        self.send_prepared(window, key, prepared, |prepared, desk, catalog| {
+            let Some(folder) = folder else { return desk.send_kept(prepared, None, catalog) };
+            let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
+                return binding::Sent::Failed(binding::no_folder());
+            };
+            let (prepared, reviewed) = match with_changes(prepared, &folder) {
+                Ok(prepared) => prepared,
+                Err(failure) => return binding::Sent::Failed(failure),
+            };
+            let sent = desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx));
+            binding::sent(sent, reviewed.map(binding::Went::Changes), catalog)
+        })
+    }
+
+    /// Sends the task `prepared` of the form `key` as `work` does, for the account it was prepared for.
+    fn send_prepared(
+        &mut self,
+        window: WindowId,
+        key: TaskKey,
+        prepared: PreparedTask,
+        work: impl FnOnce(PreparedTask, &CloudDesk, &I18nCatalog) -> binding::Sent + Send + 'static,
+    ) -> Result<(), HostError> {
         let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         prepared.check_current(&current).map_err(HostError::Cloud)?;
-        let account = prepared.account().clone();
-        let desk = self.cloud_desk()?;
+        let (account, desk) = (prepared.account().clone(), self.cloud_desk()?);
         let catalog = I18nCatalog::new(self.kernel.locale);
-        let work = move |desk: &CloudDesk| {
-            let sent = match folder {
-                Some(folder) => {
-                    let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
-                        return binding::Sent::Failed(binding::no_folder());
-                    };
-                    desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx))
-                }
-                None => desk.run(|jobs, planner, ctx| jobs.send_task_kept(prepared, planner, ctx)),
-            };
-            binding::sent(sent, &catalog)
-        };
+        let work = move |desk: &CloudDesk| work(prepared, desk, &catalog);
         self.submit(task_send_job(window, Some(key.clone()), account, desk, work))?;
         self.own::<CloudScope>().on_task(window, &key, |page| page.step = TaskStep::Sending);
         Ok(())
+    }
+
+    /// The files `chosen` of the project `folder` go with the task `key`, or the user is asked about them first.
+    fn send_files(&mut self, window: WindowId, key: TaskKey, of: (PathBuf, Vec<PathBuf>)) -> Result<(), HostError> {
+        let step = self.own::<CloudScope>().on_task(window, &key, |page| std::mem::take(&mut page.step));
+        let Some(TaskStep::Choosing { prepared }) = step else { return Ok(()) };
+        self.send_prepared(window, key, prepared, move |prepared, desk, catalog| {
+            let with_files = chosen_files(&of.0, &of.1).and_then(|(project, files)| {
+                prepared.with_files(files, &project, &format_iso_utc(desk.clock.now_utc()), &desk.limits)
+            });
+            match with_files {
+                Ok((prepared, preview)) if preview.asks() => binding::Sent::Asks(Box::new(prepared), preview),
+                Ok((prepared, _)) => desk.send_kept(prepared, Some(binding::Went::Files), catalog),
+                Err(refusal) => binding::Sent::Failed(binding::no_files(refusal)),
+            }
+        })
+    }
+
+    /// The user answered whether the files of the task `key` may leave.
+    fn files_answered(&mut self, window: WindowId, key: TaskKey, is_agreed: bool) -> Result<(), HostError> {
+        let asked = self.own::<CloudScope>().on_task(window, &key, |page| match std::mem::take(&mut page.step) {
+            TaskStep::Asking { prepared, .. } => Some(*prepared),
+            step => {
+                page.step = step;
+                None
+            }
+        });
+        let Some(prepared) = asked.flatten().filter(|_| is_agreed) else { return Ok(()) };
+        self.send_prepared(window, key, prepared, |prepared, desk, catalog| desk.send_kept(prepared, None, catalog))
     }
 
     /// Asks the platform about the kinds of work whose forms are shown. Returns whether it asked.
@@ -418,12 +493,21 @@ impl HostCore {
         };
         let (Ok(desk), catalog) = (self.cloud_desk(), I18nCatalog::new(self.kernel.locale)) else { return };
         let job = task_send_job(window, key.clone(), run.account, desk, move |desk| {
-            binding::sent(desk.run(|j, p, c| j.resend_persisted(&request_id, p, c)), &catalog)
+            binding::sent(desk.run(|j, p, c| j.resend_persisted(&request_id, p, c)), None, &catalog)
         });
         if self.submit(job).is_ok()
             && let Some(key) = &key
         {
             self.own::<CloudScope>().on_task(window, key, |page| page.step = TaskStep::Sending);
+        }
+    }
+
+    /// The user wants the picture of `request`, which is paid for, fetched now.
+    pub(in crate::application) fn fetch_again(&mut self, request: &RequestId) {
+        let Some((run, jobs)) = self.run_of(request).zip(self.cloud.host.read()) else { return };
+        if jobs.retry(&run) == Retry::Fetch {
+            self.follow_cloud_tasks();
+            self.kernel.redraw();
         }
     }
 
@@ -469,7 +553,10 @@ impl DesktopHost {
                 core.own::<CloudScope>().fill_in_task(window, &task, field, value);
                 Ok(())
             }
-            CloudTaskAction::Start(task) => core.begin_task(window, &task),
+            CloudTaskAction::Start(task) => core.begin_task(window, &task, false),
+            CloudTaskAction::Pick(task) => core.begin_task(window, &task, true),
+            CloudTaskAction::Agree(task) => core.files_answered(window, task, true),
+            CloudTaskAction::Decline(task) => core.files_answered(window, task, false),
             CloudTaskAction::Cancel { task, request } => core.cancel_task(window, task, &request),
             CloudTaskAction::Dismiss { task, request } => {
                 if let Some(run) = core.run_of(&request).filter(RunActivity::may_put_aside)
@@ -506,6 +593,25 @@ impl DesktopHost {
             CloudTaskAction::GoOn { way: CloudTaskWay::TopUp, .. } => core.open_web(window, WebPage::TopUp),
             CloudTaskAction::GoOn { .. } => core.open_web(window, WebPage::Account),
         }
+    }
+
+    /// The second dialog of [`SystemAsk::TaskFiles`] was closed: with files of the project `folder`, without any, or it
+    /// never came.
+    pub(crate) fn task_files_chosen(
+        &self,
+        window: WindowId,
+        key: TaskKey,
+        folder: PathBuf,
+        chosen: Result<Option<Vec<PathBuf>>, SystemFailure>,
+    ) {
+        let Ok(Some(chosen)) = chosen else {
+            return self.task_folder_chosen(window, key, chosen.map(|_| None));
+        };
+        let mut core = self.core.borrow_mut();
+        if let Err(error) = core.send_files(window, key, (folder, chosen)) {
+            core.windows.tell(window, error);
+        }
+        core.kernel.redraw();
     }
 
     /// The dialog [`SystemAsk::TaskFolder`] opened in `window` was closed: with a folder, without one, or it

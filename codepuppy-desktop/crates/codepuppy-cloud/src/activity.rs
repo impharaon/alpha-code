@@ -214,7 +214,75 @@ pub(crate) fn extract_answered_text(tool: FirstPartyCloudTool, body: &[u8]) -> O
     (!raw.is_empty()).then_some(raw)
 }
 
+/// How it goes on with a run, for a list of all that goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Standing {
+    /// It is not known to have begun, or is being stopped.
+    Waiting,
+    /// The cloud works on it, or its files are on their way.
+    Running,
+    /// The cloud cannot go on with it by itself.
+    Blocked,
+    /// It is over and its files are here.
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl Standing {
+    pub const fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// How long a task that is over is still listed (`main/activity-ipc.ts`, `retainMs`).
+const LISTED_MILLIS: i64 = 10 * 60_000;
+
+/// The tasks among `runs` that are listed at `now`: those that go on, the oldest first, and after them those that ended a
+/// short while ago, the last one first. A call whose answer the one who asked waits for is no task.
+pub fn listed(runs: Vec<RunActivity>, now: UtcTimestamp) -> Vec<(RunActivity, Standing)> {
+    let ended = |run: &RunActivity| run.ended_at.unwrap_or(run.created_at).epoch_millis();
+    let tasks = runs.into_iter().filter(|run| run.tool == FirstPartyCloudTool::Dispatch || run.job.is_some());
+    let tasks = tasks.map(|run| {
+        let standing = run.standing();
+        (run, standing)
+    });
+    let (mut over, mut listed): (Vec<_>, Vec<_>) = tasks.partition(|(_, standing)| standing.is_over());
+    over.retain(|(run, _)| now.epoch_millis() - ended(run) < LISTED_MILLIS);
+    listed.sort_by_key(|(run, _)| run.created_at);
+    over.sort_by_key(|(run, _)| std::cmp::Reverse(ended(run)));
+    listed.extend(over);
+    listed
+}
+
 impl RunActivity {
+    /// How it goes on with it. What the cloud is done with goes on until its files are here.
+    pub const fn standing(&self) -> Standing {
+        match (self.phase, self.delivery) {
+            (RunPhase::NotReceived, _) => Standing::Failed,
+            (RunPhase::Unconfirmed | RunPhase::Accepted, _) => Standing::Waiting,
+            (RunPhase::Job(JobPhase::Failed), _) | (_, Some(Delivery::Failed | Delivery::Gone)) => Standing::Failed,
+            (RunPhase::Job(JobPhase::Cancelled), _) => Standing::Cancelled,
+            (RunPhase::Job(JobPhase::Queued | JobPhase::Cancelling), _) => Standing::Waiting,
+            (RunPhase::Job(JobPhase::Running | JobPhase::Blocked), _) if self.is_stopping => Standing::Waiting,
+            (RunPhase::Job(JobPhase::Running), _) => Standing::Running,
+            (RunPhase::Job(JobPhase::Blocked), _) => Standing::Blocked,
+            (_, Some(Delivery::LocalBlocked(_))) => Standing::Failed,
+            (_, Some(Delivery::Fetching | Delivery::Retrying)) => Standing::Running,
+            (RunPhase::Answered | RunPhase::Job(JobPhase::Completed), Some(Delivery::Saved) | None) => Standing::Done,
+        }
+    }
+
+    /// Whether the cloud can still be told to stop it.
+    pub const fn may_be_stopped(&self) -> bool {
+        !self.is_stopping
+            && self.job.is_some()
+            && matches!(
+                self.phase,
+                RunPhase::Accepted | RunPhase::Job(JobPhase::Queued | JobPhase::Running | JobPhase::Blocked)
+            )
+    }
+
     pub(crate) fn of(run: &PendingRun, phase: RunPhase) -> Self {
         let kind = run.order.as_ref().and_then(|order| order.kind.clone()).or_else(|| {
             let parsed: serde_json::Value = serde_json::from_slice(run.request_body.as_deref()?).ok()?;

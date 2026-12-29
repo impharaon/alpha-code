@@ -508,6 +508,7 @@ impl SessionService {
         let Snapshot { submissions, outgoing, .. } = &mut self.snapshot;
         let of = submissions.get_mut(message).map(|sent| &mut sent.key);
         of.into_iter().chain(outgoing.get_mut(message).map(|rec| &mut rec.key)).for_each(|key| key.clone_from(&to));
+        self.snapshot.media.comes_back(message, &to, &prepared.confirmed.revisions);
         self.files_go_along(key, &to);
         self.let_go(key);
         to

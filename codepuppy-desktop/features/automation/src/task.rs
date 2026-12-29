@@ -9,6 +9,7 @@ use codepuppy_ui::components::{
 use codepuppy_ui::{ChoiceLabel, IconName, Message, Node, UiIntent, nodes};
 
 use crate::plan::{self, SettingsView};
+use crate::run::{self, RunSheetView};
 use crate::{FeatureAction, Remark, Row, Standing, TextInput, Toggle};
 
 const ENABLED: &str = "automation/enabled";
@@ -135,10 +136,12 @@ pub struct TaskView {
     pub runs: RunsView,
     pub content: ContentView,
     pub settings: SettingsView,
+    /// The run that is looked at by itself.
+    pub run: Option<Box<RunSheetView>>,
 }
 
 impl TaskView {
-    const fn is_running(&self) -> bool {
+    pub(crate) const fn is_running(&self) -> bool {
         matches!(self.state, TaskState::Running { .. })
     }
 }
@@ -317,13 +320,14 @@ pub(crate) fn view(task: &TaskView) -> Node {
         }
     };
     children.extend(nodes![facts(task), Stack::column("automation/panel").gap(16).children(nodes![tabs, panel])]);
+    children.extend(task.run.as_ref().map(|run| run::view(run, task)));
     Stack::column("automation/page").gap(20).children(children).into()
 }
 
 pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction> {
     let id = || task.id.clone();
-    let run = |index: usize| task.runs.rows.get(index).and_then(|run| run.run.clone());
-    let here = |index: usize| match run(index) {
+    let ran = |index: usize| task.runs.rows.get(index).and_then(|run| run.run.clone());
+    let here = |index: usize| match ran(index) {
         Some(RunRef::Here(run)) => Some(run),
         _ => None,
     };
@@ -341,14 +345,17 @@ pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction>
         UiIntent::Choose { listbox: TAB, index } => {
             DetailTab::ALL.get(index).copied().map(|tab| FeatureAction::ShowTab(id(), tab))
         }
-        UiIntent::Choose { listbox: RESULT, index } => run(index).map(FeatureAction::ShowResult),
-        UiIntent::Choose { listbox: FETCH, index } => match run(index) {
+        UiIntent::Choose { listbox: RESULT, index } => ran(index).map(FeatureAction::ShowResult),
+        UiIntent::Choose { listbox: FETCH, index } => match ran(index) {
             Some(RunRef::InCloud(job)) => Some(FeatureAction::FetchFiles(job)),
             _ => None,
         },
         UiIntent::Choose { listbox: RUN_STOP, index } => here(index).map(FeatureAction::CancelRun),
         UiIntent::Choose { listbox: RUN_CHAT, index } => here(index).map(FeatureAction::OpenRunChat),
         UiIntent::Choose { listbox: RUN_AGAIN, .. } => Some(FeatureAction::RunNow(id())),
-        _ => plan::action(&task.settings, Some(&task.id), intent),
+        _ => {
+            let of_run = task.run.as_ref().and_then(|run| run::action(run, task, intent));
+            of_run.or_else(|| plan::action(&task.settings, Some(&task.id), intent))
+        }
     }
 }

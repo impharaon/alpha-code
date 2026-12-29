@@ -126,6 +126,8 @@ floor_parallel="$floor"; floor_serial="$floor"
 # 整包地板只属于 src 那条 runner(step=ui-mac);engine 等小根保留各自声明的地板。
 if [ "${CODEPUPPY_TEST_FULL:-0}" = 1 ] && [ "$step" = ui-mac ]; then floor_parallel=1600; floor_serial=305; fi
 export CODEPUPPY_KNOWN_FAILS_FILE=scripts/known-fails.tsv
+# 并行起停的 Chrome 不做临时副本,否则刚启动的那个会被指到正在删除的副本上(原因写在那个文件里)。
+if [ "$(uname)" = Darwin ] && [ -z "${CHROMIUM_PATH:-}" ]; then export CHROMIUM_PATH="$ROOT/scripts/chrome-without-copy.sh"; fi
 rc=0
 # 组间串行:浏览器冷构建不与本 runner 的普通组叠加;两者(可与兄弟 runner 重叠)结束后才把测试组时段交给真引擎。
 if [ "$((${#parallel_files[@]} + ${#browser_files[@]}))" -gt 0 ]; then

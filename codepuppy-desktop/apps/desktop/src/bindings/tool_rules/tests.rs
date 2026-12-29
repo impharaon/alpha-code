@@ -63,13 +63,13 @@ impl Made {
         let turned = Turned {
             query: self.query,
             folds: &self.folds,
-            asked: self.asked,
+            asked: self.asked.map(str::to_owned),
             saving: &self.saving,
-            failed: &self.failed,
+            failed: self.failed.clone(),
             is_resetting: false,
             is_not_reset: false,
         };
-        rules(inventory, turned, I18nCatalog::new(Locale::ZhCn))
+        rules(inventory, &turned, I18nCatalog::new(Locale::ZhCn))
     }
 }
 

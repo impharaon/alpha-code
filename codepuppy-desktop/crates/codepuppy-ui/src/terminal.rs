@@ -12,8 +12,8 @@ use codepuppy_contracts::terminal::{
 };
 use rune::text::Span;
 use rune::{
-    Color, Cursor, Cycle, Drag, El, GridRow, ImePurpose, Mods, Phase, PointerEvent, TextStyle, Tx, WheelEvent, col, el,
-    grid, row, text,
+    Color, Cursor, Cycle, Drag, El, GridRow, ImePurpose, Mods, Phase, PointerEvent, TextDecoration, TextStyle, Tx,
+    WheelEvent, col, el, grid, row, text,
 };
 
 use crate::components::run_dot;
@@ -30,6 +30,8 @@ const TEXT: u32 = 0xd4_d4d8;
 const STAGE: u32 = 0x0a_0b0d;
 const FOOT: u32 = 0x71_727a;
 const SELECTED: Swatch = Swatch::rgba(0xd4d4_d840);
+/// The line under the address the pointer is over.
+const LINK: u32 = 0x4a_90e2;
 const EDGE: Swatch = Swatch::rgba(0xffff_ff14);
 
 /// What runs, in the line under the screen.
@@ -103,6 +105,8 @@ pub enum TerminalAct {
     Move {
         at: TerminalPlace,
     },
+    /// The pointer left the terminal.
+    Leave,
     /// Turned by `lines`, upwards when they are more than none.
     Wheel {
         at: TerminalPlace,
@@ -151,8 +155,16 @@ fn span_of(look: TerminalLook, start: usize, end: usize) -> Span {
     if look.underline { span.underline(ink) } else { span }
 }
 
-/// The row `line` of a terminal, with `selected` of it.
-fn row_of(line: &TerminalLine, columns: u16, selected: Option<(u16, u16)>, style: TextStyle) -> GridRow {
+/// What of a row stands out, from one column until another.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Marked {
+    selected: Option<(u16, u16)>,
+    /// The address under the pointer.
+    link: Option<(u16, u16)>,
+}
+
+/// The row `line` of a terminal, with what of it is `marked`.
+fn row_of(line: &TerminalLine, columns: u16, marked: Marked, style: TextStyle) -> GridRow {
     let mut text = String::with_capacity(usize::from(columns));
     let mut spans = Vec::new();
     let fill_to = |text: &mut String, column: u16| {
@@ -169,6 +181,10 @@ fn row_of(line: &TerminalLine, columns: u16, selected: Option<(u16, u16)>, style
     }
     fill_to(&mut text, columns);
     let mut row = GridRow::new(text, spans, style).color(swatch(TEXT)).byte_order(true).wraps(line.wraps);
+    if line.wraps && line.runs.last().is_some_and(|run| run.column + run.columns + 1 == columns) {
+        // One column was left for a character that takes two: who hears the text hears no blank there.
+        row = row.wrap_spacer();
+    }
     for run in &line.runs {
         let (ink, behind) = paints(run.look);
         if let Some(behind) = behind {
@@ -179,7 +195,12 @@ fn row_of(line: &TerminalLine, columns: u16, selected: Option<(u16, u16)>, style
             row = row.cell_rich(run.column, run.columns, run.text.clone(), whole, style, ink);
         }
     }
-    match selected {
+    if let Some((from, until)) = marked.link {
+        // An address is ASCII, and a byte of the row is a column.
+        let line = TextDecoration::underline(usize::from(from)..usize::from(until));
+        row = row.text_decoration(line.color(swatch(LINK)));
+    }
+    match marked.selected {
         Some((from, until)) => row.fill(from, until, SELECTED.color()),
         None => row,
     }
@@ -189,7 +210,7 @@ fn row_of(line: &TerminalLine, columns: u16, selected: Option<(u16, u16)>, style
 struct DrawnRow {
     line: Weak<TerminalLine>,
     columns: u16,
-    selected: Option<(u16, u16)>,
+    marked: Marked,
     style: TextStyle,
     row: Rc<GridRow>,
 }
@@ -202,22 +223,24 @@ thread_local! {
 }
 
 fn drawn_rows(view: &TerminalView, style: TextStyle) -> Vec<Rc<GridRow>> {
-    let selected = |row: usize| {
-        let of_row = |range: &&TerminalRange| usize::from(range.row) == row;
-        view.selected.iter().find(of_row).map(|range| (range.from, range.until))
+    let marked = |row: usize| {
+        let of_row = |ranges: &[TerminalRange]| {
+            ranges.iter().find(|range| usize::from(range.row) == row).map(|range| (range.from, range.until))
+        };
+        Marked { selected: of_row(&view.selected), link: of_row(&view.link) }
     };
     ROWS.with_borrow_mut(|rows| {
         rows.retain(|row| row.line.strong_count() > 0);
         let mut drawn = Vec::with_capacity(view.lines.len());
         for (index, line) in view.lines.iter().enumerate() {
-            let (selected, from) = (selected(index), Arc::downgrade(line));
+            let (marked, from) = (marked(index), Arc::downgrade(line));
             let known = rows.iter().find(|row| {
-                row.line.ptr_eq(&from) && (row.columns, row.selected, row.style) == (view.columns, selected, style)
+                row.line.ptr_eq(&from) && (row.columns, row.marked, row.style) == (view.columns, marked, style)
             });
             let row = known.map(|row| Rc::clone(&row.row)).unwrap_or_else(|| {
-                let row = Rc::new(row_of(line, view.columns, selected, style));
+                let row = Rc::new(row_of(line, view.columns, marked, style));
                 rows.retain(|row| !row.line.ptr_eq(&from));
-                rows.push(DrawnRow { line: from, columns: view.columns, selected, style, row: Rc::clone(&row) });
+                rows.push(DrawnRow { line: from, columns: view.columns, marked, style, row: Rc::clone(&row) });
                 row
             });
             drawn.push(row);
@@ -312,7 +335,7 @@ where
         .key(key)
         .label(parts.label.to_owned())
         .focusable(true)
-        .cursor(Cursor::Text)
+        .cursor(if view.link.is_empty() { Cursor::Text } else { Cursor::Pointer })
         .color(swatch(TEXT));
     if let Some(cursor) = view.cursor {
         cells = cells.grid_caret(cursor.column, cursor.row).child(cursor_of(key, cursor, cell, style, parts));
@@ -366,15 +389,23 @@ where
             act(state, TerminalAct::SecondaryPress { at: place(&view, cell, press.x, press.y) });
         }
     };
-    let mut cells = cells.on_secondary_press_local(on_secondary);
-    if view.hears_moves {
+    let on_move = {
         let (act, view) = (act.clone(), Arc::clone(view));
-        cells = cells.on_pointer_move_local(move |state: &mut S, moved: PointerEvent, _: &mut Tx| {
+        move |state: &mut S, moved: PointerEvent, _: &mut Tx| {
             if !moved.pressing {
                 act(state, TerminalAct::Move { at: place(&view, cell, moved.x, moved.y) });
             }
-        });
-    }
+        }
+    };
+    let on_leave = {
+        let act = act.clone();
+        move |state: &mut S, is_over: bool, _: &mut Tx| {
+            if !is_over {
+                act(state, TerminalAct::Leave);
+            }
+        }
+    };
+    let cells = cells.on_secondary_press_local(on_secondary).on_pointer_move_local(on_move).on_hover_change(on_leave);
     // Beside the layout: how much room there is must not follow from how many rows there are now.
     let room = el().w_full().grow(1.0).clip_rounded(0.0).child(cells.absolute(0.0, 0.0)).on_layout(
         move |state: &mut S, [_, _, room_width, room_height]: [f32; 4]| {

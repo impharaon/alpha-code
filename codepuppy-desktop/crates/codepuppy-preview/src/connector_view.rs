@@ -75,6 +75,16 @@ impl NewViews {
     }
 }
 
+/// Whether the page of a view was kept from an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Blocked {
+    #[default]
+    No,
+    Yes,
+    /// The user knows. That holds for as long as the page is shown: what it was kept from stays kept.
+    Known,
+}
+
 /// One view of a connector while it is shown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectorView {
@@ -82,7 +92,7 @@ pub struct ConnectorView {
     contents: ViewContents,
     /// Its page asked for the first message of its call.
     is_ready: bool,
-    was_blocked: bool,
+    blocked: Blocked,
     width: Option<u32>,
     height: Option<u32>,
 }
@@ -99,7 +109,7 @@ impl ConnectorView {
 
     /// Its page was kept from an address, and the user has not said that they know.
     pub const fn was_blocked(&self) -> bool {
-        self.was_blocked
+        matches!(self.blocked, Blocked::Yes)
     }
 
     pub fn is_called(&mut self, title: &str) {
@@ -123,11 +133,13 @@ impl ConnectorView {
     }
 
     pub const fn is_blocked(&mut self) {
-        self.was_blocked = true;
+        if matches!(self.blocked, Blocked::No) {
+            self.blocked = Blocked::Yes;
+        }
     }
 
     pub const fn is_known_to_be_blocked(&mut self) {
-        self.was_blocked = false;
+        self.blocked = Blocked::Known;
     }
 
     /// Who shows it and how: in the dark or not, with room for `room`.

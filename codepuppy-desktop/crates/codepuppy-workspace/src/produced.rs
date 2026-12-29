@@ -10,7 +10,12 @@ use crate::files::FolderDisk;
 use crate::project_output::SavedRun;
 
 /// The folder document tools work in. What lies there is not finished.
-pub(crate) const WORK_FOLDER: &str = ".document-output";
+const WORK_FOLDER: &str = ".document-output";
+
+/// Whether the file at `path` lies where the assistant looks its documents over: it is no result of its work.
+pub fn is_work_file(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == WORK_FOLDER)
+}
 
 /// A file a tool call wrote, as the record of the call has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +25,15 @@ pub struct ToolWrite {
     /// When the call ended, in milliseconds since 1970.
     pub at: i64,
     pub kind: WriteKind,
+}
+
+impl ToolWrite {
+    fn told_whole(mut self) -> ToolWrite {
+        if self.kind == WriteKind::Changed {
+            self.kind = WriteKind::Whole;
+        }
+        self
+    }
 }
 
 /// What a chat wrote.
@@ -84,13 +98,27 @@ impl FolderDisk {
         wrote: ChatWrites,
         is_document: impl Fn(&str) -> bool,
     ) -> ChatOutput {
+        ChatOutput { files: self.left(root, wrote.writes, is_document), sessions: wrote.sessions }
+    }
+
+    fn left(
+        &self,
+        root: &CanonicalDirectory,
+        writes: Vec<ToolWrite>,
+        is_document: impl Fn(&str) -> bool,
+    ) -> Vec<FinishedFile> {
         let look = |file: ProducedFile| {
             let holds =
                 |passed| self.files.read(root, &file.path).is_ok_and(|now| Sha256Digest::hash_bytes(&now) == passed);
             FinishedFile { is_checked: file.passed.is_some_and(holds), path: file.path }
         };
-        let files = produced_files(root, wrote.writes, is_document).into_iter().map(look).collect();
-        ChatOutput { files, sessions: wrote.sessions }
+        produced_files(root, writes, is_document).into_iter().map(look).collect()
+    }
+
+    /// Every file `writes` made or changed in `root`, sources and settings as well, the latest first: of one run it is
+    /// told what it did to the folder.
+    pub fn written(&self, root: &CanonicalDirectory, writes: Vec<ToolWrite>) -> Vec<FinishedFile> {
+        self.left(root, writes.into_iter().map(ToolWrite::told_whole).collect(), |_| true)
     }
 }
 
@@ -117,7 +145,7 @@ fn produced_files(
             }
         };
         let is_latest = found.get(&path).is_none_or(|known| known.at < at);
-        if is_latest && !path.split('/').any(|part| part == WORK_FOLDER) {
+        if is_latest && !is_work_file(&path) {
             found.insert(path.clone(), ProducedFile { path, at, passed });
         }
     }
@@ -176,6 +204,11 @@ mod tests {
             write("./notes.md", 5, WriteKind::Whole),
         ]);
         assert_eq!(files, [(String::from("notes.md"), false), (String::from("out/plan.docx"), true)]);
+        // Of one run it is told as well what it changed, whatever that is.
+        let changed = [("readme.md", 1), ("src/main.rs", 2)].map(|(path, at)| write(path, at, WriteKind::Changed));
+        let folder = CanonicalDirectory::new("/Users/a/plan").unwrap();
+        let told = produced_files(&folder, changed.map(ToolWrite::told_whole).to_vec(), |_| true);
+        assert_eq!(told.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["src/main.rs", "readme.md"]);
     }
 
     #[test]

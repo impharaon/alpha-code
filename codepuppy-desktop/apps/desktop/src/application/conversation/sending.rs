@@ -30,14 +30,12 @@ pub(super) struct HostSend {
     epoch: AccountEpoch,
     asked: ChatChoice,
     starting: Option<StartingEngine>,
-    /// From when on it waited for what an engine still did. It asks for one more than once, and waits for that once.
-    waits_since: Option<MonotonicInstant>,
     is_answered: bool,
 }
 
 impl HostSend {
     const fn new(epoch: AccountEpoch, asked: ChatChoice) -> Self {
-        Self { epoch, asked, starting: None, waits_since: None, is_answered: false }
+        Self { epoch, asked, starting: None, is_answered: false }
     }
 
     pub(super) const fn waits_for_engine(&self) -> bool {
@@ -369,6 +367,12 @@ impl HostCore {
         !taken.is_empty()
     }
 
+    /// Something holds the engine a message waits for `since` then, if it is that.
+    fn note_held(&mut self, since: Option<MonotonicInstant>) {
+        let has_way = self.kernel.lanes.free_command().is_some();
+        since.into_iter().for_each(|since| self.conversation.session.engine_is_held(since, has_way));
+    }
+
     /// The engine that runs for `id`, which holds none until it is handed over.
     fn engine_for(&mut self, id: &MessageId, rec: &OutgoingRecord, demand: EngineDemand) -> Option<EngineGeneration> {
         if self.conversation.is_starting() {
@@ -379,18 +383,18 @@ impl HostCore {
             (false, Some(id)) => LeaseOwner::Session { id },
             _ => LeaseOwner::Window { id: rec.key.window },
         };
-        let since = self.conversation.host_sends.get(id).and_then(|sent| sent.waits_since);
-        match lazy.request_since(owner, demand, since.unwrap_or_else(|| self.kernel.clock.monotonic())) {
+        match lazy.request_since(owner, demand, rec.held_since().unwrap_or_else(|| self.kernel.clock.monotonic())) {
             Ok(EngineAnswer::Ready(held)) => {
                 let runs = held.ports().generation;
                 self.engine_runs_for(id, &lazy, held);
                 return Some(runs);
             }
             Ok(EngineAnswer::Starting(s)) => {
+                let held = s.waits_since();
                 if let Some(hs) = self.conversation.host_sends.get_mut(id) {
-                    hs.waits_since = hs.waits_since.or(s.waits_since());
                     hs.starting = Some(s);
                 }
+                self.note_held(held);
             }
             Err(err) => self.fail_waiting_here(&err),
         }
@@ -421,10 +425,15 @@ impl HostCore {
         if let Some(lost) = self.server.take_loss() {
             self.conversation.session.engine_lost(lost);
         }
-        // Whose the messages are is known before any engine is asked for one or gets one.
-        let account = self.start.account_known().then(|| self.account.signed_in());
-        let is_known = account.is_some();
-        account.map(|account| self.conversation.session.apply(codepuppy_session::Command::AccountIs(account)));
+        // Whose the messages are is known before any engine is asked for one or gets one, or that nobody can read that.
+        let is_known = self.start.account_known();
+        if is_known {
+            let seen = match self.account.is_sign_in_unreadable() {
+                true => codepuppy_session::Command::AccountUnread,
+                false => codepuppy_session::Command::AccountIs(self.account.signed_in()),
+            };
+            self.conversation.session.apply(seen).ok();
+        }
         self.tell_of_returned();
         if self.may_begin().is_err() || !is_known {
             return;
@@ -451,6 +460,9 @@ impl HostCore {
         if !self.conversation.snapshot().has_a_next_step() {
             return;
         }
+        let mut starting = self.conversation.host_sends.values().filter_map(|sent| sent.starting.as_ref());
+        let is_held = starting.any(|starting| starting.waits_since().is_some());
+        self.note_held(is_held.then(|| self.kernel.clock.monotonic()));
         for _ in 0..3 {
             let (now_ms, cur) = (self.kernel.clock.monotonic().nanos() / 1_000_000, self.server.live());
             self.conversation.session.note_engines(self.server.generation(), cur);

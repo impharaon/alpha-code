@@ -17,6 +17,7 @@ use super::*;
 use crate::catalog_shelf::CatalogShelf;
 use crate::chat_install::ChatInstallFailure;
 use crate::encoding::format_iso_utc;
+use crate::facts::PackageFacts;
 use crate::kept_catalog::KeptCatalog;
 use crate::tests::Ledger;
 use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
@@ -623,6 +624,11 @@ fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
     assert_eq!(shelf.update_of(&one.id, "0.0.0"), Some(one.version.clone()));
     assert_eq!(shelf.update_of(&one.id, &one.version), None, "it is what is installed");
     assert!(!shelf.is_withdrawn(&one.id) && shelf.is_withdrawn(&gone));
+    // Whoever has the same from elsewhere is told which one of the catalogue it is.
+    let [denied, from_elsewhere] = [0, 1].map(|at| shelf.packages()[at].facts.clone());
+    assert_eq!(shelf.stands_for(&denied), Some(&one.id));
+    assert_eq!(shelf.stands_for(&from_elsewhere), Some(&other.id));
+    assert_eq!(shelf.stands_for(&PackageFacts::default()), None);
 
     // The next one denies the one, and lists the other no more. The first still holds.
     let mut advisory = pulled("adv-001", one.content.digest());
@@ -638,6 +644,7 @@ fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
     let denying = next(2, (w.first.trust.clone(), 1), "2026-07-05.10");
     refresh(&mut shelf, &w, &denying.candidate(false)).unwrap();
     assert!(shelf.is_denied(&one) && !shelf.is_denied(&other));
+    assert_eq!(shelf.stands_for(&denied), None, "nothing is installed as one that may not be");
     assert_eq!(shelf.update_of(&one.id, "0.0.0"), None);
     assert!(shelf.is_withdrawn(&one.id) && shelf.is_withdrawn(&other.id));
     let is_taken_back =

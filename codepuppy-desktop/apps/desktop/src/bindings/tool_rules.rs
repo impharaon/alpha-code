@@ -16,15 +16,14 @@ use feature_settings::tool_rules::{
 };
 
 /// What a window has made of the rules besides what the engine said.
-#[derive(Clone, Copy)]
 pub(crate) struct Turned<'a> {
     pub(crate) query: &'a str,
     /// The services that are not folded as they are at first: only the first of a kind is open then.
     pub(crate) folds: &'a BTreeSet<String>,
     /// What waits to be confirmed.
-    pub(crate) asked: Option<&'a str>,
+    pub(crate) asked: Option<String>,
     pub(crate) saving: &'a BTreeSet<String>,
-    pub(crate) failed: &'a BTreeMap<String, ToolRulesError>,
+    pub(crate) failed: BTreeMap<String, ToolRulesError>,
     /// The damaged document is being put aside.
     pub(crate) is_resetting: bool,
     /// The last try to put it aside failed.
@@ -41,7 +40,7 @@ const fn class_name(class: ToolClass) -> Message {
     }
 }
 
-const fn shown(state: ToolPolicyState) -> ToolState {
+pub(super) const fn shown(state: ToolPolicyState) -> ToolState {
     match state {
         ToolPolicyState::Enabled => ToolState::Enabled,
         ToolPolicyState::Ask => ToolState::Ask,
@@ -200,15 +199,20 @@ fn detail(tool: &InventoryTool, words: I18nCatalog) -> String {
     format!("{} · {} · {digest}", tool.canonical, tool.technical_id)
 }
 
-/// What the page is made of.
-struct Page<'a> {
+/// What a page is made of.
+pub(super) struct Page<'a> {
     inventory: &'a ToolInventory,
-    turned: Turned<'a>,
+    turned: &'a Turned<'a>,
     words: I18nCatalog,
     needle: String,
 }
 
 impl<'a> Page<'a> {
+    pub(super) fn new(inventory: &'a ToolInventory, turned: &'a Turned<'a>, words: I18nCatalog) -> Self {
+        let needle = turned.query.trim().to_lowercase();
+        Self { inventory, turned, words, needle }
+    }
+
     fn say(&self, label: &ChoiceLabel) -> String {
         match label {
             ChoiceLabel::Text(text) => text.clone(),
@@ -233,7 +237,7 @@ impl<'a> Page<'a> {
             [Message::SettingsToolsConfirmService, Message::SettingsToolsConfirmServiceDetail]
         };
         RuleRow {
-            confirm: (self.turned.asked == Some(id.as_str())).then_some(asked),
+            confirm: (self.turned.asked.as_ref() == Some(&id)).then_some(asked),
             rule: id,
             digest: digest.map(str::to_owned),
             title,
@@ -300,7 +304,7 @@ impl<'a> Page<'a> {
     }
 
     /// `service`, the `at`th of its kind.
-    fn service(&self, service: &'a InventoryService, at: usize) -> ServiceRules {
+    pub(super) fn service(&self, service: &'a InventoryService, at: usize) -> ServiceRules {
         let of = RuleOf::Service(service);
         let label = self.words.filled(Message::SettingsToolsServiceLabel, &service.origin);
         let inherited = self.follows(Message::SettingsToolsFollowClass, of);
@@ -366,24 +370,28 @@ impl<'a> Page<'a> {
     }
 }
 
-/// `inventory` as a window shows it that has `turned` this and that.
-pub(crate) fn rules(inventory: &ToolInventory, turned: Turned<'_>, words: I18nCatalog) -> ToolRules {
-    let page = Page { inventory, turned, words, needle: turned.query.trim().to_lowercase() };
-    let groups: Vec<_> = ToolClass::ALL.into_iter().filter_map(|class| page.group(class)).collect();
-    let held = match (&inventory.user, &inventory.managed) {
+/// Why nothing of `inventory` can be chosen, where a window has `turned` this and that.
+pub(super) fn held(inventory: &ToolInventory, turned: &Turned<'_>) -> Option<RulesHeld> {
+    match (&inventory.user, &inventory.managed) {
         (ToolRulesFile::Quarantined { .. }, _) => {
             let failed = turned.is_not_reset.then_some(Message::SettingsToolsNotSaved);
             Some(RulesHeld::Damaged { is_resetting: turned.is_resetting, failed })
         }
         (_, ManagedRules::Unreadable { .. }) => Some(RulesHeld::ManagedUnread),
         (ToolRulesFile::Ok | ToolRulesFile::Absent, ManagedRules::Ok) => None,
-    };
+    }
+}
+
+/// `inventory` as a window shows it that has `turned` this and that.
+pub(crate) fn rules(inventory: &ToolInventory, turned: &Turned<'_>, words: I18nCatalog) -> ToolRules {
+    let page = Page::new(inventory, turned, words);
+    let groups: Vec<_> = ToolClass::ALL.into_iter().filter_map(|class| page.group(class)).collect();
     let is_nothing_found = groups.is_empty() && !page.needle.is_empty();
     let unknown = &inventory.unknown.entries;
     let entry =
         |tool: &codepuppy_permissions::tool_inventory::UnknownTool| format!("{} · {}", tool.technical_id, tool.detail);
     ToolRules {
-        held,
+        held: held(inventory, turned),
         groups,
         no_match: is_nothing_found.then(|| words.filled(Message::SettingsToolsNoMatch, turned.query.trim())),
         unknown: (!unknown.is_empty()).then(|| {

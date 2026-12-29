@@ -94,7 +94,7 @@ impl Snapshot {
         self.beside_as(key, item).is_some()
     }
 
-    fn beside_as(&self, key: &DraftKey, item: &InboxItemId) -> Option<DraftId> {
+    pub(super) fn beside_as(&self, key: &DraftKey, item: &InboxItemId) -> Option<DraftId> {
         let is_it = |kept: &KeptDraft| kept.waits.as_ref().is_some_and(|message| message.as_str() == item.as_str());
         self.beside(key).into_iter().find(|(_, kept)| is_it(kept)).map(|(id, _)| id)
     }
@@ -121,10 +121,14 @@ impl SessionService {
     }
 
     /// The composer of `key` says in `words` that the last turn is to go on, with the tier, the model and the agent that
-    /// are chosen there; what the user has there is given back with [`Self::lower`]. `runs_on` is the model it shows. When
-    /// it was the last thing that was said there and nobody heard of it, this is that message once more.
+    /// are seen there, whatever another window sent in the chat since; what the user has there is given back with
+    /// [`Self::lower`]. `runs_on` is the model it shows. When it was the last thing that was said there and nobody heard
+    /// of it, this is that message once more.
     pub fn lift_to_go_on(&mut self, key: &DraftKey, words: &str, runs_on: Option<ModelPick>) {
         let agent = self.snapshot.drafts.get(key).and_then(|draft| draft.agent.clone());
+        // What is there may have a model of its own, and what is out of its way says none.
+        let seen = self.snapshot.next_model(key).map(|(model, variant)| (model.clone(), variant.cloned()));
+        let (model, variant) = seen.map_or((None, None), |(model, variant)| (Some(model), variant));
         let (tier, pick) =
             (self.snapshot.chosen_tiers.get(key).copied(), self.snapshot.picked_models.get(key).cloned());
         let is_it = |sent: &&SubmissionRecord| sent.is_unknown() && sent.confirmed.only_goes_on();
@@ -134,7 +138,7 @@ impl SessionService {
         set(&mut self.snapshot.chosen_tiers, key, tier);
         set(&mut self.snapshot.picked_models, key, pick);
         let mentions = vec![Mention { written: words.to_owned(), of: Mentioned::GoesOn }];
-        let says = Draft { text: words.to_owned(), agent, mentions, made_of, ..Draft::default() };
+        let says = Draft { text: words.to_owned(), agent, model, variant, mentions, made_of, ..Draft::default() };
         self.snapshot.drafts.insert(key.clone(), says);
     }
 
@@ -160,9 +164,10 @@ impl SessionService {
     }
 
     /// What the chat of `key` goes on with, where nothing is chosen for the next message: with the tier of a new chat
-    /// where nobody knows one, and on `runs_on` where nobody knows a model.
+    /// where nobody knows one, and on `runs_on` where nobody knows a model. What came back into its composer has a model of
+    /// its own and is no message of the chat.
     fn goes_on_in(&self, key: &DraftKey, runs_on: Option<ModelPick>) -> GoesOn {
-        let (model, variant) = match (self.snapshot.bound_model(key), runs_on) {
+        let (model, variant) = match (self.snapshot.pressed_on(key), runs_on) {
             (Some((model, variant)), _) => (Some(model.clone()), variant.cloned()),
             (None, Some(on)) => (Some(on.model.engine_ref()), on.variant),
             (None, None) => (None, None),

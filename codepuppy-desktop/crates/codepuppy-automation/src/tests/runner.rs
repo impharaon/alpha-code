@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 use codepuppy_contracts::entities::{
-    AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef, WorkspaceId,
+    AccountId, AutomationRunId, CanonicalDirectory, CloudJobId, MessageId, PartId, PreviewResourceRef, SessionId,
+    StagedPromptRef, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
@@ -15,11 +16,11 @@ use codepuppy_contracts::storage::StorageFailure;
 use super::{Harness, StageScript, at, automation};
 use crate::local_time::LocalZone;
 use crate::runner::{
-    AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob, RunFailureReason, RunPhase,
-    TaskEdit, TaskOptions, TickReport, run_id_for,
+    AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, JobWaiter, LinkedCloudJob, RunFailureReason,
+    RunPhase, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 use crate::schedule::{CatchUpPolicy, DueSlot, ScheduleSpec};
-use crate::{AutomationService, Command, DomainError, TurnOutcome};
+use crate::{AutomationService, Command, DomainError, RunRead, RunSheet, RunStage, TurnOutcome};
 
 const HOUR: u32 = 3_600_000;
 /// How long a run may work when its task says nothing.
@@ -763,7 +764,7 @@ fn a_completed_turn_is_not_the_end_while_its_cloud_job_goes_on() {
     assert!(matches!(told, RunPhase::Running { turn_id: Some(_), .. }), "{told:?}");
     let restarted = AutomationService::load(&harness.storage).unwrap().recover_on_startup(&ctx);
     assert!(matches!(restarted[0].phase, RunPhase::Running { .. }), "the link outlives a restart");
-    assert_eq!(service.awaited_cloud_jobs().collect::<Vec<_>>(), [&job("job_7")]);
+    assert_eq!(service.partition_awaited_cloud_jobs(None, None).1, [job("job_7")]);
 
     let steps = Some(CloudJobSteps { completed: 2, total: 5 });
     let running = LinkedCloudJob { steps, ..reported("job_7", CloudJobState::Running) };
@@ -774,7 +775,10 @@ fn a_completed_turn_is_not_the_end_while_its_cloud_job_goes_on() {
     // The job fails: the run is as its turn ended, and the job says that it failed for good.
     assert!(service.record_cloud_job(session, reported("job_7", CloudJobState::Failed), &ctx).unwrap());
     assert!(!service.record_cloud_job(session, reported("job_7", CloudJobState::Running), &ctx).unwrap(), "too late");
-    assert_eq!(service.follow(&none, &ctx)[0].phase, RunPhase::Succeeded { report: report() });
+    assert_eq!(
+        service.follow(&BTreeSet::from([job("job_7")]), &ctx)[0].phase,
+        RunPhase::Succeeded { report: report() }
+    );
     assert_eq!(service.run(&run_id).unwrap().cloud_jobs, [reported("job_7", CloudJobState::Failed)]);
     assert_eq!(harness.engine.execution_count(), 1);
 
@@ -790,6 +794,72 @@ fn left_with_its_job(harness: &Harness) -> (AutomationService, StagedPromptRef) 
     service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Running), &harness.ctx()).unwrap();
     harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
     (service, staged)
+}
+
+/// What the job made is fetched, and the chat of the run goes on with it as every chat does. The run is over once that
+/// is, and what it answered then is its answer. Whoever is told what is still on its way has the job among it as long as
+/// its chat did not go on, also after a restart.
+#[test]
+fn a_run_goes_on_with_what_its_cloud_job_made_and_is_over_after_that() {
+    for end in [CloudJobState::Completed, CloudJobState::Failed] {
+        let harness = Harness::at(START);
+        let (mut service, staged) = left_with_its_job(&harness);
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        service.record_cloud_job(&staged.session_id, reported("job_7", end), &harness.ctx()).unwrap();
+        let account = AccountId::new("acct_a").unwrap();
+        let on_its_way = [(job("job_7"), account.clone())];
+        let awaited =
+            |service: &AutomationService, books| service.partition_awaited_cloud_jobs(Some(books), Some(&account));
+        for is_restarted in [false, true] {
+            if is_restarted {
+                service = AutomationService::load(&harness.storage).unwrap();
+                service.recover_on_startup(&harness.ctx());
+            }
+            let (gone, asked) = awaited(&service, &on_its_way);
+            assert_eq!((gone.len(), asked.len()), (0, 0), "the cloud has said all it can");
+            service.follow(&gone, &harness.ctx());
+            assert!(service.run(&staged.run_id).unwrap().phase.is_sent());
+            assert_eq!(service.waiter_of(&job("job_7")), JobWaiter::Run);
+            assert_eq!(harness.engine.unattended(), std::slice::from_ref(&staged), "nobody attends that either");
+        }
+
+        // The engine has it: the same turn goes on.
+        harness.engine.goes_on(&staged);
+        let (gone, _) = awaited(&service, &[]);
+        service.follow(&gone, &harness.ctx());
+        let run = service.run(&staged.run_id).unwrap();
+        assert_eq!((run.stage(), run.phase.is_terminal()), (RunStage::Works, false));
+        let said = PreviewResourceRef::RichBlock {
+            message_id: MessageId::new("msg_later").unwrap(),
+            part_id: PartId::new("msg_later:text:0").unwrap(),
+        };
+        harness.engine.finish(&staged, TurnOutcome::Completed { report: said.clone() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(service.run(&staged.run_id).unwrap().phase, RunPhase::Succeeded { report: said });
+        assert_eq!(service.waiter_of(&job("job_7")), JobWaiter::Nobody, "what comes for it now comes too late");
+        assert_eq!(service.waiter_of(&job("job_of_a_chat")), JobWaiter::Chat);
+    }
+}
+
+/// While only what the cloud made is waited for, the others wait no longer than the run may work.
+#[test]
+fn a_run_that_waits_for_what_its_job_made_holds_the_others_up_no_longer_than_it_may_work() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    let second = AutomationTask { id: automation("auto_second"), enabled: false, ..brief() };
+    service.upsert_task(second, &harness.ctx()).unwrap();
+    let run = started(&service.run_now(&brief().id, &harness.ctx()).unwrap()).0.clone();
+    only_waits_for_the_cloud(&mut service, &run, &harness);
+    let session = service.run(&run).unwrap().staged.session_id.clone();
+    service.record_cloud_job(&session, reported("job_1", CloudJobState::Completed), &harness.ctx()).unwrap();
+    let waits = started(&service.run_now(&automation("auto_second"), &harness.ctx()).unwrap()).0.clone();
+    for (after, is_sent) in [(LIMIT - 1, false), (1, true)] {
+        harness.clock.advance_millis(after);
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        service.tick(&harness.ctx()).unwrap();
+        assert_eq!(service.run(&waits).unwrap().phase.is_sent(), is_sent);
+    }
+    assert!(service.run(&run).unwrap().phase.is_sent());
 }
 
 #[test]
@@ -828,6 +898,8 @@ fn a_stopped_run_has_ended_once_its_cloud_jobs_have() {
 
         let abandoned = if let Some(end) = end {
             service.record_cloud_job(&staged.session_id, reported("job_7", end), &harness.ctx()).unwrap();
+            // Its chat does not go on with that, so nothing of it is waited for.
+            assert_eq!(service.waiter_of(&job("job_7")), JobWaiter::Nobody);
             BTreeSet::new()
         } else {
             BTreeSet::from([job("job_7")])
@@ -1007,6 +1079,8 @@ fn a_run_is_unattended_from_before_its_turn_until_it_ended() {
     let ended = LinkedCloudJob { job: job("job_1"), state: CloudJobState::Failed, steps: None };
     service.record_cloud_job(&runs[0].session_id, ended, &harness.ctx()).unwrap();
     service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!(harness.engine.unattended(), runs, "its chat goes on with that, and nobody attends it");
+    service.follow(&BTreeSet::from([job("job_1")]), &harness.ctx());
     assert_eq!(harness.engine.unattended(), [runs[1].clone()]);
     stopped(&mut service, &runs[1].run_id, &harness);
     assert_eq!(harness.engine.unattended(), []);
@@ -2040,7 +2114,7 @@ fn c2_7_domain_run_with_cloud_job_stays_undecided_when_other_account_cannot_ask_
             &harness.ctx(),
         )
         .unwrap();
-    service.follow(&BTreeSet::new(), &harness.ctx());
+    service.follow(&abandoned, &harness.ctx());
     assert_eq!(service.run(&run_id).unwrap().phase, RunPhase::Succeeded { report: report() });
 }
 
@@ -2536,4 +2610,82 @@ fn a_question_is_given_up_after_a_silence_and_not_after_one_look() {
     assert_eq!(hears(1_000, QuestionAnswer::Unheard), given_up);
     assert_eq!(hears(1_000, QuestionAnswer::Pending), None, "it is counted anew");
     assert_eq!(hears(40_000, QuestionAnswer::Unheard), None);
+}
+
+/// What a run left is read once, when the run is over, and again when the user wants it. Another run that is asked for
+/// from there is told of once it has begun, and is not the one that is looked at.
+#[test]
+fn whoever_looks_at_a_run_reads_what_it_left_once_and_hears_of_the_next_one() {
+    let harness = Harness::at(START);
+    let ctx = harness.ctx();
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
+    let first = started(&service.begin(&slot("auto_brief", START), &ctx).unwrap()).0.clone();
+    let mut sheet = RunSheet::new(first.clone());
+    let is_due = |service: &AutomationService, sheet: &RunSheet, run: &AutomationRunId| {
+        sheet.to_read(service.run(run).unwrap()).is_some()
+    };
+    assert!(!is_due(&service, &sheet, &first), "it goes on");
+    let staged = service.run(&first).unwrap().staged.clone();
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &ctx);
+    assert!(is_due(&service, &sheet, &first));
+    sheet.reads();
+    assert!(!is_due(&service, &sheet, &first) && *sheet.left() == RunRead::Reading, "it is asked for once");
+    sheet.has_read(None);
+    assert!(!is_due(&service, &sheet, &first) && *sheet.left() == RunRead::Failed, "nobody tries by itself");
+    sheet.read_again();
+    assert!(is_due(&service, &sheet, &first));
+    let left = RunRead::Is { said: String::from("done"), files: None, unread: 0 };
+    sheet.has_read(Some(left.clone()));
+
+    let newest = |service: &AutomationService| service.newest_run(&automation("auto_brief")).cloned();
+    assert!(!sheet.has_another_begun(newest(&service).as_ref()));
+    sheet.asked_for_another(newest(&service));
+    assert!(!sheet.has_another_begun(newest(&service).as_ref()), "it is asked for, and has not begun");
+    let next = started(&service.begin(&slot("auto_brief", START + 1), &ctx).unwrap()).0.clone();
+    assert!(sheet.has_another_begun(newest(&service).as_ref()));
+    assert_eq!((sheet.run(), sheet.left()), (&first, &left));
+    sheet.read_again();
+    assert!(!is_due(&service, &sheet, &next), "it is another run");
+}
+
+/// Whoever looks at one run by itself is told how far it is, whether there is a reason to ask for it again, and where
+/// it left what it did once there is something to find.
+#[test]
+fn a_run_says_how_far_it_is_and_where_it_left_what_it_did() {
+    let harness = Harness::at(START);
+    let ctx = harness.ctx();
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
+    harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
+    harness.engine.unreachable_for(1);
+    let run_id = started(&service.begin(&slot("auto_brief", START), &ctx).unwrap()).0.clone();
+    let told = |service: &AutomationService| {
+        let run = service.run(&run_id).unwrap();
+        (run.stage(), run.is_unconfirmed(), run.left_in().is_some())
+    };
+    assert_eq!(told(&service), (RunStage::Submits, true, false), "nobody knows whether it arrived");
+    service.follow(&BTreeSet::new(), &ctx);
+    assert_eq!(told(&service), (RunStage::Works, false, false));
+    assert_eq!(harness.engine.stage_count(), 1, "it is still that run");
+
+    let staged = service.run(&run_id).unwrap().staged.clone();
+    service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Running), &ctx).unwrap();
+    assert_eq!(told(&service).0, RunStage::AwaitsCloud);
+    service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Completed), &ctx).unwrap();
+    assert_eq!(told(&service).0, RunStage::AwaitsCloud, "what it made is on its way");
+    service.follow(&BTreeSet::from([job("job_7")]), &ctx);
+    assert_eq!(told(&service).0, RunStage::Works);
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &ctx);
+    assert_eq!(told(&service), (RunStage::Over, false, true));
+    let left = service.run(&run_id).unwrap().left_in().unwrap();
+    assert_eq!(left, (&staged.session_id, &staged.message_id, None), "its prompt, and no project it worked in");
+    assert_eq!(service.newest_run(&automation("auto_brief")), Some(&run_id));
+
+    // One no engine ever had left nothing.
+    harness.engine.script_stage(StageScript::Refuse);
+    let next = started(&service.begin(&slot("auto_brief", START + 1), &ctx).unwrap()).0.clone();
+    let refused = service.run(&next).unwrap();
+    assert_eq!((refused.stage(), refused.left_in()), (RunStage::Over, None));
+    assert_eq!(service.newest_run(&automation("auto_brief")), Some(&next));
 }

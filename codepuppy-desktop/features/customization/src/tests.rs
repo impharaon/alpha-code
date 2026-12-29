@@ -3,13 +3,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow, Text, TextArea,
-    TextField, clear_key, menu_item_key, open_key,
+    Button, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow,
+    Status, Text, TextArea, TextField, clear_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, render_node};
 
 use super::*;
+
+mod sources;
+mod tools;
 
 fn item(id: &str) -> ItemRef {
     ItemRef { id: PackageId::new(id).unwrap(), scope: InstallScope::Global }
@@ -71,6 +74,8 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         has_options: false,
         update: None,
         is_from_catalog: true,
+        origin: Origin { kind: Message::NavCustomization, place: String::new() },
+        not_running: Vec::new(),
         is_withdrawn: false,
         runs_code: false,
         place: None,
@@ -129,6 +134,26 @@ fn on(channel: CustomizationChannel) -> ViewProps {
     ViewProps { channel, ..full() }
 }
 
+/// What the user wrote into the configuration themselves, by name.
+fn own_entries() -> Vec<WrittenView> {
+    let own = |entry: fn(String) -> Written, name: &str, description: &str, status| WrittenView {
+        entry: entry(name.to_owned()),
+        description: description.to_owned(),
+        status,
+        failed_at: None,
+    };
+    vec![
+        own(Written::Connector, "docs", "", RuntimeStatus::Ready),
+        own(Written::Agent, "reviewer", "出门前再看一遍", RuntimeStatus::Enabled),
+        own(Written::Connector, "search", "", RuntimeStatus::Disabled),
+        own(Written::Agent, "writer", "", RuntimeStatus::Disabled),
+    ]
+}
+
+fn with_own(props: ViewProps) -> ViewProps {
+    ViewProps { written: own_entries(), ..props }
+}
+
 fn showing(shown: Shown) -> ViewProps {
     ViewProps { shown, ..full() }
 }
@@ -147,6 +172,7 @@ fn prompt() -> ConsentPrompt {
         name: String::from("命令守卫"),
         description: String::from("运行命令前先检查"),
         runs_code: true,
+        fields: Vec::new(),
         notes: vec![String::from("commands/a.md: 不支持的字段 model"), String::from("hooks.json: 已忽略")],
     }
 }
@@ -286,7 +312,14 @@ fn every_state_validates_and_resolves_in_both_locales() {
     ]);
     cases.extend([offer_shown("package:cloud", Some("cloud:research")), offer_shown("package:cloud", None)]);
     cases.extend([part_shown("skill:提交", true), part_shown("agent:审查员", false)]);
-    cases.extend((0..3).map(|tab| ViewProps { tab, ..showing(Shown::Package(item("package:kit"))) }));
+    let tabs = (0..3).map(PageTab::At).chain([PageTab::Tools, PageTab::Calls]);
+    cases.extend(tabs.map(|tab| ViewProps { tab, ..showing(Shown::Package(item("package:kit"))) }));
+    cases.extend(tools::states());
+    for rows in [Vec::new(), three_calls()] {
+        for (is_reading, is_unread) in [(false, false), (true, false), (false, true)] {
+            cases.push(calls(CallsView { rows: rows.clone(), has_more: true, is_reading, is_unread }));
+        }
+    }
     for reading in [Reading::Loading, Reading::Failed] {
         cases.push(ViewProps { ledger: reading, catalog: reading, ..ViewProps::default() });
     }
@@ -307,6 +340,12 @@ fn every_state_validates_and_resolves_in_both_locales() {
         let props = ViewProps { installed: vec![package], ..full() };
         cases.push(ViewProps { shown: Shown::Package(item("mcp:git")), ..props.clone() });
         cases.push(props);
+        let mut own = own_entries();
+        own[0].status = status;
+        cases.push(ViewProps { written: own, ..full() });
+    }
+    for name in ["reviewer", "writer", "gone"] {
+        cases.push(with_own(showing(Shown::Written(name.to_owned()))));
     }
     let long = PartText {
         instruction: String::from("# 做法\n\n先看，再改。"),
@@ -315,7 +354,8 @@ fn every_state_validates_and_resolves_in_both_locales() {
         skills: vec![String::from("提交")],
         ..PartText::default()
     };
-    cases.extend((0..4).map(|tab| ViewProps { tab, part: long.clone(), ..part_shown("agent:审查员", true) }));
+    let tabs = (0..4).map(PageTab::At);
+    cases.extend(tabs.map(|tab| ViewProps { tab, part: long.clone(), ..part_shown("agent:审查员", true) }));
     for look in [ToastLook::Busy, ToastLook::Success, ToastLook::Error] {
         let notice = Some(NoticeView { look, words: Message::CommonLoading.into() });
         cases.push(ViewProps { notice, consent: Some(prompt()), ..full() });
@@ -587,6 +627,119 @@ fn a_command_of_the_engine_gets_the_words_of_the_user() {
     assert_eq!(opened_menu(&mut rt, &menu), ["编辑自定义内容"]);
 }
 
+/// What came with no package stands with what is installed, tells how it is, and is switched and removed there.
+#[test]
+fn what_the_user_wrote_themselves_stands_with_what_is_installed_and_is_switched_and_removed_there() {
+    let connector = |name: &str| Written::Connector(name.to_owned());
+    let agent = |name: &str| Written::Agent(name.to_owned());
+    let installed = |channel| groups(&with_own(on(channel))).swap_remove(0).2;
+    let of_packages = ["customization/installed/all/mcp:mine", "customization/installed/all/package:kit/mcp:库"];
+    let own = ["docs", "search"].map(|name| written_key(&connector(name)));
+    assert_eq!(installed(CustomizationChannel::Connectors), [of_packages.map(String::from), own].concat());
+    let agents = installed(CustomizationChannel::Agents);
+    assert_eq!(
+        agents[1..3],
+        ["reviewer", "writer"].map(|name| written_key(&agent(name))),
+        "before those of the engine"
+    );
+    for channel in [CustomizationChannel::Skills, CustomizationChannel::Packages] {
+        assert_eq!(groups(&with_own(on(channel))), groups(&on(channel)), "{channel:?} has none of them");
+    }
+
+    // How a connector is stands in its line, or in the mark beside its name where something is the matter.
+    let row = |status, failed_at| {
+        let mut props = with_own(full());
+        (props.written[0].status, props.written[0].failed_at) = (status, failed_at);
+        let row = view(&props).component::<DirectoryRow>(&written_key(&connector("docs"))).unwrap().clone();
+        let rt = runtime(props);
+        let mark = format!("{}:status", written_key(&connector("docs")));
+        (row.description, if absent(&rt, &mark) { String::new() } else { says(&rt, &mark).1 })
+    };
+    let line = |message: Message| Some(ChoiceLabel::from(message));
+    let quiet = String::new();
+    assert_eq!(row(RuntimeStatus::Ready, None), (line(Message::CustomizationWrittenReady), quiet.clone()));
+    assert_eq!(row(RuntimeStatus::Enabled, None), (line(Message::CustomizationStatusEnabled), quiet));
+    assert_eq!(row(RuntimeStatus::Disabled, None), (None, String::from("已关闭")));
+    assert_eq!(row(RuntimeStatus::NeedsAuth, None), (None, String::from("需要登录")));
+    let refused = Some(Message::CustomizationFailureAppClosed);
+    assert_eq!(row(RuntimeStatus::Failed, refused).0, refused.map(ChoiceLabel::from));
+    assert_eq!(row(RuntimeStatus::Failed, None), (None, String::from("连接失败")));
+
+    let mut rt = runtime(with_own(full()));
+    assert!(absent(&rt, &open_key(&written_key(&connector("docs")))), "it has no page");
+    let menu = |entry: &Written| format!("{}:menu", written_key(entry));
+    let docs = menu(&connector("docs"));
+    assert_eq!(says(&rt, &docs), (A11yRole::Button, String::from("管理 docs")));
+    assert_eq!(opened_menu(&mut rt, &docs), ["开启", "移除"]);
+    let switched = |entry: &Written, enabled| Some(FeatureAction::ToggleWritten { entry: entry.clone(), enabled });
+    assert_eq!(press(&mut rt, &menu_item_key(&docs, 0)), switched(&connector("docs"), false));
+    opened_menu(&mut rt, &docs);
+    let removed = |entry: &Written| Some(FeatureAction::RemoveWritten(entry.clone()));
+    assert_eq!(press(&mut rt, &menu_item_key(&docs, 2)), removed(&connector("docs")));
+    let search = menu(&connector("search"));
+    opened_menu(&mut rt, &search);
+    assert_eq!(press(&mut rt, &menu_item_key(&search, 0)), switched(&connector("search"), true));
+
+    // An agent says what it is for, and has a page.
+    let mut rt = runtime(with_own(on(CustomizationChannel::Agents)));
+    let page = view(&rt.state.props);
+    let line = |name: &str| page.component::<DirectoryRow>(&written_key(&agent(name))).unwrap().description.clone();
+    assert_eq!(line("reviewer"), Some(String::from("出门前再看一遍").into()));
+    assert_eq!(line("writer"), Some(Message::CustomizationNoDescription.into()));
+    let key = written_key(&agent("reviewer"));
+    assert_eq!(says(&rt, &format!("{key}:from")).1, "自建");
+    let opened = || Some(FeatureAction::Show(Shown::Written(String::from("reviewer"))));
+    assert_eq!(press(&mut rt, &open_key(&key)), opened());
+    for (entry, words, is_on) in [("reviewer", "停用", true), ("writer", "启用", false)] {
+        let (entry, menu) = (agent(entry), menu(&agent(entry)));
+        assert_eq!(opened_menu(&mut rt, &menu), ["查看详情", words, "移除"]);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, 1)), switched(&entry, !is_on));
+        opened_menu(&mut rt, &menu);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, 3)), removed(&entry));
+    }
+    opened_menu(&mut rt, &menu(&agent("reviewer")));
+    assert_eq!(press(&mut rt, &menu_item_key(&menu(&agent("reviewer")), 0)), opened());
+    let gone = UiIntent::Choose { listbox: WRITTEN_REMOVE, index: 4 };
+    assert_eq!(intent_action(&rt.state.props, gone), None);
+}
+
+/// The page of an agent the user wrote themselves is that of any other agent, with whom it works for.
+#[test]
+fn the_page_of_an_agent_of_the_users_own_tells_what_it_says_of_itself() {
+    let part = PartText {
+        instruction: String::from("读两遍。"),
+        mode: Some(Message::CustomizationModeSubagent),
+        turns: Some(12),
+        rules: vec![rule("edit", ToolRule::Denied)],
+        ..PartText::default()
+    };
+    let shown = |name: &str| with_own(showing(Shown::Written(name.to_owned())));
+    let mut rt = runtime(ViewProps { part, ..shown("reviewer") });
+    for (fact, words) in [
+        ("from", "自建"),
+        ("status", "已启用"),
+        ("mode", "由其它助手调用"),
+        ("model", "模型：跟随当前对话"),
+        ("turns", "最多 12 轮"),
+        ("scope", "生效范围：我的所有项目"),
+    ] {
+        assert_eq!(says(&rt, &format!("customization/detail-{fact}")).1, words);
+    }
+    assert!(!absent(&rt, "customization/part-text"));
+    let reviewer = Written::Agent(String::from("reviewer"));
+    let off = FeatureAction::ToggleWritten { entry: reviewer.clone(), enabled: false };
+    assert_eq!(press(&mut rt, "customization/detail-switch"), Some(off));
+    assert_eq!(opened_menu(&mut rt, "customization/detail:menu"), ["移除"]);
+    let removed = press(&mut rt, &menu_item_key("customization/detail:menu", 0));
+    assert_eq!(removed, Some(FeatureAction::RemoveWritten(reviewer)));
+
+    let rt = runtime(shown("writer"));
+    assert_eq!(says(&rt, "customization/detail-status").1, "已停用");
+    assert_eq!(says(&rt, "customization/part-empty").1, "这个助手没有写角色设定");
+    // One that is there no more leaves the list in its place.
+    assert!(!absent(&runtime(shown("gone")), SEARCH_KEY));
+}
+
 #[test]
 fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     let mut rt = runtime(full());
@@ -597,6 +750,9 @@ fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     assert!(a11y(&rt, "customization/refresh").is_disabled());
     let nothing = runtime(ViewProps { installed: Vec::new(), ..full() });
     assert!(absent(&nothing, "customization/refresh"), "nothing is installed that could be newer");
+    let nothing = || ViewProps { installed: Vec::new(), offers: Vec::new(), ..full() };
+    assert!(!absent(&runtime(nothing()), "customization/empty"));
+    assert!(absent(&runtime(with_own(nothing())), "customization/empty"), "what the user wrote is there");
 }
 
 /// What cannot be read is not taken for nothing: it says so and is read again.
@@ -629,6 +785,15 @@ fn a_search_finds_names_and_descriptions_wherever_the_package_is_listed() {
     let page = view(&skills);
     let review = page.find("customization/found").unwrap().children();
     assert_eq!(review.iter().map(Node::key).collect::<Vec<_>>(), ["customization/builtin/command:review"]);
+    let of_mine = |channel, words: &str| {
+        let page = view(&with_own(ViewProps { search: words.to_owned(), ..on(channel) }));
+        let found = page.find("customization/found").map(Node::children).unwrap_or_default();
+        found.iter().map(|card| card.key().to_owned()).collect::<Vec<_>>()
+    };
+    let docs = written_key(&Written::Connector(String::from("docs")));
+    assert_eq!(of_mine(CustomizationChannel::Connectors, "doc"), [docs]);
+    let reviewer = written_key(&Written::Agent(String::from("reviewer")));
+    assert_eq!(of_mine(CustomizationChannel::Agents, "再看一遍"), [reviewer]);
     let mut rt = runtime(search("没有的东西"));
     assert_eq!(says(&rt, "customization/no-match").1, "没有找到匹配的扩展，请换个关键词试试。");
     assert_eq!(press(&mut rt, &clear_key(SEARCH_KEY)), Some(FeatureAction::ClearSearch));
@@ -653,7 +818,7 @@ fn the_page_of_a_package_switches_updates_and_removes_it_and_leads_back() {
     assert_eq!(opened_menu(&mut rt, menu), ["开启", "检查更新", "连接测试", "移除"], "it does not lead to itself");
     assert_eq!(press(&mut rt, &menu_item_key(menu, 4)), Some(FeatureAction::Uninstall(kit.clone())));
 
-    let mut rt = runtime(ViewProps { tab: 1, ..showing(Shown::Package(kit.clone())) });
+    let mut rt = runtime(ViewProps { tab: PageTab::At(2), ..showing(Shown::Package(kit.clone())) });
     let skill = "customization/installed/all/package:kit/skill:提交";
     let shown = Shown::Part { item: kit, part: String::from("skill:提交"), from_package: true };
     assert_eq!(press(&mut rt, &open_key(skill)), Some(FeatureAction::Show(shown)));
@@ -751,7 +916,7 @@ fn the_page_of_a_skill_tells_its_text_its_files_and_where_it_is_from() {
     assert_eq!(press(&mut rt, "customization/detail-switch"), Some(off));
     let back = intent_action(&rt.state.props, UiIntent::Command(BACK_TO_PACKAGE));
     assert_eq!(back, Some(FeatureAction::Show(Shown::Package(kit))));
-    let page = view(&ViewProps { part: text, tab: 1, ..part_shown("skill:提交", true) });
+    let page = view(&ViewProps { part: text, tab: PageTab::At(1), ..part_shown("skill:提交", true) });
     let file = page.component::<Text>("customization/part-file0").unwrap();
     assert_eq!(file.words, ChoiceLabel::Text("scripts/run.sh".into()));
 
@@ -800,7 +965,7 @@ fn the_page_of_an_agent_says_how_it_runs_and_what_it_may_use() {
     let its = press(&mut rt, "customization/detail-package");
     assert_eq!(its, Some(FeatureAction::Show(Shown::Package(item("package:kit")))));
 
-    let rt = runtime(ViewProps { tab: 1, ..shown.clone() });
+    let rt = runtime(ViewProps { tab: PageTab::At(1), ..shown.clone() });
     let expected = [
         "工具 权限",
         "内置工具",
@@ -813,10 +978,87 @@ fn the_page_of_an_agent_says_how_it_runs_and_what_it_may_use() {
     ];
     assert_eq!(rows(&rt), expected, "the engine's own tools come first");
 
-    let rt = runtime(ViewProps { tab: 2, ..shown });
+    let rt = runtime(ViewProps { tab: PageTab::At(2), ..shown });
     assert!(!absent(&rt, "customization/part-skill0"));
     let plain = runtime(part_shown("agent:审查员", false));
     assert_eq!(says(&plain, "customization/detail-model").1, "模型：跟随当前对话");
+}
+
+/// What stands under the last tab of the page of the package of [`kit`].
+fn calls(view: CallsView) -> ViewProps {
+    ViewProps { tab: PageTab::Calls, calls: Some(view), ..showing(Shown::Package(item("package:kit"))) }
+}
+
+/// Three calls, one of each end.
+fn three_calls() -> Vec<CallView> {
+    let call = |at: &str, tool: &str, went, took: &str| CallView {
+        at: at.to_owned(),
+        tool: tool.to_owned(),
+        went,
+        took: took.to_owned(),
+    };
+    vec![
+        call("今天 09:30", "search", (Message::CustomizationCallRunning, Status::Running), ""),
+        call("昨天 18:02", "read", (Message::CustomizationCallDone, Status::Success), "1.2 秒"),
+        call("12-20 08:00", "read", (Message::CustomizationCallFailed, Status::Error), "2 分 5 秒"),
+    ]
+}
+
+/// The last tab of a package with a connector: which of its tools were called, how that went and how long it took.
+#[test]
+fn a_package_with_a_connector_has_the_calls_of_its_tools_under_the_last_tab() {
+    let tab = |index| list_item_key(TABS_KEY, index);
+    let mut rt = runtime(showing(Shown::Package(item("package:kit"))));
+    assert_eq!(says(&rt, &tab(4)).1, "调用记录");
+    assert_eq!(press(&mut rt, &tab(2)), Some(FeatureAction::ShowTab(PageTab::At(2))));
+    assert_eq!(press(&mut rt, &tab(4)), Some(FeatureAction::ShowTab(PageTab::Calls)));
+    assert!(absent(&rt, "customization/calls"), "the page is not turned to them");
+    // Without a connector there is nothing that could be called.
+    let own = ItemRef { scope: InstallScope::Project { project_id: project() }, ..item("package:own") };
+    let plain = runtime(showing(Shown::Package(own)));
+    assert!(!absent(&plain, &tab(0)) && absent(&plain, &tab(1)));
+
+    let three = CallsView { rows: three_calls(), has_more: true, ..CallsView::default() };
+    let mut rt = runtime(calls(three.clone()));
+    assert_eq!(a11y(&rt, &tab(4)).is_selected(), Some(true));
+    let read = [
+        "时间 工具 结果 用时",
+        "今天 09:30 search 进行中",
+        "昨天 18:02 read 成功 1.2 秒",
+        "12-20 08:00 read 失败 2 分 5 秒",
+    ];
+    assert_eq!(rows(&rt), read);
+    let page = view(&rt.state.props);
+    assert_eq!(
+        page.component::<DataTable>("customization/calls").unwrap().footer,
+        Some(String::from("最近 3 次").into())
+    );
+    assert_eq!(press(&mut rt, CALLS_MORE), Some(FeatureAction::Calls(CallsPress::More)));
+
+    let more = |calls_now: CallsView| view(&calls(calls_now)).component::<Button>(CALLS_MORE).map(|more| more.is_busy);
+    assert_eq!(more(three.clone()), Some(false));
+    assert_eq!(more(CallsView { is_reading: true, ..three.clone() }), Some(true));
+    assert_eq!(more(CallsView { has_more: false, ..three }), None, "these are all");
+}
+
+/// What the page says while there is none to show, and that what was read stays when the rest could not be.
+#[test]
+fn calls_that_are_read_that_there_are_none_of_and_that_cannot_be_read_are_told_apart() {
+    let there = |view: &CallsView| {
+        let rt = runtime(calls(view.clone()));
+        ["reading", "none", "unread", "again", "more"].map(|name| !absent(&rt, &format!("customization/calls-{name}")))
+    };
+    let [none, some] = [Vec::new(), three_calls()].map(|rows| CallsView { rows, ..CallsView::default() });
+    assert_eq!(there(&CallsView { is_reading: true, ..none.clone() }), [true, false, false, false, false]);
+    assert_eq!(there(&none), [false, true, false, false, false]);
+    let unread = CallsView { is_unread: true, ..none };
+    assert_eq!(there(&unread), [false, false, true, true, false]);
+    let short = CallsView { is_unread: true, has_more: true, ..some };
+    assert_eq!(there(&short), [false, false, true, true, false], "the way on is the button beside the reason");
+    let mut rt = runtime(calls(short));
+    assert_eq!(rows(&rt).len(), 4, "what was read stays");
+    assert_eq!(says(&rt, "customization/calls-unread").1, "没能读取调用记录，请重试。");
+    assert_eq!(press(&mut rt, CALLS_AGAIN), Some(FeatureAction::Calls(CallsPress::Again)));
 }
 
 /// The connectors say that nothing is installed, the packages only when the catalog has nothing either.
@@ -922,13 +1164,6 @@ fn the_options_beyond_the_fields_of_the_form_are_named() {
 
 #[test]
 fn a_file_is_imported_once_its_path_was_typed() {
-    for channel in [CustomizationChannel::Skills, CustomizationChannel::Agents, CustomizationChannel::Packages] {
-        let mut rt = runtime(on(channel));
-        assert_eq!(opened_menu(&mut rt, ADD_KEY), ["导入外部配置"], "{channel:?}");
-        let import = press(&mut rt, &menu_item_key(ADD_KEY, 0));
-        assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
-    }
-
     let typed = |path: &str| ViewProps { import_path: path.to_owned(), dialog: Some(PageDialog::Import), ..full() };
     let mut rt = runtime(typed("/home/me/.mcp.json"));
     assert_eq!(a11y(&rt, IMPORT_INPUT_KEY).value(), Some("/home/me/.mcp.json"));
@@ -937,19 +1172,45 @@ fn a_file_is_imported_once_its_path_was_typed() {
     assert_eq!(intent_action(&typed("  "), UiIntent::Command(IMPORT)), None);
 }
 
+/// The file may come from the window of the system instead, which there is one button for wherever the path can be typed.
+#[test]
+fn the_file_to_import_can_be_chosen_in_the_window_of_the_system() {
+    let with = |phase, rows: Vec<ForeignRowView>| ViewProps {
+        dialog: Some(PageDialog::Import),
+        foreign: ForeignImportView { phase, rows },
+        ..full()
+    };
+    for phase in [ForeignPhase::Idle, ForeignPhase::Loading, ForeignPhase::Ready] {
+        let mut rt = runtime(with(phase, Vec::new()));
+        assert_eq!(a11y(&rt, IMPORT_CHOOSE_KEY).label(), Some("选择文件…"));
+        assert_eq!(press(&mut rt, IMPORT_CHOOSE_KEY), Some(FeatureAction::ChooseImport), "{phase:?}");
+    }
+    assert!(a11y(&runtime(with(ForeignPhase::Importing, Vec::new())), IMPORT_CHOOSE_KEY).is_disabled());
+    assert_eq!(intent_action(&full(), UiIntent::Command(import::IMPORT_CHOOSE)), None, "nobody imports");
+}
+
+/// `importAgentTitle` of the released client: each field with what it is here, before anything is installed.
+#[test]
+fn what_the_fields_of_a_file_become_is_read_before_it_is_installed() {
+    let line = |field: &str, words: &str, is_taken| FieldLine {
+        field: field.to_owned(),
+        words: ChoiceLabel::Text(words.to_owned()),
+        is_taken,
+    };
+    let fields = vec![line("tools", "可用工具：Read, Grep", true), line("color", "未导入不支持的设置：color", false)];
+    let asked = ConsentPrompt { runs_code: false, fields, notes: Vec::new(), ..prompt() };
+    let props = ViewProps { consent: Some(asked), ..full() };
+    assert_eq!(
+        consent_items(view(&props).find(CONSENT_KEY).unwrap()),
+        ["命令守卫\n运行命令前先检查", "tools → 可用工具：Read, Grep", "未导入不支持的设置：color"]
+    );
+}
+
 /// Among the connectors the menu begins with one of the user's own (`extension-hub.tsx` of the released client). The form
 /// asks for what that kind has, and says at a field what is wrong with it.
 #[test]
 fn a_connector_of_the_users_own_is_typed_in_a_form() {
     use OwnConnectorField::{Address, Command, Name, Secrets, Settings};
-    let mut rt = runtime(on(CustomizationChannel::Connectors));
-    assert_eq!(opened_menu(&mut rt, ADD_KEY), ["自定义连接器", "导入外部配置"]);
-    let open = press(&mut rt, &menu_item_key(ADD_KEY, 0));
-    assert_eq!(open, Some(FeatureAction::Open(PageDialog::OwnConnector)));
-    opened_menu(&mut rt, ADD_KEY);
-    let import = press(&mut rt, &menu_item_key(ADD_KEY, 1));
-    assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
-
     let form = OwnConnectorView {
         name: String::from("notes"),
         command: String::from("npx -y notes"),

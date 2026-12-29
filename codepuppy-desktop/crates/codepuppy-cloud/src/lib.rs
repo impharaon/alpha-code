@@ -8,6 +8,7 @@
 //! - [`jobs`]: the pending-runs ledger and read-only reconciliation of ambiguous submissions,
 //!   so a billable request is charged at most once (AC-13).
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
+//! - [`chosen_files`]: the files a user chooses for a task, and what of them they are asked about.
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
 //! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
 //! - [`tasks`]: the form of a cloud ability and the task it becomes, and [`preflight`], whether the account
@@ -25,6 +26,7 @@
 pub mod activity;
 pub mod artifact;
 pub mod calls;
+pub mod chosen_files;
 pub mod delivery;
 pub mod envelope;
 pub mod follow;
@@ -38,10 +40,10 @@ pub mod tasks;
 pub mod tools;
 pub mod video_archive;
 
-pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
+pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Standing, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure, SavedImage};
 pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
-pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
+pub use delivery::{Attempt, Delivery, DueRun, MadeFile, RunReturn, STATUS_FILE};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use follow::{Errand, Heard, TaskFollower};
 pub use jobs::{

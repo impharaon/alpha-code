@@ -68,7 +68,7 @@ pub struct AttachmentChipView {
     pub size: Option<u64>,
     /// `None` for a file that is no picture.
     pub picture: Option<PictureView>,
-    /// How it gets to the model.
+    /// How it gets to the model. `None` for a picture, of which the line under the text says it.
     pub way: Option<Message>,
     pub note: Option<FileNote>,
 }
@@ -77,6 +77,11 @@ impl AttachmentChipView {
     /// What tells it from the other files of the pages.
     pub fn id(&self) -> &str {
         self.part.as_ref().map_or(&self.url, PartId::as_str)
+    }
+
+    /// Whether the model gets it as a picture. A drawing goes to it as text.
+    const fn goes_as_picture(&self) -> bool {
+        self.picture.is_some() && self.way.is_none()
     }
 
     fn is_seen(&self) -> bool {
@@ -104,11 +109,16 @@ fn size_words(bytes: u64) -> String {
 }
 
 impl ViewProps {
-    /// Every file the page shows: over the text, and of the messages that are on their way and that arrived.
+    /// Every file the page shows: over the text, of the messages that are on their way and that arrived, and those the
+    /// calls gave.
     pub fn files(&self) -> impl Iterator<Item = &AttachmentChipView> {
-        let arrived = self.timeline.iter().filter_map(|row| match &row.item {
-            TimelineItemView::Attachment(file) => Some(file),
-            _ => None,
+        let arrived = self.timeline.iter().flat_map(|row| {
+            let (sent, given) = match &row.item {
+                TimelineItemView::Attachment(file) => (Some(file), None),
+                TimelineItemView::ToolCard(card) => (None, Some(card.given.iter().map(|given| &given.file))),
+                _ => (None, None),
+            };
+            sent.into_iter().chain(given.into_iter().flatten())
         });
         self.attachments.iter().chain(self.sending.iter().flat_map(|sending| &sending.attachments)).chain(arrived)
     }
@@ -119,9 +129,13 @@ impl ViewProps {
     }
 
     pub fn files_mut(&mut self) -> impl Iterator<Item = &mut AttachmentChipView> {
-        let arrived = self.timeline.iter_mut().filter_map(|row| match &mut row.item {
-            TimelineItemView::Attachment(file) => Some(file),
-            _ => None,
+        let arrived = self.timeline.iter_mut().flat_map(|row| {
+            let (sent, given) = match &mut row.item {
+                TimelineItemView::Attachment(file) => (Some(file), None),
+                TimelineItemView::ToolCard(card) => (None, Some(card.given.iter_mut().map(|given| &mut given.file))),
+                _ => (None, None),
+            };
+            sent.into_iter().chain(given.into_iter().flatten())
         });
         let sending = self.sending.iter_mut().flat_map(|sending| &mut sending.attachments);
         self.attachments.iter_mut().chain(sending).chain(arrived)
@@ -147,7 +161,8 @@ pub(crate) fn attached(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
         let key = format!("{ATTACHED_FILES}#{index}");
         let remove = (format!("{key}:remove"), Message::ConversationRemoveAttachment, (ATTACHED_FILES, index));
         if file.is_seen() {
-            let picture = picture(key, file, (ATTACHED_PICTURES, index), catalog).route(Some(props.picture_route));
+            let route = file.goes_as_picture().then_some(props.picture_route);
+            let picture = picture(key, file, (ATTACHED_PICTURES, index), catalog).route(route);
             return picture.remove(remove.0, remove.1, remove.2).into();
         }
         let (state, detail) = match file.status {
@@ -165,7 +180,7 @@ pub(crate) fn attached(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
 
 /// How the pictures over the text get to the model, in words.
 pub(crate) fn route(props: &ViewProps, catalog: &I18nCatalog) -> Option<(PictureRoute, String)> {
-    let count = props.attachments.iter().filter(|file| file.picture.is_some()).count();
+    let count = props.attachments.iter().filter(|file| file.goes_as_picture()).count();
     let words = match props.picture_route {
         PictureRoute::Seen => Message::ConversationPicturesSeen,
         PictureRoute::Told => Message::ConversationPicturesTold,

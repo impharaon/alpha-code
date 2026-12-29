@@ -25,7 +25,7 @@ fn local(name: &str) -> &str {
 
 impl<'a> Tag<'a> {
     /// Every attribute as it is written: its name, prefix included, and its raw value.
-    fn attributes(self) -> impl Iterator<Item = (&'a str, &'a str)> {
+    pub(crate) fn attributes(self) -> impl Iterator<Item = (&'a str, &'a str)> {
         let mut rest = self.attributes;
         std::iter::from_fn(move || {
             let (name, after) = rest.split_once('=')?;
@@ -87,6 +87,11 @@ pub(crate) struct Xml<'a> {
 impl<'a> Xml<'a> {
     pub(crate) fn new(document: &'a str) -> Self {
         Self { rest: document, closing: None }
+    }
+
+    /// What comes behind the last event.
+    pub(crate) fn rest(&self) -> &'a str {
+        self.rest
     }
 
     /// Passes over the rest of the element `name` that just opened.

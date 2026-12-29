@@ -156,15 +156,15 @@ fn span_of(look: TerminalLook, start: usize, end: usize) -> Span {
 }
 
 /// What of a row stands out, from one column until another.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Marked {
     selected: Option<(u16, u16)>,
-    /// The address under the pointer.
-    link: Option<(u16, u16)>,
+    /// The parts of the link under the pointer.
+    link: Vec<(u16, u16)>,
 }
 
 /// The row `line` of a terminal, with what of it is `marked`.
-fn row_of(line: &TerminalLine, columns: u16, marked: Marked, style: TextStyle) -> GridRow {
+fn row_of(line: &TerminalLine, columns: u16, marked: &Marked, style: TextStyle) -> GridRow {
     let mut text = String::with_capacity(usize::from(columns));
     let mut spans = Vec::new();
     let fill_to = |text: &mut String, column: u16| {
@@ -195,11 +195,11 @@ fn row_of(line: &TerminalLine, columns: u16, marked: Marked, style: TextStyle) -
             row = row.cell_rich(run.column, run.columns, run.text.clone(), whole, style, ink);
         }
     }
-    if let Some((from, until)) = marked.link {
-        // An address is ASCII, and a byte of the row is a column.
-        let line = TextDecoration::underline(usize::from(from)..usize::from(until));
-        row = row.text_decoration(line.color(swatch(LINK)));
-    }
+    // A byte of the row is a column: what is not ASCII stands in cells of its own, over blanks.
+    row =
+        row.text_decorations(marked.link.iter().map(|(from, until)| {
+            TextDecoration::underline(usize::from(*from)..usize::from(*until)).color(swatch(LINK))
+        }));
     match marked.selected {
         Some((from, until)) => row.fill(from, until, SELECTED.color()),
         None => row,
@@ -225,9 +225,10 @@ thread_local! {
 fn drawn_rows(view: &TerminalView, style: TextStyle) -> Vec<Rc<GridRow>> {
     let marked = |row: usize| {
         let of_row = |ranges: &[TerminalRange]| {
-            ranges.iter().find(|range| usize::from(range.row) == row).map(|range| (range.from, range.until))
+            let ranges = ranges.iter().filter(|range| usize::from(range.row) == row);
+            ranges.map(|range| (range.from, range.until)).collect::<Vec<_>>()
         };
-        Marked { selected: of_row(&view.selected), link: of_row(&view.link) }
+        Marked { selected: of_row(&view.selected).first().copied(), link: of_row(&view.link) }
     };
     ROWS.with_borrow_mut(|rows| {
         rows.retain(|row| row.line.strong_count() > 0);
@@ -235,10 +236,10 @@ fn drawn_rows(view: &TerminalView, style: TextStyle) -> Vec<Rc<GridRow>> {
         for (index, line) in view.lines.iter().enumerate() {
             let (marked, from) = (marked(index), Arc::downgrade(line));
             let known = rows.iter().find(|row| {
-                row.line.ptr_eq(&from) && (row.columns, row.marked, row.style) == (view.columns, marked, style)
+                row.line.ptr_eq(&from) && (row.columns, &row.marked, row.style) == (view.columns, &marked, style)
             });
             let row = known.map(|row| Rc::clone(&row.row)).unwrap_or_else(|| {
-                let row = Rc::new(row_of(line, view.columns, marked, style));
+                let row = Rc::new(row_of(line, view.columns, &marked, style));
                 rows.retain(|row| !row.line.ptr_eq(&from));
                 rows.push(DrawnRow { line: from, columns: view.columns, marked, style, row: Rc::clone(&row) });
                 row

@@ -390,6 +390,8 @@ pub fn page_props(
     props.selected_terminal = selected_terminal(window, terminals.iter().map(|terminal| terminal.lease.lease_id));
     props.terminals = terminals;
     props.preview = preview_pane(pane);
+    let of_file = |facts: &WorkspaceFacts| facts.beside.get(props.preview.file.as_deref()?).cloned();
+    props.beside = facts.and_then(of_file).unwrap_or_default();
     let shown = pane.and_then(|pane| pane.current()).map(|shown| &shown.resource);
     props.shows_source = shown.is_some() && window.source_of.as_ref() == shown;
     props

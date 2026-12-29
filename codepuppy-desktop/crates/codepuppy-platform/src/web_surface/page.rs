@@ -224,6 +224,47 @@ pub(super) fn judge(policy: &SurfacePolicy, loaded: &str, url: &str, place: Plac
     if allowed { Verdict::Allow } else { Verdict::Refuse }
 }
 
+/// A key that was pressed while a page had the keyboard.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PagePress<'a> {
+    /// What it types without its modifiers.
+    pub(super) typed: &'a str,
+    /// ⌘ or ⌃ is held with it.
+    pub(super) with_command: bool,
+    /// ⌥ is held with it.
+    pub(super) with_option: bool,
+    /// It is held on and comes again.
+    pub(super) is_repeated: bool,
+    /// An entry of the menu has it. The menu gets every key that a page has no use for.
+    pub(super) is_in_menu: bool,
+}
+
+/// Who gets a key besides the page that has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandedOn {
+    /// The window, at once.
+    ToTheWindow,
+    /// The menu and then the window, when the page has no use for it.
+    WhenUnused,
+    ToNobody,
+}
+
+/// Decides who gets `press` too. A key with a modifier may be a shortcut, and only the window knows which are. What
+/// edits text is for the page or for the menu, and what the menu has would run twice. A key that is held on runs its
+/// command once. ⌘↩ sends off what was written in the page, and in the window it would send the draft of the chat.
+pub(super) fn handed_on(press: PagePress<'_>) -> HandedOn {
+    const EDITS: [&str; 6] = ["c", "v", "x", "a", "z", "y"];
+    const RETURNS: [&str; 2] = ["\r", "\u{3}"];
+    let is_one_of = |keys: &[&str]| press.with_command && keys.iter().any(|key| press.typed.eq_ignore_ascii_case(key));
+    if !(press.with_command || press.with_option) || press.is_in_menu || is_one_of(&EDITS) {
+        HandedOn::WhenUnused
+    } else if press.is_repeated || is_one_of(&RETURNS) {
+        HandedOn::ToNobody
+    } else {
+        HandedOn::ToTheWindow
+    }
+}
+
 /// The script of the trusted shell. It runs in a world of its own, which no page can reach, and its only
 /// ability is to hand on messages: what the framed application at `origin` posts goes to the host one at
 /// a time, the next one only after the host gave a credit for it, and what the host says goes to that

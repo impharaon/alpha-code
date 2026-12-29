@@ -32,7 +32,7 @@ mod macos {
     use std::process::Command;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
@@ -56,7 +56,10 @@ mod macos {
     };
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
-    use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
+    use rune_objc::{
+        AnyObject, BOOL, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, Sel, autoreleasepool, msg_send, register_once,
+        sel,
+    };
 
     use crate::drawing_page::drawing_libraries;
     use crate::office_page::office_page;
@@ -64,7 +67,7 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 21] = [
+    const CASES: [Case; 22] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -85,6 +88,7 @@ mod macos {
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
         ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
         ("a_page_has_the_keyboard_again_after_it_was_covered", keyboard),
+        ("a_shortcut_pressed_in_a_page_reaches_the_window_once", shortcuts),
         ("fifty_rounds_leave_nothing_behind", fifty_rounds),
     ];
     const TICKET: &str = "ticket-nobody-may-read";
@@ -177,13 +181,37 @@ mod macos {
         }
     }
 
+    /// The keys that came to a container: which one, the modifiers and what was typed.
+    static REACHED: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
+
+    /// The class of a container: a view that notes each key which reaches it, as the view of the shell takes
+    /// it for the window.
+    fn around_a_page() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
+        extern "C-unwind" fn reached(view: *mut AnyObject, _: Sel, event: *mut AnyObject) {
+            let (held, typed) = unsafe {
+                let flags: usize = msg_send![event, modifierFlags];
+                let typed: *mut AnyObject = msg_send![event, charactersIgnoringModifiers];
+                let typed: *const c_char = msg_send![typed, UTF8String];
+                (flags & (SHIFT | CONTROL | OPTION | COMMAND), CStr::from_ptr(typed).to_string_lossy().into_owned())
+            };
+            REACHED.lock().unwrap().push((view as usize, held, typed));
+        }
+        type Reached = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+        let view = unsafe { objc_getClass(c"NSView".as_ptr()).cast::<Class>().as_ref() }.unwrap();
+        register_once(&CLASS, view, c"CodePuppyTestContainer", |class| {
+            let reached = unsafe { std::mem::transmute::<Reached, Imp>(reached) };
+            unsafe { class.add_method(sel!(keyDown:), reached, c"v@:@") };
+        })
+    }
+
     impl Desk {
         fn container(&self) -> Container {
             let window = self.window;
             on_main(move || unsafe {
                 let content: *mut AnyObject = msg_send![window as *mut AnyObject, contentView];
                 let bounds: NSRect = msg_send![content, bounds];
-                let view: *mut AnyObject = msg_send![objc_getClass(c"NSView".as_ptr()), alloc];
+                let view: *mut AnyObject = msg_send![around_a_page(), alloc];
                 let view: *mut AnyObject = msg_send![view, initWithFrame: bounds];
                 let (): () = msg_send![content, addSubview: view];
                 Container(view as usize)
@@ -343,6 +371,36 @@ mod macos {
                 let taken: bool = msg_send![window, makeFirstResponder: view];
                 assert!(taken);
             });
+        }
+
+        /// Gives the page in it a key, as the system does, and says how often that reached the container
+        /// at once. What the page does with it comes later, and so does what WebKit does then.
+        fn is_pressed(self, key: Key) -> usize {
+            on_main(move || unsafe {
+                let before = self.reached(key);
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let window: *mut AnyObject = msg_send![view, window];
+                let holder: *mut AnyObject = msg_send![window, firstResponder];
+                let event = key.event(window);
+                // WebKit sends an event again that a page had no use for. It may not count then.
+                for _ in 0..2 {
+                    let is_offered = key.held & (COMMAND | CONTROL) != 0;
+                    let is_taken: bool = is_offered && msg_send![view, performKeyEquivalent: event];
+                    if !is_taken && holder == view {
+                        let (): () = msg_send![view, keyDown: event];
+                    }
+                }
+                self.reached(key) - before
+            })
+        }
+
+        /// How often this key came to the container.
+        fn reached(self, key: Key) -> usize {
+            let is_it = |(view, held, typed): &&(usize, usize, String)| {
+                (*view, *held, typed.as_str()) == (self.0, key.held, key.typed)
+            };
+            REACHED.lock().unwrap().iter().filter(is_it).count()
         }
 
         /// Whether what the user types goes to the page in it.
@@ -1776,6 +1834,125 @@ mod macos {
         until(|| failed() == [wallet, wallet]).expect("nobody hears that the next page did not come");
         host.sign_in(SECOND, "anna");
         assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+    }
+
+    const SHIFT: usize = 1 << 17;
+    const CONTROL: usize = 1 << 18;
+    const OPTION: usize = 1 << 19;
+    const COMMAND: usize = 1 << 20;
+
+    /// A key as the keyboard sends it: the modifiers held, what it types and where it is.
+    #[derive(Clone, Copy)]
+    struct Key {
+        held: usize,
+        typed: &'static str,
+        code: u16,
+        is_repeated: bool,
+    }
+
+    impl Key {
+        const fn new(held: usize, typed: &'static str, code: u16) -> Self {
+            Self { held, typed, code, is_repeated: false }
+        }
+
+        /// The event of it for `window`, which lives until the main thread is done with this work.
+        unsafe fn event(self, window: *mut AnyObject) -> *mut AnyObject {
+            const KEY_DOWN: usize = 10;
+            let typed = CString::new(self.typed).unwrap();
+            unsafe {
+                let typed: *mut AnyObject =
+                    msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: typed.as_ptr()];
+                let number: isize = msg_send![window, windowNumber];
+                msg_send![
+                    objc_getClass(c"NSEvent".as_ptr()),
+                    keyEventWithType: KEY_DOWN,
+                    location: NSPoint::new(0.0, 0.0),
+                    modifierFlags: self.held,
+                    timestamp: 0.0_f64,
+                    windowNumber: number,
+                    context: NIL,
+                    characters: typed,
+                    charactersIgnoringModifiers: typed,
+                    isARepeat: BOOL::from(self.is_repeated),
+                    keyCode: self.code
+                ]
+            }
+        }
+    }
+
+    /// Gives the application a bar with one menu, which has nothing but ⌘N, or takes it away.
+    fn set_menu(is_there: bool) {
+        on_main(move || unsafe {
+            let made = |class: &CStr| -> *mut AnyObject { msg_send![objc_getClass(class.as_ptr()), new] };
+            let app: *mut AnyObject = msg_send![objc_getClass(c"NSApplication".as_ptr()), sharedApplication];
+            if !is_there {
+                let (): () = msg_send![app, setMainMenu: NIL];
+                return;
+            }
+            let (bar, title, menu, entry) =
+                (made(c"NSMenu"), made(c"NSMenuItem"), made(c"NSMenu"), made(c"NSMenuItem"));
+            let key: *mut AnyObject =
+                msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: c"n".as_ptr()];
+            let (): () = msg_send![entry, setKeyEquivalent: key];
+            let (): () = msg_send![entry, setKeyEquivalentModifierMask: COMMAND];
+            let (): () = msg_send![menu, setAutoenablesItems: NO];
+            let (): () = msg_send![menu, addItem: entry];
+            let (): () = msg_send![title, setSubmenu: menu];
+            let (): () = msg_send![bar, addItem: title];
+            let (): () = msg_send![app, setMainMenu: bar];
+        });
+    }
+
+    /// The window hears of a key that may be its own, whether the page uses it or not, and of none twice. The
+    /// keys are where a keyboard with Latin letters has them.
+    fn shortcuts(desk: &Desk) {
+        const USED: Key = Key::new(COMMAND, "j", 38);
+        const UNUSED: Key = Key::new(COMMAND, "k", 40);
+        let site = Site::start(|path| match path {
+            "/wallet" => format!(
+                "{}<script>addEventListener('keydown', (event) => {{
+                     if (event.key === 'j') event.preventDefault();
+                     fetch('/pressed-' + (event.metaKey ? 'command-' : '') + event.key);
+                 }})</script>",
+                filled(GREEN)
+            ),
+            _ => String::new(),
+        });
+        let host = Host::new(desk, "shortcuts", Some(&site));
+        set_menu(true);
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
+        until(|| host.heard.loaded.lock().unwrap().contains_key(&wallet)).unwrap();
+        assert_eq!(host.container.is_pressed(UNUSED), 0, "the page does not have the keyboard");
+        host.container.is_clicked();
+        for key in [USED, UNUSED, Key::new(OPTION, "k", 40), Key::new(COMMAND | SHIFT, "n", 45)] {
+            assert_eq!(host.container.is_pressed(key), 1, "{} with {:#x}", key.typed, key.held);
+        }
+        let for_nobody = [Key { is_repeated: true, ..Key::new(COMMAND, "l", 37) }, Key::new(COMMAND, "\r", 36)];
+        let for_the_menu = [Key::new(COMMAND, "a", 0), Key::new(COMMAND, "z", 6), Key::new(COMMAND, "n", 45)];
+        for key in for_nobody.into_iter().chain(for_the_menu).chain([Key::new(0, "m", 46)]) {
+            assert_eq!(host.container.is_pressed(key), 0, "{:?} with {:#x}", key.typed, key.held);
+        }
+        // The page got them all, one after the other. What it said of the first ones is dealt with when it
+        // hears of the last one.
+        assert_eq!(host.container.is_pressed(Key::new(0, "o", 31)), 0);
+        site.is_asked("/pressed-o", 1);
+        for key in [USED, UNUSED] {
+            assert!(!site.requests(&format!("/pressed-command-{}", key.typed)).is_empty(), "the page has it as well");
+            assert_eq!(host.container.reached(key), 1, "WebKit gave {} back", key.typed);
+        }
+        assert_eq!(for_nobody.map(|key| host.container.reached(key)), [0; 2], "WebKit gave them back");
+        host.carrier.close(wallet).unwrap();
+
+        // A document has no script to use a key with, and is no other view.
+        let host = Host::new(desk, "shortcuts-of-a-document", None);
+        let page = host.open_preview(&filled(GREEN));
+        host.show(page);
+        host.container.is_clicked();
+        assert_eq!(host.container.is_pressed(UNUSED), 1);
+        host.carrier.close(page).unwrap();
+        set_menu(false);
     }
 
     /// No window has to be seen for this: the keyboard belongs to a view of the window, whether it is the

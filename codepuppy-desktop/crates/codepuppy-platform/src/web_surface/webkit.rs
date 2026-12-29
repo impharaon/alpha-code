@@ -1,5 +1,6 @@
 //! The web views of macOS (`WKWebView`) behind the backend. It carries out the orders it is given and
-//! decides nothing: what a page may do is in its [`SurfacePolicy`] and in [`judge`].
+//! decides nothing: what a page may do is in its [`SurfacePolicy`] and in [`judge`], and who gets a key besides
+//! the page in [`handed_on`].
 //!
 //! This module uses `unsafe`, as two others of the crate do: the system's web view has no other interface.
 //! Three rules hold for all of it, and each block says what else it relies on.
@@ -34,12 +35,13 @@ use rune_objc::foundation::NSData;
 use rune_objc::runtime::{objc_getProtocol, objc_lookUpClass};
 use rune_objc::{
     AnyObject, BOOL, Block, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, RcBlock, Retained, Sel, YES, autoreleasepool,
-    msg_send, register_once, sel,
+    msg_send, msg_send_super, register_once, sel,
 };
 
 use super::drawing::{laid, request};
 use super::page::{
-    Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge,
+    Answer, BRIDGE, CapturedImage, HandedOn, Order, Page, PageEvents, PagePress, Place, StoreId, Verdict,
+    bridge_script, handed_on, judge,
 };
 use super::page_render::{FRAMES, PageCut, PageQuestion, WATCH, beside_page};
 use super::partitioned::app_origin_of;
@@ -718,7 +720,7 @@ fn create(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<(Object, Ob
             let (): () = msg_send![page, setAllowsContentJavaScript: BOOL::from(runs_scripts)];
         }
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
-        let allocated: *mut AnyObject = msg_send![class(c"WKWebView")?, alloc];
+        let allocated: *mut AnyObject = msg_send![page_view()?, alloc];
         let view: *mut AnyObject = msg_send![allocated, initWithFrame: frame, configuration: configuration.as_ptr()];
         let view: Object = Retained::from_retained(view)?;
         let (): () = msg_send![view.as_ptr(), setNavigationDelegate: delegate.as_ptr()];
@@ -1129,6 +1131,140 @@ fn tell(handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
             msg_send![dictionaries, dictionaryWithObjects: values.as_ptr(), forKeys: names.as_ptr(), count: 2_usize];
         msg_send![view.as_ptr(), callAsyncJavaScript: body.as_objc_ptr(), arguments: arguments, inFrame: NIL,
             inContentWorld: world.as_ptr(), completionHandler: NIL]
+    }
+}
+
+// ── what the user presses in a page ──────────────────────────────────────────────────────────
+
+/// The modifiers of a key, as AppKit has them.
+const SHIFT: usize = 1 << 17;
+const CONTROL: usize = 1 << 18;
+const OPTION: usize = 1 << 19;
+const COMMAND: usize = 1 << 20;
+
+unsafe extern "C" {
+    fn objc_getAssociatedObject(object: *mut AnyObject, key: *const c_void) -> *mut AnyObject;
+    fn objc_setAssociatedObject(object: *mut AnyObject, key: *const c_void, value: *mut AnyObject, policy: usize);
+}
+
+/// The class of every view: WebKit's own, which gives the page all keys while it has the keyboard. Here the
+/// window gets those that are for it as well.
+fn page_view() -> Option<&'static Class> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    type Pressed = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+    type Offered = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL;
+    const SAYS_WHETHER: &CStr = if cfg!(target_arch = "aarch64") { c"B@:@" } else { c"c@:@" };
+    let web_view = class(c"WKWebView")?;
+    Some(register_once(&CLASS, web_view, c"CodePuppyPageView", |class| {
+        // SAFETY: both functions have the arguments and the result of the method of a view they stand for,
+        // which the encoding repeats, after the receiver and the selector.
+        unsafe {
+            let offered = std::mem::transmute::<Offered, Imp>(offered);
+            class.add_method(sel!(performKeyEquivalent:), offered, SAYS_WHETHER);
+            let pressed = std::mem::transmute::<Pressed, Imp>(pressed);
+            class.add_method(sel!(keyDown:), pressed, c"v@:@");
+        }
+    }))
+}
+
+/// A key with ⌘ or ⌃: the views are asked for it before the menu is.
+extern "C-unwind" fn offered(view: *mut AnyObject, _: Sel, event: *mut AnyObject) -> BOOL {
+    press(view, event, |above| {
+        // SAFETY: WebKit's own method, with the arguments this one was called with.
+        unsafe { msg_send_super![&*view, above, performKeyEquivalent: event] }
+    })
+}
+
+/// Every other key.
+extern "C-unwind" fn pressed(view: *mut AnyObject, _: Sel, event: *mut AnyObject) {
+    press(view, event, |above| {
+        // SAFETY: as in `offered`.
+        unsafe {
+            let (): () = msg_send_super![&*view, above, keyDown: event];
+        }
+        YES
+    });
+}
+
+/// Gives the key `event` to the page, by `to_page`, and to the window if it is for that too. Says whether
+/// that was all, or whether the menu is to be asked.
+///
+/// When the page had no use for a key, WebKit sends it to the application once more, for the menu and for what
+/// lies around the view. One that the window had, or that is for nobody else, goes no further then: one press
+/// runs one command.
+fn press(view: *mut AnyObject, event: *mut AnyObject, to_page: impl FnOnce(&'static Class) -> BOOL) -> BOOL {
+    /// The mark of an event that goes no further. It is on the event itself, so it is there as long as WebKit
+    /// has the event, however long the page takes.
+    static IS_DONE: u8 = 0;
+    const NOT_KEPT: usize = 0;
+    let mark: *const c_void = (&raw const IS_DONE).cast();
+    // SAFETY: AppKit calls a method of a live view with a live event, and the view is kept for what follows
+    // the answer of WebKit, which may run events meanwhile. The mark is the event itself and is not retained.
+    // What lies around a view is a responder, or null, which takes every message.
+    unsafe {
+        if !objc_getAssociatedObject(event, mark).is_null() {
+            return YES;
+        }
+        let (Some(above), Some(kept)) = (class(c"WKWebView"), Retained::retain_raw(view)) else {
+            return NO;
+        };
+        let who = who_gets(view, event);
+        let taken = to_page(above);
+        if who == HandedOn::WhenUnused {
+            return taken;
+        }
+        objc_setAssociatedObject(event, mark, event, NOT_KEPT);
+        if who == HandedOn::ToTheWindow {
+            let around: *mut AnyObject = msg_send![kept.as_ptr(), nextResponder];
+            let (): () = msg_send![around, keyDown: event];
+        }
+        YES
+    }
+}
+
+/// Who gets the key `event` besides the page of `view`. A page that does not have the keyboard was not meant by it.
+fn who_gets(view: *mut AnyObject, event: *mut AnyObject) -> HandedOn {
+    // SAFETY: the methods are NSView's, NSWindow's and those of an NSEvent of a key. A view in no window has null,
+    // which answers null, and so does the application before it has a menu.
+    unsafe {
+        let window: *mut AnyObject = msg_send![view, window];
+        let holder: *mut AnyObject = msg_send![window, firstResponder];
+        if holder != view {
+            return HandedOn::WhenUnused;
+        }
+        let flags: usize = msg_send![event, modifierFlags];
+        let held = flags & (SHIFT | CONTROL | OPTION | COMMAND);
+        // What the key types under ⌘: a Latin letter, whatever the layout has there.
+        let mut typed = read(msg_send![event, charactersByApplyingModifiers: COMMAND]);
+        if typed.is_empty() {
+            typed = read(msg_send![event, charactersIgnoringModifiers]);
+        }
+        handed_on(PagePress {
+            typed: &typed,
+            with_command: held & (COMMAND | CONTROL) != 0,
+            with_option: held & OPTION != 0,
+            is_repeated: msg_send![event, isARepeat],
+            is_in_menu: has_entry(msg_send![NSApp, mainMenu], &typed, held),
+        })
+    }
+}
+
+/// Whether `menu`, or a menu below it, has an entry for the key that types `typed` while `held` is held.
+fn has_entry(menu: *mut AnyObject, typed: &str, held: usize) -> bool {
+    // SAFETY: the methods are NSMenu's and NSMenuItem's; null, where there is no menu, has no entries.
+    unsafe {
+        let count: isize = msg_send![menu, numberOfItems];
+        (0..count).any(|at| {
+            let entry: *mut AnyObject = msg_send![menu, itemAtIndex: at];
+            let key = read(msg_send![entry, keyEquivalent]);
+            let modifiers: usize = msg_send![entry, keyEquivalentModifierMask];
+            // A capital letter stands for the one with ⇧.
+            let shift = if key.chars().any(char::is_uppercase) { SHIFT } else { 0 };
+            let is_it = !key.is_empty()
+                && key.to_lowercase() == typed.to_lowercase()
+                && (modifiers | shift) & (SHIFT | CONTROL | OPTION | COMMAND) == held;
+            is_it || has_entry(msg_send![entry, submenu], typed, held)
+        })
     }
 }
 

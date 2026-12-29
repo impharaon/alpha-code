@@ -322,6 +322,8 @@ fn a_call_is_told_that_its_footage_goes_and_later_what_came_of_it() {
         }
         let jobs = asked.started();
         std::thread::scope(|scope| {
+            // Gone with this thread, so that a failure here holds the other one up no longer.
+            let release = release;
             let sending = scope.spawn(|| {
                 let ctx = CloudContext { transport: &held, ..asked.h.ctx() };
                 jobs.start_video(caller("a"), &question(), CLIP, &asked.planner(), &ctx)
@@ -332,6 +334,8 @@ fn a_call_is_told_that_its_footage_goes_and_later_what_came_of_it() {
             assert_eq!(goes.state, VideoState::Sending { clip: Sha256Digest::hash_bytes(CLIP) });
             assert_eq!(asked.follow(&jobs, "a", &goes), Ok(goes.state.clone()));
             release.send(()).unwrap();
+            // One the cloud did not answer is looked up.
+            release.send(()).ok();
             sending.join().unwrap().ok();
             assert_eq!(jobs.video_on_its_way(caller("a")), None);
             assert_eq!(asked.follow(&jobs, "a", &goes), Ok(came_to.clone()));
@@ -358,6 +362,8 @@ fn a_call_that_gives_up_while_its_footage_goes_leaves_no_job_behind_that_nobody_
         asked.h.transport.answer(status("job_1", "cancelled", "null"));
         let jobs = asked.started();
         std::thread::scope(|scope| {
+            // Gone with this thread, so that a failure here holds the other one up no longer.
+            let release = release;
             let sending = scope.spawn(|| {
                 let ctx = CloudContext { transport: &held, ..asked.h.ctx() };
                 jobs.start_video(caller("a"), &question(), CLIP, &asked.planner(), &ctx)
@@ -368,8 +374,8 @@ fn a_call_that_gives_up_while_its_footage_goes_leaves_no_job_behind_that_nobody_
                 asked.start(&jobs, "b").unwrap();
             }
             assert_eq!(asked.cancel(&jobs, "a", &goes), Ok(VideoState::Cancelled));
-            assert_eq!((jobs.video_on_its_way(caller("a")), asked.sent()), (None, [1, 0, 0]));
-            // What is sent while a request is held passes, the cancel as well.
+            assert_eq!((jobs.video_on_its_way(caller("a")), asked.sent()), (None, [0, 0, 0]));
+            // The question goes on, and then the cancel.
             release.send(()).unwrap();
             release.send(()).ok();
             assert_eq!(sending.join().unwrap().unwrap().state, VideoState::Cancelled);

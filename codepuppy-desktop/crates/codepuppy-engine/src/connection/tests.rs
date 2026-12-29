@@ -1230,8 +1230,9 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_leaves_nothing_of_the
     let done = || ["disconnect", "cred_2", "connect"].map(String::from).to_vec();
     assert_eq!(does(&engine), (Err(EngineReadError::Refused), done()));
     clings.store(false, Ordering::SeqCst);
-    assert_eq!(does(&engine), (Ok(()), done()));
-    assert_eq!(does(&engine), (Ok(()), ["disconnect", "connect"].map(String::from).to_vec()), "nothing is left");
+    // Nobody told the service of the older one, and this engine has no way to say what it heard of the other.
+    assert_eq!(does(&engine), (Ok(false), done()));
+    assert_eq!(does(&engine), (Ok(false), ["disconnect", "connect"].map(String::from).to_vec()), "nothing is left");
 }
 
 /// A reduced answer of the real extension (`packages/ext/src/policy/inventory.ts`).

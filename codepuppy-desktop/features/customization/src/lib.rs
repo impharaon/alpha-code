@@ -269,6 +269,8 @@ pub struct ConnectorView {
     pub needs: Option<ConnectorNeed>,
     /// The user is signed in with its service.
     pub is_signed_in: bool,
+    /// They signed out last, and its service did not confirm that.
+    pub is_unconfirmed: bool,
     /// What it failed at, where that is known.
     pub failed_at: Option<Message>,
 }

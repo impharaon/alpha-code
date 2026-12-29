@@ -105,18 +105,19 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
             control.insert(0, way_on);
         }
         let mut badge = Vec::new();
-        let mut failed_at = None;
-        if let Some(ConnectorView { transport, failed_at: reason, .. }) = part.connector {
+        let mut told_first: Option<ChoiceLabel> = None;
+        if let Some(ConnectorView { transport, failed_at, is_unconfirmed, .. }) = part.connector {
             badge.push(Badge::new(format!("{key}:transport"), transport.identifier().to_owned()).into());
-            failed_at = reason.filter(|_| is_on);
+            // What a test failed at is what the user goes by now.
+            let failed_at = failed_at.filter(|_| is_on);
+            let because = |at| say.filled(Message::CustomizationTestFailedBecause, say.text(at)).into();
+            let failed_at = failed_at.map(because);
+            told_first = failed_at.or_else(|| is_unconfirmed.then(|| Message::ConnectorAccountUnconfirmed.into()));
         }
         let (word, status) = standing(package, part);
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
         let logo = Glyph::new(format!("{key}:logo"), card::page_icon(part.kind)).framed(LogoSize::Medium).quiet();
-        // What a test failed at is what the user goes by now.
-        let failed_at =
-            failed_at.map(|reason| say.filled(Message::CustomizationTestFailedBecause, say.text(reason)).into());
-        let row = SettingRow::new(key, part.title.clone()).description(failed_at.or_else(|| told(&part.description)));
+        let row = SettingRow::new(key, part.title.clone()).description(told_first.or_else(|| told(&part.description)));
         row.lead(nodes![logo]).badge(badge).control(control).into()
     };
     let parts = package.about.parts.iter().enumerate();

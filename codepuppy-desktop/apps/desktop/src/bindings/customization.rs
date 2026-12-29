@@ -281,6 +281,7 @@ fn connector(held: &HeldConnector) -> ConnectorView {
             ConnectorWait::SignIn => ConnectorNeed::SignIn,
         }),
         is_signed_in: held.standing.is_signed_in,
+        is_unconfirmed: held.is_unconfirmed,
         failed_at: held.standing.works.failure().and_then(failure_words),
     }
 }

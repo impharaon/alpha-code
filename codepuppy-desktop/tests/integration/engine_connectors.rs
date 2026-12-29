@@ -721,7 +721,7 @@ fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was(
     let said = || Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
     let engine = Engine::start(said());
     let desk_of_it = desk("signs-out", &engine);
-    assert_eq!(desk_of_it.connectors.sign_out(&request()), Ok(()));
+    assert_eq!(desk_of_it.connectors.sign_out(&request()), Ok(false), "this engine cannot say what the service said");
     assert_eq!(engine.done(), LEAVES);
     let now = engine.said.lock().unwrap();
     assert_eq!((now.state, now.signed_in), ("needs_auth", false));

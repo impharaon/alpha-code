@@ -5,6 +5,7 @@
 //! the user takes everything back. So what was carried out does not count by itself: [`ConnectorAccounts::book`] says
 //! what of it goes into the ledger. The account the user has stays until the sign-in to another one is complete.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -29,6 +30,9 @@ pub type Authorizer = Arc<dyn ConnectorAuthorizerPort>;
 pub struct ConnectorAccounts {
     sign_ins: SignIns,
     line: SignInLine,
+    /// The service each connector was signed out of last that did not confirm that it took back what it gave, by the
+    /// package and the entry there.
+    unconfirmed: HashMap<(PackageKey, String), LoginNeed>,
 }
 
 /// A sign-in, ready to be asked of the user.
@@ -55,6 +59,8 @@ pub struct AccountDone {
     request: AuthorizationRequest,
     /// The sign-in, and the account it came to. `None` once nobody is signed in any more.
     signed_in: Option<(Begun, AuthorizedAccount)>,
+    /// The service is done with it as well. One may have to hear of a sign-out yet.
+    is_confirmed: bool,
 }
 
 /// What the ledger has to know of the account with one connector.
@@ -122,6 +128,13 @@ impl ConnectorAccounts {
         }
     }
 
+    /// Whether the user signed out of `connector` of `package` last without a word of its service that it took back what
+    /// it gave: they may still end the access in their account there.
+    pub fn is_unconfirmed(&self, package: &PackageKey, connector: &ConnectorDefinition) -> bool {
+        let left = self.unconfirmed.get(&(package.clone(), connector.entry_id.clone()));
+        left.is_some_and(|left| sign_in_of(connector).as_ref() == Some(left))
+    }
+
     /// What the ledger has to know of what is `done` as things are `now`, where it has `connected`. Nothing of a sign-out
     /// after which the user signed in again already.
     pub fn book(
@@ -131,10 +144,16 @@ impl ConnectorAccounts {
         connected: &Connections,
         at: UtcTimestamp,
     ) -> Result<Option<AccountChange>, NotBooked> {
-        let AccountDone { carried_out, package, request, signed_in } = done;
+        let AccountDone { carried_out, package, request, signed_in, is_confirmed } = done;
         let AuthorizationRequest { entry_id: entry, login, .. } = request;
+        let of = (package.clone(), entry.clone());
         let Some((begun, account)) = signed_in else {
             return Ok(carried_out.counts().then(|| {
+                if is_confirmed {
+                    self.unconfirmed.remove(&of)
+                } else {
+                    self.unconfirmed.insert(of, login.clone())
+                };
                 let records = signed_out(connected.of(&package), &entry, &login, at);
                 AccountChange { package, entry, records, left: Some(login) }
             }));
@@ -151,6 +170,7 @@ impl ConnectorAccounts {
         if !carried_out.counts() {
             return Err(AuthorizationFailure::Cancelled.into());
         }
+        self.unconfirmed.remove(&of);
         Ok(Some(AccountChange { package, entry, records: vec![connected.renewed(record)], left: None }))
     }
 }
@@ -167,8 +187,8 @@ impl PendingSignIn {
         let Self { by, place, turn, begun, request } = self;
         place.wait();
         let account = by.authorize_in_turn(turn, &request, course)?;
-        let package = begun.package.clone();
-        Ok(AccountDone { carried_out: place.carried_out(), package, request, signed_in: Some((begun, account)) })
+        let (package, signed_in) = (begun.package.clone(), Some((begun, account)));
+        Ok(AccountDone { carried_out: place.carried_out(), package, request, signed_in, is_confirmed: true })
     }
 }
 
@@ -177,8 +197,8 @@ impl PendingSignOut {
     pub fn run(self) -> Result<AccountDone, SignInFailure> {
         let Self { by, place, package, request } = self;
         place.wait();
-        by.sign_out(&request)?;
-        Ok(AccountDone { carried_out: place.carried_out(), package, request, signed_in: None })
+        let is_confirmed = by.sign_out(&request)?;
+        Ok(AccountDone { carried_out: place.carried_out(), package, request, signed_in: None, is_confirmed })
     }
 }
 
@@ -209,8 +229,8 @@ mod tests {
     #[derive(Default)]
     struct User {
         turn: AtomicU64,
-        /// What becomes of the next ways out instead, the last one first.
-        outs: Mutex<Vec<SignInFailure>>,
+        /// What becomes of the next ways out instead of a confirmed one, the last one first.
+        outs: Mutex<Vec<Result<bool, SignInFailure>>>,
     }
 
     impl ConnectorAuthorizerPort for User {
@@ -237,8 +257,8 @@ mod tests {
             })
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<(), SignInFailure> {
-            self.outs.lock().unwrap().pop().map_or(Ok(()), Err)
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
+            self.outs.lock().unwrap().pop().unwrap_or(Ok(true))
         }
     }
 
@@ -417,11 +437,35 @@ mod tests {
         assert_eq!((desk.books(last, &now), desk.books(first, &now)), (Ok(true), Err(CANCELLED)));
 
         // What could not be left stays.
-        desk.user.outs.lock().unwrap().push(SignInFailure::new(SignInFault::OutOfReach));
+        desk.user.outs.lock().unwrap().push(Err(SignInFailure::new(SignInFault::OutOfReach)));
         let kept = desk.signs_out(&notes).run().err();
         assert_eq!((kept, desk.is_in(&notes)), (Some(SignInFailure::new(SignInFault::OutOfReach)), true));
         let out = desk.signs_out(&notes).run().unwrap();
         assert_eq!((desk.books(out, &now), desk.is_in(&notes)), (Ok(true), false));
+    }
+
+    /// They are out here whatever the service says. What it did not confirm is known until they sign in again or sign out
+    /// with its word, and is nothing against another service the connector is at by then.
+    #[test]
+    fn a_sign_out_the_service_did_not_confirm_is_known_until_that_is_over() {
+        let [notes, docs] = [connector("mcp:notes", "notes"), connector("mcp:docs", "docs")];
+        let now = on(&[&notes, &docs]);
+        let mut desk = Desk::new();
+        let is_said = |desk: &Desk, of: &ConnectorDefinition| desk.accounts.is_unconfirmed(&package(), of);
+        let leaves = |desk: &mut Desk, says: Result<bool, SignInFailure>| {
+            desk.user.outs.lock().unwrap().push(says);
+            let out = desk.signs_out(&notes).run().map(|out| desk.books(out, &now).unwrap());
+            (out.is_ok(), [&notes, &docs].map(|of| is_said(desk, of)))
+        };
+        assert_eq!(leaves(&mut desk, Ok(false)), (true, [true, false]));
+        assert_eq!(leaves(&mut desk, Err(SignInFailure::new(SignInFault::OutOfReach))), (false, [true, false]));
+        assert!(!is_said(&desk, &connector("mcp:notes", "elsewhere")), "nobody signed out there");
+        assert_eq!(leaves(&mut desk, Ok(true)), (true, [false; 2]));
+
+        assert_eq!(leaves(&mut desk, Ok(false)), (true, [true, false]));
+        let again = done(desk.signs_in(&notes)).unwrap();
+        assert!(is_said(&desk, &notes), "nobody has recorded it yet");
+        assert_eq!((desk.books(again, &now), is_said(&desk, &notes)), (Ok(true), false));
     }
 
     #[test]

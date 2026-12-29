@@ -44,7 +44,7 @@ static MANAGERS: [Manager; 3] = [
         in_config: None,
         of_all: None,
         on_windows: None,
-        says_it: |text| has_line(text, "registry"),
+        says_it: |text| has_line(text, &['='], |name| name.trim_matches(['"', '\'']) == "registry"),
     },
     Manager {
         told_by: &["PIP_INDEX_URL"],
@@ -54,7 +54,10 @@ static MANAGERS: [Manager; 3] = [
         in_config: Some("pip/pip.conf"),
         of_all: Some("/Library/Application Support/pip/pip.conf"),
         on_windows: Some("pip/pip.ini"),
-        says_it: |text| has_line(text, "index-url") || has_line(text, "index_url"),
+        says_it: |text| {
+            let plain = |name: &str| name.to_ascii_lowercase().replace('_', "-");
+            has_line(text, &['=', ':'], |name| plain(name).trim_start_matches("--") == "index-url")
+        },
     },
     Manager {
         told_by: &["UV_DEFAULT_INDEX", "UV_INDEX_URL"],
@@ -69,10 +72,11 @@ static MANAGERS: [Manager; 3] = [
     },
 ];
 
-/// Whether `text` sets `name` to something: a line for each, as npm and pip write them.
-fn has_line(text: &str, name: &str) -> bool {
-    let mut set = text.lines().filter_map(|line| line.split_once('=').or_else(|| line.split_once(':')));
-    set.any(|(key, value)| key.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty())
+/// Whether `text` sets what `is_it` knows by its name to something: a line for each, as npm and pip write them. The name ends
+/// at the first of the `dividers`, which an address has as well.
+fn has_line(text: &str, dividers: &[char], is_it: impl Fn(&str) -> bool) -> bool {
+    let mut set = text.lines().filter_map(|line| line.split_once(dividers));
+    set.any(|(name, value)| is_it(name.trim()) && !value.trim().is_empty())
 }
 
 /// Whether the settings `text` of uv name the index everything comes from that no other one has.
@@ -235,7 +239,8 @@ mod tests {
         assert_eq!(left(&[], &[]), all(&[PIP, UV, NPM]));
     }
 
-    /// The files are those npm, pip and uv say in their manuals that they read.
+    /// The files are those npm, pip and uv say in their manuals that they read, and each line is taken as `pip config list`
+    /// and `npm config get` take it: pip ends a name at the first `:` or `=`, npm at the first `=` alone.
     #[test]
     fn what_a_package_manager_is_set_to_counts() {
         const REGISTRY: &str = "//own.example/:_authToken=FAKE-1\nregistry = https://own.example/\n";
@@ -243,14 +248,17 @@ mod tests {
         const DEFAULT_INDEX: &str = "[[index]]\nurl = \"https://own.example/simple\"\ndefault = true\n";
         for (file, text, open) in [
             ("/u/.npmrc", REGISTRY, [PIP, UV]),
+            ("/u/.npmrc", "\"registry\"=\"https://own.example/npm/?channel=stable\"", [PIP, UV]),
             ("/work/shop/.npmrc", REGISTRY, [PIP, UV]),
             ("/work/.npmrc", REGISTRY, [PIP, UV]),
             ("/u/.pip/pip.conf", INDEX_URL, [UV, NPM]),
             ("/u/Library/Application Support/pip/pip.conf", INDEX_URL, [UV, NPM]),
             ("/u/.config/pip/pip.conf", "[install]\nindex_url: https://own.example/simple", [UV, NPM]),
+            ("/u/.config/pip/pip.conf", "[global]\nindex-url: https://own.example/simple?channel=stable", [UV, NPM]),
+            ("/u/.config/pip/pip.conf", "[global]\n--Index_URL=https://own.example:8443/simple", [UV, NPM]),
             ("/Library/Application Support/pip/pip.conf", INDEX_URL, [UV, NPM]),
             ("/u/.config/uv/uv.toml", DEFAULT_INDEX, [PIP, NPM]),
-            ("/u/.config/uv/uv.toml", "index-url = \"https://own.example/simple\"", [PIP, NPM]),
+            ("/u/.config/uv/uv.toml", "index-url = \"https://own.example/simple?channel=stable\"", [PIP, NPM]),
             ("/etc/uv/uv.toml", DEFAULT_INDEX, [PIP, NPM]),
         ] {
             assert_eq!(left(&[], &[(file, text)]), all(&open), "{file}");
@@ -266,6 +274,7 @@ mod tests {
         // They say something else, or it is not theirs.
         for (file, text) in [
             ("/u/.npmrc", "@acme:registry=https://own.example/\n; registry=https://own.example/\nregistry=\n"),
+            ("/u/.npmrc", "registry: https://own.example/"),
             ("/work/shop/uv.toml", DEFAULT_INDEX),
             ("/u/.config/uv/uv.toml", "[[index]]\nurl = \"https://own.example/simple\""),
             ("/u/.config/uv/uv.toml", "[pip]\nindex-url = \"https://own.example/simple\""),

@@ -1456,16 +1456,17 @@ impl HostCore {
         // A busy ledger is asked again with the next turn.
         let Ok(mut host) = self.extensions.host.try_lock() else { return false };
         let look = host.is_past(&self.extensions.view).then(|| host.look());
+        let goes_on = host.own_updates_go_on();
         drop(host);
+        if goes_on {
+            // A lane that is full leaves that to the next catalog.
+            self.submit(self.extensions.update_own_job()).ok();
+        }
         let Some(look) = look else { return false };
         let before = self.extensions.view.engine;
         self.extensions.show(look);
         if self.extensions.view.engine != before {
             self.connectors_changed();
-        }
-        if self.extensions.view.engine.is_none() {
-            // What waited for its end. A lane that is full leaves that to the next catalog.
-            self.submit(self.extensions.update_own_job()).ok();
         }
         true
     }
@@ -2806,7 +2807,7 @@ pub(super) mod tests {
         /// How the next ones end instead, in order.
         ends: Mutex<VecDeque<AuthorizationFailure>>,
         /// How the next ways out end instead, in order.
-        outs: Mutex<VecDeque<SignInFailure>>,
+        outs: Mutex<VecDeque<Result<bool, SignInFailure>>>,
         /// What was wanted of them, in order.
         heard: Mutex<Vec<&'static str>>,
         turn: std::sync::atomic::AtomicU64,
@@ -2875,10 +2876,10 @@ pub(super) mod tests {
             }
         }
 
-        fn sign_out(&self, _: &AuthorizationRequest) -> Result<(), SignInFailure> {
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
             std::thread::sleep(ENDS_WITHIN);
             self.hears("signed out");
-            self.outs.lock().unwrap().pop_front().map_or(Ok(()), Err)
+            self.outs.lock().unwrap().pop_front().unwrap_or(Ok(true))
         }
     }
 
@@ -2928,6 +2929,8 @@ pub(super) mod tests {
         is_configured_anew: AtomicBool,
         /// The number of the engine that runs; none does before the first is needed.
         generation: AtomicU64,
+        /// An engine is there that only starts or has not ended yet, and answers nobody.
+        is_in_between: AtomicBool,
         /// What happens while the next connector starts or ends.
         meanwhile: Meanwhile,
         /// The credentials each start was given.
@@ -3022,6 +3025,11 @@ pub(super) mod tests {
 
         fn present(&self) -> Option<EngineGeneration> {
             Some(self.generation.load(Ordering::SeqCst)).filter(|now| *now > 0).map(EngineGeneration::new)
+        }
+
+        fn engines(&self) -> Vec<EngineGeneration> {
+            let in_between = self.is_in_between.load(Ordering::SeqCst).then(|| EngineGeneration::new(0));
+            self.present().into_iter().chain(in_between).collect()
         }
 
         fn listed(&self, on: &[ConnectorLaunch], written: &[String]) -> Option<ListedConnectors> {
@@ -4537,16 +4545,25 @@ pub(super) mod tests {
             (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
         );
         // What could not be left stays, and the page says so.
-        desk.user.outs.lock().unwrap().push_back(SignInFailure::new(SignInFault::OutOfReach));
+        let outs = [Err(SignInFailure::new(SignInFault::OutOfReach)), Ok(false), Ok(true)];
+        desk.user.outs.lock().unwrap().extend(outs);
+        let row = menu.strip_suffix(":account").unwrap();
+        let about = |rt: &Runtime<WindowShell>| page(rt).component::<SettingRow>(row).unwrap().description.clone();
+        let purpose = about(&rt);
         choose_in(&mut rt, &menu, Message::AccountSignOut);
         assert_eq!(failure(&rt), Some(Message::ConnectorAccountNotLeft.key()));
         assert_eq!(
             (accounts(&desk), status(&rt)),
             (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
         );
-        choose_in(&mut rt, &menu, Message::AccountSignOut);
-        assert_eq!((error(&rt), notice(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
-        assert_eq!(status(&rt), says(Message::CustomizationWordSignIn));
+        // They are out here whatever the service says. That it did not confirm it stands there until they are in again.
+        for told in [Some(Message::ConnectorAccountUnconfirmed.into()), purpose.clone()] {
+            choose_in(&mut rt, &menu, Message::AccountSignOut);
+            assert_eq!((error(&rt), notice(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
+            assert_eq!((status(&rt), about(&rt)), (says(Message::CustomizationWordSignIn), told));
+            press(&mut rt, "customization/detail:authorize");
+            assert_eq!((about(&rt), accounts(&desk)), (purpose.clone(), vec![ConnectionState::Ready]));
+        }
     }
 
     /// Nor does it go on where the change that ends it could not be published, or for a service the package is not at
@@ -7048,14 +7065,24 @@ pub(super) mod tests {
         let waits = is("1.0.0", Some("1.0.1"), &[]);
         assert_eq!((error(&rt), sees(&rt)), (None, [is("1.0.1", None, &[&connector]), waits.clone()]));
 
-        // An engine runs, and the next one waits for its end.
+        // An engine runs, and the next one waits until it has ended, which takes a while once it is told to.
+        let ends = |rt: &mut Runtime<WindowShell>, waiting: [_; 2]| {
+            desk.launcher.is_in_between.store(true, Ordering::SeqCst);
+            desk.launcher.generation.store(0, Ordering::SeqCst);
+            for _ in 0..3 {
+                settle(rt);
+                assert_eq!(sees(rt), waiting, "the engine has not ended");
+            }
+            desk.launcher.is_in_between.store(false, Ordering::SeqCst);
+        };
         desk.launcher.is_replaced();
         publish(3, [2, 1]);
         refresh(&mut rt);
-        assert_eq!(sees(&rt), [is("1.0.1", Some("1.0.2"), &[&connector]), waits.clone()]);
+        let waiting = || [is("1.0.1", Some("1.0.2"), &[&connector]), waits.clone()];
+        assert_eq!(sees(&rt), waiting());
         let due = host(&rt).core.borrow().extensions.lock().own_updates().len();
         assert_eq!(due, 0, "nothing is fetched that cannot be used yet");
-        desk.launcher.generation.store(0, Ordering::SeqCst);
+        ends(&mut rt, waiting());
         let is_there = |version: &'static str| {
             let expected = [is(version, None, &[&connector]), waits.clone()];
             move |rt: &Runtime<WindowShell>| sees(rt) == expected
@@ -7073,11 +7100,13 @@ pub(super) mod tests {
         started.connect_customization(desk.services()).unwrap();
         let mut rt = draws(&started, Surface::Conversation);
         until(&mut rt, "nobody asks for the files", |_| desk.web.times(&files) > asked);
-        desk.launcher.is_replaced();
+        desk.launcher.is_in_between.store(true, Ordering::SeqCst);
         desk.web.stall(None);
         settle(&mut rt);
-        assert_eq!(sees(&rt), [is("1.0.2", Some("1.0.3"), &[&connector]), waits.clone()]);
-        desk.launcher.generation.store(0, Ordering::SeqCst);
+        let waiting = || [is("1.0.2", Some("1.0.3"), &[&connector]), waits.clone()];
+        assert_eq!(sees(&rt), waiting(), "an engine is about to read what is installed");
+        desk.launcher.is_replaced();
+        ends(&mut rt, waiting());
         until(&mut rt, "it is not brought up to date after the engine", is_there("1.0.3"));
         host(&rt).set_surface(rt.state.window(), Surface::Customization);
         settle(&mut rt);

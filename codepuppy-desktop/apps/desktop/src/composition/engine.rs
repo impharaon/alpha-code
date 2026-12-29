@@ -562,6 +562,8 @@ struct Generations {
     registered: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
     /// The registry's instance each engine that was started and not stopped is.
     instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
+    /// Held as one begins, and for as long as none is to ([`LazyEngine::between_engines`]).
+    begins: Mutex<()>,
     /// How often this application kept another list of models.
     lists: AtomicU64,
     /// Says what the engine of a start registers its models for, for a host that keeps them.
@@ -610,6 +612,10 @@ impl Generations {
         self.instances.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn begins(&self) -> MutexGuard<'_, ()> {
+        self.begins.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn starting(&self, start: &EngineStart, context: &StartContext) {
         let (key, lease) = (context.key.clone(), context.generation);
         let registers_for = self.registers_for.get().map(|now| now());
@@ -617,7 +623,9 @@ impl Generations {
         let closings = self.projects.get().map_or(0, UserProjects::closings);
         let (engine, end, live, signs) = (None, None, None, None);
         let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings, signs };
+        let begins = self.begins();
         self.instances().insert(start.generation, instance);
+        drop(begins);
         self.note(Fact::Starts(start.generation));
     }
 
@@ -1075,6 +1083,7 @@ impl LazyEngine {
             next: AtomicU64::new(site.generation.get()),
             registered: Mutex::new(None),
             instances: Mutex::new(BTreeMap::new()),
+            begins: Mutex::default(),
             lists: AtomicU64::default(),
             registers_for: OnceLock::new(),
             projects: OnceLock::new(),
@@ -2419,6 +2428,18 @@ impl LazyEngine {
         there
     }
 
+    /// Does `work` where none is [there](Self::there), and lets none begin before it is done. Returns whether it was.
+    /// Whoever starts an engine meanwhile waits for it, so it waits for none.
+    pub fn between_engines(&self, work: &mut dyn FnMut()) -> bool {
+        let begins = self.generations.begins();
+        let is_free = self.there().is_empty();
+        if is_free {
+            work();
+        }
+        drop(begins);
+        is_free
+    }
+
     /// The engine that registered last and was not let go of yet, and how it is with that.
     fn latest(&self) -> Option<(EngineGeneration, RuntimeState)> {
         let generation = self.generations.latest().as_ref().map(|(generation, _)| *generation)?;
@@ -3288,6 +3309,30 @@ pub(crate) mod tests {
             by_and_by("its end", || engine.registry.states(ResourceKind::Engine).iter().all(is_over));
             assert_eq!(launcher.engines(), if report == StopReport::Released { numbers(&[]) } else { numbers(&[0]) });
         }
+    }
+
+    /// What is done between the engines is done before the next one can read any of it, and not at all once one is on its
+    /// way.
+    #[test]
+    fn an_engine_begins_only_once_what_is_done_between_them_is_done() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = Arc::new(engines(&activator, "/test/between"));
+        let starts = || activator.starts.load(Ordering::SeqCst);
+        let demand = EngineDemand::user("test");
+        let mut asked = None;
+        let is_done = engine.between_engines(&mut || {
+            let asks = Arc::clone(&engine);
+            asked = Some(std::thread::spawn(move || {
+                asks.give_back(asks.request_blocking(LeaseOwner::Application, demand).unwrap());
+            }));
+            by_and_by("its start", || !engine.there().is_empty());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(starts(), 0, "it waits until this is done");
+        });
+        assert!(is_done);
+        asked.unwrap().join().unwrap();
+        assert_eq!(starts(), 1);
+        assert!(!engine.between_engines(&mut || panic!("an engine is there")));
     }
 
     /// A turn waits for what holds an engine that is behind in the files, but not for long, and neither for another turn

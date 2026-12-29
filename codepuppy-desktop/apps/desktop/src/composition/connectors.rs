@@ -942,7 +942,7 @@ fn ended(words: &str) -> AuthorizationFailure {
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure> {
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure> {
         let is_out = self.on_engine(|engine| {
             let (connector, was_off_at) = self.to_sign_in(engine, request)?;
             let is_out = engine.sign_out(&connector);
@@ -1083,6 +1083,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
 
     fn engines(&self) -> Vec<EngineGeneration> {
         self.0.engine.there()
+    }
+
+    fn between_engines(&self, work: &mut dyn FnMut()) -> bool {
+        self.0.engine.between_engines(work)
     }
 
     fn starts(&self) -> Arc<Starts> {

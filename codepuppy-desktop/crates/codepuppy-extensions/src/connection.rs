@@ -114,7 +114,8 @@ pub trait ConnectorAuthorizerPort: Send + Sync {
 
     /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
     /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure>;
+    /// Returns whether the service confirmed that it took everything back.
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<bool, SignInFailure>;
 }
 
 /// One connector authorization as the ledger stores it.

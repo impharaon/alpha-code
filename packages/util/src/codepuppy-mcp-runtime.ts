@@ -36,6 +36,8 @@ export type McpUiResourceRead = {
 /** One Location's MCP surface for the desktop host. Every call is bound to a connection this Location owns. */
 export interface McpLocationRuntime {
   readonly directory: string
+  /** Whether the service of this server confirmed that it took back what the last sign-out logged out of. */
+  isTakenBack(server: string): Promise<boolean>
   readonly tasks: {
     list(sessionID: string): Promise<McpTaskView[]>
     /** Accepted is not ended: the card keeps following the task until the server reports its terminal status. */

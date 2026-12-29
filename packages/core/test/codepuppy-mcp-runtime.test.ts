@@ -36,6 +36,7 @@ import { publishConnectorLaunchHost } from "@opencode/util/codepuppy-connector-l
 import { Tool } from "@opencode/schema/tool"
 import { createHash } from "node:crypto"
 import type { LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
+import { mcpRuntimes } from "@opencode/util/codepuppy-mcp-runtime"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
 import fs from "node:fs"
 import os from "node:os"
@@ -860,7 +861,8 @@ testEffect(LayerNode.compile(Credential.node)).live("replacement login then disc
 }))
 
 // A real HTTP OAuth discovery/revocation exchange over the same production disconnect entry the adapter calls.
-test("disconnect revokes OAuth tokens and removes the local credential", async () => {
+// Whatever the service answers, nothing is left on this computer; whether it confirmed is said to whoever asks after it.
+test.each([[200, true], [503, false]] as const)("disconnect revokes OAuth tokens, removes the local credential and passes on what the service said (%i)", async (status, confirmed) => {
   const revocations: URLSearchParams[] = []
   const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
     const url = new URL(request.url)
@@ -870,7 +872,7 @@ test("disconnect revokes OAuth tokens and removes the local credential", async (
     })
     if (url.pathname === "/revoke") {
       revocations.push(new URLSearchParams(await request.text()))
-      return new Response(null, { status: 200 })
+      return new Response(null, { status })
     }
     return new Response(null, { status: 404 })
   } })
@@ -888,6 +890,7 @@ test("disconnect revokes OAuth tokens and removes the local credential", async (
       { token: "old-refresh", token_type_hint: "refresh_token", client_id: "client" },
       { token: "old-access", token_type_hint: "access_token", client_id: "client" },
     ])
+    expect(yield* Effect.promise(() => mcpRuntimes().at(-1)!.isTakenBack("remote"))).toBe(confirmed)
   }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: { client_id: "client" } }) }, undefined, {
     credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), remove: (id: import("@opencode/core/credential").ID) => Effect.sync(() => { removed.push(id) }) },
   }))))).finally(() => http.stop(true))

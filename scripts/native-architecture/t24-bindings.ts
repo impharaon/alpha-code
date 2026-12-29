@@ -745,6 +745,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: [
+      "CustomizationCodeUnready",
       "import_file",
       "IMPORT_KEY",
       "IMPORT_CHOOSE_KEY",

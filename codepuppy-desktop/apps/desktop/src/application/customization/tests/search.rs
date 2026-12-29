@@ -165,10 +165,9 @@ fn what_is_found_outside_is_added_where_it_stands_and_is_known_again_after_a_sta
     assert!(matches!(props_of(&rt).shown, Shown::Package(_)));
 }
 
-/// A package of npm is asked about as one of the catalogue that has code of its own.
-#[test]
-fn one_of_npm_with_code_is_asked_about_before_it_is_here() {
-    let desk = desk("search-npm", &["hub"]);
+/// A desk whose page asks about a package of npm, all of which is code of its own.
+pub(super) fn asked_about_code_of_npm(name: &str) -> (Desk, Runtime<WindowShell>) {
+    let desk = desk(name, &["hub"]);
     let mut found: Value = serde_json::from_slice(&recorded("opencode/npm/search.json")).unwrap();
     found["total"] = json!(found["objects"].as_array().unwrap().len());
     put(&desk, &npm("hub"), &found);
@@ -182,6 +181,15 @@ fn one_of_npm_with_code_is_asked_about_before_it_is_here() {
     press(&mut rt, &add_of(HUB));
     assert_eq!((error(&rt), desk.installed_count()), (None, 0));
     assert!(page(&rt).component::<ConsentDialog>(CONSENT_KEY).is_some(), "it runs code of its own");
+    (desk, rt)
+}
+
+/// A package of npm is asked about as one of the catalogue that has code of its own.
+#[test]
+fn one_of_npm_with_code_is_asked_about_before_it_is_here() {
+    let (desk, mut rt) = asked_about_code_of_npm("search-npm");
+    press(&mut rt, "customization/consent:deny");
+    assert_eq!((error(&rt), desk.installed_count(), desk.npm.times()), (None, 0, 0));
 }
 
 #[test]

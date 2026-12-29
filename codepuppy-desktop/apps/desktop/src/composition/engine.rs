@@ -47,6 +47,7 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
     LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, TurnLeft, UnattendedDelivery,
 };
+use codepuppy_extensions::host_code::CodeTools;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::start::Starts;
@@ -422,6 +423,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// What the installation of the engine draws slides with. An activator that runs no installation of its own
     /// has nothing.
     fn slide_kit(&self) -> Option<SlideKit> {
+        None
+    }
+    /// What the code of a plugin is prepared with that needs packages of npm. An activator that runs no installation of
+    /// its own has nothing.
+    fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
         None
     }
     /// What the installation of the engine has for `connector`. An activator that runs no installation of its
@@ -1456,6 +1462,11 @@ impl LazyEngine {
     /// The large parts the installation fetches.
     pub(crate) fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         self.activator.runtimes()
+    }
+
+    /// What the code of a plugin is prepared with.
+    pub(crate) fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
+        self.activator.code_tools()
     }
 
     /// What the installation draws slides with.

@@ -199,10 +199,10 @@ impl SourcePorts for SystemSources {
 }
 
 /// A folder of this app alone, gone with it.
-struct OwnFolder(PathBuf);
+pub(crate) struct OwnFolder(pub PathBuf);
 
 impl OwnFolder {
-    fn create() -> io::Result<Self> {
+    pub fn create() -> io::Result<Self> {
         let mut nonce = [0_u8; 16];
         OsSecretSource.fill(&mut nonce)?;
         let folder = std::env::temp_dir().join(format!("codepuppy-source-{}", encode_hex(&nonce)));
@@ -290,7 +290,7 @@ const fn null_device() -> &'static str {
 
 /// What is in `folder` as it is there: a link as a link, wherever it leads, and nothing that is neither file, folder nor
 /// link. What git keeps of it (`.git`) is no part of it.
-fn captured(folder: &Path) -> io::Result<Tree> {
+pub(crate) fn captured(folder: &Path) -> io::Result<Tree> {
     let too_large = || io::Error::new(ErrorKind::FileTooLarge, "the folder is too large");
     let (mut tree, mut unread, mut left) = (Tree::new(), vec![String::new()], LARGEST_FOLDER as u64);
     while let Some(inner) = unread.pop() {

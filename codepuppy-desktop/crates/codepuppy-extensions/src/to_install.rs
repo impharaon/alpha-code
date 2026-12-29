@@ -9,13 +9,19 @@ use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Redacted;
 use serde_json::{Map, Value};
 
+use crate::catalog_files::{Download, NotPublished};
 use crate::catalog_shelf::{CatalogShelf, Offer};
+use crate::catalog_trust::CoherentCatalogSet;
 use crate::conversion::local::{ConvertedLocal, FieldMatch};
-use crate::conversion::{AcceptedConversion, ConversionNotice, ConversionRefusal, ConvertedPlugin};
+use crate::conversion::{
+    AcceptedConversion, ConversionNotice, ConversionRefusal, ConvertedPlugin, files_there, verify_files,
+};
 use crate::declared::{ONE_CONNECTOR_NEEDED, declare};
 use crate::definition::PackageDefinition;
 use crate::facts::PackageFacts;
 use crate::foreign_import::prepare_foreign_secrets;
+use crate::host_code::{CodeTools, HostCodeRefusal, PreparedCode};
+use crate::mirrors::DownloadMirrors;
 use crate::provenance::InstalledAs;
 use crate::settings::SettingRefusal;
 
@@ -30,6 +36,47 @@ pub enum PackageSource {
     Catalog(Offer),
     /// From elsewhere: they are what it was converted to, and these are the keys that stood in it.
     Import(Files, Keys),
+}
+
+/// All of a package that is about to be installed.
+#[derive(Default)]
+pub struct Fetched {
+    /// Every file of its definition and no other.
+    pub files: Files,
+    pub keys: Keys,
+    /// The publication that vouches for them, if any does.
+    pub set: Option<Arc<CoherentCatalogSet>>,
+    pub code: Option<PreparedCode>,
+}
+
+impl Fetched {
+    /// A package that is `definition` and runs no code in an engine, with its `files`.
+    pub fn of(definition: &PackageDefinition, files: Files) -> Result<Self, ConversionRefusal> {
+        verify_files(definition, &files)?;
+        Ok(Self { files, ..Self::default() })
+    }
+}
+
+impl PackageSource {
+    /// Fetches `definition` and prepares its code with `tools`. What `read` has of it since before is not fetched again.
+    pub fn fetch<E: From<NotPublished> + From<ConversionRefusal> + From<HostCodeRefusal>>(
+        self,
+        definition: &PackageDefinition,
+        read: impl Fn(&str) -> Option<Vec<u8>>,
+        download: &Download<'_, E>,
+        tools: (Option<&dyn CodeTools>, Option<&DownloadMirrors>),
+    ) -> Result<Fetched, E> {
+        let (files, keys, set) = match self {
+            Self::Import(files, keys) => (files, keys, None),
+            Self::Catalog(Offer { package, set }) => {
+                let files = files_there(definition, read).map_or_else(|| package.files(download), Ok)?;
+                (files, Keys::new(), Some(set))
+            }
+        };
+        let fetched = Fetched::of(definition, files)?;
+        let code = PreparedCode::of(definition, &fetched.files, tools)?;
+        Ok(Fetched { keys, set, code, ..fetched })
+    }
 }
 
 /// A package that is about to be installed.

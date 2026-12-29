@@ -1749,7 +1749,9 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/sources/search.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/sources/desk.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/plugin_sources.rs",
-        "codepuppy-desktop/apps/desktop/src/application/customization/sources.rs"
+        "codepuppy-desktop/apps/desktop/src/application/customization/sources.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/host_code.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/plugin_code.rs"
       ],
       "requiredSymbols": [
         "read_import",
@@ -1763,7 +1765,9 @@
         "SourceDesk",
         "SystemSources",
         "ask_source",
-        "look_outside"
+        "look_outside",
+        "PreparedCode",
+        "SystemCodeTools"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model",
@@ -1777,12 +1781,13 @@
         "codepuppy-desktop/apps/desktop/src/application/customization/tests/sources.rs::an_extension_with_code_is_asked_about_once_its_address_was_right",
         "codepuppy-desktop/apps/desktop/src/application/customization/tests/sources.rs::a_plugin_folder_is_chosen_in_the_window_of_the_system",
         "codepuppy-desktop/apps/desktop/src/application/customization/tests/search.rs::what_is_found_outside_is_added_where_it_stands_and_is_known_again_after_a_start",
-        "codepuppy-desktop/apps/desktop/src/application/customization/tests/search.rs::a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again"
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/search.rs::a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/code.rs::a_plugin_whose_packages_do_not_come_is_not_installed_and_the_same_press_tries_again"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装；在搜索框里打字，会同时到 Claude 和 Codex 的插件市场、npm 和官方 MCP 去找，找到的当场添加，缺本机程序会提醒，哪个来源没有回答会写明，能再试。运行前要用 npm 装依赖的、npm 上带代码的和用 TypeScript 写的扩展还装不了，会说明这个版本装不了。候选包上只走过连接器配置。"
+      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装；在搜索框里打字，会同时到 Claude 和 Codex 的插件市场、npm 和官方 MCP 去找，找到的当场添加，缺本机程序会提醒，哪个来源没有回答会写明，能再试。npm 上带代码的扩展和代码要用 npm 装依赖的扩展也能装：用户同意后才由应用自带的 npm 下载，不运行依赖包的安装脚本；下载不到就不安装，写明原因，再按一次重试。入口是 TypeScript 的代码也能装，但用了不能直接运行的写法的、npm 上入口就是 TypeScript 的和指向目录以外文件的装不了，会说明原因。候选包上只走过连接器配置。"
     },
     {
       "id": "ipc.connectors",
@@ -4859,7 +4864,7 @@
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/plugin_code.rs"
       ],
-      "requiredSymbols": ["reset_quarantine", "prepare_runtime"],
+      "requiredSymbols": ["reset_quarantine", "prepare_runtime", "CodeTools"],
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
         "codepuppy-desktop/crates/codepuppy-extensions/src/admission/tests.rs::host_code_runs_only_with_the_users_grant_bound_to_its_source"

@@ -14,6 +14,7 @@ use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::archive::ArchiveRefusal;
 use codepuppy_extensions::catalog_trust::CatalogTrustError;
 use codepuppy_extensions::connection::AuthorizationFailure;
+use codepuppy_extensions::host_code::HostCodeRefusal;
 use codepuppy_extensions::settings::SettingRefusal;
 use codepuppy_extensions::supervisor::SupervisorError;
 use codepuppy_models::DomainError as ModelsError;
@@ -51,9 +52,9 @@ pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
 
 /// [`window_error`] with the name it is about, when it is about one.
 pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
-    let sep = match catalog.locale() {
-        codepuppy_ui::Locale::ZhCn => "、",
-        codepuppy_ui::Locale::EnUs => ", ",
+    let (sep, gap) = match catalog.locale() {
+        codepuppy_ui::Locale::ZhCn => ("、", "；"),
+        codepuppy_ui::Locale::EnUs => (", ", " "),
     };
     if let HostError::ClearNotStopped(writers) = failure
         && !writers.is_empty()
@@ -76,10 +77,6 @@ pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> Choic
                     ChoiceLabel::Text(text) => text,
                 }
             });
-        let gap = match catalog.locale() {
-            codepuppy_ui::Locale::ZhCn => "；",
-            codepuppy_ui::Locale::EnUs => " ",
-        };
         return ChoiceLabel::Text(said.join(gap));
     }
     let message = window_error(failure);
@@ -149,13 +146,8 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
-        HostError::ClearNotStopped(writers) => {
-            if writers.is_empty() {
-                Message::SettingsClearNotStarted
-            } else {
-                Message::SettingsClearWritersRunning
-            }
-        }
+        HostError::ClearNotStopped(writers) if writers.is_empty() => Message::SettingsClearNotStarted,
+        HostError::ClearNotStopped(_) => Message::SettingsClearWritersRunning,
         HostError::ClearStayed(_) => Message::SettingsClearPartsStay,
         HostError::ClearStayedAfter(why, _) => window_error(why),
         HostError::FileRefused(file) => file_refused(file.why),
@@ -389,12 +381,17 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::CatalogUntrusted(_) | CustomizationError::CatalogUnreadable(_) => {
             Message::CustomizationCatalogUntrusted
         }
+        CustomizationError::HostCode(HostCodeRefusal::Unready(_)) => Message::CustomizationCodeUnready,
+        CustomizationError::HostCode(HostCodeRefusal::Unsupported { .. }) => Message::CustomizationCodeUnsupported,
+        CustomizationError::HostCode(HostCodeRefusal::LeadsOut { .. }) => Message::CustomizationCodeLeadsOut,
+        CustomizationError::HostCode(HostCodeRefusal::MissingTarget { .. }) => Message::CustomizationCodeMissing,
+        CustomizationError::WrongSize
+        | CustomizationError::WrongContent
+        | CustomizationError::HostCode(HostCodeRefusal::Changed { .. }) => Message::CustomizationNotVerified,
         CustomizationError::Refused(_)
-        | CustomizationError::HostCode(_)
+        | CustomizationError::HostCode(HostCodeRefusal::SourceUnknown | HostCodeRefusal::TooLarge)
         | CustomizationError::Archive(ArchiveRefusal::Unsupported) => Message::CustomizationCannotRun,
-        CustomizationError::WrongSize | CustomizationError::WrongContent | CustomizationError::Archive(_) => {
-            Message::CustomizationNotVerified
-        }
+        CustomizationError::Archive(_) => Message::CustomizationNotVerified,
         CustomizationError::AddressRefused | CustomizationError::Unreachable(_) | CustomizationError::Answered(_) => {
             Message::CustomizationConnectorFailed
         }

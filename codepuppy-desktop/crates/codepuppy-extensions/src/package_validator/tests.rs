@@ -258,11 +258,15 @@ fn symlinks_must_stay_inside_the_package() {
     assert!(rejection(&request(cycle)).has(&AdmissionDiagnosticCode::SymlinkCycle));
 }
 
+/// A copy of what it points at takes its place before an engine loads anything of the package.
 #[test]
-fn host_code_packages_cannot_carry_symlinks() {
+fn a_package_with_code_may_have_links_that_stay_in_it() {
     let mut package = ten_component_bundle();
     package.archive.push(link("docs", "skills/review"));
-    assert!(rejection(&request(resealed(package))).has(&AdmissionDiagnosticCode::SymlinkInHostCodePackage));
+    assert!(validate_package(&request(resealed(package))).is_ok());
+    let mut package = ten_component_bundle();
+    package.archive.push(link("docs", "../elsewhere"));
+    assert!(rejection(&request(resealed(package))).has(&AdmissionDiagnosticCode::SymlinkEscape));
 }
 
 #[test]

@@ -46,11 +46,8 @@ impl ExtensionsHost {
         let held = self.existing()?.map(|db| db.installed_version(&key)).transpose()?.flatten();
         let due = package.due(held.as_deref(), self.is_tombstoned(&key.id)?).map_err(CustomizationError::Refused)?;
         let Some(definition) = due else { return Ok(()) };
-        let files = package.files(&definition, below(folder))?;
-        verify_files(&definition, &files).map_err(CustomizationError::Import)?;
-        let order = self.own_order(&key);
-        let package =
-            PackageFiles { definition: Arc::new(definition), files, code: None, set: None, keys: Keys::new(), order };
+        let fetched = Fetched::of(&definition, package.files(&definition, below(folder.to_path_buf()))?)?;
+        let package = PackageFiles { definition: Arc::new(definition), fetched, order: self.own_order(&key) };
         self.install_files(package, at).map(drop)
     }
 
@@ -75,7 +72,7 @@ impl ExtensionsHost {
             let given = keys.into_iter().flat_map(BTreeMap::keys).map(String::as_str).collect();
             let offer = self.shelf.own_update(&row.key.id, &row.facts.version, &given)?;
             Some(PackageFetch {
-                http: Arc::clone(&self.services.http),
+                services: self.services.clone(),
                 definition: Arc::new(offer.package.definition.clone()),
                 source: PackageSource::Catalog(offer),
                 packages: roots.packages.clone(),

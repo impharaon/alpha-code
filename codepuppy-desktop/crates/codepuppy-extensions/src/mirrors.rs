@@ -156,7 +156,7 @@ impl DownloadMirrors {
     }
 
     /// Tells a connector of them in its `environment`, where that does not say it itself.
-    pub(crate) fn tell(&self, environment: &mut BTreeMap<String, String>) {
+    pub fn tell(&self, environment: &mut BTreeMap<String, String>) {
         for (name, address) in &self.environment {
             let is_told = |manager: &Manager| manager.told_by.iter().any(|name| environment.contains_key(*name));
             if !manager_of(name).is_some_and(is_told) {

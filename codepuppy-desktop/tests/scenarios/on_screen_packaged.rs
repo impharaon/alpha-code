@@ -135,7 +135,7 @@ fn said(program: &str, words: &[&str]) -> String {
 /// name the same home.
 #[track_caller]
 fn has_opened(home: &Path, words: &[&str]) {
-    is_said(Command::new("/usr/bin/open").args(words).env("HOME", home).env("CFFIXED_USER_HOME", home));
+    is_said(supervised::home::live_in(Command::new("/usr/bin/open").args(words), home));
 }
 
 #[track_caller]
@@ -217,8 +217,7 @@ impl Copy {
 
     fn security(&self, words: &[&str]) -> String {
         let mut asks = Command::new("/usr/bin/security");
-        let said =
-            asks.env_clear().env("HOME", &self.home).env("CFFIXED_USER_HOME", &self.home).args(words).output().unwrap();
+        let said = supervised::home::live_in(asks.env_clear(), &self.home).args(words).output().unwrap();
         assert!(said.status.success(), "security {}: {}", words[0], String::from_utf8_lossy(&said.stderr));
         String::from_utf8(said.stdout).unwrap()
     }
@@ -260,7 +259,8 @@ impl Copy {
         let (source, program) = (source.to_str().unwrap(), program.to_str().unwrap());
         said("/usr/bin/clang", &["-o", program, source]);
         self.is_told(&probe, told);
-        has_opened(&self.home, &["-n", "-g", "-W", probe.to_str().unwrap(), "--args", tells.to_str().unwrap()]);
+        let asks = ["--args", tells.to_str().unwrap(), "HOME", "CFFIXED_USER_HOME"];
+        has_opened(&self.home, &[&["-n", "-g", "-W", probe.to_str().unwrap()][..], &asks].concat());
         registers("-u", &probe);
         let tells = std::fs::read_to_string(&tells).unwrap();
         let [home, fixed, driver] = tells.lines().collect::<Vec<_>>().try_into().unwrap();
@@ -330,7 +330,7 @@ int main(int count, char **words) {
   FILE *tells = fopen(words[1], "w");
   Dl_info who = {0};
   dladdr(dlsym(RTLD_DEFAULT, "posix_spawn"), &who);
-  const char *home = getenv("HOME"), *fixed = getenv("CFFIXED_USER_HOME");
+  const char *home = getenv(words[2]), *fixed = getenv(words[3]);
   fprintf(tells, "%s\n%s\n%s\n", home ? home : "", fixed ? fixed : "",
           who.dli_fname && strstr(who.dli_fname, "window-driver") ? "in place" : "not in place");
   return fclose(tells);

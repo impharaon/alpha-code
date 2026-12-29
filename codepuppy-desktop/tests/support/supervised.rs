@@ -6,7 +6,7 @@
 #[path = "driver.rs"]
 pub mod driver;
 #[path = "home.rs"]
-mod home;
+pub mod home;
 
 #[allow(unused_imports)]
 pub use driver::{behind_the_others, is_unseen};

@@ -3154,6 +3154,7 @@ fn subagents_at_work_are_named_opened_and_stopped() {
         execution: ExecutionView::Idle,
         queued: Vec::new(),
         draft: String::new(),
+        attachments: Vec::new(),
         elicitation: Some(ElicitationView { source: Some(text("子会话 · 排班")), ..question() }),
         helpers: vec![helper("ses_a", "核对数字", false), helper("ses_b", "", true)],
         ..asked

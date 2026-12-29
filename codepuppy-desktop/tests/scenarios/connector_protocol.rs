@@ -252,12 +252,10 @@ fn a_task_the_user_ends_as_its_engine_is_lost_is_ended() {
     run.quits();
 }
 
-/// The user ends a task while no engine runs, and the engine that is started for it is lost as well before it says whether
-/// it has the task. That is no answer: what they pressed stands, and the engine after that one has the connector told once.
-#[test]
-fn a_task_the_user_ends_is_ended_although_the_engine_that_takes_it_up_is_lost_too() {
-    let machine = machine("connector-task-end-lost-twice");
-    let mut run = Run::start(&machine);
+/// The user ends a task while no engine runs, and so many engines that are started for it are `lost` as well before they
+/// say whether they have it. That is no answer.
+fn ends_it_as_engines_are_lost<'a>(machine: &'a Machine, lost: usize) -> (Run<'a>, StandIn) {
+    let mut run = Run::start(machine);
     let stand_in = StandIn::joins(&mut run, "stand-in");
     choose_tier(&mut run.chat, PermissionTier::Ask);
     task_is(&stand_in, "working", "12 of 42 pages");
@@ -268,17 +266,50 @@ fn a_task_the_user_ends_is_ended_although_the_engine_that_takes_it_up_is_lost_to
     until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the engine", |_| machine.engine_processes().is_empty());
     press(&mut run.chat, END_TASK);
     let host = run.host.clone();
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the engine that takes it up", |_| {
-        host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready]
-    });
-    machine.engine_crashes();
-    assert_eq!(stand_in.heard("tasks/cancel").len(), 0, "it was lost before that");
+    for number in 1..=lost {
+        until_within(&mut run.chat, ENGINE_PATIENCE, &format!("engine {number} that takes it up"), |_| {
+            let is_ready = host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready];
+            is_ready && !machine.engine_processes().is_empty()
+        });
+        machine.engine_crashes();
+        assert_eq!(stand_in.heard("tasks/cancel").len(), 0, "{number}: it was lost before that");
+    }
+    (run, stand_in)
+}
+
+/// The connector hears once that the user wants the task ended, and says itself when it is over.
+fn it_is_told_and_over(run: &mut Run<'_>, stand_in: &StandIn) {
     until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
         !stand_in.heard("tasks/cancel").is_empty()
     });
-    task_is(&stand_in, "cancelled", "12 of 42 pages");
-    it_is_over(&mut run, &["Cancelled"]);
+    task_is(stand_in, "cancelled", "12 of 42 pages");
+    it_is_over(run, &["Cancelled"]);
     assert_eq!((stand_in.heard("tasks/cancel").len(), stand_in.calls("count").len()), (1, 1));
+}
+
+/// What they pressed stands, and the engine after the lost one has the connector told.
+#[test]
+fn a_task_the_user_ends_is_ended_although_the_engine_that_takes_it_up_is_lost_too() {
+    let machine = machine("connector-task-end-lost-twice");
+    let (mut run, stand_in) = ends_it_as_engines_are_lost(&machine, 1);
+    it_is_told_and_over(&mut run, &stand_in);
+    run.quits();
+}
+
+/// So many in a row that none is started for it any more, which the user hears. What they pressed stands all the same: the
+/// next engine that runs, here for what they say in the chat, has the connector told.
+#[test]
+fn a_task_the_user_ends_is_ended_by_the_next_engine_once_none_is_started_for_it_any_more() {
+    let machine = machine("connector-task-end-lost-often");
+    let (mut run, stand_in) = ends_it_as_engines_are_lost(&machine, 5);
+    until_card_alone_says(&mut run, &["Couldn’t cancel. Try again."]);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the last", |_| machine.engine_processes().is_empty());
+    let waited = Instant::now();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "a while", |_| waited.elapsed().as_secs() >= 3);
+    assert!(machine.engine_processes().is_empty(), "none is started for it any more");
+
+    run.says("are you there?", "here");
+    it_is_told_and_over(&mut run, &stand_in);
     run.quits();
 }
 

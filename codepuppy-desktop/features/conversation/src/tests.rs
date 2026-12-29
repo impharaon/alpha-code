@@ -2201,6 +2201,9 @@ fn the_round_button_sends_and_ends_the_answer_while_one_is_written() {
     let empty = typed("  ");
     assert!(element(&runtime(&empty), SEND).disabled);
     assert_eq!((intent_action(&empty, ENTER), intent_action(&empty, HALT)), (None, None));
+    // A file is a message without a word.
+    let of_a_file = ViewProps { attachments: vec![file("file:///访谈.mp3", "访谈.mp3")], ..empty };
+    assert_eq!(does(&mut runtime(&of_a_file), &of_a_file, SEND), Some(FeatureAction::Send));
 
     // While an answer is written Return still sends; how is the user's choice.
     let running = ViewProps { execution: ExecutionView::Running, ..props.clone() };

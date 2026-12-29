@@ -621,13 +621,13 @@ impl SessionService {
                 }
                 self.snapshot.sync_outgoing_to_unsent();
             }
-            Command::AccountIs(account) => self.account_is(account),
+            Command::AccountIs(here) => self.account_is(here),
             Command::AccountUnread => self.account_unread(),
             Command::UnsentLooked { is_all } => self.unsent_looked(is_all),
-            Command::AccountChanged(account) => {
+            Command::AccountChanged(here) => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
-                self.account_changed(account);
+                self.account_is(here);
                 self.snapshot.engines.folders_are_others();
                 self.snapshot.timelines.clear();
                 self.snapshot.begun.clear();
@@ -1770,10 +1770,8 @@ impl SessionService {
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, mut since: SessionService) {
         since.put_comments_down();
-        if since.account_seen != self.account_seen
-            && let AccountSeen::Known(account) = &since.account_seen
-        {
-            self.account_changed(account.clone());
+        if let AccountSeen::Known(here) = &since.account_seen {
+            self.account_is(here.clone());
         }
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
         since.presses_go_on_from(self.snapshot.unsent.pressed_last());

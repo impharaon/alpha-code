@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    AccountId, CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId,
+    AccountEpoch, AccountId, CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId,
 };
 use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
@@ -136,6 +136,11 @@ impl Left {
 
     pub(crate) const fn retries(&mut self) {
         self.retry_at_ms = None;
+    }
+
+    /// The one that was asked is no more: what it says of it still says nothing.
+    const fn is_for_the_next_engine(&mut self) {
+        (self.asked, self.failures, self.retry_at_ms) = (None, 0, None);
     }
 }
 
@@ -398,6 +403,13 @@ impl Snapshot {
     }
 }
 
+/// Who is signed in, or that it is nobody, and since which epoch: every sign-in begins one, and so does its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    pub epoch: AccountEpoch,
+    pub account: Option<AccountId>,
+}
+
 /// What this run knows of who is signed in, and so of whose the messages of an earlier one are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AccountSeen {
@@ -406,7 +418,7 @@ pub(crate) enum AccountSeen {
     /// The sign-in is there and could not be read.
     Unread,
     /// Who that is, or that it is nobody.
-    Known(Option<AccountId>),
+    Known(SignedIn),
 }
 
 impl OutgoingRecord {
@@ -430,22 +442,35 @@ impl SessionService {
     /// Whose what is pressed now is.
     pub(crate) fn whose_is_pressed_now(&self) -> Whose {
         match &self.account_seen {
-            AccountSeen::Known(account) => Whose::Of(account.clone()),
+            AccountSeen::Known(here) => Whose::Of(here.account.clone()),
             AccountSeen::NotYet | AccountSeen::Unread => Whose::Now,
         }
     }
 
-    /// It is known from now on that `account` is signed in, or nobody. What another one sent before the application was
-    /// started does not go on for it, and what was written in this run already does.
-    pub(crate) fn account_is(&mut self, account: Option<AccountId>) {
-        if matches!(self.account_seen, AccountSeen::Known(_)) {
-            return;
-        }
-        self.account_seen = AccountSeen::Known(account.clone());
-        self.nothing_was_sent_for_this_account(&|whose| whose.is_of_another(&account), false);
-        self.snapshot.outgoing.values_mut().for_each(|rec| rec.is_of_unread = false);
+    /// `here` is signed in, or nobody is. Whoever finds that out first tells it, and what is told once more is no news.
+    /// Nothing another one sent goes on for them. What waits for the same one goes on waiting, and is theirs to go on with
+    /// if the sign-in it was sent under is over: that took its engine along. The first one a run knows of is no other one
+    /// for having been read: what was written in this run already goes on for them by itself.
+    pub(crate) fn account_is(&mut self, here: SignedIn) {
+        let before = match &self.account_seen {
+            AccountSeen::Known(seen) if seen.epoch >= here.epoch => return,
+            AccountSeen::Known(seen) => Some(seen.account.clone()),
+            AccountSeen::NotYet | AccountSeen::Unread => None,
+        };
+        let account = here.account.clone();
+        self.account_seen = AccountSeen::Known(here);
         let is_new = |whose: &&mut Whose| **whose == Whose::Now;
-        self.snapshot.whose_mut().filter(is_new).for_each(|whose| *whose = Whose::Of(account.clone()));
+        let whose = before.as_ref().unwrap_or(&account);
+        self.snapshot.whose_mut().filter(is_new).for_each(|now| *now = Whose::Of(whose.clone()));
+        if before.as_ref() == Some(&account) {
+            self.snapshot.engines.left.values_mut().for_each(Left::is_for_the_next_engine);
+            return self.nothing_goes_on_without_its_engine(None);
+        }
+        self.nothing_was_sent_for_this_account(&|whose| whose.is_of_another(&account), before.is_some());
+        self.snapshot.outgoing.values_mut().for_each(|rec| rec.is_of_unread = false);
+        if before.is_some() {
+            self.nothing_goes_on_by_itself(&BTreeSet::new());
+        }
     }
 
     /// Somebody may be signed in, and nobody can read who. What an earlier run sent goes on waiting for whoever it is, and
@@ -460,26 +485,15 @@ impl SessionService {
         }
     }
 
-    /// Another account is here from now on, or none: nothing the one before sent goes on. The first one a run knows of
-    /// is no other one for having been read.
-    pub(crate) fn account_changed(&mut self, account: Option<AccountId>) {
-        if !matches!(self.account_seen, AccountSeen::Known(_)) {
-            return self.account_is(account);
-        }
-        self.nothing_was_sent_for_this_account(&|_| true, true);
-        self.nothing_goes_on_by_itself(&BTreeSet::new());
-        self.account_seen = AccountSeen::Known(account);
-    }
-
     /// What an earlier run kept, as it is for the account that is known by now. A comment that is being written is of no
     /// message, so it is there whoever is signed in.
     pub(crate) fn for_this_account(&mut self, mut texts: UnsentTexts) -> UnsentTexts {
-        let AccountSeen::Known(account) = self.account_seen.clone() else { return texts };
+        let AccountSeen::Known(here) = self.account_seen.clone() else { return texts };
         let writing = std::mem::take(&mut texts.writing);
         let mut earlier = Self::default();
         earlier.snapshot.unsent.given_back.clone_from(&self.snapshot.unsent.given_back);
         earlier.unsent_read(texts);
-        earlier.account_is(account);
+        earlier.account_is(here);
         earlier.snapshot.sync_outgoing_to_unsent();
         self.returned_queued.append(&mut earlier.returned_queued);
         earlier.snapshot.unsent.writing = writing;

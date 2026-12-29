@@ -14,7 +14,7 @@ use codepuppy_contracts::session::{
 };
 
 use super::timeline::live;
-use super::{ScriptedEngine, account, ambiguous, definite, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, definite, dir, here, key, session, signs_in};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned, PLAN_AGENT, Picked, Then};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::outgoing::OutgoingStep;
@@ -1372,12 +1372,12 @@ fn that_a_turn_goes_on_never_comes_back_as_something_that_was_written() {
     let kept_here: Ends = |sessions, _, sent| sessions.give_back(sent);
     let stopped: Ends = |sessions, chat, _| assert_eq!(sessions.stop_waiting_in(chat).len(), 1);
     let another_account: Ends = |sessions, _, _| {
-        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+        signs_in(sessions, account("b"));
     };
     let another_account_meanwhile: Ends = |sessions, _, sent| {
         let id = sent.submission().message_id.clone();
         sessions.begin_prompt_submission(sent);
-        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+        signs_in(sessions, account("b"));
         sessions.prompt_not_sent(&id);
     };
     let ways = [
@@ -1392,7 +1392,7 @@ fn that_a_turn_goes_on_never_comes_back_as_something_that_was_written() {
     for (way, ends) in ways {
         for has in ["", "half a thought"] {
             let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
-            sessions.apply(Command::AccountIs(account("a"))).unwrap();
+            sessions.apply(Command::AccountIs(here(1, account("a")))).unwrap();
             if !has.is_empty() {
                 says(&mut sessions, &chat, has);
             }
@@ -1781,7 +1781,7 @@ fn an_engine_is_gone_once_it_was_lost_or_another_one_is_there() {
     };
     let is_another_account = |sessions: &mut SessionService| {
         runs(sessions, ONE, true);
-        sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+        signs_in(sessions, account("b"));
     };
     let goes_on_after_a_loss = |sessions: &mut SessionService| {
         let mut since = SessionService::new();

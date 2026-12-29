@@ -6,7 +6,7 @@ use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1};
 
-use super::{ScriptedEngine, account, ambiguous, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, dir, here, key, session, signs_in};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome};
@@ -655,9 +655,9 @@ fn what_was_heard_of_a_chat_nobody_opened_is_not_all_of_it() {
     let SubmitOutcome::Admitted { session_id: Some(chat), message_id, .. } = sent else { panic!("{sent:?}") };
     sessions.apply_live_event(chat.clone(), live(1, 5, started(&message_id, MessageRole::User)));
     assert!(sessions.snapshot().has_all_of(&chat));
-    sessions.apply(Command::AccountIs(account("acct_a"))).unwrap();
-    sessions.apply(Command::AccountChanged(account("acct_b"))).unwrap();
-    sessions.apply(Command::AccountChanged(account("acct_a"))).unwrap();
+    sessions.apply(Command::AccountIs(here(1, account("acct_a")))).unwrap();
+    signs_in(&mut sessions, account("acct_b"));
+    signs_in(&mut sessions, account("acct_a"));
     sessions.apply_live_event(chat.clone(), live(1, 6, started(&mid("msg_a2"), MessageRole::Assistant)));
     assert!(!sessions.snapshot().has_all_of(&chat), "what was said first is not here any more");
 }

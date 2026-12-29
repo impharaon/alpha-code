@@ -12,7 +12,7 @@ use codepuppy_contracts::session::{ChangeSide, CommentedLine, PromptAdmission, P
 use serde_json::{Value, json};
 
 use super::timeline::{history, message, mid, pid};
-use super::{account, ambiguous, dir, key, session};
+use super::{account, ambiguous, dir, here, key, session};
 use crate::composer::{Mention, Mentioned, Picked, Then};
 use crate::service::{PromptReceipt, SessionService};
 use crate::timeline::{HistoryExecution, HistoryPart, MessageRole, PartPayload, TextPart};
@@ -90,7 +90,7 @@ fn of_every_kind() -> UnsentTexts {
     let chat = |name: &str| key(1, Some(name));
     let admitted = || (NOW, PromptReceipt::from(PromptAdmission::Admitted));
     does(&mut sessions, Command::UnsentRead { texts: UnsentTexts::default() });
-    does(&mut sessions, Command::AccountIs(account("a")));
+    does(&mut sessions, Command::AccountIs(here(1, account("a"))));
 
     // An engine that is gone has it in its queue, and the user removed it since.
     let removed = chat("ses_removed");
@@ -204,7 +204,7 @@ fn read(texts: &UnsentTexts) -> Value {
 /// The run after that of [`of_every_kind`], in which `who` is signed in.
 fn next_run(texts: &UnsentTexts, who: &str, is_known_first: bool) -> SessionService {
     let mut sessions = SessionService::new();
-    let known = Command::AccountIs(account(who));
+    let known = Command::AccountIs(here(1, account(who)));
     let is_read = Command::UnsentRead { texts: texts.clone() };
     let steps = if is_known_first { [known, is_read] } else { [is_read, known] };
     steps.into_iter().for_each(|step| does(&mut sessions, step));

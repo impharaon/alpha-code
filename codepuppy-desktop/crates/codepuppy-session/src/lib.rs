@@ -34,8 +34,8 @@ pub mod unsent;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    AccountId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId,
-    SessionId, WindowId, WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
+    WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -57,7 +57,7 @@ pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, Elicitatio
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
 use left_by_another::Whose;
-pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, WaitsThere, take_out};
+pub use left_by_another::{LookUp, LookedUp, SignedIn, TakenOut, ToTakeOut, WaitsThere, take_out};
 pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
@@ -1123,9 +1123,10 @@ pub enum Command {
     },
     /// The one that is signed in changed, or was read, and none is there without a name. What was read of the chats was
     /// read for the one before; the chats themselves, and what the user wrote and did not send yet, are this computer's.
-    AccountChanged(Option<AccountId>),
-    /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that.
-    AccountIs(Option<AccountId>),
+    AccountChanged(SignedIn),
+    /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that. It
+    /// may be told as often as anybody looks.
+    AccountIs(SignedIn),
     /// The sign-in is there and could not be read, so it is not known who that is.
     AccountUnread,
     /// The files of earlier runs were looked at, and [each that could be read](Self::UnsentRead) was: `is_all` when that

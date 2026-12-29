@@ -28,15 +28,14 @@ use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, p
 use crate::runtime::AcquireError;
 
 pub(super) struct HostSend {
-    epoch: AccountEpoch,
     asked: ChatChoice,
     starting: Option<StartingEngine>,
     is_answered: bool,
 }
 
 impl HostSend {
-    const fn new(epoch: AccountEpoch, asked: ChatChoice) -> Self {
-        Self { epoch, asked, starting: None, is_answered: false }
+    const fn new(asked: ChatChoice) -> Self {
+        Self { asked, starting: None, is_answered: false }
     }
 
     pub(super) const fn waits_for_engine(&self) -> bool {
@@ -118,10 +117,10 @@ fn probe_job(
 }
 
 impl ConversationScope {
-    fn ensure_host_send(&mut self, id: &MessageId, rec: &OutgoingRecord, epoch: AccountEpoch) -> AccountEpoch {
+    fn ensure_host_send(&mut self, id: &MessageId, rec: &OutgoingRecord) {
         let bound = rec.submission.model.as_ref().map(|m| (m, rec.submission.variant.as_ref()));
         let asked = ChatChoice::for_chat(None, bound, rec.key.session.is_some(), None);
-        self.host_sends.entry(id.clone()).or_insert_with(|| HostSend::new(epoch, asked)).epoch
+        self.host_sends.entry(id.clone()).or_insert_with(|| HostSend::new(asked));
     }
 
     pub(in crate::application) fn models_changed(&mut self) {
@@ -282,7 +281,7 @@ impl HostCore {
         session.look_at_files(&key, &codepuppy_engine::version_now);
         let id = session.prepare_outgoing_submission(&key, (model, variant, decided), dir, how, ids, &outdated)?;
         self.note_files(&id);
-        self.conversation.host_sends.insert(id, HostSend::new(self.account.epoch(), asked));
+        self.conversation.host_sends.insert(id, HostSend::new(asked));
         Ok(())
     }
 
@@ -471,7 +470,7 @@ impl HostCore {
         if is_known {
             let seen = match self.account.is_sign_in_unreadable() {
                 true => codepuppy_session::Command::AccountUnread,
-                false => codepuppy_session::Command::AccountIs(self.account.signed_in()),
+                false => codepuppy_session::Command::AccountIs(self.account.here()),
             };
             self.conversation.session.apply(seen).ok();
         }
@@ -668,11 +667,7 @@ impl HostCore {
 
     fn prepare_outgoing_engine(&mut self, id: &MessageId) -> bool {
         let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
-        let epoch = self.conversation.ensure_host_send(id, &rec, self.account.epoch());
-        if !self.account.is_still(epoch) {
-            self.come_back_outgoing(id, Some(SendNotice::EngineOffline));
-            return false;
-        }
+        self.conversation.ensure_host_send(id, &rec);
         if rec.is_from_restart() {
             if self.server.engine().is_some() {
                 self.chat_waits_for_engine(rec.submission.session_id.clone());
@@ -704,7 +699,7 @@ impl HostCore {
     /// is another one by now.
     fn execute_outgoing_send(&mut self, id: &MessageId, target_gen: EngineGeneration, now_ms: u64) -> bool {
         let Some(rec) = self.conversation.snapshot().outgoing.get(id).cloned() else { return false };
-        self.conversation.ensure_host_send(id, &rec, self.account.epoch());
+        self.conversation.ensure_host_send(id, &rec);
         let asked_in = self.windows.contains_key(&rec.key.window).then_some(rec.key.window);
         if self.refuse_unsendable_here(id, &rec) {
             return false;

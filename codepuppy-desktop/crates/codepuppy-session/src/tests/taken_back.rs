@@ -425,7 +425,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
     let chat = key(1, Some("ses_1"));
     for between in ["nothing", "the answer is on its way", "the account changes", "it is quit", "it runs"] {
         let (mut sessions, ids, mut engine) = (SessionService::new(), SequentialIdMint::default(), Engine::default());
-        sessions.apply(Command::AccountIs(account("a"))).unwrap();
+        sessions.apply(Command::AccountIs(here(1, account("a")))).unwrap();
         sessions.apply_live_event(session("ses_1"), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
         engine.events = 1;
         for (at, text) in ["/note it down", "/review the tests"].into_iter().enumerate() {
@@ -451,7 +451,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
         let typed = of("/review the tests", &["file:///1"], &[]);
         match between {
             "the account changes" => {
-                sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+                signs_in(&mut sessions, account("b"));
                 engine.goes_on(&mut sessions);
                 assert_eq!(
                     (has(&sessions, &chat), aside(&sessions, &chat)),
@@ -461,7 +461,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
             }
             "it is quit" => {
                 sessions = next_run(&sessions, &chat);
-                sessions.apply(Command::AccountIs(account("a"))).unwrap();
+                sessions.apply(Command::AccountIs(here(1, account("a")))).unwrap();
             }
             "it runs" => {
                 engine.is_at(&mut sessions, &item);

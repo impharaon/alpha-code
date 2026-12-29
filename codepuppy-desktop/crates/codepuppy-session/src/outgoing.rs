@@ -1170,13 +1170,18 @@ impl SessionService {
     /// replaced is no loss.
     pub fn engine_lost(&mut self, generation: EngineGeneration) {
         self.snapshot.engines.lose(generation);
+        self.nothing_goes_on_without_its_engine(Some(generation));
+    }
+
+    /// The engine there was is over with what it was at: `lost` by itself, or with the sign-in it was started for.
+    pub(crate) fn nothing_goes_on_without_its_engine(&mut self, lost: Option<EngineGeneration>) {
         let records = &self.snapshot.outgoing;
-        let lost: Vec<_> = records.iter().map(|(id, rec)| (id.clone(), rec.chat_was(records))).collect();
-        for (id, chat_was) in lost {
+        let had: Vec<_> = records.iter().map(|(id, rec)| (id.clone(), rec.chat_was(records))).collect();
+        for (id, chat_was) in had {
             let Some(rec) = self.snapshot.outgoing.get_mut(&id) else { continue };
             rec.chat_was = chat_was;
             // It is for the next one. One that was started for it is lost like any other.
-            if chat_was == ChatWas::CutOff(generation) {
+            if lost.is_some_and(|generation| chat_was == ChatWas::CutOff(generation)) {
                 continue;
             }
             let is_here = rec.place.is_here();

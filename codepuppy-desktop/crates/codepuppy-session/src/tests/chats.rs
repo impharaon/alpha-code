@@ -4,7 +4,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, InboxI
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 
-use super::{account, dir, key, session};
+use super::{account, dir, key, session, signs_in};
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
@@ -222,7 +222,7 @@ fn what_was_read_goes_with_the_account_and_nothing_else() {
     sessions.apply(Command::EditDraft { key: draft.clone(), text: String::from("还没发") }).unwrap();
     assert!(sessions.snapshot().timeline(&session("ses_a")).is_some());
 
-    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+    signs_in(&mut sessions, account("b"));
     let after = sessions.snapshot();
     assert!(after.timelines.is_empty());
     assert_eq!(after.chat_name(&session("ses_a")), None, "that name was the first thing said there");

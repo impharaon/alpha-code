@@ -29,7 +29,7 @@ use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery};
 
-use super::{account, ambiguous, definite, dir};
+use super::{account, ambiguous, definite, dir, here, signs_in};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
 use crate::left_by_another::{Left, LookedUp, Whose};
 use crate::on_its_way::{Repeated, Unclear};
@@ -410,6 +410,7 @@ enum Event {
     QueueFull(bool),
     DiskFull(bool),
     OtherAccount,
+    SameAccount,
     Restart,
 }
 
@@ -459,7 +460,7 @@ impl World {
         let (model, variant) = (Some(fx.model.clone()), Some(fx.variant.clone()));
         let (attachment, content) = (fx.pdf.clone(), Some(fx.pdf_digest));
         for command in [
-            Command::AccountIs(fx.accounts[0].clone()),
+            Command::AccountIs(here(1, fx.accounts[0].clone())),
             Command::UnsentRead { texts: UnsentTexts::default() },
             Command::ChatShown { key: key.clone() },
             Command::SelectTier { key: key.clone(), tier: PermissionTier::Ask },
@@ -1114,7 +1115,7 @@ impl World {
         }
         if has_record && let Some(mut next) = self.troubled() {
             next.is_b = !self.is_b;
-            next.sessions.apply(Command::AccountChanged(fx.accounts[usize::from(next.is_b)].clone())).unwrap();
+            signs_in(&mut next.sessions, fx.accounts[usize::from(next.is_b)].clone());
             next.jobs.iter_mut().for_each(|job| job.is_stale = true);
             next.engine_ends();
             next.refresh_drafts(fx);
@@ -1123,10 +1124,20 @@ impl World {
             next.flush(fx, cache);
             out.push((Event::OtherAccount, false, next));
         }
+        // The sign-in is over, or the same person signs in once more.
+        if has_record && let Some(mut next) = self.troubled() {
+            signs_in(&mut next.sessions, fx.accounts[usize::from(self.is_b)].clone());
+            next.jobs.iter_mut().for_each(|job| job.is_stale = true);
+            next.engine_ends();
+            next.refresh_drafts(fx);
+            next.rests = next.record().is_some();
+            next.flush(fx, cache);
+            out.push((Event::SameAccount, false, next));
+        }
         // The sign-in and the messages are read in any order.
         for is_known_first in [false, true] {
             let Some(mut next) = self.troubled().filter(|_| !self.disk_full) else { return };
-            let known = Command::AccountIs(fx.accounts[usize::from(self.is_b)].clone());
+            let known = Command::AccountIs(here(1, fx.accounts[usize::from(self.is_b)].clone()));
             let read = Command::UnsentRead { texts: (*self.disk_doc).clone() };
             let mut sessions = SessionService::new();
             for command in if is_known_first { [known, read] } else { [read, known] } {

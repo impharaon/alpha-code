@@ -270,6 +270,7 @@ enum What {
     EngineStarts,
     EngineLost,
     OtherAccount,
+    SameAccount,
     AccountRead,
     FileRead,
     /// Whether the sign-in is read before the file, or neither can be.
@@ -334,7 +335,8 @@ impl Owners {
         let begun = |is_b: bool| {
             let mut sessions = SessionService::new();
             let account = fx.accounts[usize::from(is_b)].clone();
-            for command in [Command::AccountIs(account), Command::UnsentRead { texts: UnsentTexts::default() }] {
+            for command in [Command::AccountIs(here(1, account)), Command::UnsentRead { texts: UnsentTexts::default() }]
+            {
                 sessions.apply(command).unwrap();
             }
             sessions
@@ -624,7 +626,7 @@ impl Owners {
     /// The next run, which reads what there is in this order.
     fn restarted(mut self, is_known_first: bool, has_account: bool, has_file: bool, fx: &Fixture) -> Self {
         let account = fx.accounts[usize::from(self.is_b)].clone();
-        let known = if has_account { Command::AccountIs(account) } else { Command::AccountUnread };
+        let known = if has_account { Command::AccountIs(here(1, account)) } else { Command::AccountUnread };
         self.is_deleted = [0, 1].map(|text| self.files.iter().any(|file| file.is_deleted[text]));
         self.is_unread = !has_file;
         self.is_known = has_account;
@@ -910,7 +912,7 @@ impl Owners {
         if !self.is_known {
             let mut next = self.clone();
             next.is_known = true;
-            next.sessions.apply(Command::AccountIs(fx.accounts[usize::from(self.is_b)].clone())).unwrap();
+            next.sessions.apply(Command::AccountIs(here(1, fx.accounts[usize::from(self.is_b)].clone()))).unwrap();
             out.push((What::AccountRead, true, next));
         }
         if self.is_unread {
@@ -928,12 +930,13 @@ impl Owners {
         if self.pressed.is_empty() {
             return;
         }
-        if let Some(mut next) = self.goes_wrong(1).filter(|_| self.is_known) {
-            next.is_b = !self.is_b;
-            next.sessions.apply(Command::AccountChanged(fx.accounts[usize::from(next.is_b)].clone())).unwrap();
+        for (event, is_b) in [(What::OtherAccount, !self.is_b), (What::SameAccount, self.is_b)] {
+            let Some(mut next) = self.goes_wrong(1).filter(|_| self.is_known) else { continue };
+            next.is_b = is_b;
+            signs_in(&mut next.sessions, fx.accounts[usize::from(next.is_b)].clone());
             next.work.iter_mut().for_each(|work| work.is_stale = true);
             next.engine_ends();
-            out.push((What::OtherAccount, false, next));
+            out.push((event, false, next));
         }
         for (is_known_first, has_account, has_file) in
             [(true, true, true), (false, true, true), (false, false, true), (true, true, false)]

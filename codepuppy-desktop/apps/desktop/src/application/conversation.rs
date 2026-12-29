@@ -1207,8 +1207,7 @@ impl HostCore {
     /// read again.
     pub(super) fn read_for_the_next_account(&mut self) {
         // Forgetting cannot fail.
-        let account = self.account.signed_in();
-        self.conversation.session.apply(codepuppy_session::Command::AccountChanged(account)).ok();
+        self.conversation.session.apply(codepuppy_session::Command::AccountChanged(self.account.here())).ok();
         self.tell_of_returned();
         self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         // Nor does one show that what it waited for could not be read.

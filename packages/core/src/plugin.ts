@@ -54,10 +54,12 @@ const layer = Layer.effect(
     const holdUnsafe = () => {
       if (closed) return Effect.void
       activationStartedAt ??= Date.now()
-      activatesIn(location, activated) // codepuppy(#366): only from the first hold on does the latch speak of this folder
       const token = {}
       pending.add(token)
       ready.closeUnsafe()
+      // codepuppy(#366): only from the first hold on does the latch speak of this folder, and only once it is closed: this
+      // resumes who waits already, and they read the latch at once.
+      activatesIn(location, activated)
       return Effect.sync(() => {
         if (pending.delete(token) && pending.size === 0) ready.openUnsafe()
       })

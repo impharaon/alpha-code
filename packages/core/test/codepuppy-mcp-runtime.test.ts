@@ -1467,6 +1467,7 @@ describe("#366: a page's call is judged only once the plugins of its folder are 
       const log = file("page-calls")
       const tools = toolsFile([
         { name: "echo", inputSchema: { type: "object" }, _meta: { ui: { resourceUri: "ui://page/view" } } },
+        { name: "model", inputSchema: { type: "object" } },
       ])
       yield* (yield* Mcp.Service).add("page", local({ CODEPUPPY_MCP_CALL_LOG: log, CODEPUPPY_MCP_TOOLS_FILE: tools }))
       yield* connected("page")
@@ -1479,11 +1480,37 @@ describe("#366: a page's call is judged only once the plugins of its folder are 
         location: Location.Ref.make({ directory: AbsolutePath.make(ROOT) }),
         agent: Agent.ID.make(assistant),
       })
+      const mcp = yield* Mcp.Service
+      const permission = yield* Permission.Service
       return {
         call: (signal?: AbortSignal) => called({ serverKey: view!.serverKey, sessionID: session.id }, signal),
-        cards: (yield* Permission.Service).forSession(session.id),
+        /** The way of the page's call without its wait: judged by the same rules, then run by the same connector. */
+        withoutTheWait: permission
+          .assert({ sessionID: session.id, action: "page_model", resources: ["*"] })
+          .pipe(Effect.andThen(mcp.callTool({ server: "page", name: "model", sessionID: session.id }))),
+        cards: permission.forSession(session.id),
         ran: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : []),
       }
+    })
+  /** The activation is through and brings `arrives`: the user is asked about `call`, once, and allows it. */
+  const asksOnce = (
+    page: import("effect").Effect.Success<ReturnType<typeof opened>>,
+    call: Promise<string>,
+    release: import("effect").Effect.Effect<void>,
+    assistant: string,
+    arrives: ReturnType<typeof everything>[],
+  ) =>
+    Effect.gen(function* () {
+      const before = page.ran()
+      yield* rules(assistant, ...arrives)
+      yield* release
+      const card = yield* until(page.cards.pipe(Effect.map((cards) => cards[0])), "the card of the page's call")
+      expect(yield* page.cards).toHaveLength(1)
+      expect(page.ran()).toEqual(before)
+      yield* (yield* Permission.Service).reply({ requestID: card.id, reply: "once" })
+      expect(yield* Effect.promise(() => call)).toBe("ran")
+      expect(page.ran()).toEqual([...before, "echo"])
+      expect(yield* page.cards).toEqual([])
     })
   /** The page calls while the activation is held back; it then brings `arrives`, and the user allows the call. */
   const askedAfterwards = (assistant: string, arrives: ReturnType<typeof everything>[]) =>
@@ -1509,16 +1536,7 @@ describe("#366: a page's call is judged only once the plugins of its folder are 
       expect(yield* Effect.promise(() => given)).toBe("cancelled")
       expect(yield* page.cards).toEqual([])
       expect(page.ran()).toEqual([])
-
-      yield* rules(assistant, ...arrives)
-      yield* release
-      const card = yield* until(page.cards.pipe(Effect.map((cards) => cards[0])), "the card of the page's call")
-      expect(yield* page.cards).toHaveLength(1)
-      expect(page.ran()).toEqual([])
-      yield* (yield* Permission.Service).reply({ requestID: card.id, reply: "once" })
-      expect(yield* Effect.promise(() => call)).toBe("ran")
-      expect(page.ran()).toEqual(["echo"])
-      expect(yield* page.cards).toEqual([])
+      yield* asksOnce(page, call, release, assistant, arrives)
     })
 
   // Red without the wait: the chat's assistant is not there yet, and a missing one denies everything: "refused", no card.
@@ -1534,6 +1552,24 @@ describe("#366: a page's call is judged only once the plugins of its folder are 
       rules("build", everything("allow")).pipe(
         Effect.andThen(askedAfterwards("build", [everything("allow"), everything("ask")])),
       ),
+  )
+
+  // `plugin.ts` answers here, not the test, and the call waits before there is an answer. Red ("ran") if it answers before
+  // its latch is closed: that resumes the call at once, which finds the latch open and the assistant's own rule alone.
+  testEffect(folder).live("a call made before the activation begins is not let go by its beginning", () =>
+    Effect.gen(function* () {
+      const plugins = yield* Plugin.Service
+      yield* rules("build", everything("allow"))
+      const page = yield* opened("build")
+      const call = page.call()
+      const release = yield* plugins.hold()
+      // Begun after the hold and gone to its end the same way: a call that the hold let go is at its end before this one.
+      yield* page.withoutTheWait
+      expect(page.ran()).toEqual(["model"])
+      expect(yield* Effect.promise(() => Promise.race([call, Promise.resolve("waits")]))).toBe("waits")
+      expect(yield* page.cards).toEqual([])
+      yield* asksOnce(page, call, release, "build", [everything("allow"), everything("ask")])
+    }),
   )
 
   // `plugin.ts` answers here, not the test. Closing opens its latch as well: red ("ran") without the wait, and red the same

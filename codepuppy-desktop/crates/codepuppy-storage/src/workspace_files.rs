@@ -20,9 +20,9 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure, Unread};
 use codepuppy_workspace::{
     COMMIT_ASIDE_PREFIX, COMMIT_PART_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_WINBAK_PREFIX, Closes, CommitJournal,
     CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, CommitSource, ExchangeResult, ExpectedTarget,
-    FileCommitRequest, FileFailure, FileReplacePort, FileVersion, FolderFilesPort, HardLinkResult, KeptBeside,
-    MoveAsideResult, ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState,
-    TreeLimits, TreeRow, UnknownCommit, UnprovenWindow, commit_target, is_protected_path, recover_commit,
+    FileCommitRequest, FileFailure, FileReplacePort, FileVersion, FolderFilesPort, HardLinkResult, KeptAs, KeptBeside,
+    KeptVersion, MoveAsideResult, ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch,
+    TargetState, TreeLimits, TreeRow, UnknownCommit, UnprovenWindow, commit_target, is_protected_path, recover_commit,
     remove_target,
 };
 
@@ -294,7 +294,7 @@ impl WorkspaceFileStore {
             expected: expected.clone(),
             desired,
             was_mountpoint: is_mountpoint(Path::new(root.as_str()), files) == Some(true),
-            is_over: false,
+            over: None,
         };
         self.put_record(&mut book, recorded, record.clone())?;
         book.in_flight.insert(id.clone());
@@ -311,11 +311,14 @@ impl WorkspaceFileStore {
 
     /// What was recorded ended as `verdict` says. As long as a copy of it stays, so does what says where it belongs.
     fn end_record(&self, record: CommitRecord, verdict: RecoveryVerdict) {
-        if verdict != RecoveryVerdict::ConflictKept {
-            self.remove_record(&record.id);
-        } else if !record.is_over {
+        let as_what = match verdict {
+            RecoveryVerdict::ConflictKept => KeptAs::Conflict,
+            RecoveryVerdict::AppliedKept => KeptAs::StillOpen,
+            _ => return self.remove_record(&record.id),
+        };
+        if record.over.is_none() {
             // As long as that is not written, the next look says the same.
-            let _ = self.change_record(CommitRecord { is_over: true, ..record });
+            let _ = self.change_record(CommitRecord { over: Some(as_what), ..record });
         }
     }
 
@@ -502,18 +505,20 @@ impl WorkspaceFileStore {
     ) -> (CommitOutcome, Option<PathBuf>) {
         let copy =
             || [&paths.staged, &paths.aside].into_iter().find(|copy| fs::symlink_metadata(copy).is_ok()).cloned();
+        let kept = |is_in| if is_in { RecoveryVerdict::AppliedKept } else { RecoveryVerdict::ConflictKept };
         let place = match &outcome {
             CommitOutcome::Unknown(unknown) => {
                 if *unknown == UnknownCommit::DurabilityUnconfirmed && copy().is_some() {
                     // The file is as it was to be. What lies beside it is no reason to take that back later.
-                    self.end_record(record.clone(), RecoveryVerdict::ConflictKept);
+                    let is_in = record.desired.is_some() && hash_file_streaming(&paths.target).ok() == record.desired;
+                    self.end_record(record.clone(), kept(is_in));
                 }
                 Some(resolve_unknown_location(paths, &record.staged_name, *unknown))
             }
             CommitOutcome::Changed { unproven, .. } | CommitOutcome::Saved { unproven, .. }
                 if unproven.contains(&UnprovenWindow::DisplacedVersionKept) =>
             {
-                self.end_record(record.clone(), RecoveryVerdict::ConflictKept);
+                self.end_record(record.clone(), kept(matches!(outcome, CommitOutcome::Saved { .. })));
                 copy()
             }
             _ => {
@@ -1010,12 +1015,13 @@ impl FileReplacePort for WorkspaceFileStore {
 
     fn beside(&self, root: &CanonicalDirectory) -> KeptBeside {
         let mut beside = KeptBeside::new();
-        for record in self.recorded().records.into_iter().filter(|record| record.is_over && record.root == *root) {
+        for record in self.recorded().records.into_iter().filter(|record| record.root == *root) {
+            let Some(as_what) = record.over else { continue };
             for copy in [&record.staged_name, &record.aside_name] {
                 let copy = Path::new(&record.path).with_file_name(copy);
                 if fs::symlink_metadata(Path::new(root.as_str()).join(&copy)).is_ok() {
                     let copies = beside.entry(record.path.clone()).or_default();
-                    copies.push(copy.to_string_lossy().into_owned());
+                    copies.push(KeptVersion { place: copy.to_string_lossy().into_owned(), as_what });
                 }
             }
         }
@@ -1180,7 +1186,8 @@ mod tests {
             store.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
             let beside = store.beside(&folder);
             let [told] = beside["a.txt"].as_slice() else { panic!("{beside:?}") };
-            assert_eq!((beside.len(), fs::read_to_string(work.join(told)).unwrap()), (1, String::from("theirs-1")));
+            let text = fs::read_to_string(work.join(&told.place)).unwrap();
+            assert_eq!((beside.len(), text.as_str(), told.as_what), (1, "theirs-1", KeptAs::Conflict));
         }
     }
 
@@ -1233,7 +1240,7 @@ mod tests {
         assert_eq!(holds(&work), (String::from("theirs-2"), vec![String::from("theirs-1"); 2]));
         assert_eq!(store.beside(&folder)["a.txt"].len(), 2);
         // One the user took into the file, and one they removed: neither is told of any more.
-        let last = store.beside(&folder)["a.txt"][1].clone();
+        let last = store.beside(&folder)["a.txt"][1].place.clone();
         fs::remove_file(work.join(last)).unwrap();
         assert_eq!(store.beside(&folder)["a.txt"].len(), 1);
         store.replace(&folder, "a.txt", Some(b"theirs-2"), b"theirs-1").unwrap();
@@ -1554,7 +1561,7 @@ mod tests {
                 expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one"), None),
                 desired: Some(RevisionToken::of_bytes(b"mine")),
                 was_mountpoint: true,
-                is_over: false,
+                over: None,
             };
             let clean = store_in(&layout2, Arc::new(Counting::default()), |_, _| Ok(()));
             clean.persist_journal(vec![record], &Unread::default()).unwrap();
@@ -1610,7 +1617,7 @@ mod tests {
                 expected: ExpectedTarget::Absent,
                 desired: Some(RevisionToken::of_bytes(b"other")),
                 was_mountpoint: false,
-                is_over: false,
+                over: None,
             },
             CommitRecord {
                 id: String::from("2"),
@@ -1622,7 +1629,7 @@ mod tests {
                 expected: ExpectedTarget::Absent,
                 desired: Some(RevisionToken::of_bytes(b"other")),
                 was_mountpoint: false,
-                is_over: false,
+                over: None,
             },
             CommitRecord {
                 id: String::from("3"),
@@ -1634,7 +1641,7 @@ mod tests {
                 expected: ExpectedTarget::Absent,
                 desired: Some(RevisionToken::of_bytes(b"other")),
                 was_mountpoint: false,
-                is_over: false,
+                over: None,
             },
         ];
         store.persist_journal(forged_records, &Unread::default()).unwrap();
@@ -1712,7 +1719,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-on-exfat"), None),
             desired: Some(RevisionToken::of_bytes(b"mine")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
         let store = store_in(&layout, Arc::new(Counting::default()), |_, _| Ok(()));
         store.persist_journal(vec![ex_record], &Unread::default()).unwrap();
@@ -1788,7 +1795,7 @@ mod tests {
                     expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-at-mount"), None),
                     desired: Some(RevisionToken::of_bytes(b"mine-root")),
                     was_mountpoint: true,
-                    is_over: false,
+                    over: None,
                 }],
                 &Unread::default(),
             )
@@ -1825,7 +1832,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-renamed"), None),
             desired: Some(RevisionToken::of_bytes(b"mine2")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
         next_start.persist_journal(vec![ren_record], &Unread::default()).unwrap();
         fs::rename(&renamed_real, &away).unwrap();
@@ -1851,7 +1858,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"old"), None),
             desired: Some(RevisionToken::of_bytes(b"new")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
         next_start.persist_journal(vec![dead_record], &Unread::default()).unwrap();
         let other = scratch.0.join("other-project");
@@ -1893,7 +1900,7 @@ mod tests {
                     expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"orig"), None),
                     desired: Some(RevisionToken::of_bytes(b"mine")),
                     was_mountpoint: false,
-                    is_over: false,
+                    over: None,
                 }],
                 &Unread::default(),
             )
@@ -1966,7 +1973,7 @@ mod tests {
                     expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"recovered-orig"), None),
                     desired: Some(RevisionToken::of_bytes(b"old-mine")),
                     was_mountpoint: false,
-                    is_over: false,
+                    over: None,
                 }],
                 &Unread::default(),
             )
@@ -2274,15 +2281,17 @@ mod tests {
         (scratch, layout, work, folder, other)
     }
 
-    /// Every start and every look from now on finds `file` in `a.txt`, and beside it `one and more`, which it tells of.
-    fn stays_beside(layout: &ResolvedDataLayout, work: &Path, folder: &CanonicalDirectory, file: &str) {
+    /// Every start and every look from now on finds `file` in `a.txt`, and beside it `one and more`, which it tells of
+    /// with why it is there.
+    fn stays_beside(layout: &ResolvedDataLayout, work: &Path, folder: &CanonicalDirectory, file: &str, why: KeptAs) {
         for _ in 0..2 {
             let store = store_in(layout, Arc::new(Counting::default()), |_, _| Ok(()));
             store.recover_pending_for(folder, &NoPlatformFacts, &open_all);
             assert_eq!(holds(work), (file.to_owned(), vec![String::from("one and more")]));
             let beside = store.beside(folder);
             let [told] = beside["a.txt"].as_slice() else { panic!("{beside:?}") };
-            assert_eq!(fs::read_to_string(work.join(told)).unwrap(), "one and more");
+            assert_eq!(fs::read_to_string(work.join(&told.place)).unwrap(), "one and more");
+            assert_eq!(told.as_what, why);
         }
     }
 
@@ -2304,7 +2313,7 @@ mod tests {
             // Whatever is tidied away is gone by now.
             store.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
             io::Write::write_all(&mut other, b" and more").unwrap();
-            stays_beside(&layout, &work, &folder, "theirs");
+            stays_beside(&layout, &work, &folder, "theirs", KeptAs::Conflict);
         }
     }
 
@@ -2358,7 +2367,7 @@ mod tests {
                 assert_eq!((holds(&work), store.has_records()), ((String::from("mine"), Vec::new()), false));
                 continue;
             }
-            stays_beside(&layout, &work, &folder, "mine");
+            stays_beside(&layout, &work, &folder, "mine", KeptAs::StillOpen);
 
             // The user takes it over. It goes when nobody can write into it any more, and not before.
             store.replace(&folder, "a.txt", Some(b"mine"), b"one and more").unwrap();

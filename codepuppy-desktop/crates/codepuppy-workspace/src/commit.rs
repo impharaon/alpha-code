@@ -249,9 +249,18 @@ pub struct CommitRecord {
     /// unmounted mountpoint stub is recognized as unreachable rather than an empty folder.
     #[serde(default, skip_serializing_if = "is_false")]
     pub was_mountpoint: bool,
-    /// The commit is over ([`RecoveryVerdict::ConflictKept`]): the record says only what the copy beside the file is.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_over: bool,
+    /// The commit is over, and the record says only what the copy beside the file is and why it stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<KeptAs>,
+}
+
+/// Why a version stays beside its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeptAs {
+    /// Somebody else was first or came in between: what was to be written is not in the file.
+    Conflict,
+    /// What was written is in the file. A program could still write into the one it took the place of.
+    StillOpen,
 }
 
 impl CommitRecord {
@@ -349,6 +358,9 @@ pub enum RecoveryVerdict {
     /// The file stays as it was found. What came out of its place and may hold what somebody else writes stays beside
     /// it, and so does the record. Neither is waited for.
     ConflictKept,
+    /// The new version is in the file. The one before it stays beside it, as a program can still write into that or did,
+    /// and so does the record.
+    AppliedKept,
     LeftUncertain,
 }
 
@@ -796,27 +808,39 @@ fn leave_foreign(
 /// Ends `record` as `verdict` says without touching its target. What this program did not write stays beside it.
 fn end_with(ops: &dyn CommitOps, record: &CommitRecord, verdict: RecoveryVerdict) -> RecoveryVerdict {
     let kept = leave_foreign(ops, record.desired.as_ref(), None, &[CommitSlot::Staged, CommitSlot::Aside]);
-    if kept.is_some() { RecoveryVerdict::ConflictKept } else { verdict }
+    match verdict {
+        _ if kept.is_none() => verdict,
+        RecoveryVerdict::AppliedCleaned => RecoveryVerdict::AppliedKept,
+        _ => RecoveryVerdict::ConflictKept,
+    }
 }
 
-/// Looks again at what a change that is over left beside the file. It goes once the file holds the same, as when the
-/// user took it over, and nobody can write into it any more.
-fn look_again(ops: &dyn CommitOps) -> RecoveryVerdict {
-    let mut verdict = RecoveryVerdict::ConflictRecovered;
+/// Looks again at what a change that is over left beside the file, which is there `as_what`. It goes once nobody can
+/// write into it any more and nothing is lost with it: the file holds the same, as when the user took it over, or it is
+/// still what the user saw before they saved.
+fn look_again(ops: &dyn CommitOps, expected: &ExpectedTarget, as_what: KeptAs) -> RecoveryVerdict {
+    let (gone, kept) = match as_what {
+        KeptAs::Conflict => (RecoveryVerdict::ConflictRecovered, RecoveryVerdict::ConflictKept),
+        KeptAs::StillOpen => (RecoveryVerdict::AppliedCleaned, RecoveryVerdict::AppliedKept),
+    };
+    let mut verdict = gone;
     for slot in [CommitSlot::Staged, CommitSlot::Aside] {
-        let is_in_the_file = || {
+        let is_missed = || {
             let [file, copy] = [CommitSlot::Target, slot].map(|slot| ops.inspect(slot, true).ok());
-            let digest = copy.as_ref().and_then(TargetState::digest);
-            digest.is_some() && digest == file.as_ref().and_then(TargetState::digest)
+            let Some(copy) = copy else { return true };
+            let is_in_the_file =
+                copy.digest().is_some() && copy.digest() == file.as_ref().and_then(TargetState::digest);
+            let is_as_seen = as_what == KeptAs::StillOpen && !compare_target(expected, &copy).is_conflict();
+            !is_in_the_file && !is_as_seen
         };
         if matches!(ops.inspect(slot, false), Ok(TargetState::Absent)) {
             continue;
         }
         // Read once more after nobody has it open: only then it stays as it is.
-        if is_in_the_file() && !ops.is_open_to_write(slot) && is_in_the_file() {
-            ops.remove(slot);
+        if is_missed() || ops.is_open_to_write(slot) || is_missed() {
+            verdict = kept;
         } else {
-            verdict = RecoveryVerdict::ConflictKept;
+            ops.remove(slot);
         }
     }
     verdict
@@ -827,8 +851,8 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
     if !record.is_well_formed() {
         return None;
     }
-    if record.is_over {
-        return Some(look_again(ops));
+    if let Some(as_what) = record.over {
+        return Some(look_again(ops, &record.expected, as_what));
     }
     // Nothing is to be written: the copy was not whole yet, or the file was to go. Then it may be aside, and goes back.
     if record.desired.is_none() && matches!(ops.inspect(CommitSlot::Aside, false), Ok(TargetState::Absent)) {
@@ -915,7 +939,7 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
             let kept = let_go(ops, CommitSlot::Staged, is_open);
             return Some(match ops.sync_directory() {
                 Err(_) => RecoveryVerdict::LeftUncertain,
-                Ok(()) if kept.is_some() => RecoveryVerdict::ConflictKept,
+                Ok(()) if kept.is_some() => RecoveryVerdict::AppliedKept,
                 Ok(()) => RecoveryVerdict::AppliedCleaned,
             });
         }
@@ -1236,9 +1260,16 @@ mod tests {
                     if is_plain { [TargetState::Absent, reg(1, "one")] } else { [reg(1, "one"), TargetState::Absent] };
                 let ops = MemOps::new(reg(10, "mine"), staged, aside);
                 ops.is_open.set(is_open);
-                let verdict = if is_open { RecoveryVerdict::ConflictKept } else { RecoveryVerdict::AppliedCleaned };
+                let verdict = if is_open { RecoveryVerdict::AppliedKept } else { RecoveryVerdict::AppliedCleaned };
                 assert_eq!(recover_commit(&ops, &of_a_save()), Some(verdict), "{is_plain} {is_open}");
                 assert_eq!(says(&ops), left.map(there), "{is_plain} {is_open}");
+
+                // It goes by itself when that program lets go of it and wrote nothing.
+                let over = CommitRecord { over: Some(KeptAs::StillOpen), ..of_a_save() };
+                assert_eq!(recover_commit(&ops, &over), Some(verdict), "{is_plain} {is_open}");
+                ops.is_open.set(false);
+                assert_eq!(recover_commit(&ops, &over), Some(RecoveryVerdict::AppliedCleaned));
+                assert_eq!(says(&ops), ["mine", "", ""].map(there), "{is_plain} {is_open}");
             }
         }
     }
@@ -1255,7 +1286,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(rev("one"), None),
             desired: Some(rev("mine")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         }
     }
 
@@ -1313,7 +1344,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(rev("one"), None),
             desired: Some(rev("mine")),
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
         let journal = CommitJournal::new(vec![rec.clone()]);
         assert_eq!(CommitJournal::decode(&journal.encode()), Some(journal));
@@ -1371,7 +1402,7 @@ mod tests {
             expected: ExpectedTarget::present_digest(rev("one"), None),
             desired: None,
             was_mountpoint: false,
-            is_over: false,
+            over: None,
         };
         let state = |number, text: &str| if text.is_empty() { TargetState::Absent } else { reg(number, text) };
         // The file and what was moved aside; then the verdict and what is left.
@@ -1400,7 +1431,7 @@ mod tests {
     /// stays until the file holds it and nobody can write into it any more.
     #[test]
     fn a_copy_that_came_from_the_place_of_the_file_goes_only_when_nothing_can_be_lost_with_it() {
-        use RecoveryVerdict::{AppliedCleaned, ConflictKept, ConflictRecovered, NotAppliedCleaned};
+        use RecoveryVerdict::{AppliedCleaned, AppliedKept, ConflictKept, ConflictRecovered, NotAppliedCleaned};
         let record = of_a_save();
         // The file, the copy that was staged and the one that was moved aside; then the verdict and what is left.
         let cases = [
@@ -1408,7 +1439,7 @@ mod tests {
             (["one", "theirs", ""], ConflictKept, ["one", "theirs", ""]),
             (["", "theirs", ""], ConflictKept, ["", "theirs", ""]),
             (["mine2", "mine", "theirs"], ConflictKept, ["mine2", "", "theirs"]),
-            (["mine", "", "theirs"], ConflictKept, ["mine", "", "theirs"]),
+            (["mine", "", "theirs"], AppliedKept, ["mine", "", "theirs"]),
             (["mine", "theirs", ""], ConflictRecovered, ["theirs", "", ""]),
             (["", "mine", "theirs"], ConflictRecovered, ["theirs", "", ""]),
             (["theirs", "theirs", ""], ConflictKept, ["theirs", "theirs", ""]),
@@ -1425,17 +1456,23 @@ mod tests {
             let after = after.map(|text| (!text.is_empty()).then(|| rev(text)));
             assert_eq!(recover_commit(&ops, &record), Some(verdict), "{before:?}");
             assert_eq!([says(&ops.target), says(&ops.staged), says(&ops.aside)], after, "{before:?}");
-            if verdict == ConflictKept {
-                let over = CommitRecord { is_over: true, ..record.clone() };
+            let as_what = match verdict {
+                ConflictKept => Some(KeptAs::Conflict),
+                AppliedKept => Some(KeptAs::StillOpen),
+                _ => None,
+            };
+            if as_what.is_some() {
+                let over = CommitRecord { over: as_what, ..record.clone() };
                 let copy = after[1].clone().or(after[2].clone());
                 *ops.target.borrow_mut() = reg(4, "something else");
-                assert_eq!(recover_commit(&ops, &over), Some(ConflictKept), "{before:?}");
+                assert_eq!(recover_commit(&ops, &over), Some(verdict), "{before:?}");
                 *ops.target.borrow_mut() = TargetState::regular(id(4), 1, copy.clone().unwrap());
                 ops.is_open.set(true);
-                assert_eq!(recover_commit(&ops, &over), Some(ConflictKept), "{before:?}: taken over, and still open");
+                assert_eq!(recover_commit(&ops, &over), Some(verdict), "{before:?}: taken over, and still open");
                 assert_eq!(says(&ops.staged).or(says(&ops.aside)), copy);
                 ops.is_open.set(false);
-                assert_eq!(recover_commit(&ops, &over), Some(ConflictRecovered), "{before:?}: taken over");
+                let gone = if verdict == AppliedKept { AppliedCleaned } else { ConflictRecovered };
+                assert_eq!(recover_commit(&ops, &over), Some(gone), "{before:?}: taken over");
                 assert_eq!((says(&ops.staged), says(&ops.aside)), (None, None));
             }
         }

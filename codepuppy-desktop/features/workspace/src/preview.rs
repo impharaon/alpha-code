@@ -133,14 +133,20 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     said.chain(shown).collect()
 }
 
-/// The conflict of a save that was taken back or cut off, with where the versions lie that are not in the file.
-fn other_versions(props: &ViewProps) -> Option<Node> {
+/// Where the versions lie that are not in the file: those of a save that was taken back or cut off under the words of
+/// the conflict, and each that a save did take the place of in words of its own.
+fn other_versions(props: &ViewProps) -> impl Iterator<Item = Node> {
     let places = props.beside.iter().map(|place| {
         Text::new(format!("workspace/file-beside:{place}"), place.clone()).size(TextSize::Small).muted().into()
     });
     let places: Vec<Node> = places.collect();
     let notice = InlineNotice::new(BESIDE_KEY, Tone::Warning, Message::WorkspaceFileChangedOutside);
-    (!places.is_empty()).then(|| notice.children(places).into())
+    let conflict = (!places.is_empty()).then(|| notice.children(places).into());
+    let still_open = props.still_open.iter().enumerate().map(|(at, words)| {
+        InlineNotice::new(format!("workspace/file-still-open:{at}"), Tone::Info, ChoiceLabel::Text(words.clone()))
+            .into()
+    });
+    conflict.into_iter().chain(still_open)
 }
 
 const BESIDE_KEY: &str = "workspace/file-beside";

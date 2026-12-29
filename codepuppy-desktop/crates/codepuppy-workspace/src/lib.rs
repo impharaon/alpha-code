@@ -48,7 +48,7 @@ pub use chat_reads::{ChatEngine, ChatFound, ChatMark, ChatReads, ReadStep};
 pub use commit::{
     COMMIT_ASIDE_PREFIX, COMMIT_PART_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX,
     CommitJournal, CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget,
-    FileVersion, HardLinkResult, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
+    FileVersion, HardLinkResult, KeptAs, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
     PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target,
     compare_target, is_own_aside_name, is_own_stage_name, recover_commit, remove_target,
 };
@@ -59,7 +59,7 @@ pub use deeplink::{
 pub use files::{
     ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
     FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, KeptBeside, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
+    GitLineKind, KeptBeside, KeptVersion, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
     git_submodule_revision, is_protected_path, uncomparable_git_revision, ways_to,
 };
 pub use identity::{

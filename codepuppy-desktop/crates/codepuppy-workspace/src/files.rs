@@ -14,8 +14,8 @@ use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::commit::{
-    CommitKind, CommitOutcome, ExpectedTarget, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch, TargetState,
-    UnknownCommit, UnprovenWindow, compare_target,
+    CommitKind, CommitOutcome, ExpectedTarget, KeptAs, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch,
+    TargetState, UnknownCommit, UnprovenWindow, compare_target,
 };
 use crate::{DomainError, DraftKey, FileDraft, ReviewFile, SavedRun, TurnPatches, TurnReview};
 
@@ -264,9 +264,17 @@ pub struct FileCommitRequest<'a> {
 }
 
 /// What came out of the place of a file while it was saved and may hold what another program wrote, by the path of the
-/// file. Each lies beside it under its own path until it is gone, or the file holds the same and nobody can write into
-/// it any more.
-pub type KeptBeside = BTreeMap<String, Vec<String>>;
+/// file. Each lies beside it under its own path until it is gone, which the next look sees to once nobody can write into
+/// it any more and nothing is lost with it.
+pub type KeptBeside = BTreeMap<String, Vec<KeptVersion>>;
+
+/// One version that lies beside its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptVersion {
+    /// Its path below the folder.
+    pub place: String,
+    pub as_what: KeptAs,
+}
 
 /// Puts a file of an open folder in place as one step. One that is there already keeps its permissions,
 /// and one nobody may write is refused, as is one that changed.

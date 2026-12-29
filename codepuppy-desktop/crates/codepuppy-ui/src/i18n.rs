@@ -1316,6 +1316,10 @@ messages! {
         zh: "文件已在别处改动，没有覆盖，请比较两个版本",
         en: "This file was changed elsewhere, so it wasn’t overwritten. Compare the two versions."
     }
+    WorkspaceFileStillOpen = "workspace.file.still-open" {
+        zh: "已保存。另一个程序还开着原来的文件，它的内容留在：{}",
+        en: "Saved. Another program still has the previous file open. Its content is kept at: {}"
+    }
     WorkspaceFileGone = "workspace.file.gone" { zh: "文件已被删除或移走", en: "This file was deleted or moved." }
     WorkspaceFileNoPermission = "workspace.file.no-permission" {
         zh: "没有权限读写这个文件，改好权限后再试",

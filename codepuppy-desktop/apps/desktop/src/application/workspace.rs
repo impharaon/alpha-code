@@ -74,7 +74,7 @@ pub struct WorkspaceFacts {
     pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
     /// Lines omitted at the end of a cut diff for each changed path.
     pub hunks_omitted: std::collections::BTreeMap<String, usize>,
-    /// What another program wrote and lies beside the file it belongs to.
+    /// What lies beside the file it belongs to since that was saved, and why.
     pub beside: KeptBeside,
 }
 
@@ -1324,7 +1324,8 @@ impl HostCore {
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
         let terminals = chat.map(|chat| self.workspace.terminals_of(window, &chat.workspace)).unwrap_or_default();
         let pane = self.workspace.previews.service.pane(window);
-        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals) };
+        let (terminals, locale) = (self.workspace.terminal_tabs(terminals), state.summary.locale);
+        let sources = WorkspaceSources { facts, terminals, locale };
         let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
         if let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &mut props.preview.state
             && let Some((_, page)) = part.page.as_ref().filter(|(read, _)| Arc::ptr_eq(read, text))
@@ -2430,7 +2431,8 @@ mod tests {
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Ime, Mods, Runtime};
     use codepuppy_workspace::{
-        FOLDER_ENTRIES, FileFailure, FileReplacePort, FolderFilesPort, GitError, TREE_ROWS, TreeRow, TreeRowKind,
+        FOLDER_ENTRIES, FileFailure, FileReplacePort, FolderFilesPort, GitError, KeptAs, KeptVersion, TREE_ROWS,
+        TreeRow, TreeRowKind,
     };
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
@@ -4056,13 +4058,15 @@ mod tests {
     }
 
     /// What another program wrote while a save was cut off or taken back lies beside the file. Its page says where from
-    /// the first look on, and that of another file does not.
+    /// the first look on, and that of another file does not. After a save that went in while a program had the file open
+    /// it says that it was saved, and where what that writes from then on is.
     #[test]
     fn the_page_of_a_file_says_where_a_version_of_somebody_else_lies() {
         let folder = Folder::new("beside", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
         let faulty = Faulty::new();
         let lie = |places: &[&str]| {
-            let places = places.iter().map(|place| (*place).to_owned()).collect();
+            let version = |place: &&str| KeptVersion { place: (*place).to_owned(), as_what: KeptAs::Conflict };
+            let places = places.iter().map(version).collect();
             *faulty.beside.lock().unwrap() = KeptBeside::from([(String::from("a.txt"), places)]);
         };
         lie(&[".codepuppy-stage-1"]);
@@ -4083,6 +4087,25 @@ mod tests {
         assert_eq!(shown.beside, [".codepuppy-stage-1", ".codepuppy-stage-2"]);
         assert_eq!(shown.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileChangedOutside);
         assert_eq!(said(&page.host, page.window), [""; 0], "it is said once, with the places");
+
+        // The disk of this computer, whose system knows which program has a file open.
+        let folder = Folder::new("still-open", &[("a.txt", "one\n")]);
+        let waits = "exec 3>>a.txt && echo open && read -r more && echo \"$more\" >&3 && echo written";
+        let mut program = ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &folder.0).arg("-c").arg(waits)).unwrap();
+        let (mut asks, says) = (program.take_stdin().unwrap(), program.take_stdout().unwrap());
+        let mut says = std::io::BufRead::lines(std::io::BufReader::new(says));
+        assert_eq!(says.next().unwrap().unwrap(), "open");
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        std::io::Write::write_all(&mut asks, b"more\n").unwrap();
+        assert_eq!(says.next().unwrap().unwrap(), "written");
+        let shown = props(&page.host, page.window);
+        let [words] = shown.still_open.as_slice() else { panic!("{:?}", shown.still_open) };
+        let sentence = codepuppy_ui::I18nCatalog::new(Locale::default()).text(Message::WorkspaceFileStillOpen);
+        let place = words.strip_prefix(sentence.strip_suffix("{}").unwrap()).unwrap();
+        assert_eq!((folder.read(place).as_str(), shown.beside.len()), ("one\nmore\n", 0));
     }
 
     /// Whoever saves over somebody else's version has seen all that goes with it, however far below what they typed.

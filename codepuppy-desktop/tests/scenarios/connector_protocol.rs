@@ -228,6 +228,28 @@ fn a_task_the_user_ends_while_no_engine_runs_is_ended() {
     run.quits();
 }
 
+/// The same in the moment the engine is lost, before anybody noticed that.
+#[test]
+fn a_task_the_user_ends_as_its_engine_is_lost_is_ended() {
+    let machine = machine("connector-task-end-lost");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    press(&mut run.chat, END_TASK);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
+        !stand_in.heard("tasks/cancel").is_empty()
+    });
+    task_is(&stand_in, "cancelled", "12 of 42 pages");
+    it_is_over(&mut run, &["Cancelled"]);
+    assert_eq!((stand_in.heard("tasks/cancel").len(), stand_in.calls("count").len()), (1, 1));
+    run.quits();
+}
+
 /// The engine is lost, and the application is started again: the task goes on each time, asked for by its name and never
 /// started again, and its result stands with its call once it is over.
 #[test]

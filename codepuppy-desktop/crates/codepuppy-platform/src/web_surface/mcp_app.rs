@@ -3,19 +3,16 @@
 use std::io;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, McpAppViewId};
+use codepuppy_contracts::entities::McpAppViewId;
 
 use super::{McpAppBinding, SESSION_DIGITS, WebOrigin, validate_mcp_app_origins};
 use crate::crypto::{OsSecretSource, mint_token};
-use crate::proxy::{
-    EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressProxyHost, EgressRequestContext,
-    EgressServerLimits, EgressTarget, LoopbackEgressServer, ProxyFence,
-};
+use crate::proxy::{EgressDialer, EgressTarget, NarrowProxy};
 
 /// The proxy one MCP App view leaves through. It serves that view's credential and the origins the
 /// application declared, and it ends with the last who holds it.
 #[derive(Debug)]
-pub struct McpAppProxy(LoopbackEgressServer);
+pub struct McpAppProxy(NarrowProxy);
 
 /// One port has one server.
 impl PartialEq for McpAppProxy {
@@ -25,19 +22,6 @@ impl PartialEq for McpAppProxy {
 }
 
 impl Eq for McpAppProxy {}
-
-/// The destinations an application declared. Even those are dialled only at public addresses.
-struct Declared(Vec<EgressTarget>);
-
-impl EgressDecisionPort for Declared {
-    fn decide(&self, _: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
-        if self.0.contains(target) {
-            EgressDecision::AllowPublic
-        } else {
-            EgressDecision::Deny { reason: EgressDenyReason::Undeclared }
-        }
-    }
-}
 
 impl McpAppBinding {
     /// Everything `view` needs to show the application `document`: an origin nobody had before, and a
@@ -53,24 +37,19 @@ impl McpAppBinding {
         let declared: Vec<String> = connect_origins.iter().chain(&resource_origins).cloned().collect();
         let origins = validate_mcp_app_origins(&declared).0;
         let targets = origins.iter().filter_map(|origin| WebOrigin::of_url(origin));
-        let targets = targets.map(|origin| EgressTarget { host: origin.host, port: origin.port }).collect();
-        // The proxy lives and dies with the view, so what it was minted under never changes.
-        let fence = ProxyFence { account_epoch: AccountEpoch::new(0), engine_generation: EngineGeneration::new(0) };
-        let host = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
-        let minted = host.mint_engine_lease(fence).map_err(io::Error::other)?;
+        let targets = targets.map(|origin| EgressTarget { host: origin.host, port: origin.port });
         let origin_id = mint_token(&OsSecretSource)?;
         let origin_id = origin_id.expose_secret().get(..SESSION_DIGITS).unwrap_or_default().to_owned();
-        let server =
-            LoopbackEgressServer::start(host, Arc::new(Declared(targets)), dialer, EgressServerLimits::default())?;
+        let proxy = NarrowProxy::to(targets.collect(), dialer)?;
         Ok(Self {
             view,
             origin_id,
-            proxy_port: server.port(),
-            proxy_token: minted.token,
+            proxy_port: proxy.port(),
+            proxy_token: proxy.credential().clone(),
             connect_origins,
             resource_origins,
             document,
-            proxy: Some(Arc::new(McpAppProxy(server))),
+            proxy: Some(Arc::new(McpAppProxy(proxy))),
         })
     }
 }
@@ -82,6 +61,8 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex;
     use std::time::Duration;
+
+    use codepuppy_contracts::entities::AccountEpoch;
 
     use super::super::{SurfaceSpec, WebSurfaceHandle, policy_for};
     use super::*;

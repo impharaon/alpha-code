@@ -758,12 +758,12 @@ fn login(value: &Value) -> Shape<'_> {
                 && client.get("scopes").is_none_or(|_| strings(client.get("scopes")))
                 && optional_string(client.get("resource"))
                 && optional_string(client.get("authorizationServerUrl"))
-                && client.get("redirectUri").is_none_or(|uri| uri.as_str().is_some_and(callback_address)))
+                && client.get("redirectUri").is_none_or(|uri| uri.as_str().is_some_and(is_web_address)))
         })?)
 }
 
 /// An `http` or `https` address without a user name or password, as `new URL` reads it.
-fn callback_address(value: &str) -> bool {
+pub(crate) fn is_web_address(value: &str) -> bool {
     if value.chars().any(char::is_control) {
         return false;
     }
@@ -850,9 +850,8 @@ fn container_entry<'a>(entry: &'a Object, container: &'a Value, command: &[Value
     if !keys(container, &["image"])? {
         return Ok(false);
     }
-    let Some(image) = string(container.get("image")).filter(|image| pinned_image(image).is_some()) else {
-        return Ok(false);
-    };
+    let is_pinned = |image: &&str| image_name(image).is_some_and(|image| image.digest.is_some());
+    let Some(image) = string(container.get("image")).filter(is_pinned) else { return Ok(false) };
     let host_only =
         ["loopbackPorts", "appEndpoints", "setup", "cwd", "floatingVersion", "forwardEnvironment", "officialRecipe"];
     Ok(is_literal(command.first(), "docker")
@@ -865,30 +864,47 @@ fn container_entry<'a>(entry: &'a Object, container: &'a Value, command: &[Value
         && host_only.iter().all(|field| !entry.contains_key(*field)))
 }
 
-/// The registry, the name and the digest of an OCI image reference with a `sha256` digest (the distribution
-/// reference grammar).
-pub(crate) fn pinned_image(reference: &str) -> Option<(&str, &str, &str)> {
+/// What an OCI image reference names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageName<'a> {
+    pub(crate) registry: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) tag: Option<&'a str>,
+    /// `sha256:…`.
+    pub(crate) digest: Option<&'a str>,
+}
+
+/// `parseImageReference`: the distribution reference grammar, with no other digest than a `sha256`.
+pub(crate) fn image_name(reference: &str) -> Option<ImageName<'_>> {
     if units(reference) > 512 {
         return None;
     }
-    let (name, pinned) = reference.split_once('@')?;
-    if !digest(Some(&Value::String(pinned.to_owned()))) {
+    let (name, pinned) = reference.split_once('@').map_or((reference, None), |(name, pinned)| (name, Some(pinned)));
+    if pinned.is_some_and(|pinned| !digest(Some(&Value::String(pinned.to_owned())))) {
         return None;
     }
     let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let name = match name.rsplit_once(':') {
-        Some((before, tag))
-            if !before.is_empty()
-                && token(tag, 128, word, |byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')) =>
-        {
-            before
-        }
-        _ => name,
-    };
+    let is_tag =
+        |tag: &str| token(tag, 128, word, |byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    let tagged = name.rsplit_once(':').filter(|(before, tag)| !before.is_empty() && is_tag(tag));
+    let (name, tag) = tagged.map_or((name, None), |(before, tag)| (before, Some(tag)));
     let registry = name.split_once('/').filter(|(first, _)| first.contains(['.', ':']) || *first == "localhost");
-    let (registry, path) = registry.map_or(("docker.io", name), |(registry, path)| (registry, path));
+    let (registry, path) = registry.unwrap_or(("docker.io", name));
     let is_one = registry.len() + path.len() <= 255 && path.split('/').all(image_component) && image_registry(registry);
-    is_one.then_some((registry, path, pinned))
+    is_one.then_some(ImageName { registry, path, tag, digest: pinned })
+}
+
+impl ImageName<'_> {
+    /// Its path in the registry. An image without an owner is one of Docker's own.
+    pub(crate) fn repository(&self) -> String {
+        let own = if self.registry == "docker.io" && !self.path.contains('/') { "library/" } else { "" };
+        format!("{own}{}", self.path)
+    }
+
+    /// The same with the registry: every version of the image goes by it.
+    pub(crate) fn whichever_version(&self) -> String {
+        format!("{}/{}", self.registry, self.repository())
+    }
 }
 
 /// `[a-z0-9]+` runs joined by `.`, `_`, `__` or dashes.

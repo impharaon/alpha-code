@@ -9,18 +9,21 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::admission::LedgerEntryKind;
-use codepuppy_extensions::assistant::{Asked, Found, InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
+use codepuppy_extensions::assistant::{Author, InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
 use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, Told};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::container::DockerState;
 use codepuppy_extensions::governance::InstallSubject;
 use codepuppy_extensions::provenance::{NotRunning, NotRunningReason, Provenance, SourceKind};
 use codepuppy_extensions::settings::SettingKind;
+use codepuppy_extensions::sources::search::{self, Stage};
+use codepuppy_extensions::sources::searched;
 use codepuppy_extensions::standing::{ConnectorWait, Held, Standing, Works};
 use codepuppy_extensions::wants::{Want, Wanted};
 use codepuppy_storage::{RuntimeEntry, RuntimePackage};
 use serde::{Deserialize, Serialize};
 
-use super::{HubStatusItem, InstallSubjectFailure, JsonDocument, StatusObservation};
+use super::{HostReply, HubStatusItem, InstallSubjectFailure, JsonDocument, StatusObservation};
 
 const fn kind_word(kind: PackageKind) -> &'static str {
     match kind {
@@ -70,11 +73,25 @@ impl From<Origin> for PackagePlace {
     }
 }
 
+impl PackagePlace {
+    /// Where what came by `kind` is looked for. What somebody brought by themselves is nowhere else.
+    const fn of(kind: SourceKind) -> Self {
+        match kind {
+            SourceKind::ClaudeMarket => Self::ClaudeMarketplace,
+            SourceKind::CodexMarket => Self::CodexMarketplace,
+            SourceKind::Npm => Self::OpencodeNpm,
+            SourceKind::Registry => Self::McpRegistry,
+            SourceKind::Catalog | SourceKind::Own | SourceKind::Folder | SourceKind::Git => Self::Catalog,
+        }
+    }
+}
+
 /// Why one of them says nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PlaceFault {
     Network,
+    Http,
     Format,
 }
 
@@ -84,6 +101,38 @@ pub enum PlaceFault {
 pub enum PlaceAsked {
     Ok { source: PackagePlace, matched: usize, skipped: usize },
     Failed { source: PackagePlace, reason: PlaceFault, detail: String },
+}
+
+impl PlaceAsked {
+    /// What came of asking the catalog, where so many fit; `None` where there is none to look in.
+    fn catalog(matched: Option<usize>) -> Self {
+        let source = PackagePlace::Catalog;
+        matched.map_or_else(
+            || {
+                let detail = String::from("Customization catalog is unavailable");
+                Self::Failed { source, reason: PlaceFault::Format, detail }
+            },
+            |matched| Self::Ok { source, matched, skipped: 0 },
+        )
+    }
+
+    /// What came of asking another place. One that did not say all it has did not answer, whatever it said so far.
+    fn of(told: &search::Told<'_>) -> Self {
+        let source = PackagePlace::of(told.from.kind());
+        let late = || (PlaceFault::Network, String::from("the source did not finish in time"));
+        let failed = told.failed.map(|failed| {
+            let reason = match failed.stage() {
+                Stage::Connection => PlaceFault::Network,
+                Stage::Status => PlaceFault::Http,
+                Stage::Content => PlaceFault::Format,
+            };
+            (reason, failed.why.to_string())
+        });
+        match failed.or_else(|| told.is_asking.then(late)) {
+            Some((reason, detail)) => Self::Failed { source, reason, detail },
+            None => Self::Ok { source, matched: told.found, skipped: told.skipped },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -104,9 +153,51 @@ struct ImageRef {
     image: String,
 }
 
+/// Whose it is, as far as its place vouches for that.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum Account {
+    Github { account: String },
+    Domain { domain: String },
+}
+
+impl Account {
+    /// A name that anybody may have given themselves says nothing.
+    fn of(author: Author) -> Option<Self> {
+        match author {
+            Author::GitHub(account) => Some(Self::Github { account }),
+            Author::Domain(domain) => Some(Self::Domain { domain }),
+            Author::Named(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Upstream {
-    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    npm: Option<String>,
+}
+
+impl Upstream {
+    /// Of the `version` that came of `source`.
+    fn of(version: Option<String>, source: Option<&serde_json::Value>) -> Self {
+        let said = |field: &str| {
+            let said = source?.get(field)?.as_str()?;
+            (!said.is_empty()).then(|| said.to_owned())
+        };
+        let is_of_npm = said("kind").as_deref() == Some("npm");
+        let (repository, path, server_name) = (said("repository"), said("pluginPath"), said("serverName"));
+        Self { repository, path, server_name, version, npm: said("locator").filter(|_| is_of_npm) }
+    }
 }
 
 /// A package a search found (`CandidateV1`).
@@ -120,7 +211,11 @@ pub struct Candidate {
     description: String,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    same_as: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     installed: Option<InstalledAs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publisher: Option<Account>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runs: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,25 +231,28 @@ pub struct Candidate {
     upstream: Upstream,
 }
 
-impl Candidate {
-    /// `found` at `place`; `installed` says whether it is on, where it is installed.
-    pub fn of(place: Place, found: Found, installed: Option<bool>) -> Self {
-        let id = found.id.as_str().to_owned();
+impl From<searched::Candidate> for Candidate {
+    fn from(candidate: searched::Candidate) -> Self {
+        let searched::Candidate { found, installed, same_as } = candidate;
+        let as_installed =
+            |(id, enabled): (PackageId, bool)| InstalledAs { package_id: id.as_str().to_owned(), enabled };
         Self {
-            installed: installed.map(|enabled| InstalledAs { package_id: id.clone(), enabled }),
-            id,
-            source: place.into(),
+            upstream: Upstream::of(found.version, found.source.as_ref()),
+            id: found.id,
+            source: PackagePlace::of(found.from),
             name: found.name,
             display_name: found.shown.name,
             description: found.shown.description,
             kind: kind_word(found.kind),
+            same_as,
+            installed: installed.map(as_installed),
+            publisher: found.publisher.and_then(Account::of),
             runs: found.is_hosted.map(|is_hosted| if is_hosted { "cloud" } else { "local" }),
-            needs_login: found.is_hosted.map(|_| found.needs_login),
+            needs_login: found.is_hosted.map(|_| found.needs_sign_in || found.needs_key),
             setup: found.setup.map(JsonDocument),
             loopback_ports: found.ports,
             app_endpoints: found.app.map(|bundle_id| AppPlace { bundle_id }),
             container: found.image.map(|image| ImageRef { image }),
-            upstream: Upstream { version: found.version },
         }
     }
 }
@@ -167,34 +265,41 @@ pub struct SearchResult {
     pub query: String,
     pub sources: Vec<PlaceAsked>,
     pub candidates: Vec<Candidate>,
+    /// How it is with Docker, where one of them runs in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    docker: Option<&'static str>,
 }
 
 impl SearchResult {
-    /// What came of `asked`, the places the search `search_id` for `query` went to. `is_on` says of a package whether it
-    /// is on, where it is installed. A place that is not asked is not told of: it did not fail.
-    pub fn of(
+    /// What the search `search_id` for `query` came to: so many `in_catalog`, `None` where there is none to look in, and
+    /// what the other places `told`. A place that did not answer is said as well, so that what is only there is not
+    /// taken for missing.
+    pub fn of<'a>(
         search_id: String,
         query: String,
-        asked: impl IntoIterator<Item = Asked>,
-        is_on: impl Fn(&PackageId) -> Option<bool>,
+        in_catalog: Option<usize>,
+        told: impl IntoIterator<Item = search::Told<'a>>,
+        candidates: Vec<searched::Candidate>,
     ) -> Self {
-        let (mut sources, mut candidates) = (Vec::new(), Vec::new());
-        for Asked { place, found } in asked {
-            let source = place.into();
-            sources.push(match &found {
-                Some(found) => PlaceAsked::Ok { source, matched: found.len(), skipped: 0 },
-                None => PlaceAsked::Failed {
-                    source,
-                    reason: PlaceFault::Format,
-                    detail: String::from("Customization catalog is unavailable"),
-                },
-            });
-            candidates.extend(found.into_iter().flatten().map(|found| {
-                let installed = is_on(&found.id);
-                Candidate::of(place, found, installed)
-            }));
+        let elsewhere = told.into_iter().map(|told| PlaceAsked::of(&told));
+        Self {
+            search_id,
+            query,
+            sources: [PlaceAsked::catalog(in_catalog)].into_iter().chain(elsewhere).collect(),
+            candidates: candidates.into_iter().map(Candidate::from).collect(),
+            docker: None,
         }
-        Self { search_id, query, sources, candidates }
+    }
+
+    #[must_use]
+    fn with_docker(self, state: impl FnOnce() -> Option<DockerState>) -> Self {
+        let is_wanted = self.candidates.iter().any(|candidate| candidate.container.is_some());
+        let docker = is_wanted.then(state).flatten().map(|state| match state {
+            DockerState::Answers => "ready",
+            DockerState::Stopped | DockerState::Unclear => "not-running",
+            DockerState::Missing => "not-installed",
+        });
+        Self { docker, ..self }
     }
 }
 
@@ -203,6 +308,20 @@ impl SearchResult {
 pub enum SourcesSearchReply {
     Found { result: SearchResult },
     Failed { error: String },
+}
+
+impl HostReply {
+    /// What a search found with how it is with Docker, for which nobody asks unless something of it runs there. Any other
+    /// answer stays as it is.
+    #[must_use]
+    pub fn with_docker(self, state: impl FnOnce() -> Option<DockerState>) -> Self {
+        match self {
+            Self::SourcesSearch(SourcesSearchReply::Found { result }) => {
+                Self::SourcesSearch(SourcesSearchReply::Found { result: result.with_docker(state) })
+            }
+            other => other,
+        }
+    }
 }
 
 // ── what an install is of, and what became of it ────────────────────────────────────────────

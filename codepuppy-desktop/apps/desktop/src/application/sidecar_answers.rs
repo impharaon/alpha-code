@@ -624,9 +624,11 @@ impl SidecarAnswers {
                 HostReply::HubRequest(self.extensions(admitted, |host| host.hub_request(query, engine.account_epoch))?)
             }
             SidecarInbound::SourcesSearch(request) => {
-                self.ask_catalog(admitted);
+                let gate = Arc::clone(&self.gate);
+                let sources = self.extensions(admitted, |host| host.sources())?.as_long_as(move || !gate.is_shut());
+                let outside = sources.search(&request.query, || self.ask_catalog(admitted));
                 let search = self.ids.mint_request_id().ok()?.as_str().to_owned();
-                let find = |host: &mut ExtensionsHost| host.search_sources(request, search, self.language);
+                let find = |host: &mut ExtensionsHost| host.search_sources(request, search, &outside, self.language);
                 HostReply::SourcesSearch(self.extensions(admitted, find)?)
             }
             SidecarInbound::PackageAuthorization(request) => {

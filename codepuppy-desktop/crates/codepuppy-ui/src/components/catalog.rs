@@ -1,13 +1,48 @@
 //! `CatalogCard` and `DirectoryRow`: things to pick from. `EntityDetailHeader`, `KeyValueCard` and
 //! `KeyValueList`: the page of one of them.
 
-use rune::{El, GridTrack, col, row};
+use std::fmt;
+use std::slice;
+use std::sync::Arc;
+
+use rune::{El, GridTrack, GrowthSpec, col, row};
 
 use super::draw::{Draw, outlined, soft, wrapping_row};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, Stack, UiIntent};
 use crate::theme::Swatch;
 use crate::tokens::{focus, leading, radius};
+
+/// How high a [`DirectoryRow`] is, or higher.
+const ROW: f32 = 64.0;
+
+/// Rows of a long list: how many there are, and each of them once it comes into view.
+#[derive(Clone)]
+pub struct Rows {
+    count: usize,
+    make: Arc<dyn Fn(usize) -> Node + Send + Sync>,
+}
+
+impl Rows {
+    /// `make` is asked for the row at each place that is in view.
+    pub fn new(count: usize, make: impl Fn(usize) -> Node + Send + Sync + 'static) -> Rows {
+        Rows { count, make: Arc::new(make) }
+    }
+}
+
+impl fmt::Debug for Rows {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("Rows").field("count", &self.count).finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Rows {
+    fn eq(&self, other: &Rows) -> bool {
+        self.count == other.count && Arc::ptr_eq(&self.make, &other.make)
+    }
+}
+
+impl Eq for Rows {}
 
 /// Things to pick from in two columns, each a [`DirectoryRow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,13 +51,20 @@ pub struct CatalogCard {
     pub key: NodeKey,
     pub label: ChoiceLabel,
     pub children: Vec<Node>,
+    /// In place of children, for a list that may have thousands of them.
+    pub rows: Option<Rows>,
     pub is_one_column: bool,
 }
 
 impl CatalogCard {
     /// `label` is the name of the list, for a reader.
     pub fn new(key: impl Into<NodeKey>, label: impl Into<ChoiceLabel>, children: Vec<Node>) -> CatalogCard {
-        CatalogCard { key: key.into(), label: label.into(), children, is_one_column: false }
+        CatalogCard { key: key.into(), label: label.into(), children, rows: None, is_one_column: false }
+    }
+
+    /// One with a [`DirectoryRow`] for each of `rows`.
+    pub fn of_rows(key: impl Into<NodeKey>, label: impl Into<ChoiceLabel>, rows: Rows) -> CatalogCard {
+        CatalogCard { rows: Some(rows), ..CatalogCard::new(key, label, Vec::new()) }
     }
 
     with! {
@@ -53,13 +95,30 @@ impl Part for CatalogCard {
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let list = if self.is_one_column || !draw.has_room_for_columns() {
-            col()
-        } else {
-            col().grid_columns(&[GridTrack::new(0.0, 1.0); 2]).gaps(0.0, 32.0)
+        let columns = if self.is_one_column || !draw.has_room_for_columns() { 1 } else { 2 };
+        let line = move || match columns {
+            1 => col(),
+            columns => col().grid_columns(&vec![GridTrack::new(0.0, 1.0); columns]).gaps(0.0, 32.0),
         };
-        let list = list.key(&*self.key).role(Role::List.aria()).label(draw.say(&self.label));
-        list.children(draw.nodes(&self.children))
+        let named = |list: El| list.key(&*self.key).role(Role::List.aria()).label(draw.say(&self.label));
+        let Some(Rows { count, make }) = self.rows.clone() else {
+            return named(line()).children(draw.nodes(&self.children));
+        };
+        let (key, later) = (self.key.clone(), draw.later());
+        named(col()).w_full().growth(GrowthSpec::default()).virtual_rows_erased_key_with(
+            count.div_ceil(columns),
+            ROW,
+            move |_, at, emit| emit(&format!("{key}:{at}")),
+            move |_, at| {
+                let places = (at * columns..count).take(columns);
+                later.draw(|draw| {
+                    line().w_full().children(places.flat_map(|at| {
+                        let made = draw.nodes(slice::from_ref(&make(at)));
+                        made.into_iter().map(move |row| row.position_in_set(at + 1, count))
+                    }))
+                })
+            },
+        )
     }
 }
 
@@ -153,7 +212,7 @@ impl Part for DirectoryRow {
             .role(Role::ListItem.aria())
             .items_center()
             .gap(12.0)
-            .min_h(64.0)
+            .min_h(ROW)
             .px(8.0)
             .py(10.0)
             .mx(-8.0)

@@ -17,8 +17,13 @@ pub(super) const LOOK_UPS: usize = 4;
 /// own, before another one has to wait for them.
 const COMMANDS: usize = 4;
 
-/// How many things are fetched beside each other from where extensions come from outside the catalogue.
-const SOURCES: usize = 4;
+/// How many things are fetched beside each other from where extensions come from outside the catalogue. One search
+/// asks up to ten, and what the user chose of them meanwhile is not to wait for the last.
+const SOURCES: usize = 8;
+
+/// What the lanes of those are called where their load is reported.
+const SOURCE_NAMES: [&str; SOURCES] =
+    ["source", "source-2", "source-3", "source-4", "source-5", "source-6", "source-7", "source-8"];
 
 /// What a data clear, which empties the data root, has to do with a lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +81,7 @@ pub(super) enum LaneName {
     /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
     /// Extensions that are not in the catalogue are looked for and fetched here, which may take minutes: one of
-    /// [`LaneName::SOURCES`]. Nothing is written, so quitting does not wait for it.
+    /// [`LaneName::sources`]. Nothing is written, so quitting does not wait for it.
     Source(u8),
     /// The list of the providers a user can bring a key of is fetched here, and a provider is asked whether it
     /// answers: neither waits for the platform, nor keeps an engine from starting.
@@ -89,37 +94,25 @@ pub(super) enum LaneName {
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 17 + COMMANDS + LOOK_UPS + SOURCES] = [
-        Self::Host,
-        Self::Decision,
-        Self::Automation,
-        Self::Prompt,
-        Self::Command(0),
-        Self::Command(1),
-        Self::Command(2),
-        Self::Command(3),
-        Self::Control,
-        Self::Account,
-        Self::Renewal,
-        Self::Cloud,
-        Self::Files,
-        Self::Slides,
-        Self::Folder,
-        Self::Terminal,
-        Self::Engine,
-        Self::ConnectorSignIn,
-        Self::ExtensionIo,
-        Self::Models,
-        Self::Update,
-        Self::Request(0),
-        Self::Request(1),
-        Self::Request(2),
-        Self::Request(3),
-        Self::Source(0),
-        Self::Source(1),
-        Self::Source(2),
-        Self::Source(3),
-    ];
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        let first = [Self::Host, Self::Decision, Self::Automation, Self::Prompt].into_iter().chain(Self::COMMANDS);
+        let then = [
+            Self::Control,
+            Self::Account,
+            Self::Renewal,
+            Self::Cloud,
+            Self::Files,
+            Self::Slides,
+            Self::Folder,
+            Self::Terminal,
+            Self::Engine,
+            Self::ConnectorSignIn,
+            Self::ExtensionIo,
+            Self::Models,
+            Self::Update,
+        ];
+        first.chain(then).chain(Self::REQUESTS).chain(Self::sources())
+    }
 
     pub(super) const COMMANDS: [LaneName; COMMANDS] =
         [Self::Command(0), Self::Command(1), Self::Command(2), Self::Command(3)];
@@ -127,8 +120,9 @@ impl LaneName {
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
-    pub(super) const SOURCES: [LaneName; SOURCES] =
-        [Self::Source(0), Self::Source(1), Self::Source(2), Self::Source(3)];
+    pub(super) fn sources() -> [LaneName; SOURCES] {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(Self::Source)
+    }
 
     /// Whether quitting does not wait for what runs on it: it leaves nothing half done in the data root.
     pub(super) const fn is_left(self) -> bool {
@@ -182,10 +176,7 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
-            Self::Source(0) => "source",
-            Self::Source(1) => "source-2",
-            Self::Source(2) => "source-3",
-            Self::Source(_) => "source-4",
+            Self::Source(at) => SOURCE_NAMES[at as usize],
             Self::Models => "models",
             Self::Update => "update",
         }
@@ -278,7 +269,7 @@ impl Lanes {
             engine: LaneName::Engine.start(diagnostics, writes, waker),
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
-            source: LaneName::SOURCES.map(|lane| lane.start(diagnostics, writes, waker)),
+            source: LaneName::sources().map(|lane| lane.start(diagnostics, writes, waker)),
             models: LaneName::Models.start(diagnostics, writes, waker),
             update: LaneName::Update.start(diagnostics, writes, waker),
         }
@@ -290,7 +281,7 @@ impl Lanes {
 
     /// The lane of a source that has least before it.
     pub(super) fn source(&self) -> LaneName {
-        let lanes = LaneName::SOURCES.into_iter().zip(&self.source);
+        let lanes = LaneName::sources().into_iter().zip(&self.source);
         lanes.min_by_key(|(_, lane)| lane.pending()).map_or(LaneName::Source(0), |(name, _)| name)
     }
 }
@@ -408,7 +399,7 @@ impl Kernel {
 
     /// Whether anything is on its way that a clear waits for.
     pub(super) fn holds_up_a_clear(&mut self) -> bool {
-        let waited_for = LaneName::ALL.into_iter().filter(|lane| lane.in_a_clear() != InAClear::Apart);
+        let waited_for = LaneName::all().filter(|lane| lane.in_a_clear() != InAClear::Apart);
         waited_for.into_iter().any(|lane| self.lane(lane).pending() > 0)
     }
 

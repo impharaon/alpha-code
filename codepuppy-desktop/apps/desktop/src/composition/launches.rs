@@ -14,6 +14,7 @@ use codepuppy_engine::sidecar_wire::{
     LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest,
     PinnedFileSource, PreparationPhase, RuntimeDependencies,
 };
+use codepuppy_extensions::container::DockerState;
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::programs::brought_along;
@@ -201,6 +202,11 @@ impl Launches {
     /// Takes away what a run of this app that crashed left in Docker, if a Docker answers.
     pub fn clean_up(&self, may_write: &dyn Fn(&Path) -> bool) {
         self.reach.containers.clean_up(may_write);
+    }
+
+    /// How it is with the Docker some connectors run in.
+    pub fn docker_state(&self, may_write: &dyn Fn(&Path) -> bool) -> Option<DockerState> {
+        self.reach.containers.state(may_write)
     }
 
     /// How it is with the application a connector works in.

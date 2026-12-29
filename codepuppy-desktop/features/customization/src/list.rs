@@ -2,8 +2,8 @@
 //! the groups of the released client. A search shows what it finds in one list.
 
 use codepuppy_ui::components::{
-    Align, Button, CatalogCard, CollapsibleGroup, Divider, EmptyState, InlineNotice, Menu, MenuItem, SearchField,
-    Skeleton, Text, TextSize,
+    Align, Button, CatalogCard, CollapsibleGroup, Divider, InlineNotice, Menu, MenuItem, SearchField, Skeleton, Text,
+    TextSize,
 };
 use codepuppy_ui::{IconName, Tone};
 
@@ -203,22 +203,42 @@ fn groups(props: &ViewProps) -> Vec<Group> {
     }
 }
 
-/// What the search finds: first what the channel lists, then the installed packages it does not.
+/// What the search finds: first what the channel lists, then the packages that are installed or in the catalog and that
+/// it does not, and under them what there is outside.
 fn found(props: &ViewProps, groups: Vec<Group>) -> Vec<Node> {
     let wanted = props.search.trim().to_lowercase();
     let mut cards: Vec<Card> = groups.into_iter().flat_map(|group| group.cards).collect();
-    let has = |cards: &[Card], at| {
+    let is_installed = |cards: &[Card], at: usize| {
         cards.iter().any(|card| matches!(card, Card::Package(own) | Card::Part(own, _) if *own == at))
     };
-    let others: Vec<Card> = (0..props.installed.len()).filter(|at| !has(&cards, *at)).map(Card::Package).collect();
+    let is_offered = |cards: &[Card], at: usize| {
+        cards.iter().any(|card| matches!(card, Card::Offer(own) | Card::Cloud(own, _) if *own == at))
+    };
+    let others = (0..props.installed.len()).filter(|at| !is_installed(&cards, *at)).map(Card::Package);
+    let offers = props.offers.iter().enumerate().filter(|(at, _)| !is_offered(&cards, *at));
+    let offers = offers.flat_map(|(at, offer)| {
+        let tasks = if offer.about.is_cloud() { offer.about.parts.len() } else { 0 };
+        let whole = (tasks == 0).then_some(Card::Offer(at));
+        (0..tasks).map(move |part| Card::Cloud(at, part)).chain(whole)
+    });
+    let others: Vec<Card> = others.chain(offers).collect();
     cards.extend(others);
-    let cards = cards.into_iter().filter(|card| card.words(props).to_lowercase().contains(&wanted));
-    let cards: Vec<Node> = cards.filter_map(|card| card.draw(props)).collect();
-    if cards.is_empty() {
-        let nothing = EmptyState::new("customization/no-match", Message::CustomizationNoMatch);
-        return nodes![nothing.icon(IconName::Search)];
+    cards.retain(|card| card.words(props).to_lowercase().contains(&wanted));
+    // A source may say more of one of them than its own words do.
+    for at in &props.outside.installed {
+        if !is_installed(&cards, *at) {
+            cards.push(Card::Package(*at));
+        }
     }
-    nodes![CatalogCard::new("customization/found", props.channel.search(), cards)]
+    for at in &props.outside.offered {
+        if !is_offered(&cards, *at) {
+            cards.push(Card::Offer(*at));
+        }
+    }
+    let cards: Vec<Node> = cards.into_iter().filter_map(|card| card.draw(props)).collect();
+    let outside = outside::view(props, cards.len());
+    let own = (!cards.is_empty()).then(|| CatalogCard::new("customization/found", props.channel.search(), cards));
+    own.map(Node::from).into_iter().chain(outside).collect()
 }
 
 /// The search and the buttons beside it.

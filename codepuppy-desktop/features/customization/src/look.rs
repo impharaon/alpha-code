@@ -32,8 +32,6 @@ pub struct PageLook {
     /// The tab of the page that is shown.
     tab: PageTab,
     pub tools: ToolsLook,
-    /// What the window searches for.
-    search: String,
     dialog: Option<PageDialog>,
     /// How many dialogs were opened so far.
     opened: u64,
@@ -80,10 +78,6 @@ impl PageLook {
         self.tab
     }
 
-    pub fn search(&self) -> &str {
-        &self.search
-    }
-
     pub fn import_input(&self) -> &str {
         &self.import_input
     }
@@ -108,11 +102,9 @@ impl PageLook {
         }
     }
 
-    /// Shows `shown` from outside the list the user was in, on `channel` where one is named: what was searched for there
-    /// is not searched for any more.
+    /// Shows `shown` from outside the list the user was in, on `channel` where one is named.
     pub fn go_to(&mut self, channel: Option<CustomizationChannel>, shown: Shown) {
         self.channel = channel.unwrap_or(self.channel);
-        self.search.clear();
         self.show(shown);
     }
 
@@ -120,16 +112,6 @@ impl PageLook {
     pub fn turn_to(&mut self, tab: PageTab) {
         self.tab = tab;
         self.tools.is_open |= matches!(tab, PageTab::Tools | PageTab::Calls);
-    }
-
-    /// The user typed `text` into the search. What it finds is in the list.
-    pub fn type_search(&mut self, text: String) {
-        self.search = text;
-        self.show(Shown::List);
-    }
-
-    pub fn clear_search(&mut self) {
-        self.search.clear();
     }
 
     /// Where the page goes now that the package `item` is installed: from what the catalog has of it to what is
@@ -263,7 +245,6 @@ impl PageLook {
         put_back(&mut self.import_input, left.import_input);
         let is_untouched = self.shown == Shown::List && self.channel == CustomizationChannel::default();
         if is_untouched {
-            put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab, self.tools) = (left.channel, left.shown, left.tab, left.tools);
             (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
             self.builtin_text = left.builtin_text;
@@ -304,7 +285,6 @@ mod tests {
     fn at(item: &ItemRef) -> PageLook {
         let mut look = PageLook::default();
         look.go_to(Some(CustomizationChannel::Packages), Shown::Package(item.clone()));
-        look.search = String::from("no");
         look.turn_to(PageTab::Tools);
         look.tools.query = String::from("find");
         look.open(PageDialog::Options);
@@ -321,19 +301,14 @@ mod tests {
         look.show(part(&notes));
         assert_eq!((look.tab(), look.dialog(), &look.tools), (PageTab::default(), None, &ToolsLook::default()));
         assert!(look.option_draft("region").is_some(), "it is a part of the same package");
-        assert_eq!((look.channel(), look.search()), (CustomizationChannel::Packages, "no"));
+        assert_eq!(look.channel(), CustomizationChannel::Packages);
         look.show(Shown::Package(item("package:other")));
         assert!(look.option_draft("region").is_none());
         let mut look = at(&notes);
         look.go_to(None, Shown::List);
-        assert_eq!((look.channel(), look.search()), (CustomizationChannel::Packages, ""));
+        assert_eq!((look.channel(), look.shown()), (CustomizationChannel::Packages, &Shown::List));
         look.go_to(Some(CustomizationChannel::Skills), Shown::List);
         assert_eq!(look.channel(), CustomizationChannel::Skills);
-        let mut look = at(&notes);
-        look.type_search(String::from("mail"));
-        assert_eq!((look.shown(), look.search()), (&Shown::List, "mail"), "what it finds is in the list");
-        look.clear_search();
-        assert_eq!(look.search(), "");
     }
 
     #[test]
@@ -470,10 +445,9 @@ mod tests {
         assert!(look.take_back(left.clone()));
         assert_eq!(look, left);
         let mut look = PageLook::default();
-        look.type_search(String::from("mail"));
         look.type_import(String::from("b.md"));
         assert!(look.take_back(left.clone()));
-        assert_eq!((look.search(), look.import_input(), look.shown()), ("mail", "b.md", left.shown()));
+        assert_eq!((look.import_input(), look.shown()), ("b.md", left.shown()));
         let mut look = PageLook::default();
         look.go_to(Some(CustomizationChannel::Skills), Shown::List);
         assert!(!look.take_back(left));

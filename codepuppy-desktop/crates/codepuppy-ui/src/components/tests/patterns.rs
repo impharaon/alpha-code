@@ -1,6 +1,9 @@
 //! What a page is put together from: settings, forms, notices, lists to pick from, steps, questions of the
 //! engine and the head of a page.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::theme::Tone;
 
@@ -235,6 +238,43 @@ fn a_row_opens_all_over_but_for_its_buttons() {
     assert_eq!(sent(&mut rt), [open, open], "from corner to corner");
     press_at(&mut rt, "test/github-on");
     assert_eq!(sent(&mut rt), [GO], "its switch is pressed by itself");
+}
+
+/// What a search finds can be thousands: a row is made once it comes into view, and is pressed and read as any other.
+#[test]
+fn of_five_thousand_things_to_pick_from_those_in_view_are_made() {
+    const COUNT: usize = 4_999;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let page = |count: usize| {
+        let asked = Arc::clone(&asked);
+        let rows = Rows::new(count, move |at| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let add = Button::new(format!("test/{at}:add"), text("安装")).press(choose("test/found", at));
+            DirectoryRow::new(format!("test/{at}"), format!("第 {at} 个")).actions(nodes![add]).into()
+        });
+        let list = CatalogCard::of_rows("test/found", text("搜索结果"), rows);
+        nodes![Stack::column("test/view").scrolls_at(520).child(list)]
+    };
+    let mut rt = window(page(COUNT));
+    assert_eq!((read(&rt, "test/found").role(), read(&rt, "test/found").label()), (A11yRole::List, Some("搜索结果")));
+    let asked = asked.load(Ordering::Relaxed);
+    assert!((14..200).contains(&asked), "{asked} rows");
+    let place = |rt: &Runtime<Window>, at: usize| element(rt, &format!("test/{at}")).rect;
+    // Two beside each other, as wide as each other and in the order of the list.
+    let [first, second, third] = [0, 1, 2].map(|at| place(&rt, at));
+    assert_eq!((first[1], first[2], first[3]), (second[1], second[2], 64.0));
+    assert!(second[0] >= first[0] + first[2] && third[1] >= first[1] + 64.0 && third[0] == first[0], "{third:?}");
+    // The tree of the system counts places from 0.
+    let row = read(&rt, "test/2");
+    assert_eq!((row.role(), row.label(), row.position_in_set()), (A11yRole::ListItem, Some("第 2 个"), Some(2)));
+    press_at(&mut rt, "test/2:add");
+    assert_eq!(sent(&mut rt), [choose("test/found", 2)]);
+    // One that is alone on the last line has its half of it.
+    let mut rt = window(page(3));
+    let [first, last] = [0, 2].map(|at| place(&rt, at));
+    assert_eq!((last[0], last[2]), (first[0], first[2]));
+    show(&mut rt, page(1));
+    assert!(shown(&rt, "test/2").is_none() && shown(&rt, "test/0").is_some());
 }
 
 #[test]

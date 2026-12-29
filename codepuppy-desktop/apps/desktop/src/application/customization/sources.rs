@@ -2,8 +2,9 @@
 //! with what comes of it. What a source is, what it may hold and what the page shows of it is the domain's.
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_extensions::sources::desk::Came;
-use codepuppy_extensions::sources::{Found, Plugin, SourcePorts, SourceRefusal};
+use codepuppy_extensions::sources::desk::{Came, Wanted};
+use codepuppy_extensions::sources::search::Answered;
+use codepuppy_extensions::sources::{Found, Plugin, SourceRefusal};
 
 use super::*;
 use crate::bindings::sources::{lacks, notice};
@@ -13,6 +14,21 @@ impl Own<'_, ExtensionsScope> {
     pub(in crate::application) fn type_source(&mut self, window: WindowId, text: &str) {
         if let Some(page) = self.window(window) {
             page.presses.sources.typed(text);
+        }
+    }
+
+    /// What a source was asked for `window` came to this: the page shows it, and the rest is asked for.
+    fn looked(&mut self, window: WindowId, answered: Answered, effects: &mut Effects) {
+        let at = self.clock.now_utc();
+        let rest = self.window(window).map(|page| page.presses.sources.looked(answered, at)).unwrap_or_default();
+        effects.raise(ExtensionsEffect::LookOutside(window, rest));
+    }
+
+    /// Nobody could ask for `query`, of what `window` looks for.
+    fn not_looked(&mut self, window: WindowId, query: Query) {
+        let at = self.clock.now_utc();
+        if let Some(page) = self.window(window) {
+            page.presses.sources.lost(query, at);
         }
     }
 
@@ -41,23 +57,54 @@ impl Own<'_, ExtensionsScope> {
 }
 
 impl HostCore {
-    /// Asks a source for `window`, which waits for what was `asked`. It may take minutes and holds nothing else up.
-    fn ask_source(
+    /// `window` typed `text` as what it looks for: in the list, and at the sources.
+    pub(in crate::application) fn type_search(&mut self, window: WindowId, text: &str) {
+        let mut own = self.own::<ExtensionsScope>();
+        let Some(page) = own.window(window) else { return };
+        page.leave().show(Shown::List);
+        let query = page.presses.sources.search_for(text);
+        self.look_outside(window, query);
+    }
+
+    /// Asks for what `window` wants to know, each thing beside the others.
+    pub(super) fn look_outside(&mut self, window: WindowId, queries: impl IntoIterator<Item = Query>) {
+        for query in queries {
+            let (host, unasked, lost) = (Arc::clone(&self.extensions.host), query.clone(), query.clone());
+            let ask = move || {
+                let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
+                let answered = query.answer(&sources);
+                Box::new(move |own: &mut Own<'_, ExtensionsScope>, _: Standing, effects: &mut Effects| {
+                    own.looked(window, answered, effects);
+                    None
+                }) as Settle<ExtensionsScope>
+            };
+            let ask = Job::on(self.kernel.lanes.source(), ask).asked_in(window).within(&[Scope::Window]).lost_untold();
+            if self.submit(ask.if_lost(move |own, _, _| own.not_looked(window, lost))).is_err() {
+                self.own::<ExtensionsScope>().not_looked(window, unasked);
+            }
+        }
+    }
+
+    /// Asks a source for what `window` chose of it. It may take minutes and holds nothing else up.
+    pub(super) fn ask_source(
         &mut self,
         window: WindowId,
-        asked: Asked,
-        ask: impl FnOnce(&dyn SourcePorts) -> Result<Found, SourceRefusal> + Send + 'static,
+        choose: impl FnOnce(&mut SourceDesk) -> Option<(Asked, Wanted)>,
     ) -> Result<(), HostError> {
+        let mut own = self.own::<ExtensionsScope>();
+        let Some((asked, wanted)) = own.window(window).and_then(|page| choose(&mut page.presses.sources)) else {
+            return Ok(());
+        };
         let begun = self.press_in(window).and_then(|press| {
             let host = Arc::clone(&self.extensions.host);
-            let read = move || {
+            let fetch = move || {
                 let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
-                Ok(ask(&sources))
+                Ok(wanted.fetch(&sources))
             };
-            let read = press.outside(self.kernel.lanes.source(), read, move |own, found, effects| {
+            let fetch = press.outside(self.kernel.lanes.source(), fetch, move |own, found, effects| {
                 own.came(press, asked, found, effects)
             });
-            self.begin_press(press, Awaited::Source(asked), read)
+            self.begin_press(press, Awaited::Source(asked), fetch)
         });
         if begun.is_err()
             && let Some(page) = self.own::<ExtensionsScope>().window(window)
@@ -65,24 +112,6 @@ impl HostCore {
             page.presses.sources.give_up(asked);
         }
         begun
-    }
-
-    /// Adds what is at the address `window` typed.
-    pub(super) fn add_from_address(&mut self, window: WindowId) -> Result<(), HostError> {
-        let mut own = self.own::<ExtensionsScope>();
-        let Some((asked, address)) = own.window(window).and_then(|page| page.presses.sources.ask_for_address()) else {
-            return Ok(());
-        };
-        self.ask_source(window, asked, move |ports| Found::at_address(&address, ports))
-    }
-
-    /// Adds the one at `at` of the list `window` shows.
-    pub(super) fn add_from_market(&mut self, window: WindowId, at: usize) -> Result<(), HostError> {
-        let mut own = self.own::<ExtensionsScope>();
-        let Some((asked, market)) = own.window(window).and_then(|page| page.presses.sources.take(at)) else {
-            return Ok(());
-        };
-        self.ask_source(window, asked, move |ports| market.take(at, ports))
     }
 }
 
@@ -94,9 +123,8 @@ impl DesktopHost {
         let begun = match chosen {
             Ok(None) => return,
             Ok(Some(folder)) => {
-                let mut own = core.own::<ExtensionsScope>();
-                let Some(asked) = own.window(window).map(|page| page.presses.sources.ask_for_folder()) else { return };
-                core.ask_source(window, asked, move |ports| Found::in_folder(&folder.to_string_lossy(), ports))
+                let folder = folder.to_string_lossy().into_owned();
+                core.ask_source(window, |desk| Some(desk.ask_for_folder(folder)))
             }
             Err(_) => Err(HostError::OperationRefused(Message::CustomizationFolderUnread)),
         };

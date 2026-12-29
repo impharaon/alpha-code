@@ -3531,7 +3531,7 @@ mod tests {
             {
                 let mut core = host.core.borrow_mut();
                 core.finish_waiting_sends();
-                for lane in LaneName::ALL.into_iter().filter(|lane| *lane != LaneName::Host) {
+                for lane in LaneName::all().filter(|lane| *lane != LaneName::Host) {
                     let ended = core.kernel.lane(lane).finish();
                     core.absorb_jobs(ended);
                 }

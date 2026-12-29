@@ -470,8 +470,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let language = language(*locale);
     let project = known.project.as_ref().map(|(project, _)| project);
     let rows = || view.packages.iter().filter(|row| row.package.key.counts_with(project));
-    let mut packages: Vec<_> = rows().map(|row| installed(row, known, window)).collect();
-    packages.sort_by_cached_key(|package| package.about.name.to_lowercase());
+    let mut packages: Vec<_> = rows().map(|row| (installed(row, known, window), row)).collect();
+    packages.sort_by_cached_key(|(package, _)| package.about.name.to_lowercase());
 
     let shown = window
         .selected()
@@ -491,20 +491,22 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         _ => PartText::default(),
     };
 
-    let offers =
-        view.catalog.iter().filter(|offer| view.package(&offer.definition.id, &InstallScope::Global).is_none()).map(
-            |offer| {
-                let (id, text) = (&offer.definition.id, offer.definition.text(language));
-                Offer {
-                    package: id.clone(),
-                    about: about(&offer.facts, text.name.clone(), &text.description, |_| true),
-                    place: view.shelf.iter().flatten().position(|own| own == id).unwrap_or(usize::MAX),
-                    is_busy: window.waits_for(id),
-                }
-            },
-        );
+    let is_new = |id: &PackageId| view.package(id, &InstallScope::Global).is_none();
+    let listed: Vec<_> = view.catalog.iter().filter(|offer| is_new(&offer.definition.id)).collect();
+    let offers = listed.iter().map(|offer| {
+        let (id, text) = (&offer.definition.id, offer.definition.text(language));
+        Offer {
+            package: id.clone(),
+            about: about(&offer.facts, text.name.clone(), &text.description, |_| true),
+            place: view.shelf.iter().flatten().position(|own| own == id).unwrap_or(usize::MAX),
+            is_busy: window.waits_for(id),
+        }
+    });
 
     let say = I18nCatalog::new(*locale);
+    let known_here: Vec<_> = packages.iter().map(|(_, row)| (&row.package.key.id, &*row.package.facts)).collect();
+    let known_listed: Vec<_> = listed.iter().map(|offer| (&offer.definition.id, &offer.facts)).collect();
+    let outside = sources::outside(&say, window, &known_here, &known_listed);
     let said = window.notice().map(|said| NoticeView {
         look: said.look,
         words: match said.about {
@@ -551,7 +553,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         channel: window.channel(),
         shown: window.shown().clone(),
         search: window.search().to_owned(),
-        installed: packages,
+        installed: packages.into_iter().map(|(package, _)| package).collect(),
         ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
         written: written(known),
         written_unread: known
@@ -580,6 +582,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         import_path: window.import_input().to_owned(),
         own_connector: own_connector(window),
         sources: sources::view(&say, window),
+        outside,
         foreign: foreign_import_view(&say, known, window),
         options,
         project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),

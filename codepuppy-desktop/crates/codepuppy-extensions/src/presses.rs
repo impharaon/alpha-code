@@ -76,12 +76,12 @@ impl Presses {
         self.any(|awaited| matches!(awaited, Awaited::Package(package) if package.as_str() == id))
     }
 
-    /// The window waits for what it was asked before as well. What it was adding is there again, unless it adds
-    /// something else by now.
-    pub fn take_back(&mut self, left: Self) {
+    /// The window waits for what it was asked before as well. What it was looking for and adding is there again where the
+    /// page `is_the_same`, unless it looks for or adds something else by now.
+    pub fn take_back(&mut self, left: Self, is_the_same: bool) {
         self.waits.extend(left.waits);
-        if self.sources == SourceDesk::default() {
-            self.sources = left.sources;
+        if is_the_same && self.sources == SourceDesk::default() {
+            self.sources = left.sources.come_back();
         }
     }
 }
@@ -137,7 +137,7 @@ mod tests {
         let (asked, _) = presses.sources.ask_for_address().unwrap();
         presses.begin(1, Awaited::Source(asked));
         assert_eq!(says(&presses), [false; 4], "the dialog says it");
-        let folder = presses.sources.ask_for_folder();
+        let (folder, _) = presses.sources.ask_for_folder(String::from("/kit"));
         presses.begin(2, Awaited::Source(folder));
         assert_eq!(says(&presses), [true, false, false, false], "no dialog is there for a folder");
         // It is lost on its way, and the page does not wait for it for ever.
@@ -158,7 +158,7 @@ mod tests {
         };
         let mut now = Presses::default();
         now.begin(2, Awaited::Other);
-        now.take_back(left());
+        now.take_back(left(), true);
         assert_eq!((says(&now), now.sources.address()), ([true, true, false, false], "me/kit"));
         now.answer(1);
         assert_eq!(says(&now), [true, false, false, false]);
@@ -166,7 +166,11 @@ mod tests {
         let mut now = Presses::default();
         now.sources.open();
         now.sources.typed("me/other");
-        now.take_back(left());
+        now.take_back(left(), true);
         assert_eq!(now.sources.address(), "me/other");
+        // They went to another page by now, where nothing of it is shown.
+        let mut now = Presses::default();
+        now.take_back(left(), false);
+        assert_eq!((says(&now), now.sources.is_open()), ([false, true, false, false], false));
     }
 }

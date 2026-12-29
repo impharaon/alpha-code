@@ -61,17 +61,17 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
     run_while(tool, &mut || true)
 }
 
-/// [`run`], and what the tool complains of is told to `hears` as it comes.
-pub(crate) fn run_hearing(tool: ToolRun<'_>, hears: Complaints) -> Result<RunOutput, RunError> {
-    run_with(tool, &mut || true, hears)
-}
-
 /// [`run`] for as long as `goes_on`, which is asked again and again while the tool works.
 pub(crate) fn run_while(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool) -> Result<RunOutput, RunError> {
-    run_with(tool, goes_on, Box::new(|_| ()))
+    run_hearing(tool, goes_on, Box::new(|_| ()))
 }
 
-fn run_with(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool, hears: Complaints) -> Result<RunOutput, RunError> {
+/// [`run_while`], and what the tool complains of is told to `hears` as it comes.
+pub(crate) fn run_hearing(
+    tool: ToolRun<'_>,
+    goes_on: &mut dyn FnMut() -> bool,
+    hears: Complaints,
+) -> Result<RunOutput, RunError> {
     let mut child = Command::new(tool.program)
         .args(&tool.args)
         .stdin(Stdio::piped())

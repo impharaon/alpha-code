@@ -14,6 +14,7 @@
 //! is admitted already.
 
 mod names;
+mod narrow;
 #[cfg(target_os = "macos")]
 mod tls;
 mod upstream;
@@ -34,6 +35,7 @@ use crate::crypto::{SecretSource, constant_time_eq, decode_base64, mint_token};
 use crate::package_managers::{PROCESS_REQUEST, PackageManagers};
 pub use names::{Names, Way};
 use names::{is_set_aside, resolve};
+pub use narrow::NarrowProxy;
 pub use upstream::UserProxyDialer;
 
 /// Largest accepted request head, including the terminating blank line.

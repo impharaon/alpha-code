@@ -30,6 +30,7 @@ use codepuppy_extensions::presses::{Awaited, Presses};
 use codepuppy_extensions::rounds::Rounds;
 use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
+use codepuppy_extensions::sources::search::Query;
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -159,9 +160,10 @@ impl WindowPart for CustomizationWindow {
 
     fn take_back(&mut self, left: Self, _: bool) {
         self.own_connector.take_back(left.own_connector);
-        self.presses.take_back(left.presses);
         self.told.take_back(left.told);
-        if self.look.take_back(left.look) {
+        let is_the_same_page = self.look.take_back(left.look);
+        self.presses.take_back(left.presses, is_the_same_page);
+        if is_the_same_page {
             if left.calls.is_open() {
                 self.calls.open();
             }
@@ -198,12 +200,24 @@ impl CustomizationWindow {
         Some((self.shown(), self.dialog().filter(|dialog| dialog.has(key))?))
     }
 
+    /// What the user looks for: in the list, and outside the catalogue.
+    pub fn search(&self) -> &str {
+        self.presses.sources.search().typed()
+    }
+
     /// What the page shows is on its way out, for what [`PageLook`] does to it: the calls that are read for it and the
     /// dialog of a source go with it.
     fn leave(&mut self) -> &mut PageLook {
         self.calls.close();
         self.presses.sources.close();
         &mut self.look
+    }
+
+    /// Shows `shown` from outside the list the user was in, on `channel` where one is named: what was looked for there
+    /// is not looked for any more.
+    fn go_to(&mut self, channel: Option<CustomizationChannel>, shown: Shown) {
+        self.presses.sources.stop_search();
+        self.leave().go_to(channel, shown);
     }
 
     /// Goes on to `shown`, unless the page stays.
@@ -296,6 +310,8 @@ pub(super) enum ExtensionsEffect {
     LookAgain,
     /// Engines may not have heard that these plugins were switched off.
     TellAgain(Vec<ConnectorTurn>),
+    /// Ask the sources for the rest of what a window looks for.
+    LookOutside(WindowId, Vec<Query>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
     /// The user's own configuration may say something else now, and the engines that run are to work by it. These are
@@ -1085,13 +1101,6 @@ impl Own<'_, ExtensionsScope> {
         }
     }
 
-    /// `window` typed `text` as what it searches for, which is found in the list.
-    pub(super) fn type_search(&mut self, window: WindowId, text: String) {
-        if let Some(page) = self.window(window) {
-            page.leave().type_search(text);
-        }
-    }
-
     /// `window` typed `text` into the search of the tools of the package it shows.
     pub(super) fn type_tool_search(&mut self, window: WindowId, text: String) {
         if let Some(page) = self.window(window) {
@@ -1115,7 +1124,7 @@ impl Own<'_, ExtensionsScope> {
         selected: Option<ItemRef>,
     ) {
         if let Some(page) = self.window(window) {
-            page.leave().go_to(channel, selected.map_or(Shown::List, Shown::Package));
+            page.go_to(channel, selected.map_or(Shown::List, Shown::Package));
         }
     }
 
@@ -1202,6 +1211,7 @@ impl HostCore {
         match effect {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
+            ExtensionsEffect::LookOutside(window, queries) => self.look_outside(window, queries),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration(written) => {
@@ -1972,7 +1982,7 @@ impl DesktopHost {
                 return self.run_command(window, Command::AccountSignIn);
             }
             CustomizationAction::SelectChannel(channel) => {
-                page.leave().go_to(Some(channel), Shown::List);
+                page.go_to(Some(channel), Shown::List);
                 core.reread_unread();
             }
             CustomizationAction::Show(shown) => {
@@ -2005,7 +2015,7 @@ impl DesktopHost {
                 }
                 core.follow_calls();
             }
-            CustomizationAction::ClearSearch => page.clear_search(),
+            CustomizationAction::ClearSearch => page.presses.sources.stop_search(),
             CustomizationAction::Open(dialog) => {
                 page.open(dialog);
                 if dialog == PageDialog::Source {
@@ -2058,8 +2068,18 @@ impl DesktopHost {
                 page.presses.sources.close();
             }
             CustomizationAction::ChooseFolder => core.windows.ask_system(window, SystemAsk::ExtensionFolder),
-            CustomizationAction::AddFromAddress => core.add_from_address(window)?,
-            CustomizationAction::AddFromMarket(at) => core.add_from_market(window, at)?,
+            CustomizationAction::AddFromAddress => core.ask_source(window, SourceDesk::ask_for_address)?,
+            CustomizationAction::AddFromMarket(at) => core.ask_source(window, |desk| desk.take(at))?,
+            CustomizationAction::AddFound(id) => core.ask_source(window, |desk| desk.take_hit(&id))?,
+            CustomizationAction::SearchAgain => {
+                let missing = page.presses.sources.search_again();
+                core.look_outside(window, missing);
+            }
+            CustomizationAction::Diagnose(source) => page.presses.sources.diagnose(source),
+            CustomizationAction::CopyDiagnosis { source, text } => {
+                page.presses.sources.copied(source);
+                core.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
+            }
             CustomizationAction::ReadAgain => match core.extensions.reading() {
                 Reading::Failed => core.retry_extensions()?,
                 // An open ledger stays open: what it has under way goes on.
@@ -2432,6 +2452,7 @@ mod tests {
     mod freed;
     mod made;
     mod plugin_code;
+    mod search;
     mod sources;
 
     const NOW: i64 = 1_765_000_000_000;

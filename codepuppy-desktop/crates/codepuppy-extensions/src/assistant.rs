@@ -1,5 +1,6 @@
-//! What the assistant is told of the packages of the verified catalog: which of them fit what it looks for, and what an
-//! install of one brings along. The card that asks the user before such an install says the same of it.
+//! What is told of a package before it is installed: which of the verified catalog fit what somebody looks for, how one
+//! from elsewhere fits, and what an install brings along. The card that asks the user before an install of the
+//! assistant's says the same of it.
 //!
 //! They are found, ranked and described as the released application does it (`relevance`, `candidateRuntime` and
 //! `packageConnects` of `packages/ui-mac/src/main/plugin-sources.ts`).
@@ -14,6 +15,7 @@ use crate::admission::LedgerEntryKind;
 use crate::catalog::CatalogPackage;
 use crate::definition::{PackageDefinition, PackageText};
 use crate::facts::{self, PackageFacts};
+use crate::provenance::SourceKind;
 
 /// What a package is to the user, by its parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,18 +120,45 @@ pub struct InstallPlan {
     pub reaches: Vec<Reaches>,
 }
 
-/// A package of the catalog that fits what was looked for.
+/// Who stands behind an extension that is not in the catalog, as far as its source says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Author {
+    /// The account at GitHub its place belongs to.
+    GitHub(String),
+    /// Whoever has this domain.
+    Domain(String),
+    /// Somebody who is called so there.
+    Named(String),
+}
+
+impl Author {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::GitHub(name) | Self::Domain(name) | Self::Named(name) => name,
+        }
+    }
+}
+
+/// A package that fits what was looked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
-    pub id: PackageId,
+    /// By which it is asked for: its id in the catalog, or where else it is, what it is called there and which version.
+    pub id: String,
+    pub from: SourceKind,
+    /// What it is installed as.
+    pub package: PackageId,
     pub name: String,
     pub shown: PackageText,
-    pub version: String,
+    pub version: Option<String>,
+    /// `None` for one of the catalog, whose install says it ([`InstallPlan::publisher`]).
+    pub publisher: Option<Author>,
+    /// What its package will say of where it came from; `None` for one of the catalog.
+    pub source: Option<Value>,
     pub kind: PackageKind,
-    /// Whether a part of it is a service somewhere else; `None` for a package without parts.
+    /// Whether a part of it is a service somewhere else; `None` for a package without parts, or of which nobody knows yet.
     pub is_hosted: Option<bool>,
-    /// Whether it wants a sign-in or a key.
-    pub needs_login: bool,
+    pub needs_sign_in: bool,
+    pub needs_key: bool,
     /// What the application it works in needs first, as its publisher says it.
     pub setup: Option<Value>,
     pub ports: Vec<u16>,
@@ -182,8 +211,14 @@ fn kind(definition: &PackageDefinition) -> PackageKind {
 }
 
 /// A sign-in is needed where the package says so. A service that only offers one asks for it by itself.
-fn needs_sign_in(definition: &PackageDefinition) -> bool {
-    definition.connectors.iter().any(|connector| connector.needs.login.is_some())
+fn needs_sign_in(written: &Value) -> bool {
+    entries(written).iter().any(|entry| entry.pointer("/oauth/required") == Some(&Value::Bool(true)))
+}
+
+/// Whether there is a key it does not do without.
+fn needs_key(written: &Value) -> bool {
+    let needs = written.get("secrets").and_then(Value::as_array).into_iter().flatten();
+    needs.into_iter().any(|need| need.get("optional") != Some(&Value::Bool(true)))
 }
 
 /// What of this computer the connectors among `entries` of the package `name` go to. The ports of a program go by the
@@ -217,16 +252,23 @@ impl InstallPlan {
             "community" => Some(Publisher::Community),
             _ => None,
         };
-        let origin = Origin::At(Place::Catalog);
-        Self { publisher, ..Self::of_parts(&package.definition, &package.facts, origin, language) }
+        let (written, origin) = (written(&package.definition), Origin::At(Place::Catalog));
+        Self { publisher, ..Self::of_parts(&package.definition, &written, &package.facts, origin, language) }
     }
 
     /// That of a plugin of the user's own. Nobody else publishes it, whatever it says.
     pub fn of_own(definition: &PackageDefinition, language: &str) -> Self {
-        Self::of_parts(definition, &PackageFacts::of(&written(definition)), Origin::Own, language)
+        let written = written(definition);
+        Self::of_parts(definition, &written, &PackageFacts::of(&written), Origin::Own, language)
     }
 
-    fn of_parts(definition: &PackageDefinition, facts: &PackageFacts, origin: Origin, language: &str) -> Self {
+    fn of_parts(
+        definition: &PackageDefinition,
+        written: &Value,
+        facts: &PackageFacts,
+        origin: Origin,
+        language: &str,
+    ) -> Self {
         let count = |kind| definition.entries.iter().filter(|entry| entry.kind == kind).count();
         let name = definition.text(language).name.clone();
         Self {
@@ -238,9 +280,9 @@ impl InstallPlan {
             agents: count(LedgerEntryKind::Agent),
             commands: count(LedgerEntryKind::Command),
             tools: facts.tools.len(),
-            needs_sign_in: needs_sign_in(definition),
-            needs_key: !facts.keys.is_empty(),
-            reaches: reaches(entries(&written(definition)), &name),
+            needs_sign_in: needs_sign_in(written),
+            needs_key: needs_key(written),
+            reaches: reaches(entries(written), &name),
             name,
         }
     }
@@ -249,7 +291,7 @@ impl InstallPlan {
 /// How well something called `names` fits the words `wanted`, which are in small letters: 4 when it is called exactly
 /// that, 3 when that is a word of its name, 2 when it is a part of it, 1 when only its description has it. `None` when
 /// it does not fit at all.
-fn fit(wanted: &str, names: [&str; 2], description: &str) -> Option<u8> {
+pub(crate) fn fit(wanted: &str, names: [&str; 2], description: &str) -> Option<u8> {
     if wanted.is_empty() {
         return Some(1);
     }
@@ -269,7 +311,43 @@ fn fit(wanted: &str, names: [&str; 2], description: &str) -> Option<u8> {
 
 impl Found {
     fn of(package: &CatalogPackage, name: String, shown: &PackageText, written: &Value) -> Self {
-        let definition = &package.definition;
+        let PackageDefinition { id, version, .. } = &package.definition;
+        let (from, kind) = (SourceKind::Catalog, kind(&package.definition));
+        let own = Self::unread(id.as_str().to_owned(), from, id.clone(), name, shown.clone(), kind);
+        Self { version: Some(version.clone()), ..own.read(written, &package.facts) }
+    }
+
+    /// One of which nobody knows more yet than what it is called and what it is about.
+    pub(crate) const fn unread(
+        id: String,
+        from: SourceKind,
+        package: PackageId,
+        name: String,
+        shown: PackageText,
+        kind: PackageKind,
+    ) -> Self {
+        Self {
+            id,
+            from,
+            package,
+            name,
+            shown,
+            version: None,
+            publisher: None,
+            source: None,
+            kind,
+            is_hosted: None,
+            needs_sign_in: false,
+            needs_key: false,
+            setup: None,
+            ports: Vec::new(),
+            app: None,
+            image: None,
+        }
+    }
+
+    /// The same with what its definition `written` says of where it runs and what it wants.
+    pub(crate) fn read(self, written: &Value, facts: &PackageFacts) -> Self {
         let entries = entries(written);
         let own = |pointer: &str| {
             entries.iter().filter(|entry| is_program(entry)).find_map(|entry| entry.pointer(pointer)).cloned()
@@ -278,17 +356,14 @@ impl Found {
         let listed = entries.iter().filter(|entry| is_program(entry)).map(ports).find(|ports| !ports.is_empty());
         let served = || entries.iter().find_map(own_port).map(|port| vec![port]);
         Self {
-            id: definition.id.clone(),
-            name,
-            shown: shown.clone(),
-            version: definition.version.clone(),
-            kind: kind(definition),
-            is_hosted: package.facts.is_hosted(),
-            needs_login: needs_sign_in(definition) || !package.facts.keys.is_empty(),
+            is_hosted: facts.is_hosted(),
+            needs_sign_in: needs_sign_in(written),
+            needs_key: needs_key(written),
             setup: own("/setup"),
             ports: listed.or_else(served).unwrap_or_default(),
             app: named("/appEndpoints/bundleId"),
             image: named("/container/image"),
+            ..self
         }
     }
 }
@@ -377,14 +452,15 @@ mod tests {
         };
         let facts = |id: &str| {
             let found = found(id);
-            (found.kind, found.is_hosted, found.needs_login)
+            (found.kind, found.is_hosted, found.needs_sign_in, found.needs_key)
         };
-        assert_eq!(facts("mcp:git"), (PackageKind::Connector, Some(false), false));
-        assert_eq!(facts("package:github"), (PackageKind::Connector, Some(true), true), "a key");
-        assert_eq!(facts("package:supabase"), (PackageKind::Package, Some(true), true), "a sign-in");
-        assert_eq!(facts("agent:bug-triage"), (PackageKind::Agent, Some(false), false));
+        assert_eq!(facts("mcp:git"), (PackageKind::Connector, Some(false), false, false));
+        assert_eq!(facts("package:github"), (PackageKind::Connector, Some(true), false, true));
+        assert_eq!(facts("package:supabase"), (PackageKind::Package, Some(true), true, false));
+        assert_eq!(facts("agent:bug-triage"), (PackageKind::Agent, Some(false), false, false));
         let git = found("mcp:git");
-        assert_eq!((git.name.as_str(), git.version.as_str()), ("git", "1.0.1"));
+        assert_eq!((git.name.as_str(), git.version.as_deref()), ("git", Some("1.0.1")));
+        assert_eq!((git.package.as_str(), git.from, git.publisher), ("mcp:git", SourceKind::Catalog, None));
         assert_eq!((git.setup, git.ports, git.app, git.image), (None, Vec::new(), None, None));
     }
 

@@ -126,6 +126,7 @@ pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
     AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
 };
+use codepuppy_extensions::sources::searched;
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
 };
@@ -1147,6 +1148,8 @@ pub struct ExtensionsHost {
     committed: Committed,
     /// The packages of this app that could not be installed, each with the reason.
     not_preinstalled: Known<Vec<(String, CustomizationError)>>,
+    /// What was read and looked for outside the catalogue.
+    outside: searched::Searches,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1346,6 +1349,7 @@ impl ExtensionsHost {
             attempts: HashMap::new(),
             committed: Committed::default(),
             not_preinstalled: Known::default(),
+            outside: searched::Searches::default(),
         };
         if let Some(recovered) = host.store.recover(now, true, TRUST_PROMPT_VERSION) {
             host.apply_recovered(recovered, now, true);
@@ -2149,7 +2153,8 @@ impl ExtensionsHost {
     /// What extensions from outside the catalogue are read by.
     pub(super) fn sources(&self) -> SystemSources {
         let CustomizationServices { http, terms, .. } = &self.services;
-        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone())
+        let lists = self.outside.lists.clone();
+        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone(), lists)
     }
 
     /// What a refresh asks the published catalog for.
@@ -2311,9 +2316,8 @@ impl ExtensionsHost {
         mut made: ConvertedLocal,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        let (id, facts) = (made.plugin.package_id(), PackageFacts::of(&made.plugin.definition));
-        let found = (&id.map_err(CustomizationError::Import)?, &facts);
-        match InstalledAs::of(found, &self.shelf, self.committed.others()) {
+        let installed_as = InstalledAs::of(&made, &self.shelf, self.committed.others());
+        match installed_as.map_err(CustomizationError::Import)? {
             InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
             InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
             InstalledAs::Itself => {}

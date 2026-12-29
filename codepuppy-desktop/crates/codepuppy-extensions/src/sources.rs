@@ -1,8 +1,10 @@
-//! Extensions from outside the catalogue: from a Git address, a folder on this computer or the list of a marketplace
+//! Extensions from outside the catalogue: from a Git address, a folder on this computer or the list of a marketplace, and
+//! what a search finds in the official marketplaces, npm and the MCP registry
 //! (`packages/ui-mac/src/main/plugin-sources.ts`). What is found becomes a package like any other
 //! ([`crate::conversion::plugin`]): it waits for the same consent, stands in the same ledger and is taken away the same.
 //!
 //! * [`address`]: what a typed address names.
+//! * [`search`]: what the sources have for some words, and the extension a hit is of.
 //! * [`desk`]: adding from a source, as the page has it from the press on.
 //!
 //! Everything that comes from outside is only read here, within limits of size and time, and nothing of it runs. What
@@ -11,17 +13,24 @@
 pub mod address;
 mod archive;
 pub mod desk;
+mod images;
 mod market;
+pub mod search;
+pub mod searched;
 
+use std::cell::Cell;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::primitives::Redacted;
 use serde_json::{Value, json};
 
 use self::address::{Address, GitHubPlace, encoded, is_commit};
 use self::archive::{ArchiveFault, Unpacked};
 pub use self::archive::{LARGEST_DOWNLOAD, LARGEST_FOLDER};
-use self::market::{Entry, LISTS, NPM, Place};
+use self::market::{Entry, LISTS, NPM, OFFICIAL, Place};
+use self::search::Lists;
 use crate::admission::canonical_json;
 use crate::conversion::local::{ConvertedLocal, package_id};
 use crate::conversion::plugin::{self, EntryFields, MANIFESTS, Node, PluginOrigin, Tree};
@@ -33,24 +42,82 @@ use crate::provenance::SourceKind;
 /// How long one source may take to come, and our own host before the source itself is asked.
 const DOWNLOAD_TIME: Duration = Duration::from_secs(600);
 const RELAY_TIME: Duration = Duration::from_secs(10);
-/// The repositories our own host has whole.
-const RELAYED: [&str; 2] = ["anthropics/claude-plugins-official", "openai/plugins"];
+/// The MCP registry, below which each server has a page of its own.
+const REGISTRY: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 
 /// Why an address did not answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FetchFault {
+    #[error("the source cannot be reached")]
     Network,
+    #[error("the source did not finish in time")]
+    Slow,
+    #[error("HTTP {0}")]
     Http(u16),
+    #[error("the source sent more than this app takes")]
     TooLarge,
+}
+
+/// Whoever waits for something. Once they are gone nothing is gained by going on with it.
+#[derive(Clone, Debug, Default)]
+pub struct Waiter(Option<Weak<()>>);
+
+impl Waiter {
+    fn of(one: &Arc<()>) -> Self {
+        Self(Some(Arc::downgrade(one)))
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.0.as_ref().is_some_and(|one| one.strong_count() == 0)
+    }
+
+    /// Whether it is `one` who waits.
+    fn is(&self, one: &Arc<()>) -> bool {
+        self.0.as_ref().is_some_and(|waits| waits.ptr_eq(&Arc::downgrade(one)))
+    }
+}
+
+/// What is asked of a server whose address came of a source.
+#[derive(Clone, Copy, Debug)]
+pub struct Question<'a> {
+    pub url: &'a str,
+    /// The kinds of answer that are taken.
+    pub accepts: &'a str,
+    /// What such a server hands out to anybody and wants to see again.
+    pub pass: Option<&'a Redacted<String>>,
+    pub time: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    const fn is_success(&self) -> bool {
+        matches!(self.status, 200..=299)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(own, _)| own.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
 }
 
 /// What this needs of the network and the computer. Every call waits.
 pub trait SourcePorts {
-    /// What `url` answers within `time`, of at most [`LARGEST_DOWNLOAD`] bytes.
-    fn fetch(&self, url: &str, time: Duration) -> Result<Vec<u8>, FetchFault>;
+    /// What `url` answers within `time`, of at most [`LARGEST_DOWNLOAD`] bytes. It is given up once `waiter` is gone.
+    fn fetch(&self, url: &str, time: Duration, waiter: &Waiter) -> Result<Vec<u8>, FetchFault>;
+    /// What a server answers, whatever that is. One that is not out in public is not asked.
+    fn ask(&self, question: &Question<'_>) -> Result<Answer, FetchFault>;
+    /// Lets `time` pass.
+    fn pause(&self, time: Duration);
     /// The host of ours that has the public sources too.
     fn relay(&self) -> &str;
     fn now(&self) -> MonotonicInstant;
+    /// What was read of the official marketplaces before. It is the same every time.
+    fn lists(&self) -> &Lists;
     /// The repository at `url` as it is now, with the commit that is; or what git says.
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String>;
     /// Where the folder `path` really is, and what is in it; or why it cannot be read.
@@ -71,7 +138,7 @@ pub trait SourcePorts {
 pub enum SourceRefusal {
     #[error("this is no address of a repository")]
     Address,
-    #[error("the source does not answer")]
+    #[error("{0}")]
     Fetch(FetchFault),
     #[error("what the source sent cannot be read")]
     Unreadable,
@@ -117,36 +184,58 @@ impl From<ArchiveFault> for SourceRefusal {
 /// Where our own host has what is at `url`, if it has it.
 fn relayed(url: &str) -> Option<String> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
-    let has = |archive: &str| {
-        RELAYED.iter().any(|one| archive.strip_prefix(one).is_some_and(|rest| rest.starts_with("/tar.gz/")))
-    };
+    // Of GitHub it has the official marketplaces.
+    let has =
+        |what: &str| OFFICIAL.iter().any(|(_, one)| path.strip_prefix(one).is_some_and(|rest| rest.starts_with(what)));
     match host {
         "registry.npmjs.org" => Some(format!("npmjs/{path}")),
-        "codeload.github.com" if has(path) => Some(format!("codeload/{path}")),
+        "registry.modelcontextprotocol.io" if path.starts_with("v0.1/") => Some(format!("mcp-registry/{path}")),
+        "codeload.github.com" if has("/tar.gz/") => Some(format!("codeload/{path}")),
+        "raw.githubusercontent.com" if has("/main/") => Some(format!("raw/{path}")),
         _ => None,
     }
 }
 
-/// What `url` has, as `read` reads it: from our own host if that has it and is quick, otherwise from where it is at home,
-/// in what is left of `time`.
-fn fetch<T>(
-    ports: &dyn SourcePorts,
-    url: &str,
+/// Reads what a source has, for as long as that may take.
+struct Reader<'a> {
+    ports: &'a dyn SourcePorts,
+    waiter: Waiter,
+    began: MonotonicInstant,
     time: Duration,
-    read: impl Fn(&[u8]) -> Option<T>,
-) -> Result<T, SourceRefusal> {
-    let began = ports.now();
-    if let Some(path) = relayed(url) {
-        let here = format!("https://{}/{path}", ports.relay());
-        if let Some(found) = ports.fetch(&here, time.min(RELAY_TIME)).ok().and_then(|content| read(&content)) {
-            return Ok(found);
+    /// Our own host did not have the last of it, or was slow: the rest comes from where it is at home.
+    is_without_relay: Cell<bool>,
+}
+
+impl<'a> Reader<'a> {
+    fn within(time: Duration, ports: &'a dyn SourcePorts) -> Self {
+        Self { ports, waiter: Waiter::default(), began: ports.now(), time, is_without_relay: Cell::new(false) }
+    }
+
+    fn left(&self) -> Duration {
+        self.time.saturating_sub(Duration::from_nanos(self.ports.now().saturating_elapsed_since(self.began)))
+    }
+
+    /// What `url` has, as `read` reads it: from our own host if that has it and is quick, otherwise from where it is at
+    /// home, in what is left of the time.
+    fn read<T>(&self, url: &str, read: impl Fn(&[u8]) -> Option<T>) -> Result<T, SourceRefusal> {
+        if let Some(path) = relayed(url).filter(|_| !self.is_without_relay.get() && !self.left().is_zero()) {
+            let here = format!("https://{}/{path}", self.ports.relay());
+            let found = self.ports.fetch(&here, self.left().min(RELAY_TIME), &self.waiter).ok();
+            if let Some(found) = found.and_then(|content| read(&content)) {
+                return Ok(found);
+            }
+            self.is_without_relay.set(true);
         }
+        let left = self.left();
+        if left.is_zero() {
+            return Err(SourceRefusal::Fetch(FetchFault::Slow));
+        }
+        read(&self.ports.fetch(url, left, &self.waiter).map_err(SourceRefusal::Fetch)?).ok_or(SourceRefusal::Unreadable)
     }
-    let left = time.saturating_sub(Duration::from_nanos(ports.now().saturating_elapsed_since(began)));
-    if left.is_zero() {
-        return Err(SourceRefusal::Fetch(FetchFault::Network));
+
+    fn read_json(&self, url: &str) -> Result<Value, SourceRefusal> {
+        self.read(url, |content| serde_json::from_slice(content).ok())
     }
-    read(&ports.fetch(url, left).map_err(SourceRefusal::Fetch)?).ok_or(SourceRefusal::Unreadable)
 }
 
 /// A folder that was captured, and where it is from (the `source` of a definition).
@@ -158,7 +247,7 @@ struct Captured {
 
 impl Captured {
     fn from_github(place: &GitHubPlace, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
-        let packed = fetch(ports, &place.archive(), DOWNLOAD_TIME, |content| Some(content.to_vec()))?;
+        let packed = Reader::within(DOWNLOAD_TIME, ports).read(&place.archive(), |content| Some(content.to_vec()))?;
         let Unpacked { commit, tree } = archive::unpack(&packed, LARGEST_FOLDER)?;
         let commit = commit.filter(|commit| is_commit(commit)).ok_or(SourceRefusal::Unreadable)?;
         if place.is_pinned() && commit != place.reference {
@@ -170,8 +259,7 @@ impl Captured {
     }
 
     fn from_npm(package: &str, version: Option<&str>, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
-        let url = format!("{NPM}/{}/{}", encoded(package), encoded(version.unwrap_or("latest")));
-        let said: Value = fetch(ports, &url, DOWNLOAD_TIME, |content| serde_json::from_slice(content).ok())?;
+        let said = Reader::within(DOWNLOAD_TIME, ports).read_json(&on_npm(package, version))?;
         let text = |pointer: &str| said.pointer(pointer).and_then(Value::as_str);
         let version = text("/version").filter(|_| text("/name") == Some(package)).ok_or(SourceRefusal::Changed)?;
         let archive = text("/dist/tarball").filter(|url| url.starts_with(&format!("{NPM}/")));
@@ -180,9 +268,14 @@ impl Captured {
         };
         let expected = integrity.split_whitespace().find_map(|one| decode_base64(one.strip_prefix("sha512-")?));
         let is_it = |content: &[u8]| Some(ports.sha512(content)) == expected;
-        let packed = fetch(ports, archive, DOWNLOAD_TIME, |content| is_it(content).then(|| content.to_vec()))?;
+        let packed = |content: &[u8]| is_it(content).then(|| content.to_vec());
+        let packed = Reader::within(DOWNLOAD_TIME, ports).read(archive, packed)?;
         let Unpacked { tree, .. } = archive::unpack(&packed, LARGEST_FOLDER)?;
-        let source = json!({ "kind": "npm", "locator": package, "version": version, "integrity": integrity });
+        // What npm has for this app is made for OpenCode.
+        let source = json!({
+            "kind": "npm", "locator": package, "ecosystem": Ecosystem::Opencode, "entryName": package,
+            "version": version, "integrity": integrity,
+        });
         Ok(Self { tree, source })
     }
 
@@ -204,12 +297,17 @@ impl Captured {
     }
 }
 
+/// Where npm says what `version` of `package` is, or its newest one.
+fn on_npm(package: &str, version: Option<&str>) -> String {
+    format!("{NPM}/{}/{}", encoded(package), encoded(version.unwrap_or("latest")))
+}
+
 /// What of `tree` is below `folder`, each by its path in that.
-fn below(tree: Tree, folder: &str) -> Tree {
-    if folder.is_empty() {
-        return tree;
-    }
-    let inside = |path: String| path.strip_prefix(folder)?.strip_prefix('/').map(str::to_owned);
+fn below(tree: impl IntoIterator<Item = (String, Node)>, folder: &str) -> Tree {
+    let inside = |path: String| match folder {
+        "" => Some(path),
+        folder => path.strip_prefix(folder)?.strip_prefix('/').map(str::to_owned),
+    };
     tree.into_iter().filter_map(|(path, node)| Some((inside(path)?, node))).collect()
 }
 
@@ -233,6 +331,7 @@ fn known_as(source: &Value, is_of_entry: bool) -> String {
             package_id("git", &canonical_json(&json!([repository, of("pluginPath"), entry])))
         }
         Some("npm") => package_id("npm", of("locator").unwrap_or_default()),
+        Some("mcp-registry") => package_id("registry", of("serverName").unwrap_or_default()),
         _ => package_id("folder", &canonical_json(&json!([of("locator"), of("entryName")]))),
     }
 }
@@ -255,9 +354,12 @@ pub struct Plugin {
 /// The list of plugins a repository or a folder has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Market {
+    /// Nothing is in it when only the list of an official marketplace was fetched.
     captured: Captured,
     ecosystem: Ecosystem,
     entries: Vec<(Entry, Place)>,
+    /// What it lists besides, of which this app gets nothing.
+    others: Vec<Entry>,
     /// The plugin it is itself, which its list does not name.
     itself: Option<ConvertedLocal>,
 }
@@ -308,19 +410,55 @@ impl Found {
         let Some((ecosystem, list)) = list else {
             return captured.converted(id, None, ports).map(|made| Self::plugin(made, ports));
         };
-        let entries = market::read(list, ecosystem).ok_or(SourceRefusal::Unreadable)?.into_iter();
-        let entries: Vec<_> = entries.filter_map(|mut entry| entry.place.take().map(|place| (entry, place))).collect();
-        let is_listed = entries.iter().any(|(_, place)| *place == Place::Folder(String::new()));
-        let is_plugin = !is_listed && MANIFESTS.iter().any(|manifest| file(manifest).is_some());
-        let itself = if is_plugin { captured.clone().converted(id, None, ports).ok() } else { None };
-        if entries.is_empty() && itself.is_none() {
+        let of_plugin = MANIFESTS.iter().any(|manifest| file(manifest).is_some()).then(|| captured.clone());
+        let mut market = Market::listing(list, ecosystem, captured.source.clone()).ok_or(SourceRefusal::Unreadable)?;
+        let is_listed = market.entries.iter().any(|(_, place)| *place == Place::Folder(String::new()));
+        market.captured = captured;
+        market.itself = of_plugin.filter(|_| !is_listed).and_then(|plugin| plugin.converted(id, None, ports).ok());
+        if market.entries.is_empty() && market.itself.is_none() {
             return Err(SourceRefusal::Nothing);
         }
-        Ok(Self::Market(Box::new(Market { captured, ecosystem, entries, itself })))
+        Ok(Self::Market(Box::new(market)))
     }
 }
 
 impl Market {
+    /// The one at `source` whose list is `content`, by that alone.
+    fn listing(content: &[u8], ecosystem: Ecosystem, source: Value) -> Option<Self> {
+        let (mut entries, mut others) = (Vec::new(), Vec::new());
+        for mut entry in market::read(content, ecosystem)? {
+            match entry.place.take() {
+                Some(place) => entries.push((entry, place)),
+                None => others.push(entry),
+            }
+        }
+        Some(Self { captured: Captured { tree: Tree::new(), source }, ecosystem, entries, others, itself: None })
+    }
+
+    /// The official one for `ecosystem` by its list alone, which says of each plugin where it is.
+    fn official(ecosystem: Ecosystem, reader: &Reader<'_>) -> Result<Self, SourceRefusal> {
+        let of = |known: [(Ecosystem, &'static str); 2]| known.into_iter().find(|(own, _)| *own == ecosystem);
+        let nothing = SourceRefusal::Nothing;
+        let ((_, repository), (_, list)) = of(OFFICIAL).zip(of(LISTS)).ok_or(nothing)?;
+        let url = format!("https://raw.githubusercontent.com/{repository}/main/{list}");
+        let (repository, reference) = (repository.to_owned(), String::from("HEAD"));
+        let source = on_github(&GitHubPlace { repository, reference, folder: String::new() });
+        reader.read(&url, |content| Self::listing(content, ecosystem, source.clone()))
+    }
+
+    /// The same one with everything that is in its repository, where that still has `chosen` as it was shown.
+    fn whole(&self, chosen: &(Entry, Place), ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
+        let page = self.captured.source["repository"].as_str().and_then(GitHubPlace::read);
+        let place = page.map(|page| GitHubPlace { reference: String::from("refs/heads/main"), ..page });
+        let mut captured = Captured::from_github(&place.ok_or(SourceRefusal::Changed)?, ports)?;
+        // It is the marketplace whichever branch that is on.
+        captured.source["locator"] = self.captured.source["locator"].clone();
+        match Found::of(captured, ports)? {
+            Found::Market(market) if market.entries.contains(chosen) => Ok(*market),
+            _ => Err(SourceRefusal::Changed),
+        }
+    }
+
     /// What it has, in its own order; the plugin it is itself last.
     pub fn offers(&self) -> Vec<Offer> {
         let itself = self.itself.iter().map(|made| {
@@ -340,8 +478,11 @@ impl Market {
     /// The one at `at` of [`Self::offers`].
     pub fn take(&self, at: usize, ports: &dyn SourcePorts) -> Result<Found, SourceRefusal> {
         let made = match self.entries.get(at) {
-            Some((entry, place)) => {
-                let fetched = self.fetched(entry, place, ports)?;
+            Some(chosen @ (entry, place)) => {
+                let is_its_own = matches!(place, Place::Folder(_) | Place::Command { .. });
+                let whole =
+                    if is_its_own && self.captured.tree.is_empty() { Some(self.whole(chosen, ports)?) } else { None };
+                let fetched = whole.as_ref().unwrap_or(self).fetched(entry, place, ports)?;
                 fetched.converted(self.id_of(entry, place), entry.fields.as_ref(), ports)?
             }
             None => self.itself.clone().ok_or(SourceRefusal::Changed)?,
@@ -380,7 +521,10 @@ impl Market {
     fn fetched(&self, entry: &Entry, place: &Place, ports: &dyn SourcePorts) -> Result<Captured, SourceRefusal> {
         let mut source = self.source_of(entry, place);
         let tree = match place {
-            Place::Folder(folder) => below(self.captured.tree.clone(), folder),
+            Place::Folder(folder) => {
+                let own = self.captured.tree.iter().filter(|(path, _)| path.starts_with(folder.as_str()));
+                below(own.map(|(path, node)| (path.clone(), node.clone())), folder)
+            }
             Place::Git(place) => {
                 let found = Captured::from_github(place, ports)?;
                 source["commit"] = found.source["commit"].clone();

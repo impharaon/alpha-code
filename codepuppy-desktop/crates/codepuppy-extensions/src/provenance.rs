@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 use crate::admission::canonical_json;
 use crate::catalog_shelf::CatalogShelf;
+use crate::conversion::ConversionRefusal;
+use crate::conversion::local::ConvertedLocal;
 use crate::facts::PackageFacts;
 
 /// How the user came by a package.
@@ -96,6 +98,8 @@ pub struct Provenance {
     pub not_running: Vec<NotRunning>,
     /// What it runs, as far as that tells it from others. A connector the user typed is told from everything.
     runs: Option<String>,
+    /// All that each of its connectors is started with or reached by; `None` where what it says is not all there is to it.
+    starts: BTreeSet<Option<String>>,
     /// The files of what of it is no connector.
     carries: BTreeSet<Sha256Digest>,
 }
@@ -112,22 +116,44 @@ pub enum InstalledAs {
 
 impl InstalledAs {
     /// What `found` is installed as beside what is `installed` from elsewhere. One the user pointed at is not the one
-    /// of the catalogue as soon as anything in it reads differently: the released client went by the names of its
-    /// skills, and installed the catalogue's in place of somebody's own version.
+    /// of the catalogue as soon as anything in it reads or is started differently, or it brings a key which that one
+    /// would ask for: the released client went by the names of its skills and by which package a connector starts, and
+    /// installed the catalogue's in place of somebody's own version. One that is there follows the place it is from.
     pub fn of<'a>(
-        found: (&PackageId, &PackageFacts),
+        found: &ConvertedLocal,
         shelf: &CatalogShelf,
         installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
-    ) -> Self {
-        let (id, found) = found;
-        if let Some(listed) = shelf.stands_for(found) {
-            return Self::Listed(listed.clone());
+    ) -> Result<Self, ConversionRefusal> {
+        Self::known_by(&PackageFacts::of(&found.plugin.definition), found, shelf, installed)
+    }
+
+    /// The same of what the assistant `made` for the user, which may turn out to be one that somebody else has.
+    pub(crate) fn of_made<'a>(
+        made: &ConvertedLocal,
+        shelf: &CatalogShelf,
+        installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
+    ) -> Result<Self, ConversionRefusal> {
+        let definition = &made.plugin.definition;
+        let provenance = Provenance { runs: runs(definition), ..Provenance::of(definition) };
+        Self::known_by(&PackageFacts { provenance, ..PackageFacts::of(definition) }, made, shelf, installed)
+    }
+
+    fn known_by<'a>(
+        facts: &PackageFacts,
+        found: &ConvertedLocal,
+        shelf: &CatalogShelf,
+        installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
+    ) -> Result<Self, ConversionRefusal> {
+        let id = found.plugin.package_id()?;
+        let mut installed: Vec<_> = installed.into_iter().collect();
+        if installed.iter().any(|(there, _)| **there == id) {
+            return Ok(Self::Itself);
         }
-        let same: Vec<_> = installed.into_iter().filter(|(_, one)| one.provenance.is_same(&found.provenance)).collect();
-        match same.first() {
-            Some((other, _)) if !same.iter().any(|(one, _)| *one == id) => Self::Instead((*other).clone()),
-            _ => Self::Itself,
+        if let Some(listed) = shelf.stands_for(facts).filter(|_| found.secrets.is_empty()) {
+            return Ok(Self::Listed(listed.clone()));
         }
+        installed.retain(|(_, there)| there.provenance.is_same(&facts.provenance));
+        Ok(installed.first().map_or(Self::Itself, |(there, _)| Self::Instead((*there).clone())))
     }
 }
 
@@ -159,13 +185,9 @@ impl Provenance {
             place: place.join(" · "),
             not_running: list(value, "diagnostics").iter().filter_map(NotRunning::of).collect(),
             runs: runs(value).filter(|_| kind != SourceKind::Own),
+            starts: entries(value, "mcp").map(|connector| starts(connector, value)).collect(),
             carries: carries(value),
         }
-    }
-
-    /// The same of a plugin the assistant makes for the user. It may turn out to be one that somebody else has.
-    pub(crate) fn of_made(value: &Value) -> Self {
-        Self { runs: runs(value), ..Self::of(value) }
     }
 
     /// Whether what is from here and what is from there is one extension: it is called the same and runs the same.
@@ -173,9 +195,13 @@ impl Provenance {
         self.runs.is_some() && self.runs == other.runs
     }
 
-    /// Whether `other` is the same and has every file that is read of this one.
+    /// Whether `other` is the same, starts and reaches it all in the same way and has every file that is read of this
+    /// one.
     pub(crate) fn is_all_in(&self, other: &PackageFacts) -> bool {
-        self.is_same(&other.provenance) && self.carries.iter().all(|file| other.files.contains(file))
+        self.is_same(&other.provenance)
+            && !self.starts.contains(&None)
+            && self.starts == other.provenance.starts
+            && self.carries.iter().all(|file| other.files.contains(file))
     }
 }
 
@@ -193,13 +219,61 @@ fn carries(value: &Value) -> BTreeSet<Sha256Digest> {
     files.filter_map(|node| Sha256Digest::parse_prefixed(&of(node, "digest")?).ok()).collect()
 }
 
+fn entries<'a>(value: &'a Value, kind: &'static str) -> impl Iterator<Item = &'a Value> {
+    list(value, "entries").iter().filter(move |entry| entry.get("kind").and_then(Value::as_str) == Some(kind))
+}
+
+/// All that the connector `entry` of the definition `package` is called, started with and reached by. `None` for one that
+/// is given a file of its package: only the file says what that is.
+fn starts(entry: &Value, package: &Value) -> Option<String> {
+    let mut entry = meant(entry, package)?;
+    let said = entry.as_object_mut()?;
+    // Which it is in its package, where that says so, and what is told of it.
+    for told in ["id", "sourcePath", "display", "declaredTools"] {
+        said.remove(told);
+    }
+    said.entry("defaultEnabled").or_insert(true.into());
+    said.entry("forwardEnvironment").or_insert(json!([]));
+    if let Some(headers) = said.get_mut("headers").and_then(Value::as_object_mut) {
+        *headers =
+            std::mem::take(headers).into_iter().map(|(name, value)| (name.to_ascii_lowercase(), value)).collect();
+    }
+    // Whoever is reached asks for a sign-in by itself. That there is none, or how it goes, is what a package says.
+    let sign_in = said.remove("oauth").unwrap_or_default();
+    let sign_in = if sign_in.is_object() { sign_in.get("oauth").cloned().unwrap_or_default() } else { sign_in };
+    said.insert(String::from("oauth"), sign_in);
+    Some(canonical_json(&entry))
+}
+
+/// `said` in the definition `package`, with what a key and a setting are to it in the place of what it calls them.
+fn meant(said: &Value, package: &Value) -> Option<Value> {
+    let named = |field: &str| said.get(field).and_then(Value::as_str);
+    if let Some(id) = named("secret") {
+        let mut needs =
+            list(package, "secrets").iter().filter(|need| need.get("id").and_then(Value::as_str) == Some(id));
+        return Some(json!({ "secret": needs.any(|need| need.get("optional") == Some(&true.into())) }));
+    }
+    if let Some(key) = named("option") {
+        return Some(json!({ "option": package.get("options")?.get(key)? }));
+    }
+    if named("executable").is_some() || matches!(named("binding"), Some("pluginRoot" | "skillDir")) {
+        return None;
+    }
+    match said {
+        Value::Object(fields) => {
+            let fields = fields.iter().map(|(name, value)| Some((name.clone(), meant(value, package)?)));
+            fields.collect::<Option<_>>().map(Value::Object)
+        }
+        Value::Array(items) => items.iter().map(|item| meant(item, package)).collect::<Option<_>>().map(Value::Array),
+        other => Some(other.clone()),
+    }
+}
+
 /// What the package of the definition `value` is called and runs: its connectors, each by the address or the program and
 /// what that starts in whichever version, and its skills. `None` for one that has neither, or a connector of which that
 /// is only known once it is set up.
 fn runs(value: &Value) -> Option<String> {
-    let entries = || list(value, "entries").iter();
-    let is = |entry: &&Value, kind: &str| entry.get("kind").and_then(Value::as_str) == Some(kind);
-    let connectors = entries().filter(|entry| is(entry, "mcp")).map(|entry| {
+    let connectors = entries(value, "mcp").map(|entry| {
         let transport = entry.get("transport")?.as_str()?;
         if transport == "stdio" {
             return Some(canonical_json(&json!([transport, started(list(entry, "command"))?])));
@@ -209,7 +283,7 @@ fn runs(value: &Value) -> Option<String> {
         Some(canonical_json(&json!([transport, literal(entry.get("url")?)?, sent])))
     });
     let connectors: BTreeSet<String> = connectors.collect::<Option<_>>()?;
-    let skills = entries().filter(|entry| is(entry, "skill"));
+    let skills = entries(value, "skill");
     let skills: BTreeSet<&str> = skills.filter_map(|entry| entry.get("sourceName")?.as_str()).collect();
     if connectors.is_empty() && skills.is_empty() {
         return None;
@@ -238,6 +312,7 @@ fn literal(text: &Value) -> Option<String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::conversion::ConvertedPlugin;
 
     fn at(source: Value) -> Provenance {
         Provenance::of(&json!({ "source": source }))
@@ -355,39 +430,160 @@ mod tests {
     }
 
     /// The definition of a skill that reads `text`, in the package `id` called `name` from a source of this `kind`.
-    fn skill(id: &str, name: &str, kind: &str, text: &str) -> (PackageId, PackageFacts) {
+    fn skill(id: &str, name: &str, kind: &str, text: &str) -> Value {
         let digest = Sha256Digest::hash_bytes(text.as_bytes()).to_prefixed();
-        let value = json!({
-            "name": name, "source": { "kind": kind },
+        json!({
+            "id": id, "name": name, "source": { "kind": kind },
             "entries": [{ "kind": "skill", "sourceName": "write", "sourcePath": "write/SKILL.md", "directory": "write" }],
             "tree": [
                 { "kind": "file", "path": "write/SKILL.md", "digest": digest },
                 { "kind": "file", "path": "README.md", "digest": Sha256Digest::hash_bytes(id.as_bytes()).to_prefixed() },
             ],
-        });
-        (PackageId::new(id).unwrap(), PackageFacts::of(&value))
+        })
+    }
+
+    /// Whether what `found` defines is in all of it what the catalogue lists as `listed`.
+    fn is_all_in(found: &Value, listed: &Value) -> bool {
+        PackageFacts::of(found).provenance.is_all_in(&PackageFacts::of(listed))
     }
 
     #[test]
     fn the_same_extension_from_elsewhere_takes_the_place_of_the_one_that_is_there() {
         let shelf = CatalogShelf::default();
-        let as_of = |found: &(PackageId, PackageFacts), there: &[&(PackageId, PackageFacts)]| {
-            InstalledAs::of((&found.0, &found.1), &shelf, there.iter().map(|(id, facts)| (id, facts)))
+        let as_of = |found: &Value, there: &[&Value]| {
+            let there: Vec<_> = there.iter().map(|it| (it["id"].as_str().unwrap(), PackageFacts::of(it))).collect();
+            let there: Vec<_> = there.into_iter().map(|(id, facts)| (PackageId::new(id).unwrap(), facts)).collect();
+            let plugin = ConvertedPlugin { definition: found.clone(), ..ConvertedPlugin::default() };
+            let found = ConvertedLocal { plugin, secrets: Vec::new() };
+            InstalledAs::of(&found, &shelf, there.iter().map(|(id, facts)| (id, facts)))
         };
         let (found, newer) = (skill("git:a", "kit", "git", "one"), skill("claude:a", "Kit", "marketplace", "two"));
         let other = skill("git:b", "other", "git", "one");
-        assert_eq!(as_of(&found, &[]), InstalledAs::Itself);
-        assert_eq!(as_of(&found, &[&other, &newer]), InstalledAs::Instead(newer.0.clone()));
-        assert_eq!(as_of(&found, &[&newer, &found]), InstalledAs::Itself, "it is there itself");
+        assert_eq!(as_of(&found, &[]), Ok(InstalledAs::Itself));
+        let instead = InstalledAs::Instead(PackageId::new("claude:a").unwrap());
+        assert_eq!(as_of(&found, &[&other, &newer]), Ok(instead));
+        assert_eq!(as_of(&found, &[&newer, &found]), Ok(InstalledAs::Itself), "it is there itself");
+        assert_eq!(
+            as_of(&skill("git:a", "kit", "git", "three"), &[&newer, &skill("git:a", "Kitten", "git", "one")]),
+            Ok(InstalledAs::Itself),
+            "it was called something else then"
+        );
     }
 
     /// Somebody's own version of an extension of the catalogue is called the same and has the same skills.
     #[test]
     fn one_that_reads_differently_is_not_all_in_the_other() {
         let (found, listed) = (skill("git:a", "kit", "git", "one"), skill("package:kit", "kit", "listing", "one"));
-        assert!(found.1.provenance.is_all_in(&listed.1), "whatever else is in the folder");
+        assert!(is_all_in(&found, &listed), "whatever else is in the folder");
         let changed = skill("git:a", "kit", "git", "one more");
-        assert!(changed.1.provenance.is_same(&listed.1.provenance) && !changed.1.provenance.is_all_in(&listed.1));
+        assert!(Provenance::of(&changed).is_same(&Provenance::of(&listed)) && !is_all_in(&changed, &listed));
+    }
+
+    /// The definition of `id` as alpha-web published it.
+    fn published(id: &str) -> Value {
+        let bundle = include_str!("../../../tests/samples/catalog-v2/snapshot.json");
+        let bundle: Value = serde_json::from_str(bundle).unwrap();
+        let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(payload).unwrap();
+        let mut packages = payload["packages"].as_array().unwrap().iter();
+        packages.find(|package| package["id"] == id).unwrap()["manifest"].clone()
+    }
+
+    /// The published package `listed` as somebody's own folder has it, with `now` in the place of what its connector says.
+    fn of_a_folder(listed: &Value, now: Value) -> Value {
+        let mut own = listed.clone();
+        own["id"] = "folder:own".into();
+        own["source"] = json!({ "kind": "folder", "locator": "/me/own" });
+        let connector = own["entries"].as_array_mut().unwrap().iter_mut().find(|entry| entry["kind"] == "mcp");
+        let connector = connector.unwrap().as_object_mut().unwrap();
+        connector.insert(String::from("id"), "mcp:own".into());
+        connector.insert(String::from("sourcePath"), ".mcp.json".into());
+        connector.extend(now.as_object().unwrap().clone());
+        own
+    }
+
+    /// Somebody who pins the Python their server runs on chose something else than what the catalogue starts, though both
+    /// start the same package. The released client left out every switch, the version and whatever stands behind it.
+    #[test]
+    fn one_that_is_started_in_another_way_is_not_all_in_the_other() {
+        let fetch = published("mcp:fetch");
+        let started_with = |now: Value| {
+            let own = of_a_folder(&fetch, now);
+            assert!(Provenance::of(&own).is_same(&Provenance::of(&fetch)), "{own}");
+            is_all_in(&own, &fetch)
+        };
+        // What a folder leaves out, and what it says that holds anyway.
+        let anyway = json!({ "forwardEnvironment": [], "defaultEnabled": true, "display": { "name": "Fetch" } });
+        assert!(started_with(json!({})) && started_with(anyway));
+        let with = "--with=mcp==1.29.0";
+        for now in [
+            json!({ "command": [["uvx"], ["--python=3.12"], [with], ["mcp-server-fetch@2026.6.4"]] }),
+            json!({ "command": [["uvx"], [with], ["mcp-server-fetch@2026.6.5"]] }),
+            json!({ "command": [["uvx"], [with], ["mcp-server-fetch"]] }),
+            json!({ "command": [["uvx"], [with], ["mcp-server-fetch@2026.6.4"], ["--ignore-robots-txt"]] }),
+            json!({ "environment": { "HTTPS_PROXY": ["http://127.0.0.1:7890"] } }),
+            json!({ "forwardEnvironment": [{ "name": "HTTPS_PROXY", "source": "local" }] }),
+            json!({ "cwd": [{ "binding": "projectDir" }] }),
+            json!({ "timeoutMs": 5_000 }),
+            json!({ "loopbackPorts": [9876] }),
+            json!({ "defaultEnabled": false }),
+            json!({ "sourceName": "web" }),
+        ] {
+            assert!(!started_with(now.clone()), "{now}");
+        }
+        // What stands in a file of the folder is not said by its name.
+        let from_file =
+            json!({ "command": [["uvx"], ["kit"], ["--config"], [{ "binding": "pluginRoot" }, "/own.toml"]] });
+        let kit = of_a_folder(&fetch, from_file);
+        assert!(Provenance::of(&kit).is_same(&Provenance::of(&kit)) && !is_all_in(&kit, &kit));
+    }
+
+    /// A server is reached with what each header says, and signed in to as the package says.
+    #[test]
+    fn one_that_is_reached_in_another_way_is_not_all_in_the_other() {
+        let github = published("package:github-official");
+        let headers = |toolsets: &str, need: &str| {
+            let own = json!({ "headers": {
+                "authorization": ["Bearer ", { "secret": need }], "X-MCP-Readonly": ["true"], "X-MCP-Toolsets": [toolsets],
+            }, "officialRecipe": "github-remote-v1" });
+            of_a_folder(&github, own)
+        };
+        let named = |mut own: Value, need: Value| {
+            own["secrets"] = json!([need]);
+            own
+        };
+        // By which id it asks for the key is only known here.
+        let own = named(headers("repos", "need_1"), json!({ "id": "need_1", "label": "Token" }));
+        assert!(is_all_in(&own, &github));
+        let more = named(headers("all", "need_1"), json!({ "id": "need_1", "label": "Token" }));
+        assert!(Provenance::of(&more).is_same(&Provenance::of(&github)) && !is_all_in(&more, &github));
+        let optional = named(headers("repos", "need_1"), json!({ "id": "need_1", "label": "Token", "optional": true }));
+        assert!(!is_all_in(&optional, &github), "it does without");
+
+        let supabase = published("package:supabase");
+        let sign_in = |own: Value| {
+            let mut offered =
+                json!({ "id": "login_1", "componentId": "mcp:own", "kind": "mcp-oauth", "required": false });
+            offered.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+            of_a_folder(&supabase, json!({ "oauth": offered }))
+        };
+        assert!(is_all_in(&sign_in(json!({})), &supabase), "the server asks for it either way");
+        assert!(!is_all_in(&sign_in(json!({ "oauth": { "clientId": "mine" } })), &supabase));
+        assert!(!is_all_in(&of_a_folder(&supabase, json!({ "oauth": false })), &supabase));
+    }
+
+    /// What a setting stands for is what the package says of it.
+    #[test]
+    fn one_that_is_set_up_in_another_way_is_not_all_in_the_other() {
+        let mut listed = published("mcp:fetch");
+        let command = json!([["uvx"], ["mcp-server-fetch"], ["--user-agent"], [{ "option": "agent" }]]);
+        listed["entries"][0]["command"] = command;
+        let agent = |default: &str| json!({ "agent": { "type": "string", "title": "Agent", "default": default } });
+        listed["options"] = agent("one");
+        let mut own = of_a_folder(&listed, json!({}));
+        assert!(is_all_in(&own, &listed));
+        own["options"] = agent("two");
+        assert!(!is_all_in(&own, &listed));
     }
 
     /// What the user typed is theirs: nothing takes its place because it runs the same.

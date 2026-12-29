@@ -22,6 +22,7 @@ mod import;
 mod list;
 mod look;
 mod options;
+mod outside;
 mod own_connector;
 mod prompt;
 mod said;
@@ -44,6 +45,7 @@ pub use look::{Opened, PageLook, ToolsLook};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
+pub use outside::{OutsideHit, OutsideView, SourceFailure, hit_key, source_failure_key};
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
 pub use said::{Said, Told};
 pub use sources::{NotRunning, Origin, SOURCE_ADD_KEY, SOURCE_ADDRESS_KEY, SourceOffer, SourcesView, source_offer_key};
@@ -589,6 +591,8 @@ pub struct ViewProps {
     pub own_connector: OwnConnectorView,
     /// What is added from outside the catalog.
     pub sources: SourcesView,
+    /// What the search finds there.
+    pub outside: OutsideView,
     /// Discovered Claude Code and Codex setups shown on the import page.
     pub foreign: ForeignImportView,
     /// The options of the package that is shown.
@@ -711,6 +715,16 @@ pub enum FeatureAction {
     AddFromAddress,
     /// Adds the one at this index of the list a marketplace has.
     AddFromMarket(usize),
+    /// Adds the hit with this id.
+    AddFound(String),
+    /// Asks the sources that did not answer once more.
+    SearchAgain,
+    /// Shows why the source at this place did not answer, or no longer.
+    Diagnose(usize),
+    CopyDiagnosis {
+        source: usize,
+        text: String,
+    },
     /// Toggles selection of the discovered Claude Code / Codex entry at this index.
     ToggleForeign(usize),
     /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
@@ -749,7 +763,8 @@ impl FeatureAction {
             | Self::AllowConsent(_)
             | Self::ConfirmInstall(_)
             | Self::AddFromAddress
-            | Self::AddFromMarket(_) => &[DrawnFor::Account],
+            | Self::AddFromMarket(_)
+            | Self::AddFound(_) => &[DrawnFor::Account],
             // The rules of the tools are those of an account, for every folder or for one.
             Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
@@ -759,6 +774,9 @@ impl FeatureAction {
             | Self::ShowTab(_)
             | Self::Calls(_)
             | Self::ClearSearch
+            | Self::SearchAgain
+            | Self::Diagnose(_)
+            | Self::CopyDiagnosis { .. }
             | Self::Open(_)
             | Self::OpenOptions(_)
             | Self::CloseDialog
@@ -825,6 +843,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     .or_else(|| account::intent_action(props, intent))
     .or_else(|| own_connector::intent_action(props, intent))
     .or_else(|| sources::intent_action(props, intent))
+    .or_else(|| outside::intent_action(props, intent))
     .or_else(|| foreign::intent_action(props, intent))
     .or_else(|| written::intent_action(props, intent))
     .or_else(|| builtin::intent_action(props, intent))

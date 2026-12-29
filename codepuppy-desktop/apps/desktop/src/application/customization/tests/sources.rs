@@ -10,7 +10,7 @@ const MARKETPLACE: &str = "https://github.com/anthropics/claude-plugins-official
 /// Our own host has the official marketplaces.
 const ITS_ARCHIVE: &str = "https://github-hk.codepuppy.cn/codeload/anthropics/claude-plugins-official/tar.gz/HEAD";
 
-fn recorded(path: &str) -> Vec<u8> {
+pub(super) fn recorded(path: &str) -> Vec<u8> {
     read(&repo(&format!("packages/ext/test-fixtures/plugin-helper/{path}")))
 }
 
@@ -263,4 +263,57 @@ fn a_plugin_folder_is_chosen_in_the_window_of_the_system() {
     answer(&mut rt, empty.parent());
     assert_eq!((notice(&rt), error(&rt)), (says(Message::CustomizationSourceNothing), None));
     assert!(page(&rt).component::<Dialog>("customization/source").is_none());
+}
+
+/// The catalogue has the same server. Whoever pins the Python it runs on in a folder of their own gets that one, and not
+/// the catalogue's, which starts it without.
+#[test]
+fn a_folder_that_starts_a_server_of_the_catalogue_in_another_way_stays_what_the_user_chose() {
+    let desk = Desk::new("source-switches");
+    let payload = json_file(&format!("{SEED}/snapshot.json"))["channels"]["stable"]["payload"]["body"].take();
+    let payload: Value = serde_json::from_str(payload.as_str().unwrap()).unwrap();
+    let mut published = payload["packages"].as_array().unwrap().iter();
+    let published = &published.find(|package| package["id"] == "mcp:fetch").unwrap()["manifest"];
+    let mut offer = Offer::connector(false);
+    let mut connector = published["entries"][0].clone();
+    connector["sourcePath"] = json!("README.md");
+    offer.definition["entries"] = json!([connector]);
+    for own in ["id", "name", "presentation"] {
+        offer.definition[own] = published[own].clone();
+    }
+    desk.web.publish(1, &[offer]);
+
+    let folder = desk.root.join("other-tool/fetch");
+    let write = |path: &str, content: &Value| {
+        let content = content.to_string();
+        write_durable(&folder.join(path), content.as_bytes(), Confidentiality::Ordinary, &PlatformWriteHardening)
+            .unwrap();
+    };
+    write(".claude-plugin/plugin.json", &json!({ "name": "fetch", "description": "Reads the web" }));
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    refresh(&mut rt);
+    let add = |rt: &mut Runtime<WindowShell>, arguments: &[&str]| {
+        write(".mcp.json", &json!({ "mcpServers": { "fetch": { "command": "uvx", "args": arguments } } }));
+        choose_in(rt, ADD_KEY, Message::CustomizationAddFolder);
+        answer(rt, Some(&folder));
+        assert_eq!(error(rt), None);
+        let started = desk.published()["packages"].as_array().unwrap().clone();
+        let started = started.iter().flat_map(|package| package["entries"].as_array().unwrap().clone());
+        let started: Vec<_> = started.map(|entry| entry["entry"]["command"].clone()).collect();
+        (installed(rt).into_iter().map(|(_, from)| from).collect::<Vec<_>>(), json!(started))
+    };
+    let of_folder = vec![Message::CustomizationFromFolder];
+    let own = add(&mut rt, &["--python=3.12", "mcp-server-fetch"]);
+    assert_eq!(own, (of_folder.clone(), json!([[["uvx"], ["--python=3.12"], ["mcp-server-fetch"]]])));
+    // It is there now, and follows its folder whatever that says.
+    let (arguments, command) =
+        (["--with=mcp==1.29.0", "mcp-server-fetch@2026.6.4"], &published["entries"][0]["command"]);
+    assert_eq!(add(&mut rt, &arguments), (of_folder, json!([command])));
+    let card = cards(&rt, "customization/installed/").remove(0).0;
+    press(&mut rt, &open_key(&card));
+    choose(&mut rt, Message::CustomizationRemove);
+    assert_eq!((error(&rt), desk.installed_count()), (None, 0));
+    // What the catalogue starts in all of it the same way is the catalogue's.
+    assert_eq!(add(&mut rt, &arguments), (vec![Message::NavCustomization], json!([command])));
 }

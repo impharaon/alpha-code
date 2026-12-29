@@ -27,6 +27,9 @@ const FIELDS: [&str; 10] = [
 /// Where a repository has its list, by whose form that has.
 pub(super) const LISTS: [(Ecosystem, &str); 2] =
     [(Ecosystem::Claude, ".claude-plugin/marketplace.json"), (Ecosystem::Codex, ".agents/plugins/marketplace.json")];
+/// The repository of the official marketplace of each.
+pub(super) const OFFICIAL: [(Ecosystem, &str); 2] =
+    [(Ecosystem::Claude, "anthropics/claude-plugins-official"), (Ecosystem::Codex, "openai/plugins")];
 
 /// Where the plugin of an entry is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +52,8 @@ pub(super) enum Place {
 pub(super) struct Entry {
     pub name: String,
     pub description: String,
+    /// Who made it, as the marketplace says.
+    pub author: Option<String>,
     pub fields: Option<EntryFields>,
     /// `None` for a source this app gets nothing from.
     pub place: Option<Place>,
@@ -69,9 +74,11 @@ pub(super) fn read(content: &[u8], ecosystem: Ecosystem) -> Option<Vec<Entry>> {
         let source = entry.get("source")?;
         let is_local = ecosystem == Ecosystem::Codex && source.get("source").is_some_and(|kind| kind == "local");
         let place = place(if is_local { source.get("path")? } else { source });
+        let author = entry.pointer("/author/name").or(entry.get("author")).and_then(Value::as_str);
         Some(Entry {
             name: name.to_owned(),
             description: text("description").unwrap_or_default().to_owned(),
+            author: author.filter(|author| !author.trim().is_empty()).map(str::to_owned),
             fields,
             place,
         })
@@ -121,7 +128,7 @@ fn place(source: &Value) -> Option<Place> {
 }
 
 /// The name of a package and the version that stands after it.
-fn package(named: &str) -> Option<(&str, Option<&str>)> {
+pub(super) fn package(named: &str) -> Option<(&str, Option<&str>)> {
     let split = named.rsplit_once('@').filter(|(package, _)| !package.is_empty());
     let (package, version) = split.map_or((named, None), |(package, version)| (package, Some(version)));
     let is_part = |part: &str| {

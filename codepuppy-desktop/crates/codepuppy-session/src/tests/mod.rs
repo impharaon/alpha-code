@@ -13,6 +13,7 @@ mod facts;
 mod files;
 mod helpers;
 mod identity;
+mod kept_whole;
 mod left_by_another;
 mod media_prefetch;
 mod model;

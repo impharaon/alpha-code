@@ -518,7 +518,7 @@ pub struct UnsentTexts {
     pressed: Press,
     drafts: BTreeMap<DraftId, KeptDraft>,
     /// The comments that are being written, with what the user typed in them.
-    writing: Vec<CommentWriting>,
+    pub(crate) writing: Vec<CommentWriting>,
     pub(crate) outgoing: BTreeMap<MessageId, PersistedOutgoing>,
     /// Those of all these messages that are commands.
     commands: BTreeMap<MessageId, CommandSent>,
@@ -570,6 +570,70 @@ struct Document {
     given_back: BTreeMap<MessageId, SessionId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     called: Vec<KeptCall>,
+}
+
+#[cfg(test)]
+impl UnsentTexts {
+    /// The kinds of things of which nothing is in here. Whoever gives it another kind names that here as well.
+    pub(crate) fn lacks(&self) -> Vec<&'static str> {
+        let Self {
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            commands,
+            goes_on,
+            last,
+            models,
+            left,
+            summaries,
+            given_back,
+            called,
+            deleted: _,
+        } = self;
+        let mut has = BTreeMap::from([
+            ("pressed", *pressed != Press::default()),
+            ("writing", !writing.is_empty()),
+            ("outgoing", !outgoing.is_empty()),
+            ("commands", !commands.is_empty()),
+            ("goes on", !goes_on.is_empty()),
+            ("last", !last.is_empty()),
+            ("models", !models.is_empty()),
+            ("left", !left.is_empty()),
+            ("summaries", !summaries.is_empty()),
+            ("given back", !given_back.is_empty()),
+            ("called", !called.is_empty()),
+        ]);
+        for KeptDraft { after, waits, is_left, is_beneath, written, .. } in drafts.values() {
+            let Written { draft, comments, tier, pick, back, unclear, before_edit } = written;
+            let Draft { text, attachments, agent, agent_of, model, variant, mentions, revisions, named: _, made_of } =
+                draft;
+            for (kind, is_there) in [
+                ("draft: after", after.is_some()),
+                ("draft: waits", waits.is_some()),
+                ("draft: left", *is_left),
+                ("draft: beneath", *is_beneath),
+                ("draft: text", !text.is_empty()),
+                ("draft: attachments", !attachments.is_empty()),
+                ("draft: agent", agent.is_some()),
+                ("draft: agent of", agent_of.is_some()),
+                ("draft: model", model.is_some()),
+                ("draft: variant", variant.is_some()),
+                ("draft: mentions", !mentions.is_empty()),
+                ("draft: revisions", !revisions.is_empty()),
+                ("draft: made of", made_of.is_some()),
+                ("draft: comments", !comments.is_empty()),
+                ("draft: tier", tier.is_some()),
+                ("draft: pick", pick.is_some()),
+                ("draft: back", !back.is_empty()),
+                ("draft: unclear", !unclear.is_empty()),
+                ("draft: before an edit", before_edit.is_some()),
+            ] {
+                *has.entry(kind).or_default() |= is_there;
+            }
+        }
+        has.into_iter().filter(|(_, is_there)| !is_there).map(|(kind, _)| kind).collect()
+    }
 }
 
 impl UnsentTexts {

@@ -237,7 +237,7 @@ impl HostCore {
         self.arrangement_returned();
         self.language_returned();
         for (window, left) in windows {
-            let writes = self.draft_key(window).is_some_and(|key| !self.message_written(&key).is_empty());
+            let writes = self.draft_key(window).is_some_and(|key| !self.conversation.message_written(&key).is_empty());
             if let Some(state) = self.windows.get_mut(&window) {
                 if let Some((folder, page)) = left.other_folder(state.chat.as_ref()) {
                     self.workspace.park_again(window, folder, page);

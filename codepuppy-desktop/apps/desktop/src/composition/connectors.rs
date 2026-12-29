@@ -43,7 +43,7 @@ use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
-use codepuppy_extensions::sign_in::{AddressRefusal, SignInFailure, SignInFault, SignInWish};
+use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
 use codepuppy_extensions::standing::Works;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 
@@ -53,7 +53,7 @@ use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn, SignInCourse,
+    ConnectorTurn,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -913,12 +913,6 @@ fn ended(words: &str) -> AuthorizationFailure {
 }
 
 impl ConnectorAuthorizerPort for EngineConnectors {
-    fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
-        self.authorize_in_turn(self.take_turn(), request, &SignInCourse::default())
-    }
-}
-
-impl ConnectorSignIns for EngineConnectors {
     fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure> {
         let is_out = self.on_engine(|engine| {
             let (connector, was_off_at) = self.to_sign_in(engine, request)?;

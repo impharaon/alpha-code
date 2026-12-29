@@ -180,7 +180,7 @@ impl DesktopHost {
     pub(crate) fn present(&self, window: WindowId, env: Env, width: f32) -> Frame {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        core.mark(StartupMilestone::FirstFrame);
+        core.kernel.mark(StartupMilestone::FirstFrame);
         core.kernel.diagnostics.frame().watch_current_thread();
         core.kernel.diagnostics.enter_phase(codepuppy_contracts::runtime::StartupPhase::L1);
         if let Some(state) = core.windows.get_mut(&window)
@@ -206,7 +206,8 @@ impl DesktopHost {
         let generation = core.kernel.generation;
         let approval =
             core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
-        let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
+        let chat = core.windows.get(&window).and_then(|state| state.chat.as_ref());
+        let elicitation = core.conversation.elicitation_of(chat).map(|asked| asked.prompt.id.clone());
         let offers = core.open_offers(window).map(|open| open.lines());
         let draft = core.draft_key(window);
         let (Some(state), Some(places)) = (core.windows.get_mut(&window), places) else {

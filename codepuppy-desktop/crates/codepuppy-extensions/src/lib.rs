@@ -16,8 +16,8 @@
 //! * [`preinstalled`]: the packages an app comes with, and which of them are due.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
-//! * [`sign_in`]: one sign-in with the service of a connector, from the press to its end.
-//! * [`sign_in_line`]: in which order what the user asks of the sign-in of one connector is carried out.
+//! * [`sign_in`]: one sign-in with the service of a connector, from the press to its end, and what a window shows of it.
+//! * [`connector_accounts`]: what the user asks of their accounts with those services, and what the ledger hears of it.
 //! * [`called`]: which connector a step of a chat means that came to nothing, and whether a sign-in helps there.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
@@ -65,6 +65,7 @@ pub mod catalog_trust;
 pub mod change;
 pub mod chat_install;
 pub mod connection;
+pub mod connector_accounts;
 pub mod connector_failure;
 pub mod connector_verdict;
 pub mod container;
@@ -98,7 +99,6 @@ pub mod secrets;
 pub mod settings;
 mod sha256;
 pub mod sign_in;
-pub mod sign_in_line;
 pub mod skill_consent;
 pub mod standing;
 pub mod supervisor;

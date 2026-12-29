@@ -17,7 +17,7 @@
 //! - A quarantine is a ledger change too: it survives a restart and keeps the package's host code
 //!   out of the snapshot until the user lets it back in.
 //! - What takes the network, another process or many files is split in three: this host says what is
-//!   needed ([`CatalogFetch`], [`PackageFetch`], [`PendingAuthorization`], [`ConnectionTest`]), that part
+//!   needed ([`CatalogFetch`], [`PackageFetch`], [`PendingSignIn`], [`ConnectionTest`]), that part
 //!   runs without holding this host, and its outcome is checked here again before it is committed.
 //! - Whether a connector works is asked of whatever runs it, and of nothing else ([`connectors`]).
 //! - Whether an install goes on is [`decide_install`]'s answer, when it is asked for and when it is
@@ -77,9 +77,11 @@ pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
 use codepuppy_extensions::chat_install::{ChatInstall, ChatInstalls, InChat, InstallFailure, InstallFault};
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
-    ConnectorAuthorizerPort, NoSignIn, SignInCandidate, is_signed_in, next_sign_in, outstanding, sign_in_of,
-    signed_out,
+    AuthorizationFailure, AuthorizationRequest, ConnectionRecordV1, ConnectionRefusal, Connections, NoSignIn,
+    SignInCandidate, is_signed_in, next_sign_in, outstanding, sign_in_of,
+};
+use codepuppy_extensions::connector_accounts::{
+    AccountDone, Authorizer, ConnectorAccounts, NotBooked, PendingSignIn, PendingSignOut,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
@@ -100,7 +102,7 @@ use codepuppy_extensions::governance::{
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
-use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
+use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse};
 use codepuppy_extensions::install_desk::{self, InstallDesk};
 use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
@@ -113,8 +115,6 @@ use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery
 pub use codepuppy_extensions::secrets::PackageCredential;
 use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
-use codepuppy_extensions::sign_in::SignInFailure;
-use codepuppy_extensions::sign_in_line::{CarriedOut, Place, SignInLine};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
     AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
@@ -156,10 +156,7 @@ mod project_plugins;
 mod project_trust;
 
 use self::connectors::LaunchedConnector;
-pub use self::connectors::{
-    ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, PendingSignOut, SignInCourse, SignedOut,
-    TestOutcome,
-};
+pub use self::connectors::{ConnectionTest, HeldConnector, TestOutcome};
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -281,6 +278,15 @@ impl From<NoSignIn> for CustomizationError {
         match none {
             NoSignIn::Nothing => Self::NothingToAuthorize,
             NoSignIn::KeysFirst => Self::SecretsMissing,
+        }
+    }
+}
+
+impl From<NotBooked> for CustomizationError {
+    fn from(why: NotBooked) -> Self {
+        match why {
+            NotBooked::Authorization(failure) => failure.into(),
+            NotBooked::Record(refusal) => refusal.into(),
         }
     }
 }
@@ -598,36 +604,13 @@ pub const CONNECTOR_NEEDS_SIGN_IN: &str = "connector-needs-sign-in";
 /// not have it yet.
 pub const CONNECTOR_OUT_OF_REACH: &str = "connector-out-of-reach";
 
-/// The sign-ins with the services of connectors, of which one at a time waits for the user.
-pub trait ConnectorSignIns: ConnectorAuthorizerPort {
-    /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
-    /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
-    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure>;
-
-    /// The turn of a sign-in the user just asked for. One of an earlier turn ends as cancelled, so
-    /// that a page the user closed holds nothing up.
-    fn take_turn(&self) -> u64 {
-        0
-    }
-
-    /// The sign-in of this turn. It says in `course` how it goes, and does what the user wants of it there.
-    fn authorize_in_turn(
-        &self,
-        _turn: u64,
-        request: &AuthorizationRequest,
-        _course: &SignInCourse,
-    ) -> Result<AuthorizedAccount, AuthorizationFailure> {
-        self.authorize(request)
-    }
-}
-
 /// What the Customization Center needs from outside this process. A service that is absent makes its
 /// actions refuse by name.
 #[derive(Clone)]
 pub struct CustomizationServices {
     pub http: Arc<dyn HttpExchangePort>,
     pub catalog: Option<CatalogSource>,
-    pub authorizer: Option<Arc<dyn ConnectorSignIns>>,
+    pub authorizer: Option<Authorizer>,
     pub launcher: Option<Arc<dyn ConnectorLauncher>>,
     /// The folder of the packages this app comes with.
     pub preinstalled: Option<PathBuf>,
@@ -1129,10 +1112,8 @@ pub struct ExtensionsHost {
     usable: HashSet<PackageKey>,
     /// Their connectors, and those an engine has still to hear of.
     turns: Turns,
-    /// The sign-ins the user was asked for.
-    sign_ins: SignIns,
-    /// Who carries out what was asked of the sign-in of a connector, one after another.
-    sign_in_line: SignInLine,
+    /// What the user asked of their accounts with the connectors.
+    accounts: ConnectorAccounts,
     /// The files the windows showed when they were last looked at.
     shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
@@ -1155,9 +1136,7 @@ struct Committed {
     trust: BTreeMap<ProjectId, TrustDecision>,
     /// Packages whose host code the user granted for their installed definition.
     host_code_granted: HashSet<PackageKey>,
-    /// Connector authorizations, with the installed package each row names. It names none once that
-    /// package was removed.
-    connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
+    connections: Connections,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
     /// Custody state of every committed enabled package's secret references.
     secrets: PackageSecrets,
@@ -1411,8 +1390,7 @@ impl ExtensionsHost {
             skills: SkillConsents::default(),
             usable: HashSet::new(),
             turns: Turns::default(),
-            sign_ins: SignIns::default(),
-            sign_in_line: SignInLine::default(),
+            accounts: ConnectorAccounts::default(),
             shown: Vec::new(),
             credentials: Arc::default(),
             attempts: HashMap::new(),
@@ -1443,11 +1421,7 @@ impl ExtensionsHost {
         {
             host_code_granted.insert(key_of(package).ok_or(PackagesDbError::Integrity)?);
         }
-        // A record this build cannot read authorizes nothing; it stays in the ledger as it is.
-        let connections = connections
-            .into_iter()
-            .filter_map(|row| Some((row.package, ConnectionRecordV1::read(&row.record_json).ok()?)))
-            .collect();
+        let connections = Connections::read(connections.into_iter().map(|row| (row.package, row.record_json)));
         let mut builtin = self.committed.builtin.clone();
         builtin.take(BuiltinPolicy::read(builtin_json.as_deref()), BuiltinPolicy::default);
         let enabled: HashSet<&PackageKey> =
@@ -1570,11 +1544,13 @@ impl ExtensionsHost {
             unreadable_limits,
             self.last_seen,
         );
+        let (connected, connectors) =
+            (self.committed.connections.of(key), runtime.map(|it| connectors_among(it, |_| true)));
         Standing {
             is_on: package.enabled,
             allowed: self.committed.allows(package, quarantine),
             waits: self.unmet(key).iter().map(|(_, needs)| wait_of(needs)).min(),
-            is_signed_in: runtime.is_some_and(|runtime| self.is_signed_in_to_any(key, runtime)),
+            is_signed_in: connectors.iter().flatten().any(|one| is_signed_in(one, &connected, self.last_seen)),
             works: Works::of_package(self.loads.read(key, self.present()), parts),
         }
     }
@@ -2052,16 +2028,9 @@ impl ExtensionsHost {
         self.settle(at)
     }
 
-    /// Ends the sign-in that waits for the user as cancelled, and with it any that they finished and nobody booked yet.
-    /// Returns the number of this turn, each one more than the one before; a sign-in the user asks for takes one as
-    /// well.
+    /// Ends every sign-in with a connector that is not recorded yet. Returns the number of this turn of them.
     pub(super) fn end_sign_in(&mut self) -> u64 {
-        self.sign_ins = SignIns::default();
-        self.next_turn()
-    }
-
-    fn next_turn(&self) -> u64 {
-        self.services.authorizer.as_ref().map_or(0, |authorizer| authorizer.take_turn())
+        self.accounts.end_all(self.services.authorizer.as_ref())
     }
 
     /// Takes back every credential the packages were given and every sign-in of their connectors the ledger
@@ -2165,8 +2134,7 @@ impl ExtensionsHost {
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
         self.installs.follow(&mut previous.installs);
-        self.sign_ins = std::mem::take(&mut previous.sign_ins);
-        self.sign_in_line = previous.sign_in_line.clone();
+        self.accounts = std::mem::take(&mut previous.accounts);
         self.runtime = previous.runtime.take();
         self.runtime.iter().for_each(|runtime| runtime.retire(|_| true));
         // Whoever was told of a skill counts on what changes about it after that.

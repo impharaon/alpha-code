@@ -59,7 +59,7 @@ pub enum BegunStep {
 /// The sign-ins the user was asked for and that are not booked yet, the last of which waits for them. One that a change
 /// ended stays so, though its connector is on again by the time the user is done.
 #[derive(Debug, Default)]
-pub struct SignIns(Vec<Begun>);
+pub(crate) struct SignIns(Vec<Begun>);
 
 impl SignIns {
     pub fn asked(&mut self, begun: Begun) {

@@ -304,6 +304,14 @@ pub(super) struct Kernel {
 }
 
 impl Kernel {
+    /// The start reached `milestone` now, unless it had before.
+    pub(super) fn mark(&mut self, milestone: StartupMilestone) {
+        if self.timeline.elapsed_nanos(milestone).is_none() {
+            // Recording twice is the only failure and is ruled out just above.
+            self.timeline.mark(milestone, self.clock.monotonic(), None).ok();
+        }
+    }
+
     pub(super) fn start(
         diagnostics: Arc<RuntimeDiagnostics>,
         writes: Arc<WriteGate>,

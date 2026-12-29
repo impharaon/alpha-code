@@ -14,11 +14,15 @@ import { below } from "./rust-walk"
 export const DEFAULT_HINT_BASE = "29fbb46e5b"
 export const LOOKED_THROUGH = [
   "account/menu.rs", "account/overview.rs", "account/renewal.rs", "account/wallet.rs", "approval_desk.rs",
-  "automation/changes.rs", "automation/in_cloud.rs", "automation/login.rs", "automation/model.rs",
-  "automation_host.rs", "automation_wakes.rs", "background.rs", "cloud/runs.rs", "cloud/tasks.rs",
-  "data_clear/host.rs", "memory_worker.rs", "receipts.rs", "runtimes.rs", "settings.rs", "settings/editors.rs",
-  "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs", "settings/sounds.rs", "settings_writer.rs",
-  "sidecar_answers.rs", "startup.rs", "tool_rules.rs",
+  "approvals.rs", "automation/changes.rs", "automation/in_cloud.rs", "automation/login.rs",
+  "automation/model.rs", "automation_host.rs", "automation_wakes.rs", "background.rs", "cloud/runs.rs",
+  "cloud/tasks.rs", "conversation.rs", "conversation/page.rs", "customization.rs", "customization/project_trust.rs",
+  "customization/sign_in.rs", "data_clear/host.rs", "extensions_host.rs", "extensions_host/chat_installs.rs",
+  "extensions_host/connectors.rs", "extensions_host/hub.rs", "extensions_host/plugin_code.rs",
+  "extensions_host/preinstalled.rs", "extensions_host/project_plugins.rs", "extensions_host/project_trust.rs",
+  "frame.rs", "input.rs", "kernel.rs", "memory_worker.rs", "mod.rs", "receipts.rs", "runtimes.rs",
+  "settings.rs", "settings/editors.rs", "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs",
+  "settings/sounds.rs", "settings_writer.rs", "sidecar_answers.rs", "startup.rs", "tool_rules.rs", "window.rs",
 ]
 export const HINT_ANSWERS = [
   "violation", "coordination of several domains", "window", "pure helper", "not clear",
@@ -34,6 +38,12 @@ export const REVIEWED_HINTS: readonly ReviewedHint[] = [
   { file: "account/overview.rs", method: "shows_account", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows checking whether any open window shows Surface::Account." },
   { file: "system/mod.rs", method: "quit", touchDigest: "07befc3c1503681a", answer: "window", reason: "Forwards SystemAsk::Quit to the last open window via self.windows without touching any use case." },
   { file: "system/papers.rs", method: "open_uninstall_help", touchDigest: "07befc3c1503681a", answer: "window", reason: "Forwards SystemAsk::OpenLink for the uninstall help URL via self.windows without touching any use case." },
+  { file: "mod.rs", method: "draft_key", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the draft of the chat a window is in (ChatSlot::draft)." },
+  { file: "mod.rs", method: "chat_session", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the session of the chat a window is in." },
+  { file: "mod.rs", method: "chat_project", touchDigest: "878b3b82938ba23d", answer: "coordination of several domains", reason: "Joins the chat a window is in with the project codepuppy-workspace has open for its folder." },
+  { file: "conversation/composer.rs", method: "chat_folder", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the folder of the chat a window is in." },
+  { file: "conversation/inspect.rs", method: "chat_shown", touchDigest: "07befc3c1503681a", answer: "window", reason: "Read-only query on self.windows for the chat a window is in once it has begun, with its folder." },
+  { file: "window.rs", method: "close_notice", touchDigest: "a7442b719ae27de0", answer: "coordination of several domains", reason: "Closes whichever of two notices the last frame drew: the window's own (job_error) or that of its chat (ConversationScope::unsent)." },
 ]
 
 const EVERYTHING = "everything"

@@ -1758,7 +1758,8 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/connection.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/sign_in.rs",
-        "codepuppy-desktop/crates/codepuppy-extensions/src/sign_in_line.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/connector_accounts.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/connector_accounts/line.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/called.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/process.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/container.rs",
@@ -1778,6 +1779,8 @@
       "requiredSymbols": [
         "ConnectorTransport",
         "SignInStage",
+        "SignInDialog",
+        "ConnectorAccounts",
         "SignInLine",
         "KnownConnector",
         "SignInPress",

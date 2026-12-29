@@ -1577,7 +1577,7 @@ impl DesktopHost {
         if !core.windows.contains_key(&window) {
             return Err(HostError::UnknownWindow);
         }
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         core.windows.redraw(window);
         match action {
             ModelsAction::TogglePicker => {

@@ -34,7 +34,7 @@ use serde_json::json;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn, SignInCourse,
+    ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
@@ -45,7 +45,7 @@ use codepuppy_desktop::composition::engine::{
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, ResourceKey, ScopeField};
 use codepuppy_desktop::runtime::{
     AcquireRequest, Acquisition, ResourceDriver, ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext,
-    StartFailure, StopReport, ThreadExecutor, Waker,
+    StartFailure, StopReport, ThreadExecutor,
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{
@@ -53,7 +53,7 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::reach::ConnectorService;
-use codepuppy_extensions::sign_in::{AddressRefusal, SignIn, SignInFault, SignInStage, SignInWish};
+use codepuppy_extensions::sign_in::{AddressRefusal, SignIn, SignInCourse, SignInFault, SignInStage, SignInWish};
 use codepuppy_extensions::standing::Works;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
@@ -573,11 +573,16 @@ fn request() -> AuthorizationRequest {
     }
 }
 
+/// The sign-in of `request` that nobody watches.
+fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
+    desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &SignInCourse::default())
+}
+
 #[test]
 fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credential() {
     let engine = Engine::start(Said { sign_in: vec!["pending", "complete"], ..Said::default() });
     let desk = desk("sign-in", &engine);
-    let account = desk.connectors.authorize(&request()).unwrap();
+    let account = authorize(&desk, &request()).unwrap();
     assert_eq!((account.service_id.as_str(), account.account_label.as_str()), ("notes", "Notes"));
     assert_eq!(*engine.pages.lock().unwrap(), ["https://notes.example/authorize?state=s"]);
     let asked = ["PUT /api/experimental/mcp/notes", "POST /api/integration/mcp_1/connect/oauth"];
@@ -682,7 +687,7 @@ fn a_sign_in_that_came_to_nothing_says_why() {
         let said = Said { state: "needs_auth", sign_in: vec![state], why, stays_out: true, ..Said::default() };
         let engine = Engine::start(said);
         let desk = desk("came-to-nothing", &engine);
-        let failure = desk.connectors.authorize(&request()).unwrap_err();
+        let failure = authorize(&desk, &request()).unwrap_err();
         let told = match &failure {
             AuthorizationFailure::Failed(failure) => Some((failure.fault, failure.diagnosis())),
             AuthorizationFailure::Cancelled => None,
@@ -700,7 +705,7 @@ fn a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_noth
         let said = Said { state: "connected", signed_in: true, sign_in: vec!["complete"], ..Said::default() };
         let engine = Engine::start(said);
         let desk = desk("anew", &engine);
-        let (course, turn) = (SignInCourse::new(sign_in, Waker::default()), desk.connectors.take_turn());
+        let (course, turn) = (SignInCourse::new(sign_in, || {}), desk.connectors.take_turn());
         desk.connectors.authorize_in_turn(turn, &request(), &course).unwrap();
         assert_eq!((engine.done(), &engine.said.lock().unwrap().wishes), (vec![SIGN_IN.to_owned()], &vec![wish]));
     }
@@ -738,7 +743,7 @@ fn a_sign_in_is_for_the_connector_of_the_project_it_was_asked_for() {
             project: project.map(|folder| CanonicalDirectory::new(folder).unwrap()),
             ..request()
         };
-        desk.connectors.authorize(&request).unwrap();
+        authorize(&desk, &request).unwrap();
         let told = engine.said.lock().unwrap().done_in[0].clone();
         assert_eq!(told, project.unwrap_or_default(), "the engine has one of that name for everybody and one here");
     }
@@ -989,7 +994,7 @@ fn a_connector_that_is_off_can_be_signed_in_to_and_stays_off_until_its_package_i
 
     for (ends, asked) in [("failed", &[ADD, SIGN_IN, GIVE_UP, ADD][..]), ("complete", &[ADD, SIGN_IN, ADD][..])] {
         engine.said.lock().unwrap().sign_in = vec![ends];
-        assert_eq!(desk.connectors.authorize(&request()).is_ok(), ends == "complete");
+        assert_eq!(authorize(&desk, &request()).is_ok(), ends == "complete");
         assert_eq!(engine.done(), asked, "{ends}");
         assert_eq!(engine.said.lock().unwrap().address, NOWHERE, "{ends}");
     }
@@ -1533,7 +1538,7 @@ fn a_package_is_neither_tested_nor_signed_in_to_through_a_connector_of_the_users
     let launch = ConnectorLaunch { directory: Some(site.clone()), ..launch };
     let tested = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context);
     let request = AuthorizationRequest { project: Some(site), ..request() };
-    let fault = match desk.connectors.authorize(&request) {
+    let fault = match authorize(&desk, &request) {
         Err(AuthorizationFailure::Failed(failure)) => Some(failure.fault),
         Ok(_) | Err(AuthorizationFailure::Cancelled) => None,
     };

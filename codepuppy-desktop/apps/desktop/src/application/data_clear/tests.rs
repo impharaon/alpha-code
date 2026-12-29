@@ -85,8 +85,8 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     let mut core = host.core.borrow_mut();
     core.type_in_form(window, CustomProviderField::ApiKey, String::from("sk-typed"));
     core.type_in_workspace(window, String::from("/project"));
-    core.type_attachment(window, String::from("/project/a.png"));
-    core.type_chat_search(window, String::from("定价"));
+    core.own::<ConversationScope>().type_attachment(window, String::from("/project/a.png"));
+    core.own::<ConversationScope>().type_chat_search(window, String::from("定价"));
     core.own::<ExtensionsScope>().type_import(window, String::from("/project/plugin.zip"));
     let (typed, secrets) = (String::from("TOKEN=typed"), feature_customization::OwnConnectorField::Secrets);
     core.own::<ExtensionsScope>().type_own_connector(window, secrets, typed);

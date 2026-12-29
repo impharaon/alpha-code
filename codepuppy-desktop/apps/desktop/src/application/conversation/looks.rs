@@ -24,6 +24,26 @@ impl ConversationScope {
     pub(in crate::application) fn connectors_changed(&mut self) {
         self.readers.changed();
     }
+
+    /// The address that has what is in `file` of `page`, or where it is on this computer. `None` for one only the engine
+    /// has as it was sent.
+    fn address_of<'a>(&'a self, page: &'a ViewProps, file: &'a AttachmentChipView) -> Option<&'a str> {
+        if !file.url.is_empty() {
+            return Some(&file.url);
+        }
+        let part = file.part.as_ref()?;
+        let row = page.timeline.iter().find(|row| row.part == *part)?;
+        self.snapshot().timeline(page.session.as_ref()?)?.attached(&row.message, part)?.as_sent()
+    }
+}
+
+impl Own<'_, ConversationScope> {
+    /// Shows the picture `looked` large in `window`, or none.
+    pub(super) fn look_at(&mut self, window: WindowId, looked: Option<LargePicture>) -> Result<(), HostError> {
+        self.window(window).ok_or(HostError::UnknownWindow)?.looks_at = looked;
+        self.redraw(window);
+        Ok(())
+    }
 }
 
 impl HostCore {
@@ -64,7 +84,7 @@ impl HostCore {
             before: &file.url,
             is_picture: file.picture.is_some(),
             is_unsure: file.status == ChipStatus::Reading,
-            is_in_reach: is_reachable || self.address_of(page, file).is_some(),
+            is_in_reach: is_reachable || self.conversation.address_of(page, file).is_some(),
         });
         let shown: Vec<ShownFile<'_>> = shown.collect();
         let Some(name) = self.conversation.files.follow(&shown) else { return };
@@ -95,20 +115,9 @@ impl HostCore {
         }
     }
 
-    /// The address that has what is in `file` of `page`, or where it is on this computer. `None` for one only the engine
-    /// has as it was sent.
-    fn address_of<'a>(&'a self, page: &'a ViewProps, file: &'a AttachmentChipView) -> Option<&'a str> {
-        if !file.url.is_empty() {
-            return Some(&file.url);
-        }
-        let part = file.part.as_ref()?;
-        let row = page.timeline.iter().find(|row| row.part == *part)?;
-        self.conversation.snapshot().timeline(page.session.as_ref()?)?.attached(&row.message, part)?.as_sent()
-    }
-
     /// What reads `file` of `page`; `None` when nobody can now.
     fn content_of(&self, page: &ViewProps, file: &AttachmentChipView) -> Option<Content> {
-        if let Some(url) = self.address_of(page, file).map(str::to_owned) {
+        if let Some(url) = self.conversation.address_of(page, file).map(str::to_owned) {
             return Some(Box::new(move || attachment_bytes(&url, MAX_ATTACHMENT_BYTES)));
         }
         let (session, part) = (page.session.clone()?, file.part.clone()?);
@@ -147,7 +156,7 @@ impl HostCore {
         let page = drawn.as_ref().and_then(|drawn| drawn.page.as_ref()?.conversation());
         let file = page.and_then(|page| Some((page, page.files().find(|file| file.id() == id)?)));
         let content = file.and_then(|(page, file)| self.content_of(page, file));
-        self.look_at(window, Some(LargePicture::of(id.clone())))?;
+        self.own::<ConversationScope>().look_at(window, Some(LargePicture::of(id.clone())))?;
         let Some(content) = content else { return Ok(()) };
         let decode = move || -> Settle<ConversationScope> {
             let picture = content().and_then(|content| decode_small(&content, &LARGE));
@@ -160,13 +169,6 @@ impl HostCore {
         };
         // The small one is there where no lane has room for it.
         self.submit(Job::on(LaneName::Files, decode).within(&[]).lost_untold()).ok();
-        Ok(())
-    }
-
-    pub(super) fn look_at(&mut self, window: WindowId, looked: Option<LargePicture>) -> Result<(), HostError> {
-        let mut own = self.own::<ConversationScope>();
-        own.window(window).ok_or(HostError::UnknownWindow)?.looks_at = looked;
-        self.windows.redraw(window);
         Ok(())
     }
 

@@ -177,6 +177,13 @@ pub struct ChatSlot {
     pub session: Option<SessionId>,
 }
 
+impl ChatSlot {
+    /// The draft `window` writes in this chat.
+    pub(crate) fn draft(&self, window: WindowId) -> DraftKey {
+        DraftKey { window, workspace: self.workspace.clone(), session: self.session.clone() }
+    }
+}
+
 /// Something a window was asked to open and has not opened yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Opening {

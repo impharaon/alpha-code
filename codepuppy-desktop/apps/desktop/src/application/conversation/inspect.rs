@@ -79,10 +79,35 @@ pub(crate) struct Export {
     content: String,
 }
 
+impl ConversationScope {
+    /// What the window of `state` shows of its chat as a whole.
+    pub(super) fn show_record(&self, state: &WindowState, props: &mut feature_conversation::ViewProps) {
+        let Some(session) = state.chat.as_ref().and_then(|chat| chat.session.as_ref()) else { return };
+        let (part, catalog) = (state.parts.conversation(), I18nCatalog::new(state.summary.locale));
+        let is_open = part.context_of.as_ref() == Some(session);
+        let usage = self.usages.known.get(session);
+        props.context = usage.map(|usage| conversation_binding::context_view(usage, is_open, own_rule, &catalog));
+        let info = part.info.as_ref().filter(|info| info.session == *session);
+        props.info = info.map(|info| ChatInfoView {
+            figures: info.figures.as_ref().map(|read| {
+                let Figures { of, started, updated } = read.as_ref().map_err(|why| *why)?;
+                Ok(conversation_binding::figures_view(of, started, updated, &catalog))
+            }),
+            exporting: info.is_exporting,
+            exported: info.exported_to.as_ref().map(|path| catalog.exported_to(&path.to_string_lossy())),
+        });
+    }
+}
+
 impl Own<'_, ConversationScope> {
     /// The figures `window` shows of `session`, unless it has turned to something else.
     fn info_of(&mut self, window: WindowId, session: &SessionId) -> Option<&mut ChatInfo> {
         self.window(window)?.info.as_mut().filter(|info| info.session == *session)
+    }
+
+    /// The chat `window` wants to know a place for, once for every press.
+    pub(in crate::application) fn take_export(&mut self, window: WindowId) -> Option<Export> {
+        self.window(window)?.exports.take()
     }
 }
 
@@ -246,11 +271,6 @@ impl HostCore {
         })
     }
 
-    /// The chat `window` wants to know a place for, once for every press.
-    pub(in crate::application) fn take_export(&mut self, window: WindowId) -> Option<Export> {
-        self.own::<ConversationScope>().window(window)?.exports.take()
-    }
-
     /// The user said where `export` of `window` goes, or closed the dialog without a place.
     pub(in crate::application) fn export_placed(
         &mut self,
@@ -292,25 +312,6 @@ impl HostCore {
             unasked(&mut self.own::<ConversationScope>(), None);
             busy.into()
         })
-    }
-
-    /// What `window` shows of its chat as a whole.
-    pub(super) fn show_record(&self, window: WindowId, props: &mut feature_conversation::ViewProps) {
-        let Some((session, _)) = self.chat_shown(window) else { return };
-        let Some(state) = self.windows.get(&window) else { return };
-        let (part, catalog) = (state.parts.conversation(), I18nCatalog::new(state.summary.locale));
-        let is_open = part.context_of.as_ref() == Some(&session);
-        let usage = self.conversation.usages.known.get(&session);
-        props.context = usage.map(|usage| conversation_binding::context_view(usage, is_open, own_rule, &catalog));
-        let info = part.info.as_ref().filter(|info| info.session == session);
-        props.info = info.map(|info| ChatInfoView {
-            figures: info.figures.as_ref().map(|read| {
-                let Figures { of, started, updated } = read.as_ref().map_err(|why| *why)?;
-                Ok(conversation_binding::figures_view(of, started, updated, &catalog))
-            }),
-            exporting: info.is_exporting,
-            exported: info.exported_to.as_ref().map(|path| catalog.exported_to(&path.to_string_lossy())),
-        });
     }
 }
 

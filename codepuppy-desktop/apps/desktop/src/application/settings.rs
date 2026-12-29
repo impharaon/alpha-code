@@ -1026,7 +1026,7 @@ impl DesktopHost {
         };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         if !core.windows.contains_key(&window) {
             return Err(HostError::UnknownWindow);
         }

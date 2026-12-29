@@ -1154,7 +1154,7 @@ impl DesktopHost {
     pub(super) fn submit_approval(&self, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
         if let Some(video) = core.presented_upload(window) {
-            core.mark(StartupMilestone::InputReady);
+            core.kernel.mark(StartupMilestone::InputReady);
             core.answer_upload(&video, answer != ApprovalAnswer::Deny);
             return Ok(());
         }
@@ -1170,7 +1170,7 @@ impl DesktopHost {
                 }
             },
         };
-        core.mark(StartupMilestone::InputReady);
+        core.kernel.mark(StartupMilestone::InputReady);
         core.submit_decision(Some(window), target, choice)
     }
 

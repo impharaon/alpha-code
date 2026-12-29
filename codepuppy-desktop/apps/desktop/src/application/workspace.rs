@@ -1472,7 +1472,7 @@ impl HostCore {
     /// The user took the folder `directory` for `window`. A new chat goes there with everything that is written in
     /// it.
     fn take_folder(&mut self, window: WindowId, workspace: WorkspaceId, directory: CanonicalDirectory) {
-        self.move_new_chat(window, &workspace);
+        self.own::<ConversationScope>().move_new_chat(window, &workspace);
         self.enter_chat(window, workspace, directory, None);
     }
 
@@ -1500,7 +1500,7 @@ impl HostCore {
                 // What was played beside the chat ends with it; its file is there again with the next poll.
                 self.preview(codepuppy_preview::Command::ShowPage { window, shown: false }).ok();
             }
-            self.show_unsent(window);
+            self.own::<ConversationScope>().show_unsent(window);
             return;
         }
         let previewed = self.file_shown_in(window).map(|key| key.path);
@@ -1511,7 +1511,7 @@ impl HostCore {
         let Some(state) = self.windows.get_mut(&window) else { return };
         let directory_entered = directory.clone();
         state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
-        self.show_unsent(window);
+        self.own::<ConversationScope>().show_unsent(window);
         // What was opened, selected and typed is of the folder it was done in, and is there again when
         // the window is.
         let mut own = self.own::<WorkspaceScope>();

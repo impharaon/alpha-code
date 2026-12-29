@@ -1,10 +1,16 @@
 //! One sign-in of the user with the service of a connector, from the press to its end: how far it is, what the user wants
 //! of it meanwhile, and what helps once it came to nothing. Who carries it out and who shows it know of each other by
-//! this alone.
+//! its [`SignInCourse`] alone.
 
 use codepuppy_contracts::primitives::Redacted;
 
 use crate::connector_failure::ConnectorFailure;
+
+mod course;
+mod dialog;
+
+pub use self::course::SignInCourse;
+pub use self::dialog::{ShownSignIn, SignInDialog};
 
 /// Why nobody is signed in (`CONNECTOR_AUTH_FAILURE_COPY` of `packages/ui-mac/src/renderer/extensions/package-copy.ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

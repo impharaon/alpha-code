@@ -43,6 +43,15 @@ impl ConversationScope {
     }
 }
 
+impl Own<'_, ConversationScope> {
+    /// `window` is in its chat from now on: what was kept for it is in its composer.
+    pub(in crate::application) fn show_unsent(&mut self, window: WindowId) {
+        if let Some(key) = self.draft_key(window) {
+            self.session.apply(codepuppy_session::Command::ChatShown { key }).ok();
+        }
+    }
+}
+
 impl HostCore {
     pub(in crate::application) fn read_unsent(&mut self) -> Result<(), TaskSubmitError> {
         let Some(look) = self.conversation.kept.look() else { return Ok(()) };
@@ -60,15 +69,10 @@ impl HostCore {
     }
 
     pub(super) fn unsent_texts_read(&mut self) {
-        self.windows.ids().into_iter().for_each(|w| self.show_unsent(w));
+        let mut own = self.own::<ConversationScope>();
+        own.windows().into_iter().for_each(|window| own.show_unsent(window));
         self.follow_waiting_sends();
         self.kernel.redraw();
-    }
-
-    pub(in crate::application) fn show_unsent(&mut self, window: WindowId) {
-        if let Some(key) = self.draft_key(window) {
-            self.conversation.session.apply(codepuppy_session::Command::ChatShown { key }).ok();
-        }
     }
 
     pub(in crate::application) fn store_unsent(&mut self) -> bool {

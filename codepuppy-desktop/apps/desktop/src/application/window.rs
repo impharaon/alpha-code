@@ -147,7 +147,7 @@ impl DesktopHost {
         state.opening.extend(later.map(|(directory, by_user)| Opening::Folder { directory, by_user }));
         arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
-        core.show_unsent(window);
+        core.own::<ConversationScope>().show_unsent(window);
         core.kernel.redraw();
         core.observe_memory(Some(window));
         let workspace =

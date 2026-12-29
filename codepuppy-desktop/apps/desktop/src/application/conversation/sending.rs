@@ -128,6 +128,28 @@ impl ConversationScope {
     }
 }
 
+impl Own<'_, ConversationScope> {
+    /// The message of the chat `key` was refused. A window that is in it says so, or the chat keeps it.
+    pub(super) fn tell_of_send(&mut self, key: DraftKey, error: HostError, effects: &mut Effects) {
+        let win = (self.draft_key(key.window).as_ref() == Some(&key)).then_some(key.window).or_else(|| {
+            let s = key.session.as_ref()?;
+            self.windows().into_iter().find(|w| self.chat(*w).and_then(|chat| chat.session.as_ref()) == Some(s))
+        });
+        if let Some(window) = win {
+            effects.raise(HostEffect::Tell { window, error });
+        } else {
+            self.say_unsent(key, Some(Unsent::Refused(error)));
+        }
+    }
+
+    pub(in crate::application) fn move_new_chat(&mut self, window: WindowId, workspace: &WorkspaceId) {
+        if let Some(from) = self.draft_key(window).filter(|f| f.session.is_none() && &f.workspace != workspace) {
+            let to = DraftKey { workspace: workspace.clone(), ..from.clone() };
+            self.session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
+        }
+    }
+}
+
 impl HostCore {
     pub(super) fn follow_started_chats(&mut self) {
         for started in self.conversation.session.take_started_chats() {
@@ -147,25 +169,6 @@ impl HostCore {
         if let Some(session) = self.conversation.session.leave_here_or_unanswered(&slot) {
             self.chat_is_in(window, &session);
             self.own::<ConversationScope>().chat_became(slot, session);
-        }
-    }
-
-    pub(in crate::application) fn tell_of_send(&mut self, key: DraftKey, error: HostError) {
-        let win = (self.draft_key(key.window).as_ref() == Some(&key)).then_some(key.window).or_else(|| {
-            let s = key.session.as_ref()?;
-            self.windows.ids().into_iter().find(|w| self.chat_session(*w).as_ref() == Some(s))
-        });
-        if let Some(w) = win {
-            self.windows.tell(w, error);
-        } else {
-            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Refused(error)));
-        }
-    }
-
-    pub(in crate::application) fn move_new_chat(&mut self, window: WindowId, workspace: &WorkspaceId) {
-        if let Some(from) = self.draft_key(window).filter(|f| f.session.is_none() && &f.workspace != workspace) {
-            let to = DraftKey { workspace: workspace.clone(), ..from.clone() };
-            self.conversation.session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
         }
     }
 
@@ -311,7 +314,7 @@ impl HostCore {
     }
 
     pub(super) fn prompt_admitted(&mut self) {
-        self.mark(StartupMilestone::FirstMessageAdmitted);
+        self.kernel.mark(StartupMilestone::FirstMessageAdmitted);
         self.follow_started_chats();
     }
 
@@ -678,7 +681,7 @@ impl HostCore {
             return false;
         };
         let Some(mut sent) = self.conversation.snapshot().prepared(id) else { return false };
-        let check = self.file_check();
+        let check = FileCheck::of(self.approvals.protected());
         let job = send_job(lane, SendCtx(asked_in, Some(target_gen)), id.clone(), move || {
             turn.into_iter().for_each(|t| _ = t.recv());
             let (files, why) = sent.looks_last(codepuppy_engine::read_as_pressed, || check.holds_back(&rec));
@@ -702,7 +705,7 @@ impl HostCore {
             return false;
         };
         self.kernel.redraw();
-        self.drain_checkpoint_notices();
+        self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
         self.note_send(id);
         false
     }

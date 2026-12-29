@@ -44,7 +44,8 @@ impl HostCore {
             let writing = self.conversation.snapshot().writing_in(window)?;
             return Some(TextOwner::Comment(writing.line.clone(), writing.of()));
         }
-        self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(numbered).or_else(dialog)
+        let asked = self.windows.get(&window).and_then(|state| self.conversation.question_at(state, key));
+        asked.map(TextOwner::Question).or_else(automation).or_else(numbered).or_else(dialog)
     }
 
     /// Whether what is composed at `key` in `window` is of a text that stood there before. A poll has the system end
@@ -181,13 +182,18 @@ impl DesktopHost {
             return false;
         }
         let taken = match &event.key {
-            Key::Tab if event.mods.shift => self.core.borrow_mut().turn_plan(window),
+            Key::Tab if event.mods.shift => self.core.borrow_mut().own::<ConversationScope>().turn_plan(window),
             _ if self.offers_key(window, &event.key) => return true,
             Key::Enter if event.mods.shift => {
                 self.models_action(window, ModelsAction::AppendDraft(String::from("\n"))).map(drop)
             }
-            Key::Enter if !self.core.borrow().has_a_draft(window) => return true,
-            Key::Enter => self.run_command(window, Command::ConversationSend),
+            Key::Enter => {
+                let has_a_draft = |key| self.core.borrow().conversation.has_a_draft(&key);
+                if !self.draft_key(window).is_some_and(has_a_draft) {
+                    return true;
+                }
+                self.run_command(window, Command::ConversationSend)
+            }
             _ => return false,
         };
         self.record_intent_result(window, taken);
@@ -219,7 +225,7 @@ impl DesktopHost {
 
     /// The chat of `window` files are to be chosen for.
     pub(crate) fn take_choosing(&self, window: WindowId) -> Option<DropTarget> {
-        self.core.borrow_mut().take_choosing(window)
+        self.core.borrow_mut().own::<ConversationScope>().take_choosing(window)
     }
 
     /// The words of the file dialog of `window`.
@@ -252,7 +258,8 @@ impl DesktopHost {
     pub(crate) fn take_export(&self, window: WindowId) -> Option<(Export, &'static str)> {
         let mut core = self.core.borrow_mut();
         let locale = core.windows.get(&window)?.summary.locale;
-        Some((core.take_export(window)?, codepuppy_ui::I18nCatalog::new(locale).text(Message::ChatExport)))
+        let export = core.own::<ConversationScope>().take_export(window)?;
+        Some((export, codepuppy_ui::I18nCatalog::new(locale).text(Message::ChatExport)))
     }
 
     /// The dialog of `window` that asked where `export` goes closed on `place`.
@@ -268,7 +275,7 @@ impl DesktopHost {
 
     /// The address of the page `window` wants to show the user.
     pub(crate) fn take_page(&self, window: WindowId) -> Option<String> {
-        self.core.borrow_mut().take_page(window)
+        self.core.borrow_mut().own::<ConversationScope>().take_page(window)
     }
 
     /// `window` wanted to show a page and no browser came up.
@@ -351,7 +358,7 @@ impl DesktopHost {
             let page = state.shows(Surface::Customization).then(|| state.parts.extensions())?;
             core.extensions.option_text(page, focused)
         };
-        let asked = core.elicitation_text(window, focused).or_else(option);
+        let asked = core.conversation.elicitation_text(state, focused).or_else(option);
         let asked = asked.or_else(|| core.automation_text(window, focused));
         let asked = asked.or_else(|| core.comment_text(window, focused).filter(|_| state.shows(Surface::Workspace)));
         if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused)) {
@@ -369,9 +376,9 @@ impl DesktopHost {
             PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
             PageTextField::LineComment => core.type_comment(window, text),
-            PageTextField::Attachment => core.type_attachment(window, text),
+            PageTextField::Attachment => core.own::<ConversationScope>().type_attachment(window, text),
             PageTextField::Automation(input) => core.type_automation(window, input, text),
-            PageTextField::ChatSearch => core.type_chat_search(window, text),
+            PageTextField::ChatSearch => core.own::<ConversationScope>().type_chat_search(window, text),
             PageTextField::Elicitation(asked) => {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
             }
@@ -402,7 +409,7 @@ impl DesktopHost {
         };
         let shown = if secret { dots(composition) } else { composition.to_owned() };
         let mut core = self.core.borrow_mut();
-        core.drop_composition(window);
+        core.own::<ConversationScope>().drop_composition(window);
         let owner = core.text_owner(window, field);
         if let Some(state) = core.windows.get_mut(&window) {
             if field != feature_workspace::TERMINAL_SCREEN_KEY {
@@ -431,12 +438,12 @@ impl DesktopHost {
         let now = self.edited_field(window, focused).filter(|_| is_there).map(|(_, field, _)| field);
         let mut core = self.core.borrow_mut();
         let (draft, setting) = match &now {
-            Some(EditedField::Draft(key)) if core.ends_for(window, key) => return true,
+            Some(EditedField::Draft(key)) if core.own::<ConversationScope>().ends_for(window, key) => return true,
             Some(EditedField::Draft(key)) => (Some(key), None),
             Some(EditedField::Setting(field)) => (None, Some(*field)),
             _ => (None, None),
         };
-        if let Some((key, text)) = core.leave_draft(window, draft) {
+        if let Some((key, text)) = core.own::<ConversationScope>().leave_draft(window, draft) {
             // A refused edit leaves the draft as it was.
             core.conversation.append_draft(&key, &text).ok();
             return false;
@@ -558,7 +565,7 @@ impl DesktopHost {
             };
             let Some(composing) = composing else { return false };
             let mut core = self.core.borrow_mut();
-            core.drop_composition(window);
+            core.own::<ConversationScope>().drop_composition(window);
             core.own::<SettingsScope>().compose_setting(window, composing);
             drop(core);
             if let Ime::Commit(text) = event {
@@ -589,10 +596,10 @@ impl DesktopHost {
         match event {
             Ime::Preedit(text, ..) => {
                 let text = text.clone();
-                self.core.borrow_mut().compose_draft(window, text);
+                self.core.borrow_mut().own::<ConversationScope>().compose_draft(window, text);
             }
             Ime::Commit(text) => self.write_composed(window, text),
-            Ime::Disabled => self.core.borrow_mut().drop_composition(window),
+            Ime::Disabled => self.core.borrow_mut().own::<ConversationScope>().drop_composition(window),
             _ => return false,
         }
         self.core.borrow_mut().windows.redraw(window);
@@ -705,6 +712,7 @@ pub(super) mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_platform::{ManagedChild, ProcessSpec};
+    use codepuppy_session::composer::PLAN_AGENT;
     use codepuppy_ui::components::Component;
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
     use feature_conversation::{COMPOSER, MODEL_BUTTON, MODEL_SEARCH, elicitation_input};
@@ -743,7 +751,9 @@ pub(super) mod tests {
 
     /// What was typed into that line in `window`.
     fn answer(host: &DesktopHost, window: WindowId) -> String {
-        host.core.borrow().elicitation_text(window, elicitation_input(0)).unwrap().1
+        let core = host.core.borrow();
+        let state = core.windows.get(&window).unwrap();
+        core.conversation.elicitation_text(state, elicitation_input(0)).unwrap().1
     }
 
     #[test]
@@ -1230,7 +1240,7 @@ pub(super) mod tests {
         let files = vec![folder.with("第一份 报告.txt"), folder.with("图.png"), folder.with("空格结尾 ")];
         let mut rt = live(&host, Surface::Settings);
         let window = rt.state.window();
-        host.core.borrow_mut().type_attachment(window, String::from("/写了一半"));
+        host.core.borrow_mut().own::<ConversationScope>().type_attachment(window, String::from("/写了一半"));
 
         drop_paths(&host, &mut rt, files);
         let key = host.draft_key(window).unwrap();
@@ -1599,6 +1609,27 @@ pub(super) mod tests {
             .find(|(key, _)| key.session == session("ses_b"))
             .map(|(_, draft)| draft.text.clone());
         assert_eq!((kept.as_deref(), host.draft(window)), (Some("ni hao m"), String::from("你好你好")));
+    }
+
+    /// Shift and Tab in the composer have the chat in front of the user plan first, and work again.
+    #[test]
+    fn the_plan_key_turns_the_chat_of_the_window_to_planning_and_back() {
+        let host = host("plan-key");
+        let (mut rt, beside) = (live(&host, Surface::Conversation), live(&host, Surface::Conversation));
+        let windows = [rt.state.window(), beside.state.window()];
+        host.open_chat_session(windows[1], session("ses_b")).unwrap();
+        let plans = || {
+            let chats = windows.map(|window| host.core.borrow().draft_key(window).unwrap());
+            let drafts = &host.session_snapshot().drafts;
+            chats.map(|chat| drafts.get(&chat).and_then(|draft| draft.agent.as_deref()) == Some(PLAN_AGENT))
+        };
+        let mut seen = vec![plans()];
+        for _ in 0..2 {
+            click(&mut rt, COMPOSER);
+            hit(&mut rt, Key::Tab, Mods { shift: true, ..Mods::NONE });
+            seen.push(plans());
+        }
+        assert_eq!(seen, [[false, false], [true, false], [false, false]]);
     }
 
     /// What the user puts in is for the chat in front of them, whatever is still composed in the window beside it or

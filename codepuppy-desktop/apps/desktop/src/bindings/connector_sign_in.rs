@@ -3,13 +3,12 @@
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_extensions::called::{KnownConnector, waits_for_sign_in};
-use codepuppy_extensions::sign_in::{AddressRefusal, SignInFault, SignInStage};
+use codepuppy_extensions::sign_in::{AddressRefusal, ShownSignIn, SignInFault, SignInStage};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_conversation::StepSignIn;
 use feature_customization::sign_in::{self, SignInStep, SignInView};
 
 use super::customization::package_name;
-use crate::application::ShownSignIn;
 use crate::application::extensions_host::ExtensionsView;
 
 /// Why nobody is signed in.
@@ -36,10 +35,10 @@ const fn refusal_words(why: AddressRefusal) -> Message {
 
 /// What the connector is called: what its publisher has a page call it, or as its package.
 fn name(shown: &ShownSignIn, known: &ExtensionsView, locale: Locale) -> String {
-    let row = known.package(&shown.item().id, &shown.item().scope);
+    let row = known.package(&shown.package().id, &shown.package().scope);
     let mut parts = row.into_iter().flat_map(|row| &row.package.facts.components);
     let own = parts.find(|part| Some(part.id.as_str()) == shown.part()).and_then(|part| part.title.clone());
-    own.unwrap_or_else(|| package_name(known, &shown.item().id, locale))
+    own.unwrap_or_else(|| package_name(known, &shown.package().id, locale))
 }
 
 /// The dialog of the sign-in a window shows.

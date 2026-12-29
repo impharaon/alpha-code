@@ -34,6 +34,20 @@ impl ConversationScope {
     pub(in crate::application) fn put_comments_down(&mut self) {
         self.session.put_comments_down();
     }
+
+    /// The line the comment `id` over the composer of `key` is about.
+    fn commented_line(&self, key: &DraftKey, id: CommentId) -> Option<CommentedLine> {
+        let comment = self.snapshot().comments_of(key).iter().find(|comment| comment.id == id)?;
+        Some(comment.line.clone())
+    }
+}
+
+impl Own<'_, ConversationScope> {
+    pub(in crate::application) fn remove_comment(&mut self, window: WindowId, id: CommentId) {
+        let Some(key) = self.draft_key(window) else { return };
+        self.session.remove_comment(&key, id);
+        self.redraw(window);
+    }
 }
 
 impl HostCore {
@@ -71,24 +85,13 @@ impl HostCore {
             None => text.to_owned(),
         }
     }
-
-    pub(in crate::application) fn remove_comment(&mut self, window: WindowId, id: CommentId) {
-        let Some(key) = self.draft_key(window) else { return };
-        self.conversation.session.remove_comment(&key, id);
-        self.windows.redraw(window);
-    }
-
-    /// The line the comment `id` over the composer of `window` is about.
-    fn commented_line(&self, window: WindowId, id: CommentId) -> Option<CommentedLine> {
-        let comments = self.conversation.snapshot().comments_of(&self.draft_key(window)?);
-        comments.iter().find(|comment| comment.id == id).map(|comment| comment.line.clone())
-    }
 }
 
 impl DesktopHost {
     /// Shows `window` the line the comment `id` over its composer is about.
     pub(super) fn show_comment(&self, window: WindowId, id: CommentId) -> Result<(), HostError> {
-        let Some(line) = self.core.borrow().commented_line(window, id) else { return Ok(()) };
+        let line = self.draft_key(window).and_then(|key| self.core.borrow().conversation.commented_line(&key, id));
+        let Some(line) = line else { return Ok(()) };
         self.show_column(window, Column::Rail, true);
         self.workspace_action(window, WorkspaceAction::ShowReview(ReviewShown::Turn))?;
         self.core.borrow_mut().go_to_line(window, line);

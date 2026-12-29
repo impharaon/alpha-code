@@ -21,7 +21,7 @@ use codepuppy_extensions::foreign_import::{
     ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
-use codepuppy_extensions::sign_in::SignIn;
+use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -50,7 +50,6 @@ mod sign_in;
 
 use self::project_trust::ProjectAsked;
 pub(crate) use self::project_trust::{ProjectAnswer, ProjectQuestion};
-pub(crate) use self::sign_in::ShownSignIn;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -186,13 +185,13 @@ pub struct CustomizationWindow {
     /// What the window asks about the project of its chat, whichever page it shows.
     project: ProjectAsked,
     /// The sign-in with the service of a connector, over whichever page it was asked for on.
-    sign_in: Option<ShownSignIn>,
+    sign_in: SignInDialog,
 }
 
 impl WindowPart for CustomizationWindow {
     fn forget(&mut self) -> Self {
         // Nobody is to be signed in to what goes.
-        self.leave_sign_in();
+        self.sign_in.leave();
         std::mem::take(self)
     }
 
@@ -362,7 +361,7 @@ impl CustomizationWindow {
         if self.waiting.remove(&number).is_some() {
             self.tell(said);
         }
-        self.end_sign_in(number);
+        self.sign_in.end(number);
     }
 
     fn tell(&mut self, said: Option<Said>) {
@@ -558,6 +557,17 @@ impl ExtensionsScope {
 
     fn asked(&self) -> MutexGuard<'_, CatalogFreshness> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the catalogue is read now, by itself or for one of `windows`.
+    fn is_checking_catalog(&self, windows: &WindowManager) -> bool {
+        self.reads_catalog || windows.values().any(|state| state.parts.extensions().is_checking())
+    }
+
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
+    /// more. The last of these is what counts.
+    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
+        self.power = Some(change);
     }
 
     /// The installs the user allowed on their cards in chats.
@@ -1300,7 +1310,7 @@ impl HostCore {
                 for window in self.windows.ids() {
                     if let Some(page) = self.own::<ExtensionsScope>().window(window) {
                         page.clear_said();
-                        page.leave_sign_in();
+                        page.sign_in.leave();
                     }
                 }
                 self.extensions.follow_account(epoch, previous, current);
@@ -1466,7 +1476,7 @@ impl HostCore {
         }
         let is_drawn = self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_some();
         let is_due = self.extensions.asked().is_due(is_opened, self.kernel.clock.monotonic());
-        if !is_drawn || !is_due || self.is_checking_catalog() {
+        if !is_drawn || !is_due || self.extensions.is_checking_catalog(&self.windows) {
             return;
         }
         // A lane that is full is asked again with the next turn.
@@ -1475,10 +1485,6 @@ impl HostCore {
             self.extensions.reads_catalog = true;
             self.kernel.redraw();
         }
-    }
-
-    fn is_checking_catalog(&self) -> bool {
-        self.extensions.reads_catalog || self.windows.values().any(|state| state.parts.extensions().is_checking())
     }
 
     /// Takes back what the pages told long enough. Whether there was something.
@@ -1574,7 +1580,7 @@ impl HostCore {
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
         self.ask_engine();
-        let settled = self.forget_told() | self.follow_sign_ins() | settled;
+        let settled = self.forget_told() | self.own::<ExtensionsScope>().follow_sign_ins() | settled;
         let now = self.kernel.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
             return settled;
@@ -1733,12 +1739,6 @@ impl HostCore {
         result
     }
 
-    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
-    /// more. The last of these is what counts.
-    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
-        self.extensions.power = Some(change);
-    }
-
     /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after
     /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code. What the
     /// ledger did not take so far of how the code went is told again, and that such an engine is to go for as long as it
@@ -1825,7 +1825,7 @@ impl HostCore {
     /// Begins the install or the update of the package `item` for `press`.
     fn install(&mut self, press: Press, item: ItemRef) -> Result<(), HostError> {
         let open = self.windows.ids().into_iter().collect();
-        let scope = self.ledger_scope(press.window, item.scope.clone())?;
+        let scope = ledger_scope(item.scope.clone(), self.chat_project(press.window))?;
         let installing = self.extensions.installing(&item, self.kernel.locale);
         let by = (press.window, press.account);
         let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
@@ -1841,19 +1841,6 @@ impl HostCore {
         let awaited = Awaited::Package(installing.item.id.clone());
         let install = self.extensions.install_job(press, installing, begin);
         self.begin_press(press, awaited, install)
-    }
-
-    /// Where a package of `scope` is installed from `window`: a project scope is the project open
-    /// there, never another one.
-    fn ledger_scope(&self, window: WindowId, scope: InstallScope) -> Result<LedgerScope, HostError> {
-        match scope {
-            InstallScope::Global => Ok(LedgerScope::Global),
-            InstallScope::Project { project_id } => self
-                .chat_project(window)
-                .filter(|(open, ..)| *open == project_id)
-                .map(|(project, _, path)| LedgerScope::Project { project, path })
-                .ok_or(HostError::NoWorkspace),
-        }
     }
 
     /// Where the install an engine asked for under `request` goes: the project it named has to be open in
@@ -1921,13 +1908,24 @@ impl HostCore {
             project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
             asked: self.extensions.view.consents.get(&window),
             is_signed_in: self.account.signed_in().is_some(),
-            is_checking: self.is_checking_catalog(),
+            is_checking: self.extensions.is_checking_catalog(&self.windows),
             locale: self.kernel.locale,
         };
         let mut props = customization_binding::props(&facts, state.parts.extensions());
         props.cloud_tasks = self.cloud_task_views(window);
         props
     }
+}
+
+/// Where a package of `scope` is installed from a window with the project `open`: a project scope is that one, never
+/// another.
+fn ledger_scope(
+    scope: InstallScope,
+    open: Option<(ProjectId, WorkspaceId, CanonicalDirectory)>,
+) -> Result<LedgerScope, HostError> {
+    let is_asked = |open: &ProjectId| matches!(&scope, InstallScope::Project { project_id } if project_id == open);
+    let folder = open.filter(|(project, ..)| is_asked(project)).map(|(.., folder)| folder);
+    LedgerScope::of(scope, folder).ok_or(HostError::NoWorkspace)
 }
 
 /// What the catalog has that is new for the packages installed for every project and for `project`.
@@ -2174,10 +2172,10 @@ impl DesktopHost {
                 })?;
             }
             CustomizationAction::AuthorizeConnector { item, part } => {
-                core.begin_sign_in(window, item, part, SignIn::default())?;
+                core.begin_sign_in(window, key(item), part, SignIn::default())?;
             }
             CustomizationAction::ChangeConnectorAccount { item, part } => {
-                core.begin_sign_in(window, item, Some(part), SignIn::anew())?;
+                core.begin_sign_in(window, key(item), Some(part), SignIn::anew())?;
             }
             CustomizationAction::SignOutConnector { item, part } => {
                 let press = core.press_in(window)?;
@@ -2240,7 +2238,7 @@ impl DesktopHost {
             return Err(HostError::UnknownWindow);
         }
         let open = core.windows.ids().into_iter().collect();
-        let scope = core.ledger_scope(window, scope)?;
+        let scope = ledger_scope(scope, core.chat_project(window))?;
         let installing = imported(&plugin, scope.install_scope())?;
         let press = core.press_in(window)?;
         let begin = move |host: &mut ExtensionsHost| host.request_import((window, press.account), &open, plugin, scope);
@@ -2349,6 +2347,7 @@ mod tests {
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionState,
         ConnectorAuthorizerPort,
     };
+    use codepuppy_extensions::connector_accounts::PendingSignIn;
     use codepuppy_extensions::connector_failure::ConnectorFailure;
     use codepuppy_extensions::connector_verdict::Verdict;
     use codepuppy_extensions::conversion::local::{LocalFile, convert};
@@ -2359,7 +2358,7 @@ mod tests {
     use codepuppy_extensions::project_extensions::{self, ProjectExtensions};
     use codepuppy_extensions::project_plugin::ProjectPlugin;
     use codepuppy_extensions::reach::ConnectorService;
-    use codepuppy_extensions::sign_in::{AddressRefusal, SignInFailure, SignInFault, SignInWish};
+    use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -2393,8 +2392,7 @@ mod tests {
     use super::super::input::tests::{run_tool, system_ended};
     use super::*;
     use crate::application::extensions_host::{
-        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-        ConnectorSignIns, PackageFiles, PendingAuthorization, SignInCourse,
+        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, PackageFiles,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
@@ -2727,12 +2725,6 @@ mod tests {
     }
 
     impl ConnectorAuthorizerPort for SignIns {
-        fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
-            self.authorize_in_turn(self.take_turn(), request, &SignInCourse::default())
-        }
-    }
-
-    impl ConnectorSignIns for SignIns {
         fn take_turn(&self) -> u64 {
             self.turn.fetch_add(1, Ordering::SeqCst) + 1
         }
@@ -4299,7 +4291,7 @@ mod tests {
             let ask = |rt: &Runtime<WindowShell>| {
                 host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None, false)).unwrap()
             };
-            let run = |asked: PendingAuthorization| asked.run(&SignInCourse::default());
+            let run = |asked: PendingSignIn| asked.run(&SignInCourse::default());
             let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| run(asked).unwrap());
 
             desk.user.stays.store(true, Ordering::SeqCst);
@@ -4324,7 +4316,7 @@ mod tests {
             let record = |rt: &Runtime<WindowShell>, granted| {
                 let host = host(rt);
                 let mut core = host.core.borrow_mut();
-                core.extensions_inline(|host, clock| host.record_authorization(granted, clock.now_utc()))
+                core.extensions_inline(|host, clock| host.record_account(granted, clock.now_utc()))
             };
             let late = record(&rt, finished);
             let item = ItemRef { id: key.id.clone(), scope: InstallScope::Global };
@@ -4361,7 +4353,7 @@ mod tests {
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)));
         core.borrow_mut().extensions_inline(|host, clock| {
             let at = clock.now_utc();
-            assert_eq!(host.record_authorization(granted, at), Ok(()));
+            assert_eq!(host.record_account(granted, at), Ok(()));
             host.decide_project_trust(project_id, folder, TrustDecision::Trusted, at).unwrap();
         });
         assert_eq!((desk.connections().len(), state(&rt, &key)), (1, Some(PackageRuntimeState::Active)));
@@ -5853,6 +5845,20 @@ mod tests {
     }
 
     #[test]
+    fn a_package_for_one_project_goes_into_the_project_of_the_window_and_into_no_other() {
+        let project = |name: &str| ProjectId::new(name).unwrap();
+        let of = |name: &str| InstallScope::Project { project_id: project(name) };
+        let path = CanonicalDirectory::new("/tmp/cp-hub-project").unwrap();
+        let open = || Some((project("open"), WorkspaceId::new("wsp_1").unwrap(), path.clone()));
+        assert_eq!(ledger_scope(InstallScope::Global, None), Ok(LedgerScope::Global));
+        let there = LedgerScope::Project { project: project("open"), path: path.clone() };
+        assert_eq!(ledger_scope(of("open"), open()), Ok(there));
+        for (asked, open) in [("another", open()), ("open", None)] {
+            assert_eq!(ledger_scope(of(asked), open), Err(HostError::NoWorkspace), "{asked}");
+        }
+    }
+
+    #[test]
     fn an_install_for_one_project_needs_that_project_open_and_one_that_fails_is_answered_so() {
         let desk = Desk::new("chat-install-project");
         let offer = Offer::connector(false);
@@ -6656,7 +6662,8 @@ mod tests {
         let off = CustomizationAction::ToggleEnabled { item, enabled: false };
         host(&rt).customization_action(rt.state.window(), off).unwrap();
         until(&mut rt, "the switch waits for it", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
-        assert_eq!((is_gone(&rt), host(&rt).core.borrow().is_checking_catalog()), (Some(false), true));
+        let is_checking = |core: &HostCore| core.extensions.is_checking_catalog(&core.windows);
+        assert_eq!((is_gone(&rt), is_checking(&host(&rt).core.borrow())), (Some(false), true));
         opens(&mut rt, Surface::Conversation);
         desk.web.stall(None);
         settle(&mut rt);

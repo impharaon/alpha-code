@@ -9,7 +9,9 @@ use codepuppy_contracts::entities::RequestId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::DomainError;
+use crate::activity::RunActivity;
 use crate::artifact::{ArtifactRef, GeneratedImage};
+use crate::delivery::Delivery;
 use crate::jobs::{CloudFailure, DispatchOutcome};
 use crate::tools::FirstPartyCloudTool;
 
@@ -44,6 +46,33 @@ pub struct CloudCallFailure {
     pub retryable: bool,
     pub request_id: Option<RequestId>,
     pub next: CloudCallNext,
+}
+
+/// How it is by now with an image that was paid for and not saved at first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsavedImage {
+    /// It was saved since, from its project on.
+    Here { path: String },
+    /// What was paid for is kept until it is here, and so far it is.
+    Owed(Delivery),
+    /// Nothing of it is kept any more, or the account is not here that paid for it. If it was saved since, this is where it
+    /// lies and what it is.
+    LetGo { place: Option<(String, Option<Sha256Digest>)> },
+}
+
+impl UnsavedImage {
+    /// The image of `request`, of which [`CloudCallFailure::unsaved_image`] `said` that it is not saved, and that was asked
+    /// to be at `named`. `runs` are those of the account that is signed in.
+    pub fn of(request: &RequestId, runs: &[RunActivity], said: &str, named: Option<&str>) -> Self {
+        let Some(run) = runs.iter().find(|run| run.request_id == *request) else {
+            return Self::LetGo { place: CloudCallFailure::place_of_unsaved(said, named) };
+        };
+        match (run.delivery, run.saved_files.first()) {
+            (Some(Delivery::Saved), Some(path)) => Self::Here { path: path.clone() },
+            (Some(delivery), _) => Self::Owed(delivery),
+            (None, _) => Self::LetGo { place: None },
+        }
+    }
 }
 
 /// What stands before the name the cloud has for an image that was not saved.

@@ -301,8 +301,8 @@ impl ServerScope {
         self.control.as_ref()
     }
 
-    /// Whether this host makes the transcripts of attached files itself. A host whose engine controls
-    /// were given to it leaves them to that engine.
+    /// Whether this host makes the transcripts of attached files itself. A host whose engine controls were given to it leaves
+    /// them to that engine.
     pub(super) const fn makes_transcripts(&self) -> bool {
         self.engine.is_some() || self.control.is_none()
     }

@@ -13,19 +13,20 @@ import { below } from "./rust-walk"
 
 export const DEFAULT_HINT_BASE = "29fbb46e5b"
 export const LOOKED_THROUGH = [
-  "account/menu.rs", "account/overview.rs", "account/renewal.rs", "account/wallet.rs", "approval_desk.rs",
-  "approvals.rs", "automation/changes.rs", "automation/in_cloud.rs", "automation/login.rs",
+  "account/menu.rs", "account/overview.rs", "account/renewal.rs", "account/wallet.rs", "activity.rs",
+  "approval_desk.rs", "approvals.rs", "automation/changes.rs", "automation/in_cloud.rs", "automation/login.rs",
   "automation/model.rs", "automation_host.rs", "automation_wakes.rs", "background.rs", "cloud.rs",
   "cloud/runs.rs", "cloud/tasks.rs", "conversation.rs", "conversation/looks.rs", "conversation/page.rs",
-  "conversation/sending.rs", "customization.rs", "customization/project_trust.rs", "customization/sign_in.rs",
-  "customization/sources.rs", "customization/starts.rs", "data_clear/host.rs", "engine_events.rs", "extensions_host.rs",
-  "extensions_host/chat_installs.rs", "extensions_host/connectors.rs", "extensions_host/hub.rs",
-  "extensions_host/plugin_code.rs", "extensions_host/preinstalled.rs", "extensions_host/project_plugins.rs",
-  "extensions_host/project_trust.rs", "frame.rs", "input.rs", "kernel.rs", "links.rs", "memory_worker.rs",
-  "mod.rs", "problems.rs", "receipts.rs", "runtimes.rs", "settings.rs", "settings/editors.rs",
-  "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs", "settings/sounds.rs",
-  "settings_writer.rs", "sidecar_answers.rs", "startup.rs", "system/sleep.rs", "tool_rules.rs", "window.rs",
-  "workspace/answers.rs", "workspace/connector_apps.rs", "workspace/terminals.rs", "workspace/user_files.rs",
+  "conversation/pictures.rs", "conversation/sending.rs", "customization.rs", "customization/project_trust.rs",
+  "customization/sign_in.rs", "customization/sources.rs", "customization/starts.rs", "data_clear/host.rs",
+  "engine_events.rs", "extensions_host.rs", "extensions_host/chat_installs.rs", "extensions_host/connectors.rs",
+  "extensions_host/hub.rs", "extensions_host/plugin_code.rs", "extensions_host/preinstalled.rs",
+  "extensions_host/project_plugins.rs", "extensions_host/project_trust.rs", "frame.rs", "input.rs", "kernel.rs",
+  "links.rs", "memory_worker.rs", "mod.rs", "problems.rs", "receipts.rs", "runtimes.rs", "settings.rs",
+  "settings/editors.rs", "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs",
+  "settings/sounds.rs", "settings_writer.rs", "sidecar_answers.rs", "startup.rs", "system/sleep.rs",
+  "tool_rules.rs", "window.rs", "workspace/answers.rs", "workspace/connector_apps.rs", "workspace/terminals.rs",
+  "workspace/user_files.rs",
 ]
 export const HINT_ANSWERS = [
   "violation", "coordination of several domains", "window", "pure helper", "not clear",

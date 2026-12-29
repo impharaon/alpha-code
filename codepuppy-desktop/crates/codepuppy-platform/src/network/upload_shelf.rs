@@ -1,10 +1,11 @@
-//! The files the host uploads, where the cloud transport finds them by their digest.
+//! The files that are uploaded now, where the cloud transport finds them by their digest.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_platform::UploadSourcePort;
+
+use super::upload::UploadSourcePort;
 
 /// Hears once that a file is on its way.
 pub type UnderWay = Box<dyn FnOnce() + Send>;

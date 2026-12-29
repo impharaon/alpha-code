@@ -9,12 +9,6 @@ use feature_conversation::{PicturePress, PictureStanding};
 use super::*;
 use crate::bindings::pictures as binding;
 
-/// What the cloud ledger has of `picture`, when that was not saved at first.
-fn run_of<'a>(picture: &MadePicture, runs: &'a [RunActivity]) -> Option<&'a RunActivity> {
-    let PictureOutcome::Kept { request, .. } = &picture.outcome else { return None };
-    runs.iter().find(|run| run.request_id == *request)
-}
-
 impl ConversationScope {
     /// How it is with `picture` in a chat of `folder`.
     pub(super) fn picture_standing(
@@ -23,9 +17,10 @@ impl ConversationScope {
         folder: Option<&CanonicalDirectory>,
         runs: &[RunActivity],
     ) -> PictureStanding {
-        let run = run_of(picture, runs);
-        let file = folder.and_then(|folder| binding::file_of(picture, folder, run));
-        binding::standing(picture, file.as_ref(), file.as_ref().and_then(|file| self.pictures.get(file)), run)
+        let unsaved = binding::unsaved(picture, runs);
+        let file = folder.and_then(|folder| binding::file_of(picture, folder, unsaved.as_ref()));
+        let on_shelf = file.as_ref().and_then(|file| self.pictures.get(file));
+        binding::standing(picture, file.as_ref(), on_shelf, unsaved.as_ref())
     }
 
     /// What the call `part` of `message` in `session` had made.
@@ -59,7 +54,9 @@ impl HostCore {
                 }
                 let made = self.conversation.made_picture(session, &row.message, &row.part);
                 let runs = runs.get_or_insert_with(|| self.runs_of_mine());
-                shown.extend(made.and_then(|made| binding::file_of(made, folder, run_of(made, runs))));
+                shown.extend(
+                    made.and_then(|made| binding::file_of(made, folder, binding::unsaved(made, runs).as_ref())),
+                );
             }
         }
         for which in self.own::<ConversationScope>().pictures.show(shown) {
@@ -93,8 +90,11 @@ impl DesktopHost {
             let shown = state.pressed(|drawn| drawn.page.as_ref()?.conversation())?;
             let row = shown.timeline.iter().find(|row| row.part == *part)?;
             let made = core.conversation.made_picture(session, &row.message, part)?;
-            let run = run_of(made, &runs);
-            Some((binding::file_of(made, &chat.directory, run), run.map(|run| run.request_id.clone())))
+            let request = match &made.outcome {
+                PictureOutcome::Kept { request, .. } => Some(request.clone()),
+                _ => None,
+            };
+            Some((binding::file_of(made, &chat.directory, binding::unsaved(made, &runs).as_ref()), request))
         });
         let Some((file, request)) = made else { return Ok(()) };
         match (press, file, request) {

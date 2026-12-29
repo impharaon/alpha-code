@@ -19,7 +19,7 @@ use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, Uplo
 use crate::{AccountEpochPort, Attempt, DomainError, Hearer};
 
 /// The entry `id` of the package of cloud tasks as alpha-web published it.
-fn published(id: &str) -> Value {
+pub(super) fn published(id: &str) -> Value {
     let bundle: Value =
         serde_json::from_str(include_str!("../../../../tests/samples/catalog-v2/snapshot.json")).unwrap();
     let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
@@ -44,7 +44,7 @@ fn described() -> Value {
     } })
 }
 
-fn filled(values: &[(&str, &str)]) -> BTreeMap<String, String> {
+pub(super) fn filled(values: &[(&str, &str)]) -> BTreeMap<String, String> {
     values.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
 }
 

@@ -1,7 +1,7 @@
 //! The pictures of a chat, from what their calls say, what the cloud ledger knows since and what is on the disk.
 
 use codepuppy_cloud::delivery::{Delivery, DiskFailure};
-use codepuppy_cloud::{CloudCallFailure, RunActivity};
+use codepuppy_cloud::{RunActivity, UnsavedImage};
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_preview::{OnShelf, ShelfPicture};
 use codepuppy_session::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
@@ -9,20 +9,26 @@ use codepuppy_ui::Message;
 use codepuppy_ui::components::Picture;
 use feature_conversation::PictureStanding;
 
-/// The file of `picture` in the project `folder`, if it is there by all that is known. `run` is what the ledger has of
-/// one that was paid for and not saved at first.
-pub fn file_of(picture: &MadePicture, folder: &CanonicalDirectory, run: Option<&RunActivity>) -> Option<ShelfPicture> {
-    let (path, made) = match (&picture.outcome, run) {
+/// How it is by now with `picture` when it was not saved at first, by what the account `runs` in the cloud.
+pub fn unsaved(picture: &MadePicture, runs: &[RunActivity]) -> Option<UnsavedImage> {
+    let PictureOutcome::Kept { request, said, named, .. } = &picture.outcome else { return None };
+    Some(UnsavedImage::of(request, runs, said, named.as_deref()))
+}
+
+/// The file of `picture` in the project `folder`, if it is there by all that is known. `unsaved` is how it is with one
+/// that was not saved at first.
+pub fn file_of(
+    picture: &MadePicture,
+    folder: &CanonicalDirectory,
+    unsaved: Option<&UnsavedImage>,
+) -> Option<ShelfPicture> {
+    let (path, made) = match (&picture.outcome, unsaved) {
         (PictureOutcome::Saved { path, digest, .. }, _) => {
             let root = folder.as_str().trim_end_matches('/');
             (path.strip_prefix(root)?.strip_prefix('/')?.to_owned(), Some(*digest))
         }
-        (PictureOutcome::Kept { .. }, Some(run)) => {
-            let is_here = run.delivery == Some(Delivery::Saved);
-            (run.saved_files.first().filter(|_| is_here)?.clone(), None)
-        }
-        // The ledger lets go of what is saved.
-        (PictureOutcome::Kept { said, named, .. }, None) => CloudCallFailure::place_of_unsaved(said, named.as_deref())?,
+        (_, Some(UnsavedImage::Here { path })) => (path.clone(), None),
+        (_, Some(UnsavedImage::LetGo { place })) => place.clone()?,
         _ => return None,
     };
     Some(ShelfPicture { folder: folder.clone(), path, made })
@@ -33,7 +39,7 @@ pub fn standing(
     picture: &MadePicture,
     file: Option<&ShelfPicture>,
     on_shelf: Option<&OnShelf>,
-    run: Option<&RunActivity>,
+    unsaved: Option<&UnsavedImage>,
 ) -> PictureStanding {
     let (drawn, is_as_made) = match on_shelf {
         Some(OnShelf::Drawn { picture, is_as_made }) => {
@@ -53,24 +59,29 @@ pub fn standing(
         PictureOutcome::Cancelled => PictureStanding::Cancelled,
         PictureOutcome::Saved { path, pixels, .. } => saved(file.map_or(path, |file| &file.path), *pixels),
         PictureOutcome::Refused(why) => refused(*why),
-        PictureOutcome::Kept { why, named, .. } => match (file, on_shelf, run.and_then(|run| run.delivery)) {
-            (Some(file), _, Some(Delivery::Saved)) => saved(&file.path, None),
-            (_, _, Some(Delivery::Fetching)) => PictureStanding::Fetched,
-            (_, _, Some(Delivery::Retrying)) => kept(NotSaved::Network, true),
-            (_, _, Some(Delivery::LocalBlocked(failure))) if failure.disk() == DiskFailure::NoSpace => {
-                kept(NotSaved::Full, true)
-            }
-            (_, _, Some(Delivery::LocalBlocked(_))) => kept(NotSaved::Other, true),
-            (_, _, Some(Delivery::Gone)) => kept(NotSaved::Gone, false),
-            (_, _, Some(Delivery::Failed | Delivery::Saved)) => kept(*why, true),
-            // It was saved since, which the ledger does not keep. What lies where it was asked to be can be another one.
-            (Some(file), Some(OnShelf::Drawn { is_as_made, .. }), None) if *is_as_made || named.is_none() => {
-                saved(&file.path, None)
-            }
-            // Whoever paid for it is not signed in.
-            (_, _, None) if *why == NotSaved::SignedOut => kept(*why, false),
-            (_, _, None) => PictureStanding::Untold,
+        PictureOutcome::Kept { why, named, .. } => match unsaved {
+            Some(UnsavedImage::Here { path }) => saved(path, None),
+            Some(UnsavedImage::Owed(delivery)) => owed(*why, *delivery),
+            // It was saved since, which nobody keeps. What lies where it was asked to be can be another one.
+            _ => match file.filter(|_| on_shelf.is_some_and(|there| there.is_the_one(named.is_some()))) {
+                Some(file) => saved(&file.path, None),
+                // Whoever paid for it is not signed in.
+                None if *why == NotSaved::SignedOut => kept(*why, false),
+                None => PictureStanding::Untold,
+            },
         },
+    }
+}
+
+/// What was paid for and is not here, as far as `delivery` says. `why` it was not saved at first.
+fn owed(why: NotSaved, delivery: Delivery) -> PictureStanding {
+    match delivery {
+        Delivery::Fetching => PictureStanding::Fetched,
+        Delivery::Retrying => kept(NotSaved::Network, true),
+        Delivery::LocalBlocked(failure) if failure.disk() == DiskFailure::NoSpace => kept(NotSaved::Full, true),
+        Delivery::LocalBlocked(_) => kept(NotSaved::Other, true),
+        Delivery::Gone => kept(NotSaved::Gone, false),
+        Delivery::Failed | Delivery::Saved => kept(why, true),
     }
 }
 
@@ -151,8 +162,9 @@ mod tests {
     /// Where `picture` is, or why it is not here and whether it can be fetched again.
     fn how(picture: &MadePicture, on_shelf: Option<&OnShelf>, run: Option<&RunActivity>) -> Result<String, String> {
         let folder = CanonicalDirectory::new("/work/alpha").unwrap();
-        let file = file_of(picture, &folder, run);
-        match standing(picture, file.as_ref(), on_shelf, run) {
+        let unsaved = unsaved(picture, run.map(std::slice::from_ref).unwrap_or_default());
+        let file = file_of(picture, &folder, unsaved.as_ref());
+        match standing(picture, file.as_ref(), on_shelf, unsaved.as_ref()) {
             PictureStanding::Saved { path, .. } => Ok(path),
             PictureStanding::Kept { why, is_had, .. } => Err(format!("{why:?} {is_had}")),
             PictureStanding::Fetched => Err(String::from("fetched")),

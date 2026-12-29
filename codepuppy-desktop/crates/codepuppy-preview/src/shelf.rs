@@ -46,6 +46,12 @@ impl OnShelf {
         });
         drawn.unwrap_or(Self::Missing)
     }
+
+    /// Whether what lies there is the picture that was made, for whoever only knows where it was to be. A name of its own
+    /// is of that one alone. At a place that was asked for (`is_place_named`) something else can lie.
+    pub const fn is_the_one(&self, is_place_named: bool) -> bool {
+        matches!(self, Self::Drawn { is_as_made, .. } if *is_as_made || !is_place_named)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -128,5 +134,14 @@ mod tests {
             assert_eq!(found, Some((1, 1, expected)));
         }
         assert_eq!(OnShelf::of(&made(POINT), None), OnShelf::Missing);
+    }
+
+    #[test]
+    fn what_lies_at_a_place_that_was_asked_for_is_the_picture_only_when_it_is_what_was_made() {
+        let is = |on_shelf: &OnShelf| [false, true].map(|is_named| on_shelf.is_the_one(is_named));
+        let made = ShelfPicture { made: Some(Sha256Digest::hash_bytes(POINT)), ..picture("a.png") };
+        assert_eq!(is(&OnShelf::of(&made, Some(POINT))), [true, true]);
+        assert_eq!(is(&OnShelf::of(&picture("a.png"), Some(POINT))), [true, false]);
+        assert_eq!([is(&OnShelf::Reading), is(&OnShelf::Missing)], [[false, false]; 2]);
     }
 }

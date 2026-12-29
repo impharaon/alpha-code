@@ -31,6 +31,7 @@ use codepuppy_models::{
     AccountFacts, CatalogError, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError,
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot,
 };
+use codepuppy_platform::network::{UnderWay, UploadShelf};
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
 use codepuppy_preview::NativeBounds;
@@ -81,7 +82,6 @@ use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
     DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
 };
-use crate::composition::uploads::{UnderWay, UploadShelf};
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
     WalletPagePort,

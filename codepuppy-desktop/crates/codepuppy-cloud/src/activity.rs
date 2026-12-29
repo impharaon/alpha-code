@@ -239,12 +239,22 @@ impl Standing {
 const LISTED_MILLIS: i64 = 10 * 60_000;
 
 /// The tasks among `runs` that are listed at `now`: those that go on, the oldest first, and after them those that ended a
-/// short while ago, the last one first. A call whose answer the one who asked waits for is no task.
-pub fn listed(runs: Vec<RunActivity>, now: UtcTimestamp) -> Vec<(RunActivity, Standing)> {
+/// short while ago, the last one first. A call whose answer the one who asked waits for is no task. One the cloud was told
+/// to stop (`is_stop_asked`) waits for that, and is not stopped a second time.
+pub fn listed(
+    runs: Vec<RunActivity>,
+    now: UtcTimestamp,
+    is_stop_asked: impl Fn(&CloudJobId) -> bool,
+) -> Vec<(RunActivity, Standing)> {
     let ended = |run: &RunActivity| run.ended_at.unwrap_or(run.created_at).epoch_millis();
     let tasks = runs.into_iter().filter(|run| run.tool == FirstPartyCloudTool::Dispatch || run.job.is_some());
-    let tasks = tasks.map(|run| {
-        let standing = run.standing();
+    let tasks = tasks.map(|mut run| {
+        let is_asked = run.job.as_ref().is_some_and(&is_stop_asked);
+        let standing = match run.standing() {
+            Standing::Running | Standing::Blocked if is_asked => Standing::Waiting,
+            standing => standing,
+        };
+        run.is_stopping |= is_asked;
         (run, standing)
     });
     let (mut over, mut listed): (Vec<_>, Vec<_>) = tasks.partition(|(_, standing)| standing.is_over());

@@ -23,6 +23,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::{FileRegistrationSource, resolve_engine_storage};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::network::UploadShelf;
 use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
 use codepuppy_platform::system::editors::InstalledEditor;
@@ -59,7 +60,6 @@ use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistratio
 use super::local::{SharedRegistration, workspace_file_reader};
 use super::profiles::{ComposedHost, CompositionProfile};
 use super::terminals::{outside_terms, terminals};
-use super::uploads::UploadShelf;
 use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
     WalletPagePort, boot_id_mint, compose_with_sealer,

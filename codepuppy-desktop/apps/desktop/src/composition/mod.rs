@@ -24,6 +24,7 @@ use codepuppy_engine::{
     project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
+use codepuppy_platform::network::UploadShelf;
 use codepuppy_platform::web_surface::{
     EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfaceBounds, ViewContainer, WalletOwner,
 };
@@ -79,14 +80,12 @@ mod runtimes;
 mod services;
 pub(crate) mod system;
 mod terminals;
-pub mod uploads;
 
 use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
 use self::projects::UserProjects;
-use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).

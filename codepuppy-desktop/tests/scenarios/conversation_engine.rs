@@ -64,16 +64,18 @@ use codepuppy_platform::SystemHttpClient;
 use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
 use codepuppy_session::{EngineControl, LastAgent};
-use codepuppy_ui::components::{ApprovalTarget, Select, StatusMark, Tabs, Text, menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{
+    ApprovalTarget, CodeView, DirectoryRow, Select, StatusMark, Tabs, Text, fold_key, menu_item_key, queued_menu_key,
+};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, ElementInfo, Env, Key, Mods, Runtime, Tx};
-use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, list_item_key};
 use entrypoints::*;
 use feature_conversation::{
     COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF, EXPORT_MARKDOWN, EXPORTED, HELD,
     INFO_BUTTON, INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
-use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, TABS_KEY, TOOL_SEARCH};
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, TABS_KEY, TOOL_SEARCH, Written, written_key};
 use feature_settings::allowed::ALLOWED;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use packages::repo;
@@ -2049,6 +2051,83 @@ fn is_named(group: &str, file: &str, place: &str) -> bool {
     let group = all(&inventory["upstreamGroups"]).into_iter().find(|listed| listed["id"] == group).unwrap();
     let place = json!(place);
     all(&group["consumers"]).iter().any(|used| used["file"] == file && all(&used["contains"]).contains(&place))
+}
+
+/// A connector the user wrote into their configuration does not start, and its row says what it stopped at. Its folder is
+/// there by now, so it is started in it once more. Then its program gives up: the user reads why and has the assistant
+/// look into it, which is told all the program said, and not the key it was given, in a chat of its own. What the user
+/// was writing meanwhile waits for them.
+#[test]
+fn a_connector_that_does_not_start_is_begun_again_and_looked_into_by_the_assistant() {
+    const GIVES_UP: &str = r#"import { existsSync } from "node:fs"
+if (!existsSync("notes.db")) {
+  console.error(`no notes.db in ${process.cwd()} for ${process.env.API_KEY}\n${"looked for it elsewhere\n".repeat(400)}`)
+  process.exit(3)
+}
+"#;
+    let machine = machine("chat-connector-start").with_launchers();
+    let tool = Path::new(machine.world.directory().as_str()).join("own-tool");
+    let (program, folder) = (tool.join("server.mjs"), tool.join("index"));
+    write(&program, format!("{GIVES_UP}{}", connector_program("search", &tool.join("started"))).as_bytes());
+    let server = json!({
+        "type": "local", "command": [runtime_of(&machine.install), program], "cwd": folder,
+        "environment": { "API_KEY": "FAKE-key" },
+    });
+    let document = json!({ "mcp": { "servers": { "search": server } } }).to_string();
+    let file = machine.world.root.compose().layout.path(LayoutKey::Config).to_path_buf();
+    write(&file, document.as_bytes());
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let before = run.session();
+    go_to_chat_alone(&mut run.rt);
+    press(&mut run.rt, NEW_CHAT_KEY);
+    fill(&mut run.rt, COMPOSER, "half a thought");
+
+    let words = I18nCatalog::new(Locale::EnUs);
+    let row = written_key(&Written::Connector(String::from("search")));
+    let part = |part: &str| format!("{row}:{part}");
+    let line = |rt: &Runtime<WindowShell>| {
+        let row = node(rt, &row)?;
+        <&DirectoryRow>::try_from(&row).ok()?.description.clone()
+    };
+    let says = |message: Message| Some(ChoiceLabel::from(words.text(message).to_owned()));
+    go(&mut run.rt, Surface::Customization);
+    run.wait("what it stopped at", |rt| line(rt) == says(Message::CustomizationFailureFolder));
+    std::fs::create_dir_all(&folder).unwrap();
+    press(&mut run.rt, &part("help"));
+    run.rt.resolve_file_dialog(Some(folder.clone())).unwrap();
+    run.wait("what it stopped at then", |rt| line(rt) == says(Message::CustomizationFailureStart));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), document, "it was that folder before");
+
+    let said = |rt: &Runtime<WindowShell>| {
+        let text = node(rt, &part("details-text"))?;
+        <&CodeView>::try_from(&text).ok().map(|text| text.code.to_string())
+    };
+    run.wait("what it said", |rt| said(rt).is_some_and(|said| said.contains("no notes.db in")));
+    assert!(!said(&run.rt).unwrap().contains("FAKE-key"));
+    press(&mut run.rt, &fold_key(&part("details")));
+    assert!(element(&run.rt, &part("details-text:line1")).is_some(), "it is there to be read");
+    machine.gateway.says_next("It has no notes.db.");
+    press(&mut run.rt, &part("help"));
+    run.ends_with("It has no notes.db.");
+    let asked = machine.gateway.turns().last().unwrap().texts("user").join("\n");
+    assert!(asked.contains("The connector search failed to start."), "{asked}");
+    assert!(asked.contains("looked for it elsewhere") && !asked.contains("FAKE-key"), "{asked}");
+    let looked_into = run.session();
+    assert_ne!(looked_into, before);
+    assert!(element(&run.rt, &chat_key(&looked_into)).is_some(), "it is listed");
+    press(&mut run.rt, NEW_CHAT_KEY);
+    assert_eq!(value(&run.rt, COMPOSER), "half a thought");
+
+    write(&folder.join("notes.db"), b"");
+    go(&mut run.rt, Surface::Customization);
+    for _ in 0..2 {
+        choose_in(&mut run.rt, &part("menu"), Message::CustomizationTurnOn);
+    }
+    run.wait("that it works", |rt| line(rt) == Some(Message::CustomizationWrittenReady.into()));
+    assert!(element(&run.rt, &part("help")).is_none() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
 }
 
 /// AC-17: a part of the engine is there by the place that takes it up, the one the inventory names. With that taken out

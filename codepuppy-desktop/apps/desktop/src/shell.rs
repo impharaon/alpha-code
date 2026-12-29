@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_extensions::start::StartId;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{NARROW_WINDOW, RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
@@ -79,6 +80,8 @@ pub(crate) enum SystemAsk {
     TaskFolder { task: TaskKey, title: Message },
     /// The user chooses the folder of an extension.
     ExtensionFolder,
+    /// The user chooses the folder in which the connector works from now on whose start this is.
+    ConnectorFolder(StartId),
     /// The user chooses a project and then files of it, which go with this task to the cloud.
     TaskFiles { task: TaskKey },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
@@ -1032,6 +1035,7 @@ impl WindowShell {
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::ExtensionFolder
+            | SystemAsk::ConnectorFolder(_)
             | SystemAsk::ChooseImport
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
@@ -1054,6 +1058,16 @@ impl WindowShell {
                 tx.open_folder(options, |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
                     shell.host.extension_folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::ConnectorFolder(of) => {
+                let title = I18nCatalog::new(locale).text(Message::CustomizationStartFolder).to_owned();
+                self.has_dialog = true;
+                let directory = Some(PathBuf::from(&of.folder));
+                let options = FileDialogOptions { title, directory, ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.connector_folder_chosen(shell.window, of, chosen.map_err(|error| error.kind()));
                 });
             }
             SystemAsk::ChooseImport => {

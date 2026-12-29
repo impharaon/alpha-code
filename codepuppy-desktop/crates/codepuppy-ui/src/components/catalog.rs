@@ -78,6 +78,7 @@ pub struct DirectoryRow {
     pub description: Option<ChoiceLabel>,
     pub open: Option<UiIntent>,
     pub is_dimmed: bool,
+    pub is_in_trouble: bool,
     pub places: Places<4>,
 }
 
@@ -85,7 +86,8 @@ impl DirectoryRow {
     pub fn new(key: impl Into<NodeKey>, name: impl Into<ChoiceLabel>) -> DirectoryRow {
         let key = key.into();
         let places = Places::new(&key);
-        DirectoryRow { key, name: name.into(), description: None, open: None, is_dimmed: false, places }
+        let name = name.into();
+        DirectoryRow { key, name, description: None, open: None, is_dimmed: false, is_in_trouble: false, places }
     }
 
     with! {
@@ -95,6 +97,8 @@ impl DirectoryRow {
         fn open(intent: impl Into<UiIntent>) => open = Some(intent.into());
         /// It is out of use: its name steps back.
         fn dimmed(is_dimmed: bool) => is_dimmed = is_dimmed;
+        /// The line under the name says what is wrong with it, and stands out from that of the others.
+        fn in_trouble(is_in_trouble: bool) => is_in_trouble = is_in_trouble;
     }
     places! {
         /// The picture before the name, mostly a framed [`Glyph`](super::Glyph).
@@ -135,13 +139,15 @@ impl Part for DirectoryRow {
         let palette = draw.palette();
         let name = draw.say(&self.name);
         let color = if self.is_dimmed { palette.text_muted } else { palette.text_primary };
-        let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, color);
+        // It gives way to the badges after it, which are never drawn over it.
+        let title = draw.line(name.clone(), TextSize::Label, Weight::Medium, color).help_when_truncated(name.clone());
         // Full-width brackets take half their place, as in the released client (`extension-hub.css`).
         let title = title.font_features([(*b"halt", 1)]);
         let title = row().items_center().gap(6.0).child(title).children(draw.nodes(self.places.at(1)));
         let description = self.description.as_ref().map(|words| draw.say(words));
         let line = description.clone().map(|words| {
-            let line = draw.line(words.clone(), TextSize::Small, Weight::Regular, palette.text_muted);
+            let ink = if self.is_in_trouble { palette.text_secondary } else { palette.text_muted };
+            let line = draw.line(words.clone(), TextSize::Small, Weight::Regular, ink);
             line.mt(2.0).help_when_truncated(words)
         });
         let words = col().grow(1.0).shrink().child(title).children(line);

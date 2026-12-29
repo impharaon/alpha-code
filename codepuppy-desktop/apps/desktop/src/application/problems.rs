@@ -2,7 +2,7 @@
 //! off the extensions and the models whenever it is shown, and is gone as soon as they work again.
 
 use codepuppy_extensions::standing::PackageTrouble;
-use feature_customization::ItemRef;
+use feature_customization::{CustomizationChannel, ItemRef};
 
 use super::*;
 use crate::bindings::problems::{self as problems_binding, Problem};
@@ -12,12 +12,12 @@ impl HostCore {
     pub(super) fn problems(&self, state: &WindowState) -> Vec<Problem> {
         let open = self.workspace.snapshot().open;
         let here = state.chat.as_ref().and_then(|chat| open.into_iter().find(|open| open.id == chat.workspace));
-        let project = here.map(|open| open.project);
+        let project = here.map(|open| (open.project, open.directory));
         let language = customization::language(state.summary.locale);
-        let packages = &self.extensions.view().packages;
         // Whoever is signed in alone has models of the platform.
         let models = self.without_catalog().filter(|_| self.account.signed_in().is_some());
-        problems_binding::problems(packages, project.as_ref(), language, models)
+        let view = self.extensions.view();
+        problems_binding::problems(&view.packages, &view.written, project.as_ref(), language, models)
     }
 
     /// The same in the words of the window.
@@ -56,6 +56,15 @@ impl DesktopHost {
             None => return Ok(()),
             Some(Problem::Models(_)) => {
                 self.core.borrow_mut().ask_for_lists();
+                return Ok(());
+            }
+            Some(Problem::Start(of, obstacle)) if obstacle.way_on().is_some() => {
+                return self.core.borrow_mut().help_start(window, &of);
+            }
+            Some(Problem::Start(..) | Problem::Connector { .. }) => {
+                self.set_surface(window, Surface::Customization);
+                let (channel, mut core) = (Some(CustomizationChannel::Connectors), self.core.borrow_mut());
+                core.own::<ExtensionsScope>().show_package(window, channel, None);
                 return Ok(());
             }
             Some(Problem::Package { item, trouble, .. }) => (item, trouble),

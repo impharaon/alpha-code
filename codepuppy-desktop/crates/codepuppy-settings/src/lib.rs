@@ -24,7 +24,7 @@ mod validate;
 pub use capability::{
     CapabilityClash, CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityDraft, CapabilityEdit,
     CapabilityEditError, CapabilityEditService, CapabilityEditSuccess, CapabilityKey, ClashingPlace, KnownEntries,
-    NoEffect, Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind, WrittenMode,
+    Moved, NoEffect, Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind, WrittenMode,
     WrittenRef, WrittenRule,
 };
 

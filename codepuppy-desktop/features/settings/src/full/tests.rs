@@ -941,10 +941,10 @@ fn every_problem_has_a_row_with_what_can_be_done_and_without_one_all_is_well() {
     let well = page.component::<StatusMark>("settings/all-well").unwrap();
     assert_eq!((&well.status, &well.label), (&Status::Success, &Some(Message::ProblemsAllWell.into())));
 
-    let problem = |key: &str, title: &str, detail, action| ProblemView {
+    let problem = |key: &str, title: &str, detail: Option<Message>, action| ProblemView {
         key: key.to_owned(),
         title: title.to_owned(),
-        detail,
+        detail: detail.map(Into::into),
         action,
     };
     props.problems = vec![

@@ -46,6 +46,8 @@ pub struct WrittenView {
     pub status: RuntimeStatus,
     /// What a connector failed at, where that is known.
     pub failed_at: Option<Message>,
+    /// How far the start of a connector on this computer is, or what it stopped at. That says more than the two above.
+    pub start: Option<StartView>,
 }
 
 /// Why what the configuration says now does not count.
@@ -105,11 +107,21 @@ pub(crate) fn card(props: &ViewProps, at: usize) -> Option<Node> {
         Written::Connector(_) => {
             let turn_on = MenuItem::new(Message::CustomizationTurnOn).on(own.status.switched_on());
             let menu = menu.item(turn_on.press((SWITCH, at))).separator().item(remove);
-            // One that works says nothing about it, as a package does not.
+            let start = own.start.as_ref();
+            // One that works says nothing about it, as a package does not, and one with a start says it in its line.
             let (word, status) = own.status.word();
-            let badge = (status != Status::Success).then(|| mark(status, word)).into_iter().collect();
+            let is_said = status == Status::Success || start.is_some();
+            let badge = (!is_said).then(|| mark(status, word)).into_iter().collect();
+            let has_stopped = start.is_some_and(|start| start.stopped.is_some());
+            let line = start.map(|start| start.line.clone().into()).or_else(|| state(own).map(ChoiceLabel::from));
+            let help = start.and_then(|start| start.button(&key, at));
+            let actions = help.into_iter().chain([menu.into()]).collect();
             let logo = card::logo(&key, name, name, LogoSize::Medium);
-            row.description(state(own).map(ChoiceLabel::from)).lead(nodes![logo]).badge(badge).actions(nodes![menu])
+            let row = row.description(line).in_trouble(has_stopped).lead(nodes![logo]).badge(badge).actions(actions);
+            return Some(match start.and_then(|start| start.details(&key)) {
+                Some(details) => Stack::column(format!("{key}:start")).gap(4).children(nodes![row, details]).into(),
+                None => row.into(),
+            });
         }
         Written::Agent(_) => {
             let is_on = own.status.switched_on();

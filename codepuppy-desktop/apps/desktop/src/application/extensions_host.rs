@@ -129,11 +129,12 @@ use codepuppy_extensions::skill_consent::{
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
 };
+use codepuppy_extensions::start::{StartId, Starts};
 use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
-use codepuppy_extensions::written::WrittenConnectors;
+use codepuppy_extensions::written::{WrittenConnectors, WrittenState};
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
 use codepuppy_platform::{
@@ -381,7 +382,9 @@ pub struct ExtensionsView {
     /// From when the user's own configuration counts as it is stored.
     pub configuration: InEffect,
     /// How the connectors work that are on in it, by name.
-    pub written: BTreeMap<String, Works>,
+    pub written: BTreeMap<String, WrittenState>,
+    /// How much was news of the starts of the connectors when this was taken.
+    pub starts: u64,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
@@ -555,6 +558,17 @@ pub trait ConnectorLauncher: Send + Sync {
     /// frame, starts nothing and keeps no engine from ending.
     fn listed(&self, _on: &[ConnectorLaunch], _written: &[String]) -> Option<ListedConnectors> {
         None
+    }
+
+    /// The last start of each connector on this computer, as the engine tells of them that runs now. Waits for nothing.
+    fn starts(&self) -> Arc<Starts> {
+        Arc::default()
+    }
+
+    /// Has the engine that runs now start the connector it knows as `name` in `folder` once more. Runs off the frame.
+    /// Returns whether it was asked to.
+    fn start_again(&self, _name: &str, _folder: &CanonicalDirectory) -> bool {
+        false
     }
 
     /// Has whatever runs connectors by itself follow `turned`: a call or a question to the user that is
@@ -1431,6 +1445,15 @@ impl ExtensionsHost {
         self.services.launcher.as_ref()?.present()
     }
 
+    fn starts(&self) -> Arc<Starts> {
+        self.services.launcher.as_ref().map(|launcher| launcher.starts()).unwrap_or_default()
+    }
+
+    /// Whether an engine runs that `view` knows nothing of, or none any more, or it told of a start since.
+    pub(super) fn is_past(&self, view: &ExtensionsView) -> bool {
+        view.engine != self.present() || view.starts != self.starts().news()
+    }
+
     /// What asks the engine that runs how the connectors are that are on; what it says is for
     /// [`Self::engine_said`]. `None` when none is on, or no engine runs.
     pub fn ask_engine(&self) -> Option<impl FnOnce() -> Vec<ConnectorWord> + Send + 'static> {
@@ -1511,7 +1534,7 @@ impl ExtensionsHost {
     /// Has the engines that run load the user's own configuration, where it says something else by now. The connectors
     /// that are on in it are those of `written`. Returns whether these are others than before.
     pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>) -> bool {
-        let are_others = self.written.now_on(written);
+        let are_others = self.written.now_on(written, &self.starts());
         let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
@@ -1622,6 +1645,20 @@ impl ExtensionsHost {
     /// Has the connectors run in the `folders` the engine has just opened. Not from a frame.
     pub fn run_in(host: &Mutex<Self>, folders: &[CanonicalDirectory]) {
         Self::tell(host, |launcher, on| launcher.opened(folders, on));
+    }
+
+    /// Has the engine start `connector` in `folder` once more, where no other start took the place of `before` by now.
+    /// Returns whether it could be asked. Not from a frame.
+    pub fn start_again(
+        host: &Mutex<Self>,
+        connector: &str,
+        folder: &CanonicalDirectory,
+        before: Option<&StartId>,
+    ) -> bool {
+        let launcher = lock(host).services.launcher.clone();
+        launcher.is_some_and(|launcher| {
+            before.is_some_and(|before| !launcher.starts().is_last(before)) || launcher.start_again(connector, folder)
+        })
     }
 
     /// Tells whoever runs the connectors, with those that are on by now, and keeps what comes back to be told again.
@@ -1834,6 +1871,7 @@ impl ExtensionsHost {
             let (fields, notices) = (waiting.fields.clone(), waiting.notices.clone());
             (window, ConsentView { key, definition, fields, notices })
         });
+        let starts = self.starts();
         let requested = self.installs.asked_in_chats().map(|(request, subject, package)| RequestedView {
             request: request.to_owned(),
             definition: Arc::clone(&package.definition),
@@ -1851,7 +1889,8 @@ impl ExtensionsHost {
             in_chats: self.chat_installs.in_chats(|account| self.installs.is_here(account)),
             skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
-            written: self.written.works(self.present(), self.reads_configuration()),
+            written: self.written.states(self.present(), self.reads_configuration(), &starts),
+            starts: starts.news(),
             turned: self.turns.turned().to_vec(),
             builtin: self.builtin().clone(),
             is_not_loaded: self.loads.is_behind(),

@@ -886,6 +886,23 @@ impl Machine {
         self
     }
 
+    /// The computer with an installation that carries the launchers of connectors, as every packaged application does. Only
+    /// then the engine tells how the start of a connector goes. Whether they are whole is looked at before one of them runs,
+    /// which takes a connector that is started by them.
+    pub fn with_launchers(self) -> Self {
+        if self.source == "repository" {
+            let engine = self.install.entry.parent().unwrap();
+            let own = engine.parent().unwrap();
+            let packed =
+                json!({ "schemaVersion": 1, "platform": "darwin-arm64", "pinSet": "0".repeat(64), "files": {} });
+            write(&own.join("connector-launchers/runtime.json"), packed.to_string().as_bytes());
+            write(&own.join("office-mcp/tools.json"), json!({ "formats": {} }).to_string().as_bytes());
+            let pinned = std::fs::read(repo().join("packages/ext/resources/pinned-files.json")).unwrap();
+            write(&engine.join("pinned-files.json"), &pinned);
+        }
+        self
+    }
+
     /// From its next start on the engine of this repository has `instead` at the one place where `file` says `place`. Its
     /// files stay as they are.
     pub fn changes_engine(&self, file: &str, place: &str, instead: &str) {

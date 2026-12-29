@@ -12,6 +12,9 @@ use crate::jsonc::{EditError, JsoncError, parse_object, write_at};
 
 /// What is `true` in an entry that is switched off (`packages/schema/src/{mcp,config/agent}.ts`).
 const DISABLED: &str = "disabled";
+/// Where a connector works that runs on this computer, and what stands there for the folder that is open.
+const WORKS_IN: &str = "cwd";
+const OPEN_FOLDER: &str = "{workspace}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WrittenKind {
@@ -48,6 +51,29 @@ pub struct WrittenRef {
 pub enum WrittenChange {
     Switch { is_on: bool },
     Remove,
+}
+
+/// Where a connector works that was to work in another folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// There: the document says so by now.
+    Now,
+    /// There, as the document said before.
+    Before,
+    /// Wherever it is started: the document says nothing of it.
+    Anywhere,
+}
+
+impl Moved {
+    /// The folder it has to be started in for that, of the one it was started in `before` and the one the user `chose`.
+    /// What the document says anew the engine starts by itself.
+    pub fn starts_in<F>(self, before: F, chose: F) -> Option<F> {
+        match self {
+            Self::Now => None,
+            Self::Before => Some(before),
+            Self::Anywhere => Some(chose),
+        }
+    }
 }
 
 /// A connector. What it is set to stays in the document: a key may be among it.
@@ -260,6 +286,28 @@ pub(super) fn changed(text: &str, of: &WrittenRef, change: WrittenChange) -> Res
     if is_on_in(&next)? == wanted { Ok(next) } else { Err(JsoncError::Malformed.into()) }
 }
 
+/// `text` with the connector `name` at work in `folder`, and every other byte as it was. `None` where nothing says where
+/// it works, or that it works in the folder that is open: it does wherever it is started then.
+pub(super) fn moved(text: &str, name: &str, folder: &str) -> Result<Option<String>, EditError> {
+    let place = |text: &str| {
+        let members = parse_object(text)?;
+        let own = entries(&members, WrittenKind::Connector).find(|(own, ..)| *own == name);
+        let runs_here = |fields: &Map<String, Value>| fields.get("type").and_then(Value::as_str) != Some("remote");
+        let fields = own.map(|(_, fields, _)| fields).filter(|fields| runs_here(fields));
+        let place = fields.and_then(|fields| fields.get(WORKS_IN)?.as_str());
+        Ok::<_, EditError>(place.filter(|place| !place.contains(OPEN_FOLDER)).map(str::to_owned))
+    };
+    match place(text)? {
+        None => return Ok(None),
+        Some(now) if now == folder => return Ok(Some(text.to_owned())),
+        Some(_) => {}
+    }
+    let names = WrittenKind::Connector.place().iter().copied().chain([name, WORKS_IN]);
+    let path: Vec<String> = names.map(str::to_owned).collect();
+    let next = write_at(text, &path, Some(&Value::from(folder).to_string()))?;
+    if place(&next)?.as_deref() == Some(folder) { Ok(Some(next)) } else { Err(JsoncError::Malformed.into()) }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -372,6 +420,32 @@ mod tests {
         ] {
             assert_eq!(changed(DOCUMENT, entry, change).unwrap(), DOCUMENT, "{entry:?}");
         }
+    }
+
+    #[test]
+    fn a_connector_that_says_where_it_works_is_moved_there_and_no_other() {
+        let of = |fields: &str| {
+            format!("{{\n  // mine\n  \"mcp\": {{ \"servers\": {{ \"notes\": {{ {fields} }} }} }}\n}}\n")
+        };
+        let own = |place: &str| of(&format!("\"command\": [\"notes\"], \"cwd\": \"{place}\", // there\n"));
+        let folder = "/work/\u{56fe} \"1\"";
+        let there = own("/work/\u{56fe} \\\"1\\\"");
+        assert_eq!(moved(&own("/gone"), "notes", folder).unwrap(), Some(there.clone()));
+        assert_eq!(moved(&there, "notes", folder).unwrap(), Some(there), "it works there already");
+        for elsewhere in [
+            own("{workspace}/tools"),
+            of("\"command\": [\"notes\"]"),
+            of("\"type\": \"remote\", \"url\": \"https://notes.example\", \"cwd\": \"/gone\""),
+            String::from("{}"),
+        ] {
+            assert_eq!(moved(&elsewhere, "notes", folder).unwrap(), None, "{elsewhere}");
+        }
+        assert_eq!(moved(&own("/gone"), "other", folder).unwrap(), None);
+        let twice = of("\"cwd\": \"/a\", \"cwd\": \"/b\"");
+        assert!(matches!(moved(&twice, "notes", folder), Err(EditError::Duplicate(_))));
+
+        let starts_in = [Moved::Now, Moved::Before, Moved::Anywhere].map(|moved| moved.starts_in("/open", folder));
+        assert_eq!(starts_in, [None, Some("/open"), Some(folder)]);
     }
 
     #[test]

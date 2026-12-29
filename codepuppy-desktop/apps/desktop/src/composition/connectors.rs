@@ -47,6 +47,7 @@ use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Sur
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
 use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
 use codepuppy_extensions::standing::Works;
+use codepuppy_extensions::start::Starts;
 use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 
@@ -1082,6 +1083,20 @@ impl ConnectorLauncher for EngineConnectorLauncher {
 
     fn engines(&self) -> Vec<EngineGeneration> {
         self.0.engine.there()
+    }
+
+    fn starts(&self) -> Arc<Starts> {
+        self.present().map(|generation| self.0.engine.starts_in(generation)).unwrap_or_default()
+    }
+
+    /// The engine starts it anew whatever became of the start before, and answers once that is over. Nobody waits that
+    /// long for one that takes minutes, and it goes on all the same.
+    fn start_again(&self, name: &str, folder: &CanonicalDirectory) -> bool {
+        let sent = self.0.on_running(|engine| {
+            let connector = engine.connector(name, Some(folder)).ok().flatten()?;
+            Some(outcome_of(&engine.connect_connector(&connector)))
+        });
+        matches!(sent.flatten(), Some(SendOutcome::Ok | SendOutcome::Unconfirmed))
     }
 
     fn listed(&self, on: &[ConnectorLaunch], written: &[String]) -> Option<ListedConnectors> {

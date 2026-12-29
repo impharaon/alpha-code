@@ -596,7 +596,7 @@ fn nodes_are_ordered_by_icu_root_collation_like_the_kernel() {
         package_content_digest(&archive).digest().to_hex(),
         "c6de1598fa529192c4a0555f413159b24f19e94618d94fd4ab9f6ac4733edbd9"
     );
-    // Non-ASCII text the validator cannot collate is fine while ASCII decides every order.
+    // The names of its folders may be in Chinese.
     let decided = vec![
         file("skills/文档/b.md", 0o644, b"b"),
         file("skills/文档/a.md", 0o644, b"a"),
@@ -608,6 +608,22 @@ fn nodes_are_ordered_by_icu_root_collation_like_the_kernel() {
         package_content_digest(&decided).digest().to_hex(),
         "c01ccbe20de8ac38b78ec13dab45201f680a037ec78b4e3e2a17a809b67a45bf"
     );
+}
+
+/// `testdata/generate-tree-order.ts` recorded them from the runtime of the engine, whose kernel takes the digest again.
+#[test]
+fn names_in_chinese_are_in_the_order_of_the_kernels_own_runtime() {
+    let recorded: serde_json::Value = serde_json::from_str(include_str!("../../testdata/tree-order.json")).unwrap();
+    let expected: Vec<&str> =
+        recorded["sorted"].as_array().unwrap().iter().map(|path| path.as_str().unwrap()).collect();
+    assert_eq!(expected.len(), 1500);
+    let mut sorted = expected.clone();
+    sorted.sort_unstable();
+    assert_ne!(sorted, expected, "it is not the order of their code points");
+    sorted.sort_by(|a, b| tree_order::kernel_order(a, b));
+    let other = sorted.iter().zip(&expected).position(|(own, expected)| own != expected);
+    assert_eq!(other.map(|at| (&sorted[at], &expected[at])), None);
+    assert_eq!(tree_order::undecided_pair(&sorted), None);
 }
 
 #[test]

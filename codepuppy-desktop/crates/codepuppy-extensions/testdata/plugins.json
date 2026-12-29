@@ -2939,6 +2939,176 @@
    "credentials": {
     "need_f056b11bfaa621d1": "me"
    }
+  },
+  "claude with names in chinese": {
+   "source": {
+    "kind": "folder",
+    "locator": "/home/me/plugins/kit"
+   },
+   "folders": [],
+   "links": {},
+   "files": {
+    "skills/writing/SKILL.md": "---\nname: Writing\ndescription: What Writing does\n---\nRead ${CLAUDE_SKILL_DIR}/list.txt\n",
+    "skills/writing/list.txt": "a\n",
+    "README.md": "说明\n",
+    "skills/writing/references/说明.md": "说明\n",
+    "skills/writing/references/示例.md": "示例\n",
+    "skills/writing/references/（旧）说明.md": "（旧）说明\n",
+    "skills/writing/references/第二章.md": "第二章\n",
+    "skills/writing/references/第一章.md": "第一章\n",
+    "skills/writing/references/第10章.md": "第10章\n",
+    "skills/writing/references/“引用”.md": "“引用”\n",
+    "skills/writing/references/《书》.md": "《书》\n",
+    "skills/writing/references/、.md": "、\n"
+   },
+   "definition": {
+    "defaults": {},
+    "diagnostics": [],
+    "entries": [
+     {
+      "dependencies": [],
+      "directory": "skills/writing",
+      "display": {
+       "shortDescription": "What Writing does"
+      },
+      "id": "skill:skills/writing/SKILL.md",
+      "instruction": [
+       "---\nname: Writing\ndescription: What Writing does\n---\nRead ",
+       {
+        "binding": "skillDir"
+       },
+       "/list.txt\n"
+      ],
+      "invocation": {
+       "allowedTools": [],
+       "argumentSyntax": "claude",
+       "arguments": [],
+       "deniedTools": [],
+       "fork": false,
+       "implicitInvocation": true,
+       "paths": [],
+       "preloadSkills": [],
+       "userInvocable": true
+      },
+      "kind": "skill",
+      "mcpDependencies": [],
+      "sourceName": "Writing",
+      "sourcePath": "skills/writing/SKILL.md"
+     }
+    ],
+    "id": "local:fixture",
+    "materialization": "copy",
+    "name": "Writing",
+    "options": {},
+    "ownership": {
+     "authored": "sample",
+     "curated": false,
+     "distributed": "third-party",
+     "supportTier": "community"
+    },
+    "provider": "claude-code",
+    "requires": {
+     "kernelRevision": 7
+    },
+    "risk": {
+     "hostCode": false
+    },
+    "schema": "codepuppy.plugin-package.v2",
+    "secrets": [],
+    "source": {
+     "kind": "folder",
+     "locator": "/home/me/plugins/kit"
+    },
+    "tree": [
+     {
+      "bytes": 7,
+      "digest": "sha256:70a1610f8f66a178a00932d433461ef2e1c6aa979c957e66896ee9ef1c9629e6",
+      "kind": "file",
+      "mode": 420,
+      "path": "README.md"
+     },
+     {
+      "bytes": 87,
+      "digest": "sha256:ecf79f4fd57b1b5bf4ef9f12f3b5e452483e7ea2620e3196201fc27df2ad5f70",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/SKILL.md"
+     },
+     {
+      "bytes": 2,
+      "digest": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/list.txt"
+     },
+     {
+      "bytes": 13,
+      "digest": "sha256:196af1c7e01ec8f92d68564158a5f07bfcc84cbb8efdc0ea0cc3df3eeb407ec0",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/“引用”.md"
+     },
+     {
+      "bytes": 4,
+      "digest": "sha256:6318f5b8f7ae52b0f9d8081508dd01eb70739a60d935932101c8acca05e091d0",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/、.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:a82f494c7db04bee936f1f6e790d733e200086cc338518e19b53f52991b54ed8",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/《书》.md"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:44c4fe9da3b31b716330ca925aa533679a09b7647fd5c193497712c226bd6cc1",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/示例.md"
+     },
+     {
+      "bytes": 9,
+      "digest": "sha256:f5c307394bdb473f14e5d3bd853703dc9e9726db55d06a1e82f5616774a06dca",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/第10章.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:678f414c39e432e3b6f54228e2dde7a691fab5924430cd962bdf8f1cf13a8d96",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/第一章.md"
+     },
+     {
+      "bytes": 10,
+      "digest": "sha256:4a4eaf276c3cdc1a21e09fd7fe5e8e137a3965f268e23d42649c0621f49b7b3d",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/第二章.md"
+     },
+     {
+      "bytes": 7,
+      "digest": "sha256:70a1610f8f66a178a00932d433461ef2e1c6aa979c957e66896ee9ef1c9629e6",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/说明.md"
+     },
+     {
+      "bytes": 16,
+      "digest": "sha256:61df112f5722b5cd2d6bdb2cc0d6a8d660c51ca5f3e02c6bda3745e5143bdc47",
+      "kind": "file",
+      "mode": 420,
+      "path": "skills/writing/references/（旧）说明.md"
+     }
+    ],
+    "treeDigest": "sha256:eaec27a991fd0f44f580aacc96e20c8444bc726c5f5f0278555f0f0534b86341"
+   },
+   "changed": {},
+   "credentials": {}
   }
  },
  "markets": {

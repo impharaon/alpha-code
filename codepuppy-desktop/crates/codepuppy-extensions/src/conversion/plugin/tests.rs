@@ -59,7 +59,7 @@ fn as_written(file: &[u8]) -> Result<Value, String> {
 fn a_plugin_in_every_form_becomes_the_package_the_kernels_own_converter_makes_of_it() {
     let golden: Value = serde_json::from_str(include_str!("../../../testdata/plugins.json")).unwrap();
     let samples = golden["samples"].as_object().unwrap();
-    assert_eq!(samples.len(), 12);
+    assert_eq!(samples.len(), 13);
     for (name, sample) in samples {
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         let mut tree = Tree::new();

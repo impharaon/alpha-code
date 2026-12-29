@@ -23,6 +23,7 @@ import "../native-package/node-runtime.cases"
 import "../native-package/place.cases"
 import "../native-package/verify-on-screen.cases"
 import "../native-package/verify-upgrade.cases"
+import "../native-sdk-probe/live/packaged.cases"
 
 const repoRoot = join(import.meta.dir, "../..")
 const realWorkspaceRoot = join(repoRoot, architecture.workspace)

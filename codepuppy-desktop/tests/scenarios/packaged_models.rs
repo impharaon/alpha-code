@@ -1,7 +1,8 @@
 //! The three ways to a model of the packaged application: over the platform, with a key of the user for a provider it
 //! knows, and to an endpoint of the user's own. What a service reports of an answer is what the page shows of it, and a
 //! key that is gone or not taken any more costs nothing on the platform (AC-03).
-//! `scripts/native-package/verify-scenes.ts --only models` runs this on a candidate.
+//! `scripts/native-package/verify-scenes.ts --only models` runs this on a candidate. The last scene asks real providers
+//! instead of the services of the test: `scripts/native-sdk-probe/live/packaged.ts` runs that one.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,6 +12,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/live.rs"]
+mod live;
 #[path = "../support/packaged.rs"]
 mod packaged;
 #[path = "../support/packages.rs"]
@@ -28,15 +31,22 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 use candidate::*;
+use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{Surface, WindowShell};
+use codepuppy_ui::components::ApprovalTarget;
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, INFO_BUTTON, INFO_FIGURES, SEND, STOP};
+use live::{Live, Sent};
 use packaged::*;
 use serde_json::{Value, json};
 use support::*;
@@ -219,17 +229,17 @@ fn types_the_key_of_the_endpoint(run: &mut Run, key: &str) {
     go(&mut run.rt, Surface::Conversation);
 }
 
-/// The user brings both: the key for the provider and the endpoint with its key.
-fn brings_both(run: &mut Run) {
+/// The user brings both: the key for the provider and the endpoint with its key, which has the model `lab_model`.
+fn brings_both(run: &mut Run, lab_model: &str) {
     types_the_key(run, DEEPSEEK.1);
     opens_the_models(run);
     press(&mut run.rt, "models/custom-add");
     let address = format!("https://{}/v1", LAB.0);
-    for (field, text) in [("id", "my-lab"), ("name", "Lab"), ("url", &address), ("model", LAB_MODEL), ("key", LAB.1)] {
+    for (field, text) in [("id", "my-lab"), ("name", "Lab"), ("url", &address), ("model", lab_model), ("key", LAB.1)] {
         fill(&mut run.rt, &format!("models/custom-{field}"), text);
     }
     press(&mut run.rt, "models/custom-save");
-    run.wait("the endpoint", |rt| offers(rt, "models/picker-option-custom", LAB_MODEL).is_some());
+    run.wait("the endpoint", |rt| offers(rt, "models/picker-option-custom", lab_model).is_some());
     press(&mut run.rt, "models/picker");
     go(&mut run.rt, Surface::Conversation);
 }
@@ -286,7 +296,7 @@ fn what_a_service_counted_is_what_the_page_shows_whoever_is_asked() {
     among_services("what_a_service_counted_is_what_the_page_shows_whoever_is_asked", |bench| {
         let gateway = &bench.machine.gateway;
         let mut run = Run::start(bench);
-        brings_both(&mut run);
+        brings_both(&mut run, LAB_MODEL);
         let notes = bench.project().join("notes.txt");
         std::fs::write(&notes, "friday\n").unwrap();
         let mut expected: Vec<Foot> = Vec::new();
@@ -386,7 +396,7 @@ fn goes_out(run: &mut Run, text: &str, last: (&str, &str)) {
 fn a_message_for_a_key_that_is_gone_is_kept_and_never_goes_to_the_platform() {
     among_services("a_message_for_a_key_that_is_gone_is_kept_and_never_goes_to_the_platform", |bench| {
         let mut run = Run::start(bench);
-        brings_both(&mut run);
+        brings_both(&mut run, LAB_MODEL);
         picks_model(&mut run, "byok", "deepseek-flash");
         is_answered(&mut run, "with my key", "from the provider");
         opens_the_models(&mut run);
@@ -447,7 +457,7 @@ fn a_key_that_is_refused_is_told_and_never_goes_to_the_platform() {
         gateway.refuses(DEEPSEEK.1, 401, deepseek);
         gateway.refuses(LAB.1, 401, openai);
         let mut run = Run::start(bench);
-        brings_both(&mut run);
+        brings_both(&mut run, LAB_MODEL);
         for (kind, model, (host, key), why) in [
             ("byok", "deepseek-flash", DEEPSEEK, "Authentication Fails"),
             ("custom", LAB_MODEL, LAB, "Incorrect API key provided"),
@@ -484,5 +494,303 @@ fn a_key_that_is_refused_is_told_and_never_goes_to_the_platform() {
         }
         assert_eq!(paid(bench), 0);
         run.quits();
+    });
+}
+
+// ── real providers ──────────────────────────────────────────────────────────────────────────
+
+/// What a provider is asked for in one chat: an answer, one that takes a tool, and one that is stopped while it comes.
+const DAYS: &str = "Name the days of the week in English, one on each line, and nothing else.";
+const COUNTS: &str = "Count from 1 to 200, one number on each line, and nothing else.";
+/// How long one may take, the pause before its first word included (`PATIENCE` of `live/run.ts`).
+const PROVIDER_PATIENCE: Duration = Duration::from_secs(180);
+
+/// Over which of the three ways a request for a model came. None where it has the key of another one.
+fn way_of(asked: &Asked, port: u16) -> Option<&'static str> {
+    let (host, bearer) = (asked.headers.get("host")?.as_str(), asked.bearer.as_deref()?);
+    match host {
+        host if host == DEEPSEEK.0 => (bearer == DEEPSEEK.1).then_some("byok"),
+        host if host == LAB.0 => (bearer == LAB.1).then_some("custom"),
+        host => (host == format!("127.0.0.1:{port}") && ![DEEPSEEK.1, LAB.1].contains(&bearer)).then_some("platform"),
+    }
+}
+
+/// What was sent in `sent`, how much of that the provider had kept, what it wrote and how much of that it only thought. A
+/// request that is cut off counts for nothing, as nobody says what it took.
+fn sum_of(sent: &[Sent]) -> [u64; 4] {
+    let counted = sent.iter().filter(|one| !one.was_left).filter_map(|one| one.counted);
+    counted.fold([0; 4], |sum, one| std::array::from_fn(|at| sum[at] + one[at]))
+}
+
+/// What the page has to say under the answer that took `sent`: how much it used, and how much had been kept.
+fn foot_of(sent: &[Sent]) -> (Option<String>, Option<String>) {
+    let (words, [prompt, kept, written, _]) = (I18nCatalog::new(Locale::EnUs), sum_of(sent));
+    let used = || words.filled(Message::ConversationUsed, &words.compact(prompt - kept + written));
+    let percent = || words.filled(Message::ConversationKept, &((kept * 100 + prompt / 2) / prompt).to_string());
+    ((prompt + written > 0).then(used), (kept > 0).then(percent))
+}
+
+/// A chat as the page shows it: its messages, what stands under the answers, and the figures.
+type Shown = (Vec<String>, Vec<(Option<String>, Option<String>)>, String);
+
+/// The messages the page shows, each with the words of all its blocks: nobody knows how a provider divides an answer.
+fn messages(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let mut messages: Vec<(String, String)> = Vec::new();
+    // What folds away as a turn ends is there for a moment longer.
+    for info in rt.elements().into_iter().filter(|info| !info.exiting) {
+        let (Some(key), Some(text)) = (info.key, info.text) else { continue };
+        let of = key.strip_prefix("conversation/item-").and_then(|key| key.split_once(":body"));
+        let Some((of, _)) = of.filter(|_| !text.is_empty()) else { continue };
+        match messages.last_mut() {
+            Some((last, words)) if last == of => *words += &format!("\n{text}"),
+            _ => messages.push((of.to_owned(), text)),
+        }
+    }
+    messages.into_iter().map(|(_, words)| words).collect()
+}
+
+/// Whether the page shows words after the question that begins with `question`.
+fn has_answer(rt: &Runtime<WindowShell>, question: &str) -> bool {
+    let said = messages(rt);
+    said.iter().position(|text| text.starts_with(question)).is_some_and(|at| at + 1 < said.len())
+}
+
+/// Something the scene waited for did not come. [`Talks::wrong`] says what.
+struct Broken;
+
+/// The chats with real providers. A request costs, and one of them may stay without an answer. So what does not hold is
+/// kept for the end, a chat that breaks off is left, and the ways after it are gone all the same.
+struct Talks<'a> {
+    run: Run<'a>,
+    live: Arc<Live>,
+    /// The first request of the chat that is under way.
+    start: usize,
+    /// What the record says of the turns of that chat, and of each way.
+    turns: Vec<Value>,
+    routes: Vec<Value>,
+    wrong: Vec<String>,
+    /// How much of that was wrong before the turn that is under way.
+    before: usize,
+}
+
+impl<'a> Talks<'a> {
+    fn on(run: Run<'a>, live: &Arc<Live>, routes: Vec<Value>, wrong: Vec<String>) -> Self {
+        let (live, start, before) = (Arc::clone(live), live.sent().len(), wrong.len());
+        Self { run, live, start, turns: Vec::new(), routes, wrong, before }
+    }
+
+    fn holds(&mut self, what: String, is_so: bool) {
+        if !is_so {
+            self.wrong.push(what);
+        }
+    }
+
+    /// Writes down what was seen so far. Neither a question nor an answer is in it.
+    fn notes(&self) {
+        self.live.notes(&json!({ "routes": self.routes, "named": self.live.named(), "wrong": self.wrong }));
+    }
+
+    /// Draws until `done`, or until a request of this chat was turned away.
+    fn waits(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) -> Result<(), Broken> {
+        let (live, start) = (Arc::clone(&self.live), self.start);
+        let is_refused = |one: &Sent| one.kept_back.is_some() || one.status.is_some_and(|status| status != 200);
+        let is_refused = || live.sent()[start..].iter().any(is_refused);
+        comes(&mut self.run.rt, PROVIDER_PATIENCE, |rt| done(rt) || is_refused());
+        if !is_refused() && done(&self.run.rt) {
+            return Ok(());
+        }
+        self.wrong.push(format!("{what} did not come"));
+        Err(Broken)
+    }
+
+    /// Whether the chat is over with all it asked since `first`, which was something.
+    fn rests(&self, first: usize) -> impl Fn() -> bool + use<> {
+        let (live, chat) = (Arc::clone(&self.live), Rc::clone(&self.run.chat));
+        move || {
+            let sent = live.sent().split_off(first);
+            !sent.is_empty() && sent.iter().all(|one| one.took_ms.is_some()) && chat.is_idle()
+        }
+    }
+
+    /// The turn that is over goes into the record: its requests, what the page says of it and, where nothing was wrong
+    /// with it, what was `seen`.
+    fn turn(&mut self, way: &str, turn: &str, first: usize, requests: usize, seen: &str) {
+        let sent = self.live.sent().split_off(first);
+        let (foot, counted) = (feet(&self.run.rt).pop().unwrap_or_default(), foot_of(&sent));
+        self.holds(format!("{way}, {turn}: one press is {requests} requests"), sent.len() == requests);
+        self.holds(format!("{way}, {turn}: over this way only"), sent.iter().all(|one| one.route == way));
+        self.holds(format!("{way}, {turn}: the page says {foot:?}, and {counted:?} was counted"), foot == counted);
+        let (told, is_so): (Vec<_>, _) = (sent.iter().map(Sent::told).collect(), self.wrong.len() == self.before);
+        let page = json!({ "used": foot.0, "kept": foot.1 });
+        self.turns.push(json!({ "turn": turn, "requests": told, "page": page, "seen": is_so.then_some(seen) }));
+        self.before = self.wrong.len();
+    }
+
+    fn shown(&mut self) -> Result<Shown, Broken> {
+        press(&mut self.run.rt, INFO_BUTTON);
+        self.waits("the figures", |rt| reads(rt, INFO_FIGURES).is_some_and(|read| read.contains("Output usage")))?;
+        let figures = reads(&self.run.rt, INFO_FIGURES).unwrap();
+        press(&mut self.run.rt, INFO_BUTTON);
+        // The last line is when somebody had to do with the chat, which is no figure of what was said.
+        let (figures, _) = figures.rsplit_once('\n').unwrap();
+        Ok((messages(&self.run.rt), feet(&self.run.rt), figures.to_owned()))
+    }
+
+    /// A chat of its own over `way`, and how the page shows it in the end. None where it broke off.
+    fn talks(&mut self, way: &'static str, model: &str) -> Option<Shown> {
+        if self.run.chat.session().is_some() {
+            press(&mut self.run.rt, NEW_CHAT_KEY);
+        }
+        picks_model(&mut self.run, way, model);
+        self.run.picks(PermissionTier::Ask);
+        self.start = self.live.sent().len();
+        let shown = self.asks_for_all(way).ok();
+        let turns = std::mem::take(&mut self.turns);
+        self.routes.push(json!({ "route": way, "picked": model, "turns": turns }));
+        self.before = self.wrong.len();
+        self.notes();
+        if shown.is_none() && node(&self.run.rt, STOP).is_some() {
+            press_only(&mut self.run.rt, STOP);
+        }
+        shown
+    }
+
+    /// An answer, one with a tool, and one that is stopped. The figures of the chat are what all of them took.
+    fn asks_for_all(&mut self, way: &'static str) -> Result<Shown, Broken> {
+        self.is_answered(way)?;
+        self.uses_a_tool(way)?;
+        self.is_stopped(way)?;
+        let [prompt, kept, written, thought] = sum_of(&self.live.sent()[self.start..]);
+        let words = I18nCatalog::new(Locale::EnUs);
+        let [input, output] = [prompt - kept, written - thought].map(|amount| words.amount(amount));
+        let shown = self.shown()?;
+        let is_so = shown.2.contains(&format!("\nInput usage  {input}\nOutput usage  {output}\n"));
+        self.holds(format!("{way}: the figures of the chat say {input} and {output}"), is_so);
+        Ok(shown)
+    }
+
+    fn is_answered(&mut self, way: &'static str) -> Result<(), Broken> {
+        let first = self.live.sent().len();
+        self.live.expects(way, 1);
+        self.run.types(DAYS, SEND);
+        let rests = self.rests(first);
+        self.waits(&format!("{way}: the answer"), |rt| rests() && feet(rt).len() == 1)?;
+        self.came_in_pieces(way, first, DAYS);
+        self.turn(way, "answer", first, 1, "回答分段到达，显示在对话里，下面的用量和服务商报的数一致");
+        Ok(())
+    }
+
+    /// The last answer since the request `first` came piece by piece to its end, and is on the page under `question`.
+    fn came_in_pieces(&mut self, way: &str, first: usize, question: &str) {
+        let sent = self.live.sent().split_off(first);
+        let is_whole = |last: &Sent| last.pieces > 1 && last.is_whole && !last.was_left;
+        self.holds(format!("{way}: an answer in pieces, to its end"), sent.last().is_some_and(is_whole));
+        self.holds(format!("{way}: the provider says what it took"), sent.iter().all(|one| one.counted.is_some()));
+        self.holds(format!("{way}: the answer is on the page"), has_answer(&self.run.rt, question));
+    }
+
+    fn uses_a_tool(&mut self, way: &'static str) -> Result<(), Broken> {
+        let (first, name) = (self.live.sent().len(), format!("over-{way}.txt"));
+        let (file, command) = (self.run.bench.project().join(&name), format!("echo ran >> {name}"));
+        let asks =
+            "Run the shell command between the backticks once, exactly as it is, with the shell tool and no other";
+        self.live.expects(way, 2);
+        self.run.types(&format!("{asks} tool: `{command}` Then say in one short sentence that it is done."), SEND);
+        let rests = self.rests(first);
+        let has_card = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+        self.waits(&format!("{way}: the card"), |rt| has_card(rt) || rests() && feet(rt).len() == 2)?;
+        let target = node(&self.run.rt, &card("target"));
+        let target = target.and_then(|node| <&ApprovalTarget>::try_from(&node).ok()?.target.clone());
+        // What somebody else has this computer do is allowed only where it is what the user asked for, to the letter.
+        let (is_asked, is_ours) = (has_card(&self.run.rt), target.as_ref() == Some(&command));
+        self.holds(format!("{way}: a card for that command, which did not run yet"), is_ours && !file.exists());
+        if is_asked {
+            press(&mut self.run.rt, &card(if is_ours { "allow-once" } else { "deny" }));
+        }
+        let is_denied = is_asked && !is_ours;
+        self.waits(&format!("{way}: the end of the turn with a tool"), |rt| {
+            !has_card(rt) && rests() && (is_denied || feet(rt).len() == 2)
+        })?;
+        self.holds(format!("{way}: the command ran once"), lines_of(&file) == 1);
+        let went_on: Vec<_> = self.live.sent()[first..].iter().map(|one| one.goes_on).collect();
+        self.holds(format!("{way}: the model was told what came of it"), went_on == [false, true]);
+        self.came_in_pieces(way, first, asks);
+        let seen = "模型要求运行指定的命令，卡片上允许一次后运行了一次，结果交回模型，模型再作回答";
+        self.turn(way, "tool", first, 2, seen);
+        Ok(())
+    }
+
+    fn is_stopped(&mut self, way: &'static str) -> Result<(), Broken> {
+        let (first, live) = (self.live.sent().len(), Arc::clone(&self.live));
+        let turns = feet(&self.run.rt).len();
+        self.live.expects(way, 1);
+        self.run.types(COUNTS, SEND);
+        let (rests, is_stoppable) = (self.rests(first), |rt: &Runtime<WindowShell>| node(rt, STOP).is_some());
+        let is_coming = || live.sent().get(first).is_some_and(|one| one.pieces > 1 && one.took_ms.is_none());
+        self.waits(&format!("{way}: the beginning of an answer"), |rt| {
+            is_coming() && has_answer(rt, COUNTS) && is_stoppable(rt) || rests()
+        })?;
+        if is_stoppable(&self.run.rt) {
+            press_only(&mut self.run.rt, STOP);
+        }
+        self.waits(&format!("{way}: the stop"), |rt| rests() && !is_stoppable(rt) && feet(rt).len() == turns + 1)?;
+        let was_left = self.live.sent()[first..].iter().all(|one| one.was_left && !one.is_whole);
+        self.holds(format!("{way}: the request ended with the stop"), was_left);
+        self.holds(format!("{way}: what had come is still there"), has_answer(&self.run.rt, COUNTS));
+        let seen = "回答到达途中按了停止，发给服务商的请求随即断开，已到的部分留在对话里，没有再发请求";
+        self.turn(way, "stopped", first, 1, seen);
+        Ok(())
+    }
+
+    /// Opens the chat `session` of the last start, which looked like `before` then.
+    fn reads_again(&mut self, session: &SessionId, before: &Shown) -> Result<Value, Broken> {
+        let row = chat_key(session);
+        self.waits("the chat in the list", |rt| element(rt, &row).is_some())?;
+        press(&mut self.run.rt, &row);
+        let chat = Rc::clone(&self.run.chat);
+        let is_it = || chat.session().as_ref() == Some(session) && chat.is_idle();
+        self.waits("the chat of the last start", |rt| is_it() && feet(rt).len() == before.1.len())?;
+        let after = self.shown()?;
+        let same = [after.0 == before.0, after.1 == before.1, after.2 == before.2];
+        self.holds(format!("messages, use and figures of a chat are as before: {same:?}"), same == [true; 3]);
+        Ok(json!({ "messages": same[0], "used": same[1], "figures": same[2] }))
+    }
+}
+
+/// The packaged application asks real providers over its three ways, each in a chat of its own. An answer comes in
+/// pieces, one takes a tool the user allows, one is stopped while it comes. One press is one request, or two with a tool,
+/// and none is made again or over another way. What the provider counted is what the page shows, and the next start
+/// shows every chat as it was and asks nobody. The words of a provider are compared with nothing.
+#[test]
+#[ignore = "asks real providers (CODEPUPPY_SCENE_LIVE); scripts/native-sdk-probe/live/packaged.ts runs it"]
+fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
+    among_services("a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way", |bench| {
+        let (live, port) = (Live::told(), bench.machine.gateway.port());
+        let hands_on = Arc::clone(&live);
+        bench.machine.gateway.serves_beside(move |asked| hands_on.answers(asked, way_of(asked, port)));
+        let mut run = Run::start(bench);
+        brings_both(&mut run, live.picks("custom").unwrap_or(LAB_MODEL));
+        let mut talks = Talks::on(run, &live, Vec::new(), Vec::new());
+        let mut chats = Vec::new();
+        for way in ROUTES.map(|route| route.kind) {
+            let Some(model) = live.picks(way) else { continue };
+            let shown = talks.talks(way, model);
+            chats.push(shown.map(|shown| (talks.run.chat.session().unwrap(), shown)));
+        }
+        let asked = live.sent().len();
+        let Talks { run, routes, wrong, .. } = talks;
+        run.quits();
+
+        let mut talks = Talks::on(Run::again(bench), &live, routes, wrong);
+        for (at, chat) in chats.iter().enumerate() {
+            let Some((session, before)) = chat else { continue };
+            talks.routes[at]["again"] = talks.reads_again(session, before).unwrap_or(Value::Null);
+        }
+        let is_quiet = live.sent().len() == asked;
+        talks.holds(String::from("a chat that is read again asks for nothing"), is_quiet);
+        talks.notes();
+        let Talks { run, wrong, .. } = talks;
+        run.quits();
+        assert_eq!((live.sent().len(), wrong), (asked, Vec::new()));
     });
 }

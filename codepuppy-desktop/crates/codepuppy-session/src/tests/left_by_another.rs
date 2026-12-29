@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, SessionId};
-use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::ports::{MonotonicInstant, SequentialIdMint};
 use codepuppy_contracts::session::PromptDelivery;
 
 use super::*;
@@ -433,6 +433,27 @@ fn what_waited_in_an_earlier_run_waits_on_while_nobody_can_read_who_is_signed_in
             assert_eq!(next(&sessions, B, 0).contains(&take_out(&chats[0], B)), !is_theirs, "{what}");
         }
     }
+}
+
+/// Something holds the engine as two chats send, one after the other. Each waits for that from its own press on and only
+/// once, and what is behind another message in its chat does not wait for it yet.
+#[test]
+fn each_chat_waits_for_what_holds_an_engine_from_its_own_press_on() {
+    let (mut sessions, ids) = (of_a(), SequentialIdMint::default());
+    let [one, two] = [key(1, Some("ses_1")), key(1, Some("ses_2"))];
+    let at = MonotonicInstant::from_nanos;
+    let first = sends(&mut sessions, &ids, &one, "one");
+    let behind = sends(&mut sessions, &ids, &one, "behind it");
+    sessions.engine_is_held(at(1), true);
+    let other = sends(&mut sessions, &ids, &two, "two");
+    let since = |sessions: &SessionService, id: &MessageId| sessions.snapshot().outgoing[id].held_since();
+    assert_eq!([&first, &behind, &other].map(|id| since(&sessions, id)), [Some(at(1)), None, None]);
+    sessions.engine_is_held(at(2), true);
+    assert_eq!([&first, &behind, &other].map(|id| since(&sessions, id)), [Some(at(1)), None, Some(at(2))]);
+    sessions.take_back_here_matching(|chat| *chat == one);
+    let next = sends(&mut sessions, &ids, &one, "one again");
+    sessions.engine_is_held(at(3), true);
+    assert_eq!([&other, &next].map(|id| since(&sessions, id)), [Some(at(2)), Some(at(3))]);
 }
 
 /// The user takes back what waits for a sign-in that could not be read, and need not wait for that: an engine lets go of

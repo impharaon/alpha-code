@@ -13,7 +13,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, PreflightBlockReason, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::ports::{IdMintPort, MonotonicInstant};
 use codepuppy_contracts::session::{
     CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
@@ -440,6 +440,8 @@ pub struct OutgoingRecord {
     pub(crate) from_restart: bool,
     /// An earlier run sent it, and who is signed in is there and could not be read: whose it is shows once that is.
     pub(crate) is_of_unread: bool,
+    /// From when on it waits for what holds the engine ([`SessionService::engine_is_held`]).
+    pub(crate) held_since: Option<MonotonicInstant>,
     pub(crate) saved_for: Option<EngineGeneration>,
     pub(crate) disk_dirty: bool,
     pub(crate) active_step: Option<ActiveStep>,
@@ -476,6 +478,7 @@ impl OutgoingRecord {
             model_decided,
             from_restart: false,
             is_of_unread: false,
+            held_since: None,
             saved_for: None,
             disk_dirty: true,
             active_step: None,
@@ -697,6 +700,19 @@ impl OutgoingRecord {
             || matches!(self.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. })
     }
 
+    /// Whether one that was sent before it in its chat goes out first.
+    fn is_behind_another(&self, records: &BTreeMap<MessageId, Self>) -> bool {
+        let mut earlier = records.values().filter(|earlier| earlier.pressed < self.pressed);
+        self.wish != OutgoingWish::Now
+            && earlier
+                .any(|earlier| (earlier.goes_out() || earlier.keeps_its_chat()) && earlier.is_of_the_chat_of(self))
+    }
+
+    /// From when on it waits for what holds the engine. It asks for one more than once, and waits for that once.
+    pub const fn held_since(&self) -> Option<MonotonicInstant> {
+        self.held_since
+    }
+
     /// Whether this record belongs to the chat of `key`: by session when bound, else by exact window draft key.
     pub fn belongs_to_chat(&self, key: &DraftKey) -> bool {
         match (&key.session, &self.submission.session_id, &self.key.session) {
@@ -762,18 +778,12 @@ pub fn plan_outgoing_steps(
     let mut ordered: Vec<(&MessageId, &OutgoingRecord)> = records.iter().collect();
     // In the order they were sent in: one that is sent once more is behind those sent since.
     ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, rec.pressed));
-    let is_behind = |rec: &OutgoingRecord| {
-        let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
-        earlier.any(|earlier| (earlier.goes_out() || earlier.keeps_its_chat()) && earlier.is_of_the_chat_of(rec))
-    };
     // Whether an engine lets go of one the user removed is known first: what says it goes out whole then, or without it.
     let is_removed =
         |repeated: &Repeated| records.get(&repeated.message).is_some_and(|rec| rec.wish == OutgoingWish::Drop);
     let world = OutgoingWorld {
         blocked_by_call: &|id, rec| {
-            rec.repeats.iter().any(is_removed)
-                || rec.wish != OutgoingWish::Now && is_behind(rec)
-                || (world.blocked_by_call)(id, rec)
+            rec.repeats.iter().any(is_removed) || rec.is_behind_another(records) || (world.blocked_by_call)(id, rec)
         },
         ..*world
     };
@@ -2001,6 +2011,21 @@ impl SessionService {
             .collect();
         let unsent = ids.iter().filter_map(|id| self.leave_unsent_outgoing(id)).last();
         self.leave_unanswered_chat(slot).or(unsent)
+    }
+
+    /// Something holds the engine the messages here are to go to, and only the one that asked for it waits there. Every
+    /// other one that would go out now waits for the same from `now` on, each chat for itself. `has_way` as in
+    /// [`Snapshot::has_to_follow`](crate::Snapshot::has_to_follow).
+    pub fn engine_is_held(&mut self, now: MonotonicInstant, has_way: bool) {
+        let snapshot = &self.snapshot;
+        let waits = |rec: &OutgoingRecord| {
+            let is_next = rec.place.is_here() && rec.goes_out() && rec.held_since.is_none();
+            is_next && !rec.is_behind_another(&snapshot.outgoing) && !snapshot.has_to_follow(rec, has_way)
+        };
+        let held: Vec<_> = snapshot.outgoing.iter().filter(|(_, rec)| waits(rec)).map(|(id, _)| id.clone()).collect();
+        for id in held {
+            self.snapshot.outgoing.entry(id).and_modify(|rec| rec.held_since = Some(now));
+        }
     }
 
     /// Returns all `Here` outgoing records matching `of` back to their draft.

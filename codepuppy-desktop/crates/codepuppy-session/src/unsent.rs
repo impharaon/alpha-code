@@ -349,6 +349,7 @@ impl PersistedOutgoing {
             is_replaced: self.is_replaced,
             from_restart: true,
             is_of_unread: false,
+            held_since: None,
             saved_for: None,
             disk_dirty: false,
             active_step: None,

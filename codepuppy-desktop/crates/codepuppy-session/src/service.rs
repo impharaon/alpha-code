@@ -935,6 +935,7 @@ impl SessionService {
                 model_decided: submission.model.is_some(),
                 from_restart: false,
                 is_of_unread: false,
+                held_since: None,
                 saved_for: Some(engine_gen),
                 disk_dirty: true,
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),

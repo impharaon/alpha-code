@@ -3624,6 +3624,37 @@ mod tests {
         drop(task);
     }
 
+    /// Two chats send while something holds the engine, one a moment after the other. Each waits for that from its own press
+    /// on, also when the other one is taken back meanwhile.
+    #[test]
+    fn a_message_waits_no_longer_for_what_holds_an_engine_when_another_chat_waited_before_it() {
+        let clock = standing_clock();
+        let (host, engine, window, item) = chat_with_package_at("held-beside", true, Some(Arc::clone(&clock)));
+        let other = chat_in(&host, &host.chat(window).unwrap().directory, "ses_2");
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        let task = lazy.hold(lazy.running_generation().unwrap()).unwrap();
+        press_extensions(&host, window, "off", Some(&item));
+        until(&host, "it is on record", || host.core.borrow().kernel.lanes.host.pending() == 0);
+        sends(&host, window);
+        until(&host, "it asks for an engine", || host.core.borrow().conversation.is_starting());
+        clock.advance_millis(100);
+        sends(&host, other);
+        let looks = || (0..3).for_each(|_| _ = host.poll_background());
+        looks();
+        clock.advance_millis(2_800);
+        assert!(host.core.borrow_mut().take_back_sends(|chat| chat.window == window));
+        until(&host, "the other one asks for it now", || host.core.borrow().conversation.is_starting());
+        clock.advance_millis(199);
+        looks();
+        assert_eq!((told(&engine).1, host.core.borrow().conversation.is_starting()), (vec![], true));
+        clock.advance_millis(1);
+        soon(&host, || !told(&engine).1.is_empty());
+        let sent: Vec<_> =
+            engine.submitted_on.lock().unwrap().iter().map(|(_, sent)| sent.session_id.clone()).collect();
+        assert_eq!((told(&engine).1, sent), (vec![1], vec![Some(session("ses_2"))]));
+        drop(task);
+    }
+
     /// Nobody hears how the change ended the user pressed before they sent a message. The message does not wait for it on
     /// and on: it goes out all the same.
     #[test]

@@ -576,6 +576,10 @@ impl HostCore {
                 let is_there = match self.commit_unsent_on_host(Some((id.clone(), *for_engine, now_ms))) {
                     // The disk has it as it is. Else the write says itself how it ended.
                     Ok((write, _)) => write.is_none(),
+                    Err(()) if self.conversation.kept.takes_nothing() => {
+                        self.conversation.session.settle_outgoing_save(id, *for_engine, false, now_ms);
+                        false
+                    }
                     Err(()) => {
                         self.conversation.session.outgoing_step_not_begun(id, now_ms);
                         false

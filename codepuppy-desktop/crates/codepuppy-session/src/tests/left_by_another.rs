@@ -552,6 +552,12 @@ fn what_waits_as_a_sign_in_is_over_goes_out_with_the_next_press_of_the_same_acco
         assert_eq!(sessions.snapshot().left_in(&session("ses_1")), ToTakeOut::default());
         assert_eq!(sessions.snapshot().waits_in(&chat, true), Some(SendWaits::User));
     }
+    for step in next(&sessions, B, u64::MAX - 1) {
+        // The disk has it as it is now.
+        let OutgoingStep::Save { id, for_engine } = &step else { continue };
+        sessions.begin_outgoing_step(&step);
+        sessions.settle_outgoing_save(id, *for_engine, true, 0);
+    }
     let ask = OutgoingStep::Ask { id: one.clone(), engine: B, session: session("ses_1") };
     assert_eq!(next(&sessions, B, u64::MAX - 1), std::slice::from_ref(&ask));
     sessions.begin_outgoing_step(&ask);
@@ -559,20 +565,22 @@ fn what_waits_as_a_sign_in_is_over_goes_out_with_the_next_press_of_the_same_acco
     assert_eq!(next(&sessions, B, u64::MAX - 1), [], "nothing goes out by itself");
 
     let three = sends(&mut sessions, &ids, &chat, "three");
-    for id in [two, three] {
-        sessions.decide_outgoing_model(&id, None, None);
-        for _ in 0..2 {
-            let steps = next(&sessions, B, 0);
-            let goes = |of: &MessageId| of == &id;
-            assert!(matches!(&steps[..], [OutgoingStep::Save { id, .. } | OutgoingStep::Send { id, .. }] if goes(id)));
-            sessions.begin_outgoing_step(&steps[0]);
-            match &steps[0] {
-                OutgoingStep::Save { for_engine, .. } => sessions.settle_outgoing_save(&id, *for_engine, true, 0),
-                _ => _ = sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap(),
+    [&two, &three].into_iter().for_each(|id| sessions.decide_outgoing_model(id, None, None));
+    let mut sent = Vec::new();
+    for _ in 0..6 {
+        for step in next(&sessions, B, 0) {
+            sessions.begin_outgoing_step(&step);
+            match &step {
+                OutgoingStep::Save { id, for_engine } => sessions.settle_outgoing_save(id, *for_engine, true, 0),
+                OutgoingStep::Send { id, .. } => {
+                    sessions.settle_prompt_submission(id, PromptAdmission::Admitted.into()).unwrap();
+                    sent.push(id.clone());
+                }
+                other => panic!("{other:?}"),
             }
         }
     }
-    assert!(!next(&sessions, B, 0).iter().any(|step| matches!(step, OutgoingStep::Send { .. })), "each once");
+    assert_eq!(sent, [two, three], "in the order they were sent in, each once");
 }
 
 /// The sign-in and the messages are two files, and the application can end between the writes of them. So it is the

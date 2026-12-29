@@ -1171,6 +1171,14 @@ impl EngineState {
         self.streams.retain(|stream| !tells || stream.send(event.to_string()).is_ok());
     }
 
+    /// What the chat `id`, which is at rest, goes on with: all that steers, or else the head of its queue alone, as `plan`
+    /// in packages/core/src/session/inbox.ts has it. What waited there before is no later one for a new prompt.
+    pub fn goes_next(&self, id: &str) -> Vec<Value> {
+        let inbox = &self.chats[id].inbox;
+        let steers: Vec<_> = inbox.iter().filter(|item| item["delivery"] == "steer").cloned().collect();
+        if steers.is_empty() { inbox.first().cloned().into_iter().collect() } else { steers }
+    }
+
     /// The prompt `item` becomes a message, and its turn runs until the test ends it.
     pub fn deliver(&mut self, session: &str, item: &Value) {
         let chat = self.chats.get_mut(session).unwrap();
@@ -1564,7 +1572,7 @@ impl Engine {
                     let queued = json!({ "sessionID": id, "inboxID": message, "item": item });
                     state.publish("session.inbox.enqueued", &queued, id);
                     if !waits {
-                        state.deliver(id, &item);
+                        state.goes_next(id).iter().for_each(|next| state.deliver(id, next));
                     }
                 }
                 if std::mem::take(&mut state.lose_next_answer) { Reply::Lost } else { data(item) }

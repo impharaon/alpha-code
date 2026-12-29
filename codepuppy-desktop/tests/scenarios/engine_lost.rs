@@ -1416,6 +1416,16 @@ fn what_waits_goes_out_with_the_next_message_as_the_same_person_signs_in_again()
         press(&mut rt, SEND);
         until(&mut rt, "the message", |_| world.engine.prompts_of("mine") == 1);
         goes_on_for(&world, &mut rt, 60);
+        // The engine is at the first of them, and goes on with the other once that has its answer.
+        assert_eq!(kept(&rt), (vec![String::from("mine")], String::new()), "{name}: {:?}", drawn(&rt));
+        world.engine.end_turn(&session);
+        {
+            let mut engine = world.engine.state();
+            let next = engine.goes_next(&session);
+            assert_eq!(next.iter().map(|item| &item["payload"]["text"]).collect::<Vec<_>>(), ["mine"], "{name}");
+            engine.deliver(&session, &next[0]);
+        }
+        until(&mut rt, "that nothing waits", |rt| waiting(rt).is_empty());
         assert_eq!(kept(&rt), (Vec::new(), String::new()), "{name}: {:?}", drawn(&rt));
         let said = |row: &String| [ASKED, LEFT, "mine"].contains(&row.as_str());
         assert_eq!(rows(&rt).into_iter().filter(said).collect::<Vec<_>>(), [ASKED, LEFT, "mine"], "{name}");

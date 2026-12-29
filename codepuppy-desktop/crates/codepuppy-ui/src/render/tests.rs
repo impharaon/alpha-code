@@ -857,6 +857,23 @@ fn an_unchanged_raster_is_handed_to_rune_once_and_let_go_with_its_last_owner() {
 }
 
 #[test]
+fn a_picture_that_moves_is_loaded_once_and_let_go_with_its_picture_that_stands_still() {
+    let same = |one: &rune::Pixels, other: &rune::Pixels| std::sync::Arc::ptr_eq(&one.source, &other.source);
+    let still = Picture { width: 8, height: 8, rgba: raster(8, 8) };
+    let film = Film { file: b"GIF89a, and nothing of it is there"[..].into(), held: 0 };
+    drop(film_pixels(&film, &still));
+    assert!(!films_are_ready(), "Rune cannot play it");
+    let shown = film_pixels(&film, &still);
+    assert!(same(&shown, &raster_pixels(8, 8, &still.rgba)), "then the one that stands still is shown");
+    let count = || FILMS.with_borrow(Vec::len);
+    forget_unused_rasters();
+    assert_eq!(count(), 1, "it is loaded once, and somebody still has it");
+    drop((shown, still));
+    forget_unused_rasters();
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn code_and_terminal_text_keep_their_columns_and_body_text_does_not() {
     let wide = |face: Option<CodeFace>, text: &str| {
         let node = match face {

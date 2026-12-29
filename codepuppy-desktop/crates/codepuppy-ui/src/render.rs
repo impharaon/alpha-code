@@ -7,11 +7,13 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
-use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
+use rune::{El, FocusGroupAxis, Image, ImageCache, ImageLimits, Pixels, StateAccess, col, el, row, text};
 
 use crate::commands::Command;
+use crate::components::drawings::Film;
 use crate::components::{
-    Button, Draw, Host, Item, Memory, Part, Switch, Tabs, TextSize, Weight, Width, diff_rows, listbox_option, measured,
+    Button, Draw, Host, Item, Memory, Part, Picture, Switch, Tabs, TextSize, Weight, Width, diff_rows, listbox_option,
+    measured,
 };
 use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
@@ -120,11 +122,43 @@ thread_local! {
     /// The pictures on the screen. Rune sends a new [`Pixels`] to the graphics card, so one is kept for
     /// as long as anybody but this list holds its bytes.
     static RASTERS: RefCell<Vec<Raster>> = const { RefCell::new(Vec::new()) };
+
+    /// The pictures that move, each with the bytes of the one that stands still of it: it is played for as long as
+    /// anybody has those.
+    static FILMS: RefCell<Vec<(Weak<[u8]>, Image)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Lets go of the pictures nobody shows any more.
 fn forget_unused_rasters() {
     RASTERS.with_borrow_mut(|rasters| rasters.retain(|raster| raster.bytes.strong_count() > 1));
+    FILMS.with_borrow_mut(|films| films.retain(|(still, _)| still.strong_count() > 0));
+}
+
+/// `film` as Rune plays it wherever it is seen, and `still` where Rune cannot. There is nothing to see until the first
+/// picture is ready, which is shown without the page being made again.
+pub(crate) fn film_pixels(film: &Film, still: &Picture) -> Pixels {
+    let bytes = Arc::downgrade(&still.rgba);
+    let played = FILMS.with_borrow_mut(|films| {
+        if let Some((_, known)) = films.iter().find(|(still, _)| still.ptr_eq(&bytes)) {
+            return known.clone();
+        }
+        // Each has a cache of its own, in which it needs no name that tells it from others.
+        let limits = ImageLimits::new().with_stream_animations_over(film.held as u64);
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let played = cache.load_keyed_with_limits([0; 32], Arc::clone(&film.file), limits);
+        films.push((bytes, played.clone()));
+        played
+    });
+    match played.error() {
+        Some(_) => raster_pixels(still.width, still.height, &still.rgba),
+        None => played.pixels().clone(),
+    }
+}
+
+/// Waits until every picture that moves can be played, and says whether it can.
+#[cfg(test)]
+pub(crate) fn films_are_ready() -> bool {
+    FILMS.with_borrow(|films| films.iter().all(|(_, played)| played.wait().is_ok()))
 }
 
 /// The bytes of a picture, as Rune draws them. Bytes that are not its pixels are an empty picture.

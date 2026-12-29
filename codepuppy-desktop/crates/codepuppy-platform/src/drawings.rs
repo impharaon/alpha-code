@@ -339,7 +339,8 @@ mod tests {
         desk.see(THERE, "a", &[one.clone(), two.clone()], Sight::OnScreen);
         assert_eq!(desk.find(&one), DrawingState::Awaited);
         let dot = || Picture { width: 1, height: 1, rgba: Arc::new([9; 4]) };
-        let drawn = || Ok(Drawn { width: 7.0, height: 5.0, ascent: 4.0, margin: 1.0, picture: Some(dot()) });
+        let drawn =
+            || Ok(Drawn { width: 7.0, height: 5.0, ascent: 4.0, margin: 1.0, picture: Some(dot()), film: None });
         answers.send(drawn()).unwrap();
         assert_eq!(next(), "two in 1 within 10s");
         assert!(is_drawn(&desk, &one), "it is drawn once for both");

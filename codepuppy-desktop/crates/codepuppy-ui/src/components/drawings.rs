@@ -54,8 +54,20 @@ pub struct Drawn {
     pub ascent: f32,
     /// The picture is so much larger on every side.
     pub margin: f32,
-    /// `None` while its pixels are away: it keeps its place.
+    /// `None` while its pixels are away: it keeps its place. Of one that moves it is the picture that stands still.
     pub picture: Option<Picture>,
+    /// What is played in its place where it moves.
+    pub film: Option<Film>,
+}
+
+/// A picture that moves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Film {
+    /// Its file, a GIF.
+    pub file: Arc<[u8]>,
+    /// How many bytes of pixels there may be of it at a time. Where all of its pictures take more, only those are made
+    /// that are next.
+    pub held: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

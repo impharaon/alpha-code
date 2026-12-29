@@ -4,12 +4,14 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::PopupEntry;
 use rune::clipboard;
+use rune::render::Kind;
+use rune::{AppSpec, PopupEntry};
 
 use super::formulas::{Drawer, served_by};
 use super::*;
-use crate::components::drawings::{DrawingState, Drawn, Sight};
+use crate::components::drawings::{DrawingState, Drawings, Drawn, Film, Sight};
+use crate::render::{film_pixels, films_are_ready};
 
 const ANSWER: &str = "test/answer";
 const SAVED: &str = "test/saved";
@@ -23,7 +25,7 @@ fn picture(width: u32, height: u32) -> DrawingState {
     let rgba: Arc<[u8]> = [40, 80, 200, 255].repeat((width * height) as usize).into();
     let picture = Some(Picture { width, height, rgba });
     let [wide, high] = [width, height].map(|side| side as f32);
-    DrawingState::Drawn(Drawn { width: wide, height: high, ascent: high, margin: 0.0, picture })
+    DrawingState::Drawn(Drawn { width: wide, height: high, ascent: high, margin: 0.0, picture, film: None })
 }
 
 fn answer(words: &str) -> Vec<Node> {
@@ -54,6 +56,81 @@ fn block(index: usize) -> String {
 
 fn near(one: [f32; 4], other: [f32; 4]) -> bool {
     one.iter().zip(other).all(|(one, other)| (one - other).abs() < 0.8)
+}
+
+/// A GIF of one pixel that is red, green and blue, a tenth of a second each, over and over.
+fn three_colours() -> Arc<[u8]> {
+    let mut file = b"GIF89a\x01\0\x01\0\x91\0\0".to_vec();
+    file.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+    file.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+    for colour in 0..3 {
+        file.extend(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02");
+        file.extend([0x44 | colour << 3, 1, 0]);
+    }
+    file.push(0x3b);
+    file.into()
+}
+
+/// The colour of each picture as it is painted now.
+fn painted(rt: &Runtime<Window>) -> Vec<[u8; 3]> {
+    let pages = &rt.core().images.pages;
+    let pictures = rt.instances().iter().filter(|instance| instance.kind() == Some(Kind::Image));
+    let first = pictures.map(|instance| {
+        let page = &pages[instance.params[0] as usize];
+        let at = (instance.uv[1] as u32 * page.width + instance.uv[0] as u32) as usize * 4;
+        [0, 1, 2].map(|channel| page.data()[at + channel])
+    });
+    first.collect()
+}
+
+/// The window is one of the application, which is told when nobody sees it.
+#[test]
+fn a_picture_that_moves_is_played_while_its_window_is_seen_and_holds_still_while_it_is_not() {
+    const MOVES: &str = "https://a.cn/moves.gif";
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let still = Picture { width: 1, height: 1, rgba: [255, 0, 0, 255].into() };
+    let film = Film { file: three_colours(), held: 1024 };
+    film_pixels(&film, &still);
+    assert!(films_are_ready());
+    let loader = Rc::<Drawer>::default();
+    let (picture, film) = (Some(still), Some(film));
+    loader.says(
+        MOVES,
+        DrawingState::Drawn(Drawn { width: 40.0, height: 24.0, ascent: 24.0, margin: 0.0, picture, film }),
+    );
+    let page = Stack::column("test/page").children(answer(&format!("![动图]({MOVES})"))).into();
+    let window = Window { page, intents: Vec::new(), slots: NativeSlots::default() };
+    let drawings: Rc<dyn Drawings> = loader;
+    window.slots.draw_with(drawings);
+    let app = crate::dress_app(AppSpec::without_init("Pictures", WINDOW, view).with_state(window));
+    let mut rt = app.headless_runtime(WINDOW, Env::new(false, 2.0));
+    // No time goes by until the page has found its measures.
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert_eq!(element(&rt, &image(0)).rect[2..], [40.0, 24.0]);
+    assert_eq!(painted(&rt), [RED]);
+    let commits = rt.stats.commits;
+    rt.frame(0.12);
+    assert_eq!(painted(&rt), [GREEN]);
+
+    // Nobody sees the window, as when it is hidden or another one is over it.
+    rt.set_live_visible(false);
+    for seconds in [0.0, 0.05, 0.2, 5.0] {
+        rt.frame(seconds);
+        assert_eq!((painted(&rt), rt.wake_deadline()), (vec![GREEN], None), "after {seconds} seconds more");
+    }
+    // It goes on from there, and begins anew after its last picture.
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    assert_eq!(painted(&rt), [GREEN]);
+    for colour in [BLUE, RED, GREEN] {
+        rt.frame(0.1);
+        assert_eq!(painted(&rt), [colour]);
+    }
+    assert_eq!(rt.stats.commits, commits, "the page was not made again for any of it");
 }
 
 #[test]
@@ -111,7 +188,7 @@ fn a_picture_comes_when_it_was_loaded_and_leaves_its_words_when_it_was_not() {
 
     // One that comes at a second try is shown at once, and keeps its place while its pixels are away.
     loader.says(LOST, picture(30, 20));
-    let away = Drawn { width: 240.0, height: 150.0, ascent: 150.0, margin: 0.0, picture: None };
+    let away = Drawn { width: 240.0, height: 150.0, ascent: 150.0, margin: 0.0, picture: None, film: None };
     loader.says(SMALL, DrawingState::Drawn(away));
     show(&mut rt, answer(&words));
     assert_eq!([0, 1].map(|number| element(&rt, &image(number)).rect[2]), [240.0, 30.0]);

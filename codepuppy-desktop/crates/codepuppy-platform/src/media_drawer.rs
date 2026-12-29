@@ -63,6 +63,7 @@ fn convert_in(folder: &Path, file: &[u8], [is, becomes]: [&str; 2], within: Dura
 pub(crate) mod tests {
     use std::io;
     use std::net::TcpListener;
+    use std::sync::Arc;
 
     use codepuppy_preview::{CancellationToken, DrawingState, Drawn, Picture, PictureRoom, decode_small};
 
@@ -116,7 +117,7 @@ pub(crate) mod tests {
         let folder = std::env::temp_dir().join(format!("cp-avif-{}", std::process::id()));
         let photo = blue_photo(&folder);
         let cancel = CancellationToken::default();
-        let shown = DrawingState::of_picture(&photo, draw_media, &cancel);
+        let shown = DrawingState::of_picture(&Arc::from(&photo[..]), draw_media, &cancel);
         let DrawingState::Drawn(Drawn { width, height, picture: Some(Picture { rgba, .. }), .. }) = shown else {
             panic!("it is drawn: {shown:?}");
         };
@@ -124,9 +125,9 @@ pub(crate) mod tests {
         let is_it = |pixel: &[u8]| pixel[3] == 255 && COLOUR.iter().zip(pixel).all(|(one, is)| one.abs_diff(*is) < 8);
         assert!(rgba.chunks(4).all(is_it), "{:?}", &rgba[..4]);
         // Of one that is cut there is nothing, and nothing is left behind.
-        let cut = &photo[..photo.len() / 2];
-        assert_eq!(DrawingState::of_picture(cut, draw_media, &cancel), DrawingState::Refused("".into()));
-        assert_eq!(convert_in(&folder, cut, ["avif", "png"], drawn_within(MediaFormat::Avif)), None);
+        let cut: Arc<[u8]> = Arc::from(&photo[..photo.len() / 2]);
+        assert_eq!(DrawingState::of_picture(&cut, draw_media, &cancel), DrawingState::Refused("".into()));
+        assert_eq!(convert_in(&folder, &cut, ["avif", "png"], drawn_within(MediaFormat::Avif)), None);
         assert!(!folder.exists());
     }
 

@@ -81,7 +81,7 @@ impl Laid {
 
     pub fn drawn(&self, picture: Picture) -> Drawn {
         let Self { width, height, ascent, margin, pixels: _ } = *self;
-        Drawn { width, height, ascent, margin, picture: Some(picture) }
+        Drawn { width, height, ascent, margin, picture: Some(picture), film: None }
     }
 }
 

@@ -149,6 +149,13 @@ fn raster_of(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Opti
     }
 }
 
+/// The size of the GIF `source` and how many pictures it has, one after the other; `None` for any other image.
+pub(crate) fn pictures_in(source: &[u8]) -> Option<((u32, u32), usize)> {
+    let summary = ImageSummary::of(source);
+    let is_gif = summary.media() == Some(MediaFormat::Gif);
+    Some((summary.size.filter(|_| is_gif)?, gif::count(source)))
+}
+
 /// The pixels of any bytes that are decoded here.
 pub(crate) fn pixels_of(source: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     match ImageSummary::of(source).media_type? {
@@ -965,6 +972,21 @@ pub(crate) mod tests {
         for nothing in [(|_, _| None) as DrawMedia, |_, _| Some(b"no picture".to_vec())] {
             assert_eq!(decode_small(&bytes_of(AVIF), &[PictureRoom::Whole(48, 48)], nothing), None);
             assert_eq!(decode_shown(&bytes_of(AVIF), nothing, &cancel), None);
+        }
+    }
+
+    #[test]
+    fn a_gif_says_how_many_pictures_it_has_without_any_being_decoded() {
+        let moving = bytes_of(MOVING_GIF);
+        assert_eq!(pictures_in(&moving), Some(((20, 16), 2)));
+        assert_eq!([GIF, PASSES_GIF].map(|one| pictures_in(&bytes_of(one)).map(|(_, count)| count)), [Some(1); 2]);
+        assert_eq!(pictures_in(include_bytes!("../samples/pillow-rgb.png")), None);
+        // One that is cut has the pictures that are whole, and what comes after the end of one is none of it.
+        let counted = |bytes: &[u8]| pictures_in(bytes).map(|(_, count)| count);
+        assert_eq!(counted(&moving[..moving.len() - 3]), Some(1));
+        assert_eq!(counted(&[moving.as_slice(), &moving[13..]].concat()), Some(2));
+        for end in 0..moving.len() {
+            assert!(counted(&moving[..end]).is_none_or(|count| count <= 2), "{end} bytes");
         }
     }
 

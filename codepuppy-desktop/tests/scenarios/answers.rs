@@ -201,7 +201,7 @@ impl DrawingPagePort for Drawer {
         }
         let [width, height] = if drawing.kind == DrawingKind::Diagram { [300.0, 150.0] } else { [60.0, 50.0] };
         let picture = Some(Picture { width: 1, height: 1, rgba: Arc::new([200, 0, 0, 255]) });
-        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture })
+        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture, film: None })
     }
 
     fn close_page(&self, _: WebSurfaceHandle) {}

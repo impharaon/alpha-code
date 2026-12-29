@@ -14,7 +14,7 @@ use std::time::Duration;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::image::{SmallPicture, decode_shown, png_of};
+use crate::image::{SmallPicture, decode_shown, pictures_in, png_of};
 use crate::{CancellationToken, DrawMedia, Picture};
 
 /// How long the page may take for one drawing. After that its source is shown, and the page that did not answer is
@@ -38,6 +38,13 @@ const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// How many bytes of pixels there are at most before the next picture waits until others are out of sight. An answer
 /// can name any number of them, each as large as a picture can be, and be on the screen with all of them at once.
 const MAX_SHOWN_BYTES: usize = 1024 * 1024 * 1024;
+
+/// How many bytes of pixels all pictures of one that moves may take while it plays.
+const MAX_FILM_BYTES: usize = 16 * 1024 * 1024;
+/// How many of them there are at a time where all would take more: the first, the one that is seen and the next.
+const AT_A_TIME: usize = 3;
+/// The longest side of one that is played. A larger one stands still.
+const LONGEST_PLAYED: u32 = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DrawingKind {
@@ -90,8 +97,33 @@ pub struct Drawn {
     pub ascent: f32,
     /// The picture is so much larger on every side, for what reaches over the edges.
     pub margin: f32,
-    /// `None` once its pixels were given back.
+    /// `None` once its pixels were given back. Of one that moves it is the picture that stands still.
     pub picture: Option<Picture>,
+    /// What is played in its place where it moves.
+    pub film: Option<Film>,
+}
+
+/// A picture that moves, for who plays it: a GIF with more than one picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Film {
+    pub file: Arc<[u8]>,
+    /// How many bytes of pixels there are of it at most while it plays. Where all of its pictures would take more there
+    /// are only the few that are next.
+    pub held: usize,
+}
+
+impl Film {
+    fn of(file: &Arc<[u8]>) -> Option<Self> {
+        let ((width, height), pictures) = pictures_in(file)?;
+        if pictures < 2 || width.max(height) > LONGEST_PLAYED {
+            return None;
+        }
+        // Four bytes a pixel, and a third more for the smaller copies it is drawn from in a smaller place.
+        let one = (width as usize * height as usize * 16).div_ceil(3);
+        let all = one.saturating_mul(pictures);
+        let held = if all > MAX_FILM_BYTES { one * AT_A_TIME } else { all };
+        Some(Self { file: Arc::clone(file), held })
+    }
 }
 
 /// What became of a drawing.
@@ -113,12 +145,13 @@ pub enum DrawingState {
 impl DrawingState {
     /// What is shown of `file`, which came as a picture: one that is as large as it has pixels, or as it says of a drawing
     /// (SVG). What is not decoded here is drawn by `draw`. It takes its time, and ends early when nobody waits for it.
-    pub fn of_picture(file: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Self {
+    pub fn of_picture(file: &Arc<[u8]>, draw: DrawMedia, cancel: &CancellationToken) -> Self {
         let Some(SmallPicture { picture, size: (width, height) }) = decode_shown(file, draw, cancel) else {
             return Self::Refused("".into());
         };
         let [width, height] = [width, height].map(|side| side as f32);
-        Self::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture) })
+        let film = Film::of(file);
+        Self::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture), film })
     }
 }
 
@@ -245,11 +278,11 @@ impl Entry {
         self.viewers.values().copied().max().unwrap_or(Sight::Away)
     }
 
+    /// What there is of it to be shown, in bytes.
     fn bytes(&self) -> usize {
-        match &self.state {
-            DrawingState::Drawn(Drawn { picture: Some(picture), .. }) => picture.rgba.len(),
-            _ => 0,
-        }
+        let DrawingState::Drawn(Drawn { picture, film, .. }) = &self.state else { return 0 };
+        let played = film.as_ref().map_or(0, |film| film.held.saturating_add(film.file.len()));
+        picture.as_ref().map_or(0, |picture| picture.rgba.len()).saturating_add(played)
     }
 
     /// Whether somebody who comes near has to wait for it.
@@ -488,11 +521,14 @@ impl DrawingShelf {
     pub fn seen(&self, address: &str) -> SeenPicture {
         let is_it = |entry: &&Entry| entry.is_picture() && *entry.drawing.source == *address;
         let entry = self.entries.values().filter(is_it).max_by_key(|entry| (entry.bytes() > 0, entry.file.is_some()));
-        let pixels = entry.and_then(|entry| match &entry.state {
-            DrawingState::Drawn(drawn) => drawn.picture.clone(),
+        let drawn = entry.and_then(|entry| match &entry.state {
+            DrawingState::Drawn(drawn) => Some(drawn),
             _ => None,
         });
+        let pixels = drawn.and_then(|drawn| drawn.picture.clone());
         let (file, digest) = entry.map(|entry| (entry.file.clone(), entry.came)).unwrap_or_default();
+        // One that moves is played from its file.
+        let file = file.or_else(|| Some(Arc::clone(&drawn?.film.as_ref()?.file)));
         SeenPicture { address: address.into(), file, digest, pixels }
     }
 
@@ -575,7 +611,7 @@ impl DrawingShelf {
             if let Some(entry) = self.entries.get_mut(&digest)
                 && let DrawingState::Drawn(drawn) = &mut entry.state
             {
-                drawn.picture = None;
+                (drawn.picture, drawn.film) = (None, None);
                 told(&mut self.news, self.now, entry);
             }
         }
@@ -618,12 +654,26 @@ mod tests {
 
     fn pixels(bytes: usize) -> Drawn {
         let picture = Picture { width: (bytes / 4) as u32, height: 1, rgba: vec![0; bytes].into() };
-        Drawn { width: 9.0, height: 8.0, ascent: 6.0, margin: 2.0, picture: Some(picture) }
+        Drawn { width: 9.0, height: 8.0, ascent: 6.0, margin: 2.0, picture: Some(picture), film: None }
     }
 
     /// What is shown of `file` where the system draws nothing.
     fn of(file: &[u8]) -> DrawingState {
-        DrawingState::of_picture(file, |_, _| None, &CancellationToken::default())
+        DrawingState::of_picture(&Arc::from(file), |_, _| None, &CancellationToken::default())
+    }
+
+    /// A GIF of this size in which a pixel is red, green and blue, a tenth of a second each, over and over.
+    fn moving(width: u16, height: u16) -> Vec<u8> {
+        let size = [width.to_le_bytes(), height.to_le_bytes()].concat();
+        let mut file = [b"GIF89a".as_slice(), &size, &[0x91, 0, 0]].concat();
+        file.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+        file.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+        for colour in 0..3 {
+            file.extend(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02");
+            file.extend([0x44 | colour << 3, 1, 0]);
+        }
+        file.push(0x3b);
+        file
     }
 
     fn see(shelf: &mut DrawingShelf, viewer: &str, drawing: &Drawing, sight: Sight) -> bool {
@@ -957,7 +1007,8 @@ mod tests {
     #[test]
     fn a_picture_is_as_large_as_it_has_pixels() {
         let file = include_bytes!("../samples/pillow.png");
-        let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture) }) = of(file) else {
+        let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture), film: None }) = of(file)
+        else {
             panic!("it is a picture");
         };
         assert_eq!([width, height, ascent, margin], [48.0, 32.0, 32.0, 0.0]);
@@ -979,14 +1030,72 @@ mod tests {
         }
         let (drawing, photo) = (b"<svg width='40' height='30'><rect/></svg>", bytes_of(AVIF));
         for (file, points, pixels) in [(&drawing[..], [40.0, 30.0], [80, 60]), (&photo, [48.0, 32.0], [48, 32])] {
-            let shown = DrawingState::of_picture(file, drawn, &CancellationToken::default());
-            let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture) }) = shown else {
+            let shown = DrawingState::of_picture(&Arc::from(file), drawn, &CancellationToken::default());
+            let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture), .. }) = shown else {
                 panic!("the system draws it: {shown:?}");
             };
             assert_eq!([width, height, ascent, margin], [points[0], points[1], points[1], 0.0]);
             assert_eq!([picture.width, picture.height], pixels);
             assert_eq!(of(file), DrawingState::Refused("".into()), "its words stand there");
         }
+    }
+
+    #[test]
+    fn a_gif_of_several_pictures_moves_and_is_played_from_its_file() {
+        let film = |file: &[u8]| match of(file) {
+            DrawingState::Drawn(Drawn { film, picture: Some(_), .. }) => film,
+            other => panic!("it is a picture: {other:?}"),
+        };
+        let three = moving(3, 2);
+        // Three pictures of six pixels, each with a third more than its four bytes a pixel.
+        assert_eq!(film(&three), Some(Film { file: Arc::from(&three[..]), held: 3 * 32 }));
+        let second = three.windows(3).position(|bytes| bytes == [0x44, 1, 0]).map_or(0, |at| at + 3);
+        let one = [&three[..second], &[0x3b]].concat();
+        for still in [&one[..], &three[..second], include_bytes!("../samples/pillow.png")] {
+            assert_eq!(film(still), None, "{} bytes", still.len());
+        }
+        // Of large ones there are only three at a time, and one that is too large to be played stands still.
+        assert_eq!(film(&moving(2000, 1500)).map(|film| film.held), Some(3 * 16_000_000));
+        let wide = [LONGEST_PLAYED as u16, LONGEST_PLAYED as u16 + 1].map(|width| film(&moving(width, 1)).is_some());
+        assert_eq!(wide, [true, false]);
+    }
+
+    #[test]
+    fn what_nobody_sees_of_one_that_moves_is_given_back_with_what_plays_it() {
+        let mut shelf = DrawingShelf::new("test 1");
+        let moves = picture("moves");
+        see(&mut shelf, "a", &moves, Sight::OnScreen);
+        assert_eq!(work(&mut shelf), ["load moves"]);
+        loaded(&mut shelf, "moves", 3);
+        assert_eq!(work(&mut shelf), ["decode 3"]);
+        let file: Arc<[u8]> = vec![7; 9].into();
+        let played = Arc::downgrade(&file);
+        // What it takes while it plays is more than is kept of all that nobody looks at.
+        let film = Some(Film { file, held: MAX_IDLE_BYTES });
+        done(&mut shelf, "moves", DrawingState::Drawn(Drawn { film, ..pixels(4) }));
+        assert!(matches!(shelf.find(&moves), DrawingState::Drawn(Drawn { film: Some(_), picture: Some(_), .. })));
+        see(&mut shelf, "a", &moves, Sight::Away);
+        let away = Drawn { picture: None, ..pixels(4) };
+        assert_eq!((shelf.find(&moves), played.strong_count()), (DrawingState::Drawn(away), 0));
+        // It is there again when somebody comes near.
+        see(&mut shelf, "a", &moves, Sight::Near);
+        assert_eq!(work(&mut shelf), ["decode 3"]);
+    }
+
+    #[test]
+    fn one_that_moves_is_saved_as_its_file_also_when_the_files_of_others_took_its_place() {
+        let mut shelf = DrawingShelf::new("test 1");
+        let file: Arc<[u8]> = moving(1, 1).into();
+        for (address, bytes) in [("moves", file.to_vec()), ("large", vec![1; MAX_FILE_BYTES])] {
+            see(&mut shelf, address, &picture(address), Sight::OnScreen);
+            assert_eq!(work(&mut shelf).len(), 1);
+            shelf.loaded(picture(address).digest("test 1"), Some(PictureFile::new(bytes)));
+            assert_eq!(work(&mut shelf).len(), 1);
+            let state = if address == "moves" { of(&file) } else { DrawingState::Drawn(pixels(4)) };
+            done(&mut shelf, address, state);
+        }
+        assert!(shelf.entries.values().any(|entry| entry.file.is_none()), "there was no room for both files");
+        assert_eq!(shelf.seen("moves").saved(None), Some(file));
     }
 
     #[test]

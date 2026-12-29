@@ -2042,6 +2042,38 @@ messages! {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
         en: "Path of an MCP configuration, a SKILL.md or an agent’s Markdown file"
     }
+    CustomizationImportChoose = "customization.import.choose" { zh: "选择文件…", en: "Choose file…" }
+    CustomizationImportTitle = "customization.import.title" {
+        zh: "选择 SKILL.md、助手的 .md 文件或 MCP 配置",
+        en: "Choose a SKILL.md, an agent’s .md file or an MCP configuration"
+    }
+    CustomizationFieldName = "customization.field.name" { zh: "名称：{}", en: "Name: {}" }
+    CustomizationFieldTitle = "customization.field.title" { zh: "显示名称：{}", en: "Shown as: {}" }
+    CustomizationFieldDescription = "customization.field.description" { zh: "用途说明", en: "Description" }
+    CustomizationFieldBackground = "customization.field.background" { zh: "在后台运行", en: "Runs in the background" }
+    CustomizationFieldForeground = "customization.field.foreground" {
+        zh: "运行完再继续对话",
+        en: "The chat waits until it is done"
+    }
+    CustomizationFieldTools = "customization.field.tools" { zh: "可用工具：{}", en: "Tools it has: {}" }
+    CustomizationFieldNoTools = "customization.field.no-tools" { zh: "不使用工具", en: "Has no tools" }
+    CustomizationFieldDenied = "customization.field.denied" { zh: "禁用工具：{}", en: "Tools it must not use: {}" }
+    CustomizationFieldSkills = "customization.field.skills" { zh: "预载技能：{}", en: "Preloaded skills: {}" }
+    CustomizationFieldArguments = "customization.field.arguments" { zh: "参数：{}", en: "Arguments: {}" }
+    CustomizationFieldAgent = "customization.field.agent" { zh: "由助手「{}」完成", en: "Done by the agent “{}”" }
+    CustomizationFieldApart = "customization.field.apart" { zh: "在单独的对话中运行", en: "Runs in a chat of its own" }
+    CustomizationFieldFiles = "customization.field.files" { zh: "适用文件：{}", en: "For the files: {}" }
+    CustomizationFieldConnectors = "customization.field.connectors" { zh: "配合连接器：{}", en: "Works with the connectors: {}" }
+    CustomizationFieldByUser = "customization.field.by-user" { zh: "你可以直接调用", en: "You can call it" }
+    CustomizationFieldNotByUser = "customization.field.not-by-user" {
+        zh: "不出现在你的命令列表中",
+        en: "Not in your list of commands"
+    }
+    CustomizationFieldByModel = "customization.field.by-model" { zh: "模型会自行使用", en: "The model uses it by itself" }
+    CustomizationFieldNotByModel = "customization.field.not-by-model" {
+        zh: "模型不会自行使用，由你调用",
+        en: "The model does not use it by itself; you call it"
+    }
     CustomizationImportFailed = "customization.import.failed" {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
         en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."

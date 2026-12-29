@@ -147,6 +147,7 @@ fn prompt() -> ConsentPrompt {
         name: String::from("命令守卫"),
         description: String::from("运行命令前先检查"),
         runs_code: true,
+        fields: Vec::new(),
         notes: vec![String::from("commands/a.md: 不支持的字段 model"), String::from("hooks.json: 已忽略")],
     }
 }
@@ -935,6 +936,40 @@ fn a_file_is_imported_once_its_path_was_typed() {
     assert_eq!(press(&mut rt, IMPORT_KEY), Some(FeatureAction::Import));
     assert!(a11y(&runtime(typed("  ")), IMPORT_KEY).is_disabled());
     assert_eq!(intent_action(&typed("  "), UiIntent::Command(IMPORT)), None);
+}
+
+/// The file may come from the window of the system instead, which there is one button for wherever the path can be typed.
+#[test]
+fn the_file_to_import_can_be_chosen_in_the_window_of_the_system() {
+    let with = |phase, rows: Vec<ForeignRowView>| ViewProps {
+        dialog: Some(PageDialog::Import),
+        foreign: ForeignImportView { phase, rows },
+        ..full()
+    };
+    for phase in [ForeignPhase::Idle, ForeignPhase::Loading, ForeignPhase::Ready] {
+        let mut rt = runtime(with(phase, Vec::new()));
+        assert_eq!(a11y(&rt, IMPORT_CHOOSE_KEY).label(), Some("选择文件…"));
+        assert_eq!(press(&mut rt, IMPORT_CHOOSE_KEY), Some(FeatureAction::ChooseImport), "{phase:?}");
+    }
+    assert!(a11y(&runtime(with(ForeignPhase::Importing, Vec::new())), IMPORT_CHOOSE_KEY).is_disabled());
+    assert_eq!(intent_action(&full(), UiIntent::Command(import::IMPORT_CHOOSE)), None, "nobody imports");
+}
+
+/// `importAgentTitle` of the released client: each field with what it is here, before anything is installed.
+#[test]
+fn what_the_fields_of_a_file_become_is_read_before_it_is_installed() {
+    let line = |field: &str, words: &str, is_taken| FieldLine {
+        field: field.to_owned(),
+        words: ChoiceLabel::Text(words.to_owned()),
+        is_taken,
+    };
+    let fields = vec![line("tools", "可用工具：Read, Grep", true), line("color", "未导入不支持的设置：color", false)];
+    let asked = ConsentPrompt { runs_code: false, fields, notes: Vec::new(), ..prompt() };
+    let props = ViewProps { consent: Some(asked), ..full() };
+    assert_eq!(
+        consent_items(view(&props).find(CONSENT_KEY).unwrap()),
+        ["命令守卫\n运行命令前先检查", "tools → 可用工具：Read, Grep", "未导入不支持的设置：color"]
+    );
 }
 
 /// Among the connectors the menu begins with one of the user's own (`extension-hub.tsx` of the released client). The form

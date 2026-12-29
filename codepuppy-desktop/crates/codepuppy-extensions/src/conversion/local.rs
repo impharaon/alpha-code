@@ -10,6 +10,7 @@
 //! under which one is asked for is by the server it goes to ([`receiver`]), where the converter's is by its name.
 
 mod arguments;
+mod fields;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -21,6 +22,7 @@ use serde_json::{Map, Value, json};
 pub(crate) use self::arguments::is_random;
 use self::arguments::{Written, auth_scheme_len, is_credential_field, only_refers, written_in_value, written_out};
 pub use self::arguments::{is_credential, is_issued};
+pub use self::fields::{FieldMatch, FieldUse, convert_with_fields};
 use super::ConvertedPlugin;
 use super::frontmatter::frontmatter;
 use crate::admission::{archive_tree, canonical_json};

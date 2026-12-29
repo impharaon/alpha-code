@@ -82,7 +82,7 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
-use codepuppy_extensions::conversion::local::LocalFileRefusal;
+use codepuppy_extensions::conversion::local::{FieldMatch, LocalFileRefusal};
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition, cloud_entries, connector_definitions,
@@ -313,7 +313,9 @@ pub struct PackageView {
 pub struct ConsentView {
     pub key: PackageKey,
     pub definition: Arc<PackageDefinition>,
-    /// What did not survive the conversion of an external plugin.
+    /// What the fields of a skill or an agent from a file are here.
+    pub fields: Vec<FieldMatch>,
+    /// What did not survive the conversion of an external plugin, beside those of the `fields` that did not.
     pub notices: Vec<ConversionNotice>,
 }
 
@@ -1067,6 +1069,7 @@ impl PackageCredentials {
 /// What an install goes on with once the user agrees to it.
 struct PendingConsent {
     definition: Arc<PackageDefinition>,
+    fields: Vec<FieldMatch>,
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
@@ -1861,7 +1864,8 @@ impl ExtensionsHost {
         let consents = self.installs.asked_in_windows().map(|(window, waiting)| {
             let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
             let definition = Arc::clone(&waiting.definition);
-            (window, ConsentView { key, definition, notices: waiting.notices.clone() })
+            let (fields, notices) = (waiting.fields.clone(), waiting.notices.clone());
+            (window, ConsentView { key, definition, fields, notices })
         });
         let requested = self.installs.asked_in_chats().map(|(request, subject, offer)| RequestedView {
             request: request.to_owned(),
@@ -2309,7 +2313,7 @@ impl ExtensionsHost {
         let consent = InstallConsent::Package;
         let asks = self.decide(&definition, scope.project_path(), consent, false) == InstallDecision::AsksUser;
         let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, notices: Vec::new(), scope, source };
+        let install = PendingConsent { definition, fields: Vec::new(), notices: Vec::new(), scope, source };
         if !asks {
             let answer = self.installs.take_question(&subject, account);
             return self.go_on(install, answer, consent, account);
@@ -2325,6 +2329,7 @@ impl ExtensionsHost {
         (window, account): (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         plugin: ConvertedPlugin,
+        fields: Vec<FieldMatch>,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
         if !self.installs.is_here(account) {
@@ -2337,7 +2342,10 @@ impl ExtensionsHost {
         if let Some(install) = self.installs.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let install = PendingConsent { definition, notices: accepted.notices, scope, source };
+        let mut notices = accepted.notices;
+        let is_said = |field: &String| fields.iter().any(|own| own.field == *field && own.becomes.is_err());
+        notices.retain(|notice| !notice.field.as_ref().is_some_and(is_said));
+        let install = PendingConsent { definition, fields, notices, scope, source };
         self.installs.ask((window, account), open, subject, install);
         Ok(InstallStep::AwaitsConsent)
     }
@@ -2382,7 +2390,8 @@ impl ExtensionsHost {
     ) -> Result<InstallStep, CustomizationError> {
         let (offer, answer) = self.installs.confirm(request, account).ok_or(CustomizationError::RequestGone)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source: PackageSource::Catalog(offer) };
+        let source = PackageSource::Catalog(offer);
+        let agreed = PendingConsent { definition, fields: Vec::new(), notices: Vec::new(), scope, source };
         self.go_on(agreed, answer, InstallConsent::Definition, account)
     }
 

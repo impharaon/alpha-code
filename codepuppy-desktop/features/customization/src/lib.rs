@@ -16,6 +16,7 @@ pub mod cloud_task;
 mod detail;
 mod field;
 mod foreign;
+mod import;
 mod list;
 mod options;
 mod own_connector;
@@ -23,11 +24,13 @@ mod prompt;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use card::{installed_key, offer_key, part_key};
+pub use detail::{effort_words, memory_words};
 pub use field::NumberedField;
 pub use foreign::{
     FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, FOREIGN_TOGGLE, ForeignImportView, ForeignPhase, ForeignRowStatus,
     ForeignRowView, foreign_check_key, foreign_row_key,
 };
+pub use import::{FieldLine, IMPORT_CHOOSE_KEY};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
@@ -446,6 +449,8 @@ pub struct ConsentPrompt {
     /// One-line description; may be empty.
     pub description: String,
     pub runs_code: bool,
+    /// What the fields of the skill or the agent are here, when it comes from a file.
+    pub fields: Vec<FieldLine>,
     /// What of the original plugin did not survive the conversion, one line each.
     pub notes: Vec<String>,
 }
@@ -616,6 +621,8 @@ pub enum FeatureAction {
     SignIn,
     /// Reads the file whose path was typed and asks for consent to what it becomes.
     Import,
+    /// The same for the file the user chooses in the window of the system.
+    ChooseImport,
     /// The connector that is typed is a service at an address, or a program on this computer.
     ChooseConnectorKind {
         is_remote: bool,
@@ -675,6 +682,7 @@ impl FeatureAction {
             | Self::RefreshCatalog
             | Self::ReadAgain
             | Self::SignIn
+            | Self::ChooseImport
             | Self::ChooseConnectorKind { .. }
             | Self::AddConnector
             | Self::ToggleForeign(_)
@@ -798,6 +806,7 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         CLOSE_DIALOG => FeatureAction::CloseDialog,
         IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
         own_connector::OPEN => FeatureAction::Open(PageDialog::OwnConnector),
+        import::IMPORT_CHOOSE => (props.dialog == Some(PageDialog::Import)).then_some(FeatureAction::ChooseImport)?,
         IMPORT => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import)?,
         REQUEST_CONFIRM => FeatureAction::ConfirmInstall(requested()?),
         REQUEST_DECLINE => FeatureAction::DeclineInstall(requested()?),

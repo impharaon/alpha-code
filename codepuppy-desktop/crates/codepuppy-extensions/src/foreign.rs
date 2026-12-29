@@ -1213,7 +1213,7 @@ fn classify_mcp_field(tool: ForeignTool, is_stdio: bool, has_headers: bool, key:
     }
 }
 
-fn classify_md_field(key: &str) -> Option<UnmappedFieldKind> {
+pub(crate) fn classify_md_field(key: &str) -> Option<UnmappedFieldKind> {
     const KNOWN: &str = "name title description model effort memory maxTurns background tools allowed-tools \
         disallowed-tools disallowedTools skills context user-invocable disable-model-invocation \
         allow_implicit_invocation arguments argument-hint agent paths";

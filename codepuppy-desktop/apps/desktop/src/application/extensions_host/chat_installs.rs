@@ -92,7 +92,7 @@ impl ExtensionsHost {
             runs_code: definition.host_code,
             allowed: agreed.and_then(|scope| LedgerScope::of(scope, project)).map(|scope| {
                 let source = PackageSource::Catalog(offer.clone());
-                PendingConsent { definition, notices: Vec::new(), scope, source }
+                PendingConsent { definition, fields: Vec::new(), notices: Vec::new(), scope, source }
             }),
             of: offer,
         };

@@ -52,6 +52,8 @@ pub enum ConversionRefusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversionNotice {
     pub path: String,
+    /// The field it is about, when it is about one.
+    pub field: Option<String>,
     pub code: String,
     pub message: String,
 }
@@ -131,7 +133,8 @@ impl ConvertedPlugin {
             .flatten()
             .map(|notice| {
                 let text = |field: &str| notice.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
-                ConversionNotice { path: text("path"), code: text("code"), message: text("message") }
+                let field = notice.get("field").and_then(Value::as_str).map(str::to_owned);
+                ConversionNotice { path: text("path"), field, code: text("code"), message: text("message") }
             })
             .collect();
         Ok(AcceptedConversion { definition, notices, files })

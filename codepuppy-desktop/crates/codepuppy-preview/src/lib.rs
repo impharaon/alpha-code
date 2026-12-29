@@ -38,9 +38,10 @@ mod sheet;
 mod shelf;
 mod shown;
 mod slides;
+mod view_book;
 
 pub use answer::{answer_block, answer_language, picture_ending};
-pub use connector_icon::{ConnectorIcon, GivenIcons};
+pub use connector_icon::{ConnectorIcon, GivenIcons, IconBook};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
     view_in,
@@ -74,7 +75,8 @@ pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
 pub use shelf::{MAX_SHELF_BYTES, OnShelf, PictureShelf, ShelfPicture};
 pub use shown::{FileLook, LargePicture, ShownFile, ShownFiles};
-pub use slides::{DrawnSlides, SlidesJob, SlidesPort};
+pub use slides::{DrawnSlides, SlidesJob, SlidesPort, is_slides_folder};
+pub use view_book::{EndedView, Opening, ShownView, Speaker, ViewBook, ViewSource};
 
 use std::sync::Arc;
 

@@ -36,11 +36,17 @@ impl EngineConnectionHandle {
             Some((of_it.call.view?, kept(of_it.input), kept(of_it.result)))
         })?;
         let Some((view, input, result)) = found else { return Ok(None) };
+        Ok(Some(ViewedCall { directory: self.open_folder_of(session)?, view, input, result }))
+    }
+
+    /// Has the engine open the folder of the chat `session`, and returns its name for it. Only then does it know the
+    /// connectors there, and takes up again what they go on with.
+    pub fn open_folder_of(&self, session: &SessionId) -> Result<String, EngineReadError> {
         let info = read_info(self, session)?;
         let directory = info.pointer("/location/directory").and_then(Value::as_str);
         let directory = directory.ok_or(EngineReadError::Malformed)?.to_owned();
         await_plugins(self, Some(&directory))?;
-        Ok(Some(ViewedCall { directory, view, input, result }))
+        Ok(directory)
     }
 }
 

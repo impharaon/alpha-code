@@ -361,6 +361,7 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
                 TaskStateView::Reconnecting => Message::ConnectorTaskReconnecting,
                 TaskStateView::NeedsSignIn => Message::ConnectorTaskNeedsSignIn,
                 TaskStateView::Cancelling => Message::ConnectorTaskCancelling,
+                TaskStateView::NotCancelled => Message::ConnectorTaskNotCancelled,
                 TaskStateView::Done => Message::ConnectorTaskDone,
                 TaskStateView::Failed => Message::ConnectorTaskFailed,
                 TaskStateView::Cancelled => Message::ConnectorTaskCancelled,
@@ -378,9 +379,8 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
         _ => line("words", &words).into(),
     };
     let cancel = (!is_over).then(|| {
-        let is_cancelled = task.state == TaskStateView::Cancelling;
-        let words = if is_cancelled { Message::ConnectorTaskCancelling } else { Message::ConnectorTaskCancel };
-        Button::new(format!("{key}:cancel"), words).xs().enabled(!is_cancelled).press(cancel).into()
+        let words = if task.is_ending { Message::ConnectorTaskCancelling } else { Message::ConnectorTaskCancel };
+        Button::new(format!("{key}:cancel"), words).xs().enabled(!task.is_ending).press(cancel).into()
     });
     let head = Stack::row(format!("{key}:head"))
         .gap(8)

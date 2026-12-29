@@ -16,7 +16,7 @@ use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat, FailureCause,
     InstallCall, PromptDelivery,
 };
-use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskStatus};
+use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskEnd, TaskStatus};
 use codepuppy_engine::life::Delay;
 use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
 use codepuppy_models::service::CatalogFacts;
@@ -488,11 +488,15 @@ fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
             (TaskStatus::Failed, _) => TaskStateView::Failed,
             (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
             _ if task.cancel_requested => TaskStateView::Cancelling,
-            (TaskStatus::InputRequired, _) => TaskStateView::NeedsInput,
+            _ if task.end == TaskEnd::Failed => TaskStateView::NotCancelled,
+            // A wish the connector does not know of waits for it, and the user sees why.
+            (TaskStatus::InputRequired, _) if task.end == TaskEnd::Settled => TaskStateView::NeedsInput,
             (_, TaskConnection::Reconnecting) => TaskStateView::Reconnecting,
             (_, TaskConnection::NeedsAuth) => TaskStateView::NeedsSignIn,
-            (TaskStatus::Working, TaskConnection::Connected) => TaskStateView::Working,
+            (_, TaskConnection::Connected) if task.end == TaskEnd::Wanted => TaskStateView::Cancelling,
+            (_, TaskConnection::Connected) => TaskStateView::Working,
         },
+        is_ending: task.cancel_requested || task.end == TaskEnd::Wanted,
         percent: task.presentation.percent.filter(|_| !task.status.is_over()),
         detail: match task.status {
             TaskStatus::Completed | TaskStatus::Cancelled => None,
@@ -1854,7 +1858,7 @@ mod tests {
     #[test]
     fn a_task_says_first_what_the_user_should_know_of_it() {
         // As `McpTasks.viewOf` (`packages/core/src/mcp/tasks.ts`) tells it, with `change`.
-        let shown = |change: Value| {
+        let told = |change: Value| {
             let mut told = json!({
                 "owner": {
                     "serverKey": "k", "taskId": "t", "sessionID": "ses_1", "messageID": "msg_1", "toolCallID": "c1",
@@ -1867,8 +1871,9 @@ mod tests {
                 },
             });
             told.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            task_view("count", &serde_json::from_value(told).unwrap())
+            told
         };
+        let shown = |change: Value| task_view("count", &serde_json::from_value(told(change)).unwrap());
         let working = shown(json!({}));
         assert_eq!((working.id.as_str(), working.state, working.percent), ("k/t", TaskStateView::Working, Some(40)));
         assert_eq!((working.detail.as_deref(), working.result, working.made.len()), (Some("第 2 页 共 5 页"), None, 0));
@@ -1879,6 +1884,22 @@ mod tests {
         assert_eq!((state(waits.clone()), shown(waits).detail.as_deref()), (TaskStateView::NeedsInput, Some("答不了")));
         let ending = json!({ "status": "input_required", "cancelRequested": true });
         assert_eq!(state(ending), TaskStateView::Cancelling);
+        // Until its connector knows, the user sees what their wish waits for.
+        let wanted = |end: TaskEnd, connection: TaskConnection| {
+            let mut task: ConnectorTask = serde_json::from_value(told(json!({}))).unwrap();
+            (task.end, task.connection) = (end, connection);
+            let view = task_view("count", &task);
+            (view.state, view.is_ending)
+        };
+        for (end, connection, seen) in [
+            (TaskEnd::Wanted, TaskConnection::Connected, (TaskStateView::Cancelling, true)),
+            (TaskEnd::Wanted, TaskConnection::Reconnecting, (TaskStateView::Reconnecting, true)),
+            (TaskEnd::Wanted, TaskConnection::NeedsAuth, (TaskStateView::NeedsSignIn, true)),
+            (TaskEnd::Failed, TaskConnection::Connected, (TaskStateView::NotCancelled, false)),
+            (TaskEnd::Settled, TaskConnection::Connected, (TaskStateView::Working, false)),
+        ] {
+            assert_eq!(wanted(end, connection), seen, "{end:?} {connection:?}");
+        }
         // What is over is over, whatever was asked for before.
         let done = shown(json!({ "status": "completed", "cancelRequested": true, "transport": "reconnecting" }));
         assert_eq!((done.state, done.percent, done.detail), (TaskStateView::Done, None, None));

@@ -154,11 +154,16 @@ fn task_is(stand_in: &StandIn, status: &str, words: &str) {
     stand_in.is(&json!({ "note": "text", "task": { "status": status, "statusMessage": words } }));
 }
 
-/// Goes on until the card of the task says all of `words`.
-fn until_card_says(run: &mut Run<'_>, words: &[&str]) {
+/// Goes on until the card of the task says all of `words`, whether an engine has the chat or not.
+fn until_card_alone_says(run: &mut Run<'_>, words: &[&str]) {
     until_within(&mut run.chat, ENGINE_PATIENCE, &format!("a card with {words:?}"), |rt| {
         reads(rt, TASK).is_some_and(|card| words.iter().all(|words| card.contains(words)))
     });
+}
+
+/// The same in a chat that rests.
+fn until_card_says(run: &mut Run<'_>, words: &[&str]) {
+    until_card_alone_says(run, words);
     assert!(Run::is_idle(&run.chat), "nobody works in the chat");
 }
 
@@ -193,6 +198,33 @@ fn the_user_sees_how_far_a_task_is_and_ends_it() {
     task_is(&stand_in, "cancelled", "30 of 42 pages");
     it_is_over(&mut run, &["Cancelled"]);
     assert_eq!(stand_in.heard("tasks/cancel").len(), 1);
+    run.quits();
+}
+
+/// The user ends a task while no engine runs, and does nothing else. What they pressed stands: an engine is started for
+/// it, takes the task up again, and its connector is told once as soon as it can be reached.
+#[test]
+fn a_task_the_user_ends_while_no_engine_runs_is_ended() {
+    let machine = machine("connector-task-end-alone");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the engine", |_| machine.engine_processes().is_empty());
+    press(&mut run.chat, END_TASK);
+    until_card_alone_says(&mut run, &["Cancelling"]);
+    press_only(&mut run.chat, END_TASK);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
+        !stand_in.heard("tasks/cancel").is_empty()
+    });
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the chat with its new engine", Run::is_idle);
+    task_is(&stand_in, "cancelled", "12 of 42 pages");
+    it_is_over(&mut run, &["Cancelled"]);
+    assert_eq!((stand_in.heard("tasks/cancel").len(), stand_in.calls("count").len()), (1, 1));
     run.quits();
 }
 

@@ -946,7 +946,8 @@ fn a_step_shows_the_icon_of_the_tool_it_is_about() {
 
 fn task(id: &str, state: TaskStateView) -> TaskView {
     let tool = text("draw-c1");
-    TaskView { id: text(id), tool, state, percent: None, detail: None, result: None, made: Vec::new() }
+    let is_ending = state == TaskStateView::Cancelling;
+    TaskView { id: text(id), tool, state, is_ending, percent: None, detail: None, result: None, made: Vec::new() }
 }
 
 #[test]
@@ -968,6 +969,7 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
         (TaskStateView::NeedsInput, "等待你补充信息"),
         (TaskStateView::Reconnecting, "正在重新连接…"),
         (TaskStateView::NeedsSignIn, "需要重新登录该服务"),
+        (TaskStateView::NotCancelled, "没能取消，请再试一次"),
     ] {
         let (mut rt, props) = shown(task("k/t", state));
         assert_eq!(label(&rt, "conversation/item-step:task-0:words"), format!("draw-c1 · {words}"));
@@ -976,6 +978,10 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     let (mut rt, props) = shown(task("k/t", TaskStateView::Cancelling));
     assert_eq!(label(&rt, cancel), "正在取消…");
     assert_eq!(does(&mut rt, &props, cancel), None, "it is asked once");
+    let waits = TaskView { is_ending: true, ..task("k/t", TaskStateView::Reconnecting) };
+    let (mut rt, props) = shown(waits);
+    assert_eq!(label(&rt, "conversation/item-step:task-0:words"), "draw-c1 · 正在重新连接…", "that is why it waits");
+    assert_eq!((label(&rt, cancel).as_str(), does(&mut rt, &props, cancel)), ("正在取消…", None));
 
     // It is over: what came of it is there, and nothing is left to end.
     let made = vec![text("图.svg")];

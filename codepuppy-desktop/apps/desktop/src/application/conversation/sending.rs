@@ -574,18 +574,17 @@ impl HostCore {
             OutgoingStep::PrepareEngine { id } => self.prepare_outgoing_engine(id),
             OutgoingStep::Save { id, for_engine } => {
                 let is_there = match self.commit_unsent_on_host(Some((id.clone(), *for_engine, now_ms))) {
-                    // The disk has it as it is. Else the write says itself how it ended.
-                    Ok((write, _)) => write.is_none(),
-                    Err(()) if self.conversation.kept.takes_nothing() => {
-                        self.conversation.session.settle_outgoing_save(id, *for_engine, false, now_ms);
-                        false
-                    }
+                    // The disk has it as it is.
+                    Ok((None, _)) => true,
+                    Err(()) if self.conversation.kept.takes_nothing() => false,
+                    // The write says itself how it ended.
+                    Ok((Some(_), _)) => return false,
                     Err(()) => {
                         self.conversation.session.outgoing_step_not_begun(id, now_ms);
-                        false
+                        return false;
                     }
                 };
-                is_there.then(|| self.conversation.session.settle_outgoing_save(id, *for_engine, true, now_ms));
+                self.conversation.session.settle_outgoing_save(id, *for_engine, is_there, now_ms);
                 is_there
             }
             OutgoingStep::Send { id, engine } => self.execute_outgoing_send(id, *engine, now_ms),

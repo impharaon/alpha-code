@@ -45,7 +45,7 @@ use codepuppy_ui::{ColorMode, Locale};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use production::CountingKeys;
-use screen::{CARETS, COMMAND_KEY, Picture, RETURN, Screen, Shown, Window};
+use screen::{COMMAND_KEY, Picture, RETURN, SHIFT_KEY, Screen, Shown, Window};
 use serde_json::json;
 use support::*;
 
@@ -63,17 +63,13 @@ const ON_SCREEN: Duration = Duration::from_secs(60);
 
 const CHAT_TAB: &str = Surface::Conversation.tab_key();
 const FLASH: &str = "DeepSeek V4 Flash";
-const ASKED: &str = "你好，请用一句话说明这份周报";
+/// Short enough for the list of the chats, which cuts off what is longer.
+const ASKED: &str = "请用一句话说明这份周报";
 const STAYS: &str = "这句话还没有写完，它留在这个对话里";
 const OTHER: &str = "另一个窗口的草稿";
 /// What the model says, in the pieces it arrives in.
 const ANSWER: [&str; 3] =
     ["这份周报说明了三件事：", "原生窗口已经画在真实的屏幕上，", "输入法、明暗和两种缩放都逐一看过。"];
-
-const CANDIDATES: &str = "the input method puts its candidates beside another field";
-/// What this scenario found wrong with the application and nobody has mended yet. Anything else fails it, and
-/// so does one of these that is gone.
-const OPEN: [&str; 2] = [CANDIDATES, CARETS];
 
 fn main() {
     // The windows of the other systems are driven another way.
@@ -137,12 +133,7 @@ fn the_slice(case: &'static str, home: std::path::PathBuf) {
         assert!(began.elapsed() < ON_SCREEN, "the window was on the screen for {:?}", began.elapsed());
         slice.window.screen.left_the_user_alone();
         slice.machine.world.nothing_left_this_computer();
-        let (open, new): (Vec<_>, Vec<_>) =
-            slice.wrong.iter().partition(|problem| OPEN.iter().any(|known| problem.contains(known)));
-        assert_eq!(new, Vec::<&String>::new());
-        for known in OPEN {
-            assert!(open.iter().any(|problem| problem.contains(known)), "it is mended, take it off the list: {known}");
-        }
+        assert_eq!(slice.wrong, Vec::<String>::new());
         slice.window.ask(|shell, _| shell.host().shutdown(Duration::from_secs(20)));
         assert_eq!(slice.machine.engine_processes(), Vec::<String>::new());
     };
@@ -180,7 +171,11 @@ impl Slice {
     fn judge(&mut self, picture: &Picture, name: &str, look: ColorMode) {
         let name = format!("{}-{name}", self.prefix);
         picture.keep(&name);
-        self.wrong.extend(picture.problems(look).into_iter().map(|problem| format!("{name}: {problem}")));
+        for problem in picture.problems(look) {
+            // Said at once: a step that fails later leaves nobody to tell of it.
+            println!("{name}: {problem}");
+            self.wrong.push(format!("{name}: {problem}"));
+        }
     }
 
     fn go(&self, surface: Surface) {
@@ -190,6 +185,10 @@ impl Slice {
                 shell.host().run_command(shell.window(), codepuppy_ui::Command::SurfaceModels).unwrap()
             });
         } else {
+            if surface == Surface::Account {
+                // Its entry is among those of the settings.
+                self.window.click(Surface::Settings.tab_key());
+            }
             self.window.click(surface.tab_key());
         }
         self.window.until("the page", |_| {
@@ -212,9 +211,12 @@ impl Slice {
         })
     }
 
-    /// Pages are compared by what is drawn without a window. That is what the window presents, to the pixel.
+    /// Pages are compared by what is drawn without a window. That is what the window presents, to the pixel. Without
+    /// one nothing has the keyboard or the pointer over it, so both are taken away here too.
     fn is_drawn_alike_without_it(&self) {
-        assert_eq!(self.window.picture().differs_from(&self.drawn_without_it()), BTreeMap::new());
+        self.window.point_at_nothing();
+        self.window.ask(|_, tx| tx.blur());
+        self.window.comes_to(&self.drawn_without_it(), 0);
     }
 
     /// The draft of the chat in the window.
@@ -259,9 +261,8 @@ impl Slice {
         assert_eq!(self.draft(), "");
         let [left, top, width, height] = self.window.element(COMPOSER).unwrap().rect;
         let [x, y, ..] = self.window.caret();
-        if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
-            self.wrong.push(format!("{}-02-composing: {CANDIDATES}", self.prefix));
-        }
+        let is_beside = (left..left + width).contains(&x) && (top..top + height).contains(&y);
+        assert!(is_beside, "the input method puts its candidates at {x}, {y}, beside another field");
         // Not drawn without a window here: that has the keyboard nowhere, so the letters would count as left, and
         // letters that are left stay in the field.
         self.look("02-composing", Light);
@@ -290,7 +291,7 @@ impl Slice {
         self.window.click("conversation/send");
         answer.say(ANSWER[0]);
         self.window.shows(ANSWER[0]);
-        self.look("05-streaming", Light);
+        self.judge(&self.window.picture_at_work(), "05-streaming", Light);
         answer.say(ANSWER[1]);
         self.window.shows(ANSWER[1]);
         answer.say(ANSWER[2]);
@@ -360,15 +361,19 @@ impl Slice {
     /// The menu opens another window. It has a draft of its own, and closing it leaves the first as it was.
     fn a_second_window(&mut self) {
         let screen = self.window.screen.clone();
-        self.window.key((45, "n"), COMMAND_KEY);
+        self.window.key((45, "N"), COMMAND_KEY | SHIFT_KEY);
         let second = screen.opened(&[self.window.shown.number]);
         assert!(screen.windows().iter().all(|window| !window.is_key), "it does not take the keyboard either");
         screen.ask("focus", json!({ "window": second.number, "has": true }));
         self.click_in(&second, CHAT_TAB);
         self.window.until("the chat of the other window", |_| has(&self.in_the_other(&second), COMPOSER));
         self.click_in(&second, COMPOSER);
-        let is_ready = |_: &[ElementInfo]| screen.ask("caret", json!({ "window": second.number }))[2] != json!(0.0);
-        self.window.until("the keyboard in the field of the other window", is_ready);
+        // An input method writes at once, and a press only once its turn comes: the page shows when it had it.
+        self.window.until("the keyboard in the field of the other window", |_| {
+            let mut picture = Picture::at_rest(&screen, &second);
+            picture.elements = self.in_the_other(&second);
+            picture.shows_a_caret(COMPOSER)
+        });
         screen.ask("mark", json!({ "window": second.number, "text": "ling yi ge" }));
         screen.ask("write", json!({ "window": second.number, "text": OTHER }));
         self.window.until("the draft of the other window", |_| says(&self.in_the_other(&second), OTHER));

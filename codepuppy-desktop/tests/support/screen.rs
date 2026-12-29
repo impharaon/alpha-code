@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_ui::host::{App, AppHandle, ElementInfo, Tx};
+use codepuppy_ui::host::{App, AppHandle, ElementInfo, Tx, write_png};
 use codepuppy_ui::{ColorMode, Palette, Swatch};
 use driver::SOCKET;
 pub use driver::{driver_at, is_unseen, make_driver};
@@ -34,6 +34,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// Return, as macOS numbers its keys.
 pub const RETURN: (u16, &str) = (36, "\r");
 pub const COMMAND_KEY: u64 = 1 << 20;
+pub const SHIFT_KEY: u64 = 1 << 17;
 
 /// This program, to be started once more with the driver in it and nothing of the user's around it. With
 /// `one_pixel` its windows have one pixel to a point on every display: the system draws a program that says
@@ -110,6 +111,15 @@ pub fn verdict() -> &'static str {
 }
 
 impl Screen {
+    /// Beside whoever works here the program has not come forward, not for a moment.
+    #[track_caller]
+    pub fn stayed_back(&self) {
+        assert!(
+            !is_unseen() || self.facts()["activations"] == json!(0),
+            "it took the keyboard from whoever works here"
+        );
+    }
+
     pub fn reach() -> Self {
         let socket = std::env::var_os(SOCKET).expect("the driver was loaded into this program");
         Self::of(UnixStream::connect(socket).expect("the driver listens"))
@@ -275,7 +285,12 @@ impl<S: 'static> Window<S> {
     /// Waits for a frame `done` holds for, and returns what is on it.
     #[track_caller]
     pub fn until(&self, what: &str, done: impl Fn(&[ElementInfo]) -> bool) -> Vec<ElementInfo> {
-        let deadline = Instant::now() + 3 * PATIENCE;
+        self.within(3 * PATIENCE, what, done)
+    }
+
+    #[track_caller]
+    pub fn within(&self, limit: Duration, what: &str, done: impl Fn(&[ElementInfo]) -> bool) -> Vec<ElementInfo> {
+        let deadline = Instant::now() + limit;
         loop {
             let elements = self.elements();
             if done(&elements) {
@@ -301,6 +316,11 @@ impl<S: 'static> Window<S> {
     pub fn click(&self, key: &str) {
         let drawn = self.until(key, |elements| elements.iter().any(|info| is_reachable(info, key)));
         self.screen.click(&self.shown, drawn.iter().find(|info| is_reachable(info, key)).unwrap());
+    }
+
+    /// Leaves the pointer in the corner of the window, where nothing answers to it.
+    pub fn point_at_nothing(&self) {
+        self.drive("move", json!({ "x": 1.0, "y": 1.0 }));
     }
 
     /// Turns the wheel over `key` by `points`, downwards when it is negative.
@@ -351,7 +371,50 @@ impl<S: 'static> Window<S> {
     }
 
     /// What the window presents once it is at rest, with the elements on it.
+    #[track_caller]
     pub fn picture(&self) -> Picture {
+        self.picture_once(restless)
+    }
+
+    /// The window shows `wanted` within a few seconds, but for `by` steps of a colour. What fades, as a tip or a shadow
+    /// does, is no element whose rest [`Self::picture`] could wait for.
+    #[track_caller]
+    pub fn comes_to(&self, wanted: &(u32, u32, Vec<u8>), by: u8) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let picture = self.picture();
+            let off = picture.differs_from(wanted);
+            if off.keys().all(|step| *step <= by) {
+                return;
+            }
+            if Instant::now() > deadline {
+                picture.keep("differs-in-the-window");
+                if let Some(folder) = std::env::var_os(PICTURES) {
+                    write_png(&Path::new(&folder).join("differs-wanted.png"), wanted.0, wanted.1, &wanted.2).unwrap();
+                }
+                panic!("the window shows something else, by steps of a colour: {off:?}");
+            }
+        }
+    }
+
+    /// [`Self::picture`] while an answer arrives: a clock goes on then, and marks turn in their places.
+    #[track_caller]
+    pub fn picture_at_work(&self) -> Picture {
+        self.picture_once(|before, after| {
+            let is_a_clock = |info: &ElementInfo| info.key.as_deref().is_some_and(|key| key.ends_with(":clock"));
+            let (mut was, mut is) = (before.to_vec(), after.to_vec());
+            for (was, is) in was.iter_mut().zip(&mut is) {
+                if was.path == is.path && was.rect == is.rect && (is.text.is_none() || is_a_clock(is)) {
+                    is.moving = false;
+                    *was = is.clone();
+                }
+            }
+            restless(&was, &is)
+        })
+    }
+
+    #[track_caller]
+    fn picture_once(&self, restless: impl Fn(&[ElementInfo], &[ElementInfo]) -> Vec<String>) -> Picture {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let before = self.elements();
@@ -359,6 +422,9 @@ impl<S: 'static> Window<S> {
             thread::sleep(Duration::from_millis(60));
             let mut picture = Picture::of(&self.screen, &self.shown);
             picture.elements = self.elements();
+            // The page is measured in points of its own, which are larger than those of the window once the user made
+            // everything larger.
+            picture.scale = picture.width as f32 / picture.elements[0].rect[2];
             let restless = restless(&before, &picture.elements);
             if restless.is_empty() {
                 return picture;
@@ -404,9 +470,6 @@ pub struct Picture {
 }
 
 type Rgb = [i32; 3];
-
-/// Said of a picture that shows the keyboard in more than one field.
-pub const CARETS: &str = "carets, and the keyboard is in one field";
 
 fn distance(a: Rgb, b: Rgb) -> i32 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).max().unwrap()
@@ -462,6 +525,41 @@ impl Picture {
         }
     }
 
+    /// Its pixels, as bytes of red, green, blue and alpha.
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// How many pixels high `key` is drawn.
+    pub fn height_of(&self, key: &str) -> f32 {
+        let is_it = |info: &&ElementInfo| info.key.as_deref() == Some(key);
+        self.elements.iter().find(is_it).unwrap().rect[3] * self.scale
+    }
+
+    /// Whether the caret of the field `key` is to be seen. Its element is there whether it is drawn or not, so this goes
+    /// by the pixels: a bar as high as the letters, over the ground of the field.
+    pub fn shows_a_caret(&self, key: &str) -> bool {
+        let caret = format!("{key}:caret");
+        self.elements.iter().any(|info| info.key.as_deref() == Some(&caret) && self.is_a_bar(info))
+    }
+
+    fn is_a_bar(&self, info: &ElementInfo) -> bool {
+        let [left, top, width, height] = info.visible;
+        if info.exiting || height <= 1.0 {
+            return false;
+        }
+        let at = |points: f32| (points * self.scale) as usize;
+        let rows = || at(top + height * 0.2)..at(top + height * 0.8);
+        let mut around = BTreeMap::<Rgb, usize>::new();
+        for row in rows() {
+            for column in at((left - 8.0).max(0.0))..at(left + 8.0).min(self.width) {
+                *around.entry(self.pixel(column, row)).or_default() += 1;
+            }
+        }
+        let ground = *around.iter().max_by_key(|(_, count)| **count).unwrap().0;
+        rows().all(|row| contrast(self.pixel(at(left + width / 2.0), row), ground) >= 2.0)
+    }
+
     fn pixel(&self, x: usize, y: usize) -> Rgb {
         let at = (y * self.width + x) * 4;
         [0, 1, 2].map(|channel| i32::from(self.rgba[at + channel]))
@@ -507,7 +605,8 @@ impl Picture {
     /// The texts a user sees, each with the part of it that is in view.
     fn seen(&self) -> impl Iterator<Item = (&ElementInfo, &str)> {
         self.elements.iter().filter_map(|info| {
-            let text = info.text.as_deref().filter(|text| !text.trim().is_empty())?;
+            // A name for readers alone is set in no letters.
+            let text = info.text.as_deref().filter(|text| !text.trim().is_empty() && info.text_style.is_some())?;
             let seen = info.opacity > 0.5 && info.layer_opacity > 0.5 && !info.exiting && !self.is_published(info);
             (seen && info.visible[2] > 1.0 && info.visible[3] > 1.0).then_some((info, text))
         })
@@ -544,13 +643,15 @@ impl Picture {
                 problems.push(format!("{key}: {text:?} is not to be seen on {ground:?}"));
             }
             let is_light = luminance(*ground) > 0.18;
-            // A button or a notice brings a ground of its own.
-            let is_plain = is_ground(&every, *ground);
+            // A button, a notice, a badge or a picture brings a ground of its own, which may be the one of the other look.
+            let is_plain = is_ground(&every, *ground)
+                && !self.is_in(info, |above| (above.fill.a > 0.5 || above.role == "img") && above.rect[3] < 48.0);
             if is_plain && is_light != (look == ColorMode::Light) {
                 problems.push(format!("{key}: {text:?} stands on {ground:?} in {look:?}"));
             }
             let [x, y, width, height] = info.rect;
-            let scrolls = self.scrolls(info);
+            // A part of what is in something that scrolls may be out of view.
+            let scrolls = self.is_in(info, |above| above.scroll_axes != [false; 2]);
             let inside = x >= -0.5 && x + width <= across + 0.5 && y >= -0.5 && y + height <= down + 0.5;
             let whole = (info.visible[2] - width).abs() < 1.0 && (info.visible[3] - height).abs() < 1.0;
             if info.text_cut || (!scrolls && !(inside && whole)) {
@@ -558,9 +659,9 @@ impl Picture {
             }
         }
         let is_caret = |info: &&ElementInfo| info.key.as_deref().is_some_and(|key| key.ends_with(":caret"));
-        let carets = self.elements.iter().filter(is_caret).filter(|info| info.visible[3] > 1.0).count();
+        let carets = self.elements.iter().filter(is_caret).filter(|info| self.is_a_bar(info)).count();
         if carets > 1 {
-            problems.push(format!("there are {carets} {CARETS}"));
+            problems.push(format!("there are {carets} carets, and the keyboard is in one field"));
         }
         for (at, (one, text)) in seen.iter().enumerate() {
             for (other, over) in &seen[at + 1..] {
@@ -573,16 +674,10 @@ impl Picture {
         problems
     }
 
-    /// Whether `info` is in something that scrolls, so that a part of it may be out of view.
-    fn scrolls(&self, info: &ElementInfo) -> bool {
-        let mut above = info.parent;
-        while let Some(at) = above {
-            if self.elements[at].scroll_axes != [false; 2] {
-                return true;
-            }
-            above = self.elements[at].parent;
-        }
-        false
+    /// Whether something around `info` is as `is_it` wants it.
+    fn is_in(&self, info: &ElementInfo, is_it: impl Fn(&ElementInfo) -> bool) -> bool {
+        let above = |info: &ElementInfo| info.parent.map(|at| &self.elements[at]);
+        std::iter::successors(above(info), |info| above(info)).any(is_it)
     }
 }
 

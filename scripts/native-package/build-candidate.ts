@@ -194,11 +194,11 @@ export const archiveApplication = (bundle: string, zip: string) => Bun.$`ditto -
  */
 export const cargoTarget = (buildId: BuildId, channel: Channel, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId, channel)
 
-/** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. */
-export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267") {
+/** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. `crate` has it, if not the desktop. */
+export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267", crate?: string) {
   const target = cargoTarget(buildId, channel, join(workspace, "target"))
   if (!relative(repository, target).startsWith("..")) throw new Error("CARGO_TARGET_DIR lies in the repository")
-  const printed = await cargoRelease(["test", "--no-run", "--test", name, "--message-format=json"], channel, target)
+  const printed = await cargoRelease(["test", "--no-run", ...(crate ? ["-p", crate] : []), "--test", name, "--message-format=json"], channel, target)
   const built = printed.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
   const program = built.find((made) => made.reason === "compiler-artifact" && made.target.name === name && made.executable)
   if (!program) throw new Error(`cargo built no ${name}`)

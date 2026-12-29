@@ -241,6 +241,7 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     // The records of the permissions are of the package that was played, and checked once more against it.
     "verify-permissions.ts": ["openCandidate(", "unpack(opened,", "sourceProblems(", "= reportProblems(", "...reportProblems("],
     "verify-scenes.ts": ["openCandidate(", "unpack(opened,", "sourceProblems("],
+    "verify-on-screen.ts": ["openCandidate(", "unpack(opened,", "sourceProblems("],
     "run-benchmarks.ts": ["openCandidate(", "unpack(opened,"],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
     "verify-upgrade.ts": ["unpack(opened,", "= replacementProblems(", `"a keychain is in reach"`, "untouched(when)", "flatMap(applicationsIn)", "arrived() &&", "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],

@@ -450,7 +450,7 @@ mod tests {
             (paid_switched.certainty, paid_switched.code.as_str(), paid_switched.next, paid_switched.retryable),
             (CallCertainty::ChargedUnsaved, "account-changed", CloudCallNext::CodepuppyAccess, false)
         );
-        assert!(paid_switched.message.contains("art_99") && paid_switched.message.contains("not saved here"));
+        assert!(paid_switched.message.contains("art_1") && paid_switched.message.contains("not saved here"));
 
         let cancelled = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::ImageGenerate,

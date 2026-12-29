@@ -6509,6 +6509,8 @@ mod tests {
         world.cloud.moves(job("job_9"), "completed");
         world.pass(CLOUD_EVERY);
         drive(&host, "job_9 completed", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Completed);
+        // Whoever looked meanwhile looks again only after its time, which passes for it from then on.
+        rest(&host);
         world.pass(FOLLOW_EVERY);
         drive(&host, "run settled", has_ended);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });

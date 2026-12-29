@@ -646,7 +646,9 @@ fn a_picture_that_came_later_stands_where_it_was_asked_to_be_after_a_restart() {
         rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
         settled(&mut rt);
         host.open_chat_session(id_of(&rt), Some(chat.clone())).unwrap();
-        until(&mut rt, "the chat", |rt| reads(rt, "a bird"));
+        // Its step is there in either case, and its file is read once that is.
+        let step = said(&rt, Message::ConversationStepsFailed).replace("{}", "1");
+        until(&mut rt, "the chat", |rt| reads(rt, &step));
         settled(&mut rt);
         assert_eq!(element(&rt, &card(":picture")).is_some(), !is_another, "{:?}", drawn(&rt));
         assert!(element(&rt, &card(":again")).is_none());

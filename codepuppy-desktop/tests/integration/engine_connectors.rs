@@ -50,6 +50,7 @@ use codepuppy_desktop::runtime::{
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
+use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::standing::Works;
 use codepuppy_permissions::egress_cua::EgressDestination;
@@ -609,7 +610,7 @@ fn launch_of(desk: &Desk) -> (ConnectorLaunch, StartContext) {
         grants: Vec::new(),
     };
     let connector = connector_definitions(&[entry()], &[]).remove(0);
-    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None };
+    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None, mirrors: None };
     let base = KeyBase::local(BuildChannel::Dev, DataRootKey::of_path(&desk.root));
     let context = StartContext {
         key: ResourceKey::new(
@@ -853,7 +854,7 @@ fn process(id: &str, name: &str, scope: RuntimeScope, key: Option<&str>) -> Conn
     };
     let connector = connector_definitions(&[entry], &[need]).remove(0);
     let credentials = key.map(|key| ("key".to_owned(), Redacted::new(key.to_owned()))).into_iter().collect();
-    ConnectorLaunch { package, connector, credentials, directory: None }
+    ConnectorLaunch { package, connector, credentials, directory: None, mirrors: None }
 }
 
 fn turn_of(launch: &ConnectorLaunch, is_on: bool) -> ConnectorTurn {
@@ -911,6 +912,18 @@ fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_o
     assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
     launcher.follow(&[turn_of(&global(Some("FAKE-2")), true)], &[global(Some("FAKE-2"))]);
     assert!(told("/work/site", "FAKE-2") && told("/other", "FAKE-2"));
+
+    // It downloads from where the application says.
+    let registry = || {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config("/other", "notes").unwrap();
+        config["environment"].get("npm_config_registry").cloned()
+    };
+    assert_eq!(registry(), None);
+    let in_china = ConnectorLaunch { mirrors: DownloadMirrors::of("zh"), ..global(Some("FAKE-2")) };
+    launcher.follow(&[turn_of(&in_china, true)], std::slice::from_ref(&in_china));
+    assert_eq!(registry(), Some(json!("https://registry.npmmirror.com")));
+    assert!(told("/other", "FAKE-2"));
 
     // Without the key it cannot do without, it does not go on with the one it had.
     launcher.follow(&[turn_of(&global(None), true)], &[global(None)]);

@@ -30,6 +30,7 @@
 //! * [`process`]: what a connector is started as on this computer.
 //! * [`container`]: a connector that is a container image, as Docker is asked for it.
 //! * [`local_app`]: what a connector that works in an application of this computer finds of it.
+//! * [`mirrors`]: where connectors download their packages from while the application speaks Chinese.
 //! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
 //! * [`project_plugin`]: a plugin of a project as the package the ledger has of it.
 //! * [`reach`]: which services a connector that is on opens the way to.
@@ -80,6 +81,7 @@ pub mod key;
 pub mod known;
 pub mod language_service;
 pub mod local_app;
+pub mod mirrors;
 pub mod own_connector;
 pub mod package_validator;
 pub mod preinstalled;

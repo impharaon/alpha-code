@@ -204,7 +204,7 @@ fn process_of(
     app: &AppPlaces,
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Option<LocalConnector> {
-    let ConnectorLaunch { package, connector, credentials, .. } = launch;
+    let ConnectorLaunch { package, connector, credentials, mirrors, .. } = launch;
     let data = package.data_folder();
     let of = ProcessPackage {
         is_bundled: package.provider == "bundled",
@@ -225,6 +225,7 @@ fn process_of(
         credentials,
         variable,
         app,
+        mirrors: *mirrors,
     };
     let LocalProcess { command, folder, environment, timeouts } =
         local_process(&launch.entry()?.entry, of, &around).ok()?;

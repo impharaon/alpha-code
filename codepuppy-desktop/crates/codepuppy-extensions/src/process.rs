@@ -13,6 +13,7 @@ use std::path::{Component, Path};
 use codepuppy_contracts::primitives::Redacted;
 use serde_json::{Map, Value};
 
+use crate::mirrors::DownloadMirrors;
 use crate::settings::credential_of;
 
 /// The package a connector belongs to, as it is installed.
@@ -54,6 +55,8 @@ pub struct Surroundings<'a> {
     /// The variables of this process.
     pub variable: &'a dyn Fn(&str) -> Option<String>,
     pub app: &'a AppPlaces,
+    /// Where it downloads from, if not where everybody does.
+    pub mirrors: Option<&'a DownloadMirrors>,
 }
 
 /// How long the parts of a connection may take. What is not said is left to whoever starts it.
@@ -141,6 +144,9 @@ pub fn local_process(
     // What the entry says itself counts over what every process of the package is told.
     let mut environment = fill.told()?;
     environment.extend(own);
+    if let Some(mirrors) = around.mirrors.filter(|_| DownloadMirrors::serve(entry, package.is_bundled)) {
+        mirrors.tell(&mut environment, around.variable);
+    }
     let timeouts = timeouts(entry, filled.first());
     Ok(LocalProcess { command: filled, folder, environment, timeouts })
 }
@@ -359,6 +365,7 @@ mod tests {
                 credentials: &credentials,
                 variable: &|name| variables.get(name).cloned(),
                 app: &app,
+                mirrors: None,
             };
             let told = match local_process(&case["entry"], package, &around) {
                 Err(refusal) => json!({ "refused": refusal.to_string() }),
@@ -406,6 +413,7 @@ mod tests {
             credentials: &credentials,
             variable: &|_| None,
             app: &AppPlaces::default(),
+            mirrors: None,
         };
         let start = |entry: Value| local_process(&entry, package, &around);
         for entry in [
@@ -419,5 +427,38 @@ mod tests {
         assert_eq!(leaves, Err(ProcessRefusal::NotHere("executable:up".to_owned())));
         let process = start(json!({ "command": [["one"], ["FAKE-key"]] })).unwrap();
         assert!(!format!("{process:?}").contains("FAKE-"), "{process:?}");
+    }
+
+    /// The variables of a connector that names a registry itself, and of one that does not.
+    #[test]
+    fn a_connector_is_told_where_it_downloads_from_unless_it_says_that_itself() {
+        let (options, credentials) = (BTreeMap::new(), BTreeMap::new());
+        let of = |is_bundled| ProcessPackage {
+            is_bundled,
+            root: "/packages/one",
+            data: "/data",
+            executables: None,
+            option_defs: None,
+            options: &options,
+            needs: &[],
+        };
+        let told = |entry: &Value, is_bundled, mirrors| {
+            let around = Surroundings {
+                project: "/work",
+                version: None,
+                credentials: &credentials,
+                variable: &|_| None,
+                app: &AppPlaces::default(),
+                mirrors,
+            };
+            local_process(entry, of(is_bundled), &around).unwrap().environment.remove("npm_config_registry")
+        };
+        let silent = json!({ "command": [["npx"], ["notes-mcp"]] });
+        let own =
+            json!({ "command": [["npx"], ["notes-mcp"]], "environment": { "npm_config_registry": ["https://own"] } });
+        let in_china = DownloadMirrors::of("zh");
+        assert_eq!(told(&silent, false, in_china).as_deref(), Some("https://registry.npmmirror.com"));
+        assert_eq!(told(&own, false, in_china).as_deref(), Some("https://own"));
+        assert_eq!([told(&silent, false, None), told(&silent, true, in_china)], [None, None]);
     }
 }

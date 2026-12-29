@@ -20,6 +20,7 @@ pub use codepuppy_extensions::foreign_import::ForeignFailure;
 use codepuppy_extensions::foreign_import::{
     ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
+use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
@@ -2202,6 +2203,9 @@ impl DesktopHost {
     /// Asks nothing of them.
     pub fn connect_customization(&self, services: CustomizationServices) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
+        // By the language of the start: a connector that runs is not told anew because another is picked.
+        let mirrors = DownloadMirrors::of(language(core.kernel.locale));
+        let services = CustomizationServices { mirrors, ..services };
         let runtime = services.launcher.clone().map(|launcher| {
             let (clock, ids) = (Arc::clone(&core.kernel.clock), Arc::clone(&core.kernel.ids));
             ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.kernel.diagnostics))
@@ -3130,7 +3134,7 @@ mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
-                preinstalled: None,
+                ..CustomizationServices::default()
             }
         }
 
@@ -5140,9 +5144,18 @@ mod tests {
         convert("/home/me/docs.json", LocalFile::Servers(servers)).unwrap()
     }
 
+    /// Where connectors download from in an application that speaks Chinese.
+    const IN_CHINA: [&str; 4] = [
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "https://registry.npmmirror.com",
+        "https://cdn.npmmirror.com",
+    ];
+
     /// `SPEC-tool-network-egress` AC-02: which services are reached without a question follows what is on, whoever
     /// changed that. A clear of all data leaves none, and a start has those the ledger says, whether it opens that
-    /// before or after it is connected.
+    /// before or after it is connected. What downloads its packages goes where the application told it to, by the
+    /// language that started in.
     #[test]
     fn what_is_reached_without_a_question_is_what_is_on_after_a_clear_and_after_a_start() {
         let desk = Desk::new("reached");
@@ -5160,7 +5173,19 @@ mod tests {
 
         let mut rt = desk.start();
         install_for(&rt, LedgerScope::Global, notes_plugin());
-        assert_eq!(serves(), docs);
+        let there = [&["https://docs.example/mcp"], &IN_CHINA[..]].concat();
+        let with_notes: Vec<String> = there.into_iter().map(str::to_owned).collect();
+        let are_told = |rt: &Runtime<WindowShell>| {
+            let launches = host(rt).core.borrow().extensions.lock().launches();
+            launches.iter().any(|launch| launch.mirrors.is_some())
+        };
+        assert_eq!((serves(), are_told(&rt)), (with_notes.clone(), true));
+        host(&rt).settings_action(rt.state.window(), SettingsAction::SetLanguage(Locale::EnUs)).unwrap();
+        settle(&mut rt);
+        assert_eq!(serves(), with_notes, "a connector that runs goes on as it is");
+        drop(rt);
+        let mut rt = desk.start();
+        assert_eq!((serves(), are_told(&rt)), (docs.clone(), false), "the next start is in English");
         host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
         assert_eq!((started, serves()), ([docs.clone(), docs], Vec::new()));
@@ -6030,7 +6055,7 @@ mod tests {
             catalog: CatalogSource::published(ORIGIN, verifier),
             authorizer: Some(Arc::<SignIn>::clone(&desk.user)),
             launcher: Some(Arc::<Launcher>::clone(&desk.launcher)),
-            preinstalled: None,
+            ..CustomizationServices::default()
         };
         rt.state.host().connect_customization(services).unwrap();
         settle(&mut rt);
@@ -7070,7 +7095,8 @@ mod tests {
         press(&mut rt, OWN_CONNECTOR_ADD);
         assert_eq!((error(&rt), notice(&rt).as_deref()), (None, Some("已添加『docs』")));
         assert_eq!(on(), [has("notes", "FAKE-typed"), has("docs", "FAKE-header")]);
-        assert_eq!(*desk.launcher.serves.lock().unwrap(), ["https://docs.example/mcp"]);
+        let reached = [&IN_CHINA[..], &["https://docs.example/mcp"]].concat();
+        assert_eq!(*desk.launcher.serves.lock().unwrap(), reached, "and that is where the first one downloads from");
 
         // Under the name of one that is off it takes its place, and stays off. Its key was for the other program.
         host(&rt)

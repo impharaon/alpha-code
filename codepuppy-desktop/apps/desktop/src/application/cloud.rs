@@ -1706,6 +1706,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::PlatformWriteHardening;
+    use crate::application::customization::tests::COMES_WITHIN;
     use crate::application::notices::tests::Center;
 
     const PNG: &[u8] = b"png-bytes-for-test";
@@ -5349,8 +5350,9 @@ pub(super) mod tests {
         }
     }
 
+    #[track_caller]
     fn settle_customization_window(rt: &mut codepuppy_ui::host::Runtime<crate::WindowShell>) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + COMES_WITHIN;
         for _ in 0..2 {
             loop {
                 rt.state.flush_background();
@@ -5807,11 +5809,14 @@ pub(super) mod tests {
         assert_eq!(remaining_sync, 0, "putting them aside removes the undelivered paid rows from the ledger");
     }
 
+    /// Lets the window go on until nothing is on its way, or something came `max_absorptions` times: what is tried
+    /// again without end shows by how often it comes, and not by how long it takes.
+    #[track_caller]
     fn settle_window_bounded(
         rt: &mut codepuppy_ui::host::Runtime<crate::WindowShell>,
         max_absorptions: usize,
     ) -> usize {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + COMES_WITHIN;
         let mut absorptions = 0;
         loop {
             rt.invalidate();
@@ -5832,8 +5837,9 @@ pub(super) mod tests {
                     break;
                 }
             }
-            assert!(std::time::Instant::now() < deadline, "bounded window settle timed out");
-            std::thread::yield_now();
+            let pending = rt.state.host().pending_background_jobs();
+            assert!(std::time::Instant::now() < deadline, "{pending} still on their way after {absorptions} came");
+            std::thread::sleep(Duration::from_millis(5));
         }
         absorptions
     }

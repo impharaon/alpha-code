@@ -707,6 +707,25 @@ messages! {
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    ActivityTitle = "activity.title" { zh: "后台活动", en: "Background activity" }
+    ActivityGoesOn = "activity.goes-on" { zh: "{} 项进行中", en: "{} in progress" }
+    ActivityEnded = "activity.ended" { zh: "最近完成", en: "Recently finished" }
+    ActivityCloud = "activity.cloud" { zh: "云端", en: "Cloud" }
+    ActivityFor = "activity.for" { zh: "已用", en: "Running for" }
+    ActivityOpen = "activity.open" { zh: "回到对话", en: "Back to the conversation" }
+    ActivityStop = "activity.stop" { zh: "取消 {}", en: "Cancel {}" }
+    ActivityNotFetched = "activity.not-fetched" { zh: "结果没能取回本机", en: "The results couldn’t be brought to this computer" }
+    ActivityFetchAgain = "activity.fetch-again" {
+        zh: "取回结果没成功，正在重试",
+        en: "The results didn’t arrive. Trying again"
+    }
+    ActivityNotDone = "activity.not-done" { zh: "任务没有完成", en: "The task wasn’t finished" }
+    ActivityNotBegun = "activity.not-begun" { zh: "任务没能开始", en: "The task couldn’t be started" }
+    ActivitySignIn = "activity.sign-in" { zh: "需要重新登录", en: "Sign in again" }
+    ActivityAllowance = "activity.allowance" { zh: "会员额度已用完", en: "The plan allowance is used up" }
+    ActivityWallet = "activity.wallet" { zh: "钱包余额不够", en: "The wallet balance is too low" }
+    ActivitySuspended = "activity.suspended" { zh: "账户已被停用", en: "The account is suspended" }
+    ActivityRetired = "activity.retired" { zh: "这项云端功能已停用", en: "This cloud feature is no longer available" }
     ProblemsTitle = "problems.title" { zh: "未恢复问题", en: "Unresolved problems" }
     ProblemsNone = "problems.none" { zh: "当前没有未恢复的问题", en: "There are no unresolved problems" }
     ProblemsAllWell = "problems.all-well" { zh: "正常", en: "All well" }
@@ -1605,6 +1624,22 @@ messages! {
         zh: "没能打开这个文件夹，请重新选择。",
         en: "This folder could not be opened. Choose another one."
     }
+    CloudReviewStart = "cloud.review.start" { zh: "发送 Git 代码改动", en: "Send Git changes" }
+    CloudReviewProject = "cloud.review.project" {
+        zh: "选择要审查的项目目录",
+        en: "Pick the project directory to review"
+    }
+    CloudReviewScope = "cloud.review.scope" { zh: "审查范围: {}", en: "Review scope: {}" }
+    CloudReviewUncommitted = "cloud.review.uncommitted" { zh: "未提交的改动", en: "uncommitted changes" }
+    CloudReviewLastCommit = "cloud.review.last-commit" { zh: "最近一次提交", en: "last commit" }
+    CloudReviewNothing = "cloud.review.nothing" {
+        zh: "没有找到可审查的代码改动：当前没有未提交的改动，也没有可用的最近一次提交改动。",
+        en: "No code changes were found to review: there are no uncommitted changes or available changes from the most recent commit."
+    }
+    CloudReviewUnread = "cloud.review.unread" {
+        zh: "无法读取所选项目的 Git 改动。请确认选择的是 Git 仓库并且可以读取。",
+        en: "Git changes could not be read from the selected project. Make sure it is a readable Git repository."
+    }
     CloudKindResearch = "cloud.kind.research" { zh: "调研", en: "Research" }
     CloudKindReview = "cloud.kind.review" { zh: "代码审查", en: "Code review" }
     CloudKindDocs = "cloud.kind.docs" { zh: "写文档", en: "Documentation" }
@@ -2395,6 +2430,87 @@ messages! {
     AutomationRunTimedOut = "automation.run.timed-out" { zh: "超时", en: "Timed out" }
     AutomationResultShow = "automation.result.show" { zh: "查看结果", en: "View result" }
     AutomationOpenChat = "automation.open-chat" { zh: "打开会话", en: "Open chat" }
+    AutomationRunLookAgain = "automation.run.look-again" { zh: "重新查看", en: "Check again" }
+    AutomationRunLooksAgain = "automation.run.looks-again" { zh: "正在重新查看", en: "Checking…" }
+    AutomationRunLooking = "automation.run.looking" {
+        zh: "正在重新查看原会话与已保存的文件，不会重新运行。",
+        en: "Checking the chat and the saved files of this run again. Nothing is run again."
+    }
+    AutomationRunLooked = "automation.run.looked" {
+        zh: "已重新查看原运行：{}，没有发起新的运行。",
+        en: "Checked this run again: {}. No new run was started."
+    }
+    AutomationRunLookedInVain = "automation.run.looked-in-vain" {
+        zh: "已重新查看原运行，仍没读到最终结果，不会判定为失败，也没有发起新的运行。",
+        en: "Checked this run again, and its result still can’t be read. It doesn’t count as failed, and no new run was started."
+    }
+    AutomationRunHalted = "automation.run.halted" {
+        zh: "停在「{}」，还没确认这次运行的结局，不会自动重新运行。",
+        en: "It got as far as “{}”. How it ended isn’t confirmed yet, and it isn’t run again by itself."
+    }
+    AutomationRunStops = "automation.run.stops" {
+        zh: "已发出停止请求，等待原运行确认结束，结果会更新在同一条记录。",
+        en: "Asked it to stop. Once the run confirms that it ended, the result shows in this same record."
+    }
+    AutomationRunGoesOn = "automation.run.goes-on" {
+        zh: "任务正在本机执行，结束后这里会显示本次的回复与文件。",
+        en: "The task is running on this Mac. When it ends, its reply and files show here."
+    }
+    AutomationRunWasStopped = "automation.run.was-stopped" {
+        zh: "这一轮已由你停止；已经产生的回复与文件仍列在下面。",
+        en: "You stopped this run. The reply and files it already made are still listed below."
+    }
+    AutomationRunBegunAgain = "automation.run.begun-again" {
+        zh: "已发起新的运行，这条记录保持不变。",
+        en: "A new run was started. This record stays as it is."
+    }
+    AutomationRunTook = "automation.run.took" { zh: "记录用时", en: "Recorded time" }
+    AutomationRunPlace = "automation.run.place" { zh: "执行位置", en: "Ran on" }
+    AutomationRunReply = "automation.run.reply" { zh: "本次回复", en: "Reply" }
+    AutomationRunNoReply = "automation.run.no-reply" { zh: "原回合里没有文字回复。", en: "The run gave no written reply." }
+    AutomationRunUnread = "automation.run.unread" {
+        zh: "暂时读不到原会话里的回复与文件。",
+        en: "The reply and files can’t be read from the chat right now."
+    }
+    AutomationRunUnreadSummary = "automation.run.unread-summary" {
+        zh: "暂时读不到原会话，下面是记录里保存的摘要：{}",
+        en: "The chat can’t be read right now. The summary saved in the record: {}"
+    }
+    AutomationRunGone = "automation.run.gone" {
+        zh: "原会话里已找不到这次运行的原输入（可能被编辑或删除），无法确认这次的回复与文件，也没有拿之后的内容代替。",
+        en: "What this run was asked is no longer in the chat (it may have been edited or deleted), so its reply and files can’t be confirmed. Nothing later is shown instead."
+    }
+    AutomationRunFiles = "automation.run.files" { zh: "已核实文件 {}", en: "Confirmed files {}" }
+    AutomationRunNoFiles = "automation.run.no-files" {
+        zh: "这次运行没有写成或修改文件。",
+        en: "This run wrote or changed no files."
+    }
+    AutomationRunHelpersUnread = "automation.run.helpers-unread" {
+        zh: "有 {} 个子任务的记录暂时读不到，下面只列出已核实的内容。",
+        en: "The records of {} subtasks can’t be read right now. Only what is confirmed is listed below."
+    }
+    AutomationRunDiagnosis = "automation.run.diagnosis" { zh: "执行记录与脱敏诊断", en: "Record and redacted diagnostics" }
+    AutomationRunDiagnosisCopy = "automation.run.diagnosis.copy" { zh: "复制脱敏诊断", en: "Copy redacted diagnostics" }
+    AutomationRunDiagnosisCopied = "automation.run.diagnosis.copied" {
+        zh: "已复制脱敏诊断",
+        en: "Redacted diagnostics copied"
+    }
+    AutomationRunKind = "automation.run.kind" { zh: "记录类别", en: "Kind of record" }
+    AutomationRunKindLocal = "automation.run.kind.local" { zh: "本机运行", en: "Run on this Mac" }
+    AutomationRunStage = "automation.run.stage" { zh: "所处环节", en: "Stage" }
+    AutomationRunOutcome = "automation.run.outcome" { zh: "结果归类", en: "Outcome" }
+    AutomationRunRecorded = "automation.run.recorded" { zh: "记录时刻", en: "Recorded at" }
+    AutomationRunReference = "automation.run.reference" { zh: "参考号", en: "Reference" }
+    AutomationRunTrace = "automation.run.trace" { zh: "关联线索", en: "Linked to" }
+    AutomationRunTraceChat = "automation.run.trace.chat" { zh: "已关联原会话", en: "The chat of the run" }
+    AutomationRunTraceNone = "automation.run.trace.none" { zh: "没有可打开的关联", en: "Nothing that can be opened" }
+    AutomationStagePrepares = "automation.stage.prepares" { zh: "准备会话", en: "Preparing the chat" }
+    AutomationStageSubmits = "automation.stage.submits" { zh: "提交任务", en: "Submitting the task" }
+    AutomationStageBegins = "automation.stage.begins" { zh: "开始执行", en: "Starting" }
+    AutomationStageWorks = "automation.stage.works" { zh: "等待执行完成", en: "Waiting for it to finish" }
+    AutomationStageCloud = "automation.stage.cloud" { zh: "等待后台作业", en: "Waiting for background jobs" }
+    AutomationStageStops = "automation.stage.stops" { zh: "停止收尾", en: "Stopping" }
+    AutomationStageOver = "automation.stage.over" { zh: "已结束", en: "Ended" }
     AutomationRunAgain = "automation.run-again" { zh: "重新运行", en: "Run again" }
     AutomationRunsNow = "automation.runs-now" { zh: "这条任务正在运行", en: "This automation is running" }
     AutomationName = "automation.name" { zh: "名称", en: "Name" }
@@ -3068,6 +3184,14 @@ messages! {
     StepCloudDecide = "step.cloud.decide" { zh: "云端判断", en: "Ask cloud to decide" }
     StepCloudAccount = "step.cloud.account" { zh: "查看云端账户", en: "Check cloud account" }
     StepCloudImage = "step.cloud.image" { zh: "云端生成图片", en: "Generate image in cloud" }
+    StepVideoPreparing = "step.video.preparing" { zh: "正在准备视频组件", en: "Preparing video components" }
+    StepVideoDecoding = "step.video.decoding" { zh: "正在读取音视频", en: "Decoding media" }
+    StepVideoTranscribing = "step.video.transcribing" { zh: "正在转写", en: "Transcribing" }
+    StepVideoDiarizing = "step.video.diarizing" { zh: "正在区分说话人", en: "Identifying speakers" }
+    StepVideoFrames = "step.video.frames" { zh: "正在取画面", en: "Extracting frames" }
+    StepVideoExporting = "step.video.exporting" { zh: "正在导出", en: "Exporting" }
+    StepVideoUploading = "step.video.uploading" { zh: "正在上传", en: "Uploading" }
+    StepVideoUnderstanding = "step.video.understanding" { zh: "正在理解视频", en: "Understanding video" }
     StepCloudVideo = "step.cloud.video" { zh: "云端理解视频", en: "Understand video in cloud" }
     StepCloudScheduleCreate = "step.cloud.schedule.create" { zh: "创建云端定时任务", en: "Create cloud schedule" }
     StepCloudScheduleList = "step.cloud.schedule.list" { zh: "查看云端定时任务", en: "List cloud schedules" }
@@ -3128,6 +3252,115 @@ messages! {
     }
     ConnectorViewGotIt = "connector.view.got-it" { zh: "知道了", en: "Got it" }
     ConnectorViewClose = "connector.view.close" { zh: "关闭视图", en: "Close this view" }
+
+    PictureTitle = "picture.title" { zh: "生成图片", en: "Image" }
+    PictureMaking = "picture.state.running" { zh: "正在生成", en: "Generating" }
+    PictureSaving = "picture.state.saving" { zh: "已生成，正在存到本机", en: "Saving to this Mac" }
+    PictureRefused = "picture.state.refused" { zh: "没有开始", en: "Not started" }
+    PictureNotSaved = "picture.state.undelivered" { zh: "没存到本机", en: "Not saved" }
+    PictureCancelled = "picture.state.cancelled" { zh: "已取消", en: "Cancelled" }
+    PicturePlaceSaving = "picture.tray.saving" { zh: "正在存到本机", en: "Saving to this Mac" }
+    PicturePlaceInCloud = "picture.tray.undelivered" { zh: "图片还在云端", en: "The image is still in the cloud" }
+    PictureHint = "picture.hint" { zh: "好了会显示在这里", en: "It will show up here when ready." }
+    PictureView = "picture.view" { zh: "查看大图", en: "View larger" }
+    PictureViewOf = "picture.view-of" { zh: "查看大图：{}", en: "View larger: {}" }
+    PictureSaveTo = "picture.save-to" { zh: "保存到…", en: "Save to…" }
+    PictureOpen = "picture.open-preview" { zh: "用「预览」打开", en: "Open in Preview" }
+    PictureDetails = "picture.details" { zh: "详情", en: "Details" }
+    PictureHideDetails = "picture.hide-details" { zh: "收起详情", en: "Hide details" }
+    PictureTopUp = "picture.billing" { zh: "去充值", en: "Top up" }
+    PictureFetchAgain = "picture.retry" { zh: "重新下载", en: "Download again" }
+    PicturePromptMore = "picture.prompt-more" { zh: "展开全文", en: "Show full prompt" }
+    PicturePromptLess = "picture.prompt-less" { zh: "收起", en: "Show less" }
+    PictureFactFile = "picture.fact.file" { zh: "文件", en: "File" }
+    PictureFactCheck = "picture.fact.check" { zh: "校验", en: "Check" }
+    PictureFactCheckOk = "picture.fact.check-ok" { zh: "与云端一致", en: "Matches the cloud" }
+    PictureFactSource = "picture.fact.source" { zh: "来源", en: "Source" }
+    PictureFactSourceValue = "picture.fact.source-value" { zh: "Code Puppy 云 · 图片生成", en: "Code Puppy Cloud · Image" }
+    PictureRefusedAllowance = "picture.refused.allowance.title" {
+        zh: "本期的云端额度已经用完",
+        en: "This period’s cloud allowance is used up"
+    }
+    PictureRefusedAllowanceHelp = "picture.refused.allowance.body" { zh: "充值后让助手再画一次。", en: "Top up, then ask again." }
+    PictureRefusedWallet = "picture.refused.wallet.title" {
+        zh: "钱包余额不够画这张图",
+        en: "Not enough wallet balance for this image"
+    }
+    PictureRefusedWalletHelp = "picture.refused.wallet.body" { zh: "充值后让助手再画一次。", en: "Top up, then ask again." }
+    PictureRefusedSuspended = "picture.refused.suspended.title" {
+        zh: "账户暂时不能使用云端功能",
+        en: "This account can’t use cloud features right now"
+    }
+    PictureRefusedSuspendedHelp = "picture.refused.suspended.body" {
+        zh: "到账户页查看原因。",
+        en: "The account page shows why."
+    }
+    PictureRefusedRate = "picture.refused.rate.title" { zh: "提交得太频繁了", en: "Too many requests" }
+    PictureRefusedRateHelp = "picture.refused.rate.body" { zh: "稍等一分钟，再让助手试一次。", en: "Wait a minute, then ask again." }
+    PictureRefusedTooLong = "picture.refused.too-long.title" {
+        zh: "描述超过了 4000 字",
+        en: "The prompt is over 4000 characters"
+    }
+    PictureRefusedTooLongHelp = "picture.refused.too-long.body" {
+        zh: "让助手把描述写短一些再试。",
+        en: "Ask for a shorter prompt and try again."
+    }
+    PictureRefusedNetwork = "picture.refused.network.title" {
+        zh: "没有连上 Code Puppy 云",
+        en: "Couldn’t reach Code Puppy Cloud"
+    }
+    PictureRefusedNetworkHelp = "picture.refused.network.body" {
+        zh: "检查网络后，让助手再试一次。",
+        en: "Check the network, then ask again."
+    }
+    PictureRefusedOther = "picture.refused.other.title" { zh: "云端没有接受这次请求", en: "The cloud didn’t accept this request" }
+    PictureRefusedOtherHelp = "picture.refused.other.body" { zh: "让助手再试一次。", en: "Ask again." }
+    PictureCancelledTitle = "picture.cancelled.title" { zh: "这次生成已经取消", en: "This generation was cancelled" }
+    PictureKeptNetwork = "picture.undelivered.network.title" {
+        zh: "下载时网络中断了",
+        en: "The network dropped during download"
+    }
+    PictureKeptNetworkHelp = "picture.undelivered.network.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+    PictureKeptIncomplete = "picture.undelivered.incomplete.title" {
+        zh: "下载到的文件不完整",
+        en: "The downloaded file was incomplete"
+    }
+    PictureKeptIncompleteHelp = "picture.undelivered.incomplete.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
+    PictureKeptSignedOut = "picture.undelivered.auth.title" {
+        zh: "登录已过期，下载被拒绝",
+        en: "Sign-in expired; the download was refused"
+    }
+    PictureKeptSignedOutHelp = "picture.undelivered.auth.body" {
+        zh: "重新登录后再点重新下载。",
+        en: "Sign in again, then download again."
+    }
+    PictureKeptGone = "picture.undelivered.gone.title" { zh: "云端的这张图已经不在了", en: "This image is no longer in the cloud" }
+    PictureKeptGoneHelp = "picture.undelivered.gone.body" {
+        zh: "需要的话，让助手重新生成一张。",
+        en: "Ask for a new one if you need it."
+    }
+    PictureKeptFull = "picture.undelivered.full.title" {
+        zh: "这个项目存放云端结果的空间满了",
+        en: "This project’s space for cloud results is full"
+    }
+    PictureKeptFullHelp = "picture.undelivered.full.body" {
+        zh: "腾出空间后点「重新下载」。",
+        en: "Free up space, then click Download again."
+    }
+    PictureKeptOther = "picture.undelivered.other.title" {
+        zh: "图片没能存到这台电脑",
+        en: "The image couldn’t be saved to this Mac"
+    }
+    PictureKeptOtherHelp = "picture.undelivered.other.body" {
+        zh: "点「重新下载」再取一次。",
+        en: "Click Download again to fetch it once more."
+    }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }

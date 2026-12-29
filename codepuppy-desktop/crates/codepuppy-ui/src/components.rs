@@ -128,10 +128,10 @@ pub use chat::{
     AnswerFoot, AttachedPicture, AttachmentChip, AttachmentState, CallLook, ChatNotice, ChatPage, ChoiceEntry,
     ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice,
     ComposerPanel, ComposerSurface, ComposerTray, DockLine, ExtensionCard, ModeDot, NoticeLook, OfferGroup, OfferIcon,
-    OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PicturePlace, PictureRoute, ProducedFile,
-    QuestionBubble, QuestionCall, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState,
-    StepDetail, StepIcon, StepsNow, TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
-    offer_row_key, queued_menu_key,
+    OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PictureCard, PicturePlace, PictureRoute,
+    PictureSign, PictureTray, ProducedFile, QuestionBubble, QuestionCall, QuestionCard, QuestionPart, QueuedInput,
+    QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow, TaskList, TierLook, TurnEnd, TurnNotice,
+    TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
 pub use comment::{CommentCard, LineComment};
@@ -379,7 +379,7 @@ components! {
     Banner, BarChart, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, ChatStatus, Checkbox,
     ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CommentCard, CompactionNote, ComposerChip, ComposerFold,
     ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog,
-    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, ExtensionCard, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, Guide, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PanelNotice, PictureDialog, Popover, Pressable, PreviewCard,
+    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, ExtensionCard, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, Guide, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PanelNotice, PictureCard, PictureDialog, Popover, Pressable, PreviewCard,
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
     QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,

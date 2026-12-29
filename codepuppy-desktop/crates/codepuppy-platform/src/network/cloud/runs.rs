@@ -531,7 +531,7 @@ impl RunFolderPort for RunFolder {
     }
 
     fn keep_status(&mut self, said: &Value, may_publish: PublishCheck<'_>) -> FolderStep {
-        self.write_status("status.json", said, may_publish)
+        self.write_status(codepuppy_cloud::STATUS_FILE, said, may_publish)
     }
 
     fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {

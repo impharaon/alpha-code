@@ -11,6 +11,7 @@ use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
 use codepuppy_workspace::{InterfaceLanguage, SidebarLayoutV1, ZoomStep};
 
 use super::*;
+use crate::bindings::activity::Activity;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
 use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
 use crate::bindings::status::done;
@@ -36,6 +37,8 @@ pub(super) struct ShellScope {
     zone_asked: Option<MonotonicInstant>,
     /// The minute the ages of the chats were last drawn in.
     minute: i64,
+    /// What the title bar says goes on in the background.
+    goes_on: Vec<Activity>,
 }
 
 /// Where a chat is, or a new one.
@@ -125,6 +128,18 @@ pub(super) enum ShellEffect {
 }
 
 impl ShellScope {
+    /// What goes on in the background, as the title bar says it.
+    pub(super) fn goes_on(&self) -> &[Activity] {
+        &self.goes_on
+    }
+
+    /// `now` goes on. Returns whether that is news.
+    pub(super) fn says_goes_on(&mut self, now: Vec<Activity>) -> bool {
+        let is_news = self.goes_on != now;
+        self.goes_on = now;
+        is_news
+    }
+
     pub(super) fn start(app_state: AppStateFileStore) -> Self {
         Self {
             app_state,
@@ -136,6 +151,7 @@ impl ShellScope {
             zone: LocalZone::default(),
             zone_asked: None,
             minute: 0,
+            goes_on: Vec::new(),
         }
     }
 

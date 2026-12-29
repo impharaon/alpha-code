@@ -350,6 +350,7 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     show_automation(rt, "巡检项目");
     assert_eq!(text_of(rt, "automation/run-0-status"), Some(said(rt, Message::AutomationRunSucceeded)));
     press(rt, "automation/result#0");
+    press(rt, "automation/run-report");
     until(rt, "the report", |rt| rail::reads(rt).is_some());
     assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
     assert_eq!(rail::reads(rt).as_deref(), Some("一切正常"));

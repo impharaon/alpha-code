@@ -122,6 +122,12 @@ fn known(card: &ToolCardView) -> Option<(StepIcon, Message)> {
 
 /// The sign of `card` and the words before what it is about: what a tool of ours does, whose any other is.
 fn lead(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
+    let (icon, words) = names(card);
+    (icon, card.progress.as_ref().map(|progress| progress.does.into()).or(words))
+}
+
+/// [`lead`] of a call that does not tell how far it is.
+fn names(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
     if let Some((icon, does)) = known(card) {
         return (icon, Some(does.into()));
     }
@@ -140,6 +146,9 @@ fn lead(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
 /// What the call is about, short enough for its line, and whether that is code. A command is told by what the
 /// model says of it: the command itself stands behind the line.
 fn object(card: &ToolCardView) -> (&str, bool) {
+    if let Some(progress) = &card.progress {
+        return (&progress.amount, false);
+    }
     let Some((_, does)) = known(card) else { return (&card.name, false) };
     if let (Message::StepCommand, Some(purpose)) = (does, &card.purpose) {
         return (purpose, false);
@@ -538,7 +547,12 @@ fn doing(steps: &[Step<'_>], catalog: &I18nCatalog) -> StepsNow {
     let (words, about) = match (running.last(), steps.last()) {
         (Some(last), _) => {
             let count = running.iter().filter(|card| is_alike(card, last)).count();
-            (uses(last, count, catalog), None)
+            match &last.progress {
+                Some(progress) if count == 1 => {
+                    (progress.does.into(), Some(progress.amount.clone()).filter(|amount| !amount.is_empty()))
+                }
+                _ => (uses(last, count, catalog), None),
+            }
         }
         (None, Some(Step::Thought { texts, is_over: false, .. })) => {
             (Message::StepNowThinking.into(), texts.last().and_then(|thought| heading(thought, false)))

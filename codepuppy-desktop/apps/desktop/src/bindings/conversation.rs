@@ -35,11 +35,12 @@ use codepuppy_session::timeline::{
     ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
 };
 use codepuppy_session::tool_display::{
-    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
+    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, VideoPhase, VideoProgress, VideoUnit,
+    sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Called, CalledOf, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay,
-    OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Called, CalledOf, DraftKey, Elicitation, ElicitationState, Helper, MadePicture, MovingChat,
+    OnItsWay, OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{CallLook, ChatStatus, OfferIcon, OfferLook, Picture, QuestionCall};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
@@ -50,11 +51,11 @@ use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ConnectorCallView,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
-    InstallView, LateEngine, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView,
-    OffersView, ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView, SubagentModelView,
-    SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView,
-    TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps,
-    WaitsFor,
+    InstallView, LateEngine, MadePictureView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView,
+    OfferLineView, OffersView, ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView,
+    StepProgress, SubagentModelView, SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor,
+    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView,
+    TurnFileView, TurnView, ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -310,6 +311,8 @@ pub struct Calls<'a> {
     pub child_waits: &'a dyn Fn(&SessionId) -> bool,
     /// The card of a call that looks for an extension or installs one.
     pub installs: &'a dyn Fn(&InstallCall) -> InstallView,
+    /// How it is with a picture the cloud was asked for.
+    pub picture: &'a dyn Fn(&MadePicture) -> feature_conversation::PictureStanding,
 }
 
 /// Display name of `model` from `models`, falling back to its raw id.
@@ -358,6 +361,32 @@ const fn time(span: Span) -> TimeView {
     TimeView { began: span.began, took: span.millis() }
 }
 
+/// How far a call is with a video.
+fn video_progress(video: &VideoProgress) -> StepProgress {
+    let does = match video.phase {
+        VideoPhase::Preparing => Message::StepVideoPreparing,
+        VideoPhase::Decoding => Message::StepVideoDecoding,
+        VideoPhase::Transcribing => Message::StepVideoTranscribing,
+        VideoPhase::Diarizing => Message::StepVideoDiarizing,
+        VideoPhase::Frames => Message::StepVideoFrames,
+        VideoPhase::Exporting => Message::StepVideoExporting,
+        VideoPhase::Uploading => Message::StepVideoUploading,
+        VideoPhase::Understanding => Message::StepVideoUnderstanding,
+    };
+    let count = |count: u64| match video.unit {
+        VideoUnit::Bytes => super::dialog::size_text(count),
+        VideoUnit::Millis => super::automation::clock_text(i64::try_from(count).unwrap_or(i64::MAX)),
+        VideoUnit::Items => count.to_string(),
+    };
+    let amount = match (video.unit, video.total) {
+        // One thing that is not done yet is nothing to count.
+        (VideoUnit::Items, Some(1)) => String::new(),
+        (_, Some(total)) => format!("{} / {}", count(video.done), count(total)),
+        (_, None) => count(video.done),
+    };
+    StepProgress { does, amount }
+}
+
 fn tool_card(
     id: &PartId,
     tool: &ToolDisplaySnapshotV1,
@@ -394,6 +423,7 @@ fn tool_card(
         work_model,
         chat: subagent.and_then(|facts| facts.child_session.clone()).map(Box::new),
         install: tool.facts.install.as_deref().map(|call| Box::new((calls.installs)(call))),
+        progress: tool.facts.video.as_deref().map(|video| Box::new(video_progress(video))),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,
@@ -405,6 +435,10 @@ fn tool_card(
             status => status,
         },
         time: time(tool.facts.time),
+        // The cloud is not asked for one before the user allowed it.
+        picture: tool.facts.picture.as_ref().filter(|_| !calls.asked.contains(id)).map(|picture| {
+            Box::new(MadePictureView { prompt: picture.prompt.clone(), standing: (calls.picture)(picture) })
+        }),
         expanded: folds(tool).then(|| calls.opened.contains(id)),
         connector_calls: Vec::new(),
         tasks: Vec::new(),
@@ -1514,6 +1548,7 @@ mod tests {
                 models: &models,
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
+                picture: &|_| feature_conversation::PictureStanding::Made,
             };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
@@ -1663,6 +1698,7 @@ mod tests {
                 models: &models,
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
+                picture: &|_| feature_conversation::PictureStanding::Made,
             };
             let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };

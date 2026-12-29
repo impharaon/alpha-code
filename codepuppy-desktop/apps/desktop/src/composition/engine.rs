@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::AccountService;
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe};
+use codepuppy_cloud::RunReturn;
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
     PreviewResourceRef, ProjectId, ServerOwner, SessionId, StagedPromptRef,
@@ -44,7 +45,7 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError, Lineage,
-    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, SessionLine, ToolRulesError, ToolRulesOf, TurnLeft, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
@@ -146,6 +147,11 @@ pub trait EngineLivePort: Send + Sync {
     fn tool_writes(&self, session: &SessionId) -> Result<ChatWrites, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.tool_writes(session)
     }
+    /// What the turn left that the prompt `opened` of `session` began; `None` when that prompt is gone. Waits for the
+    /// engine, so never on the UI thread.
+    fn turn_left(&self, session: &SessionId, opened: &MessageId) -> Result<Option<TurnLeft>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.turn_left(session, opened)
+    }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.fetch_pending_elicitations(directory)
@@ -246,6 +252,8 @@ pub trait EngineLivePort: Send + Sync {
     fn plugins_hear(&self, news: &NewsOfChat) {
         self.connection().map(|connection| connection.plugins_hear(news));
     }
+    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open.
+    fn tasks_came_back(&self, _back: &[RunReturn]) {}
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -2219,11 +2227,23 @@ impl LazyEngine {
         }
     }
 
+    /// Tells the engine of `generation` which cloud tasks are back. See [`EngineLivePort::tasks_came_back`].
+    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn]) {
+        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back));
+    }
+
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not
     /// among the conversations this host follows. Never on the UI thread.
     pub fn run_history(&self, session: &SessionId) -> Option<HistorySnapshot> {
         let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
         self.with_engine_at_work(demand, |engine| engine.live.history(session)).ok()?.ok()
+    }
+
+    /// What an automation run left, which was the turn of the prompt `opened` in `session`: the outer `None` while
+    /// nobody answers, the inner one when that prompt is gone. Never on the UI thread.
+    pub fn run_left(&self, session: &SessionId, opened: &MessageId) -> Option<Option<TurnLeft>> {
+        let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        self.with_engine_at_work(demand, |engine| engine.live.turn_left(session, opened)).ok()?.ok()
     }
 
     /// Reads again what the engine of `generation` registered. Never on the UI thread.

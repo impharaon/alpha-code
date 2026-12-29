@@ -94,6 +94,7 @@ test("cloud_video_understand prepares through the verified bundled understand, w
   })
   expect(prepares).toHaveLength(2)
   expect(progress).toEqual([
+    { "codepuppy.video.progress": { phase: "uploading", completed: 0, total: 1019, unit: "bytes" } },
     { "codepuppy.video.progress": { phase: "understanding", completed: 1, total: 1, unit: "items" } },
   ])
   expect("content" in actual).toBe(false)

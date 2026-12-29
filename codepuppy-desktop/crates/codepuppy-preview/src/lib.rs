@@ -35,6 +35,7 @@ mod placement;
 mod read;
 mod service;
 mod sheet;
+mod shelf;
 mod shown;
 mod slides;
 
@@ -71,6 +72,7 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+pub use shelf::{MAX_SHELF_BYTES, OnShelf, PictureShelf, ShelfPicture};
 pub use shown::{FileLook, LargePicture, ShownFile, ShownFiles};
 pub use slides::{DrawnSlides, SlidesJob, SlidesPort};
 

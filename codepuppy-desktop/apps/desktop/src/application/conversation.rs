@@ -41,6 +41,7 @@ mod files;
 mod inspect;
 mod looks;
 mod page;
+mod pictures;
 mod plugins;
 mod sending;
 mod unsent;
@@ -64,6 +65,8 @@ pub(super) struct ConversationScope {
     /// What the files on the pages look like, and where their readers stand.
     files: ShownFiles,
     readers: FileReaders,
+    /// The pictures that windows show in chats.
+    pictures: codepuppy_preview::PictureShelf,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
     /// Why the last send of a chat with no open window went nowhere; shown once any window opens that chat.
@@ -185,6 +188,8 @@ pub(super) enum ConversationEffect {
     UnsentRead,
     /// A search for files is over, and more may have been typed since.
     LookForFiles(WindowId),
+    /// A picture that was not here may be by now.
+    LookForPictures,
     /// A message of a chat is edited: the files that went along with it are attached again.
     AttachedAgain(SessionId),
     /// More happened in a chat while the engine said how full it is.
@@ -585,6 +590,7 @@ impl HostCore {
                 self.windows.redraw(window);
                 self.look_for_files(window);
             }
+            ConversationEffect::LookForPictures => self.own::<ConversationScope>().look_for_pictures_again(),
             ConversationEffect::AttachedAgain(session) => self.read_clips_again(&session),
             ConversationEffect::UsageDue(session) => self.usage_due(&session),
             ConversationEffect::PumpOutgoing => {
@@ -1267,6 +1273,12 @@ impl HostCore {
             let child_waits = |child: &SessionId| {
                 snapshot.is_in_chat(child, session) && approvals.waits_for(child, snapshot).is_some()
             };
+            // Read once a page, and only for one with a picture.
+            let runs = std::cell::OnceCell::new();
+            let folder = state.chat.as_ref().map(|chat| &chat.directory);
+            let picture = |made: &codepuppy_session::MadePicture| {
+                self.conversation.picture_standing(made, folder, runs.get_or_init(|| self.runs_of_mine()))
+            };
             let project = self.chat_project(window).map(|(project, ..)| project);
             let (view, ledger) = (self.extensions.view(), self.extensions.reading());
             let known = chat_installs::Known { view, ledger, project: project.as_ref() };
@@ -1276,6 +1288,7 @@ impl HostCore {
                 models,
                 child_waits: &child_waits,
                 installs: &|call| chat_installs::card(call, &known, &catalog),
+                picture: &picture,
             };
             conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
@@ -1605,6 +1618,7 @@ impl DesktopHost {
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
             ConversationAction::CancelTask(id) => return self.core.borrow_mut().end_connector_task(window, &id),
+            ConversationAction::Picture { part, press } => return self.picture_action(window, &part, press),
             ConversationAction::OpenBlock { info, source } => {
                 let mut core = self.core.borrow_mut();
                 return core.open_answer_block(window, info, &source);

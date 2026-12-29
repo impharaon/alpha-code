@@ -6,7 +6,7 @@ use codepuppy_cloud::{Delivery, RunActivity};
 use codepuppy_contracts::entities::RequestId;
 use codepuppy_preview::is_document;
 use codepuppy_ui::I18nCatalog;
-use codepuppy_workspace::{ChatFound, ChatOutput, ChatReads, ProjectReads, SavedRun, TurnFile};
+use codepuppy_workspace::{ChatFound, ChatOutput, ChatReads, ProjectReads, SavedRun, ToolWrite, TurnFile};
 use feature_workspace::{ProducedState, TasksView};
 
 use super::chat_reads::ChatReader;
@@ -133,6 +133,14 @@ impl HostCore {
             self.retry_task(window, None, &task.request_id);
         }
         Ok(())
+    }
+
+    /// What names the files an automation run wrote or changed in the folder it worked in, off the UI thread.
+    pub(in crate::application) fn files_of_a_run(
+        &self,
+    ) -> impl FnOnce(&CanonicalDirectory, Vec<ToolWrite>) -> Vec<String> + Send + 'static {
+        let disk = self.workspace.disk.clone();
+        move |folder, writes| disk.written(folder, writes).into_iter().map(|file| file.path).collect()
     }
 
     /// The engine that was started to say what `session` wrote runs, or does not.

@@ -32,6 +32,11 @@ impl RuntimesScope {
         self.runtimes.iter().for_each(|runtimes| runtimes.stop_all());
     }
 
+    /// How each of them is, as far as somebody looked.
+    pub(super) fn statuses(&self) -> Vec<RuntimeStatus> {
+        self.runtimes.as_ref().map(|runtimes| runtimes.statuses()).unwrap_or_default()
+    }
+
     /// Handle to the runtime manager so data clear can stop and wait for in-flight downloads off the frame.
     pub(super) fn handle(&self) -> Option<Arc<Runtimes>> {
         self.runtimes.clone()
@@ -124,7 +129,7 @@ impl DesktopHost {
     /// Where each of the large parts is that the application fetches: nothing until [`Self::look_at_runtimes`] came
     /// back once, or where nothing fetches them.
     pub fn runtimes(&self) -> Vec<RuntimeStatus> {
-        self.core.borrow().runtimes.runtimes.as_ref().map(|runtimes| runtimes.statuses()).unwrap_or_default()
+        self.core.borrow().runtimes.statuses()
     }
 
     /// Has a lane look what of them is on this computer. The page that shows them asks when it opens.

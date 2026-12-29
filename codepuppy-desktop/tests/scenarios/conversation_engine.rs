@@ -2558,6 +2558,7 @@ fn a_run_whose_receipt_was_lost_is_looked_up_and_runs_once_also_across_a_restart
     show_automation(&mut run.rt, "brief");
     assert_eq!(text_of(&run.rt, "automation/run-0-result").as_deref(), Some("a long day"));
     press(&mut run.rt, "automation/result#0");
+    press(&mut run.rt, "automation/run-report");
     run.wait("the result", |rt| rail::reads(rt).as_deref() == Some("a long day"));
     assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (2, 2));
 
@@ -3213,6 +3214,74 @@ fn what_was_removed_while_no_engine_ran_is_carried_out_by_none() {
         let told: Vec<usize> = told(&machine).into_iter().map(of_it).collect();
         assert_eq!((told, still_there.unwrap_or_default()), (vec![0; 3], Vec::<String>::new()), "{what_follows}");
         assert_eq!(waiting(&run.rt), Vec::<String>::new(), "{what_follows}");
+        run.quits();
+    }
+}
+
+/// The assistant hands a task to the cloud and ends its turn. Once the task is done and its files are here, the chat
+/// goes on with them by itself, once; also where the application was closed meanwhile and the chat is opened again. A
+/// task that failed comes back as well: the assistant has to say so.
+#[test]
+fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
+    const DISPATCH: &str = "POST /v1/cloud/jobs";
+    let of_task = |turn: &Vec<String>| turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count();
+    for (is_closed, is_done) in [(false, true), (true, true), (false, false)] {
+        let machine = machine(&format!("chat-cloud-{is_closed}-{is_done}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        choose_tier(&mut run.rt, PermissionTier::Ask);
+        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
+        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
+        machine.gateway.says_next("it is on its way");
+        run.send("look it up in the cloud", SEND);
+        run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+        assert_eq!(machine.world.platform.count(DISPATCH), 0);
+        press(&mut run.rt, &card("allow-once"));
+        run.ends_with("it is on its way");
+        let session = run.session();
+        assert_eq!(machine.world.platform.count(DISPATCH), 1);
+        let still_runs = if is_closed {
+            run.quits();
+            None
+        } else {
+            Some(run)
+        };
+
+        let job = "job_acct_a_1";
+        let files = if is_done { vec![("art_report", "report.md", &b"three things"[..])] } else { Vec::new() };
+        {
+            let mut platform = machine.world.platform.state();
+            platform.schedules.files.insert(String::from(job), files);
+            let ended = if is_done { json!({ "finalAnswer": "Three things." }) } else { json!("failed") };
+            platform.jobs.insert(String::from(job), ended);
+        }
+        machine.gateway.says_next("three things came back");
+        let mut run = still_runs.unwrap_or_else(|| Run::starts_again(&machine, &session));
+        let clock = Arc::clone(&machine.world.clock);
+        run.wait("the chat goes on", |rt| {
+            clock.advance_millis(50);
+            shows(rt, "three things came back")
+        });
+        run.ends_with("three things came back");
+        let turns = told(&machine);
+        let last = turns.last().unwrap();
+        assert_eq!((turns.len(), of_task(last)), (3, 1), "{turns:?}");
+        let folder = format!("{}/.codepuppy/runs/{job}", machine.world.directory().as_str());
+        let here = |file: &str| last.iter().any(|text| text.contains(&format!("{folder}/{file}")));
+        assert!(here("status.json") && Path::new(&folder).join("status.json").exists(), "{last:?}");
+        let report = std::fs::read_to_string(Path::new(&folder).join("artifacts/report.md"));
+        assert_eq!((here("artifacts/report.md"), report.ok().as_deref()), (is_done, is_done.then_some("three things")));
+
+        // Nobody is told of it again, neither by this engine nor by the next one.
+        run.asks("thanks", "gladly");
+        run.quits();
+        let mut run = Run::starts_again(&machine, &session);
+        run.asks("still there?", "yes");
+        run.waits(20);
+        let turns = told(&machine);
+        assert_eq!((turns.len(), of_task(turns.last().unwrap())), (5, 1), "{turns:?}");
+        assert_eq!(machine.world.platform.count(DISPATCH), 1);
+        assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none(), "{:?}", drawn(&run.rt));
         run.quits();
     }
 }

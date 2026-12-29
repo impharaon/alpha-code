@@ -16,7 +16,9 @@ use crate::timeline::{
     PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TextPart, TimelineEvent, TokenCount,
     TurnFacts, TurnPhase,
 };
-use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
+use crate::tool_display::{
+    CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet, VideoPhase, VideoProgress, VideoUnit,
+};
 use crate::tool_result;
 
 const fn at(millis: i64) -> UtcTimestamp {
@@ -257,6 +259,13 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             view: None,
         }])),
         readings: None,
+        picture: None,
+        video: Some(Box::new(VideoProgress {
+            phase: VideoPhase::Uploading,
+            done: 1,
+            total: Some(2),
+            unit: VideoUnit::Bytes,
+        })),
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -286,7 +295,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}").into()));
     assert_eq!(facts.error, Some(Box::new(format!("no such file\nsk-{REDACTED}").as_str().into())));
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
-    assert_eq!(facts.subagent, said.subagent);
+    assert_eq!((facts.subagent, facts.video), (said.subagent.clone(), said.video.clone()));
     assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
     let (about, facts) = shown(ToolOrigin::Mcp);
     // Which calls they were is said of a stranger too: what goes on after one is told by that.

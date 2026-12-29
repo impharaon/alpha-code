@@ -146,7 +146,7 @@ export const SURFACES: Record<string, Binding> = {
         'until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());',
       ],
     },
-    seen: ["app/automation/", "task_key"],
+    seen: ["app/automation/", "task_key", "automation/result#"],
     says: { gap: "设置页里的开关" },
   },
   "inline.composer": {
@@ -373,15 +373,22 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.cloud": {
     action: "CloudToolCall",
-    unserved: 13,
+    unserved: 9,
     proof: {
       says: [
         "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
         'assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);',
       ],
     },
-    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE", "cloud-task/"],
-    absent: ["quick_look", "cloud_git_diff"],
+    seen: [
+      "DispatchOutcome",
+      "cloud_dispatch",
+      "GENERATE",
+      "cloud-task/",
+      "CloudCallTool::CloudDispatch",
+      "dispatched(&world)",
+    ],
+    absent: ["quick_look"],
     says: { gap: "云端任务" },
     published:
       /^(codepuppy-moderation-check|cloud-(?!account-status$|open-billing-page$).+|run-artifacts?-.+|activity-.+)$/,

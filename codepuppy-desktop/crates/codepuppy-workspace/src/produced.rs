@@ -22,6 +22,15 @@ pub struct ToolWrite {
     pub kind: WriteKind,
 }
 
+impl ToolWrite {
+    fn told_whole(mut self) -> ToolWrite {
+        if self.kind == WriteKind::Changed {
+            self.kind = WriteKind::Whole;
+        }
+        self
+    }
+}
+
 /// What a chat wrote.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatWrites {
@@ -84,13 +93,27 @@ impl FolderDisk {
         wrote: ChatWrites,
         is_document: impl Fn(&str) -> bool,
     ) -> ChatOutput {
+        ChatOutput { files: self.left(root, wrote.writes, is_document), sessions: wrote.sessions }
+    }
+
+    fn left(
+        &self,
+        root: &CanonicalDirectory,
+        writes: Vec<ToolWrite>,
+        is_document: impl Fn(&str) -> bool,
+    ) -> Vec<FinishedFile> {
         let look = |file: ProducedFile| {
             let holds =
                 |passed| self.files.read(root, &file.path).is_ok_and(|now| Sha256Digest::hash_bytes(&now) == passed);
             FinishedFile { is_checked: file.passed.is_some_and(holds), path: file.path }
         };
-        let files = produced_files(root, wrote.writes, is_document).into_iter().map(look).collect();
-        ChatOutput { files, sessions: wrote.sessions }
+        produced_files(root, writes, is_document).into_iter().map(look).collect()
+    }
+
+    /// Every file `writes` made or changed in `root`, sources and settings as well, the latest first: of one run it is
+    /// told what it did to the folder.
+    pub fn written(&self, root: &CanonicalDirectory, writes: Vec<ToolWrite>) -> Vec<FinishedFile> {
+        self.left(root, writes.into_iter().map(ToolWrite::told_whole).collect(), |_| true)
     }
 }
 
@@ -176,6 +199,11 @@ mod tests {
             write("./notes.md", 5, WriteKind::Whole),
         ]);
         assert_eq!(files, [(String::from("notes.md"), false), (String::from("out/plan.docx"), true)]);
+        // Of one run it is told as well what it changed, whatever that is.
+        let changed = [("readme.md", 1), ("src/main.rs", 2)].map(|(path, at)| write(path, at, WriteKind::Changed));
+        let folder = CanonicalDirectory::new("/Users/a/plan").unwrap();
+        let told = produced_files(&folder, changed.map(ToolWrite::told_whole).to_vec(), |_| true);
+        assert_eq!(told.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(), ["src/main.rs", "readme.md"]);
     }
 
     #[test]

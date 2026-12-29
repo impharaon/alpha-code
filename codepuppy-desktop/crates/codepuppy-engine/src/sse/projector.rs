@@ -23,9 +23,9 @@ use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotific
 use crate::connection::history::{helper_of, is_of_a_run};
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
-    ToolDisplay, ToolDisplays, ToolReport, TurnTracker, answer_facts, checkpoint, delivered_message, delivery_of,
-    error_part_id, error_payload, failed, message_id_of_event, moment, project_message, queued_prompt,
-    reasoning_payload, text, text_payload, tool_part_id, tool_payload,
+    ToolDisplay, ToolDisplays, ToolReport, TurnTracker, VIDEO_PROGRESS_KEY, WORK_MODEL_KEY, answer_facts, checkpoint,
+    delivered_message, delivery_of, error_part_id, error_payload, failed, message_id_of_event, moment, project_message,
+    queued_prompt, reasoning_payload, text, text_payload, tool_part_id, tool_payload,
 };
 
 /// Most approvals whose session is remembered while they wait, and as many questions with their folder.
@@ -40,8 +40,9 @@ struct OpenTool {
     began: Option<UtcTimestamp>,
 }
 
-/// Merges metadata entries from `next` into `into`. Returns true when a subagent fact (`sessionID` or
-/// `codepuppyWorkModel`) was added or changed, or how far an install came (`stage`).
+/// Merges metadata entries from `next` into `into`. Returns true when something was added or changed that a card tells
+/// while its call goes on: a subagent fact (`sessionID` or `codepuppyWorkModel`), how far an install came (`stage`), or
+/// how far it is with a video.
 fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
     let Some(incoming) = next.and_then(Value::as_object) else { return false };
     if !into.is_object() {
@@ -50,7 +51,8 @@ fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
     let Some(target) = into.as_object_mut() else { return false };
     let mut has_new_fact = false;
     for (key, value) in incoming {
-        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel" | "stage") && target.get(key) != Some(value) {
+        let is_told = matches!(key.as_str(), "sessionID" | WORK_MODEL_KEY | VIDEO_PROGRESS_KEY | "stage");
+        if is_told && target.get(key) != Some(value) {
             has_new_fact = true;
         }
         target.insert(key.clone(), value.clone());

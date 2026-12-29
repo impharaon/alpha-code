@@ -584,6 +584,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
     assert!(element(&rt, "automation/run-0-status").is_some(), "the run is in the history");
     let mutations = inbox.mutations();
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     assert!(previews.take_asked().contains(&report), "the report is re-authorised before it is read");
     assert!(
         host_of(&rt).take_preview_effects().iter().any(|effect| matches!(effect, Effect::Fetch { .. })),
@@ -593,6 +594,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
     assert!(host_of(&rt).shows(rt.state.window(), Surface::Workspace));
     press(&mut rt, Surface::Automations.tab_key());
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     press(&mut rt, Surface::Automations.tab_key());
     assert_eq!(inbox.mutations(), mutations, "reopening a report dispatches nothing");
     assert_eq!(inbox.execution_count(), 1);
@@ -646,6 +648,7 @@ fn of_two_consecutive_runs_the_automations_page_shows_the_latest() {
     let expected = [said(Message::AutomationRunSucceeded), said(Message::AutomationRunFailed), None];
     assert_eq!(statuses, expected, "both runs are in the history, the latest first");
     press(&mut rt, "automation/result#0");
+    press(&mut rt, "automation/run-report");
     assert_eq!(previews.take_asked(), vec![report], "the latest run's report is reopened");
 }
 
@@ -1595,6 +1598,12 @@ mod with_the_engine_of_this_repository {
         until_within(rt, Duration::from_secs(8), what, done);
     }
 
+    /// Waits until the model that was chosen can be asked: the engine of the account that has just signed in starts, and
+    /// says what it has.
+    fn model_is_ready(rt: &mut Runtime<WindowShell>) {
+        until_within(rt, ENGINE_PATIENCE, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+    }
+
     /// Sends `text`, and waits until the turn ended with `answer`. An engine may have to start for it first.
     fn asks(rt: &mut Runtime<WindowShell>, text: &str, answer: &str) {
         go(rt, Surface::Conversation);
@@ -1634,7 +1643,7 @@ mod with_the_engine_of_this_repository {
         let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
         wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
         choose(&mut rt, platform.0, platform.1);
-        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        model_is_ready(&mut rt);
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
         press(&mut rt, "workspace/open-folder");
@@ -1749,7 +1758,7 @@ mod with_the_engine_of_this_repository {
         let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
         wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
         choose(&mut rt, platform.0, platform.1);
-        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        model_is_ready(&mut rt);
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
         press(&mut rt, "workspace/open-folder");
@@ -2087,7 +2096,7 @@ mod with_the_engine_of_this_repository {
         let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
         wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
         choose(&mut rt, platform.0, platform.1);
-        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        model_is_ready(&mut rt);
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
         press(&mut rt, "workspace/open-folder");

@@ -200,7 +200,7 @@ pub fn clear_view(asked: ClearQuestion, keychain: bool, catalog: &I18nCatalog) -
 
 /// A size as in the released client.
 #[allow(clippy::cast_precision_loss, reason = "it is rounded to a few digits")]
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     let size = bytes as f64;
     match bytes {

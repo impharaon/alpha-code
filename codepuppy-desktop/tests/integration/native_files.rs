@@ -681,6 +681,7 @@ fn a_link_in_the_report_of_a_run_leads_to_the_project_the_run_worked_in() {
     let show_report = |rt: &mut Runtime<WindowShell>| {
         go(rt, Surface::Automations);
         press(rt, "automation/result#0");
+        press(rt, "automation/run-report");
         until(rt, "the report", |rt| rail::reads(rt).is_some_and(|text| text.starts_with("见 ")));
     };
     let link = |rt: &mut Runtime<WindowShell>, index: usize| {
@@ -713,6 +714,93 @@ fn a_link_in_the_report_of_a_run_leads_to_the_project_the_run_worked_in() {
     assert_eq!(directory(&rt).as_ref(), Some(&here));
     assert!(rail::reads(&rt).is_some_and(|text| text.starts_with("见 ")), "{:?}", rail::reads(&rt));
     assert!(desktop.applications.given().is_empty());
+}
+
+/// A run is looked at by itself: what it answered and the files it wrote, and neither what the user had its chat do
+/// afterwards. A file of it opens in the project it worked in. What cannot be read now is said and read again when the
+/// user wants it, its reference is copied with the rest of what helps to find a fault, and nothing runs for any of it.
+#[test]
+fn a_run_is_looked_at_by_itself_with_its_answer_and_the_files_it_wrote() {
+    let desktop = Desktop::new("files-run");
+    let world = &desktop.world;
+    let here = PathBuf::from(world.directory().as_str());
+    let project = here.join("reports");
+    fs::create_dir_all(project.join("out")).unwrap();
+    fs::write(project.join("out/brief.md"), "# 简报\n").unwrap();
+    let (host, mut rt) = desktop.start(true, Surface::Account);
+    sign_in(world, &mut rt, "account/sign-in", "acct_run");
+    go(&mut rt, Surface::Automations);
+    fill(&mut rt, "automation/sentence", "每天 9 点写日报");
+    press(&mut rt, "automation/project");
+    dialog(&mut rt);
+    answer(&mut rt, Some(&project));
+    press(&mut rt, "automation/new-create");
+    until(&mut rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+    press(&mut rt, "automation/run-now");
+    until(&mut rt, "the prompt", |_| world.engine.prompts_of("写日报") == 1);
+    let session = world.engine.session_of("写日报");
+    keep_going(world, &host, "the turn", |_| world.engine.is_running(&session));
+
+    // Still at work there is nothing to read, but the way to stop it.
+    press(&mut rt, "automation/result#0");
+    assert!(element(&rt, "automation/run-end").is_some() && element(&rt, "automation/run-reply").is_none());
+    let wrote = |id: &str, path: &str, words: &str| {
+        let display = json!({
+            "identity": { "source": "builtin", "origin": "", "name": "write" }, "technicalId": "write",
+            "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+        });
+        let input = json!({ "path": project.join(path), "content": "" });
+        let metadata = json!({ "codepuppyDisplay": display });
+        let state = json!({ "status": "completed", "input": input, "metadata": metadata, "content": [] });
+        let time = json!({ "created": NOW, "ran": NOW, "completed": NOW });
+        let call = json!({ "type": "tool", "id": format!("call_{id}"), "name": "write", "time": time, "state": state });
+        let content = json!([call, { "type": "text", "text": words }]);
+        json!({ "id": id, "type": "assistant", "time": { "created": NOW }, "content": content })
+    };
+    let store = |message: Value| world.engine.state().chats.get_mut(&session).unwrap().messages.push(message);
+    store(wrote("msg_wrote", "out/brief.md", "三件事都写好了"));
+    world.engine.end_turn(&session);
+    // It is there as soon as the run has ended, without another press.
+    let said = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-said");
+    keep_going(world, &host, "the end of the run", |host| has_ended(host, 0));
+    until(&mut rt, "its answer", |rt| said(rt).is_some());
+    assert_eq!(said(&rt).as_deref(), Some("三件事都写好了"));
+    let files = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-files-title");
+    assert_eq!(files(&rt).as_deref(), Some("Confirmed files 1"));
+    assert!(element(&rt, "automation/run-end").is_none() && element(&rt, "automation/run-look").is_none());
+    assert_accessible(&rt);
+
+    press(&mut rt, "automation/run-diagnosis");
+    press(&mut rt, "automation/run-copy");
+    let copied = rt.take_copy_request().expect("nothing was copied").content().text().to_owned();
+    let run = runs_of(&host)[0].run_id.clone();
+    assert!(copied.lines().any(|line| line == format!("Reference: {run}")), "{copied}");
+    assert!(!copied.contains("三件事") && !copied.contains("brief.md"), "nothing of what it did: {copied}");
+
+    press(&mut rt, "automation/run-file#0");
+    until(&mut rt, "the file", |rt| rail::reads(rt).as_deref() == Some("# 简报\n"));
+    assert_eq!((directory(&rt).as_ref(), error(&rt)), (Some(&project), None));
+
+    // The user goes on in the same chat. That is no part of the run.
+    store(json!({ "id": "msg_more", "type": "user", "time": { "created": NOW + 1 }, "text": "再写一份" }));
+    store(wrote("msg_other", "out/other.md", "另一份也好了"));
+    world.engine.state().mute = true;
+    go(&mut rt, Surface::Automations);
+    assert!(element(&rt, "automation/run-said").is_none(), "the page is as it was entered");
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "that it cannot be read", |rt| element(rt, "automation/run-read").is_some());
+    world.engine.state().mute = false;
+    press(&mut rt, "automation/run-read");
+    until(&mut rt, "its answer", |rt| said(rt).is_some());
+    assert_eq!((said(&rt).as_deref(), files(&rt).as_deref()), (Some("三件事都写好了"), Some("Confirmed files 1")));
+
+    // Its prompt is taken out of the chat: then nothing else stands for it.
+    world.engine.state().chats.get_mut(&session).unwrap().messages.retain(|message| message["text"] != "写日报");
+    press(&mut rt, "automation/run:close");
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "that it is gone", |rt| element(rt, "automation/run-gone").is_some());
+    assert!(said(&rt).is_none() && files(&rt).is_none());
+    assert_eq!((world.engine.prompts_of("写日报"), runs_of(&host).len()), (1, 1), "nothing ran again");
 }
 
 /// A block of an answer is open by itself, drawn as what it is, and there again on the way back, when another

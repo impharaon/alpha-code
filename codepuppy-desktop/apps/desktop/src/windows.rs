@@ -29,6 +29,7 @@ use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
 use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, ProjectQuestion, WindowParts, WorkspacePart};
+use crate::bindings::activity::Activity;
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
@@ -151,6 +152,8 @@ pub struct Presented {
     pub sidebar: Sidebar,
     /// What does not work, as the title bar listed it: a press finds its problem by position.
     pub problems: Vec<ProblemView>,
+    /// What goes on in the background, as the title bar listed it: a press finds it by position.
+    pub activity: Vec<Activity>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
     /// Where the rows of the open search led: a press finds its own by position.

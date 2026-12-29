@@ -3,12 +3,12 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountId, CloudJobId, EngineGeneration, RequestId};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 
 use crate::AccountNow;
 use crate::activity::{JobStatus, Stopping};
-use crate::delivery::DueRun;
+use crate::delivery::{DueRun, RunReturn};
 use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome, PendingRun};
 use crate::tools::CloudRequestPlanner;
 
@@ -38,6 +38,8 @@ pub struct TaskFollower {
     under_way: BTreeSet<Errand>,
     /// The jobs whose wish to end is on its way to the record.
     stops: BTreeSet<CloudJobId>,
+    /// The engine that was told last which tasks are back, and which.
+    told: Option<(EngineGeneration, BTreeSet<CloudJobId>)>,
 }
 
 impl TaskFollower {
@@ -67,6 +69,29 @@ impl TaskFollower {
     /// The paid image of `account` that is to be fetched next.
     pub fn image_due(&self, jobs: &CloudJobService, account: &AccountId, now: MonotonicInstant) -> Option<PendingRun> {
         if self.under_way.contains(&Errand::Image) { None } else { jobs.due_images(account, now).into_iter().next() }
+    }
+
+    /// The tasks of `account` that are back for a chat and that the engine of `generation` was not told of. It is told
+    /// of each once: from then on it knows which of its folders are open.
+    pub fn back(
+        &mut self,
+        jobs: &CloudJobService,
+        account: &AccountId,
+        generation: EngineGeneration,
+    ) -> Vec<RunReturn> {
+        let mut back = jobs.returns(account);
+        if back.is_empty() {
+            return back;
+        }
+        let told = self.told.take().filter(|(told, _)| *told == generation);
+        let (_, told) = self.told.insert(told.unwrap_or((generation, BTreeSet::new())));
+        back.retain(|back| told.insert(back.job.clone()));
+        back
+    }
+
+    /// Nobody could tell it.
+    pub fn not_told(&mut self) {
+        self.told = None;
     }
 
     /// `errand` is on its way. A look takes along whatever was to be told.

@@ -18,6 +18,7 @@ impl ConversationScope {
             usages: ChatUsages::default(),
             files: ShownFiles::default(),
             readers: FileReaders::default(),
+            pictures: codepuppy_preview::PictureShelf::default(),
             unsent: BTreeMap::new(),
             unsent_by_session: BTreeMap::new(),
             became: Vec::new(),

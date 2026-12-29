@@ -89,14 +89,44 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         work_model: None,
         chat: None,
         install: None,
+        progress: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
         time: TimeView::default(),
+        picture: None,
         expanded: None,
         connector_calls: Vec::new(),
         tasks: Vec::new(),
     }
+}
+
+/// The call `part` that has the cloud make a picture, which is as `standing` says.
+fn made_picture(part: &str, standing: PictureStanding) -> TimelineRowView {
+    let call = card("cloud_image_generate", ToolSourceView::Cloud, Some("一只橘猫"), ToolStatusView::Done);
+    let picture = Some(Box::new(MadePictureView { prompt: text("一只橘猫"), standing }));
+    row(part, TimelineItemView::ToolCard(ToolCardView { picture, ..call }))
+}
+
+/// Every way it can be with a picture.
+fn standings() -> Vec<PictureStanding> {
+    let picture = codepuppy_ui::components::Picture { width: 1, height: 1, rgba: vec![255; 4].into() };
+    let digest = Some(codepuppy_contracts::primitives::Sha256Digest::from_bytes([0xab; 32]));
+    let (why, help) = (Message::PictureKeptNetwork, Message::PictureKeptNetworkHelp);
+    let refused =
+        |why, help, is_about_money| PictureStanding::Refused { why, help, is_about_money, is_fault: !is_about_money };
+    vec![
+        PictureStanding::Made,
+        PictureStanding::Fetched,
+        PictureStanding::Saved { path: text("a.png"), picture: Some(picture), pixels: Some((1024, 768)), digest },
+        PictureStanding::Saved { path: text("a.png"), picture: None, pixels: None, digest: None },
+        PictureStanding::Kept { why, help, is_had: true },
+        PictureStanding::Kept { why, help, is_had: false },
+        refused(Message::PictureRefusedWallet, Message::PictureRefusedWalletHelp, true),
+        refused(Message::PictureRefusedNetwork, Message::PictureRefusedNetworkHelp, false),
+        PictureStanding::Cancelled,
+        PictureStanding::Untold,
+    ]
 }
 
 /// `card` once it failed because of `why`.
@@ -373,6 +403,7 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         ViewProps { models: models_open(), ..typed("hi") },
         ViewProps { offers: Some(offers()), ..typed("/") },
         whole(),
+        chat((0..).zip(standings()).map(|(at, how)| made_picture(&format!("call_{at}"), how)).collect()),
     ];
     for state in states {
         for locale in Locale::ALL {
@@ -552,6 +583,34 @@ fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
     assert!(shows(&rt, "没有权限") && shows(&rt, "第三方 · 本机"), "why it failed, and whose it is");
     press(&mut rt, "conversation/item-search");
     assert!(shows(&rt, "Code Puppy 云 · 云端"));
+}
+
+/// A picture stands under the answer of its turn, with what can be done with it as it is and nothing else.
+#[test]
+fn a_picture_stands_in_its_turn_with_what_can_be_done_with_it() {
+    use PicturePress::{FetchAgain, Open, SaveCopy, TopUp, View};
+    let every = [("view", View), ("save", SaveCopy), ("open", Open), ("again", FetchAgain), ("top-up", TopUp)];
+    let wanted: [&[PicturePress]; 10] =
+        [&[], &[], &[View, SaveCopy, Open], &[], &[FetchAgain], &[], &[TopUp], &[], &[], &[]];
+    let card = "conversation/item-call_1:picture";
+    for (standing, wanted) in standings().into_iter().zip(wanted) {
+        let is_told = standing != PictureStanding::Untold;
+        let rows = vec![asked("msg_1", "画一张"), made_picture("call_1", standing.clone()), said("answer", "画好了")];
+        let props = chat(rows);
+        let mut rt = runtime(&props);
+        assert_eq!((find(&rt, card).is_some(), shows(&rt, "一只橘猫")), (is_told, is_told), "{standing:?}");
+        if is_told {
+            let upper = |key: &str| element(&rt, key).rect[1];
+            assert!(upper("conversation/item-answer:body") < upper(card), "{standing:?}");
+        }
+        for (name, press) in every {
+            let key = format!("{card}:{name}");
+            let part = PartId::new("call_1").unwrap();
+            let does = find(&rt, &key).and_then(|_| does(&mut rt, &props, &key));
+            let offered = wanted.contains(&press).then_some(FeatureAction::Picture { part, press });
+            assert_eq!(does, offered, "{name} of {standing:?}");
+        }
+    }
 }
 
 /// Two turns: one that lists a folder, reads what is not there and another file for a while, and one that goes on.
@@ -3034,6 +3093,32 @@ fn subagent_step_shows_work_model_payer_and_instead_of_without_collapsing_distin
     let second = label(&rt, "conversation/item-call_2");
     assert!(first.contains("Claude Sonnet 4 · 自带密钥"), "{first:?}");
     assert!(second.contains("DeepSeek V4 Flash · 平台计费 · 未用 Claude Opus 4"), "{second:?}");
+}
+
+/// A call that tells how far it is says so on its line and over the steps, in the place of what it does. Another tool of
+/// ours without words of its own does as well.
+#[test]
+fn a_step_says_how_far_it_is_with_a_video() {
+    let at = |name: &str, source: ToolSourceView, does: Message, amount: &str| ToolCardView {
+        progress: Some(Box::new(StepProgress { does, amount: text(amount) })),
+        ..card(name, source, Some("里面说了什么"), ToolStatusView::Running)
+    };
+    let shown = |call: ToolCardView| {
+        let rows = vec![asked("msg_1", "看看这个视频"), row("call_1", TimelineItemView::ToolCard(call))];
+        let props = ViewProps { execution: ExecutionView::Running, ..chat(rows) };
+        assert_eq!(view(&props).validate(), Ok(()));
+        // The steps of a turn that runs are shown already.
+        let rt = runtime(&props);
+        (label(&rt, "conversation/turn-msg_1:steps"), label(&rt, "conversation/item-call_1"))
+    };
+    let (now, step) =
+        shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUploading, "0 B / 3.5 MB"));
+    assert!(now.contains("正在上传") && now.contains("0 B / 3.5 MB"), "{now:?}");
+    assert!(step.contains("正在上传") && step.contains("0 B / 3.5 MB") && !step.contains("里面说了什么"), "{step:?}");
+    let (now, step) = shown(at("cloud_video_understand", ToolSourceView::Cloud, Message::StepVideoUnderstanding, ""));
+    assert!(now.contains("正在理解视频") && step.contains("正在理解视频"), "{now:?} {step:?}");
+    let (now, step) = shown(at("transcript", ToolSourceView::Bundled, Message::StepVideoTranscribing, "01:05 / 10:00"));
+    assert!(now.contains("正在转写") && step.contains("01:05 / 10:00"), "{now:?} {step:?}");
 }
 
 #[test]

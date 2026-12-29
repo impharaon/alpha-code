@@ -13,6 +13,7 @@ use crate::ending::{Ending, rests};
 use crate::failure::again as tried_again;
 use crate::files;
 use crate::installs;
+use crate::pictures;
 use crate::steps::{self, Course};
 use crate::{
     AgentView, EDIT, ExecutionView, FIGURES, LINKS, PICTURES, SendingView, TABLES, TIMES, TimelineItemView,
@@ -288,6 +289,7 @@ fn turn(
     }
     nodes.extend(done.iter().filter_map(|row| match &row.item {
         TimelineItemView::Attachment(file) => Some(attachments::given(file, catalog)),
+        TimelineItemView::ToolCard(card) => pictures::card(&row.part, card.picture.as_deref()?, card.time, catalog),
         _ => None,
     }));
     nodes.extend(installs::nodes(&done));

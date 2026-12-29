@@ -10,6 +10,7 @@ use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
+use crate::application::receipts::nothing;
 
 /// The files of a run that were saved, and what became of the others.
 #[derive(Default)]
@@ -93,6 +94,27 @@ impl HostCore {
             | self.ask_admissions()
             | self.fetch_files(&jobs, account.as_ref())
             | self.look_at_tasks(&jobs, account.as_ref())
+            | self.tell_of_returns(&jobs, account.as_ref())
+    }
+
+    /// Has the engine that runs take the tasks that are back to the chats that ordered them.
+    fn tell_of_returns(&mut self, jobs: &CloudJobService, account: Option<&AccountId>) -> bool {
+        let running = self.server.engine().cloned().zip(self.server.live());
+        let Some(((engine, live), account)) = running.zip(account) else { return false };
+        let generation = live.generation;
+        let back = self.cloud.follower.back(jobs, account, generation);
+        if back.is_empty() {
+            return false;
+        }
+        let tell = Job::on(LaneName::Engine, move || {
+            engine.tasks_came_back(generation, &back);
+            nothing::<CloudScope>()
+        });
+        let is_told = self.submit(tell.within(&[Scope::Account])).is_ok();
+        if !is_told {
+            self.cloud.follower.not_told();
+        }
+        is_told
     }
 
     /// Has the cloud lane do `work` for the tasks of the account, unless that one leaves. Returns whether it takes it.
@@ -151,12 +173,19 @@ impl HostCore {
         let due = account.and_then(|account| self.cloud.follower.image_due(jobs, account, now));
         due.is_some_and(|due| {
             let fetch = move |desk: &CloudDesk| fetch_due_image(desk, &due);
-            self.begin_errand(Errand::Image, fetch, |_, effects, ()| effects.look_again(CloudEffect::FollowTasks))
+            self.begin_errand(Errand::Image, fetch, |_, effects, ()| {
+                effects.look_again(CloudEffect::FollowTasks);
+                effects.look_again(ConversationEffect::LookForPictures);
+            })
         })
     }
 
     /// `job` is to end. That is on record before the cloud is told, and it is told until it has answered.
-    pub(super) fn stop_job(&mut self, window: Option<WindowId>, job: CloudJobId) -> Result<(), HostError> {
+    pub(in crate::application) fn stop_job(
+        &mut self,
+        window: Option<WindowId>,
+        job: CloudJobId,
+    ) -> Result<(), HostError> {
         self.record_stop(window, job, false)
     }
 

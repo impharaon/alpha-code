@@ -7,6 +7,7 @@
 
 mod new;
 mod plan;
+mod run;
 mod side;
 mod task;
 
@@ -16,6 +17,7 @@ use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Message, Node, Tone, UiIntent
 
 pub use new::{NewView, Reading};
 pub use plan::{PlanChoice, PlanRepeat, PlanView, Row, RowState, SettingsView};
+pub use run::{RunLeft, RunSheetView};
 pub use side::{SideList, SideView, TaskFilter, TaskRow};
 pub use task::{CloudJobView, ContentView, DetailTab, RunRef, RunView, RunsView, TaskState, TaskView};
 
@@ -117,8 +119,22 @@ pub enum FeatureAction {
     },
     RunNow(AutomationId),
     CancelRun(AutomationRunId),
-    /// Show what a run that ended made; starts nothing.
+    /// Show a run by itself with what it made; starts nothing.
     ShowResult(RunRef),
+    CloseRun,
+    /// Ask for the same run again: how it ended is not known yet.
+    LookAtRun(AutomationRunId),
+    /// Read again what a run left, which could not be read.
+    ReadRun(AutomationRunId),
+    /// Show the answer of a run in the preview.
+    ShowReport(AutomationRunId),
+    /// Go to the project of a run and show the file `path` of it.
+    OpenRunFile {
+        run: AutomationRunId,
+        path: String,
+    },
+    /// Copy what helps to find what went wrong with a run.
+    CopyRun(AutomationRunId),
     /// Fetch the files of this job that the cloud did not hand over yet.
     FetchFiles(CloudJobId),
     /// Go to the chat of a run.
@@ -165,6 +181,12 @@ impl FeatureAction {
             | Self::CancelNew
             | Self::UseTemplate(_)
             | Self::ShowResult(_)
+            | Self::CloseRun
+            | Self::LookAtRun(_)
+            | Self::ReadRun(_)
+            | Self::ShowReport(_)
+            | Self::OpenRunFile { .. }
+            | Self::CopyRun(_)
             | Self::OpenRunChat(_)
             | Self::ShowTab(..)
             | Self::ShowAllRuns(_)

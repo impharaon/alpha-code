@@ -16,6 +16,7 @@ mod files;
 mod helpers;
 mod installs;
 mod models;
+mod pictures;
 mod record;
 mod steps;
 mod turns;
@@ -53,6 +54,7 @@ pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView, PurseView,
 };
+pub use pictures::{MadePictureView, PicturePress, PictureStanding};
 pub use record::tools;
 pub use turns::{item_key, turn_key};
 
@@ -357,6 +359,14 @@ pub struct TaskView {
     pub made: Vec<String>,
 }
 
+/// What a call that goes on is at, and how far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepProgress {
+    pub does: Message,
+    /// `3.5 MB / 12 MB`; empty when there is nothing to count.
+    pub amount: String,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -379,6 +389,10 @@ pub struct ToolCardView {
     pub chat: Option<Box<SessionId>>,
     /// What became of the extension it looked for or installed.
     pub install: Option<Box<InstallView>>,
+    /// The picture it has the cloud make.
+    pub picture: Option<Box<MadePictureView>>,
+    /// How far it is, for one that tells it.
+    pub progress: Option<Box<StepProgress>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -968,6 +982,11 @@ pub enum FeatureAction {
     /// Leave the chat as it was before it was taken back.
     UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Do that with the picture of this call.
+    Picture {
+        part: PartId,
+        press: PicturePress,
+    },
     /// Open a block of an answer by itself in the preview: its text, and the words after its fence.
     OpenBlock {
         info: String,
@@ -1051,6 +1070,7 @@ impl FeatureAction {
             Self::Send | Self::SendWith(_) | Self::GoOn | Self::SteerQueued(_) | Self::Compact => {
                 &[DrawnFor::Account, DrawnFor::Chat]
             }
+            Self::Picture { .. } => &[DrawnFor::Account, DrawnFor::Chat],
             Self::Page(action) => action.depends_on(),
             Self::EditDraft(_)
             | Self::Stop
@@ -1434,6 +1454,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 PICTURES => markdown_pictures(text).into_iter().nth(number).map(FeatureAction::SavePicture),
                 _ => markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source }),
             }
+        }
+        UiIntent::Choose { listbox: pictures::MADE_PICTURES, index } => {
+            let (row, number) = props.pressed(index)?;
+            let press = pictures::pressed(row, number)?;
+            Some(FeatureAction::Picture { part: row.part.clone(), press })
         }
         UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),

@@ -25,6 +25,7 @@ pub mod plan;
 pub mod reports;
 pub mod runner;
 pub mod schedule;
+pub mod stage;
 pub mod summary;
 pub mod words;
 
@@ -48,6 +49,7 @@ pub use runner::{
     TaskWishSnapshot, TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
+pub use stage::RunStage;
 pub use summary::{
     AccountSummaries, Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary,
 };

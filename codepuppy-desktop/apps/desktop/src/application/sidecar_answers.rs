@@ -22,6 +22,7 @@ use codepuppy_automation::{CloudJobState, LinkedCloudJob};
 use codepuppy_cloud::{
     CallUnderWay, CloudStoragePorts, CutClip, EngineCall, JobNews, SourceRange, VideoFailure, VideoStanding, VideoState,
 };
+use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::connector_runtime::ConnectorNews;
@@ -512,9 +513,11 @@ impl SidecarAnswers {
         under_way: &CallUnderWay,
         request: &CloudCallRequest,
     ) -> (HostReply, Option<RequestId>) {
+        // A run is over with its tasks: nobody goes on in its chat by the time their files are here.
+        let chat = SessionId::new(&*request.call.session_id).ok().filter(|session| !self.is_unattended(session));
         // The cloud domain sends and records on this thread.
         let EngineCloudCall { reply, news, credentials_moved, handover } =
-            admitted.answering(|| self.cloud.answer_call(under_way, request));
+            admitted.answering(|| self.cloud.answer_call(under_way, request, chat));
         if let Some(news) = news
             && admitted.is_current()
         {
@@ -526,6 +529,16 @@ impl SidecarAnswers {
             self.notes.account.store(true, Ordering::SeqCst);
         }
         (HostReply::CloudCall(reply), handover)
+    }
+
+    /// The chat that ordered the task `job` goes on with it, or is gone.
+    pub fn cloud_task_returned(&self, admitted: &AdmittedAnswer, job: &CloudJobId) {
+        admitted.answering(|| self.cloud.returned(job));
+    }
+
+    fn is_unattended(&self, session: &SessionId) -> bool {
+        let host = self.automations.upgrade();
+        host.is_some_and(|host| host.lock().unwrap_or_else(PoisonError::into_inner).is_unattended(session))
     }
 
     /// The engine has the paid cloud answer to `request_id`: the reply with it is `written` into its pipe.
@@ -608,6 +621,7 @@ impl SidecarAnswers {
             | SidecarInbound::DocumentCancelled { .. }
             | SidecarInbound::OfficeTried(_)
             | SidecarInbound::CheckAdmitted { .. }
+            | SidecarInbound::CloudRunAdmitted(_)
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)

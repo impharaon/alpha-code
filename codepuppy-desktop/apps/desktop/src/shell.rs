@@ -72,7 +72,7 @@ pub(crate) enum SystemAsk {
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
     /// The user chooses the folder for what this task in the cloud makes.
-    TaskFolder(TaskKey),
+    TaskFolder { task: TaskKey, title: Message },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`. `failed` is said when it is not there.
@@ -981,11 +981,11 @@ impl WindowShell {
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
             // The form it is for goes on as if none was chosen.
-            SystemAsk::TaskFolder(task) if self.has_dialog => {
+            SystemAsk::TaskFolder { task, .. } if self.has_dialog => {
                 self.host.task_folder_chosen(self.window, task, Ok(None));
             }
-            SystemAsk::TaskFolder(task) => {
-                let title = I18nCatalog::new(locale).text(Message::CloudTaskFolder).to_owned();
+            SystemAsk::TaskFolder { task, title } => {
+                let title = I18nCatalog::new(locale).text(title).to_owned();
                 self.has_dialog = true;
                 let options = FileDialogOptions { title, ..FileDialogOptions::default() };
                 tx.open_folder(options, move |shell: &mut Self, chosen, _| {

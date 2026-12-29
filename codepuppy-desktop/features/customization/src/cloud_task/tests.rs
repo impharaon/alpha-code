@@ -145,6 +145,25 @@ fn the_form_stands_without_the_page_of_its_ability_and_says_what_it_starts() {
     );
 }
 
+/// A review of code has nothing to fill in: its button says what goes out, and beside it stands which changes went.
+#[test]
+fn a_review_says_what_it_sends_and_which_changes_these_are() {
+    let review = CloudTaskView {
+        id: Some(task_id("review")),
+        start: Some(Message::CloudReviewStart),
+        works_on: Some(String::from("审查范围: 未提交的改动")),
+        ..CloudTaskView::default()
+    };
+    let mut rt = drawn(vec![review.clone()]);
+    let said = words(&rt);
+    assert!(said.contains("发送 Git 代码改动") && said.contains("审查范围: 未提交的改动"), "{said}");
+    assert!(!said.contains("发起任务"), "{said}");
+    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(task_id("review"))));
+    let mut rt = drawn(vec![CloudTaskView { step: CloudTaskStep::Sending, ..review }]);
+    assert!(words(&rt).contains("正在发送…"));
+    assert_eq!(press(&mut rt, "cloud-task/start#0"), None);
+}
+
 /// The fields are counted through all the forms. A form that goes leaves another field under the same key.
 #[test]
 fn a_field_is_found_again_where_it_stands_after_another_form_went() {

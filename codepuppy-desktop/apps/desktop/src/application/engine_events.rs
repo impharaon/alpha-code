@@ -2036,6 +2036,23 @@ mod tests {
         }
     }
 
+    /// A page that asked for an engine says of the one before that it may still run, whether the system does not say so or
+    /// its stop failed or is overdue. Any other start that failed left none behind.
+    #[test]
+    fn a_page_names_an_engine_before_that_may_still_run_and_no_other_reason_for_it() {
+        for (error, message) in [
+            (AcquireError::Quarantined, Some(Message::AppEngineUnconfirmed)),
+            (AcquireError::StopTimedOut, Some(Message::AppEngineUnconfirmed)),
+            (StartFailure::clean("engine-predecessor-running").into(), Some(Message::AppEngineUnconfirmed)),
+            (StartFailure::clean("engine-exited").into(), None),
+            (AcquireError::TimedOut, None),
+            (AcquireError::Invalidated, None),
+        ] {
+            let said = message.map_or(ControlFailure::EngineOffline.into(), HostError::OperationRefused);
+            assert_eq!(not_started(&error), said, "{error:?}");
+        }
+    }
+
     /// The system may not say which programs run, and no engine starts beside one that may still write. The user
     /// reads that, and the very control that asked for the engine tries again at once.
     #[test]

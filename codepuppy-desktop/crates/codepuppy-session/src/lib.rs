@@ -15,6 +15,7 @@ pub mod elicitation;
 pub mod engine_control;
 pub mod helpers;
 mod left_by_another;
+pub mod made_picture;
 pub mod media_prefetch;
 pub mod on_its_way;
 pub mod outgoing;
@@ -56,6 +57,7 @@ pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, Elicitatio
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
 pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, take_out};
+pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,

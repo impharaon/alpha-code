@@ -24,6 +24,8 @@ pub(crate) enum Press {
     Enable(AutomationId),
     Run(AutomationId),
     Stop(AutomationRunId),
+    /// A run is asked for again.
+    Look(AutomationRunId),
     Remove(AutomationId),
     /// The change with this ticket.
     Save(u64),
@@ -41,6 +43,7 @@ impl Press {
             AutomationAction::SetEnabled { id, .. } => Some(Self::Enable(id.clone())),
             AutomationAction::RunNow(id) => Some(Self::Run(id.clone())),
             AutomationAction::CancelRun(run) => Some(Self::Stop(run.clone())),
+            AutomationAction::LookAtRun(run) => Some(Self::Look(run.clone())),
             AutomationAction::Delete(id) => Some(Self::Remove(id.clone())),
             _ => None,
         }
@@ -169,6 +172,10 @@ impl AutomationWindow {
         self.selected.as_ref()
     }
 
+    pub(crate) const fn sheet(&self) -> Option<&RunSheet> {
+        self.sheet.as_ref()
+    }
+
     /// What the page shows: the new automation while one is written or there is no other, and otherwise the
     /// selected one, or the first of the list.
     pub(crate) fn shown<'a>(&self, view: &'a AutomationView) -> Page<'a> {
@@ -203,7 +210,7 @@ impl AutomationWindow {
         if !is_listed {
             self.filter = TaskFilter::All;
         }
-        (self.selected, self.new) = (Some(id), None);
+        (self.selected, self.new, self.sheet) = (Some(id), None, None);
     }
 
     /// Whether a model reads the sentence of the new automation, or is being asked to.
@@ -660,6 +667,10 @@ impl HostCore {
             let counted = std::mem::replace(&mut part.counted, counts);
             if is_shown && (counted != counts || rows_changed) {
                 self.windows.redraw(window);
+            }
+            // The run it looks at may have ended since.
+            if let Err(error) = self.read_run(window) {
+                self.windows.tell(window, error);
             }
         }
     }

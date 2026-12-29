@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use codepuppy_cloud::{PreparedTask, Retry, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::filesystem::{ReviewOf, WorkspaceGit};
 use codepuppy_platform::network::cloud::output::ProjectFolder;
-use codepuppy_ui::I18nCatalog;
+use codepuppy_ui::{I18nCatalog, Message};
 use feature_account::WebPage;
 pub(crate) use feature_customization::cloud_task::CloudTaskId as TaskKey;
 use feature_customization::cloud_task::{
@@ -49,6 +50,8 @@ pub(crate) struct TaskPage {
     pub(crate) typed: BTreeMap<String, String>,
     pub(crate) step: TaskStep,
     pub(crate) failure: Option<CloudTaskFailure>,
+    /// Which changes of a project the last task of it works on.
+    pub(crate) reviewed: Option<ReviewOf>,
     /// The task itself was refused. What the platform said before it counts again after the next change.
     pub(crate) is_quiet: bool,
     pub(crate) is_copied: bool,
@@ -86,6 +89,21 @@ fn shows_standalone(state: &WindowState) -> bool {
         }
 }
 
+/// `prepared` with what it works on of the project `folder`, where it takes that, and which changes these are.
+fn with_changes(
+    prepared: PreparedTask,
+    folder: &CanonicalDirectory,
+) -> Result<(PreparedTask, Option<ReviewOf>), CloudTaskFailure> {
+    if !prepared.lacks_changes() {
+        return Ok((prepared, None));
+    }
+    let found = WorkspaceGit::new(folder.clone()).and_then(|git| git.to_review());
+    let (of, changes) =
+        found.map_err(|error| binding::no_changes(Some(&error)))?.ok_or_else(|| binding::no_changes(None))?;
+    let prepared = prepared.with_changes(&changes, folder).ok_or_else(|| binding::no_changes(None))?;
+    Ok((prepared, Some(of)))
+}
+
 fn task_send_job(
     window: WindowId,
     key: Option<TaskKey>,
@@ -97,16 +115,16 @@ fn task_send_job(
     cloud_job(Some(window), desk, work, move |own: &mut Own<'_, CloudScope>, effects, came| {
         own.admissions.invalidate_all();
         effects.look_again(CloudEffect::FollowTasks);
-        let (step, failure, error) = match came {
-            binding::Sent::Taken(request) => (TaskStep::Sent { request, account }, None, None),
-            binding::Sent::Failed(f) => (TaskStep::Open, Some(f), None),
-            binding::Sent::Left => (TaskStep::Open, None, None),
-            binding::Sent::Error(e) => (TaskStep::Open, None, Some(e.into())),
+        let (step, failure, went, error) = match came {
+            binding::Sent::Taken { request, reviewed } => (TaskStep::Sent { request, account }, None, reviewed, None),
+            binding::Sent::Failed(f) => (TaskStep::Open, Some(f), None, None),
+            binding::Sent::Left => (TaskStep::Open, None, None, None),
+            binding::Sent::Error(e) => (TaskStep::Open, None, None, Some(e.into())),
         };
         if let Some(page) = own_key.as_ref().and_then(|k| own.window(window)?.tasks.get_mut(k))
             && page.step == TaskStep::Sending
         {
-            (page.step, page.is_quiet, page.failure) = (step, failure.is_some(), failure);
+            (page.step, page.is_quiet, page.failure, page.reviewed) = (step, failure.is_some(), failure, went);
         }
         error
     })
@@ -182,8 +200,7 @@ impl HostCore {
         known.map(|(jobs, account)| jobs.activity(&account)).unwrap_or_default()
     }
 
-    /// The forms the abilities page of `window` shows, in their order. The one that checks code takes it from
-    /// a project and has no fields.
+    /// The forms the abilities page of `window` shows, in their order.
     pub(super) fn shown_tasks(&self, window: WindowId) -> Vec<ShownTask> {
         let state = self.windows.get(&window).filter(|state| state.shows(Surface::Customization));
         let Some(shown) = state.map(|state| state.parts.extensions().shown()) else { return Vec::new() };
@@ -305,13 +322,16 @@ impl HostCore {
                 let values = form.effective_values(&page.typed, run);
                 let prepared = form.prepare_or_reask(&values, run, &current).filter(|_| !is_busy)?;
                 let needs_folder = prepared.needs_folder();
-                (page.step, page.failure, page.is_quiet, page.is_copied) =
-                    (TaskStep::Choosing { prepared }, None, false, false);
+                (page.step, page.failure, page.is_quiet, page.is_copied, page.reviewed) =
+                    (TaskStep::Choosing { prepared }, None, false, false, None);
                 Some(needs_folder)
             })
             .flatten();
         match needs_folder {
-            Some(true) => self.windows.ask_system(window, SystemAsk::TaskFolder(key)),
+            Some(true) => {
+                let title = if form.takes_changes() { Message::CloudReviewProject } else { Message::CloudTaskFolder };
+                self.windows.ask_system(window, SystemAsk::TaskFolder { task: key, title });
+            }
             Some(false) => return self.send_task(window, key, None),
             None => {}
         }
@@ -331,16 +351,19 @@ impl HostCore {
         let desk = self.cloud_desk()?;
         let catalog = I18nCatalog::new(self.kernel.locale);
         let work = move |desk: &CloudDesk| {
-            let sent = match folder {
-                Some(folder) => {
-                    let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
-                        return binding::Sent::Failed(binding::no_folder());
-                    };
-                    desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx))
-                }
-                None => desk.run(|jobs, planner, ctx| jobs.send_task_kept(prepared, planner, ctx)),
+            let Some(folder) = folder else {
+                let sent = desk.run(|jobs, planner, ctx| jobs.send_task_kept(prepared, planner, ctx));
+                return binding::sent(sent, None, &catalog);
             };
-            binding::sent(sent, &catalog)
+            let Ok(folder) = ProjectFolder::open(&folder).and_then(|p| p.canonical_directory()) else {
+                return binding::Sent::Failed(binding::no_folder());
+            };
+            let (prepared, reviewed) = match with_changes(prepared, &folder) {
+                Ok(prepared) => prepared,
+                Err(failure) => return binding::Sent::Failed(failure),
+            };
+            let sent = desk.run(|jobs, planner, ctx| jobs.send_task(prepared, folder, planner, ctx));
+            binding::sent(sent, reviewed, &catalog)
         };
         self.submit(task_send_job(window, Some(key.clone()), account, desk, work))?;
         self.own::<CloudScope>().on_task(window, &key, |page| page.step = TaskStep::Sending);
@@ -418,12 +441,21 @@ impl HostCore {
         };
         let (Ok(desk), catalog) = (self.cloud_desk(), I18nCatalog::new(self.kernel.locale)) else { return };
         let job = task_send_job(window, key.clone(), run.account, desk, move |desk| {
-            binding::sent(desk.run(|j, p, c| j.resend_persisted(&request_id, p, c)), &catalog)
+            binding::sent(desk.run(|j, p, c| j.resend_persisted(&request_id, p, c)), None, &catalog)
         });
         if self.submit(job).is_ok()
             && let Some(key) = &key
         {
             self.own::<CloudScope>().on_task(window, key, |page| page.step = TaskStep::Sending);
+        }
+    }
+
+    /// The user wants the picture of `request`, which is paid for, fetched now.
+    pub(in crate::application) fn fetch_again(&mut self, request: &RequestId) {
+        let Some((run, jobs)) = self.run_of(request).zip(self.cloud.host.read()) else { return };
+        if jobs.retry(&run) == Retry::Fetch {
+            self.follow_cloud_tasks();
+            self.kernel.redraw();
         }
     }
 

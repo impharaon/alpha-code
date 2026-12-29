@@ -205,7 +205,7 @@ fn who_signs_in_next_finds_and_pays_nothing_of_the_one_before() {
     press(&mut run.rt, "customization/offer-start");
     to_the_form(&mut run);
     fill(&mut run.rt, QUESTION, "What is new?");
-    press(&mut run.rt, "cloud-task/start#0");
+    press(&mut run.rt, "cloud-task/start#1");
     run.wait("the choice of a folder", |rt| rt.file_dialog().is_some());
     run.rt.resolve_file_dialog(Some(bench.beside.clone())).unwrap();
     run.wait("the first task", |rt| says_of_it(rt).as_deref() == Some(text(Message::CloudTaskQueued)));

@@ -136,7 +136,11 @@ impl GeneratedImage {
 
     /// Default project-relative output path when the caller named no `save_to`.
     pub fn default_relative_path(artifact: &ArtifactRef) -> String {
-        format!(".codepuppy/runs/{}/artifacts/image.png", artifact.id())
+        Self::path_of(artifact.id())
+    }
+
+    pub(crate) fn path_of(artifact: &str) -> String {
+        format!(".codepuppy/runs/{artifact}/artifacts/image.png")
     }
 
     /// Canonical `ImageGenerationResult` reply JSON once `bytes` are saved at `saved_path`.

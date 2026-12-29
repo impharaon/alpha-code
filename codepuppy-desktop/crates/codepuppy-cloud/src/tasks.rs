@@ -16,6 +16,8 @@ use crate::{AccountNow, DomainError};
 
 /// The ability that checks changes of code; it takes them from a project and not from a field.
 pub const CODE_REVIEW: &str = "code-review";
+/// What the cloud calls these changes.
+const CHANGES: &str = "diff";
 /// The ability that writes an Office document. Which one is what the entry is called.
 const OFFICE: &str = "office-report";
 
@@ -106,11 +108,16 @@ fn count(value: Option<&Value>) -> Option<usize> {
 }
 
 impl TaskForm {
-    /// Parses a non-code-review cloud ability catalog entry matching `only` (`id` + `TaskForm`).
+    /// Parses a cloud ability catalog entry matching `only` (`id` + `TaskForm`).
     pub fn catalog_entry(entry: &Value, only: Option<&str>) -> Option<(String, Self)> {
-        let form = Self::of(entry).filter(|form| form.kind != CODE_REVIEW)?;
+        let form = Self::of(entry)?;
         let id = entry.get("id")?.as_str().filter(|id| only.is_none_or(|only| only == *id))?;
         Some((id.to_owned(), form))
+    }
+
+    /// Whether it works on the changes of a project. The user chooses that project, and fills in nothing.
+    pub fn takes_changes(&self) -> bool {
+        self.kind == CODE_REVIEW
     }
 
     /// Finds the `RunActivity` attached to this form: an explicitly sent request of this window,
@@ -169,7 +176,8 @@ impl TaskForm {
             Some(TaskField { name, label: None, help: text(own.get("description")), is_required, control })
         };
         let fields = list(behavior.get("inputContract")).filter_map(field);
-        let fields = fields.filter(|field| !fixed.contains_key(&field.name)).collect();
+        let is_read = |field: &TaskField| kind == CODE_REVIEW && field.name == CHANGES;
+        let fields = fields.filter(|field| !fixed.contains_key(&field.name) && !is_read(field)).collect();
         Some(Self { kind, fields, sends: Vec::new(), fixed, budget: behavior.get("budgetDefaults").cloned() })
     }
 
@@ -252,6 +260,7 @@ impl TaskForm {
             epoch: current.epoch,
             resend_of: None,
             folder: None,
+            changes: if self.takes_changes() { Changes::Unread { asked_before: None } } else { Changes::None },
         })
     }
 
@@ -283,6 +292,20 @@ impl TaskForm {
         unconfirmed: Option<&RunActivity>,
         current: &AccountNow,
     ) -> Option<PreparedTask> {
+        if self.takes_changes() {
+            // Whether it is the same wish the changes say, which are not read yet.
+            let run = unconfirmed
+                .filter(|run| run.phase == RunPhase::Unconfirmed && current.id.as_ref() == Some(&run.account));
+            let asked_before = run.and_then(|run| {
+                Some(Box::new(AskedBefore {
+                    request: run.request_id.clone(),
+                    body: run.request_body.clone()?,
+                    folder: run.order.as_ref()?.folder.clone(),
+                }))
+            });
+            let changes = Changes::Unread { asked_before };
+            return self.prepare(values, current).map(|prepared| PreparedTask { changes, ..prepared });
+        }
         if let Some(run) = unconfirmed.filter(|r| r.phase == RunPhase::Unconfirmed)
             && let Some(body) = &run.request_body
             && self.is_what_was_sent(values, body)
@@ -295,6 +318,7 @@ impl TaskForm {
                 epoch: current.epoch,
                 resend_of: Some(run.request_id.clone()),
                 folder: run.order.as_ref().map(|order| order.folder.clone()),
+                changes: Changes::None,
             });
         }
         self.prepare(values, current)
@@ -311,9 +335,53 @@ pub struct PreparedTask {
     epoch: AccountEpoch,
     resend_of: Option<RequestId>,
     folder: Option<CanonicalDirectory>,
+    changes: Changes,
+}
+
+/// What a task has of the changes of a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Changes {
+    /// It takes none, or has them.
+    None,
+    /// It is not sent before it has them.
+    Unread {
+        /// The task before, which the cloud never answered for.
+        asked_before: Option<Box<AskedBefore>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AskedBefore {
+    request: RequestId,
+    body: Vec<u8>,
+    folder: CanonicalDirectory,
 }
 
 impl PreparedTask {
+    /// Whether the changes of the chosen project are still to be read, for [`Self::with_changes`].
+    pub const fn lacks_changes(&self) -> bool {
+        matches!(self.changes, Changes::Unread { .. })
+    }
+
+    /// The task with the `changes` of the project `folder`. The same changes of the same project as the cloud never
+    /// answered for are the same wish, which is not paid for twice.
+    pub fn with_changes(mut self, changes: &str, folder: &CanonicalDirectory) -> Option<Self> {
+        let Changes::Unread { asked_before } = std::mem::replace(&mut self.changes, Changes::None) else {
+            return Some(self);
+        };
+        let mut task: Value = serde_json::from_slice(&self.task).ok()?;
+        task["input"][CHANGES] = json!(changes);
+        let is_the_same = |before: &AskedBefore| {
+            before.folder == *folder && serde_json::from_slice::<Value>(&before.body).is_ok_and(|body| body == task)
+        };
+        if let Some(before) = asked_before.filter(|before| is_the_same(before)) {
+            (self.task, self.resend_of) = (before.body, Some(before.request));
+        } else {
+            self.task = serde_json::to_vec(&task).ok()?;
+        }
+        Some(self)
+    }
+
     pub const fn account(&self) -> &AccountId {
         &self.account
     }
@@ -349,6 +417,9 @@ impl PreparedTask {
         folder: CanonicalDirectory,
     ) -> Result<(AccountId, CloudToolCall), DomainError> {
         self.check_current(current)?;
+        if self.lacks_changes() {
+            return Err(DomainError::InvalidCall);
+        }
         let folder = self.folder.unwrap_or(folder);
         let order = TaskOrder { kind: Some(self.kind), folder, session: None };
         let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task) };

@@ -182,6 +182,10 @@ impl Own<'_, CloudScope> {
 `,
 }
 
+/** What of that host counts as looked through. It is a list of its own: which files of the application are on theirs says
+ * nothing of a small host whose parts happen to be called the same. */
+const SMALL = ["settings.rs"]
+
 const tree = (): Tree => new Map(Object.entries(HOST_SOURCES).map(([file, code]) => [IN + file, code]))
 const found = (files: Tree, options?: HostCheckOptions) => {
   const messages: string[] = []
@@ -189,7 +193,7 @@ const found = (files: Tree, options?: HostCheckOptions) => {
     files,
     { name: "codepuppy-desktop", dir: APP },
     (rule, _crate, location, message) => messages.push(rule + " " + location.slice(IN.length) + ": " + message),
-    options,
+    { lookedThrough: SMALL, ...options },
   )
   return messages
 }
@@ -308,7 +312,7 @@ const realDesignScopes = (planTables as PlanTablesSnapshot).tables.designScopes 
 test("G5: B1 host-methods report scans every production file of src/application, sorts new first, and compact stays under 6000 chars", () => {
   const before = add("drafts.rs", "impl HostCore {\n    fn old_hint(&mut self) {\n        self.cloud.ask(1);\n    }\n}")(tree())
   const after = add("cloud.rs", "impl HostCore {\n    fn new_hint(&mut self) {\n        self.windows.redraw(1);\n    }\n}")(before)
-  const report = analyzeHostMethods(after, { name: "codepuppy-desktop", dir: APP }, { priorFiles: before })
+  const report = analyzeHostMethods(after, { name: "codepuppy-desktop", dir: APP }, { lookedThrough: SMALL, priorFiles: before })
   expect(report.kind).toBe("report")
   expect(report.counts.totalFiles).toBe(Object.keys(HOST_SOURCES).length)
   expect(report.counts.totalHints).toBe(3)
@@ -333,7 +337,7 @@ test("G5: B2 five reviewed answers stand beside (file, method, touchDigest) and 
     "not clear",
   ])
   const withWin = add("settings.rs", "impl HostCore {\n    fn only_win(&mut self) {\n        self.windows.redraw(1);\n    }\n}")(tree())
-  const baseReport = analyzeHostMethods(withWin, { name: "codepuppy-desktop", dir: APP })
+  const baseReport = analyzeHostMethods(withWin, { name: "codepuppy-desktop", dir: APP }, { lookedThrough: SMALL })
   const hint = baseReport.hints.find(h => h.file === "settings.rs" && h.method === "only_win")!
   expect(hint).toBeDefined()
   expect(hint.touchDigest).toMatch(/^[0-9a-f]{16}$/)
@@ -352,7 +356,7 @@ test("G5: B2 five reviewed answers stand beside (file, method, touchDigest) and 
   // Mutating what `only_win` touches changes its touchDigest and voids the previously exempt answer.
   const mutated = edit("settings.rs", "self.windows.redraw(1);", "self.cloud.ask(1);")(withWin)
   const reviewed: ReviewedHint[] = [{ file: "settings.rs", method: "only_win", touchDigest: hint.touchDigest, answer: "window", reason: "window only" }]
-  const mutatedReport = analyzeHostMethods(mutated, { name: "codepuppy-desktop", dir: APP }, { reviewed })
+  const mutatedReport = analyzeHostMethods(mutated, { name: "codepuppy-desktop", dir: APP }, { lookedThrough: SMALL, reviewed })
   expect(mutatedReport.voidAnswers).toHaveLength(1)
   expect(mutatedReport.voidAnswers[0]!.method).toBe("only_win")
   expect(mutatedReport.voidAnswers[0]!.actualDigest).not.toBe(hint.touchDigest)
@@ -362,7 +366,7 @@ test("G5: B2 five reviewed answers stand beside (file, method, touchDigest) and 
 test("G5: B3 a method moved from an enforced file into an unlisted file is reported by name and never vanishes", () => {
   const before = add("settings.rs", "impl HostCore {\n    fn moved_method(&mut self) {\n        self.cloud.ask(1);\n        self.drafts.revision += 1;\n    }\n}")(tree())
   expect(found(before)).toEqual([])
-  const priorEnforced = enforcedMethodIndex(before, { name: "codepuppy-desktop", dir: APP })
+  const priorEnforced = enforcedMethodIndex(before, { name: "codepuppy-desktop", dir: APP }, SMALL)
   expect(priorEnforced.get("moved_method")).toBe("settings.rs")
 
   // Move `moved_method` out of enforced `settings.rs` into unlisted `drafts.rs`.
@@ -370,7 +374,7 @@ test("G5: B3 a method moved from an enforced file into an unlisted file is repor
   expect(found(after, { priorEnforced })).toEqual([
     expect.stringContaining("host-core-method " + at(after, "drafts.rs", "fn moved_method") + "moved_method moved from enforced settings.rs into unlisted drafts.rs"),
   ])
-  const report = analyzeHostMethods(after, { name: "codepuppy-desktop", dir: APP }, { priorFiles: before })
+  const report = analyzeHostMethods(after, { name: "codepuppy-desktop", dir: APP }, { lookedThrough: SMALL, priorFiles: before })
   expect(report.movedFromEnforced).toEqual([expect.objectContaining({ method: "moved_method", from: "settings.rs", to: "drafts.rs" })])
   expect(report.hints.find(h => h.method === "moved_method")?.movedFromEnforced).toBe("settings.rs")
 })
@@ -431,8 +435,14 @@ test("G5: B4 scope reconciliation reads both use_cases.rs and Design §6.14 with
   expect(diff.missingScope.map(d => d.group)).toEqual(["Phantom"])
 })
 
+/** The list of the application without the files these cases take for ones that are only observed, so that they say the
+ * same once such a file is on the list. */
+const PARTLY = LOOKED_THROUGH.filter(file => !["cloud.rs", "models.rs", "system/papers.rs"].includes(file))
+/** What is said of the application, by its own list. */
+const foundReal = (files: Tree, options?: HostCheckOptions) => found(files, { lookedThrough: LOOKED_THROUGH, ...options })
+
 test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one that reaches into another fails", () => {
-  expect(found(real)).toEqual([])
+  expect(foundReal(real)).toEqual([])
   expect(LOOKED_THROUGH.filter(file => !real.has(IN + file))).toEqual([])
   expect(LOOKED_THROUGH).toContain("runtimes.rs")
   for (const [file, code, mark, rule] of [
@@ -445,12 +455,12 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
     ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.kernel.lane(LaneName::Files).close();\n    }\n}", "self.kernel.lane", "host-core-reach"],
   ] as const) {
     const changed = add(file, code)(real)
-    expect(found(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])
+    expect(foundReal(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])
   }
   // A listed module covers its folder: the same method without the second use case is found there for where it stands, too.
   expect(LOOKED_THROUGH).toContain("conversation.rs")
   const astray = add("conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}")(real)
-  expect(found(astray)).toEqual([
+  expect(foundReal(astray)).toEqual([
     expect.stringMatching(/^host-core-method conversation\/sending\.rs:\d+: forget .*touches approvals alone/),
     expect.stringContaining("use-case-state " + at(astray, "conversation/sending.rs", "mem::take")),
   ])
@@ -459,33 +469,33 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
   // so does `shows_account`, whose file is enforced as well, via `(self).cloud`. `open_uninstall_help` is in a file that is only observed:
   // its answer is void in the report, and the gate stays scoped to enforced files.
   const voidedRuntime = edit("runtimes.rs", "match effect {}", "let _ = &self.runtimes;\n        match effect {}")(real)
-  expect(found(voidedRuntime)).toEqual([expect.stringContaining('runtimes_effect')])
-  expect(found(voidedRuntime)[0]).toContain("void")
+  expect(foundReal(voidedRuntime)).toEqual([expect.stringContaining('runtimes_effect')])
+  expect(foundReal(voidedRuntime)[0]).toContain("void")
   const parenVoid = edit("account/overview.rs", "!self.windows.on_page(Surface::Account).is_empty()", "let _ = &(self).cloud;\n        !self.windows.on_page(Surface::Account).is_empty()")(real)
   expect(LOOKED_THROUGH).toContain("account/overview.rs")
-  expect(found(parenVoid)).toEqual([expect.stringMatching(/^host-core-method account\/overview\.rs:\d+: shows_account .*reviewed answer "window" is void/)])
+  expect(foundReal(parenVoid)).toEqual([expect.stringMatching(/^host-core-method account\/overview\.rs:\d+: shows_account .*reviewed answer "window" is void/)])
   const observedVoid = edit("system/papers.rs", "self.windows.ask_system(window, SystemAsk::OpenLink(UNINSTALL_URL", "let _ = &(self).cloud;\n        self.windows.ask_system(window, SystemAsk::OpenLink(UNINSTALL_URL")(real)
-  expect(LOOKED_THROUGH).not.toContain("system/papers.rs")
-  expect(found(observedVoid)).toEqual([])
+  expect(PARTLY).not.toContain("system/papers.rs")
+  expect(foundReal(observedVoid, { lookedThrough: PARTLY })).toEqual([])
   for (const [changed, file, method] of [[parenVoid, "account/overview.rs", "shows_account"], [observedVoid, "system/papers.rs", "open_uninstall_help"]] as const) {
     expect(analyzeHostMethods(changed, { name: "codepuppy-desktop", dir: APP }).voidAnswers, file).toEqual([expect.objectContaining({ file, method })])
   }
   // C real workspace: `(self).models` in enforced `startup.rs` is caught identically to `self.models`.
   const parenStartup = add("startup.rs", "impl HostCore {\n    fn paren_models(&self) -> bool {\n        (self).models.is_known()\n    }\n}")(real)
-  expect(found(parenStartup)).toEqual([expect.stringContaining("paren_models")])
+  expect(foundReal(parenStartup)).toEqual([expect.stringContaining("paren_models")])
 
   // B3 real workspace RED CASE 1: moving an enforced method out of `startup.rs` into unlisted `models.rs` fails by name.
-  const priorEnforced = enforcedMethodIndex(real, { name: "codepuppy-desktop", dir: APP })
+  const priorEnforced = enforcedMethodIndex(real, { name: "codepuppy-desktop", dir: APP }, PARTLY)
   expect(priorEnforced.get("restore_models")).toBe("startup.rs")
   const movedReal = both(
     edit("startup.rs", "    fn restore_models(", "    fn _removed_restore_models("),
     add("models.rs", "impl HostCore {\n    fn restore_models(&mut self) {\n        let _ = &self.models;\n    }\n}"),
   )(real)
-  expect(found(movedReal, { priorEnforced })).toContainEqual(expect.stringContaining("restore_models moved from enforced startup.rs into unlisted models.rs"))
+  expect(foundReal(movedReal, { lookedThrough: PARTLY, priorEnforced })).toContainEqual(expect.stringContaining("restore_models moved from enforced startup.rs into unlisted models.rs"))
 
   // B3 real workspace RED CASE 2: placing a `settings`-only method in unlisted `models.rs` is caught by enforced-scope guard even without priorEnforced.
   const leakedScope = add("models.rs", "impl HostCore {\n    fn moved_from_settings(&mut self) {\n        let _ = &self.settings;\n    }\n}")(real)
-  expect(found(leakedScope)).toEqual([expect.stringContaining("moved_from_settings")])
+  expect(foundReal(leakedScope, { lookedThrough: PARTLY })).toEqual([expect.stringContaining("moved_from_settings")])
 
   // B4 real workspace: 17 registered scopes in use_cases.rs match all 17 rows in Design §6.14 (Sites & ToolRules present).
   const realCases = readHostUseCases(real, { name: "codepuppy-desktop", dir: APP })

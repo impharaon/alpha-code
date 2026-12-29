@@ -471,15 +471,18 @@ impl SessionService {
         self.account_seen = AccountSeen::Known(account);
     }
 
-    /// What an earlier run kept, as it is for the account that is known by now.
-    pub(crate) fn for_this_account(&mut self, texts: UnsentTexts) -> UnsentTexts {
+    /// What an earlier run kept, as it is for the account that is known by now. A comment that is being written is of no
+    /// message, so it is there whoever is signed in.
+    pub(crate) fn for_this_account(&mut self, mut texts: UnsentTexts) -> UnsentTexts {
         let AccountSeen::Known(account) = self.account_seen.clone() else { return texts };
+        let writing = std::mem::take(&mut texts.writing);
         let mut earlier = Self::default();
         earlier.snapshot.unsent.given_back.clone_from(&self.snapshot.unsent.given_back);
         earlier.unsent_read(texts);
         earlier.account_is(account);
         earlier.snapshot.sync_outgoing_to_unsent();
         self.returned_queued.append(&mut earlier.returned_queued);
+        earlier.snapshot.unsent.writing = writing;
         earlier.snapshot.unsent
     }
 

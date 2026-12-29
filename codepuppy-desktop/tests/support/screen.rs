@@ -9,9 +9,6 @@
 //! opens. The windows open behind the keyboard and leave the focus where it is.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "driver.rs"]
-mod driver;
-
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -24,9 +21,11 @@ use std::time::{Duration, Instant};
 
 use codepuppy_ui::host::{App, AppHandle, ElementInfo, Tx, write_png};
 use codepuppy_ui::{ColorMode, Palette, Swatch};
-use driver::SOCKET;
-pub use driver::{driver_at, is_unseen, make_driver};
 use serde_json::{Value, json};
+
+// The driver is in the program once, whoever of the two asks for it.
+use super::supervised::driver::SOCKET;
+pub use super::supervised::driver::{driver_at, is_unseen, make_driver};
 
 /// Names a folder that keeps the pictures.
 pub const PICTURES: &str = "CODEPUPPY_ON_SCREEN_PICTURES";

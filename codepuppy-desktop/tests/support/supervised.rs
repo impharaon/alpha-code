@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 #[path = "driver.rs"]
-mod driver;
+pub mod driver;
 #[path = "home.rs"]
 mod home;
 

@@ -1565,6 +1565,7 @@ impl SessionService {
         self.edit_draft(key.clone(), |draft| {
             (draft.text, draft.attachments, draft.mentions, draft.revisions) = (text, attachments, mentions, revisions);
             draft.made_of = None;
+            draft.awaits_files_of.clear();
         });
         // Also when the message says what was there.
         self.keep_draft(&key);

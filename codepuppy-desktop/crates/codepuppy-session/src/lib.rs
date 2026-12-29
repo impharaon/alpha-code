@@ -138,6 +138,11 @@ pub struct Draft {
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) made_of: Option<MessageId>,
+    /// The messages in it of which an engine said the words, while what was kept of them here could not be read. Once it can
+    /// be, their files come along ([`Self::files_come`]), whatever the user wrote since. One that was sent or emptied waits
+    /// for none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) awaits_files_of: BTreeSet<MessageId>,
 }
 
 impl Draft {
@@ -172,22 +177,38 @@ impl Draft {
     }
 
     /// What was written before goes before what is here. The two are another message than either was.
-    pub(crate) fn put_before(
-        &mut self,
-        text: &str,
-        mut attachments: Vec<AttachmentRef>,
-        mentions: Vec<composer::Mention>,
-        revisions: BTreeMap<String, FileVersion>,
-    ) {
-        (self.text, self.made_of) = (on_its_way::joined(text, &self.text), None);
+    pub(crate) fn put_before(&mut self, before: Self) {
+        let Self { text, attachments, mentions, revisions, awaits_files_of, .. } = before;
+        (self.text, self.made_of) = (on_its_way::joined(&text, &self.text), None);
+        mentions.into_iter().for_each(|mention| self.mention(mention));
+        self.attached_before(attachments, revisions);
+        self.awaits_files_of.extend(awaits_files_of);
+    }
+
+    /// `attachments` were attached before those here, which `revisions` says something of. What is known of one here counts.
+    fn attached_before(&mut self, mut attachments: Vec<AttachmentRef>, revisions: BTreeMap<String, FileVersion>) {
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
-        mentions.into_iter().for_each(|mention| self.mention(mention));
         for (url, version) in revisions {
             self.revisions.entry(url).or_insert(version);
         }
         self.prune_revisions();
+    }
+
+    /// The message `id` is known by now as it was `sent`. If this waits for its files they are here from now on, and what was
+    /// picked for its words is where these are there still. All the user wrote, attached and chose since stays as it is.
+    pub(crate) fn files_come(&mut self, id: &MessageId, sent: &Self) {
+        let Self { attachments, mentions, revisions, .. } = sent;
+        if !self.awaits_files_of.remove(id) || attachments.is_empty() && mentions.is_empty() {
+            return;
+        }
+        // Of two by one name the one that was picked since counts.
+        let mut picked: Vec<_> = mentions.iter().filter(|mention| !self.mentions.contains(mention)).cloned().collect();
+        picked.append(&mut self.mentions);
+        // With more in it this is another message than one that came back.
+        (self.mentions, self.made_of) = (picked, None);
+        self.attached_before(attachments.clone(), revisions.clone());
     }
 
     /// What was written `later` goes behind what is here, with everything it takes along. What was chosen for it counts.
@@ -200,6 +221,7 @@ impl Draft {
         }
         self.revisions.extend(later.revisions);
         self.prune_revisions();
+        self.awaits_files_of.extend(later.awaits_files_of);
         later.mentions.into_iter().for_each(|mention| self.mention(mention));
         if later.agent.is_some() {
             (self.agent, self.agent_of) = (later.agent, later.agent_of);

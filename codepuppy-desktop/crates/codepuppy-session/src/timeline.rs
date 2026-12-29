@@ -16,6 +16,7 @@
 //! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
 
 mod facts;
+mod given;
 mod reading;
 mod rows;
 
@@ -32,6 +33,7 @@ use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindin
 use crate::{AttachmentRef, LastAgent, LastModel};
 
 pub use facts::{MessageFacts, SaidAs, Span, TokenCount, TurnFacts, TurnPhase};
+pub use given::given_part;
 pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 

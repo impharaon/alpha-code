@@ -10,7 +10,8 @@
 use std::sync::Arc;
 
 use codepuppy_contracts::session::{
-    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, PlannedTask, StepFile, StepResult, TaskState,
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, GivenFile, GivenFrom, PlannedTask, StepFile,
+    StepResult, TaskState,
 };
 
 use crate::tool_display::{REDACTED, is_invisible_format, sanitize, scrub_secrets};
@@ -33,6 +34,12 @@ const SHOWN_PAGES: usize = 8;
 const READ_ITEMS: usize = 500;
 /// How long one of them is at most.
 const ITEM_CHARS: usize = 400;
+/// How many files a call gives at most, how many are looked at for that, how many a task gives, and how long the name of
+/// one is at most.
+const CALL_FILES: usize = 6;
+const READ_FILES: usize = 50;
+const TASK_FILES: usize = 12;
+const NAME_CHARS: usize = 200;
 /// A text is cut at a space at most this many characters before its end, so that no half of a secret is left that
 /// nothing recognises.
 const LOOK_BACK: usize = 512;
@@ -183,6 +190,33 @@ pub fn pages_found<'a>(pages: impl IntoIterator<Item = (&'a str, Option<&'a str>
         found.push(FoundPage { url, title, address, host });
     }
     StepResult::Pages(list(found, SHOWN_PAGES, false))
+}
+
+/// The files a call gave, each with where it stands in what the call answered, its media type and the path or the name it
+/// goes by. `None` without any.
+pub fn files_given<'a>(files: impl IntoIterator<Item = (usize, &'a str, Option<&'a str>)>) -> Option<StepResult> {
+    let file = |(index, mime, name): (usize, &str, Option<&str>)| {
+        let name = name.map(name_of).filter(|name| !name.is_empty()).unwrap_or_else(|| sanitize(mime, NAME_CHARS));
+        (!mime.is_empty()).then(|| GivenFile { index, name, from: GivenFrom::Call { mime: mime.to_owned() } })
+    };
+    let files: Vec<GivenFile> = files.into_iter().take(READ_FILES).filter_map(file).take(CALL_FILES).collect();
+    (!files.is_empty()).then(|| StepResult::Given(files.into()))
+}
+
+/// The files the task `run` of the cloud made, each by its id there and its name. `None` without any.
+pub fn files_of_task<'a>(run: &str, files: impl IntoIterator<Item = (Option<&'a str>, &'a str)>) -> Option<StepResult> {
+    let file = |(index, (id, name)): (usize, (Option<&str>, &str))| {
+        let from = GivenFrom::Task { run: run.to_owned(), id: id.map(str::to_owned) };
+        Some(GivenFile { index, name: name_of(name), from }).filter(|file| !file.name.is_empty())
+    };
+    let files: Vec<GivenFile> = files.into_iter().enumerate().filter_map(file).take(TASK_FILES).collect();
+    (!files.is_empty() && !run.is_empty()).then(|| StepResult::Given(files.into()))
+}
+
+/// What the file at `path` is called. Where it is on this computer is not said.
+fn name_of(path: &str) -> String {
+    let name = path.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    sanitize(&scrub_secrets(&sanitize(name, usize::MAX)), NAME_CHARS)
 }
 
 /// Where `url` leads without the name and password of anybody, how it is shown, and whose page it is.

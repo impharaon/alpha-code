@@ -64,6 +64,26 @@ pub enum StepResult {
     Tasks(Arc<[PlannedTask]>),
     /// What the user was asked, all of it, and what they answered.
     Answers(Arc<[AnsweredQuestion]>),
+    /// Files it gave beside its words.
+    Given(Arc<[GivenFile]>),
+}
+
+/// A file a call gave beside its words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GivenFile {
+    /// Where it stands in what the call answered.
+    pub index: usize,
+    pub name: String,
+    pub from: GivenFrom,
+}
+
+/// Who has a file a call gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GivenFrom {
+    /// The call itself, as this media type.
+    Call { mime: String },
+    /// It is saved with the files of the task `run` of the cloud, which calls it `id`.
+    Task { run: String, id: Option<String> },
 }
 
 /// A question the assistant asked, once the user answered.

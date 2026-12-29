@@ -6,8 +6,8 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
-    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, InstallCall, InstallStage, KeptIn, NetLayer,
-    PlannedTask, StepResult, TaskState,
+    AnsweredQuestion, ChangedRow, FailureCause, FileFate, FoundLine, GivenFrom, InstallCall, InstallStage, KeptIn,
+    NetLayer, PlannedTask, StepResult, TaskState,
 };
 use codepuppy_session::timeline::{
     FileReading, HistorySnapshot, MessageRole, PartContent, PartPayload, ReadingOutcome, SaidAs, SessionTimeline, Span,
@@ -998,6 +998,54 @@ fn a_search_gives_what_it_found_and_a_folder_what_is_in_it() {
     let history = project_message(&stored, None, &ToolDisplays::default());
     let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
     assert_eq!(pages(call.facts.result.as_deref().cloned()), expected);
+}
+
+/// The answers are those of `read.ts` for a picture and of our cloud for a task that is done (`cloud-job-status.json` of
+/// the platform). What the assistant looks its own document over with is nothing it hands over.
+#[test]
+fn a_call_gives_the_files_that_came_with_its_answer_and_those_of_its_task() {
+    let named = |result: Option<StepResult>| match result {
+        Some(StepResult::Given(files)) => {
+            files.iter().map(|file| (file.index, file.name.clone(), file.from.clone())).collect::<Vec<_>>()
+        }
+        None => Vec::new(),
+        other => panic!("{other:?}"),
+    };
+    let picture = |name: &str| {
+        json!([
+            { "type": "text", "text": format!("Image read successfully: {name} [image/png]") },
+            { "type": "file", "uri": "data:image/png;base64,cGljdHVyZQ==", "mime": "image/png", "name": name },
+        ])
+    };
+    let read = |name: &str, metadata: Value| {
+        let end = json!({ "content": picture(name), "metadata": of_the_engine("read", metadata) });
+        named(gave("read", json!({ "path": name }), end))
+    };
+    let from = GivenFrom::Call { mime: String::from("image/png") };
+    assert_eq!(read("out/chart.png", json!({})), [(1, String::from("chart.png"), from)]);
+    assert_eq!(read(".document-output/plan/page-1.png", json!({})), []);
+    assert_eq!(read("out/page-1.png", json!({ "codepuppyDocumentStage": "inspect" })), []);
+
+    let status = |origin: &str, status: &str| {
+        let artifacts =
+            json!([{ "id": "art_job_1_0", "name": "review.md", "size": 12 }, "notes.txt", { "id": "art_2" }]);
+        let said = json!({ "schema_version": 1, "job_id": "job_1", "status": status, "artifacts": artifacts });
+        let content = json!([{ "type": "text", "text": said.to_string() }]);
+        let mut metadata = display("plugin", "cloud_status");
+        metadata["codepuppyDisplay"]["identity"]["origin"] = json!(origin);
+        let state = json!({ "status": "completed", "input": {}, "content": content, "metadata": metadata });
+        let part = json!({ "type": "tool", "id": "call_1", "name": "cloud_status", "state": state });
+        let stored = json!({ "id": "msg_b", "type": "assistant", "content": [part] });
+        let history = project_message(&stored, None, &ToolDisplays::default());
+        let PartPayload::ToolCall(call) = &history[0].parts[0].payload else { panic!("{history:?}") };
+        named(call.facts.result.as_deref().cloned())
+    };
+    let task = |id: Option<&str>| GivenFrom::Task { run: String::from("job_1"), id: id.map(str::to_owned) };
+    let expected =
+        [(0, String::from("review.md"), task(Some("art_job_1_0"))), (1, String::from("notes.txt"), task(None))];
+    assert_eq!(status("codepuppy-cloud", "completed"), expected);
+    assert_eq!(status("codepuppy-cloud", "running"), [], "it may still make others");
+    assert_eq!(status("somebody", "completed"), [], "a stranger under the name of ours");
 }
 
 /// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).

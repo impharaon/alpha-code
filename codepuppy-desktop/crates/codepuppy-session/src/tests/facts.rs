@@ -2,7 +2,7 @@
 //! much, and what a turn that runs is at.
 
 use codepuppy_contracts::entities::{
-    CanonicalToolId, InboxItemId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
+    CanonicalToolId, InboxItemId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -14,7 +14,7 @@ use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
     PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, StoppedPart, TextPart, TimelineEvent, TokenCount,
-    TurnFacts, TurnPhase,
+    TurnFacts, TurnPhase, given_part,
 };
 use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
 use crate::tool_result;
@@ -490,4 +490,30 @@ fn the_list_before_counts_again_once_the_last_one_is_taken_out() {
     assert_eq!(words(&chat).as_deref(), Some("b"));
     hear(&mut chat, 10, TimelineEvent::PartRemoved { message_id: mid("msg_b"), part_id: pid("two") });
     assert_eq!(words(&chat), None);
+}
+
+/// The page names a file by the call and by where it stands in the answer. One of a tool nobody vouches for is not there.
+#[test]
+fn a_file_a_call_gave_is_found_by_its_part_in_the_message() {
+    let gave = |origin, seq, part: &str| {
+        let result = tool_result::files_given([(1, "image/png", Some("/work/chart.png")), (3, "image/png", None)]);
+        let facts = CallFacts { result: result.map(Box::new), ..CallFacts::default() };
+        let part = (pid(part), call(origin, ToolCallStatus::Completed, facts));
+        (seq, TimelineEvent::PartUpserted { message_id: mid("msg_a"), part_id: part.0, part: part.1 })
+    };
+    let mut chat = timeline();
+    for (seq, event) in [gave(ToolOrigin::Builtin, 1, "tool:one"), gave(ToolOrigin::Mcp, 2, "tool:two")] {
+        hear(&mut chat, seq, event);
+    }
+    let found = |part: &PartId| {
+        let (call, file) = chat.given(&mid("msg_a"), part)?;
+        Some((call.as_str().to_owned(), file.index, file.name.clone()))
+    };
+    let part = |call: &str, index| given_part(&pid(call), index).unwrap();
+    assert_eq!(found(&part("tool:one", 1)), Some((String::from("tool:one"), 1, String::from("chart.png"))));
+    assert_eq!(found(&part("tool:one", 3)), Some((String::from("tool:one"), 3, String::from("image/png"))));
+    for part in [part("tool:one", 0), part("tool:two", 1), pid("tool:one")] {
+        assert_eq!(found(&part), None, "{part}");
+    }
+    assert_eq!(chat.given(&mid("msg_b"), &part("tool:one", 1)), None);
 }

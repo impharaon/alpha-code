@@ -462,9 +462,10 @@ pub(crate) fn ringed(control: El, palette: &Palette) -> El {
 
 /// The look of a field while the text goes to it: a line inside the edge and a soft one around it. Rune
 /// draws one ring per element, so the soft one is on a frame around `field` with the same edge.
-pub(crate) fn field_ringed(field: El, corner: f32, palette: &Palette) -> El {
-    let field = field.focus_within_ring(1.0, -1.0, palette.focus_ring.color());
-    row().radius(corner).focus_within_ring(3.0, 0.0, palette.overlay_active.color()).child(field.grow(1.0).shrink())
+pub(crate) fn field_ringed(field: El, corner: f32, theme: &DesktopTheme) -> El {
+    let [line, soft] = [theme.palette.focus_ring, theme.palette.overlay_active].map(|swatch| theme.of_keyboard(swatch));
+    let field = field.focus_within_ring(1.0, -1.0, line);
+    row().radius(corner).focus_within_ring(3.0, 0.0, soft).child(field.grow(1.0).shrink())
 }
 
 /// `control` changes softly under the pointer.

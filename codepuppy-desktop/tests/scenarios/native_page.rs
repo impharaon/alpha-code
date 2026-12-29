@@ -321,6 +321,8 @@ fn main() {
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
     let mut app = App { rt: opened(shell.headless(size, Env::new(false, SCALE))), machine: &machine, catalog };
+    // As the released one was used: its window had the keyboard.
+    app.rt.window_focus(true);
 
     app.begins(look == "dark", page);
     app.shows(page);

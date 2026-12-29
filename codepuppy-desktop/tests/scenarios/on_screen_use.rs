@@ -31,7 +31,6 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -345,15 +344,11 @@ fn is_dropped(desk: &Desk) {
 /// What is typed goes to the program in front, whoever that is, so nothing is typed while it is another one. A key that
 /// is sent to this one all the same would say nothing: the system hands it none then.
 fn is_denied(desk: &Desk) {
-    // Told at the end: it hides nothing of what else goes wrong.
-    let claims = RefCell::new(Vec::new());
     let is_without_it = |draft: &str, when: &str, picture: &str| {
         assert!(!desk.has_the_keyboard(), "{when}: the system gave the window the keyboard");
         assert_ne!(desk.outside.in_front(), desk.process, "{when}: it came to the front");
         assert_eq!(desk.draft(), draft, "{when}");
-        if desk.keep(picture).shows_a_caret(COMPOSER) {
-            claims.borrow_mut().push(when.to_owned());
-        }
+        assert!(!desk.keep(picture).shows_a_caret(COMPOSER), "{when}: a caret says that the window has the keyboard");
     };
     is_without_it("", "after it opened", "2x-23-opened");
     // The mouse gives it the field, and not the keyboard: another program is in front.
@@ -369,7 +364,6 @@ fn is_denied(desk: &Desk) {
     desk.leaves_the_keyboard();
     thread::sleep(A_MOMENT);
     is_without_it(HEARD, "after the user went elsewhere", "2x-24-left");
-    assert_eq!(claims.take(), Vec::<String>::new(), "a caret says that the window has the keyboard");
 }
 
 // ── the size ────────────────────────────────────────────────────────────────────────────────

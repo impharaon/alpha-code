@@ -3,7 +3,7 @@
 //! the design tokens in [`crate::tokens`].
 
 use codepuppy_contracts::entities::RiskClassification;
-use rune::{Cursor, Cx, Env, Family, HelpLook, Side};
+use rune::{Color, Cursor, Cx, Env, Family, HelpLook, Side};
 
 pub use crate::tokens::{Palette, Shadows, Swatch, ToneColors};
 use crate::tokens::{focus, leading, motion, radius, weight};
@@ -193,6 +193,8 @@ pub struct DesktopTheme {
     pub shadows: &'static Shadows,
     pub typography: Typography,
     pub tokens: crate::DesignTokens,
+    /// Whether what is typed goes to the window. While another one has the keyboard, no field looks as if it had it.
+    pub has_keyboard: bool,
 }
 
 impl DesktopTheme {
@@ -207,7 +209,14 @@ impl DesktopTheme {
             shadows: Shadows::for_mode(mode),
             typography,
             tokens: crate::DesignTokens::for_font_size(typography.body_font_size),
+            has_keyboard: true,
         }
+    }
+
+    /// The colour of what says that the text goes into a field, its caret and the lines around it: `swatch`, or none
+    /// while the window does not have the keyboard.
+    pub(crate) fn of_keyboard(&self, swatch: Swatch) -> Color {
+        if self.has_keyboard { swatch.color() } else { Color::TRANSPARENT }
     }
 
     /// [`Self::resolve`] with the appearance Rune reports for the window.
@@ -271,8 +280,6 @@ pub fn dress_app<S: 'static>(app: rune::App<S>) -> rune::App<S> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use rune::Color;
-
     use super::*;
 
     #[test]

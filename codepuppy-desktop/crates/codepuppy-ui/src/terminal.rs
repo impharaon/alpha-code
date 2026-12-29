@@ -414,7 +414,7 @@ where
         },
     );
     // While it has the keyboard, the frame of the stage says so: the cursor blinks either way.
-    let line = if parts.has_focus { theme.palette.focus_ring } else { theme.palette.border };
+    let line = if parts.has_focus && theme.has_keyboard { theme.palette.focus_ring } else { theme.palette.border };
     col()
         .key(stage_key(key))
         .role("none")

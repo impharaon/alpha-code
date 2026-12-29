@@ -9,7 +9,7 @@ use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, IconButton, NodeKey, OptionalLabel, Part, Role, UiIntent, Width};
 use crate::i18n::Message;
 use crate::icons::{IconName, icon};
-use crate::theme::{Palette, Swatch};
+use crate::theme::{DesktopTheme, Palette, Swatch};
 use crate::tokens::{leading, radius};
 use crate::widgets::TextBox;
 
@@ -78,8 +78,8 @@ struct Frame {
 }
 
 /// The frame of a plain field keyed `key` around `inside`.
-pub(crate) fn field_frame(palette: &Palette, key: &str, inside: El) -> El {
-    Frame::new(palette, true, false).drawn(palette, key, vec![inside.grow(1.0).shrink()])
+pub(crate) fn field_frame(theme: &DesktopTheme, key: &str, inside: El) -> El {
+    Frame::new(theme.palette, true, false).drawn(theme, key, vec![inside.grow(1.0).shrink()])
 }
 
 impl Frame {
@@ -106,7 +106,8 @@ impl Frame {
     }
 
     /// The frame keyed `{key}:frame` with `inside` side by side in it.
-    fn drawn(self, palette: &Palette, key: &str, inside: Vec<El>) -> El {
+    fn drawn(self, theme: &DesktopTheme, key: &str, inside: Vec<El>) -> El {
+        let palette = theme.palette;
         let mut field = row().w_full().items_center().radius(self.corner).fill(self.fill.color()).children(inside);
         if let Some(line) = self.line {
             field = outlined(field, line);
@@ -122,7 +123,7 @@ impl Frame {
             let field = outlined(field, line.foreground).outline(3.0, 0.0, line.surface.color());
             return row().key(format!("{key}:frame")).role("none").w_full().child(soft(field));
         }
-        field_ringed(soft(field), self.corner, palette).key(format!("{key}:frame")).role("none").w_full()
+        field_ringed(soft(field), self.corner, theme).key(format!("{key}:frame")).role("none").w_full()
     }
 }
 
@@ -284,7 +285,7 @@ impl Part for TextField {
             frame.corner = radius::MD;
         }
         let inside = lead.into_iter().chain([text.grow(1.0).shrink()]).chain(suffix).collect();
-        around.drawn(draw, &self.key, frame.drawn(palette, &self.key, inside))
+        around.drawn(draw, &self.key, frame.drawn(draw.theme, &self.key, inside))
     }
 }
 
@@ -421,7 +422,7 @@ impl Part for TextArea {
             let count = draw.line(count, TextSize::Micro, Weight::Regular, palette.text_muted);
             row().w_full().justify_end().child(count.font_features([(*b"tnum", 1)]))
         });
-        let field = frame.drawn(palette, &self.key, vec![text.grow(1.0).shrink()]);
+        let field = frame.drawn(draw.theme, &self.key, vec![text.grow(1.0).shrink()]);
         let field = col().key(format!("{}:field", self.key)).role("none").w_full().gap(6.0).child(field);
         around.drawn(draw, &self.key, field.children(count))
     }
@@ -548,13 +549,14 @@ impl Part for SearchField {
             let ground = |inset: f32, fill: Swatch| {
                 let (at, thick) = (Some(inset), 16.0 - inset);
                 let ground = el().pin(at, at, at, at).radius(radius::MD - inset).a11y_hidden();
-                ground.focus_ring_for(&*self.key, thick, -thick, fill.color()).focus_ring_always()
+                ground.focus_ring_for(&*self.key, thick, -thick, draw.theme.of_keyboard(fill)).focus_ring_always()
             };
             let field = row().key(format!("{}:frame", self.key)).role("none").w_full().items_center();
             let field = field.radius(radius::MD).fill(palette.muted_background.color());
             let field = field.child(ground(0.0, palette.panel_background)).child(ground(0.0, palette.accent_border));
             let field = field.child(ground(1.0, palette.panel_background)).child(text.grow(1.0).shrink()).children(end);
-            return outlined(field, palette.border_faint).focus_within_ring(1.5, 0.0, palette.accent.color());
+            let line = draw.theme.of_keyboard(palette.accent);
+            return outlined(field, palette.border_faint).focus_within_ring(1.5, 0.0, line);
         }
         let frame = Frame {
             fill: palette.muted_background,
@@ -565,7 +567,8 @@ impl Part for SearchField {
             is_invalid: false,
         };
         let lead = row().pl(10.0).child(icon(IconName::Search, 14.0, palette.text_muted));
-        let field = frame.drawn(palette, &self.key, [lead, text.grow(1.0).shrink()].into_iter().chain(end).collect());
+        let field =
+            frame.drawn(draw.theme, &self.key, [lead, text.grow(1.0).shrink()].into_iter().chain(end).collect());
         match self.width {
             Some(width) => field.w(f32::from(width)),
             None => field,
@@ -698,7 +701,7 @@ impl Part for InlineEdit {
             least: 0.0,
         });
         let frame = Frame { corner: radius::XS, ..Frame::new(palette, true, false) };
-        let mut field = frame.drawn(palette, &self.key, vec![text.grow(1.0).shrink()]);
+        let mut field = frame.drawn(draw.theme, &self.key, vec![text.grow(1.0).shrink()]);
         if let Some(cancel) = self.cancel {
             field = field.chain_on_escape_handler(draw.press(cancel));
         }

@@ -920,7 +920,7 @@ impl Part for ComposerSurface {
         });
 
         let has_focus = format!("{key}:focus");
-        let is_focused = draw.memory.is_unfolded(&has_focus, false);
+        let is_focused = draw.theme.has_keyboard && draw.memory.is_unfolded(&has_focus, false);
         let shadow = if is_focused { draw.theme.shadows.md } else { draw.theme.shadows.sm };
         let line = if is_focused { palette.border_strong } else { palette.border };
         let memory = draw.memory.clone();

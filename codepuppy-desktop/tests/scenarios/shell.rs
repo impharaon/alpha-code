@@ -151,6 +151,29 @@ fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_
     assert!(host.shows(id_of(&rt), Surface::Settings));
 }
 
+/// A caret and the lines around a field say that what is typed goes there. While another program has the keyboard it
+/// does not: neither in a window that opened behind that one, nor after the user went there.
+#[test]
+fn a_field_looks_ready_to_be_typed_in_only_while_its_window_has_the_keyboard() {
+    let world = World::new("shell-keyboard");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    press(&mut rt, Surface::Workspace.tab_key());
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
+    press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
+    assert_eq!(focused(&rt).as_deref(), Some(feature_workspace::FOLDER_INPUT_KEY));
+    rt.pointer_move(0.0, 0.0);
+    let drawn = |rt: &mut Runtime<WindowShell>| {
+        refresh(rt);
+        rt.instances().len()
+    };
+    let behind = drawn(&mut rt);
+    rt.window_focus(true);
+    assert_eq!(drawn(&mut rt), behind + 3, "a caret and two lines");
+    rt.window_focus(false);
+    assert_eq!(drawn(&mut rt), behind);
+}
+
 /// The workspace opens beside the chat, and both take what is typed into them. A press on the same button
 /// closes it; going to another mode and back leaves it as it was.
 #[test]

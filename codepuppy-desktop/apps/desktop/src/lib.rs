@@ -41,6 +41,7 @@ pub mod bindings {
     pub mod dialog;
     pub mod gone;
     pub mod models;
+    pub mod package_tools;
     pub mod palette;
     pub mod problems;
     pub mod project_trust;

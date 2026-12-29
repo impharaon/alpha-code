@@ -1806,6 +1806,20 @@ messages! {
     }
     CustomizationCallsRecent = "customization.calls.recent" { zh: "最近 {} 次", en: "Latest {}" }
     CustomizationCallsMore = "customization.calls.more" { zh: "显示更多", en: "Show more" }
+    CustomizationToolsOf = "customization.tools.of" { zh: "筛选连接器", en: "Filter connectors" }
+    CustomizationToolsOfAll = "customization.tools.of-all" { zh: "全部连接器", en: "All connectors" }
+    CustomizationToolsWhole = "customization.tools.whole" { zh: "整组默认", en: "Group default" }
+    CustomizationToolsAllowed = "customization.tools.default-allowed" { zh: "默认（免问）", en: "Default (don’t ask)" }
+    CustomizationToolsAsked = "customization.tools.default-asked" { zh: "默认（询问）", en: "Default (ask)" }
+    CustomizationToolsDenied = "customization.tools.default-denied" { zh: "默认（停用）", en: "Default (off)" }
+    CustomizationToolFollows = "customization.tool.follows" { zh: "跟随默认", en: "Follow default" }
+    CustomizationToolAlways = "customization.tool.always" { zh: "始终启用", en: "Always allow" }
+    CustomizationToolRisk = "customization.tool.risk" { zh: "风险", en: "Risk" }
+    CustomizationToolReads = "customization.tool.reads" { zh: "只读", en: "Read-only" }
+    CustomizationToolChanges = "customization.tool.changes" { zh: "修改", en: "Makes changes" }
+    CustomizationToolDestroys = "customization.tool.destroys" { zh: "高危", en: "High risk" }
+    /// Leaves two places open: how many the search left, and how many there are.
+    CustomizationToolsFound = "customization.tools.found" { zh: "{} / {} 项", en: "{} / {} items" }
     CustomizationFiles = "customization.part.files" { zh: "附带文件", en: "Files" }
     CustomizationFile = "customization.part.file" { zh: "文件", en: "File" }
     CustomizationTool = "customization.part.tool" { zh: "工具", en: "Tool" }

@@ -37,10 +37,11 @@ use feature_customization::{
     ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
     InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
     PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
-    ToolRule, ViewProps, Written, WrittenView,
+    ToolRule, ToolsView, ViewProps, Written, WrittenView,
 };
 
 use super::automation::past_label;
+use super::package_tools::{self, KnownTools};
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
@@ -173,6 +174,8 @@ pub struct Known<'a> {
     pub project: Option<(ProjectId, CanonicalDirectory)>,
     /// What the window was asked to agree to.
     pub asked: Option<&'a ConsentView>,
+    /// The tools of the package the window shows, once they are asked for.
+    pub tools: Option<KnownTools<'a>>,
     pub is_signed_in: bool,
     pub is_checking: bool,
     /// The time, and what the clock on the wall makes of it.
@@ -565,7 +568,12 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         is_signed_in: known.is_signed_in,
         is_checking: known.is_checking,
         tab: window.tab(),
-        calls: window.calls().is_open().then(|| calls(&say, known, window)),
+        tools: shown.zip(known.tools.as_ref()).map(|(row, tools)| ToolsView {
+            query: window.tools().query.clone(),
+            only: window.tools().only.clone(),
+            list: package_tools::list(&row.package, tools, say, language),
+        }),
+        calls: window.calls().is_open().then(|| calls(&say, known, window, shown)),
         part,
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
@@ -582,9 +590,14 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     }
 }
 
-/// The calls `window` is turned to.
-fn calls(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> CallsView {
+/// The calls of the package `shown` that `window` is turned to.
+fn calls(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow, shown: Option<&PackageView>) -> CallsView {
     let (now, zone) = known.clock;
+    let title = |call: &ConnectorCall| {
+        let called =
+            |row: &PackageView| package_tools::called(&row.package, known.tools.as_ref(), call, language(known.locale));
+        shown.map_or_else(|| call.tool.clone(), called)
+    };
     let row = |call: &ConnectorCall| {
         let (word, status, took) = match call.end {
             CallEnd::Running => (Message::CustomizationCallRunning, Status::Running, None),
@@ -593,7 +606,7 @@ fn calls(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> 
         };
         CallView {
             at: past_label(call.at, now, zone, known.locale),
-            tool: call.tool.clone(),
+            tool: title(call),
             went: (word, status),
             took: took.map(|took| say.took(took)).unwrap_or_default(),
         }

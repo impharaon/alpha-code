@@ -11,6 +11,8 @@ use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, rend
 
 use super::*;
 
+mod tools;
+
 fn item(id: &str) -> ItemRef {
     ItemRef { id: PackageId::new(id).unwrap(), scope: InstallScope::Global }
 }
@@ -306,7 +308,9 @@ fn every_state_validates_and_resolves_in_both_locales() {
     ]);
     cases.extend([offer_shown("package:cloud", Some("cloud:research")), offer_shown("package:cloud", None)]);
     cases.extend([part_shown("skill:提交", true), part_shown("agent:审查员", false)]);
-    cases.extend((0..3).map(|tab| ViewProps { tab, ..showing(Shown::Package(item("package:kit"))) }));
+    let tabs = (0..3).map(PageTab::At).chain([PageTab::Tools, PageTab::Calls]);
+    cases.extend(tabs.map(|tab| ViewProps { tab, ..showing(Shown::Package(item("package:kit"))) }));
+    cases.extend(tools::states());
     for rows in [Vec::new(), three_calls()] {
         for (is_reading, is_unread) in [(false, false), (true, false), (false, true)] {
             cases.push(calls(CallsView { rows: rows.clone(), has_more: true, is_reading, is_unread }));
@@ -346,7 +350,8 @@ fn every_state_validates_and_resolves_in_both_locales() {
         skills: vec![String::from("提交")],
         ..PartText::default()
     };
-    cases.extend((0..4).map(|tab| ViewProps { tab, part: long.clone(), ..part_shown("agent:审查员", true) }));
+    let tabs = (0..4).map(PageTab::At);
+    cases.extend(tabs.map(|tab| ViewProps { tab, part: long.clone(), ..part_shown("agent:审查员", true) }));
     for look in [ToastLook::Busy, ToastLook::Success, ToastLook::Error] {
         let notice = Some(NoticeView { look, words: Message::CommonLoading.into() });
         cases.push(ViewProps { notice, consent: Some(prompt()), ..full() });
@@ -809,7 +814,7 @@ fn the_page_of_a_package_switches_updates_and_removes_it_and_leads_back() {
     assert_eq!(opened_menu(&mut rt, menu), ["开启", "检查更新", "连接测试", "移除"], "it does not lead to itself");
     assert_eq!(press(&mut rt, &menu_item_key(menu, 4)), Some(FeatureAction::Uninstall(kit.clone())));
 
-    let mut rt = runtime(ViewProps { tab: 1, ..showing(Shown::Package(kit.clone())) });
+    let mut rt = runtime(ViewProps { tab: PageTab::At(2), ..showing(Shown::Package(kit.clone())) });
     let skill = "customization/installed/all/package:kit/skill:提交";
     let shown = Shown::Part { item: kit, part: String::from("skill:提交"), from_package: true };
     assert_eq!(press(&mut rt, &open_key(skill)), Some(FeatureAction::Show(shown)));
@@ -907,7 +912,7 @@ fn the_page_of_a_skill_tells_its_text_its_files_and_where_it_is_from() {
     assert_eq!(press(&mut rt, "customization/detail-switch"), Some(off));
     let back = intent_action(&rt.state.props, UiIntent::Command(BACK_TO_PACKAGE));
     assert_eq!(back, Some(FeatureAction::Show(Shown::Package(kit))));
-    let page = view(&ViewProps { part: text, tab: 1, ..part_shown("skill:提交", true) });
+    let page = view(&ViewProps { part: text, tab: PageTab::At(1), ..part_shown("skill:提交", true) });
     let file = page.component::<Text>("customization/part-file0").unwrap();
     assert_eq!(file.words, ChoiceLabel::Text("scripts/run.sh".into()));
 
@@ -956,7 +961,7 @@ fn the_page_of_an_agent_says_how_it_runs_and_what_it_may_use() {
     let its = press(&mut rt, "customization/detail-package");
     assert_eq!(its, Some(FeatureAction::Show(Shown::Package(item("package:kit")))));
 
-    let rt = runtime(ViewProps { tab: 1, ..shown.clone() });
+    let rt = runtime(ViewProps { tab: PageTab::At(1), ..shown.clone() });
     let expected = [
         "工具 权限",
         "内置工具",
@@ -969,7 +974,7 @@ fn the_page_of_an_agent_says_how_it_runs_and_what_it_may_use() {
     ];
     assert_eq!(rows(&rt), expected, "the engine's own tools come first");
 
-    let rt = runtime(ViewProps { tab: 2, ..shown });
+    let rt = runtime(ViewProps { tab: PageTab::At(2), ..shown });
     assert!(!absent(&rt, "customization/part-skill0"));
     let plain = runtime(part_shown("agent:审查员", false));
     assert_eq!(says(&plain, "customization/detail-model").1, "模型：跟随当前对话");
@@ -977,7 +982,7 @@ fn the_page_of_an_agent_says_how_it_runs_and_what_it_may_use() {
 
 /// What stands under the last tab of the page of the package of [`kit`].
 fn calls(view: CallsView) -> ViewProps {
-    ViewProps { calls: Some(view), ..showing(Shown::Package(item("package:kit"))) }
+    ViewProps { tab: PageTab::Calls, calls: Some(view), ..showing(Shown::Package(item("package:kit"))) }
 }
 
 /// Three calls, one of each end.
@@ -1000,9 +1005,9 @@ fn three_calls() -> Vec<CallView> {
 fn a_package_with_a_connector_has_the_calls_of_its_tools_under_the_last_tab() {
     let tab = |index| list_item_key(TABS_KEY, index);
     let mut rt = runtime(showing(Shown::Package(item("package:kit"))));
-    assert_eq!(says(&rt, &tab(3)).1, "调用记录");
-    assert_eq!(press(&mut rt, &tab(1)), Some(FeatureAction::ShowTab(1)));
-    assert_eq!(press(&mut rt, &tab(3)), Some(FeatureAction::Calls(CallsPress::Show)));
+    assert_eq!(says(&rt, &tab(4)).1, "调用记录");
+    assert_eq!(press(&mut rt, &tab(2)), Some(FeatureAction::ShowTab(PageTab::At(2))));
+    assert_eq!(press(&mut rt, &tab(4)), Some(FeatureAction::ShowTab(PageTab::Calls)));
     assert!(absent(&rt, "customization/calls"), "the page is not turned to them");
     // Without a connector there is nothing that could be called.
     let own = ItemRef { scope: InstallScope::Project { project_id: project() }, ..item("package:own") };
@@ -1011,7 +1016,7 @@ fn a_package_with_a_connector_has_the_calls_of_its_tools_under_the_last_tab() {
 
     let three = CallsView { rows: three_calls(), has_more: true, ..CallsView::default() };
     let mut rt = runtime(calls(three.clone()));
-    assert_eq!(a11y(&rt, &tab(3)).is_selected(), Some(true));
+    assert_eq!(a11y(&rt, &tab(4)).is_selected(), Some(true));
     let read = [
         "时间 工具 结果 用时",
         "今天 09:30 search 进行中",

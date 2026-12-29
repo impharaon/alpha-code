@@ -386,6 +386,7 @@ impl DesktopHost {
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
             PageTextField::ToolSearch => core.own::<ToolRulesScope>().type_search(window, text),
+            PageTextField::PackageTools => core.own::<ExtensionsScope>().type_tool_search(window, text),
         }
         core.windows.redraw(window);
     }

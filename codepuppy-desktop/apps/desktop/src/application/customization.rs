@@ -33,7 +33,8 @@ use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
     BUILTIN_TEXT_KEY, BuiltinChange, CallsPress, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind,
-    OptionRow, OptionValue, OwnConnectorField, PageDialog, Reading, Shown, SkillRef, Written, option_field,
+    OptionRow, OptionValue, OwnConnectorField, PageDialog, PageTab, Reading, Shown, SkillRef, ToolsPress, Written,
+    option_field,
 };
 
 use super::extensions_host::{
@@ -43,6 +44,7 @@ use super::extensions_host::{
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
+use crate::bindings::package_tools;
 use crate::bindings::sidebar::PackageList;
 use crate::composition::engine::EngineDemand;
 use crate::windows::PageTextField;
@@ -151,13 +153,24 @@ struct Installing {
     said: Said,
 }
 
+/// What a window looks for among the tools of the package it shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolsLook {
+    /// The user turned to them or to the calls of them, which are told by the same names.
+    is_open: bool,
+    pub(crate) query: String,
+    /// The id of the connector whose tools are shown alone.
+    pub(crate) only: Option<String>,
+}
+
 /// The window-local choices of the Customization Center.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomizationWindow {
     channel: CustomizationChannel,
     shown: Shown,
     /// The tab of the page that is shown.
-    tab: usize,
+    tab: PageTab,
+    tools: ToolsLook,
     /// The calls of the connectors of the package that is shown, while the page is turned to them.
     calls: CallLog<ConnectorCalls>,
     /// What the window searches for.
@@ -200,6 +213,7 @@ impl WindowPart for CustomizationWindow {
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
+            self.tools = left.tools;
             if left.calls.is_open() {
                 self.calls.open();
             }
@@ -241,8 +255,12 @@ impl CustomizationWindow {
         }
     }
 
-    pub const fn tab(&self) -> usize {
+    pub const fn tab(&self) -> PageTab {
         self.tab
+    }
+
+    pub(crate) const fn tools(&self) -> &ToolsLook {
+        &self.tools
     }
 
     pub const fn calls(&self) -> &CallLog<ConnectorCalls> {
@@ -289,11 +307,22 @@ impl CustomizationWindow {
     /// Shows `shown`. What was typed for the options of another package is gone.
     fn show(&mut self, shown: Shown) {
         let before = self.selected().cloned();
-        (self.shown, self.tab, self.dialog) = (shown, 0, None);
+        (self.shown, self.tab, self.dialog) = (shown, PageTab::default(), None);
+        self.tools = ToolsLook::default();
         self.calls.close();
         if self.selected() != before.as_ref() {
             self.option_drafts.clear();
         }
+    }
+
+    /// Turns the page that is shown to `tab`.
+    fn turn_to(&mut self, tab: PageTab) {
+        self.tab = tab;
+        match tab {
+            PageTab::At(_) | PageTab::Tools => self.calls.close(),
+            PageTab::Calls => self.calls.open(),
+        }
+        self.tools.is_open |= matches!(tab, PageTab::Tools | PageTab::Calls);
     }
 
     /// What the window typed for `option` of the selected entry and has not saved.
@@ -1211,6 +1240,13 @@ impl Own<'_, ExtensionsScope> {
         }
     }
 
+    /// `window` typed `text` into the search of the tools of the package it shows.
+    pub(super) fn type_tool_search(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.window(window) {
+            page.tools.query = text;
+        }
+    }
+
     /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
     pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
         let Some((scope, page)) = self.both(window) else { return };
@@ -1556,8 +1592,10 @@ impl HostCore {
         true
     }
 
+    /// The connectors the engine runs may not be as they were, nor the tools it has.
     pub(super) fn connectors_changed(&mut self) {
         self.extensions.connectors_changed();
+        self.tool_rules.connectors_changed(self.kernel.clock.monotonic());
     }
 
     /// Hears from the engine that runs how the connectors are, once something said that they changed, and again while
@@ -1990,6 +2028,16 @@ impl HostCore {
         }
     }
 
+    /// The package with connectors whose page the window of `state` shows, where the tools of those are to be known:
+    /// once the user turned to them, and at once while an engine runs that can tell them.
+    pub(super) fn package_with_tools(&self, state: &WindowState) -> Option<ItemRef> {
+        let page = state.parts.extensions();
+        let Shown::Package(item) = page.shown() else { return None };
+        let row = self.extensions.view.package(&item.id, &item.scope).filter(|row| !row.connectors.is_empty());
+        let is_there = state.shows(Surface::Customization) && row.is_some();
+        (is_there && (page.tools.is_open || self.engine_reachable())).then(|| item.clone())
+    }
+
     /// The page of `window` as it is now, whichever page it shows.
     pub(super) fn customization_page(&self, window: WindowId) -> Option<feature_customization::ViewProps> {
         Some(self.customization_props(window, self.windows.get(&window)?))
@@ -2007,6 +2055,7 @@ impl HostCore {
             catalog: self.extensions.catalog_reading(),
             project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
             asked: self.extensions.view.consents.get(&window),
+            tools: self.package_tools(state),
             is_signed_in: self.account.signed_in().is_some(),
             is_checking: self.is_checking_catalog(),
             clock: (self.kernel.clock.now_utc(), self.shell.zone()),
@@ -2121,12 +2170,26 @@ impl DesktopHost {
                 core.reread_unread();
             }
             CustomizationAction::ShowTab(tab) => {
-                page.tab = tab;
-                page.calls.close();
+                page.turn_to(tab);
+                core.follow_tool_rules();
+                core.follow_calls();
+            }
+            CustomizationAction::Tools { of, press } => {
+                // It was drawn of another package.
+                if page.selected() != Some(&of) {
+                    return Ok(());
+                }
+                match press {
+                    ToolsPress::ClearSearch => page.tools.query.clear(),
+                    ToolsPress::Only(only) => page.tools.only = only,
+                    press => {
+                        let action = package_tools::action(press);
+                        return action.map_or(Ok(()), |action| core.tools_action(window, action, None));
+                    }
+                }
             }
             CustomizationAction::Calls(press) => {
                 match press {
-                    CallsPress::Show => page.calls.open(),
                     CallsPress::More => page.calls.more(),
                     CallsPress::Again => page.calls.again(),
                 }
@@ -2515,7 +2578,7 @@ mod tests {
     use feature_customization::{
         ADD_KEY, BUILTIN_SAVE_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY,
         ForeignPhase, ForeignRowStatus, IMPORT_KEY, OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY,
-        installed_key, option_input, option_switch, written_key,
+        ToolList, installed_key, option_input, option_switch, written_key,
     };
     use serde_json::{Value, json};
 
@@ -3554,9 +3617,9 @@ mod tests {
         let shown = page(&rt);
         let labels: Vec<_> =
             shown.component::<Tabs>(TABS_KEY).unwrap().items.iter().map(|tab| told(&tab.label)).collect();
-        let called = [Message::CustomizationConnectors, Message::CustomizationCalls].map(|word| told(&word.into()));
-        assert_eq!(labels, called);
-        let [first, last] = [0, 1].map(|at| list_item_key(TABS_KEY, at));
+        let called = [Message::CustomizationConnectors, Message::CustomizationTools, Message::CustomizationCalls];
+        assert_eq!(labels, called.map(|word| told(&word.into())));
+        let [first, last] = [0, 2].map(|at| list_item_key(TABS_KEY, at));
         let hold = |rt: &Runtime<WindowShell>| host(rt).core.borrow_mut().hold_lane(LaneName::Engine);
         let calls = |rt: &Runtime<WindowShell>| props_of(rt).calls;
         let reading = Some(CallsView { is_reading: true, ..CallsView::default() });
@@ -3594,9 +3657,73 @@ mod tests {
 
         // A window that is given back what it showed is turned to them once more.
         let (mut left, mut back) = (CustomizationWindow::default(), CustomizationWindow::default());
-        left.calls.open();
+        left.turn_to(PageTab::Calls);
         back.take_back(left, true);
-        assert!(back.calls.is_open());
+        assert!(back.calls.is_open() && back.tools.is_open && back.tab == PageTab::Calls);
+    }
+
+    /// The tools of a package are read once the page turned to them, for the place it is installed for: for every
+    /// project, or for its own. Nobody starts an engine only to count them. Without one the page says so, and asks
+    /// again when the user does.
+    #[test]
+    fn the_tools_of_a_package_are_read_for_the_place_it_is_installed_for() {
+        let desk = Desk::new("tools");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let read = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            super::super::tool_rules::tests::read_in(core.windows.get(&rt.state.window()).unwrap())
+        };
+        let list = |rt: &Runtime<WindowShell>| props_of(rt).tools.map(|tools| tools.list);
+        let hold = |rt: &Runtime<WindowShell>| host(rt).core.borrow_mut().hold_lane(LaneName::Engine);
+        let item = |key: PackageKey| ItemRef { id: key.id, scope: key.scope };
+        assert_eq!((list(&rt), read(&rt)), (None, None), "no engine runs that would say it by the way");
+
+        let release = hold(&rt);
+        press_only(&mut rt, &list_item_key(TABS_KEY, 1));
+        assert_eq!(list(&rt), Some(ToolList::Loading));
+        assert_eq!(read(&rt), Some((true, Some(item(offer.key())))));
+        drop(release);
+        settle(&mut rt);
+        let unread = Some(ToolList::Unread(Message::SettingsToolsEngineNotReady));
+        assert_eq!(list(&rt), unread);
+        let release = hold(&rt);
+        press_only(&mut rt, "customization/tools-again");
+        assert_eq!(list(&rt), Some(ToolList::Loading), "as often as the user asks");
+        drop(release);
+        settle(&mut rt);
+        assert_eq!(list(&rt), unread);
+        press(&mut rt, &list_item_key(TABS_KEY, 0));
+        assert_eq!(list(&rt), unread, "the number stays on the tab while the page is there");
+
+        // A press that was made on the page of another package is none.
+        let act = |rt: &Runtime<WindowShell>, action| {
+            host(rt).customization_action(rt.state.window(), action).unwrap();
+        };
+        let only = |rt: &Runtime<WindowShell>| props_of(rt).tools.and_then(|tools| tools.only);
+        let press_of = |of: ItemRef| {
+            let press = ToolsPress::Only(Some(String::from("mcp:supabase")));
+            CustomizationAction::Tools { of, press }
+        };
+        act(&rt, press_of(ItemRef { id: PackageId::new("package:other").unwrap(), scope: InstallScope::Global }));
+        assert_eq!(only(&rt), None);
+        act(&rt, press_of(item(offer.key())));
+        assert_eq!(only(&rt).as_deref(), Some("mcp:supabase"));
+
+        let folder = CanonicalDirectory::new("/tmp/cp-hub-project").unwrap();
+        let own = item(notes_in(&rt, "a", &folder, true));
+        settle(&mut rt);
+        act(&rt, CustomizationAction::Show(Shown::Package(own.clone())));
+        settle(&mut rt);
+        assert_eq!(read(&rt), None, "another page begins anew");
+        act(&rt, CustomizationAction::ShowTab(PageTab::Tools));
+        assert_eq!(read(&rt), Some((false, Some(own))), "one of a project goes by the rules of that");
+        act(&rt, CustomizationAction::Show(Shown::List));
+        settle(&mut rt);
+        assert_eq!(read(&rt), None);
     }
 
     // ── AC-14 ───────────────────────────────────────────────────────────────────────────────────
@@ -7346,8 +7473,7 @@ mod tests {
   "agents": {
     "build": { "steps": 3 },
     "reviewer": { "description": "Reads a change before it goes out", "mode": "subagent", "system": "Read it twice." }
-  }
-}
+  } }
 "#;
 
     /// The connectors and the agents the user wrote into the configuration themselves stand in the list with how they

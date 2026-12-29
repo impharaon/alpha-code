@@ -15,8 +15,6 @@ pub const CALLS_AGAIN: &str = "customization/calls-again";
 /// A press on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallsPress {
-    /// The page turns to them.
-    Show,
     More,
     /// Reads those again that could not be read.
     Again,

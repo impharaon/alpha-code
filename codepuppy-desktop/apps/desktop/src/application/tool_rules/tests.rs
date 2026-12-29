@@ -3,7 +3,12 @@ use crate::bindings::tool_rules::tests::inventory;
 
 fn of(workspace: &str, is_everywhere: bool) -> RulesOf {
     let workspace = Some(WorkspaceId::new(workspace).unwrap());
-    RulesOf { account_epoch: AccountEpoch::new(1), workspace, is_everywhere }
+    RulesOf { account_epoch: AccountEpoch::new(1), workspace, is_everywhere, package: None }
+}
+
+/// Whose rules the window of `state` reads or shows: whether those for every place, and of which package.
+pub(in crate::application) fn read_in(state: &WindowState) -> Option<(bool, Option<ItemRef>)> {
+    state.parts.tool_rules().of().map(|of| (of.is_everywhere, of.package.clone()))
 }
 
 /// A window that read `inventory` as the rules of the project `one`.
@@ -71,4 +76,12 @@ fn a_window_takes_nothing_of_other_rules_for_its_own() {
     part.turn_to(of("one", true));
     assert!(part.inventory().is_none() && part.failed.is_empty() && part.saving.is_empty());
     assert_eq!((part.query(), part.project.is_some()), ("sh", true));
+
+    // The page of a package is another one, though the same rules count there.
+    let mut part = window(inventory(|_| {}));
+    let kit = ItemRef { id: PackageId::new("package:kit").unwrap(), scope: InstallScope::Global };
+    let on_its_page = RulesOf { package: Some(kit), ..of("one", false) };
+    assert!(part.found(&of("one", false)).is_some() && part.found(&on_its_page).is_none());
+    part.turn_to(on_its_page.clone());
+    assert!(part.inventory().is_none() && part.of() == Some(&on_its_page));
 }

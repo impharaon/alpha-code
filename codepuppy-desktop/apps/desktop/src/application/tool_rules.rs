@@ -5,23 +5,33 @@
 //! that none of two windows is lost. Nothing is kept here but what a window read last: a choice stands on a row
 //! once it was saved and read back, and one that was not is said to be missing, over what still counts.
 
+use codepuppy_contracts::entities::InstallScope;
 use codepuppy_engine::{EngineConnectionHandle, ToolRulesError, ToolRulesOf};
-use codepuppy_permissions::tool_inventory::{ToolInventory, ToolRuleDecision};
+use codepuppy_permissions::tool_inventory::{InventoryNews, ToolInventory, ToolRuleDecision};
 use codepuppy_permissions::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::I18nCatalog;
+use feature_customization::ItemRef;
 use feature_settings::tool_rules::{ToolChoice, ToolList, ToolsAction, ToolsView};
 
 use super::approvals::ApprovalsEffect;
 use super::*;
+use crate::bindings::package_tools::KnownTools;
 use crate::bindings::tool_rules::{self as binding, Turned};
 use crate::composition::engine::EngineDemand;
 
 /// What the rules are for everybody.
 #[derive(Default)]
 pub(super) struct ToolRulesScope {
-    /// They were changed since the windows read them.
-    is_changed: bool,
+    /// Whether they are still what the windows read.
+    news: InventoryNews,
+}
+
+impl ToolRulesScope {
+    /// A connector came, went or ended at `now`, and its tools with it.
+    pub(super) const fn connectors_changed(&mut self, now: MonotonicInstant) {
+        self.news.connectors_changed(now);
+    }
 }
 
 /// What a window keeps of the rules of the tools.
@@ -50,12 +60,14 @@ enum Reset {
     Failed,
 }
 
-/// Whose rules a window shows.
+/// Whose rules a window shows, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RulesOf {
     account_epoch: AccountEpoch,
     workspace: Option<WorkspaceId>,
     is_everywhere: bool,
+    /// The package whose page it is; `None` in the settings, which have those of every tool.
+    package: Option<ItemRef>,
 }
 
 struct ReadRules {
@@ -103,6 +115,24 @@ impl ToolRulesWindow {
         self.read.as_ref()?.found.as_ref()?.as_ref().ok()
     }
 
+    /// What it read of the rules `wanted`.
+    fn found(&self, wanted: &RulesOf) -> Option<&Result<Arc<ToolInventory>, ToolRulesError>> {
+        self.read.as_ref().filter(|read| read.of == *wanted)?.found.as_ref()
+    }
+
+    /// What the user has made of them, where they search for `query`.
+    fn turned<'a>(&'a self, query: &'a str) -> Turned<'a> {
+        Turned {
+            query,
+            folds: &self.folds,
+            asked: self.asked.as_ref().map(|record| record.selector().rule_id()),
+            saving: &self.saving,
+            failed: self.failed.iter().map(|(rule, (_, why))| (rule.clone(), *why)).collect(),
+            is_resetting: self.reset == Reset::Running,
+            is_not_reset: self.reset == Reset::Failed,
+        }
+    }
+
     /// The page is left: nothing that was asked, sent or refused is spoken of any more.
     fn leave(&mut self) {
         let (is_everywhere, query) = (self.is_everywhere, std::mem::take(&mut self.query));
@@ -141,7 +171,7 @@ const fn rules_of(is_everywhere: bool) -> ToolRulesOf {
     if is_everywhere { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder }
 }
 
-/// Whether the window of `state` shows the page of the tools.
+/// Whether the window of `state` shows the page of all tools.
 pub(super) fn shows_tools(state: &WindowState) -> bool {
     state.shows(Surface::Settings) && state.parts.settings().section() == SettingsSectionTab::Tools
 }
@@ -149,18 +179,32 @@ pub(super) fn shows_tools(state: &WindowState) -> bool {
 impl HostCore {
     pub(super) fn tool_rules_effect(&mut self, effect: ToolRulesEffect) -> Result<(), HostError> {
         match effect {
-            ToolRulesEffect::Changed => self.tool_rules.is_changed = true,
+            ToolRulesEffect::Changed => self.tool_rules.news.rules_changed(),
         }
         self.follow_tool_rules();
         Ok(())
     }
 
-    /// Whose rules the window of `state` is to show now.
-    fn tool_rules_wanted(&self, state: &WindowState) -> RulesOf {
+    /// Whose rules the window of `state` is to show now: those the settings are turned to, or those of the package
+    /// it shows. `None` while it shows none.
+    fn tool_rules_wanted(&self, state: &WindowState) -> Option<RulesOf> {
+        let package = if shows_tools(state) { None } else { Some(self.package_with_tools(state)?) };
+        let is_everywhere = match &package {
+            Some(package) => package.scope == InstallScope::Global,
+            None => state.parts.tool_rules().is_everywhere,
+        };
         let workspace = state.chat.as_ref().map(|chat| chat.workspace.clone());
         // Without a folder there are only those for every place.
-        let is_everywhere = state.parts.tool_rules().is_everywhere || workspace.is_none();
-        RulesOf { account_epoch: self.fence().account_epoch, workspace, is_everywhere }
+        let is_everywhere = is_everywhere || workspace.is_none();
+        Some(RulesOf { account_epoch: self.fence().account_epoch, workspace, is_everywhere, package })
+    }
+
+    /// The tools of the package the window of `state` shows, once somebody wants to see them.
+    pub(super) fn package_tools<'a>(&self, state: &'a WindowState) -> Option<KnownTools<'a>> {
+        let wanted = self.tool_rules_wanted(state).filter(|wanted| wanted.package.is_some())?;
+        let part = state.parts.tool_rules();
+        // That page has a search of its own.
+        Some(KnownTools { found: part.found(&wanted), turned: part.turned("") })
     }
 
     /// The tools with their rules as the page of `state` shows them.
@@ -168,28 +212,15 @@ impl HostCore {
         let part = state.parts.tool_rules();
         let wanted = self.tool_rules_wanted(state);
         let words = I18nCatalog::new(state.summary.locale);
-        let read = part.read.as_ref().filter(|read| read.of == wanted);
-        let list = match read.and_then(|read| read.found.as_ref()) {
+        let list = match wanted.as_ref().and_then(|wanted| part.found(wanted)) {
             None => ToolList::Loading,
             Some(Err(why)) => ToolList::Unread(binding::unread(*why)),
-            Some(Ok(inventory)) => {
-                let asked = part.asked.as_ref().map(|record| record.selector().rule_id());
-                let turned = Turned {
-                    query: &part.query,
-                    folds: &part.folds,
-                    asked: asked.as_deref(),
-                    saving: &part.saving,
-                    failed: &part.failed.iter().map(|(rule, (_, why))| (rule.clone(), *why)).collect(),
-                    is_resetting: part.reset == Reset::Running,
-                    is_not_reset: part.reset == Reset::Failed,
-                };
-                ToolList::Ready(binding::rules(inventory, turned, words))
-            }
+            Some(Ok(inventory)) => ToolList::Ready(binding::rules(inventory, &part.turned(&part.query), words)),
         };
         let project = state.chat.as_ref().filter(|chat| part.project.as_ref() == Some(&chat.workspace));
         ToolsView {
             project: project.map(|chat| folder_name(&chat.directory).to_owned()),
-            is_everywhere: wanted.is_everywhere,
+            is_everywhere: wanted.is_none_or(|wanted| wanted.is_everywhere),
             query: part.query.clone(),
             list,
         }
@@ -207,19 +238,23 @@ impl HostCore {
     /// forget what they read: tools come and go with the connectors and the extensions. What a lane cannot take
     /// now is asked for again on the next poll.
     pub(super) fn follow_tool_rules(&mut self) {
-        let is_changed = std::mem::take(&mut self.tool_rules.is_changed) | self.cloud.answered().take_tool_rules();
+        let now = self.kernel.clock.monotonic();
+        let is_changed = self.tool_rules.news.take(now) | self.cloud.answered().take_tool_rules();
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let read = state.parts.tool_rules().of();
-            if !shows_tools(state) {
+            let wanted = self.tool_rules_wanted(state);
+            if wanted.is_none() {
                 if read.is_some()
                     && let Some(part) = self.own::<ToolRulesScope>().window(window)
                 {
                     part.leave();
                 }
-            } else if is_changed || read != Some(&self.tool_rules_wanted(state)) {
+            } else if is_changed || read != wanted.as_ref() {
                 let is_taken = self.read_tool_rules(window);
-                self.tool_rules.is_changed |= is_changed && !is_taken;
+                if is_changed && !is_taken {
+                    self.tool_rules.news.rules_changed();
+                }
             }
         }
     }
@@ -227,7 +262,7 @@ impl HostCore {
     /// Reads the rules `window` is to show. Whether a lane took that.
     fn read_tool_rules(&mut self, window: WindowId) -> bool {
         let Some(state) = self.windows.get(&window) else { return true };
-        let of = self.tool_rules_wanted(state);
+        let Some(of) = self.tool_rules_wanted(state) else { return true };
         let directory = state.chat.as_ref().map(|chat| chat.directory.clone());
         let engine = self.server.engine().cloned();
         let read_for = of.clone();
@@ -281,7 +316,7 @@ impl HostCore {
         drawn: Option<&RulesOf>,
     ) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let is_same = drawn.is_none_or(|drawn| *drawn == self.tool_rules_wanted(state));
+        let is_same = drawn.is_none_or(|drawn| Some(drawn) == self.tool_rules_wanted(state).as_ref());
         let mut own = self.own::<ToolRulesScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         let change = match action {
@@ -335,7 +370,7 @@ impl HostCore {
     fn change_tool_rule(&mut self, window: WindowId, change: RuleChange) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let directory = state.chat.as_ref().map(|chat| chat.directory.clone());
-        let of = self.tool_rules_wanted(state);
+        let Some(of) = self.tool_rules_wanted(state) else { return Ok(()) };
         let engine = self.server.engine().cloned();
         let (rule, whose) = (change.id(), rules_of(of.is_everywhere));
         let (id, lost, sent) = (rule.clone(), (rule.clone(), of.clone(), change.clone()), change.clone());
@@ -372,7 +407,8 @@ impl HostCore {
     fn reset_tool_rules(&mut self, window: WindowId) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let directory = state.chat.as_ref().map(|chat| chat.directory.clone());
-        let whose = rules_of(self.tool_rules_wanted(state).is_everywhere);
+        let Some(of) = self.tool_rules_wanted(state) else { return Ok(()) };
+        let whose = rules_of(of.is_everywhere);
         let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy().clone());
         let engine = self.server.engine().cloned();
         let work = move || -> Settle<ToolRulesScope> {
@@ -459,4 +495,4 @@ impl Own<'_, ToolRulesScope> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
+pub(super) mod tests;

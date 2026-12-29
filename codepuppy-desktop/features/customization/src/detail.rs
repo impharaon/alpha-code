@@ -55,6 +55,33 @@ fn tabs(name: &str, labels: Vec<(Message, Option<usize>, Vec<Node>)>, chosen: us
     children
 }
 
+/// How `part`, which is a connector or another part without a page of its own, does in a word.
+pub(crate) fn standing(package: &InstalledPackage, part: &PartView) -> (Message, Status) {
+    if part.is_on && package.status.switched_on() {
+        part.connector.map_or(package.status, |connector| connector.status).word()
+    } else {
+        (Message::CustomizationWordOff, Status::Idle)
+    }
+}
+
+/// What gets the connector `part` going, or tests it: the `index`th part of the package, which is the `at`th. One that
+/// is off has its switch.
+pub(crate) fn way_on(package: &InstalledPackage, at: usize, index: usize, part: &PartView) -> Option<Node> {
+    let connector = part.connector.filter(|_| part.is_on && package.status.switched_on())?;
+    let part_at = part_index(at, index);
+    let (name, words, press) = match connector.needs {
+        Some(ConnectorNeed::Key) if package.has_options => {
+            ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
+        }
+        Some(ConnectorNeed::Key | ConnectorNeed::SignIn) => {
+            ("authorize", Message::CustomizationAuthorize, (PART_AUTHORIZE, part_at))
+        }
+        None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
+    };
+    let key = format!("{}:{name}", part_key(&package.item, &part.id));
+    Some(Button::ghost(key, words).sm().busy(package.is_busy).press(press).into())
+}
+
 /// The connectors of a package: how each is reached and is, what gets it going or tests it, and its switch.
 fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> Vec<Node> {
     let say = props.catalog_of();
@@ -65,29 +92,16 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let switch = Switch::bare(format!("{key}:switch"), name, is_on);
         let switch = switch.busy(package.is_busy).press((PART_SWITCH, part_index(at, index)));
         let mut control = nodes![switch];
+        if let Some(way_on) = way_on(package, at, index, part) {
+            control.insert(0, way_on);
+        }
         let mut badge = Vec::new();
         let mut failed_at = None;
-        let mut its = package.status;
-        if let Some(ConnectorView { transport, status, needs, failed_at: reason }) = part.connector {
-            its = status;
-            let part_at = part_index(at, index);
-            let (name, words, press) = match needs {
-                Some(ConnectorNeed::Key) if package.has_options => {
-                    ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
-                }
-                Some(ConnectorNeed::Key | ConnectorNeed::SignIn) => {
-                    ("authorize", Message::CustomizationAuthorize, (PART_AUTHORIZE, part_at))
-                }
-                None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
-            };
-            if is_on {
-                let way_on = Button::ghost(format!("{key}:{name}"), words).sm().busy(package.is_busy);
-                control.insert(0, way_on.press(press).into());
-            }
+        if let Some(ConnectorView { transport, failed_at: reason, .. }) = part.connector {
             badge.push(Badge::new(format!("{key}:transport"), transport.identifier().to_owned()).into());
             failed_at = reason.filter(|_| is_on);
         }
-        let (word, status) = if is_on { its.word() } else { (Message::CustomizationWordOff, Status::Idle) };
+        let (word, status) = standing(package, part);
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
         let logo = Glyph::new(format!("{key}:logo"), card::page_icon(part.kind)).framed(LogoSize::Medium).quiet();
         // What a test failed at is what the user goes by now.
@@ -203,8 +217,8 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
         children.extend(cloud_task::forms(&props.cloud_tasks));
         return Some(children);
     }
-    let labels = package_tabs(package).into_iter().map(|(tab, count)| match tab {
-        PackageTab::Of(channel) => {
+    let labels = package_tabs(package).into_iter().map(|tab| match tab {
+        PackageTab::Of(channel, count) => {
             let label = channel.message();
             let rows = match channel {
                 CustomizationChannel::Skills => part_rows(props, at, package, PartKind::Skill, label),
@@ -216,6 +230,11 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
             };
             (label, Some(count), rows)
         }
+        PackageTab::Tools => {
+            let tools = props.tools.as_ref();
+            let shown = tools.map(|tools| tools::panel(props, at, package, tools)).unwrap_or_default();
+            (Message::CustomizationTools, tools.and_then(ToolsView::count), shown)
+        }
         PackageTab::Calls => {
             let shown = props.calls.as_ref().map(|calls| calls::panel(&say, calls)).unwrap_or_default();
             (Message::CustomizationCalls, None, shown)
@@ -223,7 +242,8 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     });
     let labels: Vec<_> = labels.collect();
     if !labels.is_empty() {
-        let chosen = if props.calls.is_some() { labels.len() - 1 } else { props.tab };
+        let mut places = package_tabs(package).into_iter().enumerate();
+        let chosen = places.find(|(place, tab)| tab.turned_to(*place) == props.tab).map_or(0, |(place, _)| place);
         children.extend(tabs(&say.filled(Message::CustomizationManageNamed, &about.name), labels, chosen));
     }
     Some(children)
@@ -231,26 +251,45 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
 
 /// A tab of the page of an installed package.
 enum PackageTab {
-    /// What of it this channel lists.
-    Of(CustomizationChannel),
-    /// The calls of its connectors.
+    /// What of it this channel lists, and how many that are.
+    Of(CustomizationChannel, usize),
+    /// The tools of its connectors.
+    Tools,
+    /// Their calls.
     Calls,
 }
 
-/// The tabs of the page of `package` in their order, each with how many it lists.
-fn package_tabs(package: &InstalledPackage) -> Vec<(PackageTab, usize)> {
-    let of = [CustomizationChannel::Connectors, CustomizationChannel::Skills, CustomizationChannel::Agents];
-    let count = |channel| package.about.parts.iter().filter(|part| part.kind.channel() == channel).count();
-    let listed =
-        of.map(|channel| (PackageTab::Of(channel), count(channel))).into_iter().filter(|(_, count)| *count > 0);
-    listed.chain(package.has_connector().then_some((PackageTab::Calls, 0))).collect()
+impl PackageTab {
+    /// What the page is turned to with it, where it stands at `place`.
+    const fn turned_to(&self, place: usize) -> PageTab {
+        match self {
+            Self::Of(..) => PageTab::At(place),
+            Self::Tools => PageTab::Tools,
+            Self::Calls => PageTab::Calls,
+        }
+    }
 }
 
-/// Whether the tab at `index` of the page that is shown is that of the calls.
-pub(crate) fn is_of_calls(props: &ViewProps, index: usize) -> bool {
+/// The tabs of the page of `package` in their order.
+fn package_tabs(package: &InstalledPackage) -> Vec<PackageTab> {
+    let count = |channel| package.about.parts.iter().filter(|part| part.kind.channel() == channel).count();
+    let of = |channel| (count(channel) > 0).then(|| PackageTab::Of(channel, count(channel)));
+    let has_connector = package.has_connector();
+    let tabs = [
+        of(CustomizationChannel::Connectors),
+        has_connector.then_some(PackageTab::Tools),
+        of(CustomizationChannel::Skills),
+        of(CustomizationChannel::Agents),
+        has_connector.then_some(PackageTab::Calls),
+    ];
+    tabs.into_iter().flatten().collect()
+}
+
+/// What the tab at `place` of the page that is shown turns it to.
+pub(crate) fn tab_at(props: &ViewProps, place: usize) -> PageTab {
     let package = props.package().filter(|_| matches!(props.shown, Shown::Package(_)));
-    let tab = package.and_then(|(_, package)| package_tabs(package).into_iter().nth(index));
-    matches!(tab, Some((PackageTab::Calls, _)))
+    let tab = package.and_then(|(_, package)| package_tabs(package).into_iter().nth(place));
+    tab.map_or(PageTab::At(place), |tab| tab.turned_to(place))
 }
 
 /// What the released client calls the built-in tool `name` (`builtinToolTitle`).
@@ -480,7 +519,8 @@ fn text_page(props: &ViewProps, crumbs: Breadcrumb, head: TextHead) -> Vec<Node>
         labels.push((label, Some(skills.len()), nodes![rows]));
     }
     let mut children = nodes![crumbs.here(title), head];
-    children.extend(tabs(&name, labels, props.tab));
+    let place = if let PageTab::At(place) = props.tab { place } else { 0 };
+    children.extend(tabs(&name, labels, place));
     children
 }
 

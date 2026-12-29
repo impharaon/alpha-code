@@ -21,6 +21,7 @@ mod list;
 mod options;
 mod own_connector;
 mod prompt;
+mod tools;
 mod written;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
@@ -35,6 +36,7 @@ pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
+pub use tools::{ConnectorTools, RulesHeld, TOOL_SEARCH, ToolList, ToolRuleView, ToolView, ToolsPress, ToolsView};
 use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
 pub use written::{Written, WrittenView, written_key};
 
@@ -387,6 +389,23 @@ pub enum Shown {
     Written(String),
 }
 
+/// The tab a page is turned to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTab {
+    /// The one at this place.
+    At(usize),
+    /// The tools of the connectors of a package.
+    Tools,
+    /// Their calls.
+    Calls,
+}
+
+impl Default for PageTab {
+    fn default() -> Self {
+        Self::At(0)
+    }
+}
+
 /// A dialog the user opened on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageDialog {
@@ -403,7 +422,7 @@ pub enum PageDialog {
     Defaults,
 }
 
-/// What a skill or an agent says about a tool.
+/// What a skill or an agent says about a tool, or the user chose for one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolRule {
     Allowed,
@@ -534,9 +553,10 @@ pub struct ViewProps {
     pub is_signed_in: bool,
     /// The catalog is being asked for what is new.
     pub is_checking: bool,
-    /// The tab of the page that is shown.
-    pub tab: usize,
-    /// The calls of the connectors of the package that is shown, while the page is turned to them.
+    pub tab: PageTab,
+    /// The tools of the connectors of the package that is shown, once they are asked for.
+    pub tools: Option<ToolsView>,
+    /// The calls of those, while the page is turned to them.
     pub calls: Option<CallsView>,
     /// More about the part that is shown.
     pub part: PartText,
@@ -591,7 +611,12 @@ pub enum FeatureAction {
     SelectChannel(CustomizationChannel),
     /// Shows a package, a part of one, or the list again.
     Show(Shown),
-    ShowTab(usize),
+    ShowTab(PageTab),
+    /// A press on the tools of the connectors of this package.
+    Tools {
+        of: ItemRef,
+        press: ToolsPress,
+    },
     /// A press on the calls of the connectors of the package that is shown.
     Calls(CallsPress),
     ClearSearch,
@@ -678,7 +703,8 @@ impl FeatureAction {
         match self {
             Self::GrantProjectTrust(_) => &[DrawnFor::Project],
             Self::Install(_) | Self::AllowConsent(_) | Self::ConfirmInstall(_) => &[DrawnFor::Account],
-            Self::UpdateAll => &[DrawnFor::Account, DrawnFor::Folder],
+            // The rules of the tools are those of an account, for every folder or for one.
+            Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
             Self::Task(action) => action.depends_on(),
             Self::SelectChannel(_)
@@ -742,6 +768,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => calls::pressed(props, id),
         _ => None,
     })
+    .or_else(|| tools::intent_action(props, intent))
     .or_else(|| options::intent_action(props, intent))
     .or_else(|| own_connector::intent_action(props, intent))
     .or_else(|| foreign::intent_action(props, intent))
@@ -757,8 +784,7 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
     let everywhere = |package: &PackageId| ItemRef { id: package.clone(), scope: InstallScope::Global };
     let is = |status| move |package: &&InstalledPackage| package.status == status;
     Some(match listbox {
-        TABS_KEY if detail::is_of_calls(props, index) => FeatureAction::Calls(CallsPress::Show),
-        TABS_KEY => FeatureAction::ShowTab(index),
+        TABS_KEY => FeatureAction::ShowTab(detail::tab_at(props, index)),
         INSTALLED_OPEN => FeatureAction::Show(Shown::Package(item()?)),
         INSTALLED_SWITCH => {
             let package = installed().filter(|package| package.status != RuntimeStatus::Quarantined)?;

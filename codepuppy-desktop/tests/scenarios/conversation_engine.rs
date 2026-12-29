@@ -49,6 +49,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_engine::ToolRulesOf;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::encoding::decode_base64;
@@ -59,7 +60,7 @@ use codepuppy_platform::SystemHttpClient;
 use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_session::LastAgent;
 use codepuppy_session::timeline::{ExecutionStatus, HistoryExecution};
-use codepuppy_ui::components::{ApprovalTarget, StatusMark, Tabs, Text, menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{ApprovalTarget, Select, StatusMark, Tabs, Text, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{ClipboardImage, ElementInfo, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, list_item_key};
@@ -68,7 +69,7 @@ use feature_conversation::{
     COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF, EXPORT_MARKDOWN, EXPORTED, HELD,
     INFO_BUTTON, INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
-use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, TABS_KEY};
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, TABS_KEY, TOOL_SEARCH};
 use feature_settings::allowed::ALLOWED;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use packages::repo;
@@ -236,19 +237,25 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
-    /// runs. The clock goes as fast as the one of the machine meanwhile. Returns how many milliseconds went by.
-    fn gets_another_than(&mut self, process: u32) -> u32 {
+    /// Waits for `done` while the clock goes as fast as the one of the machine. Returns how many milliseconds went by.
+    fn wait_by_the_clock(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) -> u32 {
         let (clock, began, passed) = (Arc::clone(&self.machine.world.clock), Instant::now(), std::cell::Cell::new(0));
-        self.wait("what became of the turn", |rt| {
+        self.wait(what, |rt| {
             let now = u32::try_from(began.elapsed().as_millis()).unwrap();
             clock.advance_millis(now - passed.replace(now));
-            node(rt, CUT_OFF).is_some()
+            done(rt)
         });
+        passed.get()
+    }
+
+    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
+    /// runs. Returns how many milliseconds went by.
+    fn gets_another_than(&mut self, process: u32) -> u32 {
+        let passed = self.wait_by_the_clock("what became of the turn", |rt| node(rt, CUT_OFF).is_some());
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
         assert!(element(&self.rt, WINDOW_ERROR_KEY).is_none());
         assert_ne!(self.engine.process(EnginePurpose::Interactive).unwrap().pid(), process);
-        passed.get()
+        passed
     }
 
     /// Ends the application and with it its engine.
@@ -1626,6 +1633,68 @@ fn what_is_on_this_computer_is_installed_and_works_without_a_network() {
         run.quits();
         assert_eq!(servers(), 0);
     });
+}
+
+/// What the page has about each tool of its package that it lists: the name of the tool and the control of its rule.
+fn tool_rules(rt: &Runtime<WindowShell>) -> Vec<(String, Select)> {
+    let Some(table) = node(rt, "customization/tools") else { return Vec::new() };
+    let rule = |at: usize| table.component::<Select>(&list_item_key("customization/tool-rule", at)).cloned();
+    // The first is about all tools of the connector.
+    (1..).map_while(rule).map(|rule| (words_of(&rule.label), rule)).collect()
+}
+
+/// The page of a package has the tools of its connector as the engine has them: they come and go with it while the page
+/// is open. What the user chooses there about one of them counts from the next call on, about that one alone, and until
+/// they take it back.
+#[test]
+fn the_page_of_a_package_has_the_tools_of_its_connector_and_what_is_chosen_there_counts_at_once() {
+    let machine = machine("chat-package-tools");
+    let publisher = Publisher::new();
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    publisher.publishes(&machine.world.platform, &[&notes(&machine), &filing()]);
+    let mut run = Run::start(&machine);
+    run.begins_with_notes();
+    let (engine, folder) = (Arc::clone(&run.engine), machine.world.directory());
+    // Of the engine that runs now: the one before made room for one with the code of the package.
+    let has_them = || {
+        let runs = engine.process(EnginePurpose::Interactive)?;
+        let found = runs.connection()?.tool_inventory(Some(&folder), ToolRulesOf::Everywhere).ok()?;
+        Some(found.services.iter().any(|service| service.origin == "notes"))
+    };
+    let tools = |rt: &Runtime<WindowShell>| node(rt, TABS_KEY)?.component::<Tabs>(TABS_KEY)?.items[1].count;
+    run.shows_package("notes");
+    run.wait_by_the_clock("its tools", |rt| tools(rt) == Some(2));
+    let switch = format!("{}/mcp:notes:switch", card_of("notes"));
+    press(&mut run.rt, &switch);
+    run.wait("their end", |_| has_them() == Some(false));
+    run.shows_package("notes");
+    run.wait("a page without them", |rt| tools(rt) == Some(0));
+    press(&mut run.rt, &switch);
+    run.wait_by_the_clock("its tools again", |rt| tools(rt) == Some(2));
+
+    let of_notes = &BROUGHT[..4];
+    let without: Vec<_> = of_notes.iter().copied().filter(|part| *part != "its connector").collect();
+    let choices = [(Message::SettingsToolsStateDisabled, &without[..]), (Message::CustomizationToolFollows, of_notes)];
+    for (choice, gets) in choices {
+        run.shows_package("notes");
+        run.wait("its tools", |rt| tools(rt) == Some(2));
+        press(&mut run.rt, &list_item_key(TABS_KEY, 1));
+        let names = |rt: &Runtime<WindowShell>| tool_rules(rt).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(&run.rt), ["ask_day", "reach"]);
+        fill(&mut run.rt, TOOL_SEARCH, "Reac");
+        assert_eq!(names(&run.rt), ["reach"]);
+
+        let (key, words) = (tool_rules(&run.rt)[0].1.key.as_str().to_owned(), said(&run.rt, choice));
+        press(&mut run.rt, &key);
+        choose(&mut run.rt, "customization/tool-rule", &words);
+        run.wait("the choice", |rt| {
+            let (_, rule) = &tool_rules(rt)[0];
+            let chosen = rule.chosen.map(|at| words_of(&rule.items[at].label));
+            chosen.as_deref() == Some(choice.key()) && element(rt, &key).is_some_and(|info| !info.disabled)
+        });
+        assert_eq!(run.gets(), gets, "{choice:?}");
+    }
+    run.quits();
 }
 
 // ── what the product takes from the engine ───────────────────────────────────────────────────

@@ -192,23 +192,34 @@ fn curl_output_skips_interim_responses_and_a_redirect_is_the_final_answer() {
 #[cfg(unix)]
 mod fake_curl {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
-    #[test]
-    fn curl_runs_with_a_fixed_argument_list_and_reads_the_secrets_from_stdin() {
-        let dir = std::env::temp_dir().join(format!("cp-fake-curl-{}", std::process::id()));
+    /// A client whose curl is the script `body`, in a folder of the test `name`.
+    fn played(name: &str, body: impl FnOnce(&Path) -> String) -> (PathBuf, CurlHttpsClient) {
+        let dir = std::env::temp_dir().join(format!("cp-fake-curl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("curl");
-        let body = format!(
+        std::fs::write(&script, body(&dir)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, CurlHttpsClient::new(script, 1024))
+    }
+
+    /// One that writes down what it is told and has an answer.
+    fn answering(dir: &Path) -> String {
+        format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\ncat > '{stdin}'\nprintf 'HTTP/1.1 200 OK\\r\\ncontent-length: 2\\r\\n\\r\\nok'\n",
             argv = dir.join("argv").display(),
             stdin = dir.join("stdin").display(),
-        );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let client = CurlHttpsClient::new(script, 1024);
+        )
+    }
+
+    #[test]
+    fn curl_runs_with_a_fixed_argument_list_and_reads_the_secrets_from_stdin() {
+        let (dir, client) = played("told", answering);
         let request = HttpRequest::new(
             HttpVerb::Get,
             url("https://cloud.example.dev/v1/cloud/jobs/job_1"),
@@ -226,6 +237,34 @@ mod fake_curl {
             client.exchange(&HttpRequest::new(HttpVerb::Get, url("http://127.0.0.1:1"), Duration::from_secs(1))),
             Err(TransportFailure::NotPermitted)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_server_that_is_reached_by_one_proxy_is_reached_by_no_other_way() {
+        let (dir, client) = played("through", answering);
+        let proxy = Redacted::new(format!("http://me:{TOKEN}@127.0.0.1:9"));
+        let request = HttpRequest::new(HttpVerb::Get, url("https://example.dev/a"), Duration::from_secs(5));
+        client.exchange(&request.through(proxy)).unwrap();
+        let told = std::fs::read_to_string(dir.join("stdin")).unwrap();
+        // Without any exception: that is what the empty one says to curl, whatever its surroundings say.
+        assert!(told.contains(&format!("proxy = \"http://me:{TOKEN}@127.0.0.1:9\"\nnoproxy = \"\"\n")), "{told}");
+        let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
+        assert_eq!(argv, "--disable\n--config\n-\n", "its credential is no argument");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_nobody_waits_for_any_more_is_given_up() {
+        let (dir, client) = played("given-up", |_| String::from("#!/bin/sh\nexec sleep 60\n"));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let looked = Arc::clone(&looks);
+        let request = HttpRequest::new(HttpVerb::Get, url("https://example.dev/a"), Duration::from_secs(50))
+            .while_waited_for(move || looked.fetch_add(1, Ordering::SeqCst) < 3);
+        let began = Instant::now();
+        assert_eq!(client.exchange(&request), Err(TransportFailure::Timeout));
+        assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+        assert_eq!(looks.load(Ordering::SeqCst), 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -202,10 +202,10 @@ const layer = Layer.effect(
               yield* State.batch(
                 Effect.gen(function* () {
                   // codepuppy(#366): only the start of a call waits for the activation. One that runs already, and what
-                  // a program calls in its middle, would be judged without our rules from here on. It is refused, it
-                  // must not wait: a plugin's clean-up below has no time limit and may itself wait for that call.
-                  if (named && !definitions.slice(0, prefix).some(isCodePuppyPlugin))
-                    setApprovalRules(location, "reloading")
+                  // a program calls in its middle, would be judged from here on without our rules, or, where our plugin
+                  // stays, without the configured ones, which stand behind it and which ours are computed from. It is
+                  // refused, it must not wait: a clean-up below has no time limit and may itself wait for that call.
+                  if (named) setApprovalRules(location, "reloading")
                   // Registrations are ordered by setup, so only the unchanged prefix can stay alive.
                   const previous = new Map(Array.from(active.entries()).slice(prefix))
                   yield* Effect.forEach(

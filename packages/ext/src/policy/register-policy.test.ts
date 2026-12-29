@@ -488,6 +488,57 @@ describe("the rules that ask stay last (alpha-work#366)", () => {
         }),
       )
 
+  // Red without the refusal in core plugin.ts `activate`: the tier's rules are gone first and the exchange is not over, so the
+  // rules that ask are computed from what `build` allows by itself, and the connector runs without a card.
+  it.live(
+    "while a plugin behind this extension is exchanged, a program's call of an undecided connector is refused and not run; afterwards it asks",
+    () =>
+      Effect.gen(function* () {
+        const { session, definitions } = yield* turn
+        const plugins = yield* Plugin.Service
+        const cleaning = yield* E.Deferred.make<void>()
+        const ended = yield* E.Deferred.make<void>()
+        yield* Effect.addFinalizer(() => E.Deferred.succeed(ended, undefined))
+        const slow = {
+          id: "slow",
+          revision: "1",
+          effect: () =>
+            Effect.addFinalizer(() =>
+              E.Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(E.Deferred.await(ended))),
+            ),
+        }
+        // A connector's tools come from the MCP layer, which an exchange of plugins leaves alone.
+        yield* (yield* Tool.Service).transform((editor: any) =>
+          editor.add({
+            name: "held_action",
+            description: "held_action",
+            options: { namespace: "policy", codemode: true },
+            ...mcpToolMark("policy", "held_action"),
+            input: { type: "object", properties: {} },
+            execute: () => Effect.sync(() => ((counts.paid += 1), { output: "held ran" })),
+          } as never),
+        )
+        const held = callCodeMode(session.id, "policy.held_action")
+        // The engine knows this extension by the id it has in the application.
+        const known = definitions.map((plugin) =>
+          plugin.id === "codepuppy-ext" ? { ...plugin, id: "codepuppy.ext" } : plugin,
+        )
+        const behind = known.findIndex((plugin) => plugin.id === "codepuppy.ext") + 1
+        yield* plugins.activate([...known.slice(0, behind), slow, ...known.slice(behind)] as never)
+        yield* asks(held, "mcp:policy:held_action", "paid")
+
+        const exchange = yield* Effect.forkChild(plugins.activate(known as never))
+        yield* E.Deferred.await(cleaning)
+        const meanwhile = yield* held.pipe(Effect.exit, Effect.ensuring(E.Deferred.succeed(ended, undefined)))
+        expect(JSON.stringify(meanwhile)).toContain(
+          "approval rules are being reloaded in this folder, so nothing was run. Try again.",
+        )
+        expect(counts.paid).toBe(0)
+        yield* E.Fiber.join(exchange)
+        yield* asks(held, "mcp:policy:held_action", "paid")
+      }),
+  )
+
   it.live("the extension places them last again after an activation, without any call", () =>
     Effect.gen(function* () {
       const { registration, definitions } = yield* turn

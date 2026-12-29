@@ -47,7 +47,7 @@ export const CODEPUPPY_PLUGIN = "codepuppy.ext"
 export const givenPlugin = () => tryCodePuppyBootstrap()?.paths.extPlugin
 export const isCodePuppyPlugin = (plugin: { readonly id: string; readonly source?: Source }) =>
   plugin.id === CODEPUPPY_PLUGIN || (plugin.source?.type === "local" && plugin.source.path === givenPlugin())
-/** `reloading`: our plugin is being exchanged and comes back. `missing`: it did not. */
+/** `reloading`: plugins are being exchanged, ours or some behind it. `missing`: ours is not active after that. */
 type RulesAway = "reloading" | "missing"
 /** What the model reads when a permission or a tool is refused for it. */
 export const approvalRulesReason: Record<RulesAway, string> = {

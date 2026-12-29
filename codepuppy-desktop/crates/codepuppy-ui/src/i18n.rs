@@ -3908,6 +3908,7 @@ messages! {
         zh: "没能读取「{}」，请再试一次",
         en: "“{}” couldn’t be read. Try again."
     }
+    ConversationAttachment = "conversation.attachment" { zh: "附件", en: "Attachment" }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
     ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationComments = "conversation.comments" { zh: "{} 条审查评论", en: "{} review comments" }

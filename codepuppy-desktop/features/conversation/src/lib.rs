@@ -593,6 +593,8 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
     /// How many review comments go along with this queued message.
     pub comments: usize,
+    /// What the files are called that go along with it. One nobody named has an empty name.
+    pub files: Vec<String>,
     /// The tier this message will run in when different from the chat's current tier.
     pub tier: Option<PermissionTier>,
     /// Still on its way to the engine (not yet taken into the engine's inbox).

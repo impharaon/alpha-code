@@ -14,9 +14,9 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, n
 use crate::{
     ADD, ADD_ROWS, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER, ExecutionView, FOLDER,
     FOLDERS, HELD, HELD_SIGN_IN, HistoryView, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH,
-    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING,
-    REJECTED, RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND,
-    TIERS, ViewProps, attachments, comments, models, record,
+    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, QueuedPromptView, READ_AGAIN, READ_AGAIN_COMMAND,
+    RECONCILING, REJECTED, RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON,
+    TIER_COMMAND, TIERS, ViewProps, attachments, comments, models, record,
 };
 
 /// Says that the chat goes on by itself as soon as the engine answers.
@@ -273,6 +273,19 @@ fn send(props: &ViewProps) -> SendButton {
     }
 }
 
+/// What the row of a message that waits says: its words, and of one without any what it takes along.
+fn queued_words(queued: &QueuedPromptView, catalog: &I18nCatalog) -> String {
+    let name = |name: &String| match name.trim() {
+        "" => catalog.text(Message::ConversationAttachment).to_owned(),
+        name => name.to_owned(),
+    };
+    match (queued.text.trim(), queued.comments) {
+        ("", 0) => queued.files.iter().map(name).collect::<Vec<_>>().join(catalog.text(Message::CommonListSeparator)),
+        ("", comments) => catalog.filled(Message::ConversationComments, &comments.to_string()),
+        _ => queued.text.clone(),
+    }
+}
+
 /// The messages that wait. A row sends its place three times over: to go out at once, whatever the chat does now and
 /// again after a press that failed, one more to go on writing it, and two more to be taken away.
 fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
@@ -293,12 +306,8 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if queued.stays_in_old_engine {
             notes.push(catalog.text(Message::ConversationQueuedStays).to_owned());
         }
-        let text = if queued.text.trim().is_empty() && queued.comments > 0 {
-            catalog.filled(Message::ConversationComments, &queued.comments.to_string())
-        } else {
-            queued.text.clone()
-        };
-        let mut row = QueuedInput::new(text).steering(queued.delivery == PromptDelivery::Steer);
+        let mut row =
+            QueuedInput::new(queued_words(queued, catalog)).steering(queued.delivery == PromptDelivery::Steer);
         if !notes.is_empty() {
             row = row.note(notes.join(" · "));
         }

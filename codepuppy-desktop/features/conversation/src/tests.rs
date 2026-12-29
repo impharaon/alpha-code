@@ -216,6 +216,7 @@ fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
         text: text(words),
         delivery,
         comments: 0,
+        files: Vec::new(),
         tier: None,
         is_on_its_way: false,
         is_unsent: false,
@@ -2178,6 +2179,24 @@ fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
     let idle = ViewProps { execution: ExecutionView::Idle, approval: None, approval_subject: None, ..props };
     does_each(&mut runtime(&idle), &idle);
     assert_eq!(intent_action(&idle, choose(QUEUE, 3 * idle.queued.len())), None);
+}
+
+/// A message that says nothing waits under the names of its files, as they are drawn and as a reader hears them. What it
+/// says, and what it says of the changes, comes before that.
+#[test]
+fn a_message_of_files_only_waits_under_their_names() {
+    let row = |words: &str, comments, files: &[&str]| {
+        let files = files.iter().copied().map(text).collect();
+        let waits = QueuedPromptView { comments, files, ..queued("in_1", words, PromptDelivery::Queue) };
+        let rt = runtime(&ViewProps { queued: vec![waits], ..chat(Vec::new()) });
+        let heard = label(&rt, &format!("{QUEUE}#0"));
+        assert!(!heard.is_empty() && shows(&rt, &heard), "{heard}");
+        heard
+    };
+    assert_eq!(row("", 0, &["访谈.mp3", "数据.csv"]), "访谈.mp3、数据.csv");
+    assert_eq!(row(" ", 0, &["", "数据.csv"]), "附件、数据.csv", "nobody named the first");
+    assert_eq!(row("看一下", 0, &["数据.csv"]), "看一下");
+    assert_eq!(row("", 2, &["数据.csv"]), "2 条审查评论");
 }
 
 #[test]

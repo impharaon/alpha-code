@@ -968,6 +968,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                         text: said.to_owned(),
                         delivery: item.delivery,
                         comments: comments.len().max(item.comments),
+                        files: names(item.said.attachments.iter().map(|file| &file.filename)),
                         tier: item.tier.or(runs_in).filter(|runs| Some(*runs) != props.tier),
                         is_on_its_way: true,
                         is_unsent: false,
@@ -1006,6 +1007,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                     text: said.to_owned(),
                     delivery: queued.delivery,
                     comments: comments.len(),
+                    files: names(queued.files.iter().map(|file| &file.filename)),
                     tier: queued_tier,
                     is_on_its_way: false,
                     is_unsent: false,
@@ -1078,17 +1080,20 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
     session.helpers_at_work(chat).map(view).collect()
 }
 
-/// The row of a message that was not sent, which says what it takes along when it says nothing else.
+/// What the files of a message that waits are called.
+fn names<'a>(files: impl Iterator<Item = &'a Option<String>>) -> Vec<String> {
+    files.map(|name| name.clone().unwrap_or_default()).collect()
+}
+
+/// The row of a message that was not sent.
 fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<QueuedPromptView> {
     let (text, _) = codepuppy_session::said(&aside.said.text);
-    let name = |file: &AttachmentRef| file.filename.clone().unwrap_or_else(|| file.url.clone());
-    let names = || aside.said.attachments.iter().map(name).collect::<Vec<_>>();
-    let says_nothing = text.trim().is_empty() && aside.comments == 0;
     Some(QueuedPromptView {
         id: InboxItemId::new(aside.message.as_str()).ok()?,
-        text: if says_nothing { names().join(", ") } else { text.to_owned() },
+        text: text.to_owned(),
         delivery: PromptDelivery::Queue,
         comments: aside.comments,
+        files: names(aside.said.attachments.iter().map(|file| &file.filename)),
         tier: aside.tier.filter(|tier| Some(*tier) != chosen),
         is_on_its_way: false,
         is_unsent: true,
@@ -1415,15 +1420,16 @@ pub fn figures_view(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::entities::{
-        AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId, TurnId, WindowId,
+        AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId, TurnId, WindowId, WorkspaceId,
     };
     use codepuppy_contracts::models::{ModelId, ModelKey, ProviderId};
+    use codepuppy_contracts::ports::SequentialIdMint;
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
     use codepuppy_session::timeline::{
-        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
-        PartPayload, StoppedPart, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
+        AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent,
+        LiveOutcome, MessageFacts, PartPayload, StoppedPart, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
     };
     use codepuppy_session::tool_display::TrustedBindingSet;
     use codepuppy_session::{InboxEvent, QueuedPrompt, SessionService, UnsentTexts};
@@ -1667,6 +1673,50 @@ mod tests {
         let timeline = snapshot.timeline(&chat).unwrap();
         let told = turns(&page, snapshot, timeline, &models, |_| String::new(), |_, _| Vec::new());
         assert_eq!([1, 3].map(|number| told[&message(number)].is_stopped_by_user), [true, false]);
+    }
+
+    /// What its files are called comes along with a message that waits: in the queue of the engine, on its way there, and
+    /// set aside here.
+    #[test]
+    fn a_message_that_waits_brings_the_names_of_its_files() {
+        let chat = SessionId::new("ses_1").unwrap();
+        let workspace = WorkspaceId::new("ws_1").unwrap();
+        let key = DraftKey { window: WindowId::new(1), workspace, session: Some(chat.clone()) };
+        let file = |name: Option<&str>| AttachmentPart {
+            mime: String::from("text/csv"),
+            url: String::from("data:text/csv;base64,YQ=="),
+            filename: name.map(str::to_owned),
+            size: None,
+            reader: None,
+        };
+        let item = QueuedPrompt {
+            id: InboxItemId::new("msg_queued").unwrap(),
+            text: String::new(),
+            files: vec![file(Some("访谈.mp3")), file(None)],
+            delivery: PromptDelivery::Queue,
+        };
+        let mut sessions = SessionService::new();
+        for (seq, event) in (1..).zip([
+            TimelineEvent::ExecutionStarted { turn_id: None },
+            TimelineEvent::Inbox(InboxEvent::Enqueued { item }),
+        ]) {
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+            assert_eq!(sessions.apply_live_event(chat.clone(), event), LiveOutcome::Applied);
+        }
+        let attachment = file_attachment(Path::new("/work/数据.csv"));
+        let attach = codepuppy_session::Command::AttachToDraft { key: key.clone(), attachment, content: None };
+        sessions.apply(attach).unwrap();
+        let said = sessions.snapshot().drafts[&key].clone();
+        let (directory, ids) = (CanonicalDirectory::new("/work").unwrap(), SequentialIdMint::default());
+        let how = PromptDelivery::Queue;
+        sessions.prepare_outgoing_submission(&key, (None, None, true), directory, how, &ids, &[]).unwrap();
+
+        let page = props(sessions.snapshot(), Some(&key), None);
+        let rows = page.queued.iter().map(|row| (row.text.as_str(), row.files.join("|"), row.is_on_its_way));
+        let (in_queue, on_its_way) = (String::from("访谈.mp3|"), String::from("数据.csv"));
+        assert_eq!(rows.collect::<Vec<_>>(), [("", in_queue, false), ("", on_its_way, true)]);
+        let aside = SetAside { message: &message(2), said: &said, tier: None, comments: 0 };
+        assert_eq!(set_aside(aside, None).unwrap().files, ["数据.csv"]);
     }
 
     #[test]

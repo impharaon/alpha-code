@@ -2687,6 +2687,8 @@ mod tests {
 
     /// Where the browser of [`SignIns`] ends.
     const BROWSER_ENDED_AT: &str = "http://127.0.0.1:19876/callback?code=c&state=s";
+    /// How long the engine takes to end what it began with a service: longer than the next press of the user.
+    const ENDS_WITHIN: Duration = Duration::from_millis(40);
 
     /// A user who signs in with every service that asks.
     #[derive(Default)]
@@ -2695,6 +2697,8 @@ mod tests {
         stays: std::sync::atomic::AtomicBool,
         /// How the next ones end instead, in order.
         ends: Mutex<VecDeque<AuthorizationFailure>>,
+        /// How the next ways out end instead, in order.
+        outs: Mutex<VecDeque<SignInFailure>>,
         /// What was wanted of them, in order.
         heard: Mutex<Vec<&'static str>>,
         turn: std::sync::atomic::AtomicU64,
@@ -2739,6 +2743,8 @@ mod tests {
             let asked = std::time::Instant::now();
             while self.stays.load(Ordering::SeqCst) {
                 if self.turn.load(Ordering::SeqCst) != turn {
+                    std::thread::sleep(ENDS_WITHIN);
+                    self.hears("over");
                     return Err(AuthorizationFailure::Cancelled);
                 }
                 if asked.elapsed() >= PATIENCE {
@@ -2765,6 +2771,12 @@ mod tests {
                     expires_at: None,
                 }),
             }
+        }
+
+        fn sign_out(&self, _: &AuthorizationRequest) -> Result<(), SignInFailure> {
+            std::thread::sleep(ENDS_WITHIN);
+            self.hears("signed out");
+            self.outs.lock().unwrap().pop_front().map_or(Ok(()), Err)
         }
     }
 
@@ -4107,9 +4119,14 @@ mod tests {
         // What the browser shows is handed in: of another sign-in first.
         let another = BROWSER_ENDED_AT.replace("state=s", "state=another");
         press_only(&mut rt, NOT_BACK);
-        press_only(&mut rt, SIGN_IN_ADDRESS);
-        rt.key(KeyEvent { key: Key::Text(another.clone()), mods: Mods::NONE });
-        rt.frame(0.0);
+        // The press of the button took the caret out of the field.
+        let types = |rt: &mut Runtime<WindowShell>, address: &str| {
+            press_only(rt, SIGN_IN_ADDRESS);
+            rt.key(KeyEvent { key: Key::Text(String::from("a")), mods: Mods::CMD });
+            rt.key(KeyEvent { key: Key::Text(address.to_owned()), mods: Mods::NONE });
+            rt.frame(0.0);
+        };
+        types(&mut rt, &another);
         let field = |rt: &Runtime<WindowShell>| {
             let shown = dialog(rt)?;
             let field = shown.component::<TextField>(SIGN_IN_ADDRESS)?;
@@ -4119,11 +4136,8 @@ mod tests {
         press_only(&mut rt, "customization/sign-in:hand-in");
         let refused = Some((another, says(Message::SignInAddressOfAnother)));
         until(&mut rt, "nobody says that it was not taken", |rt| field(rt) == refused);
-        for _ in "another".chars() {
-            rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
-        }
-        rt.key(KeyEvent { key: Key::Text(String::from("s")), mods: Mods::NONE });
-        rt.frame(0.0);
+        types(&mut rt, BROWSER_ENDED_AT);
+        assert_eq!(field(&rt).map(|(typed, _)| typed).as_deref(), Some(BROWSER_ENDED_AT));
         press(&mut rt, "customization/sign-in:hand-in");
         assert_eq!((dialog(&rt), error(&rt), notice(&rt)), (None, None, None));
         assert_eq!((status(&rt), desk.connections().len()), (says(Message::CustomizationStatusEnabled), 1));
@@ -4188,7 +4202,7 @@ mod tests {
             refresh(&mut rt);
             let key = offer.key();
             let ask = |rt: &Runtime<WindowShell>| {
-                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None)).unwrap()
+                host(rt).core.borrow_mut().extensions_inline(|host, _| host.authorization(&key, None, false)).unwrap()
             };
             let run = |asked: PendingAuthorization| asked.run(&SignInCourse::default());
             let [finished, later] = [ask(&rt), ask(&rt)].map(|asked| run(asked).unwrap());
@@ -4246,7 +4260,7 @@ mod tests {
             let step = host.request_install((window, ACCOUNT), &open, &key.id, project_at("a", &folder)).unwrap();
             let InstallStep::Fetch(fetch) = step else { panic!("it runs no code") };
             assert_eq!(host.install_files(fetch.run().unwrap(), clock.now_utc()), Ok(true));
-            host.authorization(&key, None).unwrap().run(&SignInCourse::default()).unwrap()
+            host.authorization(&key, None, false).unwrap().run(&SignInCourse::default()).unwrap()
         });
         install_for(&rt, LedgerScope::Global, notes_plugin());
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsConsent(Unagreed::Project)));

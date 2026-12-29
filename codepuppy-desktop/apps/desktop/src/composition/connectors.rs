@@ -833,6 +833,10 @@ impl EngineConnectors {
     ) -> Result<(), AuthorizationFailure> {
         let page = HttpUrl::parse(&sign_in.page).map_err(|_| SignInFault::OutOfReach)?;
         let open = || self.browser.open(&page).map_err(|_| SignInFault::NoBrowser);
+        // They may have given it up while its service was asked for the page.
+        if !self.is_turn(turn) || course.wait(Duration::ZERO) == Some(SignInWish::GiveUp) {
+            return Err(AuthorizationFailure::Cancelled);
+        }
         open()?;
         course.tell(|it| it.is_shown(sign_in.takes_page));
         let until = Instant::now() + SIGN_IN_LIMIT;
@@ -868,15 +872,18 @@ impl EngineConnectors {
     }
 
     /// Waits until `engine` has connected `connector` with what the user signed in to, and fails if its service asks for
-    /// a sign-in as before. That a connector does not run for another reason says nothing about the sign-in.
+    /// a sign-in as before. That a connector does not run for another reason says nothing about the sign-in. Nobody
+    /// waits for that any more once they gave it up.
     fn takes_effect(
+        &self,
         engine: &EngineConnectionHandle,
         connector: &EngineConnector,
+        turn: u64,
         course: &SignInCourse,
     ) -> Result<(), AuthorizationFailure> {
         let until = Instant::now() + CONNECT_LIMIT;
         let mut asked_before = false;
-        while Instant::now() < until {
+        while Instant::now() < until && self.is_turn(turn) {
             // The engine begins to connect it a moment after that.
             if course.wait(SIGN_IN_POLL) == Some(SignInWish::GiveUp) {
                 break;
@@ -912,6 +919,19 @@ impl ConnectorAuthorizerPort for EngineConnectors {
 }
 
 impl ConnectorSignIns for EngineConnectors {
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure> {
+        let is_out = self.on_engine(|engine| {
+            let (connector, was_off_at) = self.to_sign_in(engine, request)?;
+            let is_out = engine.sign_out(&connector);
+            if let Some(place) = was_off_at {
+                self.turn_off(engine, &place, Some(&connector)).ok();
+            }
+            is_out
+        });
+        let is_out = is_out.ok_or(SignInFailure::new(SignInFault::OutOfReach))?;
+        is_out.map_err(|error| SignInFailure::saying(SignInFault::OutOfReach, &error.to_string()))
+    }
+
     fn take_turn(&self) -> u64 {
         self.turn.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -926,23 +946,18 @@ impl ConnectorSignIns for EngineConnectors {
             return Err(AuthorizationFailure::Cancelled);
         }
         self.on_engine(|engine| {
-            let found = self.to_sign_in(engine, request).map_err(unanswered)?;
-            let (connector, was_off_at) = found;
-            // With what it was signed in with the engine forgets the client it registered there.
-            let is_ready = if course.now().is_anew() { engine.sign_out(&connector) } else { Ok(()) };
-            let sign_in = is_ready.map_err(unanswered).and_then(|()| {
-                engine.start_sign_in(&connector).map_err(|refused| match refused {
-                    SignInRefusal::Read(error) => unanswered(error),
-                    SignInRefusal::Said(words) => ended(&words),
-                })
+            let (connector, was_off_at) = self.to_sign_in(engine, request).map_err(unanswered)?;
+            let sign_in = engine.start_sign_in(&connector, course.now().is_anew()).map_err(|refused| match refused {
+                SignInRefusal::Read(error) => unanswered(error),
+                SignInRefusal::Said(words) => ended(&words),
             });
             let ended = sign_in.and_then(|sign_in| {
-                let ended = self.wait_for_user(engine, &sign_in, turn, course);
-                if ended.is_err() {
-                    // It may have ended by itself, and the engine lets one expire that this cannot reach.
-                    engine.cancel_sign_in(&sign_in).ok();
-                }
-                ended.and_then(|()| Self::takes_effect(engine, &connector, course))
+                // It may have ended by itself, and the engine lets one expire that this cannot reach. What the user had
+                // finished by then the engine keeps, and so it counts.
+                let ended = self
+                    .wait_for_user(engine, &sign_in, turn, course)
+                    .or_else(|why| if engine.give_up_sign_in(&sign_in) == Ok(true) { Ok(()) } else { Err(why) });
+                ended.and_then(|()| self.takes_effect(engine, &connector, turn, course))
             });
             if let Some(place) = was_off_at {
                 // A sign-in switches nothing on for good: its package does that once it may run.

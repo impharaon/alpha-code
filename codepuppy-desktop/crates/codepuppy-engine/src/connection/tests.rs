@@ -976,7 +976,7 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
                 Reply::Json(200, json!({ "data": attempt }))
             }
             ("GET /api/integration/mcp_1/connect/oauth/con_1", "%2Fb%20b") => {
-                let state = ["pending", "complete"][polls.fetch_add(1, Ordering::SeqCst)];
+                let state = ["pending", "complete", "complete"][polls.fetch_add(1, Ordering::SeqCst)];
                 Reply::Json(200, json!({ "data": { "status": state } }))
             }
             ("DELETE /api/integration/mcp_1/connect/oauth/con_1", "%2Fb%20b") => Reply::Json(204, Value::Null),
@@ -988,7 +988,8 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.connector("absent", Some(&CanonicalDirectory::new("/a").unwrap())), Ok(None));
     let here = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
     assert_eq!(here.state, ConnectorState::Disabled);
-    assert_eq!(engine.start_sign_in(&here), Err(EngineReadError::Refused.into()), "nothing to sign in to");
+    let refused = Err(EngineReadError::Refused.into());
+    assert_eq!(engine.start_sign_in(&here, false), refused, "nothing to sign in to");
     engine.disconnect_connector(&here).unwrap();
     assert_eq!(switched_off.load(Ordering::SeqCst), 1, "in the folder it was found in");
 
@@ -996,12 +997,12 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(found.state, ConnectorState::NeedsAuth);
     engine.connect_connector(&found).unwrap();
     assert_eq!(engine.disconnect_connector(&found), Err(EngineReadError::Refused), "that would be a sign-out");
-    let sign_in = engine.start_sign_in(&found).unwrap();
+    let sign_in = engine.start_sign_in(&found, false).unwrap();
     assert_eq!(sign_in.page, "https://sign.in/?state=s");
     assert!(!format!("{sign_in:?}").contains("state=s"));
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Pending));
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Complete));
-    engine.cancel_sign_in(&sign_in).unwrap();
+    assert_eq!(engine.give_up_sign_in(&sign_in), Ok(true), "the user had finished it");
 }
 
 /// Paths and answers as `packages/protocol/src/groups/credential.ts` declares them.
@@ -1044,10 +1045,55 @@ pub(super) fn connect(server: &LoopbackServer) -> (EngineConnections, EngineConn
     (connections, handle)
 }
 
+/// The engine knows nothing of a sign-in it gave up. One the user finished just before goes on until it is stored
+/// (`cancel` and `complete` of `packages/core/src/integration.ts`), and whoever asks next has to find it there.
+#[test]
+fn a_sign_in_that_begins_anew_says_so_and_one_that_is_given_up_is_over_when_that_is_said() {
+    let (begins, states) = (Arc::<Mutex<Vec<Value>>>::default(), Arc::<Mutex<Vec<&str>>>::default());
+    let (began, says) = (Arc::clone(&begins), Arc::clone(&states));
+    let server = LoopbackServer::start(move |request| match request.line().split('?').next().unwrap() {
+        "GET /api/mcp" => {
+            let status = json!({ "status": "connected" });
+            Reply::Json(200, json!({ "data": [{ "name": "notes", "status": status, "integrationID": "mcp_1" }] }))
+        }
+        "GET /api/integration/mcp_1" => {
+            Reply::Json(200, json!({ "data": { "id": "mcp_1", "methods": [{ "type": "oauth", "id": "m1" }] } }))
+        }
+        "POST /api/integration/mcp_1/connect/oauth" => {
+            began.lock().unwrap().push(request.json());
+            Reply::Json(200, json!({ "data": { "attemptID": "con_1", "url": "https://sign.in/", "mode": "auto" } }))
+        }
+        "GET /api/integration/mcp_1/connect/oauth/con_1" => match says.lock().unwrap().pop() {
+            Some(state) => Reply::Json(200, json!({ "data": { "status": state } })),
+            None => error(404, "IntegrationAttemptNotFoundError"),
+        },
+        "DELETE /api/integration/mcp_1/connect/oauth/con_1" => Reply::Json(204, Value::Null),
+        line => panic!("{line}"),
+    });
+    let (_connections, engine) = connect(&server);
+    let found = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
+    for (anew, wish) in [
+        (false, json!({ "methodID": "m1" })),
+        (true, json!({ "methodID": "m1", "answer": { "codepuppy.anew": true } })),
+    ] {
+        let sign_in = engine.start_sign_in(&found, anew).unwrap();
+        assert_eq!(begins.lock().unwrap().pop(), Some(wish));
+        for (said, had_finished) in
+            [(vec![], false), (vec!["complete", "pending", "pending"], true), (vec!["failed", "pending"], false)]
+        {
+            *states.lock().unwrap() = said.clone();
+            assert_eq!(engine.give_up_sign_in(&sign_in), Ok(had_finished), "{said:?}");
+            assert_eq!(states.lock().unwrap().len(), 0, "it is still being stored");
+        }
+    }
+}
+
 /// Shapes of `Integration.Info`, `Integration.Attempt` and `Integration.AttemptStatus`.
 #[test]
-fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign_ins_with_it() {
-    let begins = AtomicUsize::new(0);
+fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_leaves_nothing_of_the_sign_ins_with_it() {
+    let (begins, kept) = (AtomicUsize::new(0), Mutex::new(vec!["cred_1", "cred_2"]));
+    let clings = Arc::new(AtomicBool::new(true));
+    let holds = Arc::clone(&clings);
     let server = LoopbackServer::start(move |request| {
         let line = request.line();
         match line.split('?').next().unwrap() {
@@ -1056,11 +1102,11 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign
                 Reply::Json(200, json!({ "data": [{ "name": "notes", "status": status, "integrationID": "mcp_1" }] }))
             }
             "GET /api/integration/mcp_1" => {
-                let held = json!([
-                    { "type": "credential", "id": "cred_1", "method": "oauth", "status": "expired" },
-                    { "type": "credential", "id": "cred_key", "method": "key" },
-                    { "type": "env", "name": "NOTES" },
-                ]);
+                let sign_in =
+                    |id: &&str| json!({ "type": "credential", "id": id, "method": "oauth", "status": "expired" });
+                let mut held: Vec<Value> = kept.lock().unwrap().iter().map(sign_in).collect();
+                held.push(json!({ "type": "credential", "id": "cred_key", "method": "key" }));
+                held.push(json!({ "type": "env", "name": "NOTES" }));
                 let methods = json!([{ "type": "oauth", "id": "m1" }]);
                 Reply::Json(200, json!({ "data": { "id": "mcp_1", "methods": methods, "connections": held } }))
             }
@@ -1085,7 +1131,17 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign
                 let message = "[codepuppy:access_denied] The user said no";
                 Reply::Json(200, json!({ "data": { "status": "failed", "message": message } }))
             }
-            "DELETE /api/credential/cred_1" => Reply::Json(204, Value::Null),
+            // It takes back and forgets the one in use (`disconnect` of `packages/core/src/mcp/index.ts`).
+            "POST /api/experimental/mcp/notes/disconnect" => {
+                kept.lock().unwrap().retain(|id| *id != "cred_1");
+                Reply::Json(204, Value::Null)
+            }
+            "POST /api/experimental/mcp/notes/connect" => Reply::Json(204, Value::Null),
+            "DELETE /api/credential/cred_2" if holds.load(Ordering::SeqCst) => error(500, "UnknownError"),
+            "DELETE /api/credential/cred_2" => {
+                kept.lock().unwrap().clear();
+                Reply::Json(204, Value::Null)
+            }
             _ => error(404, "NotFound"),
         }
     });
@@ -1095,8 +1151,8 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign
     assert_eq!(engine.is_signed_in(&found), Ok(false), "what expired signs nobody in");
 
     let refused = Err(SignInRefusal::Said("[codepuppy:invalid_client] Client registration rejected (HTTP 400)".into()));
-    assert_eq!(engine.start_sign_in(&found), refused);
-    let sign_in = engine.start_sign_in(&found).unwrap();
+    assert_eq!(engine.start_sign_in(&found, false), refused);
+    let sign_in = engine.start_sign_in(&found, false).unwrap();
     assert!(sign_in.takes_page);
     let of_another = Err(SignInRefusal::Said("This URL belongs to a different sign-in".into()));
     assert_eq!(engine.hand_in_page(&sign_in, "http://127.0.0.1:1/back?code=other"), of_another);
@@ -1104,9 +1160,19 @@ fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign
     let denied = SignInState::Failed("[codepuppy:access_denied] The user said no".into());
     assert_eq!(engine.sign_in_state(&sign_in), Ok(denied));
 
-    engine.sign_out(&found).unwrap();
-    let deleted: Vec<_> = server.lines().into_iter().filter(|line| line.contains("DELETE")).collect();
-    assert_eq!(deleted, ["DELETE /api/credential/cred_1"]);
+    // Whatever is left of it is taken for a sign-in that is still there.
+    let does = |engine: &EngineConnectionHandle| {
+        let before = server.lines().len();
+        let out = engine.sign_out(&found);
+        let lines = server.lines().split_off(before);
+        let names = lines.iter().filter(|line| !line.starts_with("GET")).map(|line| line.split('?').next().unwrap());
+        (out, names.map(|line| line.rsplit('/').next().unwrap().to_owned()).collect::<Vec<_>>())
+    };
+    let done = || ["disconnect", "cred_2", "connect"].map(String::from).to_vec();
+    assert_eq!(does(&engine), (Err(EngineReadError::Refused), done()));
+    clings.store(false, Ordering::SeqCst);
+    assert_eq!(does(&engine), (Ok(()), done()));
+    assert_eq!(does(&engine), (Ok(()), ["disconnect", "connect"].map(String::from).to_vec()), "nothing is left");
 }
 
 /// A reduced answer of the real extension (`packages/ext/src/policy/inventory.ts`).

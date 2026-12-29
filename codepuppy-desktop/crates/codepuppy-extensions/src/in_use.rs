@@ -69,9 +69,19 @@ impl SignIns {
     /// Ends those that nothing can come of as things are `now`. Returns whether the one that waits for the user is
     /// among them.
     pub fn end_what_is_over(&mut self, now: &InUse) -> bool {
-        let is_over = self.0.last().is_some_and(|waits| !now.holds(waits));
-        self.0.retain(|asked| now.holds(asked));
-        is_over
+        self.end(|asked| !now.holds(asked))
+    }
+
+    /// Ends those of the connector `entry` of `package`, which the user signs out of. Returns whether the one that waits
+    /// for them is among them.
+    pub fn end_those_of(&mut self, package: &PackageKey, entry: &str) -> bool {
+        self.end(|asked| asked.package == *package && asked.entry == entry)
+    }
+
+    fn end(&mut self, is_over: impl Fn(&Begun) -> bool) -> bool {
+        let waits_no_more = self.0.last().is_some_and(&is_over);
+        self.0.retain(|asked| !is_over(asked));
+        waits_no_more
     }
 
     /// Whether the one that was `begun` may be booked as things are `now`, which it is once.
@@ -226,6 +236,28 @@ mod tests {
         assert!(!sign_ins.end_what_is_over(&on(&["mcp:docs"])) && !sign_ins.book(&of_notes, &both));
         assert!(sign_ins.book(&of_docs, &both));
         assert!(!SignIns::default().end_what_is_over(&both), "nobody is asked");
+    }
+
+    /// One window signs out of a connector while others sign in, one of them to the same connector.
+    #[test]
+    fn a_sign_out_ends_the_sign_ins_of_that_connector_alone() {
+        let of_docs = Begun { entry: "mcp:docs".to_owned(), ..begun(sign_in(2, true)) };
+        let of_b = Begun { package: of_project("b"), ..begun(sign_in(3, true)) };
+        let on =
+            |begun: &Begun| ConnectorInUse { package: begun.package.clone(), entry: begun.entry.clone(), ..notes() };
+        let of_notes = begun(sign_in(1, true));
+        let now = InUse { connectors: [&of_notes, &of_docs, &of_b].map(on).to_vec(), engine: None };
+        for (asked, waits_no_more) in [
+            ([&of_docs, &of_b, &of_notes], true),
+            // The user is done with it, and it is not booked yet.
+            ([&of_notes, &of_docs, &of_b], false),
+        ] {
+            let mut sign_ins = SignIns::default();
+            asked.iter().for_each(|begun| sign_ins.asked(Begun::clone(begun)));
+            assert_eq!(sign_ins.end_those_of(&of_project("a"), "mcp:notes"), waits_no_more);
+            let is_booked = [&of_notes, &of_docs, &of_b].map(|begun| sign_ins.book(begun, &now));
+            assert_eq!(is_booked, [false, true, true]);
+        }
     }
 
     #[test]

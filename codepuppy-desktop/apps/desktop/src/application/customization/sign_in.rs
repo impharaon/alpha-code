@@ -80,7 +80,9 @@ impl ExtensionsScope {
         part: Option<String>,
         course: SignInCourse,
     ) -> Job<Self> {
-        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref());
+        let is_anew = course.now().is_anew();
+        let ask =
+            move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref(), is_anew);
         self.step(press, ask, move |own, pending, effects| {
             if let Some(shown) = own.shown_sign_in(press) {
                 shown.part = Some(pending.entry_id().to_owned());
@@ -174,7 +176,7 @@ impl HostCore {
             }
             (SignInPress::Again | SignInPress::Anew, SignInStage::Failed(_)) => {
                 let (item, part) = (shown.item.clone(), shown.part.clone());
-                let sign_in = if press == SignInPress::Anew { SignIn::anew() } else { SignIn::default() };
+                let sign_in = if press == SignInPress::Anew { SignIn::anew() } else { now.again() };
                 self.begin_sign_in(window, item, part, sign_in)?;
             }
             (SignInPress::Copy | SignInPress::Again | SignInPress::Anew, _) => {}

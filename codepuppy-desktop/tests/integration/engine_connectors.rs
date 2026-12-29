@@ -77,8 +77,11 @@ struct Said {
     connects_to: &'static str,
     /// What the engine says about a connector that is not connected, or about a sign-in that failed.
     why: &'static str,
-    /// The states of the sign-in, one for each time it is asked; the last one stays.
+    /// The states of the sign-in, one for each time it is asked; the last one stays. Nothing is known of one that was
+    /// given up before the user finished it.
     sign_in: Vec<&'static str>,
+    /// What was asked for as a sign-in began, in order.
+    wishes: Vec<Value>,
     /// The connector is a process of the engine's: there is no service to sign in with.
     local: bool,
     /// A request to disconnect is refused.
@@ -314,6 +317,7 @@ impl Said {
                 Value::Null
             }
             "POST /api/integration/mcp_1/connect/oauth" => {
+                self.wishes.push(body.clone());
                 let (page, takes) = ("https://notes.example/authorize?state=s", !self.takes.is_empty());
                 json!({ "data": { "attemptID": "con_1", "url": page, "paste": takes } })
             }
@@ -327,14 +331,17 @@ impl Said {
                 Value::Null
             }
             "GET /api/integration/mcp_1/connect/oauth/con_1" => {
-                let state = if self.sign_in.len() > 1 { self.sign_in.remove(0) } else { self.sign_in[0] };
+                let state = if self.sign_in.len() > 1 { self.sign_in.remove(0) } else { *self.sign_in.first()? };
                 if state == "complete" && self.state == "needs_auth" && !self.stays_out {
                     // It connects by itself then.
                     (self.state, self.signed_in) = ("connected", true);
                 }
                 json!({ "data": { "status": state, "message": self.why } })
             }
-            "DELETE /api/integration/mcp_1/connect/oauth/con_1" => Value::Null,
+            "DELETE /api/integration/mcp_1/connect/oauth/con_1" => {
+                self.sign_in.retain(|state| *state == "complete");
+                Value::Null
+            }
             _ => return None,
         })
     }
@@ -631,6 +638,30 @@ fn a_sign_in_the_user_gives_up_ends_in_the_engine_as_well() {
     assert_eq!(engine.done(), [SIGN_IN, GIVE_UP]);
 }
 
+/// The service takes its time for the page, and the user is not shown one they gave up meanwhile.
+#[test]
+fn no_page_opens_for_a_sign_in_that_was_given_up_by_then() {
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: vec!["pending"], ..Said::default() });
+    let desk = desk("given-up-first", &engine);
+    let (course, turn) = (SignInCourse::default(), desk.connectors.take_turn());
+    assert!(course.ask(SignInWish::GiveUp));
+    let given_up = desk.connectors.authorize_in_turn(turn, &request(), &course);
+    assert_eq!(given_up, Err(AuthorizationFailure::Cancelled));
+    assert_eq!((engine.pages.lock().unwrap().len(), engine.done()), (0, vec![SIGN_IN.to_owned(), GIVE_UP.to_owned()]));
+}
+
+/// The browser had come back as the user gave up. The engine keeps what they finished, so it counts.
+#[test]
+fn a_sign_in_the_user_finished_as_they_gave_it_up_counts() {
+    let states = vec!["pending", "pending", "pending", "complete"];
+    let engine = Engine::start(Said { state: "needs_auth", sign_in: states, ..Said::default() });
+    let desk = desk("finished-first", &engine);
+    let (course, turn) = (SignInCourse::default(), desk.connectors.take_turn());
+    assert!(course.ask(SignInWish::GiveUp));
+    assert!(desk.connectors.authorize_in_turn(turn, &request(), &course).is_ok());
+    assert!(engine.said.lock().unwrap().signed_in);
+}
+
 /// What the engine says of the end is what the user is told, and one they finished is none if the service asks for it as
 /// before.
 #[test]
@@ -660,20 +691,42 @@ fn a_sign_in_that_came_to_nothing_says_why() {
     }
 }
 
-/// The service does not take the client this app registered there: what the engine keeps of it goes before the next
-/// sign-in, which registers another. Any other sign-in leaves that as it is.
+/// The service does not take the client this app registered there, or the user wants another account: the engine
+/// registers another one. Nothing of what is signed in goes before that: the user may still give it up.
 #[test]
-fn a_sign_in_that_begins_anew_registers_this_app_again() {
-    for (sign_in, asked) in
-        [(SignIn::default(), &[SIGN_IN][..]), (SignIn::anew(), &["DELETE /api/credential/cred_1", SIGN_IN][..])]
-    {
-        let said = Said { state: "needs_auth", signed_in: true, sign_in: vec!["complete"], ..Said::default() };
+fn a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_nothing_away_before() {
+    let anew = json!({ "methodID": "m", "answer": { "codepuppy.anew": true } });
+    for (sign_in, wish) in [(SignIn::default(), json!({ "methodID": "m" })), (SignIn::anew(), anew)] {
+        let said = Said { state: "connected", signed_in: true, sign_in: vec!["complete"], ..Said::default() };
         let engine = Engine::start(said);
         let desk = desk("anew", &engine);
         let (course, turn) = (SignInCourse::new(sign_in, Waker::default()), desk.connectors.take_turn());
         desk.connectors.authorize_in_turn(turn, &request(), &course).unwrap();
-        assert_eq!(engine.done(), asked);
+        assert_eq!((engine.done(), &engine.said.lock().unwrap().wishes), (vec![SIGN_IN.to_owned()], &vec![wish]));
     }
+}
+
+/// The engine has the service take back what it gave and forgets that, and the connector asks for a sign-in from then on.
+/// One that is off stays so.
+#[test]
+fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was() {
+    const LEAVES: [&str; 2] =
+        ["POST /api/experimental/mcp/notes/disconnect", "POST /api/experimental/mcp/notes/connect"];
+    let said = || Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
+    let engine = Engine::start(said());
+    let desk_of_it = desk("signs-out", &engine);
+    assert_eq!(desk_of_it.connectors.sign_out(&request()), Ok(()));
+    assert_eq!(engine.done(), LEAVES);
+    let now = engine.said.lock().unwrap();
+    assert_eq!((now.state, now.signed_in), ("needs_auth", false));
+    drop(now);
+
+    // The engine does not do it: nobody is told that they are signed out.
+    let engine = Engine::start(Said { keeps: true, ..said() });
+    let desk = desk("stays-in", &engine);
+    let failure = desk.connectors.sign_out(&request()).unwrap_err();
+    assert_eq!(failure.fault, SignInFault::OutOfReach);
+    assert!(engine.said.lock().unwrap().signed_in);
 }
 
 #[test]

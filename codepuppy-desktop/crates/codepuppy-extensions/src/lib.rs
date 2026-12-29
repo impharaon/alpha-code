@@ -17,6 +17,7 @@
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`sign_in`]: one sign-in with the service of a connector, from the press to its end.
+//! * [`sign_in_line`]: in which order what the user asks of the sign-in of one connector is carried out.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
 //! * [`connector_verdict`]: what a connector that was tested says of itself.
@@ -95,6 +96,7 @@ pub mod secrets;
 pub mod settings;
 mod sha256;
 pub mod sign_in;
+pub mod sign_in_line;
 pub mod skill_consent;
 pub mod standing;
 pub mod supervisor;

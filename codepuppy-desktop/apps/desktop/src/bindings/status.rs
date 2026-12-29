@@ -399,6 +399,7 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationConnectorFailed
         }
         CustomizationError::Authorization(AuthorizationFailure::Failed(failure)) => fault_words(failure.fault),
+        CustomizationError::NotSignedOut => Message::ConnectorAccountNotLeft,
         CustomizationError::SecretsMissing
         | CustomizationError::AwaitsAuthorization
         | CustomizationError::Authorization(AuthorizationFailure::Cancelled) => Message::CustomizationNeedsAuth,
@@ -705,6 +706,7 @@ mod tests {
                 CustomizationError::AddressRefused.into(),
                 CustomizationError::Authorization(AuthorizationFailure::Cancelled).into(),
                 CustomizationError::Authorization(SignInFault::StillWanted.into()).into(),
+                CustomizationError::NotSignedOut.into(),
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),

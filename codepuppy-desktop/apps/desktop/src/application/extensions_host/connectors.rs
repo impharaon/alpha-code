@@ -19,14 +19,17 @@ use crate::runtime::task_supervisor::Waker;
 pub struct HeldConnector {
     /// Its id in the definition of the package.
     pub entry_id: String,
+    /// What the engine calls it.
+    pub host_name: Option<String>,
     pub transport: ConnectorTransport,
-    /// It is on and allowed as its package is, and waits and works by itself.
+    /// It is on and allowed as its package is, and waits, works and is signed in to by itself.
     pub standing: Standing,
 }
 
 /// A connector's sign-in, ready to be asked of the user.
 pub struct PendingAuthorization {
     authorizer: Arc<dyn ConnectorSignIns>,
+    place: Place,
     turn: u64,
     begun: Begun,
     request: AuthorizationRequest,
@@ -34,6 +37,7 @@ pub struct PendingAuthorization {
 
 /// A sign-in the user finished.
 pub struct GrantedAuthorization {
+    carried_out: CarriedOut,
     begun: Begun,
     request: AuthorizationRequest,
     account: AuthorizedAccount,
@@ -47,8 +51,35 @@ impl PendingAuthorization {
 
     /// Waits for the user, who hears in `course` how it goes.
     pub fn run(self, course: &SignInCourse) -> Result<GrantedAuthorization, AuthorizationFailure> {
-        let account = self.authorizer.authorize_in_turn(self.turn, &self.request, course)?;
-        Ok(GrantedAuthorization { begun: self.begun, request: self.request, account })
+        let Self { authorizer, place, turn, begun, request } = self;
+        place.wait();
+        let account = authorizer.authorize_in_turn(turn, &request, course)?;
+        Ok(GrantedAuthorization { carried_out: place.carried_out(), begun, request, account })
+    }
+}
+
+/// The way out of a connector the user is signed in to, ready to be taken.
+pub struct PendingSignOut {
+    authorizer: Arc<dyn ConnectorSignIns>,
+    place: Place,
+    key: PackageKey,
+    request: AuthorizationRequest,
+}
+
+/// A connector nobody is signed in to any more.
+pub struct SignedOut {
+    carried_out: CarriedOut,
+    key: PackageKey,
+    request: AuthorizationRequest,
+}
+
+impl PendingSignOut {
+    /// Signs out once whatever was asked of the connector before is over.
+    pub fn run(self) -> Result<SignedOut, CustomizationError> {
+        let Self { authorizer, place, key, request } = self;
+        place.wait();
+        authorizer.sign_out(&request).map_err(|_| CustomizationError::NotSignedOut)?;
+        Ok(SignedOut { carried_out: place.carried_out(), key, request })
     }
 }
 
@@ -180,15 +211,31 @@ impl ExtensionsHost {
     pub(super) fn held_connectors(&self, key: &PackageKey, of: Standing) -> Vec<HeldConnector> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let read = self.loads.read(key, self.present());
-        let unmet = self.unmet(key);
-        let entries: Vec<Value> = package.entries.iter().map(|entry| entry.entry.clone()).collect();
-        let held = connector_definitions(&entries, &package.secrets).into_iter().map(|connector| {
+        let (unmet, connections) = (self.unmet(key), self.connections_of(key));
+        let held = connectors_among(package, |_| true).into_iter().map(|connector| {
             let needs = unmet.iter().find(|(own, _)| own.entry_id == connector.entry_id).map(|(_, needs)| needs);
-            let works = entry_of(package, &connector).map(|entry| self.works(key, package, entry));
-            let standing = Standing { waits: needs.map(wait_of), works: Works::of_package(read, works), ..of };
-            HeldConnector { transport: transport_of(&connector.endpoint), standing, entry_id: connector.entry_id }
+            let entry = entry_of(package, &connector);
+            let standing = Standing {
+                waits: needs.map(wait_of),
+                is_signed_in: is_signed_in(&connector, &connections, self.last_seen),
+                works: Works::of_package(read, entry.map(|entry| self.works(key, package, entry))),
+                ..of
+            };
+            HeldConnector {
+                host_name: entry.and_then(|entry| entry.host_name.clone()),
+                transport: transport_of(&connector.endpoint),
+                standing,
+                entry_id: connector.entry_id,
+            }
         });
         held.collect()
+    }
+
+    /// Whether the user is signed in to a connector of `package`, on or not.
+    pub(super) fn is_signed_in_to_any(&self, key: &PackageKey, package: &RuntimePackage) -> bool {
+        let connections = self.connections_of(key);
+        let mut connectors = connectors_among(package, |_| true).into_iter();
+        connectors.any(|connector| is_signed_in(&connector, &connections, self.last_seen))
     }
 
     /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: they
@@ -228,12 +275,36 @@ impl ExtensionsHost {
         }
     }
 
+    fn authorizer(&self) -> Result<Arc<dyn ConnectorSignIns>, CustomizationError> {
+        self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))
+    }
+
+    /// What is asked of the sign-in of `connector` of the package `key`, whose service is that of `login`.
+    fn asked_of(
+        &self,
+        key: &PackageKey,
+        connector: ConnectorDefinition,
+        login: LoginNeed,
+    ) -> Result<AuthorizationRequest, CustomizationError> {
+        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
+        let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
+        Ok(AuthorizationRequest {
+            package: key.id.clone(),
+            entry_id: connector.entry_id,
+            name: name.ok_or(CustomizationError::NothingToAuthorize)?,
+            project: project_of(package),
+            connector: connector.name,
+            login,
+        })
+    }
+
     /// The sign-in the connector `part` of the package waits for, or without one the first that waits for any,
-    /// ready to be asked of the user.
+    /// ready to be asked of the user. `is_anew` for one that takes the place of what they are signed in with.
     pub fn authorization(
         &mut self,
         key: &PackageKey,
         part: Option<&str>,
+        is_anew: bool,
     ) -> Result<PendingAuthorization, CustomizationError> {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let mut unmet = self.unmet(key);
@@ -245,29 +316,67 @@ impl ExtensionsHost {
                 SignInCandidate {
                     waits_for: waits.map(|at| unmet.swap_remove(at).1).unwrap_or_default(),
                     // That stays so with another engine.
-                    is_asked: seen.is_some_and(|seen| seen.works == Works::NeedsSignIn),
+                    is_asked: is_anew || seen.is_some_and(|seen| seen.works == Works::NeedsSignIn),
                     connector,
                 }
             });
         let (connector, login) = next_sign_in(candidates.collect())?;
-        let authorizer =
-            self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
-        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
-        let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
-        let project = project_of(package);
+        let (authorizer, request) = (self.authorizer()?, self.asked_of(key, connector, login)?);
         let turn = authorizer.take_turn();
-        let step = BegunStep::SignIn { login: login.clone(), turn, was_allowed: self.usable.contains(key) };
-        let begun = Begun { package: key.clone(), entry: connector.entry_id.clone(), step };
+        let step = BegunStep::SignIn { login: request.login.clone(), turn, was_allowed: self.usable.contains(key) };
+        let begun = Begun { package: key.clone(), entry: request.entry_id.clone(), step };
         self.sign_ins.asked(begun.clone());
-        let request = AuthorizationRequest {
-            package: key.id.clone(),
-            entry_id: connector.entry_id,
-            name: name.ok_or(CustomizationError::NothingToAuthorize)?,
-            project,
-            connector: connector.name,
-            login,
-        };
-        Ok(PendingAuthorization { authorizer, turn, begun, request })
+        let place = self.sign_in_line.stand(key, &request.entry_id);
+        Ok(PendingAuthorization { authorizer, place, turn, begun, request })
+    }
+
+    /// The connector `entry` of the package `key`, on or not.
+    fn connector_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorDefinition> {
+        let connectors = connectors_among(self.runtime_package(key)?, |_| true);
+        connectors.into_iter().find(|connector| connector.entry_id == entry)
+    }
+
+    /// The way out of the connector `entry` of the package, ready to be taken. A sign-in with it that goes on ends as
+    /// cancelled.
+    pub fn sign_out(&mut self, key: &PackageKey, entry: &str) -> Result<PendingSignOut, CustomizationError> {
+        let connector = self.connector_of(key, entry).ok_or(DomainError::NotInstalled)?;
+        let login = sign_in_of(&connector).ok_or(CustomizationError::NothingToAuthorize)?;
+        let (authorizer, request) = (self.authorizer()?, self.asked_of(key, connector, login)?);
+        if self.sign_ins.end_those_of(key, entry) {
+            self.next_turn();
+        }
+        Ok(PendingSignOut { authorizer, place: self.sign_in_line.stand(key, entry), key: key.clone(), request })
+    }
+
+    /// Records in the ledger that nobody is signed in to a connector any more, which asks for it from now on, unless
+    /// somebody signed in again meanwhile.
+    pub fn record_sign_out(&mut self, out: SignedOut, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        let SignedOut { carried_out, key, request } = out;
+        if !carried_out.counts() {
+            return Ok(());
+        }
+        // Its package may have gone meanwhile, and the ledger keeps the row without it.
+        let package = self.committed.packages.iter().any(|package| package.key == key).then(|| key.clone());
+        for record in signed_out(self.connections_of(&key), &request.entry_id, &request.login, at) {
+            let row = ConnectionRecord {
+                connection_id: record.id().to_owned(),
+                package: package.clone(),
+                record_json: record.to_json(),
+            };
+            self.db(at)?.upsert_connection_tx(&row, at)?;
+        }
+        // Whatever was observed was observed with that sign-in.
+        self.forget_connectors(|own, entry| own == &key && entry == request.entry_id);
+        let is_at_it = |connector: &ConnectorDefinition| sign_in_of(connector).as_ref() == Some(&request.login);
+        if let Some(connector) = self.connector_of(&key, &request.entry_id).filter(is_at_it)
+            && let Some(package) = self.runtime_package(&key)
+            && let Some(entry) = entry_of(package, &connector)
+        {
+            let revision = setup_of(package, entry);
+            self.hear(&key, &request.entry_id, Seen { by: self.present(), revision, works: Works::NeedsSignIn });
+        }
+        self.reload()
     }
 
     /// Records a finished sign-in in the ledger. The credential stays with the authorizer.
@@ -277,7 +386,7 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        let GrantedAuthorization { begun, request, account } = granted;
+        let GrantedAuthorization { carried_out, begun, request, account } = granted;
         // The package may have gone while the user was signing in, or be at another service by now.
         let now = self.now_in_use();
         if !self.sign_ins.book(&begun, &now) {
@@ -288,6 +397,9 @@ impl ExtensionsHost {
         if !record.authorizes(&request.entry_id, &request.login, at) {
             // An account of another service, or one that is over already, connects nothing.
             return Err(AuthorizationFailure::from(SignInFault::StillWanted).into());
+        }
+        if !carried_out.counts() {
+            return Err(AuthorizationFailure::Cancelled.into());
         }
         let previous = self.committed.connections.iter().find(|(_, held)| held.id() == record.id());
         let record = match previous {

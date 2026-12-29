@@ -182,6 +182,17 @@ impl ConnectionRecordV1 {
         self
     }
 
+    /// The same connection once the user signed out with `component`. What else uses it keeps it.
+    #[must_use]
+    fn without(mut self, component: &str, at: UtcTimestamp) -> Self {
+        self.components.retain(|bound| bound != component);
+        if self.components.is_empty() {
+            self.state = ConnectionState::Disconnected;
+        }
+        self.updated_at = at;
+        self
+    }
+
     fn check(&self) -> Result<(), ConnectionRefusal> {
         let AuthorizedAccount { handler_id, service_id, account_label, reuse_key, .. } = &self.account;
         let label = account_label.trim();
@@ -282,13 +293,32 @@ pub fn sign_in_of(connector: &ConnectorDefinition) -> Option<LoginNeed> {
     })
 }
 
+/// Whether the user is signed in with the service of `connector` at `now`, by what they are `connected` with.
+pub fn is_signed_in(connector: &ConnectorDefinition, connected: &[ConnectionRecordV1], now: UtcTimestamp) -> bool {
+    let login = sign_in_of(connector);
+    login.is_some_and(|login| connected.iter().any(|record| record.authorizes(&connector.entry_id, &login, now)))
+}
+
+/// What changes of what the user is `connected` with as they sign out of `component` at the service `login` names.
+pub fn signed_out(
+    connected: Vec<ConnectionRecordV1>,
+    component: &str,
+    login: &LoginNeed,
+    at: UtcTimestamp,
+) -> Vec<ConnectionRecordV1> {
+    let is_meant = |record: &ConnectionRecordV1| {
+        record.account.service_id == login.service_id && record.components.iter().any(|bound| bound == component)
+    };
+    connected.into_iter().filter(is_meant).map(|record| record.without(component, at)).collect()
+}
+
 /// A connector the user may be asked to sign in for.
 #[derive(Clone, Debug)]
 pub struct SignInCandidate {
     pub connector: ConnectorDefinition,
     /// What it still waits for ([`outstanding`]).
     pub waits_for: ConnectorNeeds,
-    /// Its service refused what is held, or asks for a sign-in nobody announced.
+    /// Its service refused what is held or asks for a sign-in nobody announced, or the user wants to sign in anew.
     pub is_asked: bool,
 }
 
@@ -438,6 +468,46 @@ mod tests {
         let other = made(other, "mcp:notes", LATER).unwrap();
         assert_ne!(other.id(), first.id());
         assert_eq!(other.clone().renewing(&first), other, "another account is another connection");
+    }
+
+    #[test]
+    fn who_signs_out_of_one_connector_stays_signed_in_with_the_others_and_asks_again_there() {
+        let notes = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
+        let board = remote("mcp:board", "https://notes.example/mcp", Some("notes"));
+        let first = made(account(), "mcp:notes", NOON).unwrap();
+        let both = made(account(), "mcp:board", NOON).unwrap().renewing(&first);
+        let of = |service: &str| AuthorizedAccount {
+            service_id: service.to_owned(),
+            reuse_key: service.to_owned(),
+            ..account()
+        };
+        // Another account there, from before, and another service.
+        let earlier =
+            made(AuthorizedAccount { reuse_key: String::from("notes:grace"), ..account() }, "mcp:notes", NOON);
+        let connected = vec![both.clone(), earlier.unwrap(), made(of("docs"), "mcp:notes", NOON).unwrap()];
+        assert!(is_signed_in(&notes, &connected, LATER) && is_signed_in(&board, &connected, LATER));
+
+        let [login_of_notes, login_of_board] = [&notes, &board].map(|connector| sign_in_of(connector).unwrap());
+        let changed = signed_out(connected, "mcp:notes", &login_of_notes, LATER);
+        let ids: Vec<_> = changed.iter().map(ConnectionRecordV1::id).collect();
+        assert_eq!((ids.len(), ids[0]), (2, both.id()), "that of the other service stays as it is");
+        assert!(!is_signed_in(&notes, &changed, LATER) && is_signed_in(&board, &changed, LATER));
+        assert_eq!(
+            changed.iter().map(ConnectionRecordV1::state).collect::<Vec<_>>(),
+            [ConnectionState::Ready, ConnectionState::Disconnected]
+        );
+        // It is read as it was written, and nobody is signed in again by it.
+        let kept = ConnectionRecordV1::read(&changed[1].to_json()).unwrap();
+        assert_eq!((&kept, kept.updated_at), (&changed[1], LATER));
+
+        let changed = signed_out(changed, "mcp:board", &login_of_board, LATER);
+        assert_eq!(changed.iter().map(ConnectionRecordV1::state).collect::<Vec<_>>(), [ConnectionState::Disconnected]);
+        // Signing in again does not bring the other connector back.
+        let again = made(account(), "mcp:notes", LATER).unwrap().renewing(&changed[0]);
+        assert_eq!(
+            (again.components.as_slice(), again.state),
+            (&[String::from("mcp:notes")][..], ConnectionState::Ready)
+        );
     }
 
     #[test]

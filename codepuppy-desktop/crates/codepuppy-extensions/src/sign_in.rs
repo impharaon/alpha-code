@@ -133,15 +133,22 @@ pub enum SignInWish {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignIn {
     stage: SignInStage,
+    /// This app registers anew with the service: for another account, as it knows this client with the one it has, or
+    /// because it does not take the client.
     is_anew: bool,
     wish: Option<SignInWish>,
     refused: Option<AddressRefusal>,
 }
 
 impl SignIn {
-    /// One for which this app registers anew with the service, which takes the client it has not.
+    /// One that takes the place of what the user is signed in with, which stays until this one is complete.
     pub fn anew() -> Self {
         Self { is_anew: true, ..Self::default() }
+    }
+
+    /// The same once more, after this one came to nothing.
+    pub fn again(&self) -> Self {
+        Self { is_anew: self.is_anew, ..Self::default() }
     }
 
     pub const fn is_anew(&self) -> bool {
@@ -271,6 +278,17 @@ mod tests {
         // One that is given up does nothing else any more, whatever is pressed after that.
         assert!(sign_in.wants(SignInWish::GiveUp) && !sign_in.wants(SignInWish::OpenAgain));
         assert_eq!([sign_in.next_wish(), sign_in.next_wish()], [Some(SignInWish::GiveUp), Some(SignInWish::GiveUp)]);
+    }
+
+    #[test]
+    fn one_that_came_to_nothing_is_tried_again_as_what_the_user_wanted_it_to_be() {
+        for sign_in in [SignIn::default(), SignIn::anew()] {
+            let mut failed = sign_in.clone();
+            failed.is_shown(true);
+            failed.refuses(AddressRefusal::OfAnother);
+            failed.fails(SignInFailure::new(SignInFault::Expired));
+            assert_eq!(failed.again(), sign_in);
+        }
     }
 
     #[test]

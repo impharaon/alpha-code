@@ -78,14 +78,16 @@ use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
 use codepuppy_extensions::chat_install::{ChatInstall, ChatInstalls, InChat, InstallFailure, InstallFault};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
-    ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, sign_in_of,
+    ConnectorAuthorizerPort, NoSignIn, SignInCandidate, is_signed_in, next_sign_in, outstanding, sign_in_of,
+    signed_out,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
-    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition, cloud_entries, connector_definitions,
+    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
+    connector_definitions,
 };
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
@@ -111,6 +113,8 @@ use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery
 pub use codepuppy_extensions::secrets::PackageCredential;
 use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
+use codepuppy_extensions::sign_in::SignInFailure;
+use codepuppy_extensions::sign_in_line::{CarriedOut, Place, SignInLine};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
     AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
@@ -153,7 +157,8 @@ mod project_trust;
 
 use self::connectors::LaunchedConnector;
 pub use self::connectors::{
-    ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, SignInCourse, TestOutcome,
+    ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, PendingSignOut, SignInCourse, SignedOut,
+    TestOutcome,
 };
 use crate::composition::PlatformWriteHardening;
 use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
@@ -246,6 +251,8 @@ pub enum CustomizationError {
     AwaitsAuthorization,
     #[error("nothing about the connector waits for an authorization")]
     NothingToAuthorize,
+    #[error("something of the sign-in with the connector is still there")]
+    NotSignedOut,
     #[error(transparent)]
     Authorization(#[from] AuthorizationFailure),
     #[error(transparent)]
@@ -593,6 +600,10 @@ pub const CONNECTOR_OUT_OF_REACH: &str = "connector-out-of-reach";
 
 /// The sign-ins with the services of connectors, of which one at a time waits for the user.
 pub trait ConnectorSignIns: ConnectorAuthorizerPort {
+    /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
+    /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.
+    fn sign_out(&self, request: &AuthorizationRequest) -> Result<(), SignInFailure>;
+
     /// The turn of a sign-in the user just asked for. One of an earlier turn ends as cancelled, so
     /// that a page the user closed holds nothing up.
     fn take_turn(&self) -> u64 {
@@ -1120,6 +1131,8 @@ pub struct ExtensionsHost {
     turns: Turns,
     /// The sign-ins the user was asked for.
     sign_ins: SignIns,
+    /// Who carries out what was asked of the sign-in of a connector, one after another.
+    sign_in_line: SignInLine,
     /// The files the windows showed when they were last looked at.
     shown: Vec<ShownFile>,
     credentials: Arc<PackageCredentials>,
@@ -1236,9 +1249,13 @@ fn key_of(package: &RuntimePackage) -> Option<PackageKey> {
 
 /// The connectors `package` contributes and that are neither switched off nor quarantined.
 fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
-    let entries: Vec<Value> =
-        package.entries.iter().filter(|entry| entry.live()).map(|entry| entry.entry.clone()).collect();
-    connector_definitions(&entries, &package.secrets)
+    connectors_among(package, RuntimeEntry::live)
+}
+
+/// The connectors of `package` whose entry `is_meant`.
+fn connectors_among(package: &RuntimePackage, is_meant: impl Fn(&RuntimeEntry) -> bool) -> Vec<ConnectorDefinition> {
+    let entries = package.entries.iter().filter(|entry| is_meant(entry)).map(|entry| entry.entry.clone());
+    connector_definitions(&entries.collect::<Vec<_>>(), &package.secrets)
 }
 
 fn cloud_of(package: &RuntimePackage) -> Vec<Value> {
@@ -1395,6 +1412,7 @@ impl ExtensionsHost {
             usable: HashSet::new(),
             turns: Turns::default(),
             sign_ins: SignIns::default(),
+            sign_in_line: SignInLine::default(),
             shown: Vec::new(),
             credentials: Arc::default(),
             attempts: HashMap::new(),
@@ -1556,7 +1574,7 @@ impl ExtensionsHost {
             is_on: package.enabled,
             allowed: self.committed.allows(package, quarantine),
             waits: self.unmet(key).iter().map(|(_, needs)| wait_of(needs)).min(),
-            is_signed_in: !self.connections_of(key).is_empty(),
+            is_signed_in: runtime.is_some_and(|runtime| self.is_signed_in_to_any(key, runtime)),
             works: Works::of_package(self.loads.read(key, self.present()), parts),
         }
     }
@@ -2148,6 +2166,7 @@ impl ExtensionsHost {
         self.shelf = std::mem::take(&mut previous.shelf);
         self.installs.follow(&mut previous.installs);
         self.sign_ins = std::mem::take(&mut previous.sign_ins);
+        self.sign_in_line = previous.sign_in_line.clone();
         self.runtime = previous.runtime.take();
         self.runtime.iter().for_each(|runtime| runtime.retire(|_| true));
         // Whoever was told of a skill counts on what changes about it after that.

@@ -452,7 +452,7 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
       ],
     },
-    seen: ["ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key", "chat_waits"],
+    seen: ["ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key", "ChatWaits"],
     says: { gap: "扩展会听到", justification: "Markdown" },
     published: /^(session-.+|plugin-session-.+|show-notification|parse-markdown)$/,
   },

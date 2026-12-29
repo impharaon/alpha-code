@@ -553,32 +553,42 @@ fn a_container_is_not_over_because_its_docker_is_out_of_reach() {
 }
 
 /// What the user did to Docker lasts. The first start that needs it opens it; once they closed it, a start the engine
-/// makes by itself does not, and the next use of the connector does.
+/// makes by itself does not, and the next use of the connector does. A question that was on its way as Docker quit may
+/// never hear anything: then the start before counts as there for as long as an answer is waited for, and is over after.
 #[test]
 fn docker_that_the_user_closed_is_opened_by_a_use_and_by_nothing_else() {
-    let bench = Bench::new("closed");
-    docker::installed_in(&bench.folder.join("Applications"));
-    let (socket, playing) = (bench.socket(), Arc::new(Mutex::new(None)));
-    let played = Arc::clone(&playing);
-    let launches = bench.launches(bench.reach(move || {
-        let docker = PlayedDocker::at(&socket, calendar);
-        docker.change(has_image);
-        *lock(&played) = Some(docker);
-        true
-    }));
-    let by_itself = |attempt| contain_beside(&launches, attempt, &Engine::new(), false, &|_| false);
-    let opened = || bench.opened.load(Ordering::SeqCst);
-    assert!(is_started(&by_itself("first")));
-    assert_eq!(opened(), 1, "nobody closed it before");
+    let quits: [fn(PlayedDocker) -> State; 2] = [PlayedDocker::quits, PlayedDocker::quits_and_loses_one];
+    for (name, quits) in ["closed", "closed-and-lost"].into_iter().zip(quits) {
+        let bench = Bench::new(name);
+        docker::installed_in(&bench.folder.join("Applications"));
+        let (socket, playing) = (bench.socket(), Arc::new(Mutex::new(None)));
+        let played = Arc::clone(&playing);
+        let launches = bench.launches(bench.reach(move || {
+            let docker = PlayedDocker::at(&socket, calendar);
+            docker.change(has_image);
+            *lock(&played) = Some(docker);
+            true
+        }));
+        let by_itself = |attempt| contain_beside(&launches, attempt, &Engine::new(), false, &|_| false);
+        let opened = || bench.opened.load(Ordering::SeqCst);
+        assert!(is_started(&by_itself("first")));
+        assert_eq!(opened(), 1, "nobody closed it before");
 
-    lock(&playing).take().unwrap().quits();
-    for attempt in ["again", "and again"] {
-        assert_eq!(why(by_itself(attempt)), json!({ "kind": "docker", "state": "not-running" }));
+        let docker = lock(&playing).take().unwrap();
+        let _lost = quits(docker).lost;
+        for attempt in ["again", "and again"] {
+            assert_eq!(why(by_itself(attempt)), json!({ "kind": "docker", "state": "not-running" }));
+        }
+        assert_eq!(opened(), 1, "it stays closed");
+        assert!(is_started(&contain(&launches, "used", &Engine::new())));
+        assert_eq!(opened(), 2);
+        let until = Instant::now() + Duration::from_secs(20);
+        while launches.close() != EndState::Ended {
+            assert!(Instant::now() < until, "{name}: it is still held");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock(&playing).as_ref().unwrap().is_empty(), "{name}");
     }
-    assert_eq!(opened(), 1, "it stays closed");
-    assert!(is_started(&contain(&launches, "used", &Engine::new())));
-    assert_eq!(opened(), 2);
-    assert_eq!(launches.close(), EndState::Ended);
 }
 
 /// Whether Docker is here could not be read. Nothing the engine does by itself opens it then; a use of the connector does.

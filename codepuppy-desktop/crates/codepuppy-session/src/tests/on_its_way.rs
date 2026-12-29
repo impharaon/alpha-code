@@ -235,6 +235,7 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
     let queued = QueuedPrompt {
         id: InboxItemId::new(later.as_str()).unwrap(),
         text: String::from("two"),
+        files: Vec::new(),
         delivery: PromptDelivery::Queue,
     };
     heard(&mut sessions, 3, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued }));
@@ -334,6 +335,7 @@ fn a_command_is_on_its_way_until_the_engine_took_it_in() {
                 item: QueuedPrompt {
                     id: InboxItemId::new(made).unwrap(),
                     text: String::from("Review the changes"),
+                    files: Vec::new(),
                     delivery: PromptDelivery::Queue,
                 },
             }),
@@ -514,7 +516,12 @@ fn what_the_engine_has_is_shown_until_the_engine_shows_it() {
     assert_eq!(shown(&next), [(String::from("said"), true)], "it is asked for first");
 
     let item = InboxItemId::new(message.as_str()).unwrap();
-    let queued = QueuedPrompt { id: item.clone(), text: String::from("said"), delivery: PromptDelivery::Queue };
+    let queued = QueuedPrompt {
+        id: item.clone(),
+        text: String::from("said"),
+        files: Vec::new(),
+        delivery: PromptDelivery::Queue,
+    };
     sessions.apply_live_event(of.clone(), live(1, 1, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
     assert_eq!(shown(&sessions), [], "the queue has it");
     // Somebody else takes it out of there while this host writes down that it is there.
@@ -840,8 +847,12 @@ fn a_message_that_is_removed_leaves_the_assistant_of_what_was_written_since() {
             let item = InboxItemId::new(first.as_str()).unwrap();
             if place == "in the queue of the engine" {
                 sessions.begin_outgoing_step(&OutgoingStep::Send { id: first.clone(), engine });
-                let queued =
-                    QueuedPrompt { id: item.clone(), text: String::from("one"), delivery: PromptDelivery::Queue };
+                let queued = QueuedPrompt {
+                    id: item.clone(),
+                    text: String::from("one"),
+                    files: Vec::new(),
+                    delivery: PromptDelivery::Queue,
+                };
                 let enqueued = TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued });
                 sessions.apply_live_event(session("ses_1"), live(1, 1, enqueued));
             }
@@ -984,7 +995,12 @@ fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
     assert_ne!(id, first);
     sessions.begin_outgoing_step(&OutgoingStep::Send { id: id.clone(), engine });
     let item = InboxItemId::new(first.as_str()).unwrap();
-    let queued = QueuedPrompt { id: item.clone(), text: String::from("one"), delivery: PromptDelivery::Queue };
+    let queued = QueuedPrompt {
+        id: item.clone(),
+        text: String::from("one"),
+        files: Vec::new(),
+        delivery: PromptDelivery::Queue,
+    };
     let enqueued = TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued });
     sessions.apply_live_event(session("ses_1"), live(1, 1, enqueued));
     assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None));

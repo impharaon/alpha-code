@@ -446,9 +446,8 @@ impl ConversationScope {
     /// Whether the chat of `key` has anything to send: a text, a file or a comment.
     pub(super) fn has_a_draft(&self, key: &DraftKey) -> bool {
         let snapshot = self.snapshot();
-        let is_written =
-            |draft: &codepuppy_session::Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
-        snapshot.drafts.get(key).is_some_and(is_written) || !snapshot.comments_of(key).is_empty()
+        let is_written = snapshot.drafts.get(key).is_some_and(codepuppy_session::Draft::says_something);
+        is_written || !snapshot.comments_of(key).is_empty()
     }
 
     /// What a message of the chat of `key` calls while it is on its way.

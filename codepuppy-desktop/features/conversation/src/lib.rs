@@ -921,10 +921,11 @@ impl ViewProps {
         }
     }
 
-    /// Whatever became of the last message the next one can be sent, but not while that is just going out.
+    /// Whatever became of the last message the next one can be sent, but not while that is just going out. A file or a
+    /// comment alone is one as well.
     fn can_send(&self) -> bool {
         let is_free = self.submission != SubmissionState::Sending;
-        is_free && (!self.draft.trim().is_empty() || !self.comments.is_empty())
+        is_free && (!self.draft.trim().is_empty() || !self.attachments.is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer or a subagent to end, or a message that waits to take back.

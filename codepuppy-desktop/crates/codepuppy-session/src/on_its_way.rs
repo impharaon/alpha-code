@@ -160,8 +160,7 @@ impl PreparedPrompt {
         parts.extend(mention_parts(&left.confirmed.text, &left.confirmed.mentions));
         parts.extend(left.comments.part());
         (left.submission.text, left.submission.parts) = (left.confirmed.text.clone(), parts);
-        let is_empty = left.confirmed.text.trim().is_empty() && left.confirmed.attachments.is_empty();
-        (!is_empty || !left.comments.is_empty()).then_some(left)
+        (left.confirmed.says_something() || !left.comments.is_empty()).then_some(left)
     }
 
     fn arrived(&self, messages: &[MessageId]) -> Vec<&Unclear> {
@@ -322,8 +321,7 @@ impl Snapshot {
     /// The last submission of `key` for as long as it is what the composer is about. What is written while one is on
     /// its way is the next message, which can be sent as well.
     pub fn composed_submission(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
-        let is_next = |draft: &Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
-        let is_begun = self.drafts.get(key).is_some_and(is_next);
+        let is_begun = self.drafts.get(key).is_some_and(Draft::says_something);
         let is_another =
             |sent: &SubmissionRecord| sent.is_on_its_way() && is_begun || self.is_aside(&sent.submission.message_id);
         self.latest_submission(key).filter(|sent| !is_another(sent))

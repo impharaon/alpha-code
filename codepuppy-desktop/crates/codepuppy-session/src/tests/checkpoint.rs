@@ -960,7 +960,12 @@ fn a_message_pressed_while_a_chat_goes_back_ends_the_wish() {
         let mut sessions = begin(None);
         let (here, there) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
         event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
-        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: String::from("waits"),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         event(&mut sessions, 12, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued.clone() }));
         assert!(sessions.edit_message(&here, &mid("msg_3"), address).is_some());
         let presses = |sessions: &mut SessionService| {

@@ -6,13 +6,13 @@ use std::sync::Mutex;
 
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, SessionId};
 use codepuppy_contracts::ports::{MonotonicInstant, SequentialIdMint};
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1};
 
 use super::*;
 use crate::composer::SentCommand;
 use crate::outgoing::{LiveEngine, OutgoingWish, OutgoingWorld, QueuedProbe, StepOutcome, plan_outgoing_steps};
 use crate::service::PromptReceipt;
-use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
+use crate::timeline::{AttachmentPart, EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
 use crate::{
     AttachmentRef, Command, ControlFailure, EngineControl, EngineControlPort, LookUp, OutgoingStep,
     PromptReconcilePort, QueuedPrompt, SendWaits, SessionService, SignedIn, TakenOut, ToTakeOut, UnsentTexts,
@@ -88,10 +88,10 @@ fn is_kept(sessions: &mut SessionService) {
     sessions.unsent_is_kept(Some(&texts));
 }
 
-/// `text` as it waits in a queue as `id`.
+/// `text` as it waits in a queue as `id`. The engine names no file of it.
 fn queued(id: &MessageId, text: &str) -> QueuedPrompt {
     let id = InboxItemId::new(id.as_str()).unwrap();
-    QueuedPrompt { id, text: text.to_owned(), delivery: PromptDelivery::Queue }
+    QueuedPrompt { id, text: text.to_owned(), files: Vec::new(), delivery: PromptDelivery::Queue }
 }
 
 /// `engine` was asked for what is left in `chat` as that is now, and `taken` became of it.
@@ -223,7 +223,8 @@ fn nothing_goes_to_a_chat_before_what_another_account_left_there_is_out() {
     assert_eq!(next(&sessions, B, 0), chats.each_ref().map(|chat| take_out(chat, B)));
 
     let item = InboxItemId::new(sent[0].as_str()).unwrap();
-    let inbox = vec![QueuedPrompt { id: item, text: String::from("one"), delivery: PromptDelivery::Queue }];
+    let inbox =
+        vec![QueuedPrompt { id: item, text: String::from("one"), files: Vec::new(), delivery: PromptDelivery::Queue }];
     sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, inbox)).unwrap();
     assert!(sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue().is_empty());
 
@@ -446,13 +447,17 @@ fn begins_again(sessions: &mut SessionService, who: &str) {
 /// `one` with its file waits in the queue of an engine, and the document of the run that sent it cannot be read: so it is
 /// given back in the words of the engine. That is still to take it out, or it is in the composer already if it `is_out`.
 /// Returns what the document says as well.
-fn one_is_given_back(
-    is_a_draft_there: bool,
-    is_out: bool,
-) -> (SessionService, SequentialIdMint, DraftKey, MessageId, UnsentTexts) {
+fn one_is_given_back(is_a_draft_there: bool, is_out: bool) -> GivenBack {
+    is_given_back("one", &[], is_a_draft_there, is_out)
+}
+
+type GivenBack = (SessionService, SequentialIdMint, DraftKey, MessageId, UnsentTexts);
+
+/// The same with a message that says `text`, of which the engine names the files `named`.
+fn is_given_back(text: &str, named: &[&str], is_a_draft_there: bool, is_out: bool) -> GivenBack {
     let (mut earlier, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
     attaches(&mut earlier, &chat, ITS_FILE);
-    let one = sends(&mut earlier, &ids, &chat, "one");
+    let one = sends(&mut earlier, &ids, &chat, text);
     earlier.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: A });
     // Its answer may be lost: then it was in the composer again as that run ended.
     let lost = || ambiguous(AmbiguousCause::Timeout);
@@ -466,13 +471,15 @@ fn one_is_given_back(
     sessions.apply(Command::AccountIs(here(1, account("b")))).unwrap();
     sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
     sends(&mut sessions, &ids, &chat, "of b");
-    let waits = vec![WaitsThere::Said(queued(&one, "one"))];
+    let file = |url: &&str| AttachmentPart { url: (*url).to_owned(), ..AttachmentPart::default() };
+    let waits = QueuedPrompt { files: named.iter().map(file).collect(), ..queued(&one, text) };
+    let waits = vec![WaitsThere::Said(waits)];
     is_asked(&mut sessions, &chat, B, TakenOut { waits, is_all: true, ..TakenOut::default() });
     is_kept(&mut sessions);
     if is_out {
         is_asked(&mut sessions, &chat, B, gone(&one));
         sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
-        assert_eq!(has(&sessions, &chat), of("one", &[]));
+        assert_eq!(has(&sessions, &chat), of(text, named));
     }
     (sessions, ids, chat, one, texts)
 }
@@ -540,6 +547,65 @@ fn what_nobody_could_claim_has_its_files_once_its_document_is_read() {
                 assert_eq!(sessions.snapshot().outgoing[&id].confirmed.attachments.len(), files.len(), "{what}");
             }
         }
+    }
+}
+
+/// The message is a file alone. It is in the input of its chat with that and no words, in every window and in the next run,
+/// and one press sends it. An engine that does not name the file leaves nothing to be seen, and nothing is lost for that:
+/// the file is there once the document can be read, in the next run too.
+#[test]
+fn a_file_alone_that_nobody_could_claim_is_a_message_like_any_other() {
+    for named in [&[ITS_FILE][..], &[]] {
+        for is_next_run in [false, true] {
+            let what = format!("the engine names {named:?}, the next run: {is_next_run}");
+            let (mut sessions, ids, chat, _, texts) = is_given_back("", named, false, true);
+            assert!(sessions.snapshot().set_aside(&chat).is_empty(), "{what}");
+            if !named.is_empty() {
+                let other = key(2, Some("ses_1"));
+                sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+                assert_eq!(has(&sessions, &other), of("", named), "{what}");
+            }
+            if is_next_run {
+                begins_again(&mut sessions, "b");
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+                assert_eq!(has(&sessions, &chat), of("", named), "{what}");
+            }
+            if named.is_empty() {
+                sessions.apply(Command::UnsentRead { texts }).unwrap();
+                sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            assert_eq!(has(&sessions, &chat), of("", &[ITS_FILE]), "{what}");
+            let id = sends(&mut sessions, &ids, &chat, "");
+            let sent = &sessions.snapshot().outgoing[&id];
+            let file =
+                |url: &str| PromptPartSnapshotV1::File { mime: String::new(), url: url.to_owned(), filename: None };
+            assert_eq!((sent.submission.text.as_str(), &sent.submission.parts), ("", &vec![file(ITS_FILE)]), "{what}");
+            assert_eq!(has(&sessions, &chat), of("", &[]), "{what}");
+        }
+    }
+}
+
+/// The engine names the file, so it is there at once. What was kept brings it no second time once it can be read, also where
+/// the user wrote on, and not at all where they took it out.
+#[test]
+fn a_file_the_engine_named_is_there_once() {
+    type Since = fn(&mut SessionService, &DraftKey);
+    fn takes_out(sessions: &mut SessionService, chat: &DraftKey) {
+        sessions.apply(Command::RemoveDraftAttachment { key: chat.clone(), url: ITS_FILE.to_owned() }).unwrap();
+    }
+    let cases: [(Since, (&str, &[&str])); 3] = [
+        (|_, _| {}, ("one", &[ITS_FILE])),
+        (|sessions, chat| writes(sessions, chat, "one more"), ("one more", &[ITS_FILE])),
+        (takes_out, ("one", &[])),
+    ];
+    for (since, (text, files)) in cases {
+        let (mut sessions, _, chat, _, texts) = is_given_back("one", &[ITS_FILE], false, true);
+        since(&mut sessions, &chat);
+        assert_eq!(has(&sessions, &chat), of(text, files));
+        sessions.apply(Command::UnsentRead { texts }).unwrap();
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(has(&sessions, &chat), of(text, files));
     }
 }
 
@@ -762,6 +828,7 @@ fn what_waited_in_an_earlier_run_waits_on_while_nobody_can_read_who_is_signed_in
             let queued = QueuedPrompt {
                 id: InboxItemId::new(sent[0].as_str()).unwrap(),
                 text: "one".to_owned(),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             };
             sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, vec![queued])).unwrap();

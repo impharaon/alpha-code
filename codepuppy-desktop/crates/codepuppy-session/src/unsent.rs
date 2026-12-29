@@ -401,8 +401,14 @@ pub(crate) struct Written {
     before_edit: Option<Aside>,
 }
 
+/// Whether the user sees anything in `draft` and its `comments` that they wrote or attached.
+fn is_seen(draft: &Draft, comments: &[ReviewComment]) -> bool {
+    draft.says_something() || !comments.is_empty()
+}
+
+/// Whether there is anything of the user in them, whether they see it yet or not.
 fn has_content(draft: &Draft, comments: &[ReviewComment]) -> bool {
-    !draft.text.trim().is_empty() || !draft.attachments.is_empty() || !comments.is_empty()
+    is_seen(draft, comments) || draft.is_unseen()
 }
 
 impl Written {
@@ -1266,10 +1272,11 @@ impl SessionService {
     /// The user changed the draft of `key`: it is what the disk is to have, with everything in it. Once nothing is
     /// left of what was there, nothing is of the messages it was made of, nor of the model one brought along.
     pub(crate) fn keep_draft(&mut self, key: &DraftKey) {
-        let had = self.typed.composers.get(key).is_some_and(|composer| composer.was.has_content());
+        let was = self.typed.composers.get(key).map(|composer| &composer.was);
+        let had = was.is_some_and(|was| is_seen(&was.draft, &was.comments));
         let Snapshot { drafts, comments, .. } = &mut self.snapshot;
         let comments = comments.get(key).map(Vec::as_slice).unwrap_or_default();
-        if had && !drafts.get(key).map_or(!comments.is_empty(), |draft| has_content(draft, comments)) {
+        if had && !drafts.get(key).map_or(!comments.is_empty(), |draft| is_seen(draft, comments)) {
             self.back.remove(key);
             drafts.entry(key.clone()).and_modify(|draft| {
                 (draft.model, draft.variant) = (None, None);

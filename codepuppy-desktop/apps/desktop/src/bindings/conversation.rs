@@ -30,6 +30,8 @@ use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
 };
+pub use codepuppy_session::prompt::address_in;
+use codepuppy_session::prompt::file_url;
 use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
 use codepuppy_session::timeline::{
     ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
@@ -112,27 +114,6 @@ fn chip_status(state: Option<&TranscriptPrefetchState>) -> ChipStatus {
     }
 }
 
-/// The `file://` address of an absolute path: `/work/图 1.png` is `file:///work/%E5%9B%BE%201.png`,
-/// `C:\work\a.png` is `file:///C:/work/a.png` and `\\server\share\a.png` is
-/// `file://server/share/a.png`.
-fn file_url(path: &str) -> String {
-    let plain = if path.starts_with('/') { path.to_owned() } else { path.replace('\\', "/") };
-    let lead = match plain.as_str() {
-        share if share.starts_with("//") => "file:",
-        rooted if rooted.starts_with('/') => "file://",
-        _ => "file:///",
-    };
-    let mut url = String::from(lead);
-    for byte in plain.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url
-}
-
 /// The attachment that names the file at the absolute `path`. What kind of file it is follows from
 /// its name.
 pub fn file_attachment(path: &Path) -> AttachmentRef {
@@ -141,11 +122,6 @@ pub fn file_attachment(path: &Path) -> AttachmentRef {
         url: file_url(&path.to_string_lossy()),
         filename: path.file_name().map(|name| name.to_string_lossy().into_owned()),
     }
-}
-
-/// The address of the file at `path` of `folder`.
-pub fn address_in(folder: &CanonicalDirectory, path: &str) -> String {
-    file_url(&Path::new(folder.as_str()).join(path).to_string_lossy())
 }
 
 /// The attachment of a picture that was pasted: it goes along as it is, because no file has it.
@@ -1666,7 +1642,8 @@ mod tests {
         // A message that was just taken in: the engine did not begin with it.
         let mut chat = quiet();
         let id = InboxItemId::new("in_1").unwrap();
-        let item = QueuedPrompt { id, text: String::from("……"), delivery: PromptDelivery::Queue };
+        let item =
+            QueuedPrompt { id, text: String::from("……"), files: Vec::new(), delivery: PromptDelivery::Queue };
         let events = [
             TimelineEvent::Inbox(InboxEvent::Enqueued { item }),
             TimelineEvent::PhaseChanged { phase: TurnPhase::Admitted, since: at(5_000) },
@@ -1918,16 +1895,9 @@ mod tests {
     }
 
     #[test]
-    fn a_path_becomes_the_file_url_the_engine_reads() {
-        for (path, url) in [
-            ("/work/图 1.png", "file:///work/%E5%9B%BE%201.png"),
-            ("/work/a%20b\\c?#.txt", "file:///work/a%2520b%5Cc%3F%23.txt"),
-            (r"C:\work\a b.mp4", "file:///C:/work/a%20b.mp4"),
-            (r"\\server\share\a.png", "file://server/share/a.png"),
-        ] {
-            assert_eq!(file_url(path), url, "{path}");
-        }
-        let video = file_attachment(Path::new("/work/会议.mp4"));
-        assert_eq!(video.filename.as_deref(), Some("会议.mp4"));
+    fn a_path_becomes_an_attachment_with_the_name_of_its_file() {
+        let video = file_attachment(Path::new("/work/会 议.mp4"));
+        assert_eq!(video.filename.as_deref(), Some("会 议.mp4"));
+        assert_eq!(video.url, "file:///work/%E4%BC%9A%20%E8%AE%AE.mp4");
     }
 }

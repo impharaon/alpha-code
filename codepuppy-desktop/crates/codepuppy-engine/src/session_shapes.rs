@@ -121,6 +121,7 @@ pub(crate) fn queued_prompt(id: &str, item: &Value) -> Option<QueuedPrompt> {
     Some(QueuedPrompt {
         id: InboxItemId::new(id).ok()?,
         text: item.get("payload").and_then(|payload| text(payload, "text")).unwrap_or_default().to_owned(),
+        files: item.get("payload").map(stored_files).unwrap_or_default().iter().filter_map(attached_file).collect(),
         delivery: delivery_of(item)?,
     })
 }
@@ -195,27 +196,32 @@ pub(crate) fn given_of<'a>(message: &'a Value, call: &PartId, index: usize) -> O
     message.get("content")?.as_array()?.iter().find(is_it)?.pointer("/state/content")?.get(index)
 }
 
-fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
-    let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let attachment = |(index, file): (usize, &Value)| {
-        let recorded =
-            text(file, "name").zip(text(file, "data")).and_then(|(name, data)| attached::recorded(name, data));
-        if let Some(recorded) = recorded {
-            return part(file_part_id(message_id, index), PartPayload::Attachment(recorded));
-        }
-        let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
-        let data = text(file, "data");
-        let url = match file.get("source").and_then(|source| text(source, "uri")) {
-            Some(uri) => uri.to_owned(),
-            None => format!("data:{mime};base64,{}", data?),
-        };
-        // Of a folder only what is in it went along.
-        let size = data.filter(|_| mime != "application/x-directory").and_then(decoded_size);
-        let filename = text(file, "name").map(str::to_owned);
-        let sent = AttachmentPart { mime, url, filename, size, reader: None };
-        part(file_part_id(message_id, index), PartPayload::Attachment(sent))
+fn stored_files(message: &Value) -> &[Value] {
+    message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// What `file` of a message is, as the engine stores it. `None` when that says neither what is in it nor where it is.
+fn attached_file(file: &Value) -> Option<AttachmentPart> {
+    let data = text(file, "data");
+    if let Some(recorded) = text(file, "name").zip(data).and_then(|(name, data)| attached::recorded(name, data)) {
+        return Some(recorded);
+    }
+    let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
+    let url = match file.get("source").and_then(|source| text(source, "uri")) {
+        Some(uri) => uri.to_owned(),
+        None => format!("data:{mime};base64,{}", data?),
     };
-    files.iter().enumerate().filter_map(attachment).collect()
+    // Of a folder only what is in it went along.
+    let size = data.filter(|_| mime != "application/x-directory").and_then(decoded_size);
+    let filename = text(file, "name").map(str::to_owned);
+    Some(AttachmentPart { mime, url, filename, size, reader: None })
+}
+
+fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
+    let attachment = |(index, file): (usize, &Value)| {
+        part(file_part_id(message_id, index), PartPayload::Attachment(attached_file(file)?))
+    };
+    stored_files(message).iter().enumerate().filter_map(attachment).collect()
 }
 
 /// The provenance snapshot the shipped extension writes for a tool call.

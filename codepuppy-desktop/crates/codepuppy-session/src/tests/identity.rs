@@ -1351,7 +1351,10 @@ fn probed_admitted_retry_keeps_old_submitted_tier_and_send_now_switches_to_chose
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
 
     // Queued item appears in dock; pressing "send now" must switch the engine to Ask first.
-    let queued = QueuedPrompt { id: item.clone(), text: String::from("甲"), delivery: PromptDelivery::Queue };
+    let queued =
+        QueuedPrompt {
+            id: item.clone(), text: String::from("甲"), files: Vec::new(), delivery: PromptDelivery::Queue
+        };
     sessions.apply_live_event(ses, live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
     sessions.take_effects();
     sessions.apply(Command::SendNow { key: chat, directory: dir(), item }).unwrap();
@@ -1449,7 +1452,12 @@ fn what_the_user_chose_since_an_unclear_attempt_counts_for_send_now_and_stays() 
         };
         let SubmitOutcome::Admitted { message_id: waits, .. } = send(&mut sessions, "waits", first) else { panic!() };
         let item = InboxItemId::new(waits.as_str()).unwrap();
-        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: String::from("waits"),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         sessions.apply_live_event(ses, live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
         let lost = send(&mut sessions, "lost", PermissionTier::FullUnsandboxed);
         assert!(matches!(lost, SubmitOutcome::Unconfirmed { .. }), "{lost:?}");
@@ -1498,7 +1506,12 @@ fn wider_tier_is_assumed_for_unanswered_sends_across_send_revert_and_queued_auto
             panic!()
         };
         let item = InboxItemId::new(waits.as_str()).unwrap();
-        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: String::from("waits"),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         sessions.apply_live_event(ses.clone(), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
         sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
         sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("lost ask") }).unwrap();

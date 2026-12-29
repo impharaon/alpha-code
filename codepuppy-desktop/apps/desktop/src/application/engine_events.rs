@@ -3961,8 +3961,8 @@ mod tests {
             host.conversation_action(window, ConversationAction::SendWith(PromptDelivery::Queue)).unwrap();
             settle(&host);
             let message = engine.prompts.lock().unwrap()[1].message_id.clone();
-            let id = InboxItemId::new(message.as_str()).unwrap();
-            let queued = || QueuedPrompt { id: id.clone(), text: "and that".into(), delivery: PromptDelivery::Queue };
+            let (id, delivery) = (InboxItemId::new(message.as_str()).unwrap(), PromptDelivery::Queue);
+            let queued = || QueuedPrompt { id: id.clone(), text: "and that".into(), files: Vec::new(), delivery };
             tells(4, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued() }));
             engine.holds.lock().unwrap().insert(message);
             let still_waits = || {

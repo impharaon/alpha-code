@@ -10,7 +10,7 @@ import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
 import { changedFiles, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
 import { bundleFiles, filesBelow } from "./bundle-files"
 import { BUILDS, ENGINE_VERSION, type BuildId, type SdkMode } from "./builds"
-import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
+import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, NOTICE_FILE, PROGRAM_NOTICES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
 import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
@@ -92,6 +92,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(engine(ENGINE_FILES.drawingComponents), JSON.stringify([{ name: `draws-${buildId}`, version: "1.0.0", license: "MIT" }]))
   for (const { destination, requiredFiles } of SERVICES) for (const file of requiredFiles.length > 0 ? requiredFiles : ["a file"]) write(engine(/\.\w+$/.test(destination) ? destination : join(destination, file)), `${destination}\n`)
   renameSync(engine(NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
+  edit(join(bundle, "Contents/Resources", NOTICE_FILE), (text) => `${text}${PROGRAM_NOTICES}\n`)
   // As the Python of the Office service names itself.
   rmSync(engine("office-runtime/bin/python3"))
   symlinkSync("python3.11", engine("office-runtime/bin/python3"))
@@ -226,6 +227,7 @@ onMac("a candidate that does not run here or is not all there is refused by name
     ["a Node that is a script", { made: (bundle) => write(node(bundle), "#!/bin/sh\n", 0o755) }, [`${inEngine(ENGINE_FILES.node)}: is no program`]],
     ["no licence of Node", { made: (bundle) => rmSync(engineFile("node/LICENSE")(bundle)) }, [`${inEngine("node/LICENSE")}: missing`]],
     ["no assets", { made: (bundle) => rmSync(engineFile("assets")(bundle), { recursive: true }) }, [`${inEngine("assets")}: missing`]],
+    ["a notice that is silent about the program", { made: (bundle) => edit(join(bundle, "Contents/Resources", NOTICE_FILE), (text) => text.replace(PROGRAM_NOTICES, "")) }, ["Contents/Resources/NOTICE.txt: names no crate of the program"]],
     ["no icon", { made: (bundle) => rmSync(join(bundle, "Contents/Resources/icon.icns")) }, ["Contents/Resources/icon.icns: missing"]],
     ["a file of nobody", { made: (bundle) => write(join(bundle, "Contents/Resources/notes.txt"), "") }, ["Contents/Resources/notes.txt: has no place in a candidate"]],
     ["a folder of this machine", { made: (bundle) => write(engineFile(ENGINE_FILES.engine)(bundle), `// ${folder}/packages/opencode`) }, [`${inEngine(ENGINE_FILES.engine)}: names a folder of a build machine, ${dirname(folder)}`]],

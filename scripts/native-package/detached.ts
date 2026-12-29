@@ -11,7 +11,7 @@ import { homeVariables } from "../test-isolation/home"
 import { machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
 import { bundleFiles } from "./bundle-files"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
-import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
+import { BILL_NAME, NOTICE_FILE, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, noticeProblems, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
 import { changedInputs, inputsAt } from "./inputs"
 import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
@@ -96,6 +96,7 @@ export function openCandidate(path: string) {
     ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime, source)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
     ...identityProblems(manifest.channel, bundle, said.plist),
+    ...noticeProblems(readFileSync(join(bundle, "Contents/Resources", NOTICE_FILE), "utf8")),
     ...versionProblems(version, said),
     ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
       ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),

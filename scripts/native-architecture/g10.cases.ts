@@ -165,8 +165,8 @@ test("a package has the identity of the released client and shares nothing else 
 test("the packaging scripts keep their checks and take nothing from an Electron build", () => {
   const builder = "packaging-script: build-candidate.ts"
   for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
-  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
-  for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("], ["detached.ts", "...identityProblems("]] as const)
+  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "= desktopNotices()", "...noticeProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
+  for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("], ["detached.ts", "...identityProblems("], ["detached.ts", "...noticeProblems("]] as const)
     expect(found(script(name, call, "skip")), `${name} ${call}`).toEqual([`packaging-script: ${name}`])
   // Nothing of a candidate is chosen by whoever happens to build it.
   for (const line of [`Bun.which("node")`, "values.node", "values.version", "process.env.CODEPUPPY_SDK_MODE", "process.env.CODEPUPPY_NATIVE_BUILD"]) {

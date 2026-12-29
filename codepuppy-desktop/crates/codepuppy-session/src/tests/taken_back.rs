@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint, TimestampedIdMint};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, PromptDelivery, PromptPartSnapshotV1};
 
@@ -150,7 +150,7 @@ impl Engine {
     }
 
     /// What is written in the composer of `chat` is sent and waits in the queue. Returns it with its text and its files.
-    fn gets(&mut self, sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey) -> InboxItemId {
+    fn gets(&mut self, sessions: &mut SessionService, ids: &dyn IdMintPort, chat: &DraftKey) -> InboxItemId {
         sends(sessions, ids, chat);
         self.goes_on(sessions);
         let (id, _) = self.told.last().unwrap().clone();
@@ -158,7 +158,7 @@ impl Engine {
     }
 }
 
-fn sends(sessions: &mut SessionService, ids: &SequentialIdMint, chat: &DraftKey) -> MessageId {
+fn sends(sessions: &mut SessionService, ids: &dyn IdMintPort, chat: &DraftKey) -> MessageId {
     sessions.prepare_outgoing_submission(chat, (None, None, true), dir(), PromptDelivery::Queue, ids, &[]).unwrap()
 }
 
@@ -504,6 +504,37 @@ fn what_nobody_here_sent_comes_back_as_the_engine_has_it() {
     sessions.take_back_waiting(&chat, &item, dir());
     engine.goes_on(&mut sessions);
     assert_eq!((has(&sessions, &chat), engine.queue.len()), (of("said", &[], &["here"]), 0));
+}
+
+/// An earlier run sent a message with a file, and what it kept cannot be read: only the engine has the message, in its words,
+/// and the user takes it back and may write on. Once the rest can be read the file is in the composer with all that is
+/// written there, and the message is there once and on its way no more.
+#[test]
+fn what_is_taken_back_has_its_file_once_what_was_kept_of_it_is_read() {
+    let (chat, file) = (key(1, Some("ses_1")), "file:///a.md");
+    let mut earlier = SessionService::new();
+    writes(&mut earlier, &chat, "said");
+    attaches(&mut earlier, &chat, file);
+    let item = Engine::default().gets(&mut earlier, &TimestampedIdMint::new(1, 1), &chat);
+    earlier.keep_drafts();
+    let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+    for (before, back) in [("", "said"), ("before", "before\n\nsaid")] {
+        for more in ["", ", and more"] {
+            let (mut sessions, mut engine) = (SessionService::new(), Engine::default());
+            sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+            engine.takes_in(&mut sessions, item.as_str(), "said");
+            writes(&mut sessions, &chat, before);
+            sessions.take_back_waiting(&chat, &item, dir());
+            engine.goes_on(&mut sessions);
+            assert_eq!(has(&sessions, &chat), of(back, &[], &[]));
+            let whole = format!("{back}{more}");
+            writes(&mut sessions, &chat, &whole);
+            sessions.apply(Command::UnsentRead { texts: texts.clone() }).unwrap();
+            sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
+            assert_eq!(has(&sessions, &chat), of(&whole, &[file], &[]));
+            assert_eq!((aside(&sessions, &chat), sessions.snapshot().outgoing.len()), (Vec::new(), 0), "{whole}");
+        }
+    }
 }
 
 /// No engine runs, and none starts but for a press. What the user takes back is there at once all the same. The next

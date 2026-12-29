@@ -65,14 +65,20 @@ impl SessionService {
     }
 
     /// The message `id` that waits in the queue of the chat of `key` and that nobody here sent: as the user typed it where a
-    /// command left it there, and else as the engine has it.
+    /// command left it there, and else as the engine has it. One that was sent from here may be known better later.
     fn as_it_waits(&mut self, key: &DraftKey, id: &MessageId, directory: CanonicalDirectory) -> Option<OutgoingRecord> {
         let session = self.snapshot.session_of(key)?;
         let mut queue = self.snapshot.timeline(&session)?.dock().queue().iter();
         let queued = queue.find(|queued| queued.id.as_str() == id.as_str())?.clone();
         let of = match self.snapshot.typed_for(&session, id) {
             Some(typed) => typed.into_record(),
-            None => self.as_the_engine_has_it(key, id, queued, directory),
+            None => {
+                let mut of = self.as_the_engine_has_it(key, id, queued, directory);
+                if self.snapshot.engines.unread.is_some() && TimestampedIdMint::is_formed_here(id.as_str()) {
+                    self.is_given_back(&session, &mut of);
+                }
+                of
+            }
         };
         let engine = self.snapshot.engines.last().unwrap_or_else(|| EngineGeneration::new(1));
         let mut rec = OutgoingRecord {
@@ -166,7 +172,6 @@ impl SessionService {
         self.comments_come_back(key, comments, true);
         self.back.entry(key.clone()).or_default().splice(..0, back.into_iter().map(Repeated::from));
         self.back.retain(|_, back| !back.is_empty());
-        let Draft { text, attachments, mentions, revisions, .. } = draft;
-        self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions, revisions));
+        self.edit_draft(key.clone(), |now| now.put_before(draft));
     }
 }

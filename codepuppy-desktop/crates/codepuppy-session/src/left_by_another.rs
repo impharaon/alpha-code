@@ -24,7 +24,7 @@ use crate::outgoing::{
 use crate::service::probe_submission;
 use crate::unsent::UnsentTexts;
 use crate::{
-    CommandSent, ControlFailure, DomainError, DraftKey, EngineControl, EngineControlPort, PreparedPrompt,
+    CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, EngineControlPort, PreparedPrompt,
     PromptReconcilePort, QueuedPrompt, ReconcileOutcome, SentCommand, SessionService, Snapshot, SubmissionRecord,
 };
 
@@ -704,9 +704,17 @@ impl SessionService {
         let (place, wish) = (OutgoingPlace::There { engine }, OutgoingWish::BackToDraft);
         let mut rec = OutgoingRecord { place, wish, whose: Whose::NotKnown, model_decided: true, ..of };
         rec.submission.session_id = Some(chat.clone());
+        self.is_given_back(chat, &mut rec);
         self.snapshot.outgoing.insert(id.clone(), rec);
-        self.snapshot.unsent.given_back.insert(id.clone(), chat.clone());
         Some(())
+    }
+
+    /// Of `rec`, which waits in `chat`, there is only what the engine says, since what was kept of it here could not be read.
+    /// Once that is, it brings the message no second time, but the files of it.
+    pub(crate) fn is_given_back(&mut self, chat: &SessionId, rec: &mut OutgoingRecord) {
+        let id = rec.submission.message_id.clone();
+        rec.confirmed.awaits_files_of.insert(id.clone());
+        self.snapshot.unsent.given_back.insert(id, chat.clone());
     }
 
     /// Those in `texts` that nobody here could claim before, as they were sent.
@@ -716,44 +724,69 @@ impl SessionService {
     }
 
     /// What nobody here could claim is known by now as it was `sent`, with its files and all else the engine does not say:
-    /// the user has that instead. One they changed since, sent again or took away stays that way.
+    /// the user has that instead. Where they changed it since, that stays as it is and only the files come along. One they
+    /// sent again or took away stays that way.
     pub(crate) fn is_as_it_was_sent(&mut self, sent: Unclear) {
         let Unclear { pressed, submission, draft: confirmed, comments, .. } = sent;
         let id = submission.message_id.clone();
         let numbers = comments.taken().iter().map(|comment| comment.id.0);
         self.comments_written = numbers.fold(self.comments_written, u64::max);
         let place = self.snapshot.unsent.untouched(&id).cloned();
-        let rec = self.snapshot.outgoing.get_mut(&id).filter(|rec| match rec.is_in_draft() {
-            true => place.is_some(),
-            false => rec.is_being_taken_back(),
-        });
-        if let Some(rec) = rec {
-            // An engine may have it still, and what is known of that stays as it is.
-            (rec.submission, rec.confirmed) = (submission.clone(), confirmed.clone());
-            (rec.comments, rec.disk_dirty) = (comments.clone(), true);
+        let awaits = |draft: &Draft| draft.awaits_files_of.contains(&id);
+        let is_a_draft = place.is_some()
+            || self.snapshot.drafts.values().any(awaits)
+            || self.snapshot.unsent.drafts_await_files_of(&id);
+        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
+        let rec = outgoing.get_mut(&id);
+        let is_back = rec.as_ref().is_none_or(|rec| rec.is_in_draft());
+        // An engine may have it still, and what is known of that stays as it is. So do the comments of it where the draft was
+        // changed: that has them as the engine said them.
+        if let Some(rec) = rec.filter(|rec| if is_back { is_a_draft } else { rec.is_being_taken_back() }) {
+            (rec.submission, rec.confirmed, rec.disk_dirty) = (submission.clone(), confirmed.clone(), true);
+            if place.is_some() || !is_back {
+                rec.comments = comments.clone();
+            }
         }
-        let Some(key) = place else { return };
-        if let Some(known) = self.snapshot.submissions.get_mut(&id) {
+        if let Some(known) = submissions.get_mut(&id).filter(|_| is_back && is_a_draft) {
             (known.submission, known.confirmed) = (submission.clone(), confirmed.clone());
-            known.comments = comments.clone();
+            if place.is_some() {
+                known.comments = comments.clone();
+            }
         }
-        self.purge_draft_copies_by_id(&id, None, false);
+        let is_untouched = |draft: &Draft| place.is_some() && draft.made_of.as_ref() == Some(&id);
+        let composers = self.snapshot.drafts.iter().filter(|(_, draft)| is_untouched(draft) || awaits(draft));
+        let composers: Vec<_> = composers.map(|(key, draft)| (key.clone(), is_untouched(draft))).collect();
+        for (key, is_untouched) in composers {
+            if is_untouched {
+                self.snapshot.drafts.remove(&key);
+                self.snapshot.clear_comments(&key);
+                self.back.remove(&key);
+            } else if let Some(draft) = self.snapshot.drafts.get_mut(&key) {
+                draft.files_come(&id, &confirmed);
+            }
+            let back = self.back_in(&key);
+            self.snapshot.keep_unsent_with_back(&key, &back, &mut self.typed);
+            self.release_attachments(&key);
+        }
         self.snapshot.unsent.is_replaced(&id);
-        self.put_back(PreparedPrompt {
-            key,
-            pressed,
-            whose: Whose::NotKnown,
-            submission,
-            confirmed,
-            starts_chat: false,
-            commands: BTreeMap::new(),
-            ends_edit: false,
-            comments,
-            repeats: Vec::new(),
-            unclear: Vec::new(),
-            there: BTreeSet::new(),
-            is_unclear: false,
-        });
+        self.snapshot.unsent.files_come(&submission, &confirmed);
+        if let Some(key) = place {
+            self.put_back(PreparedPrompt {
+                key,
+                pressed,
+                whose: Whose::NotKnown,
+                submission,
+                confirmed,
+                starts_chat: false,
+                commands: BTreeMap::new(),
+                ends_edit: false,
+                comments,
+                repeats: Vec::new(),
+                unclear: Vec::new(),
+                there: BTreeSet::new(),
+                is_unclear: false,
+            });
+        }
         self.snapshot.sync_outgoing_to_unsent();
     }
 

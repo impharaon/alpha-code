@@ -412,57 +412,119 @@ fn what_nobody_could_claim_is_there_once_when_its_document_is_read_after_all() {
     }
 }
 
+/// The file of the message that is given back, and another one.
+const ITS_FILE: &str = "file:///a.md";
+const ANOTHER: &str = "file:///b.md";
+
+fn writes(sessions: &mut SessionService, chat: &DraftKey, text: &str) {
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+}
+
+fn attaches(sessions: &mut SessionService, chat: &DraftKey, url: &str) {
+    let attachment = AttachmentRef { mime: String::new(), url: url.to_owned(), filename: None };
+    sessions.apply(Command::AttachToDraft { key: chat.clone(), attachment, content: None }).unwrap();
+}
+
+/// The text and the files in the composer of `chat`.
+fn has(sessions: &SessionService, chat: &DraftKey) -> (String, Vec<String>) {
+    let draft = sessions.snapshot().drafts.get(chat).cloned().unwrap_or_default();
+    (draft.text, draft.attachments.into_iter().map(|file| file.url).collect())
+}
+
+fn of(text: &str, files: &[&str]) -> (String, Vec<String>) {
+    (text.to_owned(), files.iter().map(|file| (*file).to_owned()).collect())
+}
+
+/// `who` starts the application again, and the document of the first run cannot be read still.
+fn begins_again(sessions: &mut SessionService, who: &str) {
+    sessions.keep_drafts();
+    *sessions = next_run(sessions);
+    sessions.apply(Command::AccountIs(here(1, account(who)))).unwrap();
+    sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+}
+
+/// `one` with its file waits in the queue of an engine, and the document of the run that sent it cannot be read: so it is
+/// given back in the words of the engine. That is still to take it out, or it is in the composer already if it `is_out`.
+/// Returns what the document says as well.
+fn one_is_given_back(
+    is_a_draft_there: bool,
+    is_out: bool,
+) -> (SessionService, SequentialIdMint, DraftKey, MessageId, UnsentTexts) {
+    let (mut earlier, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
+    attaches(&mut earlier, &chat, ITS_FILE);
+    let one = sends(&mut earlier, &ids, &chat, "one");
+    earlier.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: A });
+    // Its answer may be lost: then it was in the composer again as that run ended.
+    let lost = || ambiguous(AmbiguousCause::Timeout);
+    let answer = if is_a_draft_there { lost() } else { PromptAdmission::Admitted };
+    earlier.settle_prompt_submission(&one, answer.into()).unwrap();
+    earlier.keep_drafts();
+    let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::UnsentRead { texts: UnsentTexts::default() }).unwrap();
+    sessions.apply(Command::AccountIs(here(1, account("b")))).unwrap();
+    sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+    sends(&mut sessions, &ids, &chat, "of b");
+    let waits = vec![WaitsThere::Said(queued(&one, "one"))];
+    is_asked(&mut sessions, &chat, B, TakenOut { waits, is_all: true, ..TakenOut::default() });
+    is_kept(&mut sessions);
+    if is_out {
+        is_asked(&mut sessions, &chat, B, gone(&one));
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(has(&sessions, &chat), of("one", &[]));
+    }
+    (sessions, ids, chat, one, texts)
+}
+
 /// All an engine says of such a message is its words. With its document the rest of it is there, its files among that:
-/// while it is still to be taken out, once it is a draft, and in the next run. One that the user wrote on, removed or sent
-/// again meanwhile is as they left it.
+/// while it is still to be taken out, once it is a draft, and in the next run. What the user wrote on since stays as it is
+/// and has the files, those of the message before their own. One they emptied or sent has nothing more to come.
 #[test]
 fn what_nobody_could_claim_has_its_files_once_its_document_is_read() {
     type Since = fn(&mut SessionService, &DraftKey, &SequentialIdMint);
-    fn writes(sessions: &mut SessionService, key: &DraftKey, text: &str) {
-        sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+    type Has = (&'static str, &'static [&'static str]);
+    fn attaches_both(sessions: &mut SessionService, chat: &DraftKey) {
+        [ANOTHER, ITS_FILE].iter().for_each(|file| attaches(sessions, chat, file));
     }
-    fn begins_again(sessions: &mut SessionService) {
-        sessions.keep_drafts();
-        *sessions = next_run(sessions);
-        sessions.apply(Command::AccountIs(here(1, account("b")))).unwrap();
-        sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+    fn does_not_send(sessions: &mut SessionService, chat: &DraftKey, ids: &SequentialIdMint) {
+        let id = sends(sessions, ids, chat, "one more");
+        sessions.finish_outgoing_return_to_draft(&id);
     }
-    let cases: [(&str, bool, Since, (&str, usize)); 6] = [
-        ("it is still to be taken out", false, |_, _, _| {}, ("one", 1)),
-        ("it is a draft", true, |_, _, _| {}, ("one", 1)),
-        ("the next run has it", true, |sessions, _, _| begins_again(sessions), ("one", 1)),
-        ("the user went on writing", true, |sessions, key, _| writes(sessions, key, "one more"), ("one more", 0)),
-        ("the user removed it", true, |sessions, key, _| writes(sessions, key, ""), ("", 0)),
-        ("the user sent it", true, |sessions, key, ids| _ = sends(sessions, ids, key, "one"), ("", 0)),
+    let its: &[&str] = &[ITS_FILE];
+    let cases: [(&str, bool, Since, Has); 10] = [
+        ("it is still to be taken out", false, |_, _, _| {}, ("one", its)),
+        ("it is a draft", true, |_, _, _| {}, ("one", its)),
+        ("the next run has it", true, |sessions, _, _| begins_again(sessions, "b"), ("one", its)),
+        ("the user went on writing", true, |sessions, key, _| writes(sessions, key, "one more"), ("one more", its)),
+        (
+            "the next run has what they wrote",
+            true,
+            |sessions, key, _| {
+                writes(sessions, key, "one more");
+                begins_again(sessions, "b");
+            },
+            ("one more", its),
+        ),
+        (
+            "the user attached both",
+            true,
+            |sessions, key, _| attaches_both(sessions, key),
+            ("one", &[ITS_FILE, ANOTHER]),
+        ),
+        ("what they made of it did not go out", true, does_not_send, ("one more", its)),
+        ("the user removed it", true, |sessions, key, _| writes(sessions, key, ""), ("", &[])),
+        (
+            "the user removed it and wrote something else",
+            true,
+            |sessions, key, _| ["", "else"].iter().for_each(|text| writes(sessions, key, text)),
+            ("else", &[]),
+        ),
+        ("the user sent it", true, |sessions, key, ids| _ = sends(sessions, ids, key, "one"), ("", &[])),
     ];
     for is_a_draft_there in [false, true] {
-        for (what, is_out, since, has) in cases {
-            let (mut earlier, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
-            let attachment = AttachmentRef { mime: String::new(), url: String::from("file:///a.md"), filename: None };
-            earlier.apply(Command::AttachToDraft { key: chat.clone(), attachment, content: None }).unwrap();
-            let one = sends(&mut earlier, &ids, &chat, "one");
-            earlier.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: A });
-            if is_a_draft_there {
-                // The answer to it was lost, so it was in the composer again as that run ended.
-                earlier.settle_prompt_submission(&one, ambiguous(AmbiguousCause::Timeout).into()).unwrap();
-            } else {
-                earlier.settle_prompt_submission(&one, PromptAdmission::Admitted.into()).unwrap();
-            }
-            earlier.keep_drafts();
-            let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
-
-            let mut sessions = SessionService::new();
-            sessions.apply(Command::AccountIs(here(1, account("b")))).unwrap();
-            sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
-            sends(&mut sessions, &ids, &chat, "of b");
-            let waits = vec![WaitsThere::Said(queued(&one, "one"))];
-            is_asked(&mut sessions, &chat, B, TakenOut { waits, is_all: true, ..TakenOut::default() });
-            is_kept(&mut sessions);
-            if is_out {
-                is_asked(&mut sessions, &chat, B, gone(&one));
-                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
-                assert_eq!(shown(&sessions, &chat), "one", "{what}");
-            }
+        for (what, is_out, since, (text, files)) in cases {
+            let (mut sessions, ids, chat, one, texts) = one_is_given_back(is_a_draft_there, is_out);
             since(&mut sessions, &chat, &ids);
             sessions.apply(Command::UnsentRead { texts }).unwrap();
             sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
@@ -470,15 +532,69 @@ fn what_nobody_could_claim_has_its_files_once_its_document_is_read() {
                 is_asked(&mut sessions, &chat, B, gone(&one));
             }
             sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
-            let draft = sessions.snapshot().drafts.get(&chat).cloned().unwrap_or_default();
             let what = format!("{what}, a draft there: {is_a_draft_there}");
-            assert_eq!((draft.text.as_str(), draft.attachments.len()), has, "{what}");
+            assert_eq!(has(&sessions, &chat), of(text, files), "{what}");
             assert!(sessions.snapshot().set_aside(&chat).is_empty(), "{what}");
-            if has.1 > 0 {
-                let id = sends(&mut sessions, &ids, &chat, "one");
-                assert_eq!(sessions.snapshot().outgoing[&id].confirmed.attachments.len(), 1, "{what}");
+            if !files.is_empty() {
+                let id = sends(&mut sessions, &ids, &chat, text);
+                assert_eq!(sessions.snapshot().outgoing[&id].confirmed.attachments.len(), files.len(), "{what}");
             }
         }
+    }
+}
+
+/// The file came along with what the user had written on, and they take it out again. It stays out, also when another
+/// document says the same of the message, and in the next run.
+#[test]
+fn a_file_that_came_along_and_was_taken_out_stays_out() {
+    let (mut sessions, _, chat, _, texts) = one_is_given_back(false, true);
+    writes(&mut sessions, &chat, "one more");
+    sessions.apply(Command::UnsentRead { texts: texts.clone() }).unwrap();
+    assert_eq!(has(&sessions, &chat), of("one more", &[ITS_FILE]));
+    sessions.apply(Command::RemoveDraftAttachment { key: chat.clone(), url: ITS_FILE.to_owned() }).unwrap();
+    for _ in ["another document", "the next run"] {
+        sessions.apply(Command::UnsentRead { texts: texts.clone() }).unwrap();
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(has(&sessions, &chat), of("one more", &[]));
+        begins_again(&mut sessions, "b");
+    }
+}
+
+/// Two windows have it, and the user wrote below it in one of them. Each keeps what it says and has the file.
+#[test]
+fn every_window_has_the_files_of_what_nobody_could_claim() {
+    let (mut sessions, _, chat, _, texts) = one_is_given_back(false, true);
+    let other = key(2, Some("ses_1"));
+    sessions.apply(Command::ChatShown { key: other.clone() }).unwrap();
+    assert_eq!(has(&sessions, &other), of("one", &[]));
+    writes(&mut sessions, &other, "one\n\nmore");
+    sessions.apply(Command::UnsentRead { texts }).unwrap();
+    sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
+    assert_eq!(has(&sessions, &other), of("one\n\nmore", &[ITS_FILE]));
+    assert_eq!(has(&sessions, &chat), of("one", &[ITS_FILE]));
+    assert!(sessions.snapshot().set_aside(&chat).is_empty());
+}
+
+/// The account changes before the engine let go of it, so that may be at it still, and the user writes below it. Once the
+/// engine says that it was, what it has is no part of the draft any more, and that is the file as well: whether a composer
+/// has the draft or the next run is still to show it.
+#[test]
+fn what_an_engine_was_at_after_all_takes_its_files_along() {
+    for is_next_run in [false, true] {
+        let (mut sessions, _, chat, one, texts) = one_is_given_back(false, false);
+        signs_in(&mut sessions, account("c"));
+        assert_eq!(has(&sessions, &chat), of("one", &[]));
+        writes(&mut sessions, &chat, "one\n\nmore");
+        if is_next_run {
+            begins_again(&mut sessions, "c");
+        }
+        sessions.apply(Command::UnsentRead { texts }).unwrap();
+        if !is_next_run {
+            assert_eq!(has(&sessions, &chat), of("one\n\nmore", &[ITS_FILE]));
+        }
+        is_asked(&mut sessions, &chat, C, TakenOut { arrived: vec![one], is_all: true, ..TakenOut::default() });
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(has(&sessions, &chat), of("more", &[]), "the next run: {is_next_run}");
     }
 }
 

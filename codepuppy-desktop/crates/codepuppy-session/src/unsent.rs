@@ -462,6 +462,7 @@ impl Written {
             self.comments.retain(|comment| !sent.taken().iter().any(|taken| taken.is_same_revision(comment)));
         }
         self.draft.prune_revisions();
+        self.draft.awaits_files_of.retain(|id| !is_taken(id));
         self.draft.loses_agent_of(is_gone);
         self.back.retain(|repeated| !is_gone(&repeated.message));
         self.unclear.retain(|sent| !is_gone(&sent.submission.message_id));
@@ -606,8 +607,19 @@ impl UnsentTexts {
         ]);
         for KeptDraft { after, waits, is_left, is_beneath, written, .. } in drafts.values() {
             let Written { draft, comments, tier, pick, back, unclear, before_edit } = written;
-            let Draft { text, attachments, agent, agent_of, model, variant, mentions, revisions, named: _, made_of } =
-                draft;
+            let Draft {
+                text,
+                attachments,
+                agent,
+                agent_of,
+                model,
+                variant,
+                mentions,
+                revisions,
+                named: _,
+                made_of,
+                awaits_files_of,
+            } = draft;
             for (kind, is_there) in [
                 ("draft: after", after.is_some()),
                 ("draft: waits", waits.is_some()),
@@ -622,6 +634,7 @@ impl UnsentTexts {
                 ("draft: mentions", !mentions.is_empty()),
                 ("draft: revisions", !revisions.is_empty()),
                 ("draft: made of", made_of.is_some()),
+                ("draft: awaits files of", !awaits_files_of.is_empty()),
                 ("draft: comments", !comments.is_empty()),
                 ("draft: tier", tier.is_some()),
                 ("draft: pick", pick.is_some()),
@@ -770,6 +783,24 @@ impl UnsentTexts {
     /// The draft that is the message `id` and nothing else is none any more.
     pub(crate) fn is_replaced(&mut self, id: &MessageId) {
         self.drafts.retain(|_, kept| kept.written.draft.made_of.as_ref() != Some(id));
+    }
+
+    /// Whether one of the drafts waits for the files of the message `id`.
+    pub(crate) fn drafts_await_files_of(&self, id: &MessageId) -> bool {
+        self.drafts.values().any(|kept| kept.written.draft.awaits_files_of.contains(id))
+    }
+
+    /// The message `sent` is known by now as the draft `confirmed` it was sent from: its files come into those drafts that
+    /// wait for them and that no composer has.
+    pub(crate) fn files_come(&mut self, sent: &PromptSubmissionSnapshot, confirmed: &Draft) {
+        let id = &sent.message_id;
+        for kept in self.drafts.values_mut().filter(|kept| kept.written.draft.awaits_files_of.contains(id)) {
+            kept.written.draft.files_come(id, confirmed);
+            for before in kept.written.unclear.iter_mut().filter(|before| before.submission.message_id == *id) {
+                (before.submission, before.draft) = (sent.clone(), confirmed.clone());
+            }
+            kept.revision += 1;
+        }
     }
 
     /// Whether the message `id` is among those on their way.
@@ -1240,7 +1271,10 @@ impl SessionService {
         let comments = comments.get(key).map(Vec::as_slice).unwrap_or_default();
         if had && !drafts.get(key).map_or(!comments.is_empty(), |draft| has_content(draft, comments)) {
             self.back.remove(key);
-            drafts.entry(key.clone()).and_modify(|draft| (draft.model, draft.variant) = (None, None));
+            drafts.entry(key.clone()).and_modify(|draft| {
+                (draft.model, draft.variant) = (None, None);
+                draft.awaits_files_of.clear();
+            });
             drafts.retain(|_, draft| *draft != Draft::default());
         }
         let back = self.back_in(key);

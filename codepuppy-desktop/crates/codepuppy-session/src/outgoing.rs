@@ -1893,9 +1893,11 @@ impl SessionService {
                 continue;
             }
             let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
-            let is_back = there_in(&draft.text, &back).iter().any(is_gone);
+            let there = there_in(&draft.text, &back);
+            let is_back = there.iter().any(is_gone);
             if is_back {
                 draft.text = without(&draft.text, &back, is_gone);
+                draft.awaits_files_of.retain(|id| !is_gone(id) || !there.contains(id));
                 if let Some(rec) = rec {
                     draft.attachments.retain(|file| {
                         !rec.confirmed.attachments.contains(file)

@@ -4,10 +4,14 @@
 //! The way down is the engine's: of a list that cannot be read nothing counts, and neither does a package that is no
 //! whole record or that is there twice. What is told here besides is which of these it was. "Not installed" is only
 //! what a list says that can be read.
+//!
+//! The folders with the contents of the packages stay as long as somebody goes by them ([`ReadBefore`]): that a package
+//! was removed or updated since says nothing about an engine that has read of it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use codepuppy_contracts::entities::EngineGeneration;
 use serde_json::{Map, Value, json};
 
 use crate::decoder::{KernelError, KernelErrorCode, decode_package};
@@ -168,6 +172,60 @@ impl PublishedPackage {
     }
 }
 
+/// The names of folders with the contents of packages; `None` where nobody can say which, and then it may be any.
+pub type Contents = Option<BTreeSet<String>>;
+
+/// The folders `list`, the content of the file, names, whether or not the package counts that names them: the files of
+/// each package and the code of its own that an engine loads.
+pub fn contents_of(list: &[u8]) -> Contents {
+    let list: Value = serde_json::from_slice(list).ok()?;
+    let packages = list.get("packages")?.as_array()?;
+    let folders = packages.iter().flat_map(|package| {
+        let parts = package.get("entries").and_then(Value::as_array).into_iter().flatten();
+        parts.map(|part| string_at(part, "/hostCode/runtimeRoot")).chain([string_at(package, "/packageRoot")])
+    });
+    Some(folders.filter_map(|folder| Some(Path::new(folder).file_name()?.to_str()?.to_owned())).collect())
+}
+
+/// What engines may still have open of lists that another took the place of. An engine takes each newer one, and yet goes
+/// on by the one before with what it has begun until it ends: the process of a connector, the code of a plugin, a skill
+/// that a chat was told of.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadBefore {
+    /// Each folder such a list named, with the last engine that was there when it was replaced.
+    contents: BTreeMap<String, EngineGeneration>,
+    /// The last engine that was there when one was replaced that nobody could read.
+    unread: Option<EngineGeneration>,
+}
+
+impl ReadBefore {
+    /// Another list took the place of the one that named `contents`, and `engines` were there by then. Each engine has a
+    /// higher number than those that began before it.
+    pub fn replaced(&mut self, contents: Contents, engines: &[EngineGeneration]) {
+        self.contents.retain(|_, last| is_one_there(engines, *last));
+        self.unread = self.unread.filter(|last| is_one_there(engines, *last));
+        let Some(last) = engines.iter().max() else { return };
+        match contents {
+            Some(contents) => self.contents.extend(contents.into_iter().map(|folder| (folder, *last))),
+            None => self.unread = Some(*last),
+        }
+    }
+
+    /// What of it stays for `engines`, which are there now.
+    pub fn held_by(&self, engines: &[EngineGeneration]) -> Contents {
+        if self.unread.is_some_and(|last| is_one_there(engines, last)) {
+            return None;
+        }
+        let held = self.contents.iter().filter(|(_, last)| is_one_there(engines, **last));
+        Some(held.map(|(folder, _)| folder.clone()).collect())
+    }
+}
+
+/// Whether one of `engines` began no later than `last`.
+fn is_one_there(engines: &[EngineGeneration], last: EngineGeneration) -> bool {
+    engines.iter().any(|engine| *engine <= last)
+}
+
 /// `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
@@ -251,6 +309,61 @@ fn is_below_a_package(path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::tests::corpus::published;
+
+    fn folders(names: &[&str]) -> Contents {
+        Some(names.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    fn engines<const N: usize>(numbers: [u64; N]) -> [EngineGeneration; N] {
+        numbers.map(EngineGeneration::new)
+    }
+
+    /// Two engines, the second of which began after a package was updated: what each has read of stays until it has ended,
+    /// whatever was published since.
+    #[test]
+    fn what_an_engine_read_of_a_list_before_stays_until_it_has_ended() {
+        let mut read = ReadBefore::default();
+        assert_eq!(read.held_by(&engines([1])), folders(&[]));
+        read.replaced(folders(&["notes-1", "code-1"]), &engines([1]));
+        assert_eq!(read.held_by(&engines([1])), folders(&["code-1", "notes-1"]));
+        assert_eq!(read.held_by(&engines([2])), folders(&[]), "it began with the list that is there");
+        assert_eq!(read.held_by(&[]), folders(&[]));
+
+        read.replaced(folders(&["notes-2", "code-1"]), &engines([1, 2]));
+        assert_eq!(read.held_by(&engines([1, 2])), folders(&["code-1", "notes-1", "notes-2"]));
+        assert_eq!(read.held_by(&engines([2, 3])), folders(&["code-1", "notes-2"]), "the first has ended");
+        assert_eq!(read.held_by(&engines([3])), folders(&[]));
+        // One that is still ending goes by no number any more: it may be the first there was.
+        assert_eq!(read.held_by(&engines([0, 3])), folders(&["code-1", "notes-1", "notes-2"]));
+
+        read.replaced(folders(&["notes-3"]), &engines([3]));
+        assert_eq!(
+            read.held_by(&engines([0, 3])),
+            folders(&["notes-3"]),
+            "nobody was there any more that had the others"
+        );
+        read.replaced(folders(&["notes-4"]), &[]);
+        assert_eq!(read, ReadBefore::default(), "nobody has read that one");
+    }
+
+    /// What nobody can say does not mean that there is nothing.
+    #[test]
+    fn a_list_nobody_could_read_when_it_was_replaced_may_have_named_anything() {
+        let mut read = ReadBefore::default();
+        read.replaced(folders(&["notes-1"]), &engines([1]));
+        read.replaced(None, &engines([1, 2]));
+        read.replaced(folders(&["notes-2"]), &engines([2, 3]));
+        assert_eq!((read.held_by(&engines([2, 3])), read.held_by(&engines([1]))), (None, None));
+        assert_eq!(read.held_by(&engines([3])), folders(&["notes-2"]), "that one began after it");
+        assert_eq!(read.held_by(&[]), folders(&[]));
+
+        let every_part = published()["lists"][2]["list"].clone();
+        assert_eq!(contents_of(every_part.to_string().as_bytes()).map(|named| named.len()), Some(1), "{every_part}");
+        assert_eq!(contents_of(br#"{"v":1,"packages":[]}"#), folders(&[]));
+        for no_list in ["", "{", "[]", "{\"v\":1}", "{\"v\":1,\"packages\":{}}"] {
+            assert_eq!(contents_of(no_list.as_bytes()), None, "{no_list}");
+        }
+    }
 
     #[test]
     fn a_published_list_is_read_as_the_engine_reads_it() {

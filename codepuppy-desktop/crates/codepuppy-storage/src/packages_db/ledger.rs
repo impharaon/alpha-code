@@ -5,10 +5,10 @@
 //! never hold raw SQLite handles or duplicate recovery/read/publish plumbing.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
-use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::entities::{EngineGeneration, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_extensions::recovery::{
@@ -132,6 +132,12 @@ impl PackagesLedgerStore {
         }
     }
 
+    /// `engines` says from now on which engines are there, those that still start or end among them: what one has read
+    /// of stays until it has ended, whichever ledger is open by then.
+    pub fn go_by(&self, engines: impl Fn() -> Vec<EngineGeneration> + Send + Sync + 'static) {
+        self.snapshot.go_by(engines);
+    }
+
     pub const fn is_unreadable(&self) -> bool {
         matches!(self.ledger, Ledger::Unavailable(_))
     }
@@ -249,7 +255,10 @@ impl PackagesLedgerStore {
     /// quarantines and host-code attempts left under way. Transitions to `Unavailable` on failure.
     pub fn recover(&mut self, at: UtcTimestamp, startup: bool, trust_prompt_version: u32) -> Option<RecoveredLedger> {
         let report = match &self.ledger {
-            Ledger::Open(db) => db.recover_incomplete_transactions(at),
+            Ledger::Open(db) => {
+                self.hold(db);
+                db.recover_incomplete_transactions(at)
+            }
             Ledger::NotCreated | Ledger::Unavailable(_) => return None,
         };
         let report = match report {
@@ -289,6 +298,18 @@ impl PackagesLedgerStore {
         Ok(self.published.is_none() || !db.owed()?.is_empty())
     }
 
+    /// Has `db` keep the contents somebody goes by whatever the rows say: an engine by a list that another took the place
+    /// of since, and as long as the last changes are in none, whoever reads the one that is there. Returns whether
+    /// anybody can say which these are; if not, all stay.
+    fn hold(&self, db: &PackagesDb) -> bool {
+        // One that says what the rows say names nothing they do not.
+        let listed = if self.owes() == Ok(false) { Some(BTreeSet::new()) } else { self.snapshot.listed() };
+        let held = self.snapshot.read_before().zip(listed).map(|(before, listed)| &before | &listed);
+        let is_known = held.is_some();
+        db.hold(held);
+        is_known
+    }
+
     /// Whether the engines read `package` as it is.
     pub fn has_published(&self, package: &RuntimePackage) -> bool {
         self.published.iter().flat_map(|list| &list.packages).any(|own| own == package)
@@ -320,6 +341,7 @@ impl PackagesLedgerStore {
         self.quarantined_skills = quarantined.clone();
         self.unreadable_skills = report.missing.clone();
         self.published = Some(published.clone());
+        self.hold(db);
         for committed in owed {
             let is_left = self.left_by_last_run.contains(committed.tx_id());
             db.finish(committed, at)?;
@@ -335,13 +357,17 @@ impl PackagesLedgerStore {
         }
     }
 
-    /// Does `step` with the contents of the packages. Without a ledger there are none.
+    /// Does `step` with the contents of the packages. Without a ledger there are none, and what an engine still goes by
+    /// is none that can go.
     pub fn review_content(&self, step: StorageStep) -> StorageFound {
         let db = match &self.ledger {
             Ledger::NotCreated => return StorageFound::Counted { content: KeptContent::default(), freed: None },
             Ledger::Unavailable(_) => return StorageFound::Unreadable,
             Ledger::Open(db) => db,
         };
+        if !self.hold(db) {
+            return StorageFound::Unreadable;
+        }
         let (before, frees) = (db.kept_content(), step == StorageStep::Free);
         let now = if frees { before.and_then(|_| db.free_content()) } else { before };
         match (before, now) {
@@ -356,6 +382,7 @@ impl PackagesLedgerStore {
     /// Sweeps files unpacked for an install that did not commit.
     pub fn sweep_uncommitted(&self, at: UtcTimestamp) {
         if let Ledger::Open(db) = &self.ledger {
+            self.hold(db);
             db.recover_incomplete_transactions(at).ok();
         }
     }

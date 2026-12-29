@@ -2399,6 +2399,7 @@ mod tests {
     use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
     use codepuppy_settings::CapabilityConfigPorts;
     use codepuppy_storage::packages_db::{ConnectionRecord, TrustDecision};
+    use codepuppy_storage::usage::StoragePlaces;
     use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
@@ -2428,6 +2429,7 @@ mod tests {
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
+    mod freed;
     mod made;
     mod plugin_code;
     mod sources;
@@ -3169,6 +3171,8 @@ mod tests {
             environment.engine_generation = GENERATION;
             environment.approvals = Some(Arc::<Replies>::clone(&self.replies));
             let composed = self.compose();
+            environment.system.storage =
+                Some(StoragePlaces::new(composed.layout.clone(), composed.engine_storage.clone()));
             if let Some(activator) = activator {
                 let site = crate::composition::engine::EngineSite {
                     channel: BuildChannel::Dev,
@@ -3692,11 +3696,12 @@ mod tests {
         choose(&mut rt, Message::CustomizationRemove);
         assert_eq!((error(&rt), state(&rt, &key)), (None, None));
         assert_eq!(notice(&rt).as_deref(), Some("已移除『音视频理解』"));
-        assert!(!tree.exists(), "the files go with the package");
+        assert!(tree.exists(), "the engine that runs has read of it");
         assert_eq!(offered(&rt), ["音视频理解"], "it can be installed again");
         drop(rt);
 
         let mut rt = desk.start();
+        assert!(!tree.exists(), "the files go once no engine has them");
         assert_eq!((state(&rt, &key), desk.published_package(&key)), (None, None));
         assert!(host(&rt).package_tombstoned(&key.id).unwrap());
         assert_eq!(host(&rt).ledger_recovery(), LedgerRecovery::default(), "every change was finished");

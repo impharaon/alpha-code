@@ -21,6 +21,9 @@ use crate::{
 
 /// Says that the chat goes on by itself as soon as the engine answers.
 const SYNCING: &str = "conversation/syncing";
+/// Says that there is no list of the platform, with what asks for it again.
+const NO_PLATFORM: &str = "conversation/no-platform";
+const NO_PLATFORM_AGAIN: &str = "conversation/no-platform-again";
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
 const ALL_ALLOWED: usize = PermissionTier::ALL.len() - 1;
 
@@ -240,10 +243,17 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
                 waits_for_engine(props, SYNCING, Message::ConversationReading, None)
             }
             ExecutionView::CutOff | ExecutionView::Idle | ExecutionView::Running | ExecutionView::Stopping => {
-                return None;
+                return props.models.without_platform.map(without_platform);
             }
         },
     })
+}
+
+/// The line under all the others: there is no list of the platform, because of `why`. Whatever is written goes out all
+/// the same, with the models there are.
+fn without_platform(why: Message) -> ComposerNotice {
+    let notice = ComposerNotice::new(NO_PLATFORM, Message::ProvidersPlatformFailed).detail(why);
+    notice.action(NO_PLATFORM_AGAIN, Message::CommonRetry, models::READ_LISTS_COMMAND)
 }
 
 /// The round button: it sends, and while an answer is written it ends that. While only subagents work it ends them, and

@@ -1303,8 +1303,13 @@ pub fn models_list(facts: ModelListFacts<'_>, query: &str, catalog: &I18nCatalog
     }
 }
 
-/// The model of the chat, with the `list` of them while it is open.
-pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> ModelsView {
+/// The model of the chat, with why the platform has no list of its own (`without_catalog`) and the `list` of them all
+/// while it is open.
+pub fn models_view(
+    models: &ModelsSnapshot,
+    without_catalog: Option<ListFailure>,
+    list: Option<ModelListView>,
+) -> ModelsView {
     let chosen = models.chat_model().map(|key| {
         let known = models.choices.iter().find(|choice| &choice.key == key).map(model_view);
         known.unwrap_or_else(|| ModelView {
@@ -1322,6 +1327,7 @@ pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> Mode
         is_loading: models_binding::readiness(models) == feature_models::Readiness::Loading,
         efforts: models.variant_choices.clone(),
         effort: models.variant.clone(),
+        without_platform: without_catalog.map(providers_binding::why_unlisted),
         list,
     }
 }

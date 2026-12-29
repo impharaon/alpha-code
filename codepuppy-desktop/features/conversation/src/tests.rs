@@ -2293,6 +2293,39 @@ fn an_engine_that_is_late_is_named_with_how_long_and_then_with_a_way_to_another(
     }
 }
 
+/// The platform has no list of its models here. That stands in the quiet look under the text, with why and with what
+/// asks for one again. It holds no message back, and gives way to every line about the message or the engine.
+#[test]
+fn a_platform_without_a_list_is_told_under_the_text_and_after_everything_else() {
+    const LINE: &str = "conversation/no-platform";
+    let models = ModelsView { without_platform: Some(Message::ProvidersReasonNetwork), ..ModelsView::default() };
+    let missed = |page: ViewProps| ViewProps { models: models.clone(), ..page };
+    let at = |execution, page: ViewProps| ViewProps { execution, ..page };
+    for page in [ViewProps::new(None), typed("hi"), at(ExecutionView::Running, chat(answered()))] {
+        assert!(find(&runtime(&page), LINE).is_none(), "there is one");
+        let page = missed(page);
+        let mut rt = runtime(&page);
+        assert_eq!(element(&rt, LINE).role, "status");
+        assert!(shows(&rt, "平台模型清单暂时取不到") && shows(&rt, "网络连接失败"));
+        let again = press(&mut rt, "conversation/no-platform-again").unwrap();
+        assert_eq!(page_action(&page, again), Some(PageAction::ReadLists));
+    }
+    let page = missed(typed("hi"));
+    assert_eq!(does(&mut runtime(&page), &page, SEND), Some(FeatureAction::Send));
+
+    let of_message = |submission| ViewProps { submission, ..typed("hi") };
+    let lost = |pending_reconcile| at(ExecutionView::Disconnected { pending_reconcile }, chat(answered()));
+    for (page, line) in [
+        (of_message(SubmissionState::Held), HELD),
+        (of_message(SubmissionState::Refused), REJECTED),
+        (lost(true), "conversation/syncing"),
+        (lost(false), OUT_OF_REACH),
+    ] {
+        let rt = runtime(&missed(page));
+        assert!(find(&rt, line).is_some() && find(&rt, LINE).is_none(), "{line}");
+    }
+}
+
 /// It says so where it stands. Nothing is at work for it, so the button sends what is written, and gives the message back
 /// where nothing is.
 #[test]

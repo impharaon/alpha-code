@@ -20,7 +20,7 @@ pub const MODELS: &str = "conversation/models";
 const ADD_COMMAND: &str = "conversation.models.add";
 const TOP_UP_COMMAND: &str = "conversation.models.top-up";
 const READ_ACCOUNT_COMMAND: &str = "conversation.models.read-account";
-const READ_LISTS_COMMAND: &str = "conversation.models.read-lists";
+pub(crate) const READ_LISTS_COMMAND: &str = "conversation.models.read-lists";
 /// The line that says from when the list is.
 const OUTDATED: &str = "conversation/models-outdated";
 /// How much the model thinks, and the levels there are.
@@ -90,6 +90,8 @@ pub struct ModelsView {
     pub efforts: Vec<ReasoningVariantId>,
     /// How much it is told to; `None` leaves that to it.
     pub effort: Option<ReasoningVariantId>,
+    /// Why the platform has no list of its models here, in words, where one is missed.
+    pub without_platform: Option<Message>,
     /// The open list; `None` while it is closed.
     pub list: Option<ModelListView>,
 }

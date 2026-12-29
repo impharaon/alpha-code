@@ -117,7 +117,7 @@ impl HostCore {
             };
             conversation_binding::models_list(facts, state.parts.models().picker_query(), &catalog)
         });
-        props.models = conversation_binding::models_view(models, list);
+        props.models = conversation_binding::models_view(models, self.without_catalog(), list);
         if let Some(key) = self.draft_key(window) {
             props.plan = self.conversation.plan(&key, &catalog);
         }

@@ -1590,6 +1590,35 @@ fn i45_quota_exceeded_from_storage_surfaces_disk_full_on_page_and_recovers_on_re
     host.shutdown(PATIENCE);
 }
 
+/// What the platform of these tests says to a key it knows is what the real one says (alpha-platform
+/// `packages/gateway/src/lib/cloud-core.ts`): the same task has the same job, and another one is refused and starts none.
+#[test]
+fn a_used_key_has_its_job_again_for_the_same_task_only() {
+    let state = Mutex::new(PlatformState::default());
+    let asks = |key: &str, query: &str| {
+        let body = json!({ "kind": "deep-research", "input": { "query": query } });
+        let asked = Asked {
+            line: DISPATCH.to_owned(),
+            query: String::new(),
+            headers: [(String::from("idempotency-key"), key.to_owned())].into(),
+            bearer: Some(access_token("acct_a", "cloud", 1)),
+            bytes: body.to_string().into_bytes(),
+            body,
+        };
+        match Platform::answer(&state, &asked) {
+            Reply::Json(status, said) => (status, said),
+            _ => panic!("the platform says nothing"),
+        }
+    };
+    let first = asks("key-1", "one");
+    assert_eq!((first.0, &first.1["job_id"]), (202, &json!("job_acct_a_1")));
+    assert_eq!(asks("key-1", "one"), first);
+    let another = asks("key-1", "two");
+    assert_eq!((another.0, &another.1["code"]), (409, &json!("idempotency_payload_mismatch")));
+    assert_eq!(state.lock().unwrap().dispatched.len(), 1);
+    assert_eq!(asks("key-2", "two").1["job_id"], "job_acct_a_2");
+}
+
 /// P0 #3 (I-46): a task whose answer was never heard (`PreCommitted` / `Unconfirmed`) comes back on
 /// its page after a restart with what was typed and `"sent, outcome unknown"`, and asking again
 /// sends the SAME idempotency key and SAME body (1 charge, 1 executed job).

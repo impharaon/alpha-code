@@ -749,7 +749,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         else {
           const mcpNamespaceTaken = consent ? await trackMcpNamespaces(context.mcp) : () => false
           cleanups.push(
-            ...(await loadProjectPlugins(project?.root ?? "", () => projectPluginContext(context, error, mcpNamespaceTaken), consent, {
+            ...(await loadProjectPlugins(project?.root ?? "", (plugin) => projectPluginContext(context, error, mcpNamespaceTaken, plugin), consent, {
               verifyIdentity: () => !!project && withProjectDirectoryIdentity(project, () => true).ok,
               existsSync,
               readdirSync,

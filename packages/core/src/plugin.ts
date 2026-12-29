@@ -13,7 +13,14 @@ import { Bus } from "./bus.js"
 import { Location } from "./location.js"
 import { PluginHost } from "./plugin/host.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
-import { activatesIn, activationCaller, InActivation } from "./plugin/codepuppy-activation.js"
+import {
+  activatesIn,
+  activationCaller,
+  givenPlugin,
+  InActivation,
+  isCodePuppyPlugin,
+  setApprovalRules,
+} from "./plugin/codepuppy-activation.js"
 import { State } from "./state.js"
 
 export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
@@ -54,15 +61,26 @@ const layer = Layer.effect(
     const holdUnsafe = () => {
       if (closed) return Effect.void
       activationStartedAt ??= Date.now()
-      activatesIn(location, activated) // codepuppy(#366): only from the first hold on does the latch speak of this folder
       const token = {}
       pending.add(token)
       ready.closeUnsafe()
+      // codepuppy(#366): only from the first hold on does the latch speak of this folder, and only once it is closed: this
+      // resumes who waits already, and they read the latch at once.
+      activatesIn(location, activated)
       return Effect.sync(() => {
         if (pending.delete(token) && pending.size === 0) ready.openUnsafe()
       })
     }
     const hold = () => Effect.sync(holdUnsafe)
+    // codepuppy(#366): said at the end of every activation, before the latch lets go who waits. An earlier version of our
+    // plugin that was put back counts as active. Closing says nothing: nobody runs in the folder any more, or the engine
+    // is stopping.
+    const judged = (named: boolean) =>
+      Effect.sync(() => {
+        if (closed) return
+        const ours = Array.from(active.values()).find((slot) => isCodePuppyPlugin(slot.plugin))?.activation
+        setApprovalRules(location, !named || (ours && !ours.failure) ? "stand" : "missing")
+      })
     const pendingFailures = yield* Queue.unbounded<PendingFailure>()
     let discovered: readonly Failure[] = []
     let inventory: Plugin.Info[] = []
@@ -104,6 +122,8 @@ const layer = Layer.effect(
           error: `Plugin disabled after ${failure.state}.transform failed. Check server logs for details.`,
           ref: `err_${crypto.randomUUID().slice(0, 8)}`,
         }
+        // codepuppy(#366): at once. This runs as the group is taken out; its hooks go later, with the scope.
+        if (isCodePuppyPlugin(plugin) && !closed) setApprovalRules(location, "missing")
         Queue.offerUnsafe(pendingFailures, {
           plugin,
           scope: activation.scope,
@@ -148,6 +168,9 @@ const layer = Layer.effect(
         if (ids.has(definition.id)) yield* Effect.die(new Error(`Duplicate plugin ID: ${definition.id}`))
         ids.add(definition.id)
       }
+      // codepuppy(#366): a module that cannot be loaded is no definition. It stands among the failures, without an id, or
+      // nowhere when its entry file is gone (`ConfigPluginSource`). What the host gave has to be active all the same.
+      const named = givenPlugin() !== undefined || definitions.some(isCodePuppyPlugin)
 
       // codepuppy(#1963): 激活扣住就绪闩的跨度(零秘密:只有阶段与毫秒)。
       yield* Effect.acquireUseRelease(
@@ -178,6 +201,11 @@ const layer = Layer.effect(
 
               yield* State.batch(
                 Effect.gen(function* () {
+                  // codepuppy(#366): only the start of a call waits for the activation. One that runs already, and what
+                  // a program calls in its middle, would be judged without our rules from here on. It is refused, it
+                  // must not wait: a plugin's clean-up below has no time limit and may itself wait for that call.
+                  if (named && !definitions.slice(0, prefix).some(isCodePuppyPlugin))
+                    setApprovalRules(location, "reloading")
                   // Registrations are ordered by setup, so only the unchanged prefix can stay alive.
                   const previous = new Map(Array.from(active.entries()).slice(prefix))
                   yield* Effect.forEach(
@@ -234,7 +262,7 @@ const layer = Layer.effect(
                 // codepuppy(#1963): State 通知在本纤程里跑完,MCP 收敛据此记「落在激活内」。
               ).pipe(Effect.provideService(InActivation, true))
               yield* publish(inventory)
-            }),
+            }).pipe(Effect.ensuring(judged(named))), // codepuppy(#366)
           ),
         ({ release, heldAt }) =>
           release.pipe(Effect.andThen(Effect.logInfo("plugin.activation", { phase: "released", heldMs: Date.now() - heldAt }))),

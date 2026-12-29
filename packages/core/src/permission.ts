@@ -20,6 +20,7 @@ import { SessionSchema } from "./session/schema.js"
 import { SessionStore } from "./session/store.js"
 import { PermissionPolicy } from "./permission/policy.js"
 import { PermissionSaved } from "./permission/saved.js"
+import { approvalRulesAway } from "./plugin/codepuppy-activation.js" // codepuppy(#366)
 import { PluginHooks } from "./plugin/hooks.js"
 // codepuppy(ADR-038, #668): the deadline failure ends the step and shows its own message, as a question dismissal does.
 import type { QuestionTool } from "./tool/plugin/question.js" // codepuppy(ADR-038)
@@ -33,6 +34,12 @@ const PermissionEffect = Permission.Effect
 export { PermissionEffect as Effect }
 export { Rule, Ruleset } from "@opencode/schema/permission"
 const missingAgentPermissions: Permission.Ruleset = [{ action: "*", resource: "*", effect: "deny" }]
+// codepuppy(#366): the reason the model reads when our plugin, which holds the approval rules, is not active in the folder.
+const approvalRulesReason = {
+  missing:
+    "Code Puppy's approval rules are not active in this folder, so nothing was run. Restarting the engine brings them back.",
+  reloading: "Code Puppy's approval rules are being reloaded in this folder, so nothing was run. Try again.",
+}
 
 export const ID = Permission.ID
 export type ID = typeof ID.Type
@@ -240,7 +247,8 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const bus = yield* Bus.Service
     const config = yield* Config.Service
-    // codepuppy(I-13 L1): upstream's `const location = yield* Location.Service` was here; only the removed saved-approval merge used it.
+    // codepuppy(I-13 L1, #366): upstream's line; its saved-approval merge is gone, `evaluateInput` asks with it for our approval rules.
+    const location = yield* Location.Service
     const agents = yield* Agent.Service
     const sessions = yield* SessionStore.Service
     // codepuppy(I-13 L1): upstream's `const saved = yield* PermissionSaved.Service` was here; only the removed saved-approval merge used it.
@@ -327,7 +335,12 @@ const layer = Layer.effect(
         effect,
         save: input.save,
       }
+      const awayBefore = approvalRulesAway(location) // codepuppy(#366)
       const event = yield* hooks.trigger("permission", "evaluate", evaluation)
+      // codepuppy(#366): asked on both sides of the hooks, so that no judgement slips through while our plugin is taken out
+      // or put back.
+      const away = approvalRulesAway(location) ?? awayBefore
+      if (away) return { effect: "deny" as const, message: approvalRulesReason[away], policy: effective }
       const unattended = yield* Unattended
       if (event.effect !== "deny" && policy?.effect === "ask") {
         if (unattended === undefined)

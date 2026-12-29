@@ -1405,7 +1405,7 @@ impl ServerScope {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1417,8 +1417,10 @@ mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
     use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
+    use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+    use codepuppy_contracts::storage::RawReadOutcome;
     use codepuppy_engine::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
     use codepuppy_engine::{
         DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure, ToolRulesError, ToolRulesOf,
@@ -1446,9 +1448,11 @@ mod tests {
     };
     use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
     use feature_conversation::ApprovalAnswer;
+    use feature_customization::{BuiltinChange, ItemRef, OwnConnectorField};
 
     use super::*;
     use crate::application::approvals::tests::{SlowRepository, waits_at_a_taken_desk};
+    use crate::application::customization::ExtensionsScope;
     use crate::application::input::tests::run_tool;
     use crate::application::kernel::LOOK_UPS;
     use crate::application::receipts::nothing;
@@ -1492,6 +1496,9 @@ mod tests {
         taken_back_from: AtomicU64,
         /// And these still have a key the user removed.
         key_removed_from: AtomicU64,
+        /// Reads the list of the packages, which each instance does as it starts and never again, and what each found.
+        packages: Mutex<Option<Box<dyn Fn() -> String + Send>>>,
+        found: Mutex<BTreeMap<u64, String>>,
         /// Why the next starts fail, which are not counted.
         refuses: Mutex<VecDeque<StartFailure>>,
         /// The folders opened in its fence by each revision.
@@ -1587,6 +1594,7 @@ mod tests {
                 *starts += 1;
                 *starts as u64
             };
+            self.0.reads_packages(started);
             let ports = Arc::new(Handle(Arc::clone(&self.0)));
             Ok(EngineRuntimePorts {
                 instance: EngineInstanceId(started),
@@ -1618,7 +1626,12 @@ mod tests {
             match aspect {
                 Aspect::Folders => through(&self.0.taken_back_from),
                 Aspect::Account => through(&self.0.key_removed_from),
-                Aspect::Projects | Aspect::Packages | Aspect::Files => false,
+                Aspect::Packages => {
+                    let now = self.0.packages.lock().unwrap().as_ref().map(|reads| reads());
+                    let found = self.0.found.lock().unwrap().get(&instance.0).cloned();
+                    now.zip(found).is_some_and(|(now, found)| now != found)
+                }
+                Aspect::Projects | Aspect::Files => false,
             }
         }
     }
@@ -1688,6 +1701,12 @@ mod tests {
     }
 
     impl Engine {
+        fn reads_packages(&self, instance: u64) {
+            if let Some(reads) = &*self.packages.lock().unwrap() {
+                self.found.lock().unwrap().insert(instance, reads());
+            }
+        }
+
         /// It ends by itself.
         fn breaks(&self) {
             let gone = self.generation.lock().unwrap().unwrap();
@@ -1902,6 +1921,11 @@ mod tests {
 
     /// An application whose engine is `engine`, started when it is first needed.
     fn application(name: &str, engine: &Arc<Engine>) -> DesktopHost {
+        application_at(name, engine, None)
+    }
+
+    /// The same by the time of `at`, if there is one.
+    fn application_at(name: &str, engine: &Arc<Engine>, at: Option<Arc<ManualClock>>) -> DesktopHost {
         // What an earlier run of the test kept, like a rule, is not of this one.
         let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
         let folder = std::env::temp_dir().join(format!("cp-engine-events-{started}-{name}"));
@@ -1916,6 +1940,9 @@ mod tests {
         );
         *engine.rules.lock().unwrap() = Some(composition.policy.clone());
         let mut environment = crate::HostEnvironment::system(|_| None);
+        if let Some(clock) = at {
+            environment.clock = clock;
+        }
         let site = EngineSite {
             channel: BuildChannel::Dev,
             data_root: DataRootKey::of_path(&folder),
@@ -3433,6 +3460,194 @@ mod tests {
         assert_eq!(seen, [(WAYS[0].1, both(), Some(0)), (WAYS[1].1, both(), Some(1)), (WAYS[2].1, both(), None)]);
     }
 
+    /// A clock that goes on only as the test says.
+    fn standing_clock() -> Arc<ManualClock> {
+        Arc::new(ManualClock::starting_at(codepuppy_platform::SystemClock::new().now_utc()))
+    }
+
+    /// The chat of `name` with a connector of the user's own that is on, or not, which its engine has as it is now.
+    fn chat_with_package(name: &str, is_on: bool) -> (DesktopHost, Arc<Engine>, WindowId, ItemRef) {
+        chat_with_package_at(name, is_on, None)
+    }
+
+    /// The same by the time of `clock`, if there is one.
+    fn chat_with_package_at(
+        name: &str,
+        is_on: bool,
+        clock: Option<Arc<ManualClock>>,
+    ) -> (DesktopHost, Arc<Engine>, WindowId, ItemRef) {
+        let (host, engine, window) = chat_at(name, clock);
+        press_extensions(&host, window, "a connector", None);
+        settle(&host);
+        let (item, list) = {
+            let core = host.core.borrow();
+            let key = core.extensions.view().packages[0].package.key.clone();
+            (ItemRef { id: key.id, scope: key.scope }, core.extensions.runtime_snapshot().path().to_owned())
+        };
+        let switch = CustomizationAction::ToggleEnabled { item: item.clone(), enabled: is_on };
+        host.customization_action(window, switch).unwrap();
+        settle(&host);
+        let read = |path: &Path| match codepuppy_storage::read_raw(path).unwrap() {
+            RawReadOutcome::Bytes(bytes) => bytes,
+            RawReadOutcome::Missing => panic!("nothing is published"),
+        };
+        *engine.packages.lock().unwrap() = Some(Box::new(move || {
+            let list: serde_json::Value = serde_json::from_slice(&read(&list)).unwrap();
+            list["packages"].to_string()
+        }));
+        engine.reads_packages(1);
+        (host, engine, window, item)
+    }
+
+    /// Presses `what` on the page of the extensions, for `item` where it is about one.
+    fn press_extensions(host: &DesktopHost, window: WindowId, what: &str, item: Option<&ItemRef>) {
+        let of = || item.unwrap().clone();
+        let action = match what {
+            "on" => CustomizationAction::ToggleEnabled { item: of(), enabled: true },
+            "off" => CustomizationAction::ToggleEnabled { item: of(), enabled: false },
+            "removed" => CustomizationAction::Uninstall(of()),
+            "saved" => CustomizationAction::SaveOptions(of()),
+            "of the engine" => {
+                let change = BuiltinChange::Hide { agent: String::from("plan"), is_hidden: true };
+                CustomizationAction::ChangeBuiltin(change)
+            }
+            "a connector" => {
+                let mut core = host.core.borrow_mut();
+                let mut own = core.own::<ExtensionsScope>();
+                let name = if item.is_some() { "docs" } else { "notes" };
+                own.type_own_connector(window, OwnConnectorField::Name, name.to_owned());
+                own.type_own_connector(window, OwnConnectorField::Command, format!("npx -y @a/{name}"));
+                CustomizationAction::AddConnector
+            }
+            "the catalog" => CustomizationAction::RefreshCatalog,
+            _ => unreachable!("{what}"),
+        };
+        host.customization_action(window, action).unwrap();
+    }
+
+    /// Everything lands but what the lane of the ledger has: that is held.
+    fn settle_beside_the_ledger(host: &DesktopHost) {
+        for _ in 0..3 {
+            {
+                let mut core = host.core.borrow_mut();
+                core.finish_waiting_sends();
+                for lane in LaneName::ALL.into_iter().filter(|lane| *lane != LaneName::Host) {
+                    let ended = core.kernel.lane(lane).finish();
+                    core.absorb_jobs(ended);
+                }
+            }
+            host.poll_background();
+        }
+    }
+
+    /// What the user pressed on the page of the extensions before they sent a message counts for that message: it is written
+    /// down behind that, on the same lane, and only then goes to an engine. The one that takes it has what is there then.
+    #[test]
+    fn a_message_goes_to_an_engine_that_has_what_was_pressed_for_the_extensions_before_it() {
+        // What is pressed, whether the package is on before, and the engine that takes the message.
+        const WAYS: [(&str, bool, u64); 7] = [
+            ("on", false, 2),
+            ("off", true, 2),
+            ("removed", true, 2),
+            ("saved", true, 1),
+            ("of the engine", true, 1),
+            ("a connector", true, 2),
+            ("the catalog", true, 1),
+        ];
+        let seen = WAYS.map(|(what, is_on, _)| {
+            let name = format!("pressed-before-{}", what.replace(' ', "-"));
+            let (host, engine, window, item) = chat_with_package(&name, is_on);
+            let held = host.core.borrow_mut().hold_lane(LaneName::Host);
+            press_extensions(&host, window, what, Some(&item));
+            sends(&host, window);
+            settle_beside_the_ledger(&host);
+            let before = told(&engine).1;
+            drop(held);
+            settle(&host);
+            let taken = told(&engine).1;
+            let now = engine.packages.lock().unwrap().as_ref().unwrap()();
+            let has_it = taken.iter().all(|taken| engine.found.lock().unwrap()[taken] == now);
+            (what, before, taken, has_it)
+        });
+        assert_eq!(seen, WAYS.map(|(what, _, takes)| (what, vec![], vec![takes], true)));
+    }
+
+    /// Something only reads from the engine that runs as the user sends a message, after they switched an extension and that
+    /// is on record. The message waits for that read and goes to the next engine. The turn of another chat may take long:
+    /// it goes out beside that at once.
+    #[test]
+    fn a_message_waits_for_a_read_but_for_no_turn_before_an_engine_has_what_was_switched() {
+        let seen = [("a read", true), ("a read", false), ("a turn", true)].map(|(holds, is_on)| {
+            let name = format!("beside-{}-{is_on}", holds.replace(' ', "-"));
+            let (host, engine, window, item) = chat_with_package_at(&name, !is_on, Some(standing_clock()));
+            let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+            let (other, first) = (session("ses_2"), lazy.running_generation().unwrap());
+            let read = (holds == "a read").then(|| lazy.hold(first).unwrap());
+            if read.is_none() {
+                assert!(lazy.turn_started_in(&other, first));
+            }
+            press_extensions(&host, window, if is_on { "on" } else { "off" }, Some(&item));
+            until(&host, "it is on record", || host.core.borrow().kernel.lanes.host.pending() == 0);
+            sends(&host, window);
+            let waits = || host.core.borrow().conversation.is_starting();
+            until(&host, "it asks for an engine", || waits() || !told(&engine).1.is_empty());
+            let before = told(&engine).1;
+            drop(read);
+            until(&host, "it goes out", || !told(&engine).1.is_empty());
+            lazy.turn_ended_in(&other, first);
+            settle(&host);
+            (holds, is_on, before, told(&engine).1)
+        });
+        let ought =
+            [("a read", true, vec![], vec![2]), ("a read", false, vec![], vec![2]), ("a turn", true, vec![1], vec![1])];
+        assert_eq!(seen, ought);
+    }
+
+    /// What holds the engine does not let go of it. The message waits for that once, for a moment, however often it asks
+    /// for an engine, and then goes to the one that runs.
+    #[test]
+    fn a_message_waits_only_for_a_moment_for_what_holds_an_engine() {
+        let clock = standing_clock();
+        let (host, engine, window, item) = chat_with_package_at("held-for-good", true, Some(Arc::clone(&clock)));
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        let task = lazy.hold(lazy.running_generation().unwrap()).unwrap();
+        press_extensions(&host, window, "off", Some(&item));
+        until(&host, "it is on record", || host.core.borrow().kernel.lanes.host.pending() == 0);
+        sends(&host, window);
+        until(&host, "it asks for an engine", || host.core.borrow().conversation.is_starting());
+        clock.advance_millis(2_999);
+        (0..3).for_each(|_| _ = host.poll_background());
+        assert_eq!((told(&engine).1, host.core.borrow().conversation.is_starting()), (vec![], true));
+        clock.advance_millis(1);
+        until(&host, "it goes out", || !told(&engine).1.is_empty());
+        assert_eq!(told(&engine).1, [1]);
+        drop(task);
+    }
+
+    /// Nobody hears how the change ended the user pressed before they sent a message. The message does not wait for it on
+    /// and on: it goes out all the same.
+    #[test]
+    fn a_message_goes_out_though_what_was_pressed_for_the_extensions_before_it_is_lost() {
+        let seen = ["off", "of the engine"].map(|what| {
+            let (host, engine, window, item) = chat_with_package(&format!("lost-{}", what.replace(' ', "-")), true);
+            let (goes_on, held) = std::sync::mpsc::channel::<()>();
+            // The worker of a lane takes what waits behind it along as it ends.
+            let breaks = Job::on(LaneName::Host, move || -> Settle<ExtensionsScope> {
+                held.recv().ok();
+                panic!("the worker ends")
+            });
+            host.core.borrow_mut().queue(breaks.within(&[])).unwrap();
+            press_extensions(&host, window, what, Some(&item));
+            sends(&host, window);
+            settle_beside_the_ledger(&host);
+            let before = told(&engine).1;
+            drop(goes_on);
+            settle(&host);
+            (what, before, told(&engine).1, host.draft(window))
+        });
+        assert_eq!(seen, ["off", "of the engine"].map(|what| (what, vec![], vec![1], String::new())));
+    }
+
     /// Getting a folder ready takes a while, and another key is saved meanwhile. Whatever calls a model then goes to an
     /// engine that has it. One that still works for another chat goes on with that, and nothing begins on it.
     #[test]
@@ -3990,9 +4205,13 @@ mod tests {
 
     /// An application that shows the chat `ses_1`, which its engine knows.
     fn chat(name: &str) -> (DesktopHost, Arc<Engine>, WindowId) {
+        chat_at(name, None)
+    }
+
+    fn chat_at(name: &str, clock: Option<Arc<ManualClock>>) -> (DesktopHost, Arc<Engine>, WindowId) {
         let engine = Arc::<Engine>::default();
         engine.histories.lock().unwrap().push_back(Ok(history(1)));
-        let host = application(name, &engine);
+        let host = application_at(name, &engine, clock);
         let window = host.open_window(Surface::Conversation).window();
         host.open_chat_session(window, Some(session("ses_1"))).unwrap();
         settle(&host);

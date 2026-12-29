@@ -642,7 +642,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["settings/memory-", "machine.remember("],
-    says: { gap: "记忆" },
+    says: { gap: "指定归属" },
     published: /^memory-/,
   },
   "ipc.preview": {
@@ -2043,7 +2043,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       ],
     },
     seen: ["BEHAVIOR", "engine_storage"],
-    says: { closure: "身份与行为说明", gap: "说明" },
+    says: { closure: "身份与行为说明", gap: "模型请求里带着这些说明" },
   },
   "execution-fence-scope": {
     action: "compile_seatbelt_profile",

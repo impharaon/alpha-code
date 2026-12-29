@@ -16,17 +16,20 @@ writeFileSync(storedSecret, "credential-canary")
 configureCommandSourceFence({ egressProxyPort: 47123, configFence: [{ kind: "subpath", path: protectedConfig }], credentialStores: [{ kind: "literal", path: storedSecret }] })
 const command = (text: string, timeoutSeconds = 60) => ({ kind: "command" as const, command: text, timeoutSeconds, mode: "link" as const })
 
-// 下面第一条在 PR 门里两次卡满 120 秒(2026-12-28 和 12-29)。单独跑 72 次、并行起 4000 个子进程都没有重现,原因未定。
-// 每条命令最多 60 秒,到 100 秒还没回来就写出停在哪条命令、本进程还有哪些子进程、文件操作还应不应:
-// 子进程还在 = 它没结束;没有 = 结束了却没人告诉这里。要赶在 120 秒之前写:一超时 bun 就先杀掉子进程。
+// 由 subprocess-cases.test.ts 放在自己的进程里跑。和别的测试文件共用进程时,门禁里三次(2026-12-28 两次、12-29 一次)卡满 120 秒,最后一次
+// 查明停在整个文件的第一条命令,一个断言都没到,而后面三条照常通过;单独跑 72 次没有出现过。每条命令最多 60 秒,到 100 秒还没回来就判红,
+// 并写明停在哪条命令、本进程还有哪些子进程、文件操作还应不应:子进程还在 = 它没结束;没有 = 结束了却没人告诉这里。
 const located = async (text: string, timeoutSeconds?: number) => {
-  const late = setTimeout(async () => {
-    const all = Bun.spawnSync(["/bin/ps", "-axo", "ppid=,pid=,pgid=,stat=,etime=,command="]).stdout.toString().split("\n")
-    const children = all.filter((line) => line.trim().startsWith(`${process.pid} `)).map((line) => line.trim().slice(0, 160))
-    const files = await Promise.race([stat("/tmp").then(() => "answer"), Bun.sleep(2000).then(() => "do not answer")])
-    console.error(`command source stands at ${JSON.stringify(text)}; files ${files}; children of ${process.pid}: ${children.join(" | ")}`)
-  }, 100_000)
-  return await locateCommandSource(command(text, timeoutSeconds)).finally(() => clearTimeout(late))
+  let late: ReturnType<typeof setTimeout> | undefined
+  const stands = new Promise<never>((_, reject) => {
+    late = setTimeout(async () => {
+      const all = Bun.spawnSync(["/bin/ps", "-axo", "ppid=,pid=,pgid=,stat=,etime=,command="]).stdout.toString().split("\n")
+      const children = all.filter((line) => line.trim().startsWith(`${process.pid} `)).map((line) => line.trim().slice(0, 160))
+      const files = await Promise.race([stat("/tmp").then(() => "answer"), Bun.sleep(2000).then(() => "do not answer")])
+      reject(new Error(`command source stands at ${JSON.stringify(text)}; files ${files}; children of ${process.pid}: ${children.join(" | ")}`))
+    }, 100_000)
+  })
+  return await Promise.race([locateCommandSource(command(text, timeoutSeconds)), stands]).finally(() => clearTimeout(late))
 }
 
 test("command source protocol accepts one absolute directory line and names every other outcome", async () => {

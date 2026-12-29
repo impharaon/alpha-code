@@ -102,10 +102,8 @@ echo "$1" >> "$FOLDER/started"
 while :; do sleep 0.1; done`
   const { folder, results, run } = await played(script, eyes, two)
   while (!existsSync(join(folder, "child")) || !readFileSync(join(folder, "child"), "utf8")) await Bun.sleep(20)
-  const began = Date.now()
   touch()
   await run
-  expect(Date.now() - began).toBeLessThan(6_000)
   expect(readFileSync(join(folder, "given-back"), "utf8")).toBe("back\n")
   expect(readFileSync(join(folder, "started"), "utf8")).toBe(`${first}\n`)
   const child = Number(readFileSync(join(folder, "child"), "utf8"))

@@ -13,7 +13,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use self::line::{CarriedOut, Place, SignInLine};
 use crate::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal, Connections,
-    ConnectorAuthorizerPort, ConnectorOf, signed_out,
+    ConnectorAuthorizerPort, ConnectorOf, SignedIn, signed_out,
 };
 use crate::definition::ConnectorDefinition;
 use crate::in_use::{AskedSignIn, InUse, SignIns};
@@ -29,7 +29,8 @@ pub type Authorizer = Arc<dyn ConnectorAuthorizerPort>;
 pub struct ConnectorAccounts {
     sign_ins: SignIns,
     line: SignInLine,
-    /// Those the user signed out of last without a word of the service that it took back what it gave.
+    /// Those the user signed out of last, or changed the account of, without a word of the service that it took back what
+    /// it gave before.
     unconfirmed: HashSet<ConnectorOf>,
 }
 
@@ -112,8 +113,9 @@ impl ConnectorAccounts {
         }
     }
 
-    /// Whether the user signed out of the connector last without a word of its service that it took back what it gave: they
-    /// may still end the access in their account there.
+    /// Whether the user signed out of the connector last, or changed to another account, without a word of its service that
+    /// it took back what it gave before: they may still end the access in their account there. That is so until they do
+    /// something about the account again, however the connector is meanwhile.
     pub fn is_unconfirmed(&self, of: &ConnectorOf) -> bool {
         self.unconfirmed.contains(of)
     }
@@ -130,11 +132,7 @@ impl ConnectorAccounts {
         let AccountDone { carried_out, of, signed_in, is_confirmed } = done;
         let Some((asked, account)) = signed_in else {
             return Ok(carried_out.counts().then(|| {
-                if is_confirmed {
-                    self.unconfirmed.remove(&of)
-                } else {
-                    self.unconfirmed.insert(of.clone())
-                };
+                self.took_back(&of, is_confirmed);
                 let records = match &of {
                     ConnectorOf::Package { package, entry, login } => {
                         signed_out(connected.of(package), entry, login, at)
@@ -160,8 +158,17 @@ impl ConnectorAccounts {
         if !carried_out.counts() {
             return Err(AuthorizationFailure::Cancelled.into());
         }
-        self.unconfirmed.remove(&of);
+        self.took_back(&of, is_confirmed);
         Ok(Some(AccountChange { of, records, is_out: false }))
+    }
+
+    /// Whether its service took back what the user was signed in with to the connector before is known by now.
+    fn took_back(&mut self, of: &ConnectorOf, is_confirmed: bool) {
+        if is_confirmed {
+            self.unconfirmed.remove(of);
+        } else {
+            self.unconfirmed.insert(of.clone());
+        }
     }
 }
 
@@ -176,9 +183,9 @@ impl PendingSignIn {
     pub fn run(self, course: &SignInCourse) -> Result<AccountDone, AuthorizationFailure> {
         let Self { by, place, asked, request } = self;
         place.wait();
-        let account = by.authorize_in_turn(asked.turn, &request, course)?;
+        let SignedIn { account, is_confirmed } = by.authorize_in_turn(asked.turn, &request, course)?;
         let signed_in = Some((asked, account));
-        Ok(AccountDone { carried_out: place.carried_out(), of: request.of, signed_in, is_confirmed: true })
+        Ok(AccountDone { carried_out: place.carried_out(), of: request.of, signed_in, is_confirmed })
     }
 }
 
@@ -213,7 +220,7 @@ impl AccountChange {
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use codepuppy_contracts::entities::{EngineGeneration, InstallScope, PackageId};
     use codepuppy_contracts::primitives::Sha256Digest;
@@ -235,6 +242,8 @@ mod tests {
         turn: AtomicU64,
         /// What becomes of the next ways out instead of a confirmed one, the last one first.
         outs: Mutex<Vec<Result<bool, SignInFailure>>>,
+        /// The service does not confirm that it took back what they were signed in with before.
+        is_unconfirmed: AtomicBool,
     }
 
     impl ConnectorAuthorizerPort for User {
@@ -247,18 +256,19 @@ mod tests {
             turn: u64,
             request: &AuthorizationRequest,
             _: &SignInCourse,
-        ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+        ) -> Result<SignedIn, AuthorizationFailure> {
             if self.turn.load(Ordering::SeqCst) != turn {
                 return Err(AuthorizationFailure::Cancelled);
             }
             let service = request.service_id().to_owned();
-            Ok(AuthorizedAccount {
+            let account = AuthorizedAccount {
                 handler_id: String::from("mcp-oauth"),
                 service_id: service.clone(),
                 account_label: request.connector.clone(),
                 reuse_key: service,
                 expires_at: None,
-            })
+            };
+            Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
         fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
@@ -469,6 +479,30 @@ mod tests {
         assert_eq!((desk.books(again, &now), is_said(&desk, &notes)), (Ok(true), false));
     }
 
+    /// The key of the account before is as open there as after a sign-out, whoever is signed in by now.
+    #[test]
+    fn an_account_that_was_changed_is_left_open_where_the_service_did_not_confirm_that_it_took_it_back() {
+        let [notes, docs] = [connector("mcp:notes", "notes"), connector("mcp:docs", "docs")];
+        let now = on(&[&notes, &docs]);
+        let mut desk = Desk::new();
+        let changes = |desk: &mut Desk, is_unconfirmed: bool| {
+            desk.user.is_unconfirmed.store(is_unconfirmed, Ordering::SeqCst);
+            let changed = done(desk.signs_in(&notes)).unwrap();
+            assert_eq!(desk.books(changed, &now), Ok(true));
+            (desk.is_in(&notes), [&notes, &docs].map(|of| desk.accounts.is_unconfirmed(&at(of))))
+        };
+        assert_eq!(changes(&mut desk, false), (true, [false; 2]));
+        assert_eq!(changes(&mut desk, true), (true, [true, false]));
+        // One they give up changes nothing of that, and neither does what becomes of the connector.
+        let given_up = desk.signs_in(&notes);
+        let by: Authorizer = Arc::<User>::clone(&desk.user);
+        desk.accounts.end_all(Some(&by));
+        assert_eq!(done(given_up).err(), Some(AuthorizationFailure::Cancelled));
+        desk.accounts.end_what_is_over(Some(&by), &on(&[&docs]));
+        assert!(desk.accounts.is_unconfirmed(&at(&notes)));
+        assert_eq!(changes(&mut desk, false), (true, [false; 2]), "they saw to it again");
+    }
+
     /// The ledger hears nothing of the account with a connector the user wrote, and whoever lists that all of it.
     #[test]
     fn the_account_with_a_connector_the_user_wrote_stands_with_that_and_not_in_the_ledger() {
@@ -498,7 +532,7 @@ mod tests {
         };
 
         let seen = Seen { by: engine, revision: text("one"), works: Works::NeedsSignIn };
-        assert!(own.hear("docs", WrittenWord { seen, is_signed_in: false }, engine));
+        assert!(own.hear("docs", WrittenWord { seen, is_signed_in: Some(false) }, engine));
         assert_eq!((is(&own, &desk), own.account("search")), ([true, false, false], None));
         let finished = signs_in(&own, &mut desk);
         books(&mut own, &mut desk, finished).unwrap();

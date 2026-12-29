@@ -1513,13 +1513,13 @@ impl HostCore {
         };
         let hear = Job::on(LaneName::Engine, move || {
             let said = ask();
-            let is_starting = said.iter().any(ConnectorWord::is_starting);
+            let is_open = said.iter().any(ConnectorWord::is_open);
             let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
             let look = host.engine_said(said).then(|| host.look());
             drop(host);
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
-                if is_starting {
-                    own.rounds.is_starting(now);
+                if is_open {
+                    own.rounds.is_open(now);
                 }
                 look.into_iter().for_each(|look| own.show(look));
                 None
@@ -2434,7 +2434,7 @@ pub(super) mod tests {
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionState,
-        ConnectorAuthorizerPort, ConnectorOf,
+        ConnectorAuthorizerPort, ConnectorOf, SignedIn,
     };
     use codepuppy_extensions::connector_accounts::PendingSignIn;
     use codepuppy_extensions::connector_failure::ConnectorFailure;
@@ -2822,6 +2822,8 @@ pub(super) mod tests {
         ends: Mutex<VecDeque<AuthorizationFailure>>,
         /// How the next ways out end instead, in order.
         outs: Mutex<VecDeque<Result<bool, SignInFailure>>>,
+        /// Whoever signs in had another account there, and the service does not confirm that it took that back.
+        is_unconfirmed: std::sync::atomic::AtomicBool,
         /// What was wanted of them, in order.
         heard: Mutex<Vec<&'static str>>,
         turn: std::sync::atomic::AtomicU64,
@@ -2850,7 +2852,7 @@ pub(super) mod tests {
             turn: u64,
             request: &AuthorizationRequest,
             course: &SignInCourse,
-        ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+        ) -> Result<SignedIn, AuthorizationFailure> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             *self.last.lock().unwrap() = Some(match &request.of {
                 ConnectorOf::Package { entry, login, .. } => (entry.clone(), login.server_url.clone()),
@@ -2881,16 +2883,17 @@ pub(super) mod tests {
                     None => {}
                 }
             }
-            match self.ends.lock().unwrap().pop_front() {
-                Some(failure) => Err(failure),
-                None => Ok(AuthorizedAccount {
-                    handler_id: String::from("mcp-oauth"),
-                    service_id: request.service_id().to_owned(),
-                    account_label: String::from("someone@example.com"),
-                    reuse_key: String::from("supabase:someone"),
-                    expires_at: None,
-                }),
+            if let Some(failure) = self.ends.lock().unwrap().pop_front() {
+                return Err(failure);
             }
+            let account = AuthorizedAccount {
+                handler_id: String::from("mcp-oauth"),
+                service_id: request.service_id().to_owned(),
+                account_label: String::from("someone@example.com"),
+                reuse_key: String::from("supabase:someone"),
+                expires_at: None,
+            };
+            Ok(SignedIn { account, is_confirmed: !self.is_unconfirmed.load(Ordering::SeqCst) })
         }
 
         fn sign_out(&self, _: &AuthorizationRequest) -> Result<bool, SignInFailure> {
@@ -2934,6 +2937,8 @@ pub(super) mod tests {
         lists: Mutex<BTreeMap<&'static str, Works>>,
         /// Those of the user's own it keeps a sign-in for.
         signed_in: Mutex<BTreeSet<&'static str>>,
+        /// Asked who is signed in where, it does not answer.
+        is_unsaid: std::sync::atomic::AtomicBool,
         /// Those it is told to end go on running.
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
@@ -3056,7 +3061,9 @@ pub(super) mod tests {
             let works = |name: &str| lists.get(name).copied().unwrap_or(Works::Unseen);
             let of_packages = on.iter().map(|launch| works(launch.entry().unwrap().host_name.as_deref().unwrap()));
             let signed_in = self.signed_in.lock().unwrap();
-            let written = written.iter().map(|name| (works(name), signed_in.contains(name.as_str())));
+            let is_said = !self.is_unsaid.load(Ordering::SeqCst);
+            let written = written.iter();
+            let written = written.map(|name| (works(name), is_said.then(|| signed_in.contains(name.as_str()))));
             Some(ListedConnectors {
                 by: self.present()?,
                 of_packages: of_packages.collect(),

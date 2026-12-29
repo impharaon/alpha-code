@@ -94,6 +94,8 @@ pub struct ConnectorSignIn {
     pub page: String,
     /// Whether the address the browser ended at [can be handed in](EngineConnectionHandle::hand_in_page).
     pub takes_page: bool,
+    /// The engine kept a sign-in with the service as this one began, whose place it takes.
+    replaces: bool,
     integration: String,
     attempt: String,
     folder: Option<String>,
@@ -144,6 +146,18 @@ impl EngineConnector {
 fn refused(answer: &EngineResponse) -> SignInRefusal {
     let said = answer.json::<Value>();
     SignInRefusal::Said(said.as_ref().and_then(|said| text(said, "message")).unwrap_or_default().to_owned())
+}
+
+/// The sign-ins the engine keeps for the service it says this `integration` of, by their ids. `usable` leaves those out it
+/// says something is wrong with.
+fn sign_ins_in(integration: &Value, usable: bool) -> Result<Vec<String>, EngineReadError> {
+    let held = integration.get("connections").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
+    let is_sign_in = |held: &&Value| {
+        text(held, "type") == Some("credential")
+            && text(held, "method") == Some("oauth")
+            && !(usable && held.get("status").is_some_and(|status| !status.is_null()))
+    };
+    Ok(held.iter().filter(is_sign_in).filter_map(|held| text(held, "id").map(str::to_owned)).collect())
 }
 
 fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<EngineConnector>, EngineReadError> {
@@ -316,13 +330,7 @@ impl EngineConnectionHandle {
     /// says something is wrong with.
     fn sign_ins_of(&self, connector: &EngineConnector, usable: bool) -> Result<Vec<String>, EngineReadError> {
         let (_, integration) = self.integration(connector)?;
-        let held = integration.get("connections").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
-        let is_sign_in = |held: &&Value| {
-            text(held, "type") == Some("credential")
-                && text(held, "method") == Some("oauth")
-                && !(usable && held.get("status").is_some_and(|status| !status.is_null()))
-        };
-        Ok(held.iter().filter(is_sign_in).filter_map(|held| text(held, "id").map(str::to_owned)).collect())
+        sign_ins_in(&integration, usable)
     }
 
     /// Whether the engine is signed in with the service of `connector`.
@@ -348,8 +356,8 @@ impl EngineConnectionHandle {
         if is_left { Err(EngineReadError::Refused) } else { Ok(is_confirmed && older.is_empty()) }
     }
 
-    /// Whether the service of `connector` confirmed that it took back what the engine just signed out of. An engine that
-    /// does not say so says that nobody knows.
+    /// Whether the service of `connector` confirmed that it took back what the engine just signed out of, or put another
+    /// sign-in in the place of. An engine that does not say so says that nobody knows.
     fn is_taken_back(&self, connector: &EngineConnector) -> bool {
         let own = || self.directories().to_engine(self.default_directory()?).ok();
         let Some(directory) = connector.folder.clone().or_else(own) else { return false };
@@ -358,11 +366,18 @@ impl EngineConnectionHandle {
         matches!(said, Some(Ok(said)) if said.read_as() == Some(true))
     }
 
+    /// Whether the service of `connector` confirmed that it took back what `sign_in`, which the user finished, took the
+    /// place of. So it is where there was nothing before.
+    pub fn took_back_before(&self, connector: &EngineConnector, sign_in: &ConnectorSignIn) -> bool {
+        !sign_in.replaces || self.is_taken_back(connector)
+    }
+
     /// Starts a sign-in with the service of `connector`. `anew` has the engine register there as a new client, for another
     /// account or where the service refuses the one it knows. What is signed in stays until the new sign-in is complete.
     pub fn start_sign_in(&self, connector: &EngineConnector, anew: bool) -> Result<ConnectorSignIn, SignInRefusal> {
         let folder = connector.folder.as_deref();
         let (id, integration) = self.integration(connector)?;
+        let replaces = sign_ins_in(&integration, false).map_or(true, |held| !held.is_empty());
         let methods = integration.get("methods").and_then(Value::as_array);
         let methods = methods.ok_or(EngineReadError::Malformed)?;
         let method = methods.iter().find(|method| text(method, "type") == Some("oauth"));
@@ -384,7 +399,7 @@ impl EngineConnectionHandle {
             return Err(EngineReadError::Malformed.into());
         };
         let takes_page = started.get("paste").and_then(Value::as_bool).unwrap_or_default();
-        Ok(ConnectorSignIn { page, takes_page, integration: id, attempt, folder: connector.folder.clone() })
+        Ok(ConnectorSignIn { page, takes_page, replaces, integration: id, attempt, folder: connector.folder.clone() })
     }
 
     /// Hands in the address the browser ended `sign_in` at, for one that did not find its way back. How the

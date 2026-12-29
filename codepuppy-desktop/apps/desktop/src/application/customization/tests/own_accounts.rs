@@ -127,7 +127,59 @@ fn the_user_signs_in_to_a_connector_of_their_own_on_its_row_and_sees_to_the_acco
         press_and_hear(&mut rt, &sign_in());
         assert_eq!((error(&rt), card_says(&rt, &row())), (None, ready.clone()));
     }
+
+    // They change the account, and its service does not confirm that it took the old one back. That stays there while the
+    // connector works, fails and works again, until they see to the account again.
+    desk.user.is_unconfirmed.store(true, Ordering::SeqCst);
+    chooses(&mut rt, Message::ConnectorAccountChange);
+    settle(&mut rt);
+    settle(&mut rt);
+    for works in [Works::Yes, Works::Loading, Works::Failed(None), Works::Yes] {
+        is_by_now(&desk, works, true);
+        host(&rt).core.borrow_mut().connectors_changed();
+        settle(&mut rt);
+        let told = card_says(&rt, &row()).and_then(|(line, _)| line);
+        assert_eq!((error(&rt), told), (None, says(Message::ConnectorAccountUnconfirmed)), "{works:?}");
+    }
+    desk.user.is_unconfirmed.store(false, Ordering::SeqCst);
+    chooses(&mut rt, Message::ConnectorAccountChange);
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!((error(&rt), card_says(&rt, &row())), (None, ready));
     assert_eq!(configured(&desk), CONFIGURATION);
+}
+
+/// The engine is asked who is signed in with everything else it says of a connector. Where that fails nobody knows more
+/// than before: the account stays in the menu, and the engine is asked again a while later.
+#[test]
+fn the_account_stays_in_the_menu_where_the_engine_does_not_say_who_is_signed_in() {
+    let desk = Desk::new("own-account-unsaid");
+    configures(&desk, CONFIGURATION);
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    asks_for_it(&desk, &mut rt);
+    let changes = |rt: &mut Runtime<WindowShell>| {
+        host(rt).core.borrow_mut().connectors_changed();
+        settle(rt);
+        settle(rt);
+    };
+    is_by_now(&desk, Works::Yes, true);
+    changes(&mut rt);
+    let [change, leave] = [Message::ConnectorAccountChange, Message::AccountSignOut].map(Message::key);
+    assert_eq!(offers(&rt)[1..3], [change, leave]);
+
+    // Somebody signed out elsewhere, which the engine only says once it is asked again.
+    desk.launcher.is_unsaid.store(true, Ordering::SeqCst);
+    is_by_now(&desk, Works::Yes, false);
+    changes(&mut rt);
+    assert_eq!(offers(&rt)[1..3], [change, leave], "a question that failed is no answer");
+    desk.launcher.is_unsaid.store(false, Ordering::SeqCst);
+    settle(&mut rt);
+    assert_eq!(offers(&rt).len(), 4, "nobody asks all the time");
+    desk.clock.advance_millis(5_000);
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!(offers(&rt).len(), 2);
 }
 
 /// A sign-in that waits is with the service that stood there as it began. Nothing comes of it once another one does.

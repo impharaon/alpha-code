@@ -48,7 +48,7 @@ use codepuppy_desktop::runtime::{
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf,
+    AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort, ConnectorOf, SignedIn,
 };
 use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH};
 use codepuppy_extensions::key::PackageKey;
@@ -90,6 +90,8 @@ struct Said {
     keeps: bool,
     /// The user signed in with its service, which the engine keeps until it is disconnected.
     signed_in: bool,
+    /// Asked what it knows about the sign-ins with its service, it fails.
+    unsaid: bool,
     /// Its service asks for a sign-in as before once the user finished one.
     stays_out: bool,
     /// The address the browser ends at, for a sign-in that takes it from the user.
@@ -308,6 +310,7 @@ impl Said {
                 self.signed_in = false;
                 Value::Null
             }
+            "GET /api/integration/mcp_1" if self.unsaid => return None,
             "GET /api/integration/mcp_1" => {
                 let held = json!({ "type": "credential", "method": "oauth", "id": "cred_1", "label": "notes" });
                 let held = if self.signed_in { vec![held] } else { Vec::new() };
@@ -578,7 +581,7 @@ fn request() -> AuthorizationRequest {
 }
 
 /// The sign-in of `request` that nobody watches.
-fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
+fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<SignedIn, AuthorizationFailure> {
     desk.connectors.authorize_in_turn(desk.connectors.take_turn(), request, &SignInCourse::default())
 }
 
@@ -586,7 +589,8 @@ fn authorize(desk: &Desk, request: &AuthorizationRequest) -> Result<AuthorizedAc
 fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credential() {
     let engine = Engine::start(Said { sign_in: vec!["pending", "complete"], ..Said::default() });
     let desk = desk("sign-in", &engine);
-    let account = authorize(&desk, &request()).unwrap();
+    let SignedIn { account, is_confirmed } = authorize(&desk, &request()).unwrap();
+    assert!(is_confirmed, "there was nothing to take back");
     assert_eq!((account.service_id.as_str(), account.account_label.as_str()), ("notes", "Notes"));
     assert_eq!(*engine.pages.lock().unwrap(), ["https://notes.example/authorize?state=s"]);
     let asked = ["PUT /api/experimental/mcp/notes", "POST /api/integration/mcp_1/connect/oauth"];
@@ -602,7 +606,7 @@ fn until(what: &str, is_so: impl Fn() -> bool) {
 }
 
 /// The sign-in `course` with the service of the connector `notes`, once the user has its page.
-fn signs_in(desk: &Desk, course: &SignInCourse) -> thread::JoinHandle<Result<AuthorizedAccount, AuthorizationFailure>> {
+fn signs_in(desk: &Desk, course: &SignInCourse) -> thread::JoinHandle<Result<SignedIn, AuthorizationFailure>> {
     let (connectors, turn, own) = (Arc::clone(&desk.connectors), desk.connectors.take_turn(), course.clone());
     let signs_in = thread::spawn(move || connectors.authorize_in_turn(turn, &request(), &own));
     until("no page was shown", || matches!(course.now().stage(), SignInStage::InBrowser { .. }));
@@ -712,7 +716,8 @@ fn a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_noth
         let engine = Engine::start(said);
         let desk = desk("anew", &engine);
         let (course, turn) = (SignInCourse::new(sign_in, || {}), desk.connectors.take_turn());
-        desk.connectors.authorize_in_turn(turn, &request(), &course).unwrap();
+        let signed_in = desk.connectors.authorize_in_turn(turn, &request(), &course).unwrap();
+        assert!(!signed_in.is_confirmed, "this engine cannot say what the service said of the sign-in before");
         assert_eq!((engine.done(), &engine.said.lock().unwrap().wishes), (vec![SIGN_IN.to_owned()], &vec![wish]));
     }
 }
@@ -753,11 +758,17 @@ fn the_user_signs_in_to_a_connector_of_their_own_and_out_of_it_as_the_engine_has
     let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
     let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
     let says = || launcher.listed(&[], &[String::from("notes")]).map(|listed| listed.written);
-    assert_eq!(says(), Some(vec![(Works::NeedsSignIn, false)]));
-    assert_eq!(authorize(&desk, &own("notes")).unwrap().service_id, "notes");
-    assert_eq!((engine.done(), says()), (vec![SIGN_IN.to_owned()], Some(vec![(Works::Yes, true)])));
+    assert_eq!(says(), Some(vec![(Works::NeedsSignIn, Some(false))]));
+    assert_eq!(authorize(&desk, &own("notes")).unwrap().account.service_id, "notes");
+    assert_eq!((engine.done(), says()), (vec![SIGN_IN.to_owned()], Some(vec![(Works::Yes, Some(true))])));
+    // It fails to say so once, which is no answer.
+    for (unsaid, is_signed_in) in [(true, None), (false, Some(true))] {
+        engine.said.lock().unwrap().unsaid = unsaid;
+        assert_eq!(says(), Some(vec![(Works::Yes, is_signed_in)]));
+    }
     assert_eq!(desk.connectors.sign_out(&own("notes")), Ok(false), "this engine cannot say what the service said");
-    assert_eq!((engine.done(), says()), (LEAVES.map(String::from).to_vec(), Some(vec![(Works::NeedsSignIn, false)])));
+    let asks = Some(vec![(Works::NeedsSignIn, Some(false))]);
+    assert_eq!((engine.done(), says()), (LEAVES.map(String::from).to_vec(), asks));
     assert_eq!(engine.said.lock().unwrap().done_in, ["/work"; 3]);
 
     // One it does not have stays as unknown to it.
@@ -1286,7 +1297,7 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
     // Of those the user has in the configuration it says how they are as well, and of no package under such a name.
     let own = ["tracker", "notes", "nowhere"].map(String::from);
     let of_the_user = |on: &[ConnectorLaunch]| launcher.listed(on, &own).map(|listed| listed.written);
-    let says_so = |tracker| Some([tracker, Works::Unseen, Works::Unseen].map(|works| (works, false)).to_vec());
+    let says_so = |tracker| Some([tracker, Works::Unseen, Works::Unseen].map(|works| (works, Some(false))).to_vec());
     assert_eq!((of_the_user(&on), of_the_user(&[])), (says_so(Works::Failed(None)), says_so(Works::Failed(None))));
     for path in ["/work/a", "/work/b"] {
         let mut said = engine.said.lock().unwrap();

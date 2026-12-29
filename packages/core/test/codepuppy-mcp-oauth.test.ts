@@ -121,6 +121,7 @@ const start = (
   oauth?: ConfigMCP.OAuth,
   store: ReturnType<typeof memoryCredentials> = memoryCredentials([]),
   anew = false,
+  tookBack?: (confirmed: boolean) => void,
 ) =>
   Effect.gen(function* () {
     const authorization = yield* McpOAuth.authorize({
@@ -129,6 +130,7 @@ const start = (
       integrationID,
       methodID,
       anew,
+      ...(tookBack ? { tookBack } : {}),
     })
     return { authorization, url: new URL(authorization.url) }
   }).pipe(Effect.provideService(Credential.Service, store.service))
@@ -401,6 +403,31 @@ describe("Code Puppy MCP OAuth", () => {
       { token: "old-refresh", token_type_hint: "refresh_token", client_id: "client" },
       { token: "old-access", token_type_hint: "access_token", client_id: "client" },
     ])
+  })
+
+  // alpha-work#366: the user is told of a key the service may still take, as after an explicit sign-out.
+  test.each([
+    ["nothing", undefined, [], true],
+    ["a sign-in the service takes back", "old-refresh", [], true],
+    ["a sign-in the service keeps", "old-refresh", ["old-refresh"], false],
+  ] as const)("a completed login that replaces %s says whether that was confirmed, and one given up says nothing", async (_, refresh, refused, confirmed) => {
+    const { server } = authorizationServer({}, refused)
+    const store = memoryCredentials(refresh ? [credential({ access: "old-access", refresh, url: server.url.href })] : [])
+    const told: boolean[] = []
+    const begin = () => start(server, { client_id: "client" }, store, true, (value) => void told.push(value))
+    try {
+      await Effect.runPromise(Effect.scoped(begin()))
+      expect(told).toEqual([])
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const { authorization, url } = yield* begin()
+        yield* comesBack(url, { code: "accepted" })
+        return yield* authorization.callback
+      })))
+      expect(told).toEqual([confirmed])
+      expect(store.rows.size).toBe(0)
+    } finally {
+      server.stop(true)
+    }
   })
 
   test.each(["client_secret_basic", "client_secret_post", "none"] as const)("revocation uses the advertised %s client authentication", async (method) => {

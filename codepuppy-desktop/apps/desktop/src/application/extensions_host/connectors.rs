@@ -20,7 +20,7 @@ pub struct HeldConnector {
     pub transport: ConnectorTransport,
     /// It is on and allowed as its package is, and waits, works and is signed in to by itself.
     pub standing: Standing,
-    /// Its service did not confirm that the user signed out.
+    /// Its service did not confirm that it took back the account the user had there before.
     pub is_unconfirmed: bool,
 }
 

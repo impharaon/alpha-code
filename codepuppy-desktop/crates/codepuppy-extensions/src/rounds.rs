@@ -58,9 +58,9 @@ impl Rounds {
         self.asks = None;
     }
 
-    /// The engine that was asked `at` that time said that one is still starting. It is asked again in a while, unless
-    /// something changed since.
-    pub fn is_starting(&mut self, at: MonotonicInstant) {
+    /// The engine that was asked `at` that time said that one is still starting, or left something open. It is asked again
+    /// in a while, unless something changed since.
+    pub fn is_open(&mut self, at: MonotonicInstant) {
         self.asks.get_or_insert(MonotonicInstant::from_nanos(at.nanos().saturating_add(LOOK_NANOS)));
     }
 }
@@ -96,11 +96,11 @@ mod tests {
         assert!(rounds.asks(at(10)) && rounds.asks(at(11)), "nobody asked so far");
         rounds.asked();
         assert!(!rounds.asks(at(60_000)));
-        rounds.is_starting(at(20));
+        rounds.is_open(at(20));
         assert_eq!([rounds.asks(at(5_019)), rounds.asks(at(5_020))], [false, true]);
         // What changed since is not put off by that.
         rounds.changed(at(30));
-        rounds.is_starting(at(30));
+        rounds.is_open(at(30));
         assert!(rounds.asks(at(30)));
     }
 }

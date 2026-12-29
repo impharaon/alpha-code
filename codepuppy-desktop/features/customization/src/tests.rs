@@ -786,11 +786,22 @@ fn whoever_added_a_connector_themselves_signs_in_to_it_in_its_row_and_sees_to_th
     }
 
     // They signed out, which its service did not confirm.
-    for (is_unconfirmed, line) in [(true, Some(Message::ConnectorAccountUnconfirmed.into())), (false, None)] {
+    let line =
+        |rt: &Runtime<Window>| view(&rt.state.props).component::<DirectoryRow>(&key).unwrap().description.clone();
+    let left = || Some(ChoiceLabel::from(Message::ConnectorAccountUnconfirmed));
+    for (is_unconfirmed, told) in [(true, left()), (false, None)] {
         let rt = shown(RuntimeStatus::NeedsAuth, true, false, is_unconfirmed);
-        assert_eq!(view(&rt.state.props).component::<DirectoryRow>(&key).unwrap().description, line);
+        assert_eq!(line(&rt), told);
         assert!(!absent(&rt, &authorize), "they can sign in again");
     }
+    // Or they changed the account. Its row says so however the connector is by then, after what it failed at.
+    for status in [RuntimeStatus::Ready, RuntimeStatus::Enabled, RuntimeStatus::PendingReload, RuntimeStatus::Failed] {
+        assert_eq!(line(&shown(status, false, true, true)), left(), "{status:?}");
+    }
+    let mut rt = shown(RuntimeStatus::Failed, false, true, true);
+    rt.state.props.written[0].failed_at = Some(Message::CustomizationFailureProgram);
+    let both = "缺少启动它需要的程序 · 原来的账户已在本机退出登录，但服务没有确认收回授权，可到该服务的账户里撤销";
+    assert_eq!(line(&rt), Some(both.to_owned().into()));
 }
 
 /// How the start of a connector goes is said in its row alone. One that stopped is marked as well, has the button that
@@ -1122,13 +1133,19 @@ fn whoever_is_signed_in_to_a_connector_changes_the_account_there_or_leaves_it() 
         assert!(absent(&rt, &menu) && !absent(&rt, &format!("{row}:{button}")), "{needs:?}");
     }
 
-    // What a test failed at comes first, which one that is off has not.
+    // What a test failed at comes first, which one that is off has not. That its service did not confirm that it took the
+    // account back stands there all the same.
     let left = ConnectorView { is_unconfirmed: true, ..of(Some(ConnectorNeed::SignIn), false) };
     let why = Some(Message::CustomizationFailureProgram);
     let text = |words: &str| ChoiceLabel::from(words.to_owned());
     for (connector, words) in [
         (left, Message::ConnectorAccountUnconfirmed.into()),
-        (ConnectorView { failed_at: why, ..left }, text("本次测试失败：缺少启动它需要的程序")),
+        (
+            ConnectorView { failed_at: why, ..left },
+            text(
+                "本次测试失败：缺少启动它需要的程序 · 原来的账户已在本机退出登录，但服务没有确认收回授权，可到该服务的账户里撤销",
+            ),
+        ),
         (of(Some(ConnectorNeed::SignIn), false), text("库 的用途")),
     ] {
         let rt = page(connector);

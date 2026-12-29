@@ -498,6 +498,22 @@ fn a_user_signs_in_to_a_connector_they_wrote_themselves_and_leaves_it() {
     lists_it(&mut run);
     signs_in(&mut run);
 
+    // Nor does it as they change the account: the connector works with the new one, and the row says that the key from
+    // before may still count there until they see to the account again.
+    let changes = |run: &mut Run<'_>| {
+        let page = page_after(run, |rt| choose_only(rt, &menu, Message::ConnectorAccountChange));
+        assert_eq!(goes_to(&agreed(&page)), Some(200));
+        until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the sign-in", |rt| !is_open(rt));
+    };
+    changes(&mut run);
+    comes_to_say(&mut run, Message::ConnectorAccountUnconfirmed);
+    assert!(adds(&mut run, "changed").contains("it is noted"));
+    lists_it(&mut run);
+    assert_eq!(says(&run.chat).as_deref(), Some(Message::ConnectorAccountUnconfirmed.key()));
+    notes.did().keeps = false;
+    changes(&mut run);
+    comes_to_say(&mut run, Message::CustomizationWrittenReady);
+
     assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "what they wrote is theirs");
     keeps_the_keys(&run);
     run.quits();

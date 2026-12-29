@@ -84,6 +84,10 @@ async function start(command: StartCommand) {
     installCodePuppyInlineConfigSource(() => configure().config.content)
     const module = await import("../../../../../../packages/ext/engine/engine-embed")
     assertEngineReadsBootstrap(module)
+    // The engine takes the files of a plugin out of Bun's cache to read them anew, and from source some of them are its
+    // own. What it has not loaded by then gets their classes a second time, and a connector that asks for a sign-in
+    // passes for one that failed. In the app the plugin is one file.
+    await import("../../../../../../packages/core/src/mcp/client")
     const ext = paths.extPlugin
       ? import(pathToFileURL(join(paths.extPlugin, "server.js")).href).then(() => undefined)
       : Promise.resolve()

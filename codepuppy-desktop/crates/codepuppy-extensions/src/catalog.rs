@@ -220,25 +220,6 @@ impl CatalogFreshness {
     }
 }
 
-/// Summary verdict after a manual catalog refresh for the active scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CatalogSummary {
-    UpToDate,
-    NotListed(usize),
-    UpdatesFound(usize),
-}
-
-impl CatalogSummary {
-    /// Prefers reporting available updates over withdrawn listings; up-to-date when neither applies.
-    pub const fn of(updates: usize, withdrawn: usize) -> Self {
-        match (updates, withdrawn) {
-            (0, 0) => Self::UpToDate,
-            (0, gone) => Self::NotListed(gone),
-            (newer, _) => Self::UpdatesFound(newer),
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;

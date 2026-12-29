@@ -39,6 +39,7 @@ use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH};
 use codepuppy_extensions::definition::ConnectorEndpoint;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
@@ -56,8 +57,7 @@ use super::launches::ConnectorPrograms;
 use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
-    CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorTurn, ListedConnectors,
+    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn, ListedConnectors,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 

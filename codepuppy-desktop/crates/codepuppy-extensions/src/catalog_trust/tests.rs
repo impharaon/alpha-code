@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use codepuppy_contracts::entities::InstallScope;
 use codepuppy_contracts::ports::ManualClock;
@@ -14,6 +15,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Redacted};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::catalog_files::NotPublished;
 use crate::catalog_shelf::CatalogShelf;
 use crate::chat_install::{AskedInstall, ChatInstallFailure, NoInstall};
 use crate::conversion::ConvertedPlugin;
@@ -1258,6 +1260,54 @@ fn the_recorded_publication_vectors_reach_their_expected_outcomes() {
     assert!(!denied("mcp:vector-mcp"), "a withdrawn notice blocks nothing");
     let trust: CatalogTrustV1 = parse(&vector("trust.json").body, CatalogDocument::Trust).unwrap();
     assert_eq!(trust.revoked_targets[0].sha256.to_hex(), "d".repeat(64));
+}
+
+/// The recorded publication, fetched from a server that has it.
+#[test]
+fn a_publication_is_fetched_file_by_file_and_its_payload_only_where_the_signed_documents_say() {
+    const BASE: &str = "https://codepuppy.cn/catalog/v2";
+    let index: Value = serde_json::from_str(include_str!(vector_file!("vectors.json"))).unwrap();
+    let root = TrustRoot::from_spki_base64(index["signingPublicKeySpkiDerB64"].as_str().unwrap()).unwrap();
+    let genuine = ["trust.json", "snapshot.json", "advisories.json", "stable.json", "payload.catalog.json"];
+    let verifier = Recorded { key: root.public_key_hex.clone(), pairs: genuine.map(vector).to_vec() };
+    let (state, clock) = (CatalogTrustState::new(vec![root]), at("2026-07-14T00:00:00Z"));
+    // `stable` is the channel document the server has, `sealed` what stands in the file of its signature.
+    let fetch = |stable: &str, sealed: Option<&str>| {
+        let asked = Mutex::new(Vec::new());
+        let download = |url: &str, within: Duration, most: usize| {
+            let path = url.strip_prefix(BASE).and_then(|path| path.strip_prefix('/')).unwrap();
+            asked.lock().unwrap().push((path.to_owned(), within.as_secs(), most));
+            let (path, is_signature) = path.strip_suffix(".sig").map_or((path, false), |path| (path, true));
+            let (name, sealed) = match path {
+                "channels/stable.json" => (stable, sealed),
+                "releases/9.9.9/catalog.json" => ("payload.catalog.json", None),
+                other => (other.strip_prefix("channels/").unwrap(), None),
+            };
+            let (_, body, signature) = VECTORS.iter().find(|(own, ..)| *own == name).unwrap();
+            Ok(if is_signature { sealed.unwrap_or(signature) } else { body }.as_bytes().to_vec())
+        };
+        let fetched: Result<_, NotPublished> = state.publication(BASE, &clock, &verifier, &download);
+        (fetched, asked.into_inner().unwrap())
+    };
+
+    let (candidate, asked) = fetch("stable.json", None);
+    assert_eq!(state.verify(&candidate.unwrap(), &clock, &verifier).unwrap().metadata.target.catalog_version, "9.9.9");
+    let files = ["channels/trust", "channels/snapshot", "channels/advisories", "channels/stable"];
+    let documents = files.map(|name| (format!("{name}.json"), 512 * 1024));
+    let payload = (String::from("releases/9.9.9/catalog.json"), 2 * 1024 * 1024);
+    let each = documents.into_iter().chain([payload]);
+    let each = each.flat_map(|(at, most)| [(at.clone(), 8, most), (format!("{at}.sig"), 8, 8 * 1024)]);
+    assert_eq!(asked, each.collect::<Vec<_>>());
+
+    // Neither one that somebody else wrote nor one with a page in the place of its signature leads anywhere.
+    let forged = NotPublished::Untrusted(CatalogTrustError::SignatureInvalid { document: CatalogDocument::Channel });
+    for (stable, sealed, refused) in [
+        ("stable.tampered.json", None, forged),
+        ("stable.json", Some("<html>please sign in</html>"), NotPublished::WrongContent),
+    ] {
+        let (fetched, asked) = fetch(stable, sealed);
+        assert_eq!((fetched.unwrap_err(), asked.len()), (refused, 8), "{stable}");
+    }
 }
 
 /// `resources/catalog-v2/snapshot.json`: the set the desktop ships, signed by the production key.

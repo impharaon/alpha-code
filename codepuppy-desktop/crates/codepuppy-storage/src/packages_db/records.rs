@@ -247,6 +247,16 @@ impl LedgerPackage {
         self.enabled && (self.components.is_empty() || self.components.iter().any(|part| part.enabled))
     }
 
+    /// Whether the part `entry` of it is switched on.
+    pub fn has_on(&self, entry: &str) -> bool {
+        self.components.iter().any(|part| part.entry_id == entry && part.enabled)
+    }
+
+    /// Whether code of it runs inside the engine.
+    pub fn runs_code(&self) -> bool {
+        self.components.iter().any(|part| part.kind == LedgerComponentKind::HostPlugin)
+    }
+
     /// Whether it counts in the folder an engine calls `directory`.
     pub fn counts_at(&self, directory: &str) -> bool {
         let project = self.project_path.as_ref();

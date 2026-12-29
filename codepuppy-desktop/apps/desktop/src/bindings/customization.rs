@@ -10,7 +10,6 @@ use codepuppy_contracts::session::NetLayer;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS, is_agent};
 use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
-use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
@@ -25,6 +24,7 @@ use codepuppy_extensions::language_service::LanguageState;
 use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::sign_in::SignInTo;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
+use codepuppy_extensions::sources::newer::Checked;
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Standing, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
 use codepuppy_settings::{
@@ -87,14 +87,15 @@ pub fn verdict_notice(verdict: Verdict) -> Said {
     }
 }
 
-/// Toast translation for a manual catalog refresh [`CatalogSummary`].
-pub fn catalog_summary_notice(summary: CatalogSummary) -> Said {
-    let (message, count) = match summary {
-        CatalogSummary::UpToDate => return Said::new(ToastLook::Success, Message::CustomizationUpToDate),
-        CatalogSummary::NotListed(gone) => (Message::CustomizationNotListed, gone),
-        CatalogSummary::UpdatesFound(newer) => (Message::CustomizationUpdatesFound, newer),
+/// What a check for something newer came to.
+pub fn checked_notice(checked: Checked) -> Said {
+    let (look, message, count) = match checked {
+        Checked::Newer(newer) => (ToastLook::Info, Message::CustomizationUpdatesFound, newer),
+        Checked::Unreached(away) => (ToastLook::Error, Message::CustomizationUnreached, away),
+        Checked::Gone(gone) => (ToastLook::Info, Message::CustomizationNotListed, gone),
+        Checked::Current => return Said::new(ToastLook::Success, Message::CustomizationUpToDate),
     };
-    Said::new(ToastLook::Info, message).about(count.to_string())
+    Said::new(look, message).about(count.to_string())
 }
 
 /// Toast translation for a settled [`ForeignBatchOutcome`].
@@ -406,33 +407,35 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
     let package = &row.package;
     let language = language(known.locale);
     let description = package.texts.as_ref().map(|texts| texts.text(language).description.as_str());
-    let is_on = |id: &str| package.components.iter().any(|part| part.entry_id == id && part.enabled);
-    let mut about = about(&package.facts, name_of(package, language), description.unwrap_or_default(), is_on);
+    let (name, description) = (name_of(package, language), description.unwrap_or_default());
+    let mut about = about(&package.facts, name, description, |part| package.has_on(part));
     for part in &mut about.parts {
         part.connector = row.connectors.iter().find(|held| held.entry_id == part.id).map(connector);
     }
     let mut shelf = known.view.shelf.iter().flatten();
+    let newer = window.sources().newer(&package.key, &package.manifest_digest);
     InstalledPackage {
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
         status: status(row.standing.state()),
         services: services(&I18nCatalog::new(known.locale), &row.services),
         has_options: !row.options.is_empty(),
-        update: row.update.clone(),
+        update: row.update.as_deref().or(newer).map(str::to_owned),
+        is_checking: window.sources().checks(&package.key),
         is_from_catalog: package.is_from_catalog,
         origin: sources::origin(&package.facts.provenance),
         not_running: package.facts.provenance.not_running.iter().map(sources::not_running).collect(),
         is_withdrawn: row.is_withdrawn,
-        runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
+        runs_code: package.runs_code(),
         place: shelf.position(|id| *id == package.key.id),
-        is_busy: window.waits_for(&package.key.id),
+        is_busy: window.is_busy_with(&package.key),
     }
 }
 
 /// More of the part with the id `part` in `package`, for its own page.
 fn part_text(package: &LedgerPackage, part: &str) -> PartText {
-    let parts = &package.facts.components;
-    let Some(facts) = parts.iter().find(|facts| facts.id == part) else { return PartText::default() };
+    let mut parts = package.facts.components.iter();
+    let Some(facts) = parts.find(|facts| facts.id == part) else { return PartText::default() };
     let rule = |own: &facts::RuleFacts| RuleView {
         tool: own.tool.clone(),
         pattern: own.pattern.clone(),
@@ -441,10 +444,6 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
             facts::ToolRule::Asked => ToolRule::Asked,
             facts::ToolRule::Denied => ToolRule::Denied,
         },
-    };
-    let title = |name: &String| {
-        let skill = parts.iter().find(|part| part.kind == LedgerEntryKind::Skill && part.name == *name);
-        skill.and_then(|skill| skill.title.clone()).unwrap_or_else(|| name.clone())
     };
     let agent = &facts.agent;
     PartText {
@@ -455,7 +454,7 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
         effort: agent.effort.clone(),
         memory: agent.memory.clone(),
         turns: agent.turns,
-        skills: agent.skills.iter().map(title).collect(),
+        skills: agent.skills.iter().map(|name| package.facts.skill_title(name).to_owned()).collect(),
         mode: None,
     }
 }

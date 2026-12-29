@@ -728,14 +728,13 @@ export const IPC: Record<string, Binding> = {
         "installed(machine) == with_the_kit",
       ],
     },
-    seen: ["customization/request", "CatalogSource"],
+    seen: ["customization/request", "CatalogSource", "CHECK", "UPDATE_ALL", "install_request"],
     says: { gap: "目录验签", justification: "只在当前项目" },
     published:
       /^(ext-hub-.+|ext-remote-catalog|ext-install-(package|catalog)|extensions-install|ext-package-(installed|detail)|ext-seed-browse|ext-curation-blob|ext-check-package-updates)$/,
   },
   "ipc.local-import": {
     action: "LocalFile",
-    unserved: 4,
     proof: {
       in: "a_connector_is_imported",
       says: [
@@ -744,8 +743,15 @@ export const IPC: Record<string, Binding> = {
         'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
-    seen: ["import_file", "IMPORT_KEY", "IMPORT_CHOOSE_KEY", "FOREIGN_IMPORT_KEY"],
-    absent: ["sources_search", "preflight_package_source"],
+    seen: [
+      "import_file",
+      "IMPORT_KEY",
+      "IMPORT_CHOOSE_KEY",
+      "FOREIGN_IMPORT_KEY",
+      "SOURCE_ADD_KEY",
+      "CustomizationAddFolder",
+      "SEARCH_KEY",
+    ],
     says: { gap: "按路径导入" },
     published:
       /^(ext-import-agent-.+|ext-install-from-source|extensions-(import-selected|discover-external)-candidates|ext-prepare-plugin-source|ext-preflight-package-source|ext-sources-search.*)$/,

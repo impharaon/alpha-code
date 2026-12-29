@@ -367,6 +367,23 @@ fn shared_corpus_staging_that_differs_from_the_definition_is_refused() {
 }
 
 #[test]
+fn what_is_there_already_is_only_taken_when_all_of_it_is_as_it_is_listed() {
+    let ConvertedPlugin { definition, files } = sample("claude:feature-dev");
+    let definition = PackageDefinition::read(&definition).unwrap();
+    let there = |changed: Option<&[u8]>| {
+        let mut there = files.clone();
+        if let Some(changed) = changed {
+            let first = there.values_mut().next().unwrap();
+            *first = changed.to_vec();
+        }
+        files_there(&definition, |path| there.get(path).filter(|content| !content.is_empty()).cloned())
+    };
+    assert_eq!(there(None).as_ref(), Some(&files));
+    assert_eq!(there(Some(b"")), None, "one is missing");
+    assert_eq!(there(Some(b"another")), None, "one was changed");
+}
+
+#[test]
 fn converted_plugin_extracts_validated_package_id_and_display_name() {
     let plugin = sample("claude:hookify");
     let id = plugin.package_id().unwrap();

@@ -75,6 +75,7 @@ pub mod builtin;
 pub mod call_log;
 pub mod called;
 pub mod catalog;
+pub mod catalog_files;
 pub mod catalog_shelf;
 pub mod catalog_trust;
 pub mod change;

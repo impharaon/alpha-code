@@ -74,6 +74,7 @@ const CLOSE_DIALOG: &str = "customization.dialog.close";
 /// The lists a press on a card, or in its menu, is a choice of: which package it is about is the index.
 const INSTALLED_OPEN: &str = "customization/installed-open";
 const INSTALLED_SWITCH: &str = "customization/installed-switch";
+const INSTALLED_CHECK: &str = "customization/installed-check";
 const INSTALLED_UPDATE: &str = "customization/installed-update";
 const INSTALLED_REMOVE: &str = "customization/installed-remove";
 const INSTALLED_AUTHORIZE: &str = "customization/installed-authorize";
@@ -345,8 +346,10 @@ pub struct InstalledPackage {
     pub services: Option<String>,
     /// Whether it lets the user set something.
     pub has_options: bool,
-    /// The newer version the catalog has.
+    /// The newer version there is where it came from.
     pub update: Option<String>,
+    /// The user wants to know whether there is one, of it alone.
+    pub is_checking: bool,
     /// It was installed from the catalog.
     pub is_from_catalog: bool,
     pub origin: Origin,
@@ -659,9 +662,14 @@ pub enum FeatureAction {
     Open(PageDialog),
     OpenOptions(ItemRef),
     CloseDialog,
-    /// Installs the package, or the newer version of an installed one.
+    /// Installs the package.
     Install(ItemRef),
-    UpdateAll,
+    /// Looks for something newer than the installed package.
+    Check(ItemRef),
+    /// Installs what was found that is newer.
+    Update(ItemRef),
+    /// The same for all of these, one after the other.
+    UpdateAll(Vec<ItemRef>),
     ToggleEnabled {
         item: ItemRef,
         enabled: bool,
@@ -695,6 +703,7 @@ pub enum FeatureAction {
         part: Option<String>,
     },
     ResetQuarantine(ItemRef),
+    /// Looks for something newer than what is installed, and reads the catalog again.
     RefreshCatalog,
     /// Reads the installed packages again that could not be read.
     ReadAgain,
@@ -762,6 +771,7 @@ impl FeatureAction {
         match self {
             Self::GrantProjectTrust(_) => &[DrawnFor::Project],
             Self::Install(_)
+            | Self::Update(_)
             | Self::AllowConsent(_)
             | Self::ConfirmInstall(_)
             | Self::AddFromAddress
@@ -771,7 +781,7 @@ impl FeatureAction {
             // The assistant that looks into it works for whoever is signed in.
             | Self::HelpStart(_) => &[DrawnFor::Account],
             // The rules of the tools are those of an account, for every folder or for one.
-            Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
+            Self::UpdateAll(_) | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
             Self::Task(action) => action.depends_on(),
             Self::SelectChannel(_)
@@ -795,6 +805,7 @@ impl FeatureAction {
             | Self::ChangeConnectorAccount(_)
             | Self::SignOutConnector(_)
             | Self::ResetQuarantine(_)
+            | Self::Check(_)
             | Self::RefreshCatalog
             | Self::ReadAgain
             | Self::SignIn
@@ -869,9 +880,8 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
             let package = installed().filter(|package| package.status != RuntimeStatus::Quarantined)?;
             FeatureAction::ToggleEnabled { item: package.item.clone(), enabled: !package.status.switched_on() }
         }
-        INSTALLED_UPDATE => {
-            FeatureAction::Install(installed().filter(|package| package.update.is_some())?.item.clone())
-        }
+        INSTALLED_CHECK => FeatureAction::Check(item()?),
+        INSTALLED_UPDATE => FeatureAction::Update(installed().filter(|package| package.update.is_some())?.item.clone()),
         INSTALLED_REMOVE => FeatureAction::Uninstall(item()?),
         INSTALLED_AUTHORIZE => {
             let package = installed().filter(is(RuntimeStatus::NeedsAuth))?;
@@ -928,7 +938,7 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
     let requested = || props.requested.as_ref().map(|prompt| prompt.request.clone());
     Some(match id {
         SEARCH_CLEAR => FeatureAction::ClearSearch,
-        UPDATE_ALL => FeatureAction::UpdateAll,
+        UPDATE_ALL => FeatureAction::UpdateAll(list::outdated(props)),
         READ_AGAIN => FeatureAction::ReadAgain,
         BACK => FeatureAction::Show(Shown::List),
         BACK_TO_PACKAGE => FeatureAction::Show(Shown::Package(props.package()?.1.item.clone())),

@@ -95,6 +95,8 @@ pub struct Provenance {
     pub kind: SourceKind,
     /// The place itself, for whoever wants to know which.
     pub place: String,
+    /// All that the definition says of where it came from. Nothing for one that stays where it is and is read there.
+    pub(crate) source: Value,
     pub not_running: Vec<NotRunning>,
     /// What it runs, as far as that tells it from others. A connector the user typed is told from everything.
     runs: Option<String>,
@@ -160,8 +162,10 @@ impl Provenance {
         let source = value.get("source").unwrap_or(&Value::Null);
         let of = |field: &str| source.get(field).and_then(Value::as_str).unwrap_or_default();
         let kind = SourceKind::of(source);
-        // The branch or tag somebody asked for stands behind the address, the commit it was then beside it.
-        let reference = of("locator").split_once('#').map_or("", |(_, reference)| reference);
+        // The branch or tag somebody asked for stands behind the address, the commit it was then beside it. What a list
+        // names may be of another repository than the list.
+        let named = of("locator").split_once('#').filter(|(page, _)| *page == of("repository"));
+        let reference = named.map_or("", |(_, reference)| reference);
         let commit: String = of("commit").chars().take(12).collect();
         let place = match kind {
             SourceKind::Catalog | SourceKind::Own => Vec::new(),
@@ -176,6 +180,7 @@ impl Provenance {
         Self {
             kind,
             place: place.join(" · "),
+            source: if value.get("materialization") == Some(&"copy".into()) { source.clone() } else { Value::Null },
             not_running: list(value, "diagnostics").iter().filter_map(NotRunning::of).collect(),
             runs: runs(value).filter(|_| kind != SourceKind::Own),
             starts: entries(value, "mcp")

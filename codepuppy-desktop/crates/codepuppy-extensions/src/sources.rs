@@ -5,6 +5,7 @@
 //!
 //! * [`address`]: what a typed address names.
 //! * [`search`]: what the sources have for some words, and the extension a hit is of.
+//! * [`newer`]: what they have that is newer than what is installed from them.
 //! * [`desk`]: adding from a source, as the page has it from the press on.
 //! * [`ahead`]: what a chat wants installed, read before the user is asked about it.
 //!
@@ -17,6 +18,7 @@ mod archive;
 pub mod desk;
 mod images;
 mod market;
+pub mod newer;
 pub mod search;
 pub mod searched;
 
@@ -133,10 +135,10 @@ pub trait SourcePorts {
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String>;
     /// Where the folder `path` really is, and what is in it; or why it cannot be read.
     fn read_folder(&self, path: &str) -> Result<(String, Tree), String>;
-    /// The folder the `command` of a marketplace prints within `time`, with what is in it as one `tar`, all of that below
-    /// one name; or what kept it from that. The folder is read by whom the command runs as, so nothing comes this way that
-    /// is kept from the command.
-    fn locate(&self, command: &str, time: Duration) -> Result<(String, Vec<u8>), String>;
+    /// What is in the folder the `command` of a marketplace prints within `time`, as one `tar`, all of it below one name;
+    /// or what kept it from that. The folder is read by whom the command runs as, so nothing comes this way that is kept
+    /// from the command.
+    fn locate(&self, command: &str, time: Duration) -> Result<Vec<u8>, String>;
     /// Whether this computer has the program `name`. It is not run to find out.
     fn has_program(&self, name: &str) -> bool;
     fn sha512(&self, content: &[u8]) -> Vec<u8>;
@@ -393,10 +395,14 @@ impl Found {
 
     /// What is at the address somebody `typed`.
     pub fn at_address(typed: &str, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
-        let captured = match Address::read(typed).ok_or(SourceRefusal::Address)? {
-            Address::GitHub(place) => Captured::from_github(&place, ports)?,
+        Self::at(&Address::read(typed).ok_or(SourceRefusal::Address)?, ports)
+    }
+
+    fn at(address: &Address, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
+        let captured = match address {
+            Address::GitHub(place) => Captured::from_github(place, ports)?,
             Address::Clone(url) => {
-                let (tree, commit) = ports.clone_repository(&url).map_err(SourceRefusal::Said)?;
+                let (tree, commit) = ports.clone_repository(url).map_err(SourceRefusal::Said)?;
                 let source =
                     json!({ "kind": "git", "locator": url, "repository": url, "commit": commit, "pluginPath": "" });
                 Captured { tree, source }
@@ -465,16 +471,16 @@ impl Market {
         reader.read(&url, |content| Self::listing(content, ecosystem, source.clone()))
     }
 
-    /// The same one with everything that is in its repository, where that still has `chosen` as it was shown.
-    fn whole(&self, chosen: &(Entry, Place), ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
+    /// The same one with everything that is in its repository now.
+    fn unpacked(&self, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
         let page = self.captured.source["repository"].as_str().and_then(GitHubPlace::read);
         let place = page.map(|page| GitHubPlace { reference: String::from("refs/heads/main"), ..page });
         let mut captured = Captured::from_github(&place.ok_or(SourceRefusal::Changed)?, ports)?;
         // It is the marketplace whichever branch that is on.
         captured.source["locator"] = self.captured.source["locator"].clone();
         match Found::of(captured, ports)? {
-            Found::Market(market) if market.entries.contains(chosen) => Ok(*market),
-            _ => Err(SourceRefusal::Changed),
+            Found::Market(market) => Ok(*market),
+            Found::Plugin(_) => Err(SourceRefusal::Changed),
         }
     }
 
@@ -500,7 +506,11 @@ impl Market {
             Some(chosen @ (entry, place)) => {
                 let is_its_own = matches!(place, Place::Folder(_) | Place::Command { .. });
                 let whole =
-                    if is_its_own && self.captured.tree.is_empty() { Some(self.whole(chosen, ports)?) } else { None };
+                    if is_its_own && self.captured.tree.is_empty() { Some(self.unpacked(ports)?) } else { None };
+                // Its repository still has it as it was shown.
+                if whole.as_ref().is_some_and(|whole| !whole.entries.contains(chosen)) {
+                    return Err(SourceRefusal::Changed);
+                }
                 let fetched = whole.as_ref().unwrap_or(self).fetched(entry, place, ports)?;
                 fetched.converted(self.id_of(entry, place), entry.fields.as_ref(), ports)?
             }
@@ -509,17 +519,16 @@ impl Market {
         Ok(Found::plugin(made, ports))
     }
 
-    /// The `source` of what `entry` has at `place`, as far as it is known before that is fetched.
+    /// The `source` of what `entry` has at `place`, as far as it is known before that is fetched. Its `locator` is where
+    /// the list is, by which the entry is found again; its `repository` is what it is of.
     fn source_of(&self, entry: &Entry, place: &Place) -> Value {
         let own = &self.captured.source;
         let mut source = match place {
             Place::Folder(_) | Place::Command { .. } => own.clone(),
             Place::Git(place) => on_github(place),
-            Place::Npm { package, .. } => {
-                let page = format!("{NPM}/{package}");
-                json!({ "locator": page, "repository": page })
-            }
+            Place::Npm { package, .. } => json!({ "repository": format!("{NPM}/{package}") }),
         };
+        source["locator"] = own["locator"].clone();
         if let Place::Folder(folder) = place {
             source["pluginPath"] = folder.as_str().into();
         }
@@ -557,9 +566,8 @@ impl Market {
                 found.tree
             }
             Place::Command { command, seconds } => {
-                let found = ports.locate(command, Duration::from_secs(*seconds)).map_err(SourceRefusal::Said)?;
-                source["locator"] = found.0.into();
-                archive::read_tar(&found.1).ok_or(SourceRefusal::Unreadable)?.tree
+                let packed = ports.locate(command, Duration::from_secs(*seconds)).map_err(SourceRefusal::Said)?;
+                archive::read_tar(&packed).ok_or(SourceRefusal::Unreadable)?.tree
             }
         };
         if tree.is_empty() { Err(SourceRefusal::Changed) } else { Ok(Captured { tree, source }) }

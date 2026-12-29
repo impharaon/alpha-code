@@ -180,6 +180,16 @@ pub fn verify_files(
     Err(ConversionRefusal::UnlistedFile(extra.cloned().unwrap_or_default()))
 }
 
+/// The files `definition` lists, when `read` has every one of them as it lists it.
+pub fn files_there(
+    definition: &PackageDefinition,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    let listed = definition.tree.iter().filter(|entry| matches!(entry.node, ArchiveNode::File { .. }));
+    let files = listed.map(|entry| Some((entry.path.clone(), read(&entry.path)?))).collect::<Option<_>>()?;
+    verify_files(definition, &files).is_ok().then_some(files)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;

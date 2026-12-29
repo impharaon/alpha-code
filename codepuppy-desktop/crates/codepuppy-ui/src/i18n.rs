@@ -1917,6 +1917,7 @@ messages! {
     CustomizationSearchPackages = "customization.search.packages" { zh: "搜索扩展包", en: "Search packages" }
     CustomizationCheck = "customization.check" { zh: "检查更新", en: "Check for updates" }
     CustomizationChecking = "customization.checking" { zh: "检查中…", en: "Checking…" }
+    CustomizationCheckingOne = "customization.checking.one" { zh: "正在检查更新", en: "Checking for updates" }
     CustomizationUpdateAll = "customization.update-all" { zh: "全部更新", en: "Update all" }
     CustomizationAdd = "customization.add" { zh: "添加", en: "Add" }
     CustomizationInstalled = "customization.installed" { zh: "已安装", en: "Installed" }
@@ -1978,6 +1979,10 @@ messages! {
     CustomizationRemoved = "customization.removed" { zh: "已移除『{}』", en: "Removed “{}”" }
     CustomizationUpdatesFound = "customization.updates.found" { zh: "发现 {} 个可更新", en: "Updates available: {}" }
     CustomizationUpToDate = "customization.updates.none" { zh: "已是最新", en: "Everything is up to date" }
+    CustomizationUnreached = "customization.updates.unreached" {
+        zh: "有 {} 个扩展包的来源这次没连上，未能检查",
+        en: "The source could not be reached, so not checked: {}"
+    }
     CustomizationNotListed = "customization.updates.not-listed" {
         zh: "有 {} 个扩展包目录里已下架，没有新版本可装",
         en: "No longer in the catalog, so nothing newer to install: {}"

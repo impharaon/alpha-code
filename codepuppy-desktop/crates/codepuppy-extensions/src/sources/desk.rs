@@ -1,15 +1,18 @@
 //! Adding from a source, as the page has it: the address that is typed, the list a marketplace has, what was looked for
-//! and found, what is on its way and what kept it from coming.
+//! and found, what is newer than what is installed, what is on its way and what kept it from coming.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::entities::{PackageId, ProjectId};
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
-use super::search::{Answered, Hit, Outside, Query, Refer, Search};
+use super::newer::{self, Checked, Here, Updates};
+use super::search::{self, Hit, Outside, Query, Refer, Search};
 use super::{Found, Market, Offer, Plugin, SourcePorts, SourceRefusal};
+use crate::conversion::local::ConvertedLocal;
 use crate::facts::PackageFacts;
+use crate::key::PackageKey;
 
 /// What the page shows of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +82,8 @@ pub enum Wanted {
     /// The one at this place of the list of a marketplace.
     Listed(Arc<Market>, usize),
     Hit(Arc<Hit>),
+    /// This one, which was fetched before.
+    Made(Arc<ConvertedLocal>),
 }
 
 impl Wanted {
@@ -90,6 +95,41 @@ impl Wanted {
             Self::Kept { folder, id, name } => Found::kept_in(folder, id, name, ports),
             Self::Listed(market, at) => market.take(*at, ports),
             Self::Hit(hit) => hit.take(ports),
+            Self::Made(made) => Ok(Found::plugin(made.as_ref().clone(), ports)),
+        }
+    }
+}
+
+/// What a window wants to know of the sources. Each is asked beside the others.
+#[derive(Clone, Debug)]
+pub enum Inquiry {
+    /// What they have for some words.
+    Search(Query),
+    /// What one has now of what is installed from it.
+    Check(newer::Ask),
+}
+
+/// What came of it.
+#[derive(Debug)]
+pub enum Reply {
+    Search(search::Answered),
+    Check(newer::Answered),
+}
+
+impl Inquiry {
+    /// Asks, which may take minutes.
+    pub fn answer(self, ports: &dyn SourcePorts) -> Reply {
+        match self {
+            Self::Search(query) => Reply::Search(query.answer(ports)),
+            Self::Check(ask) => Reply::Check(ask.answer(ports)),
+        }
+    }
+
+    /// Nobody could ask, or came to say what was answered.
+    pub fn lost(self) -> Reply {
+        match self {
+            Self::Search(query) => Reply::Search(query.lost()),
+            Self::Check(ask) => Reply::Check(ask.lost()),
         }
     }
 }
@@ -108,6 +148,8 @@ enum Place {
     Row(usize),
     /// At this one of those that were found.
     Hit(String),
+    /// At this package, which is brought up to date.
+    Update(PackageKey),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,6 +173,7 @@ pub struct SourceDesk {
     search: Search,
     /// Why nothing came of one of those that were found, by its id.
     refused: BTreeMap<String, SourceRefusal>,
+    updates: Updates,
     /// What is on its way, and where its answer shows.
     waits: BTreeMap<Asked, Place>,
     asked: u64,
@@ -160,7 +203,7 @@ impl SourceDesk {
         self.waits.values().any(|place| match place {
             Place::Page => true,
             Place::Hit(id) => self.search.hit(id).is_none(),
-            Place::Address | Place::Row(_) => false,
+            Place::Address | Place::Row(_) | Place::Update(_) => false,
         })
     }
 
@@ -204,12 +247,12 @@ impl SourceDesk {
 
     /// The user typed what they look for: what there is to ask, unless the words are the same.
     #[must_use = "nothing is looked for before somebody asks"]
-    pub fn search_for(&mut self, typed: &str) -> Option<Query> {
+    pub fn search_for(&mut self, typed: &str) -> Option<Inquiry> {
         let query = self.search.turn_to(typed);
         if query.is_some() || self.search.words().is_empty() {
             self.refused.clear();
         }
-        query
+        query.map(Inquiry::Search)
     }
 
     /// The user looks for nothing any more.
@@ -217,21 +260,91 @@ impl SourceDesk {
         (self.search, self.refused) = (Search::default(), BTreeMap::new());
     }
 
-    /// What came of a query by `at`. Returns what there is to ask next.
-    #[must_use = "the rest is not looked for before somebody asks"]
-    pub fn looked(&mut self, answered: Answered, at: UtcTimestamp, refer: &Refer<'_>) -> Vec<Query> {
-        self.search.take_in(answered, at, refer)
-    }
-
-    /// Nobody could ask for `query`, or came to say what was answered.
-    pub fn lost(&mut self, query: Query, at: UtcTimestamp, refer: &Refer<'_>) {
-        self.search.take_in(query.lost(), at, refer);
+    /// What came of an inquiry by `at`. Returns what there is to ask next.
+    #[must_use = "the rest is not asked before somebody does"]
+    pub fn heard(&mut self, reply: Reply, at: UtcTimestamp, refer: &Refer<'_>) -> Vec<Inquiry> {
+        match reply {
+            Reply::Search(answered) => {
+                self.search.take_in(answered, at, refer).into_iter().map(Inquiry::Search).collect()
+            }
+            Reply::Check(answered) => self.updates.answered(answered).into_iter().map(Inquiry::Check).collect(),
+        }
     }
 
     /// The user wants what did not come to be asked for once more.
     #[must_use = "nothing is looked for before somebody asks"]
-    pub fn search_again(&mut self) -> Vec<Query> {
-        self.search.again()
+    pub fn search_again(&mut self) -> Vec<Inquiry> {
+        self.search.again().into_iter().map(Inquiry::Search).collect()
+    }
+
+    /// The user wants to know what is newer than what is `here` and counts in `project`, or than `only` that one. Returns
+    /// whether the catalogue is asked, and what else there is to ask; `None` while a check is on its way.
+    #[must_use = "nothing is checked before somebody asks"]
+    pub fn check<'a>(
+        &mut self,
+        here: impl Iterator<Item = Here<'a>>,
+        project: Option<&ProjectId>,
+        only: Option<&PackageKey>,
+    ) -> Option<(bool, Vec<Inquiry>)> {
+        let (number, here) = (self.number(), here.filter(|one| one.key.counts_with(project)));
+        let (asks_catalog, asks) = self.updates.begin(number, here, only)?;
+        Some((asks_catalog, asks.into_iter().map(Inquiry::Check).collect()))
+    }
+
+    /// The catalogue answered whoever checks, and this is how what is `here` stands since.
+    pub fn catalog_answered<'a>(&mut self, here: impl Iterator<Item = Here<'a>>) {
+        self.updates.catalog_answered(here);
+    }
+
+    /// Whoever asked the catalogue is done. If it gave no answer that holds, what is from there was not reached.
+    pub fn catalog_asked(&mut self) {
+        self.updates.catalog_asked();
+    }
+
+    /// Whether a check asks somebody beside the catalogue. What it came to is said for all together then.
+    pub fn checks_others(&self) -> bool {
+        self.updates.asks_others()
+    }
+
+    /// What a check came to once everybody has answered. It is said once.
+    pub fn checked(&mut self) -> Option<Checked> {
+        self.updates.over()
+    }
+
+    pub const fn is_checking(&self) -> bool {
+        self.updates.is_checking()
+    }
+
+    /// Whether the package `key` alone is looked for.
+    pub fn checks(&self, key: &PackageKey) -> bool {
+        self.updates.checks(key)
+    }
+
+    /// What there is that is newer than the definition `manifest` of the package `key`, from where that came from.
+    pub fn newer(&self, key: &PackageKey, manifest: &Sha256Digest) -> Option<&str> {
+        self.updates.version(key, manifest)
+    }
+
+    /// Whether the package `key` is being brought up to date, or waits for its turn.
+    pub fn updates(&self, key: &PackageKey) -> bool {
+        self.updates.is_due(key) || self.waits.values().any(|place| matches!(place, Place::Update(own) if own == key))
+    }
+
+    /// Asks for what is newer than the package `key`, once.
+    pub fn update(&mut self, key: &PackageKey) -> Option<(Asked, Wanted)> {
+        let (wanted, place) = (self.updates.wanted(key)?, Place::Update(key.clone()));
+        if self.waits_at(&place) { None } else { Some((self.ask(place), wanted)) }
+    }
+
+    /// The user wants all of `keys` up to date.
+    pub fn update_all(&mut self, keys: impl IntoIterator<Item = PackageKey>) {
+        self.updates.want(keys);
+    }
+
+    /// The next of them. One comes after the other, for each may have something to ask of the user: none while the window
+    /// `is_busy` with anything.
+    pub fn next_update(&mut self, is_busy: bool) -> Option<PackageKey> {
+        if is_busy { None } else { self.updates.next() }
     }
 
     /// The user wants to know why the source at `place` of [`Outside::ALL`] did not answer, or no longer.
@@ -257,7 +370,7 @@ impl SourceDesk {
     /// It is on the page again after it was not. What was on its way came to nothing in the meantime.
     pub fn come_back(self) -> Self {
         let search = if self.search.is_asking() { Search::default() } else { self.search };
-        Self { search, waits: BTreeMap::new(), ..self }
+        Self { search, updates: self.updates.come_back(), waits: BTreeMap::new(), ..self }
     }
 
     /// The address as it is typed so far.
@@ -297,9 +410,13 @@ impl SourceDesk {
         }
     }
 
-    fn ask(&mut self, place: Place) -> Asked {
+    const fn number(&mut self) -> Asked {
         self.asked += 1;
-        let asked = Asked(self.asked);
+        Asked(self.asked)
+    }
+
+    fn ask(&mut self, place: Place) -> Asked {
+        let asked = self.number();
         self.waits.insert(asked, place);
         asked
     }
@@ -342,9 +459,12 @@ impl SourceDesk {
     pub fn found(&mut self, asked: Asked, found: Result<Found, SourceRefusal>) -> Came {
         let Some(place) = self.waits.remove(&asked) else { return Came::Late };
         match (found, place, &mut self.dialog) {
-            (Ok(Found::Plugin(plugin)), place, _) => {
-                if place == Place::Address {
-                    self.dialog = Dialog::None;
+            (Ok(Found::Plugin(mut plugin)), place, _) => {
+                match place {
+                    Place::Address => self.dialog = Dialog::None,
+                    // It takes the place of the one that is there, whatever that is known as.
+                    Place::Update(key) => plugin.made.plugin.definition["id"] = key.id.as_str().into(),
+                    Place::Page | Place::Row(_) | Place::Hit(_) => {}
                 }
                 Came::Plugin(plugin)
             }
@@ -489,12 +609,12 @@ mod tests {
         web.put(&format!("{RELAY}/{path}"), list.as_bytes());
         let at = UtcTimestamp::from_epoch_millis(0);
         let mut desk = SourceDesk::default();
-        let mut queries: Vec<Query> = desk.search_for("kit").into_iter().collect();
+        let mut queries: Vec<Inquiry> = desk.search_for("kit").into_iter().collect();
         assert!(desk.search_for("kit ").is_none(), "the same words");
         while !queries.is_empty() {
-            let answered: Vec<Answered> = queries.into_iter().map(|query| query.answer(&web)).collect();
-            let mut looked = |answered| desk.looked(answered, at, &|_| String::new());
-            queries = answered.into_iter().flat_map(&mut looked).collect();
+            let replies: Vec<Reply> = queries.into_iter().map(|query| query.answer(&web)).collect();
+            let mut heard = |reply| desk.heard(reply, at, &|_| String::new());
+            queries = replies.into_iter().flat_map(&mut heard).collect();
         }
         let looks = |desk: &SourceDesk| -> Vec<(String, bool, bool)> {
             let looks = desk.looks(&[], &[]).hits.into_iter();

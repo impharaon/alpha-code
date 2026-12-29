@@ -78,6 +78,7 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         services: None,
         has_options: false,
         update: None,
+        is_checking: false,
         is_from_catalog: true,
         origin: Origin { kind: Message::NavCustomization, place: String::new() },
         not_running: Vec::new(),
@@ -517,7 +518,7 @@ fn an_installed_package_is_managed_from_its_card() {
     let off = FeatureAction::ToggleEnabled { item: item("mcp:git"), enabled: false };
     assert_eq!(press(&mut rt, &menu_item_key(&menu, 0)), Some(off));
     for (at, action) in [
-        (1, FeatureAction::RefreshCatalog),
+        (1, FeatureAction::Check(item("mcp:git"))),
         (2, FeatureAction::Show(Shown::Package(item("mcp:git")))),
         (3, FeatureAction::TestConnection { item: item("mcp:git"), part: None }),
         (5, FeatureAction::Uninstall(item("mcp:git"))),
@@ -585,12 +586,27 @@ fn a_newer_version_is_named_and_brought_and_a_withdrawn_package_is_told() {
     let props = ViewProps { installed: vec![git, gone], ..ViewProps::default() };
     let mut rt = runtime(props.clone());
     assert_eq!(says(&rt, &format!("{key}:update")), (A11yRole::Button, String::from("更新到 1.1.0")));
-    assert_eq!(press(&mut rt, &format!("{key}:update")), Some(FeatureAction::Install(item("mcp:git"))));
-    assert_eq!(press(&mut rt, "customization/update-all"), Some(FeatureAction::UpdateAll));
+    assert_eq!(press(&mut rt, &format!("{key}:update")), Some(FeatureAction::Update(item("mcp:git"))));
+    let all = |items: &[&str]| Some(FeatureAction::UpdateAll(items.iter().map(|id| item(id)).collect()));
+    assert_eq!(press(&mut rt, "customization/update-all"), all(&["mcp:git"]));
     let old = item("mcp:old");
     assert_eq!(says(&rt, &format!("{}:gone", installed_key(&old))).1, "已下架");
     let shown = runtime(ViewProps { shown: Shown::Package(old), ..props.clone() });
     assert_eq!(says(&shown, "customization/detail-gone").1, "目录里已没有这个包的说明");
+
+    // All of them is what the channel lists: a package by any of its parts, and once for all of these.
+    let mut both = props.clone();
+    both.installed.push(InstalledPackage { update: Some(String::from("2.0.0")), ..kit() });
+    for (channel, items) in [
+        (CustomizationChannel::Connectors, ["mcp:git", "package:kit"].as_slice()),
+        (CustomizationChannel::Skills, &["package:kit"]),
+        (CustomizationChannel::Packages, &["mcp:git", "package:kit"]),
+    ] {
+        let mut rt = runtime(ViewProps { channel, ..both.clone() });
+        assert_eq!(press(&mut rt, "customization/update-all"), all(items), "{channel:?}");
+    }
+    let rt = runtime(ViewProps { channel: CustomizationChannel::Skills, ..props.clone() });
+    assert!(absent(&rt, "customization/update-all"), "it lists none of them");
 
     let current = ViewProps { installed: vec![connector("mcp:git", "Git", RuntimeStatus::Enabled)], ..props };
     let rt = runtime(current.clone());
@@ -899,6 +915,30 @@ fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     let nothing = || ViewProps { installed: Vec::new(), offers: Vec::new(), ..full() };
     assert!(!absent(&runtime(nothing()), "customization/empty"));
     assert!(absent(&runtime(with_own(nothing())), "customization/empty"), "what the user wrote is there");
+}
+
+#[test]
+fn one_package_is_checked_alone_from_its_menu_and_says_so_where_it_stands() {
+    let key = installed_key(&item("mcp:mine"));
+    let menu = format!("{key}:menu");
+    let of = |change: fn(&mut InstalledPackage), is_checking: bool| {
+        let mut props = ViewProps { is_checking, ..full() };
+        change(&mut props.installed[1]);
+        runtime(props)
+    };
+    let mut rt = of(|_| {}, false);
+    let at = opened_menu(&mut rt, &menu).iter().position(|label| label == "检查更新").unwrap();
+    let check = menu_item_key(&menu, at);
+    assert_eq!(press(&mut rt, &check), Some(FeatureAction::Check(item("mcp:mine"))));
+    let mut rt = of(|package| package.is_checking = true, true);
+    assert_eq!(says(&rt, &format!("{key}:status")).1, "正在检查更新");
+    opened_menu(&mut rt, &menu);
+    assert!(a11y(&rt, &check).is_disabled(), "it is being checked");
+    // Which menu is open is remembered beyond the page that is drawn here.
+    tap(&mut rt, &menu);
+    let mut rt = of(|package| package.is_busy = true, false);
+    opened_menu(&mut rt, &menu);
+    assert!(a11y(&rt, &check).is_disabled(), "it is being changed");
 }
 
 /// What cannot be read is not taken for nothing: it says so and is read again.

@@ -168,10 +168,9 @@ impl SourcePorts for Web {
         tree.map(|tree| (path, tree)).ok_or_else(|| String::from("No such file or directory"))
     }
 
-    fn locate(&self, command: &str, time: Duration) -> Result<(String, Vec<u8>), String> {
+    fn locate(&self, command: &str, time: Duration) -> Result<Vec<u8>, String> {
         self.asked.borrow_mut().push((format!("run {command}"), time.as_secs()));
-        let packed = file("plugin/skills/one/SKILL.md", b"---\nname: one\n---\n");
-        Ok((String::from("/opt/plugin"), packed))
+        Ok(file("plugin/skills/one/SKILL.md", b"---\nname: one\n---\n"))
     }
 
     fn has_program(&self, name: &str) -> bool {
@@ -233,11 +232,11 @@ fn member(kind: u8, path: &str, mode: &str, link: &str, content: &[u8]) -> Vec<u
     header
 }
 
-fn file(path: &str, content: &[u8]) -> Vec<u8> {
+pub(super) fn file(path: &str, content: &[u8]) -> Vec<u8> {
     member(b'0', path, "0000644", "", content)
 }
 
-fn pax(kind: u8, name: &str, value: &str) -> Vec<u8> {
+pub(super) fn pax(kind: u8, name: &str, value: &str) -> Vec<u8> {
     let rest = name.len() + value.len() + 3;
     let length = (1..).find(|digits| (rest + digits).to_string().len() == *digits).unwrap() + rest;
     member(kind, "pax_global_header", "0000666", "", format!("{length} {name}={value}\n").as_bytes())
@@ -258,7 +257,7 @@ fn gzip(content: &[u8]) -> Vec<u8> {
     packed
 }
 
-fn tar(members: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn tar(members: &[Vec<u8>]) -> Vec<u8> {
     gzip(&[members.concat(), vec![0; 1024]].concat())
 }
 
@@ -500,6 +499,8 @@ fn an_entry_that_is_elsewhere_is_fetched_from_there_in_the_state_the_list_names(
     let source = &made.plugin.definition["source"];
     assert_eq!((&source["kind"], &source["commit"]), (&"marketplace".into(), &sha.as_str().into()));
     assert_eq!((&source["pluginPath"], &source["entryName"]), (&"plugins/far".into(), &"far".into()));
+    // Where it is listed, and what it is of.
+    assert_eq!((&source["locator"], &source["repository"]), (&"/me".into(), &"https://github.com/me/kit".into()));
     // Another commit than the list names is not what was shown.
     web.put(&archive, &packed(&"0b".repeat(20)));
     assert_eq!(market.take(0, &web).unwrap_err(), SourceRefusal::Changed);
@@ -524,7 +525,7 @@ fn an_entry_that_is_elsewhere_is_fetched_from_there_in_the_state_the_list_names(
     assert_eq!(
         made.plugin.definition["source"],
         json!({
-            "kind": "marketplace", "locator": page, "repository": page, "commit": "1.2.3", "version": "1.2.3",
+            "kind": "marketplace", "locator": "/me", "repository": page, "commit": "1.2.3", "version": "1.2.3",
             "integrity": integrity, "ecosystem": "claude", "entryName": "hub",
         })
     );
@@ -543,7 +544,7 @@ fn an_entry_that_is_elsewhere_is_fetched_from_there_in_the_state_the_list_names(
     accepted(&made);
     assert!(is_offered(&made, 2));
     assert_eq!(*web.asked.borrow(), [(String::from("run xcrun where"), 5)]);
-    assert_eq!(made.plugin.definition["source"]["locator"], "/opt/plugin");
+    assert_eq!(made.plugin.definition["source"]["locator"], "/me");
 }
 
 // ── Addresses and folders ────────────────────────────────────────────────────────────────────

@@ -31,6 +31,15 @@ impl Address {
         let typed = typed.trim();
         GitHubPlace::read(typed).map(Self::GitHub).or_else(|| is_cloned(typed).then(|| Self::Clone(typed.to_owned())))
     }
+
+    /// The `folder` of what the `locator` of a source names: a page, with `#` and what git calls the state that was asked
+    /// for where one was.
+    pub(super) fn recorded(locator: &str, folder: &str) -> Option<Self> {
+        let (page, named) = locator.split_once('#').map_or((locator, None), |(page, named)| (page, Some(named)));
+        let Self::GitHub(place) = Self::read(page)? else { return Self::read(locator) };
+        let reference = named.map_or(Some(place.reference), decoded).filter(|named| is_reference(named))?;
+        Some(Self::GitHub(GitHubPlace { repository: place.repository, reference, folder: folder.to_owned() }))
+    }
 }
 
 impl GitHubPlace {

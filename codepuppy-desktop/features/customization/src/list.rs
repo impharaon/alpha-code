@@ -203,18 +203,27 @@ fn groups(props: &ViewProps) -> Vec<Group> {
     }
 }
 
+/// Whether one of `cards` is the installed package at `package`, or a part of it.
+fn lists(cards: &[Card], package: usize) -> bool {
+    cards.iter().any(|card| matches!(card, Card::Package(own) | Card::Part(own, _) if *own == package))
+}
+
+/// The packages the channel lists that there is something newer of.
+pub(crate) fn outdated(props: &ViewProps) -> Vec<ItemRef> {
+    let cards: Vec<Card> = groups(props).into_iter().flat_map(|group| group.cards).collect();
+    let newer = props.installed.iter().enumerate().filter(|(at, row)| row.update.is_some() && lists(&cards, *at));
+    newer.map(|(_, row)| row.item.clone()).collect()
+}
+
 /// What the search finds: first what the channel lists, then the packages that are installed or in the catalog and that
 /// it does not, and under them what there is outside.
 fn found(props: &ViewProps, groups: Vec<Group>) -> Vec<Node> {
     let wanted = props.search.trim().to_lowercase();
     let mut cards: Vec<Card> = groups.into_iter().flat_map(|group| group.cards).collect();
-    let is_installed = |cards: &[Card], at: usize| {
-        cards.iter().any(|card| matches!(card, Card::Package(own) | Card::Part(own, _) if *own == at))
-    };
     let is_offered = |cards: &[Card], at: usize| {
         cards.iter().any(|card| matches!(card, Card::Offer(own) | Card::Cloud(own, _) if *own == at))
     };
-    let others = (0..props.installed.len()).filter(|at| !is_installed(&cards, *at)).map(Card::Package);
+    let others = (0..props.installed.len()).filter(|at| !lists(&cards, *at)).map(Card::Package);
     let offers = props.offers.iter().enumerate().filter(|(at, _)| !is_offered(&cards, *at));
     let offers = offers.flat_map(|(at, offer)| {
         let tasks = if offer.about.is_cloud() { offer.about.parts.len() } else { 0 };
@@ -226,7 +235,7 @@ fn found(props: &ViewProps, groups: Vec<Group>) -> Vec<Node> {
     cards.retain(|card| card.words(props).to_lowercase().contains(&wanted));
     // A source may say more of one of them than its own words do.
     for at in &props.outside.installed {
-        if !is_installed(&cards, *at) {
+        if !lists(&cards, *at) {
             cards.push(Card::Package(*at));
         }
     }
@@ -251,7 +260,7 @@ fn head(props: &ViewProps) -> Node {
         let label = if props.is_checking { Message::CustomizationChecking } else { Message::CustomizationCheck };
         let check = Button::ghost("customization/refresh", label).sm().enabled(!props.is_checking);
         children.push(check.press(Command::CustomizationRefresh).into());
-        if props.installed.iter().any(|package| package.update.is_some()) {
+        if !outdated(props).is_empty() {
             let all = Button::ghost("customization/update-all", Message::CustomizationUpdateAll).sm();
             children.push(all.press(UPDATE_ALL).into());
         }

@@ -427,6 +427,8 @@ fn a_component_is_switched_and_its_package_as_it_is_told() {
     let package = key("pkg.alpha", &LedgerScope::Global);
     let read = |db: &PackagesDb| {
         let row = db.installed_packages().unwrap().remove(0);
+        assert!(row.components.iter().all(|part| row.has_on(&part.entry_id) == part.enabled));
+        assert!(!row.has_on("skill:absent") && !row.runs_code());
         let parts: Vec<_> = row.components.into_iter().map(|part| (part.entry_id, part.enabled)).collect();
         (row.enabled, parts)
     };
@@ -779,6 +781,7 @@ impl Versions {
         let trees = self.trees(version).map(|root| PackageTree { root, files: &files, programs: BTreeSet::new() });
         let db = store.existing().unwrap().unwrap();
         db.commit_package_files(&package, &trees, None, |_| Ok(()), AT).unwrap();
+        assert!(db.installed_packages().unwrap().iter().all(LedgerPackage::runs_code));
     }
 }
 

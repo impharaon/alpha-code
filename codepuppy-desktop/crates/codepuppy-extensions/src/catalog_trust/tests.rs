@@ -817,6 +817,41 @@ fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
     assert_eq!(is_due(&searches), [Ok(()), Ok(())]);
 }
 
+/// What the assistant calls a connector is nobody's choice. Everything else of it is what the user allowed: with another
+/// switch, version, variable or port it is not the one of the catalogue.
+#[test]
+fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_more_than_a_name_differs() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, usize::MAX);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let origin = |called: &str, arguments: &[&str], environment: Value, needs: Value| {
+        let server = json!({ "command": "uvx", "args": arguments, "env": environment });
+        let servers = json!({ "mcpServers": { called: server } }).to_string();
+        let draft = Draft {
+            name: String::from("fetch"),
+            description: String::from("Reads the web"),
+            files: vec![(String::from(".mcp.json"), servers)],
+            needs: needs.as_object().unwrap().clone(),
+        };
+        let made = AskedInstall::Made { search: "search-1", draft };
+        made.package(&shelf, [], |_| Vec::new(), &|_| None).unwrap().plan("en").origin
+    };
+    let (with, server, none) = ("--with=mcp==1.29.0", "mcp-server-fetch@2026.6.4", json!({}));
+    for called in ["fetch", "web"] {
+        assert_eq!(origin(called, &[with, server], none.clone(), none.clone()), Origin::At(Place::Catalog), "{called}");
+        for (arguments, environment, needs) in [
+            (&["--python=3.12", with, server][..], none.clone(), none.clone()),
+            (&[with, "mcp-server-fetch@2026.6.5"], none.clone(), none.clone()),
+            (&[with, server], json!({ "HTTPS_PROXY": "http://127.0.0.1:7890" }), none.clone()),
+            (&[with, server], none.clone(), json!({ "loopbackPorts": [8080] })),
+        ] {
+            let told = format!("{called} {arguments:?} {environment} {needs}");
+            assert_eq!(origin(called, arguments, environment, needs), Origin::Own, "{told}");
+        }
+    }
+}
+
 /// What was taken back is not put to work again, as a whole or by one of its parts, while that stands and is about
 /// what is installed. It can always be switched off.
 #[test]

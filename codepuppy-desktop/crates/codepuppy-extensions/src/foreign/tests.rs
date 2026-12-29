@@ -217,8 +217,8 @@ fn admit_plugin(plugin: &ConvertedPlugin, scope: InstallScope) {
 fn places_table_covers_all_user_and_project_locations_for_claude_and_codex() {
     let user_only = places(false);
     let with_project = places(true);
-    assert_eq!(user_only.len(), 6);
-    assert_eq!(with_project.len(), 12);
+    assert_eq!(user_only.len(), 11);
+    assert_eq!(with_project.len(), 19);
     assert!(user_only.iter().all(|p| p.root == PlaceRoot::Home && p.scope == ForeignScope::User));
 
     let paths: BTreeSet<(ForeignTool, ForeignScope, &str)> =
@@ -236,6 +236,12 @@ fn places_table_covers_all_user_and_project_locations_for_claude_and_codex() {
         (ForeignTool::Codex, ForeignScope::Project, ".codex/prompts"),
         (ForeignTool::Codex, ForeignScope::User, ".codex/agents"),
         (ForeignTool::Codex, ForeignScope::Project, ".codex/agents"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude/skills"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ".claude/skills"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude/plugins/installed_plugins.json"),
+        (ForeignTool::Codex, ForeignScope::User, ".agents/skills"),
+        (ForeignTool::Codex, ForeignScope::User, ".codex/skills"),
+        (ForeignTool::Codex, ForeignScope::Project, ".agents/skills"),
     ] {
         assert!(paths.contains(&required), "missing required place {required:?}");
     }

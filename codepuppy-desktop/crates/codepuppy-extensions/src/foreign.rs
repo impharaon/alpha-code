@@ -1,5 +1,5 @@
 //! Finding and naming existing Claude Code and Codex setups (MCP servers, agents, commands /
-//! prompts) for CodePuppy's unified import list (ADR-023#import, ADR-024#inheritance).
+//! prompts, and in [`folders`] skills and installed plugins) for CodePuppy's unified import list (ADR-023#import, ADR-024#inheritance).
 //!
 //! Pure domain module: the host walks [`PLACES`], reads bytes within each place's byte limit, and
 //! hands them to [`scan`]. This module only locates places, slices containers (including per-project
@@ -8,6 +8,7 @@
 //! `ConvertedPlugin` and every credential split goes solely through
 //! [`crate::conversion::local::convert_with_secrets`].
 
+pub mod folders;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
@@ -31,6 +32,7 @@ pub use crate::foreign_import::{
     FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, content_fingerprint_of, secret_digest,
 };
 use crate::package_validator::check_kernel_path;
+use crate::sources::SourceRefusal;
 
 /// Largest `~/.claude.json` file read into memory (16 MiB).
 pub const MAX_CLAUDE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
@@ -226,7 +228,14 @@ pub enum PlaceRoot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PlaceLayout {
     SingleFile,
-    Directory { extension: &'static str, max_depth: usize },
+    Directory {
+        extension: &'static str,
+        max_depth: usize,
+    },
+    /// A folder with one folder for each skill.
+    Skills,
+    /// A file that lists the plugins the tool has installed.
+    Plugins,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -234,15 +243,19 @@ pub enum ForeignKind {
     McpServer,
     Agent,
     Command,
+    Skill,
+    Plugin,
 }
 
 impl ForeignKind {
-    /// The kind of part it becomes.
-    pub const fn part(self) -> LedgerEntryKind {
+    /// The kind of part it becomes. A plugin becomes a package with parts of its own.
+    pub const fn part(self) -> Option<LedgerEntryKind> {
         match self {
-            Self::McpServer => LedgerEntryKind::Mcp,
-            Self::Agent => LedgerEntryKind::Agent,
-            Self::Command => LedgerEntryKind::Command,
+            Self::McpServer => Some(LedgerEntryKind::Mcp),
+            Self::Agent => Some(LedgerEntryKind::Agent),
+            Self::Command => Some(LedgerEntryKind::Command),
+            Self::Skill => Some(LedgerEntryKind::Skill),
+            Self::Plugin => None,
         }
     }
 }
@@ -261,6 +274,13 @@ pub enum PlaceId {
     CodexProjectPrompts,
     CodexUserAgents,
     CodexProjectAgents,
+    ClaudeProjectSkills,
+    ClaudeUserSkills,
+    CodexProjectSkills,
+    CodexUserSharedSkills,
+    CodexUserSkills,
+    ClaudeUserPlugins,
+    CodexUserPlugins,
 }
 
 impl PlaceId {
@@ -311,6 +331,8 @@ const TOML: PlaceLayout = PlaceLayout::Directory { extension: "toml", max_depth:
 const MCP: &[ForeignKind] = &[ForeignKind::McpServer];
 const AGENT: &[ForeignKind] = &[ForeignKind::Agent];
 const CMD: &[ForeignKind] = &[ForeignKind::Command];
+const SKILL: &[ForeignKind] = &[ForeignKind::Skill];
+const PLUGIN: &[ForeignKind] = &[ForeignKind::Plugin];
 const CODEX_CFG: &[ForeignKind] = &[ForeignKind::McpServer, ForeignKind::Agent];
 
 /// Authoritative table of foreign setup places checked for Claude Code and Codex.
@@ -331,6 +353,14 @@ pub const PLACES: &[PlaceSpec] = {
         place(CodexProjectPrompts, Codex, Project, ".codex/prompts", MD, CMD),
         place(CodexUserAgents, Codex, User, ".codex/agents", TOML, AGENT),
         place(CodexProjectAgents, Codex, Project, ".codex/agents", TOML, AGENT),
+        // Of two skills of one tool with one name the first counts: that of the project.
+        place(ClaudeProjectSkills, Claude, Project, ".claude/skills", PlaceLayout::Skills, SKILL),
+        place(ClaudeUserSkills, Claude, User, ".claude/skills", PlaceLayout::Skills, SKILL),
+        place(CodexProjectSkills, Codex, Project, ".agents/skills", PlaceLayout::Skills, SKILL),
+        place(CodexUserSharedSkills, Codex, User, ".agents/skills", PlaceLayout::Skills, SKILL),
+        place(CodexUserSkills, Codex, User, ".codex/skills", PlaceLayout::Skills, SKILL),
+        place(ClaudeUserPlugins, Claude, User, ".claude/plugins/installed_plugins.json", PlaceLayout::Plugins, PLUGIN),
+        place(CodexUserPlugins, Codex, User, ".codex/config.toml", PlaceLayout::Plugins, PLUGIN),
     ]
 };
 
@@ -377,6 +407,8 @@ impl ForeignIdentity {
             ForeignKind::McpServer => "mcp",
             ForeignKind::Agent => "agent",
             ForeignKind::Command => "command",
+            ForeignKind::Skill => "skill",
+            ForeignKind::Plugin => "plugin",
         };
         let mut key = json!({
             "tool": tool, "scope": scope_tag, "place": spec.relative_path,
@@ -470,6 +502,8 @@ pub struct ImportableItem {
     /// Rewritten `invocation.agent` when a command targets an agent renamed in the same batch.
     pub resolved_agent: Option<String>,
     pub content_fingerprint: Sha256Digest,
+    /// Where a plugin lies. Its files are read again when it is brought over: the list goes without them.
+    pub folder: Option<String>,
 }
 
 impl ImportableItem {
@@ -483,12 +517,16 @@ impl ImportableItem {
             .collect()
     }
 
-    /// Tools declared in `allowed-tools` that this agent or command runs without prompting.
+    /// Whether it brings code of its own, which runs only once the user allowed that.
+    pub fn runs_code(&self) -> bool {
+        self.plugin.definition["risk"]["hostCode"] == true
+    }
+
+    /// Tools declared in `allowed-tools` that this agent, command or skill, or one in this plugin, runs without prompting.
     pub fn allowed_tools(&self) -> Vec<String> {
-        let Some(rules) = self.plugin.definition["entries"][0]["invocation"]["allowedTools"].as_array() else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(rules.len());
+        let entries = self.plugin.definition["entries"].as_array().into_iter().flatten();
+        let rules = entries.filter_map(|entry| entry["invocation"]["allowedTools"].as_array()).flatten();
+        let mut out = Vec::new();
         for rule in rules {
             let Some(tool) = rule.get("tool").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 continue;
@@ -507,7 +545,10 @@ impl ImportableItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnimportableReason {
-    FileTooLarge { bytes: usize, limit: usize },
+    FileTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
     Unread(Unread),
     InvalidUtf8,
     InvalidJson,
@@ -516,11 +557,23 @@ pub enum UnimportableReason {
     InvalidPath,
     EmptyDefinition,
     MissingInstructions,
-    MissingReferencedFile { path: String },
-    UnsupportedTransport { transport: String },
+    MissingReferencedFile {
+        path: String,
+    },
+    /// The folder the other tool keeps it in is not there any more.
+    MissingFolder {
+        path: String,
+    },
+    /// Nothing came of the folder the other tool keeps it in.
+    Source(SourceRefusal),
+    UnsupportedTransport {
+        transport: String,
+    },
     MissingEndpoint,
     AmbiguousEndpoint,
-    InvalidField { field: &'static str },
+    InvalidField {
+        field: &'static str,
+    },
     RejectedPackage(ConversionRefusal),
 }
 
@@ -580,8 +633,8 @@ pub struct ForeignEntry {
 
 impl ForeignEntry {
     /// Whether this entry can currently be selected and imported.
-    pub const fn can_import(&self) -> bool {
-        matches!(self.outcome, EntryOutcome::Importable(_)) && !matches!(self.existing, ExistingMatch::Unchanged)
+    pub fn can_import(&self) -> bool {
+        crate::foreign_import::can_import_entry(self)
     }
 
     /// Whether this entry should start enabled when imported (false if disabled in its source tool).
@@ -610,9 +663,16 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
-    /// Default checkbox selection on initial scan: every importable entry that is new or changed.
+    /// Default checkbox selection on initial scan: every importable entry that is new or changed. Of plugins that go by
+    /// one name it is one, and none where that is installed already: a second one brings all of its parts again.
     pub fn default_selection(&self) -> BTreeSet<ForeignIdentity> {
-        self.entries.iter().filter(|entry| entry.can_import()).map(|entry| entry.identity.clone()).collect()
+        let mut plugins = BTreeSet::new();
+        let is_due = |entry: &&ForeignEntry| {
+            let is_here = || entry.conflicts.iter().any(|one| matches!(one, NameConflict::AlreadyInstalled { .. }));
+            entry.can_import()
+                && (entry.kind != ForeignKind::Plugin || (!is_here() && plugins.insert(entry.name.clone())))
+        };
+        self.entries.iter().filter(is_due).map(|entry| entry.identity.clone()).collect()
     }
 
     /// Preserves prior checkbox selections across a rescan, dropping disappeared or already-imported entries.
@@ -627,6 +687,11 @@ impl ScanReport {
 
 /// Reads and translates every provided foreign setup file into a unified list of entries.
 pub fn scan(input: &ScanInput) -> ScanReport {
+    scan_beside(input, Vec::new())
+}
+
+/// [`scan`] with what was `found` in folders of their own.
+pub(crate) fn scan_beside(input: &ScanInput, found: Vec<ForeignEntry>) -> ScanReport {
     let mut files: Vec<&SourceFile> = input.files.iter().collect();
     files.sort_by(|a, b| {
         (a.place, a.relative_path.as_str(), a.path.as_str()).cmp(&(b.place, b.relative_path.as_str(), b.path.as_str()))
@@ -667,6 +732,7 @@ pub fn scan(input: &ScanInput) -> ScanReport {
             _ => {}
         }
     }
+    out.entries.extend(found);
     crate::foreign_import::settle_batch(&mut out.entries, &input.existing);
     ScanReport { entries: out.entries }
 }
@@ -956,7 +1022,9 @@ fn convert_markdown_file(
             syntax: if spec.tool == ForeignTool::Codex { CommandSyntax::Codex } else { CommandSyntax::Claude },
             relative_path: Some(rel.to_owned()),
         },
-        ForeignKind::McpServer => return Err(UnimportableReason::InvalidField { field: "kind" }),
+        ForeignKind::McpServer | ForeignKind::Skill | ForeignKind::Plugin => {
+            return Err(UnimportableReason::InvalidField { field: "kind" });
+        }
     };
     let converted = convert_with_secrets(&f.path, local_file).map_err(|_| UnimportableReason::InvalidFrontmatter)?;
     let carried = converted.plugin.definition["entries"][0]["sourceName"].as_str().unwrap_or(fallback_name).to_owned();
@@ -1141,6 +1209,7 @@ fn finalize_entry(
         tool_filter,
         resolved_agent: None,
         content_fingerprint,
+        folder: None,
     })
 }
 

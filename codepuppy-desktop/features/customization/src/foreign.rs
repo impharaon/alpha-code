@@ -14,6 +14,8 @@ use super::*;
 pub const FOREIGN_TOGGLE: &str = "customization/foreign-toggle";
 /// Button key for taking over all chosen entries from the discovered list in one press.
 pub const FOREIGN_IMPORT_KEY: &str = "customization/foreign-import";
+/// A press on the button of [`foreign_add_key`] is a choice of this list.
+const FOREIGN_ADD: &str = "customization/foreign-add";
 /// Button key for rescanning Claude Code and Codex locations.
 pub const FOREIGN_RESCAN_KEY: &str = "customization/foreign-rescan";
 const FOREIGN_IMPORT: &str = "customization.foreign.import";
@@ -27,6 +29,11 @@ pub fn foreign_row_key(index: usize) -> String {
 /// Key of the checkbox of discovered foreign entry `index`.
 pub fn foreign_check_key(index: usize) -> String {
     format!("customization/foreign-check/{index}")
+}
+
+/// Key of the button that asks for discovered foreign entry `index`, which runs code of its own.
+pub fn foreign_add_key(index: usize) -> String {
+    format!("customization/foreign-add/{index}")
 }
 
 /// Lifecycle phase of the foreign setup list inside the import dialog.
@@ -52,6 +59,11 @@ pub enum ForeignRowStatus {
     Changed,
     /// Previously imported and unchanged.
     Imported,
+    /// It runs code of its own: its button leads to the question whether it may, as for a plugin from a folder.
+    OwnCode {
+        /// It was imported before, and there is another version of it now.
+        is_changed: bool,
+    },
     /// Cannot be taken over, with the localized reason from the one text table.
     Unimportable(ChoiceLabel),
 }
@@ -73,7 +85,7 @@ pub struct ForeignRowView {
     pub tool: Message,
     /// Scope label (`User` / `This project`).
     pub scope: Message,
-    /// Entry kind label (`MCP server` / `Agent` / `Command`).
+    /// Entry kind label (`MCP server` / `Agent` / `Command` / `Skill` / `Plugin`).
     pub kind: Message,
     /// File path where this entry was found.
     pub source_file: String,
@@ -89,6 +101,18 @@ pub struct ForeignRowView {
     pub failure: Option<ChoiceLabel>,
     /// Live runtime status from `standing.rs` once installed ("已就绪" only when the engine offers it).
     pub live_status: Option<RuntimeStatus>,
+}
+
+impl ForeignRowView {
+    /// What the row says of it. One the user agreed to since the list was read is there.
+    fn standing(&self) -> &ForeignRowStatus {
+        match &self.status {
+            ForeignRowStatus::OwnCode { is_changed: false } if self.live_status.is_some() => {
+                &ForeignRowStatus::Imported
+            }
+            status => status,
+        }
+    }
 }
 
 /// State of the discovered Claude Code / Codex import list.
@@ -109,26 +133,29 @@ fn row_node(props: &ViewProps, index: usize, row: &ForeignRowView) -> Node {
     let key = foreign_row_key(index);
     let check_key = foreign_check_key(index);
     let is_busy = props.foreign.phase == ForeignPhase::Importing;
-    let checkbox = match &row.status {
-        ForeignRowStatus::New | ForeignRowStatus::Changed => Checkbox::new(check_key, row.name.clone(), row.selected)
-            .bare()
-            .enabled(!is_busy)
-            .press((FOREIGN_TOGGLE, index)),
-        ForeignRowStatus::Imported => Checkbox::new(check_key, row.name.clone(), false)
-            .bare()
-            .blocked(Message::CustomizationForeignStatusImported),
-        ForeignRowStatus::Unimportable(reason) => {
-            Checkbox::new(check_key, row.name.clone(), false).bare().blocked(reason.clone())
+    let status = row.standing();
+    let checkbox = Checkbox::new(check_key, row.name.clone(), row.selected && status.is_selectable()).bare();
+    let checkbox = match status {
+        ForeignRowStatus::New | ForeignRowStatus::Changed => {
+            Some(checkbox.enabled(!is_busy).press((FOREIGN_TOGGLE, index)))
         }
+        ForeignRowStatus::Imported => Some(checkbox.blocked(Message::CustomizationForeignStatusImported)),
+        ForeignRowStatus::Unimportable(reason) => Some(checkbox.blocked(reason.clone())),
+        ForeignRowStatus::OwnCode { .. } => None,
     };
     let mut badges = vec![
         Badge::new(format!("{key}:tool"), row.tool).look(BadgeLook::Source).into(),
         Badge::new(format!("{key}:scope"), row.scope).look(BadgeLook::Source).into(),
         Badge::new(format!("{key}:kind"), row.kind).look(BadgeLook::Source).into(),
     ];
-    match &row.status {
-        ForeignRowStatus::New => {}
-        ForeignRowStatus::Changed => {
+    if matches!(status, ForeignRowStatus::OwnCode { .. }) {
+        badges.push(
+            Badge::new(format!("{key}:code"), Message::CustomizationRunsCodeShort).look(BadgeLook::Source).into(),
+        );
+    }
+    match status {
+        ForeignRowStatus::New | ForeignRowStatus::OwnCode { is_changed: false } => {}
+        ForeignRowStatus::Changed | ForeignRowStatus::OwnCode { is_changed: true } => {
             badges.push(
                 StatusMark::new(format!("{key}:status"), Status::Warning)
                     .label(Message::CustomizationForeignStatusChanged)
@@ -176,7 +203,7 @@ fn row_node(props: &ViewProps, index: usize, row: &ForeignRowView) -> Node {
             Text::new(format!("{key}:allowed"), allowed).size(TextSize::Caption).ink(Ink::Tone(Tone::Warning)).into(),
         );
     }
-    if let ForeignRowStatus::Unimportable(reason) = &row.status {
+    if let ForeignRowStatus::Unimportable(reason) = status {
         below.push(
             Text::new(format!("{key}:reason"), reason.clone())
                 .size(TextSize::Caption)
@@ -187,8 +214,14 @@ fn row_node(props: &ViewProps, index: usize, row: &ForeignRowView) -> Node {
     for (note_idx, note) in row.notes.iter().enumerate() {
         below.push(Text::new(format!("{key}:note{note_idx}"), note.clone()).size(TextSize::Caption).secondary().into());
     }
-    let mut setting =
-        SettingRow::new(key, row.name.clone()).description(source).lead(nodes![checkbox]).badge(badges).below(below);
+    let mut setting = SettingRow::new(key, row.name.clone()).description(source).badge(badges).below(below);
+    setting = match checkbox {
+        Some(checkbox) => setting.lead(nodes![checkbox]),
+        None => {
+            let add = say.filled(Message::CustomizationInstallNamed, &row.name);
+            setting.control(nodes![card::add(foreign_add_key(index), add, false, (FOREIGN_ADD, index).into())])
+        }
+    };
     if let Some(failure) = &row.failure {
         setting = setting.status(SaveStatus::Error).error(failure.clone()).alert(true);
     }
@@ -289,6 +322,10 @@ pub(crate) fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<Featu
             }
             let row = props.foreign.rows.get(index)?;
             row.status.is_selectable().then_some(FeatureAction::ToggleForeign(index))
+        }
+        UiIntent::Choose { listbox: FOREIGN_ADD, index } => {
+            let row = props.foreign.rows.get(index).filter(|_| is_ready)?;
+            matches!(row.standing(), ForeignRowStatus::OwnCode { .. }).then_some(FeatureAction::AddForeign(index))
         }
         UiIntent::Command(FOREIGN_IMPORT) => {
             (is_ready && props.foreign.selected_count() > 0).then_some(FeatureAction::ImportForeign)

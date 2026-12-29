@@ -89,6 +89,11 @@ pub(crate) fn notice(why: &SourceRefusal) -> Said {
     if let Some(detail) = detail { said.about(detail) } else { said }
 }
 
+/// The same in one line, for the row of what nothing came of.
+pub(super) fn reason(say: &I18nCatalog, why: &SourceRefusal) -> String {
+    refused(say, Some(why), Message::CustomizationSourceUnread).unwrap_or_default()
+}
+
 /// That this computer has none of the programs in `missing`, which an extension is started by.
 pub(crate) fn lacks(missing: &[String]) -> Said {
     Said::new(ToastLook::Info, Message::CustomizationProgramsMissing).about(missing.join("、"))

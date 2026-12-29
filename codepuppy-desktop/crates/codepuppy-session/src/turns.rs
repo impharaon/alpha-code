@@ -15,6 +15,9 @@ use crate::{DraftKey, EngineControl, OutgoingRecord, Press, SessionService, Snap
 pub enum SendWaits {
     /// An engine, or the models that offers. One is asked for or on its way, and the message goes out by itself.
     Engine,
+    /// The disk, which did not take it: nothing goes out that the next run would not know of. It is tried again, and goes
+    /// out by itself then.
+    Disk,
     /// The end of something that was pressed before it. It goes out by itself then.
     Before,
     /// The next message or press of the user in its chat. Nobody does anything for it until then.
@@ -73,6 +76,7 @@ impl Snapshot {
         Some(match rec.waits_for_user() {
             true => SendWaits::User,
             false if self.has_to_follow(rec, has_way) => SendWaits::Before,
+            false if rec.is_unwritten => SendWaits::Disk,
             false => SendWaits::Engine,
         })
     }

@@ -360,6 +360,7 @@ impl PersistedOutgoing {
             held_since: None,
             saved_for: None,
             disk_dirty: false,
+            is_unwritten: false,
             active_step: None,
             failures: 0,
             retry_at_ms: None,

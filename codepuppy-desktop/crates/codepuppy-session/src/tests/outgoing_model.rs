@@ -1337,7 +1337,8 @@ impl Walked for World {
                 blocked_by_call: &|_, rec| snapshot.has_to_follow(rec, true),
             };
             let goes_on = !plan_outgoing_steps(&BTreeMap::from([(id.clone(), rec.clone())]), &world).is_empty();
-            let says_so = snapshot.waits_in(&rec.key, true).map(|waits| waits == SendWaits::Engine);
+            let says_so = snapshot.waits_in(&rec.key, true);
+            let says_so = says_so.map(|waits| matches!(waits, SendWaits::Engine | SendWaits::Disk));
             if says_so != Some(goes_on) {
                 return says("W: the page does not say what it waits for");
             }

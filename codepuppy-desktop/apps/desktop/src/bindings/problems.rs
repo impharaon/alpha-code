@@ -87,9 +87,11 @@ impl Problem {
                 connector_start::way_on(obstacle).unwrap_or(Message::ProblemView),
             ),
             Self::Connector { name, wants_sign_in } => {
-                let title =
-                    if *wants_sign_in { Message::ProblemConnectorSignIn } else { Message::ProblemConnectorFailed };
-                (catalog.filled(title, name), None, Message::ProblemView)
+                let (title, action) = match wants_sign_in {
+                    true => (Message::ProblemConnectorSignIn, Message::ProblemSignIn),
+                    false => (Message::ProblemConnectorFailed, Message::ProblemView),
+                };
+                (catalog.filled(title, name), None, action)
             }
             Self::Models(why) => {
                 let why = match why {
@@ -227,9 +229,11 @@ mod tests {
         assert_eq!(said(start(Obstacle::DockerStopped)), ["notes · 需要先打开 Docker", "", "让助手处理"]);
         let key = Obstacle::KeysMissing(vec![String::from("TOKEN")]);
         assert_eq!(said(start(key)), ["notes · 需要填写密钥", "TOKEN", "查看"]);
-        for (wants_sign_in, title) in [(true, "「notes」需要重新登录"), (false, "「notes」未能连接")] {
+        for (wants_sign_in, title, action) in
+            [(true, "「notes」需要重新登录", "登录"), (false, "「notes」未能连接", "查看")]
+        {
             let name = String::from("notes");
-            assert_eq!(said(Problem::Connector { name, wants_sign_in }), [title, "", "查看"]);
+            assert_eq!(said(Problem::Connector { name, wants_sign_in }), [title, "", action]);
         }
     }
 
@@ -238,6 +242,7 @@ mod tests {
     fn a_connector_of_the_users_own_is_a_problem_by_its_start() {
         use codepuppy_contracts::entities::EngineGeneration;
         use codepuppy_contracts::primitives::Sha256Digest;
+        use codepuppy_extensions::connector_accounts::ConnectorAccounts;
         use codepuppy_extensions::standing::Works;
         use codepuppy_extensions::start::{Start, StartState, Starts};
         use codepuppy_extensions::written::WrittenConnectors;
@@ -250,7 +255,8 @@ mod tests {
             let [folder, connector, attempt] = ["/work", "notes", attempt].map(String::from);
             let stopped = StartState::Stopped(Obstacle::DockerStopped);
             starts.hear(Start::new(StartId { folder, connector, attempt }, stopped), 1);
-            let states = own.states(Some(EngineGeneration::new(1)), Works::Unseen, &starts);
+            let accounts = ConnectorAccounts::default();
+            let states = own.states(Some(EngineGeneration::new(1)), Works::Unseen, &starts, &accounts);
             let there = problems(&[], &states, None, "zh", None);
             keys.extend(there.iter().map(Problem::key));
         }

@@ -5,7 +5,7 @@
 //! the user takes everything back. So what was carried out does not count by itself: [`ConnectorAccounts::book`] says
 //! what of it goes into the ledger. The account the user has stays until the sign-in to another one is complete.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -13,11 +13,10 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use self::line::{CarriedOut, Place, SignInLine};
 use crate::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal, Connections,
-    ConnectorAuthorizerPort, sign_in_of, signed_out,
+    ConnectorAuthorizerPort, ConnectorOf, signed_out,
 };
-use crate::definition::{ConnectorDefinition, LoginNeed};
-use crate::in_use::{Begun, BegunStep, InUse, SignIns};
-use crate::key::PackageKey;
+use crate::definition::ConnectorDefinition;
+use crate::in_use::{AskedSignIn, InUse, SignIns};
 use crate::sign_in::{SignInCourse, SignInFailure, SignInFault};
 
 mod line;
@@ -30,17 +29,15 @@ pub type Authorizer = Arc<dyn ConnectorAuthorizerPort>;
 pub struct ConnectorAccounts {
     sign_ins: SignIns,
     line: SignInLine,
-    /// The service each connector was signed out of last that did not confirm that it took back what it gave, by the
-    /// package and the entry there.
-    unconfirmed: HashMap<(PackageKey, String), LoginNeed>,
+    /// Those the user signed out of last without a word of the service that it took back what it gave.
+    unconfirmed: HashSet<ConnectorOf>,
 }
 
 /// A sign-in, ready to be asked of the user.
 pub struct PendingSignIn {
     by: Authorizer,
     place: Place,
-    turn: u64,
-    begun: Begun,
+    asked: AskedSignIn,
     request: AuthorizationRequest,
 }
 
@@ -48,30 +45,27 @@ pub struct PendingSignIn {
 pub struct PendingSignOut {
     by: Authorizer,
     place: Place,
-    package: PackageKey,
     request: AuthorizationRequest,
 }
 
 /// What was carried out, on its way to the ledger.
 pub struct AccountDone {
     carried_out: CarriedOut,
-    package: PackageKey,
-    request: AuthorizationRequest,
+    of: ConnectorOf,
     /// The sign-in, and the account it came to. `None` once nobody is signed in any more.
-    signed_in: Option<(Begun, AuthorizedAccount)>,
+    signed_in: Option<(AskedSignIn, AuthorizedAccount)>,
     /// The service is done with it as well. One may have to hear of a sign-out yet.
     is_confirmed: bool,
 }
 
-/// What the ledger has to know of the account with one connector.
+/// What became of the account with one connector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountChange {
-    pub package: PackageKey,
-    /// The id of the connector in the definition of the package.
-    pub entry: String,
+    pub of: ConnectorOf,
+    /// What the ledger has to know of it: nothing of a connector the user wrote, whose sign-in the engine alone keeps.
     pub records: Vec<ConnectionRecordV1>,
-    /// The service the user signed out of.
-    left: Option<LoginNeed>,
+    /// The user signed out.
+    pub is_out: bool,
 }
 
 /// Why a sign-in that the user finished connects nothing.
@@ -84,31 +78,21 @@ pub enum NotBooked {
 }
 
 impl ConnectorAccounts {
-    /// The user wants to sign in as `request` says to a connector of `package`, which `is_allowed` to run or not. The
-    /// one that waits for them ends as cancelled.
-    pub fn sign_in(
-        &mut self,
-        by: Authorizer,
-        package: &PackageKey,
-        request: AuthorizationRequest,
-        is_allowed: bool,
-    ) -> PendingSignIn {
-        let turn = by.take_turn();
-        let step = BegunStep::SignIn { login: request.login.clone(), turn, was_allowed: is_allowed };
-        let begun = Begun { package: package.clone(), entry: request.entry_id.clone(), step };
-        self.sign_ins.asked(begun.clone());
-        let place = self.line.stand(package, &request.entry_id);
-        PendingSignIn { by, place, turn, begun, request }
+    /// The user wants to sign in as `request` says to a connector that `is_allowed` to run or not. The one that waits for
+    /// them ends as cancelled.
+    pub fn sign_in(&mut self, by: Authorizer, request: AuthorizationRequest, is_allowed: bool) -> PendingSignIn {
+        let asked = AskedSignIn { of: request.of.clone(), turn: by.take_turn(), was_allowed: is_allowed };
+        self.sign_ins.asked(asked.clone());
+        let place = self.line.stand((&request.of).into());
+        PendingSignIn { by, place, asked, request }
     }
 
-    /// The user wants out of the connector of `package` that `request` is about. A sign-in with it that goes on ends as
-    /// cancelled.
-    pub fn sign_out(&mut self, by: Authorizer, package: &PackageKey, request: AuthorizationRequest) -> PendingSignOut {
-        if self.sign_ins.end_those_of(package, &request.entry_id) {
+    /// The user wants out of the connector that `request` is about. A sign-in with it that goes on ends as cancelled.
+    pub fn sign_out(&mut self, by: Authorizer, request: AuthorizationRequest) -> PendingSignOut {
+        if self.sign_ins.end_those_of(&request.of) {
             by.take_turn();
         }
-        let place = self.line.stand(package, &request.entry_id);
-        PendingSignOut { by, place, package: package.clone(), request }
+        PendingSignOut { by, place: self.line.stand((&request.of).into()), request }
     }
 
     /// Ends the sign-in that waits for the user as cancelled, and with it any that they finished and nobody booked yet.
@@ -128,11 +112,10 @@ impl ConnectorAccounts {
         }
     }
 
-    /// Whether the user signed out of `connector` of `package` last without a word of its service that it took back what
-    /// it gave: they may still end the access in their account there.
-    pub fn is_unconfirmed(&self, package: &PackageKey, connector: &ConnectorDefinition) -> bool {
-        let left = self.unconfirmed.get(&(package.clone(), connector.entry_id.clone()));
-        left.is_some_and(|left| sign_in_of(connector).as_ref() == Some(left))
+    /// Whether the user signed out of the connector last without a word of its service that it took back what it gave: they
+    /// may still end the access in their account there.
+    pub fn is_unconfirmed(&self, of: &ConnectorOf) -> bool {
+        self.unconfirmed.contains(of)
     }
 
     /// What the ledger has to know of what is `done` as things are `now`, where it has `connected`. Nothing of a sign-out
@@ -144,84 +127,105 @@ impl ConnectorAccounts {
         connected: &Connections,
         at: UtcTimestamp,
     ) -> Result<Option<AccountChange>, NotBooked> {
-        let AccountDone { carried_out, package, request, signed_in, is_confirmed } = done;
-        let AuthorizationRequest { entry_id: entry, login, .. } = request;
-        let of = (package.clone(), entry.clone());
-        let Some((begun, account)) = signed_in else {
+        let AccountDone { carried_out, of, signed_in, is_confirmed } = done;
+        let Some((asked, account)) = signed_in else {
             return Ok(carried_out.counts().then(|| {
                 if is_confirmed {
                     self.unconfirmed.remove(&of)
                 } else {
-                    self.unconfirmed.insert(of, login.clone())
+                    self.unconfirmed.insert(of.clone())
                 };
-                let records = signed_out(connected.of(&package), &entry, &login, at);
-                AccountChange { package, entry, records, left: Some(login) }
+                let records = match &of {
+                    ConnectorOf::Package { package, entry, login } => {
+                        signed_out(connected.of(package), entry, login, at)
+                    }
+                    ConnectorOf::Written { .. } => Vec::new(),
+                };
+                AccountChange { of, records, is_out: true }
             }));
         };
-        // The package may have gone while the user was signing in, or be at another service by now.
-        if !self.sign_ins.book(&begun, now) {
+        // The connector may have gone while the user was signing in, or be at another service by now.
+        if !self.sign_ins.book(&asked, now) {
             return Err(AuthorizationFailure::Cancelled.into());
         }
-        let record = ConnectionRecordV1::ready(account, (&package.id, &package.scope), &entry, at)?;
-        if !record.authorizes(&entry, &login, at) {
-            // An account of another service, or one that is over already, connects nothing.
-            return Err(AuthorizationFailure::from(SignInFault::StillWanted).into());
+        let mut records = Vec::new();
+        if let ConnectorOf::Package { package, entry, login } = &of {
+            let record = ConnectionRecordV1::ready(account, (&package.id, &package.scope), entry, at)?;
+            if !record.authorizes(entry, login, at) {
+                // An account of another service, or one that is over already, connects nothing.
+                return Err(AuthorizationFailure::from(SignInFault::StillWanted).into());
+            }
+            records.push(connected.renewed(record));
         }
         if !carried_out.counts() {
             return Err(AuthorizationFailure::Cancelled.into());
         }
         self.unconfirmed.remove(&of);
-        Ok(Some(AccountChange { package, entry, records: vec![connected.renewed(record)], left: None }))
+        Ok(Some(AccountChange { of, records, is_out: false }))
     }
 }
 
 impl PendingSignIn {
-    /// The id of the connector it is with in the definition of the package.
-    pub fn entry(&self) -> &str {
-        &self.request.entry_id
+    /// The connector it is with.
+    pub const fn of(&self) -> &ConnectorOf {
+        &self.request.of
     }
 
     /// Waits until whatever was asked of the connector before is over and then for the user, who hears in `course` how
     /// it goes.
     pub fn run(self, course: &SignInCourse) -> Result<AccountDone, AuthorizationFailure> {
-        let Self { by, place, turn, begun, request } = self;
+        let Self { by, place, asked, request } = self;
         place.wait();
-        let account = by.authorize_in_turn(turn, &request, course)?;
-        let (package, signed_in) = (begun.package.clone(), Some((begun, account)));
-        Ok(AccountDone { carried_out: place.carried_out(), package, request, signed_in, is_confirmed: true })
+        let account = by.authorize_in_turn(asked.turn, &request, course)?;
+        let signed_in = Some((asked, account));
+        Ok(AccountDone { carried_out: place.carried_out(), of: request.of, signed_in, is_confirmed: true })
     }
 }
 
 impl PendingSignOut {
     /// Signs out once whatever was asked of the connector before is over.
     pub fn run(self) -> Result<AccountDone, SignInFailure> {
-        let Self { by, place, package, request } = self;
+        let Self { by, place, request } = self;
         place.wait();
         let is_confirmed = by.sign_out(&request)?;
-        Ok(AccountDone { carried_out: place.carried_out(), package, request, signed_in: None, is_confirmed })
+        Ok(AccountDone { carried_out: place.carried_out(), of: request.of, signed_in: None, is_confirmed })
+    }
+}
+
+impl AccountDone {
+    /// Only the engine says how the connector is from now on: no ledger has an account with it.
+    pub const fn is_up_to_the_engine(&self) -> bool {
+        matches!(self.of, ConnectorOf::Written { .. })
     }
 }
 
 impl AccountChange {
-    /// Whether `connector`, as it is set up now, asks for a sign-in because the user signed out of it.
+    /// Whether `connector` of the package it is about, as that is set up now, asks for a sign-in because the user signed out
+    /// of it.
     pub fn leaves(&self, connector: &ConnectorDefinition) -> bool {
-        self.left.is_some() && connector.entry_id == self.entry && sign_in_of(connector) == self.left
+        let ConnectorOf::Package { package, .. } = &self.of else { return false };
+        self.is_out && ConnectorOf::in_package(package, connector).as_ref() == Some(&self.of)
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use codepuppy_contracts::entities::{InstallScope, PackageId};
+    use codepuppy_contracts::entities::{EngineGeneration, InstallScope, PackageId};
     use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
-    use crate::connection::{ConnectionState, is_signed_in};
-    use crate::definition::{ConnectorEndpoint, ConnectorNeeds};
+    use crate::connection::{ConnectionState, is_signed_in, sign_in_of};
+    use crate::definition::{ConnectorEndpoint, ConnectorNeeds, LoginNeed};
     use crate::in_use::ConnectorInUse;
+    use crate::key::PackageKey;
+    use crate::standing::{Seen, Works};
+    use crate::start::Starts;
+    use crate::written::{WrittenConnectors, WrittenWord};
 
     const NOON: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_798_718_400_000);
 
@@ -247,7 +251,7 @@ mod tests {
             if self.turn.load(Ordering::SeqCst) != turn {
                 return Err(AuthorizationFailure::Cancelled);
             }
-            let service = request.login.service_id.clone();
+            let service = request.service_id().to_owned();
             Ok(AuthorizedAccount {
                 handler_id: String::from("mcp-oauth"),
                 service_id: service.clone(),
@@ -278,15 +282,12 @@ mod tests {
         }
     }
 
+    fn at(of: &ConnectorDefinition) -> ConnectorOf {
+        ConnectorOf::in_package(&package(), of).unwrap()
+    }
+
     fn request(of: &ConnectorDefinition) -> AuthorizationRequest {
-        AuthorizationRequest {
-            package: package().id,
-            entry_id: of.entry_id.clone(),
-            name: of.name.clone(),
-            project: None,
-            connector: of.name.clone(),
-            login: sign_in_of(of).unwrap(),
-        }
+        AuthorizationRequest { of: at(of), name: of.name.clone(), project: None, connector: of.name.clone() }
     }
 
     fn on(connectors: &[&ConnectorDefinition]) -> InUse {
@@ -298,7 +299,7 @@ mod tests {
             is_allowed: true,
             waits: false,
         };
-        InUse { connectors: connectors.iter().map(on).collect(), engine: None }
+        InUse { connectors: connectors.iter().map(on).collect(), ..InUse::default() }
     }
 
     /// Two windows of one user, and the ledger.
@@ -315,12 +316,12 @@ mod tests {
 
         fn signs_in(&mut self, to: &ConnectorDefinition) -> PendingSignIn {
             let by = Arc::<User>::clone(&self.user);
-            self.accounts.sign_in(by, &package(), request(to), true)
+            self.accounts.sign_in(by, request(to), true)
         }
 
         fn signs_out(&mut self, of: &ConnectorDefinition) -> PendingSignOut {
             let by = Arc::<User>::clone(&self.user);
-            self.accounts.sign_out(by, &package(), request(of))
+            self.accounts.sign_out(by, request(of))
         }
 
         fn connected(&self) -> Connections {
@@ -333,7 +334,7 @@ mod tests {
             let Some(change) = self.accounts.book(done, now, &connected, NOON)? else { return Ok(false) };
             for record in change.records {
                 self.ledger.retain(|(_, row)| ConnectionRecordV1::read(row).unwrap().id() != record.id());
-                self.ledger.push((Some(change.package.clone()), record.to_json()));
+                self.ledger.push((Some(package()), record.to_json()));
             }
             Ok(true)
         }
@@ -451,7 +452,7 @@ mod tests {
         let [notes, docs] = [connector("mcp:notes", "notes"), connector("mcp:docs", "docs")];
         let now = on(&[&notes, &docs]);
         let mut desk = Desk::new();
-        let is_said = |desk: &Desk, of: &ConnectorDefinition| desk.accounts.is_unconfirmed(&package(), of);
+        let is_said = |desk: &Desk, of: &ConnectorDefinition| desk.accounts.is_unconfirmed(&at(of));
         let leaves = |desk: &mut Desk, says: Result<bool, SignInFailure>| {
             desk.user.outs.lock().unwrap().push(says);
             let out = desk.signs_out(&notes).run().map(|out| desk.books(out, &now).unwrap());
@@ -466,6 +467,58 @@ mod tests {
         let again = done(desk.signs_in(&notes)).unwrap();
         assert!(is_said(&desk, &notes), "nobody has recorded it yet");
         assert_eq!((desk.books(again, &now), is_said(&desk, &notes)), (Ok(true), false));
+    }
+
+    /// The ledger hears nothing of the account with a connector the user wrote, and whoever lists that all of it.
+    #[test]
+    fn the_account_with_a_connector_the_user_wrote_stands_with_that_and_not_in_the_ledger() {
+        let (engine, starts) = (Some(EngineGeneration::new(1)), Starts::default());
+        let text = |text: &str| Sha256Digest::hash_bytes(text.as_bytes());
+        let is_written = |own: &mut WrittenConnectors, as_: &str| {
+            own.now_on(BTreeMap::from([(String::from("docs"), text(as_))]), &starts);
+        };
+        let mut own = WrittenConnectors::default();
+        is_written(&mut own, "one");
+        let mut desk = Desk::new();
+        let is = |own: &WrittenConnectors, desk: &Desk| {
+            let state = &own.states(engine, Works::Unseen, &starts, &desk.accounts)["docs"];
+            [state.wants_sign_in(None), state.is_signed_in, state.is_unconfirmed]
+        };
+        let books = |own: &mut WrittenConnectors, desk: &mut Desk, done: AccountDone| {
+            let (now, connected) = (InUse { written: own.on().clone(), ..InUse::default() }, desk.connected());
+            assert!(done.is_up_to_the_engine());
+            let change = desk.accounts.book(done, &now, &connected, NOON)?.expect("it counts");
+            assert_eq!(change.records, []);
+            own.account_changed(&change, engine);
+            Ok::<_, NotBooked>(())
+        };
+        let signs_in = |own: &WrittenConnectors, desk: &mut Desk| {
+            let by = Arc::<User>::clone(&desk.user);
+            done(desk.accounts.sign_in(by, own.account("docs").unwrap(), true)).unwrap()
+        };
+
+        let seen = Seen { by: engine, revision: text("one"), works: Works::NeedsSignIn };
+        assert!(own.hear("docs", WrittenWord { seen, is_signed_in: false }, engine));
+        assert_eq!((is(&own, &desk), own.account("search")), ([true, false, false], None));
+        let finished = signs_in(&own, &mut desk);
+        books(&mut own, &mut desk, finished).unwrap();
+        assert_eq!(is(&own, &desk), [false, true, false]);
+
+        // The service does not confirm that they are out.
+        desk.user.outs.lock().unwrap().push(Ok(false));
+        let by = Arc::<User>::clone(&desk.user);
+        let out = desk.accounts.sign_out(by, own.account("docs").unwrap()).run().unwrap();
+        books(&mut own, &mut desk, out).unwrap();
+        assert_eq!(is(&own, &desk), [true, false, true]);
+
+        // It is written anew while they sign in: that may be another service.
+        let finished = signs_in(&own, &mut desk);
+        is_written(&mut own, "two");
+        assert_eq!(books(&mut own, &mut desk, finished), Err(CANCELLED));
+        assert_eq!(is(&own, &desk), [false; 3]);
+        let finished = signs_in(&own, &mut desk);
+        books(&mut own, &mut desk, finished).unwrap();
+        assert_eq!(is(&own, &desk), [false, true, false]);
     }
 
     #[test]

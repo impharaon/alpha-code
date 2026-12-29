@@ -310,8 +310,8 @@ fn a_connector_without_tools_says_how_it_is_and_has_what_gets_it_going() {
     let mut rt = runtime(page(ready(connectors())));
     let key = "customization/installed/all/package:kit/mcp:日历";
     assert_eq!(says(&rt, &format!("{key}:status")).1, "需要登录");
-    let sign_in =
-        FeatureAction::AuthorizeConnector { item: item("package:kit"), part: Some(String::from("mcp:日历")) };
+    let of = AccountOf::Package { item: item("package:kit"), part: Some(String::from("mcp:日历")) };
+    let sign_in = FeatureAction::AuthorizeConnector(of);
     assert_eq!(press(&mut rt, &format!("{key}:authorize")), Some(sign_in));
     assert!(control(&rt.state.props, "日历 · 整个服务").is_none());
 }

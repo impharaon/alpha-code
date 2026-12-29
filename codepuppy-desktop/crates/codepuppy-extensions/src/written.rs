@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::connection::{AuthorizationRequest, ConnectorOf};
+use crate::connector_accounts::{AccountChange, ConnectorAccounts};
 use crate::standing::{Seen, Standing, Works};
 use crate::start::{Diagnosis, Obstacle, Start, StartId, StartState, Starts};
 
@@ -14,9 +16,17 @@ use crate::start::{Diagnosis, Obstacle, Start, StartId, StartState, Starts};
 pub struct WrittenConnectors {
     /// Those that are on, by name, each with all that is written of it.
     on: BTreeMap<String, Sha256Digest>,
-    seen: BTreeMap<String, Seen>,
+    seen: BTreeMap<String, WrittenWord>,
     /// The starts of those that are written otherwise by now, or were off since, as they were before.
     outdated: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// What an engine says of one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrittenWord {
+    pub seen: Seen,
+    /// The user is signed in with its service. The engine alone keeps that, and the next one goes on with it.
+    pub is_signed_in: bool,
 }
 
 /// What the user has to know of one of them wherever they are, and can do something about.
@@ -35,6 +45,9 @@ pub struct WrittenState {
     listed: Works,
     /// Its start in each folder it was started in. A service elsewhere has none.
     starts: Vec<Start>,
+    pub is_signed_in: bool,
+    /// The user signed out last, and its service did not confirm that.
+    pub is_unconfirmed: bool,
 }
 
 impl WrittenState {
@@ -44,6 +57,11 @@ impl WrittenState {
         let here = self.starts.iter().find(|start| folder == Some(start.of.folder.as_str()));
         let start = here.or_else(|| self.starts.iter().min_by_key(|start| Works::from(&start.state).rank()));
         (start.map_or(self.listed, |start| Works::from(&start.state)), start)
+    }
+
+    /// Whether its service wants the user to sign in, whichever folder that was asked for in.
+    pub fn wants_sign_in(&self, folder: Option<&str>) -> bool {
+        self.trouble(folder) == Some(WrittenTrouble::SignIn)
     }
 
     /// What its start `of` stopped at, and what is known of that. One that is over by now, or that another one took the
@@ -71,7 +89,7 @@ impl WrittenConnectors {
     /// nothing of it any more, nor do those of the `starts` of the engine that runs that were its own. Returns whether it
     /// is about others than before.
     pub fn now_on(&mut self, on: BTreeMap<String, Sha256Digest>, starts: &Starts) -> bool {
-        self.seen.retain(|name, seen| on.get(name) == Some(&seen.revision));
+        self.seen.retain(|name, word| on.get(name) == Some(&word.seen.revision));
         for (name, _) in self.on.iter().filter(|(name, revision)| on.get(*name) != Some(revision)) {
             let attempts = starts.of(name).map(|start| start.of.attempt.clone());
             self.outdated.insert(name.clone(), attempts.collect());
@@ -84,29 +102,52 @@ impl WrittenConnectors {
         &self.on
     }
 
-    /// Keeps what an engine `seen` says of the one called `name`. Returns whether that is news.
-    pub fn hear(&mut self, name: &str, seen: Seen, present: Option<EngineGeneration>) -> bool {
-        self.on.get(name) == Some(&seen.revision)
-            && seen.takes_over(self.seen.get(name), present)
-            && self.seen.insert(name.to_owned(), seen) != Some(seen)
+    /// Keeps the `word` of an engine of the one called `name`. Returns whether that is news.
+    pub fn hear(&mut self, name: &str, word: WrittenWord, present: Option<EngineGeneration>) -> bool {
+        self.on.get(name) == Some(&word.seen.revision)
+            && word.seen.takes_over(self.seen.get(name).map(|before| &before.seen), present)
+            && self.seen.insert(name.to_owned(), word) != Some(word)
     }
 
-    /// How each that is on is, with the engine `present` running and the `starts` it tells of. One it says nothing of is
-    /// as far as that engine has `read` the configuration as it is now.
+    /// What is asked of the user's account with the one called `name`. `None` for one that is not on.
+    pub fn account(&self, name: &str) -> Option<AuthorizationRequest> {
+        let of = ConnectorOf::Written { name: name.to_owned(), written: *self.on.get(name)? };
+        Some(AuthorizationRequest { of, name: name.to_owned(), project: None, connector: name.to_owned() })
+    }
+
+    /// Where the `change` is of one of them the user signed in to it with the engine `by`, or out of it: what was heard of
+    /// it before was heard with the account before.
+    pub fn account_changed(&mut self, change: &AccountChange, by: Option<EngineGeneration>) {
+        if let ConnectorOf::Written { name, written } = &change.of
+            && self.on.get(name) == Some(written)
+        {
+            let works = if change.is_out { Works::NeedsSignIn } else { Works::Unseen };
+            let seen = Seen { by, revision: *written, works };
+            self.seen.insert(name.clone(), WrittenWord { seen, is_signed_in: !change.is_out });
+        }
+    }
+
+    /// How each that is on is, with the engine `present` running, the `starts` it tells of and what the user did with their
+    /// `accounts`. One it says nothing of is as far as that engine has `read` the configuration as it is now.
     pub fn states(
         &self,
         present: Option<EngineGeneration>,
         read: Works,
         starts: &Starts,
+        accounts: &ConnectorAccounts,
     ) -> BTreeMap<String, WrittenState> {
         let state = |(name, revision): (&String, &Sha256Digest)| {
-            let said = self.seen.get(name).map(|seen| seen.now(present, revision));
+            let word = self.seen.get(name);
+            let said = word.map(|word| word.seen.now(present, revision));
             let is_outdated =
                 |start: &Start| self.outdated.get(name).is_some_and(|attempts| attempts.contains(&start.of.attempt));
             let counts = |start: &&Start| start.state != StartState::Over && !is_outdated(start);
             let starts = starts.of(name).filter(counts).cloned().collect();
             let listed = said.filter(|said| *said != Works::Unseen).unwrap_or(read);
-            (name.clone(), WrittenState { listed, starts })
+            let is_signed_in = word.is_some_and(|word| word.is_signed_in);
+            let of = ConnectorOf::Written { name: name.clone(), written: *revision };
+            let is_unconfirmed = accounts.is_unconfirmed(&of);
+            (name.clone(), WrittenState { listed, starts, is_signed_in, is_unconfirmed })
         };
         self.on.iter().map(state).collect()
     }
@@ -132,6 +173,11 @@ mod tests {
         connectors.iter().map(|(name, text)| ((*name).to_owned(), written(text))).collect()
     }
 
+    /// What an engine says of one nobody is signed in to, as it is written in `text`.
+    fn said(by: Option<EngineGeneration>, text: &str, works: Works) -> WrittenWord {
+        WrittenWord { seen: Seen { by, revision: written(text), works }, is_signed_in: false }
+    }
+
     fn of(works: &[(&str, Works)]) -> BTreeMap<String, Works> {
         works.iter().map(|(name, works)| ((*name).to_owned(), *works)).collect()
     }
@@ -139,7 +185,7 @@ mod tests {
     impl WrittenConnectors {
         /// How each is where nothing was started.
         fn works(&self, present: Option<EngineGeneration>, read: Works) -> BTreeMap<String, Works> {
-            let states = self.states(present, read, &Starts::default()).into_iter();
+            let states = self.states(present, read, &Starts::default(), &ConnectorAccounts::default()).into_iter();
             states.map(|(name, state)| (name, state.in_folder(None).0)).collect()
         }
     }
@@ -155,7 +201,7 @@ mod tests {
         let (none, mut own) = (Starts::default(), WrittenConnectors::default());
         assert!(own.now_on(on(&[("docs", "one"), ("search", "one")]), &none));
         assert!(!own.now_on(on(&[("docs", "one"), ("search", "one")]), &none), "nothing else is written");
-        let seen = |text: &str, works| Seen { by: engine, revision: written(text), works };
+        let seen = |text: &str, works| said(engine, text, works);
         assert!(own.hear("docs", seen("one", Works::Yes), engine));
         assert!(!own.hear("docs", seen("one", Works::Yes), engine), "it said so before");
         assert!(own.hear("search", seen("one", Works::NeedsSignIn), engine));
@@ -177,7 +223,7 @@ mod tests {
         let engine = Some(EngineGeneration::new(1));
         let (none, mut own) = (Starts::default(), WrittenConnectors::default());
         own.now_on(on(&[("docs", "one")]), &none);
-        assert!(own.hear("docs", Seen { by: engine, revision: written("one"), works: Works::Yes }, engine));
+        assert!(own.hear("docs", said(engine, "one", Works::Yes), engine));
         own.now_on(on(&[("docs", "one"), ("search", "one")]), &none);
         for read in [Works::Loading, Works::NotLoaded] {
             assert_eq!(own.works(engine, read), of(&[("docs", Works::Yes), ("search", read)]));
@@ -189,12 +235,12 @@ mod tests {
         let engine = Some(EngineGeneration::new(1));
         let (mut starts, mut own) = (Starts::default(), WrittenConnectors::default());
         own.now_on(on(&[("docs", "one"), ("search", "one")]), &starts);
-        assert!(own.hear("docs", Seen { by: engine, revision: written("one"), works: Works::Failed(None) }, engine));
+        assert!(own.hear("docs", said(engine, "one", Works::Failed(None)), engine));
         let stopped = StartState::Stopped(Obstacle::ProgramMissing(String::from("uvx")));
         starts.hear(start("/a", "docs", "1", StartState::Connected), 3);
         starts.hear(start("/b", "docs", "2", stopped.clone()), 2);
         let docs = |own: &WrittenConnectors, starts: &Starts, folder| {
-            let states = own.states(engine, Works::Loading, starts);
+            let states = own.states(engine, Works::Loading, starts, &ConnectorAccounts::default());
             let (works, start) = states["docs"].in_folder(folder);
             (works, start.map(|start| start.of.attempt.clone()))
         };
@@ -206,7 +252,7 @@ mod tests {
         // A press on what it said helps against that start, as long as it is the one that stopped there.
         let is_helped = |starts: &Starts, folder, attempt| {
             let of = start(folder, "docs", attempt, StartState::Connecting).of;
-            own.states(engine, Works::Loading, starts)["docs"].stopped(&of).is_some()
+            own.states(engine, Works::Loading, starts, &ConnectorAccounts::default())["docs"].stopped(&of).is_some()
         };
         assert_eq!(
             [("/a", "1"), ("/b", "2"), ("/b", "0")].map(|(at, one)| is_helped(&starts, at, one)),
@@ -218,7 +264,10 @@ mod tests {
         starts.hear(start("/b", "docs", "3", StartState::Over), 1);
         assert!(!is_helped(&starts, "/b", "2"), "another one took its place");
         assert_eq!(docs(&own, &starts, Some("/b")), (Works::Failed(None), None), "as the engine lists it");
-        assert_eq!(own.states(engine, Works::Loading, &starts)["search"].in_folder(None), (Works::Loading, None));
+        assert_eq!(
+            own.states(engine, Works::Loading, &starts, &ConnectorAccounts::default())["search"].in_folder(None),
+            (Works::Loading, None)
+        );
     }
 
     #[test]
@@ -228,7 +277,7 @@ mod tests {
         starts.hear(start("/a", "search", "2", StartState::Stopped(Obstacle::FolderMissing)), 1);
         let mut own = WrittenConnectors::default();
         let attempts = |own: &WrittenConnectors, starts: &Starts| {
-            let states = own.states(None, Works::Unseen, starts).into_values();
+            let states = own.states(None, Works::Unseen, starts, &ConnectorAccounts::default()).into_values();
             let of = |state: WrittenState| state.in_folder(None).1.map(|start| start.of.attempt.clone());
             states.map(of).collect::<Vec<_>>()
         };
@@ -250,6 +299,8 @@ mod tests {
         let state = |listed, starts: &[&Start]| WrittenState {
             listed,
             starts: starts.iter().map(|start| (*start).clone()).collect(),
+            is_signed_in: false,
+            is_unconfirmed: false,
         };
         let stopped = |folder, obstacle| start(folder, "docs", "1", StartState::Stopped(obstacle));
         let missing = stopped("/a", Obstacle::FolderMissing);

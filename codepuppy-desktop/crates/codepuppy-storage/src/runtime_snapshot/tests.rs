@@ -15,6 +15,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, HostCodeA
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_extensions::connection::ConnectorOf;
 use codepuppy_extensions::recovery::StoredQuarantine;
 use codepuppy_extensions::supervisor::{Trip, TripReason};
 use serde_json::{Value, json};
@@ -395,6 +396,33 @@ fn a_connector_is_started_anew_once_anything_it_is_started_from_is_another() {
         assert!(package.connectors().is_empty());
         assert_eq!(package.connectors_among(|_| true), std::slice::from_ref(&connector), "the user still has it");
     }
+}
+
+/// The engine is asked for it by its own name and the place the package is for, and the user is told the name they know.
+#[test]
+fn an_account_is_with_a_connector_as_the_engine_has_it_and_one_without_a_service_has_none() {
+    let ledger = ledger("snapshot-account");
+    let plugin_data = ledger.layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = ledger.db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let mut package = snapshot.package(&key(&seed_manifest("package:video"), &LedgerScope::Global)).unwrap().clone();
+    let [process] = package.connectors().try_into().unwrap();
+    assert_eq!(package.account(&process), None, "it runs on this computer");
+
+    package.entries[0].entry = json!({
+        "kind": "mcp", "id": "mcp:notes", "sourceName": "Notes", "transport": "streamable-http",
+        "url": ["https://notes.example/mcp"],
+    });
+    let [notes] = package.connectors().try_into().unwrap();
+    let of_the_project = snapshot.package(&key(&seed_manifest("package:dev-kit"), &project_scope())).unwrap();
+    for (scope, project) in [(package.scope.clone(), None), (of_the_project.scope.clone(), Some(project().1))] {
+        package.scope = scope;
+        let account = package.account(&notes).unwrap();
+        assert_eq!(Some(account.of), ConnectorOf::in_package(&package.key().unwrap(), &notes));
+        assert_eq!((account.name.as_str(), account.project), ("codepuppy-video", project));
+        assert_eq!(account.connector, "Notes");
+    }
+    package.entries[0].host_name = None;
+    assert_eq!(package.account(&notes), None, "the engine does not have it");
 }
 
 #[test]

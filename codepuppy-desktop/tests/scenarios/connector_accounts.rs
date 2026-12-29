@@ -1,7 +1,8 @@
-//! Scenario (`customization.sign-in-dialog`, `customization.connector-account`, `chat.connector-sign-in`): a connector whose
-//! service wants a sign-in, behind the engine of this repository. What the user is shown and can press in the dialog, on
-//! the page of the connector and on a step of a chat, what the service is asked for by whom, and that no key of it stands
-//! on a page, in a log or in a file beside the one the engine keeps its keys in.
+//! Scenario (`customization.sign-in-dialog`, `customization.connector-account`, `customization.own-connector-sign-in`,
+//! `chat.connector-sign-in`): a connector whose service wants a sign-in, behind the engine of this repository. What the
+//! user is shown and can press in the dialog, on the page of the connector and on a step of a chat, what the service is
+//! asked for by whom, and that no key of it stands on a page, in a log or in a file beside the one the engine keeps its
+//! keys in.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -30,13 +31,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use asking::*;
-use candidate::ENGINE_PATIENCE;
+use candidate::{ENGINE_PATIENCE, Machine};
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_desktop::{Place, Surface, WindowShell};
 use codepuppy_ui::Message;
-use codepuppy_ui::components::{SettingRow, StepDetail, TextField, TurnStep, open_key};
+use codepuppy_ui::components::{DirectoryRow, SettingRow, StepDetail, TextField, TurnStep, open_key};
 use codepuppy_ui::host::{Key, KeyEvent, Mods, Runtime};
 use entrypoints::*;
 use feature_customization::sign_in::{SIGN_IN, SIGN_IN_ADDRESS};
+use feature_customization::{Written, written_key};
 use serde_json::{Value, json};
 use stand_in::unfolds;
 use support::*;
@@ -61,6 +64,8 @@ struct Service {
     keeps: bool,
     /// The key of every call of its tool.
     calls: Vec<String>,
+    /// The team each of them named in a header.
+    teams: Vec<String>,
 }
 
 /// A service that lets in who signed in with it (the one of
@@ -178,6 +183,7 @@ impl Service {
             }
             "tools/call" => {
                 self.calls.push(key.to_owned());
+                self.teams.push(asked.headers.get("x-team").cloned().unwrap_or_default());
                 says("result", json!({ "content": [{ "type": "text", "text": "it is noted" }] }))
             }
             "ping" => says("result", json!({})),
@@ -187,21 +193,26 @@ impl Service {
 }
 
 impl Notes {
-    /// The user of `run` has it from a file of another program, and is on its page.
-    fn joins(run: &mut Run<'_>) -> Self {
+    /// It runs on `machine`, at this address.
+    fn serves(machine: &Machine) -> (Self, String) {
         let service = Arc::<Mutex<Service>>::default();
         let answers = Arc::clone(&service);
-        let gateway = &run.machine.gateway;
-        gateway.serves_beside(move |asked| answers.lock().unwrap().answer(asked));
+        machine.gateway.serves_beside(move |asked| answers.lock().unwrap().answer(asked));
+        (Self(service), format!("{}/{NAME}/mcp", machine.gateway.origin()))
+    }
+
+    /// The user of `run` has it from a file of another program, and is on its page.
+    fn joins(run: &mut Run<'_>) -> Self {
+        let (notes, address) = Self::serves(run.machine);
         let file = run.machine.world.root.path.join("servers.json");
-        let connector = json!({ "type": "http", "url": format!("{}/{NAME}/mcp", gateway.origin()) });
+        let connector = json!({ "type": "http", "url": address });
         write(&file, json!({ "mcpServers": { NAME: connector } }).to_string().as_bytes());
         go(&mut run.chat, Surface::Customization);
         press(&mut run.chat, "app/customize-connectors");
         import_from(&mut run.chat, file.to_str().unwrap());
         press(&mut run.chat, "customization/consent:allow");
         shows_it(run);
-        Self(service)
+        notes
     }
 
     fn did(&self) -> MutexGuard<'_, Service> {
@@ -298,6 +309,16 @@ fn files_with_a_key(place: &Path) -> Vec<String> {
     found
 }
 
+/// No key of the service is on the screen, or in a file beside the one the engine keeps its keys in.
+#[track_caller]
+fn keeps_the_keys(run: &Run<'_>) {
+    let words = run.chat.elements().into_iter().filter_map(|info| info.text).collect::<String>();
+    assert!(!words.contains(KEY));
+    let mut found = files_with_a_key(&run.machine.world.root.path);
+    found.retain(|name| !name.starts_with("opencode") || !name.contains(".db"));
+    assert_eq!(found, Vec::<String>::new());
+}
+
 /// The model of `run` has the connector add a note as the call `name`. What it is told of that.
 fn adds(run: &mut Run<'_>, name: &str) -> String {
     let call = ("execute", json!({ "code": format!("return await tools.{NAME}.add({{}})") }));
@@ -390,12 +411,95 @@ fn a_user_signs_in_to_a_connector_takes_another_account_there_and_leaves_it() {
     assert_eq!(says(&run), purpose);
     choose_in(&mut run.chat, &menu, Message::AccountSignOut);
     comes(&mut run, ":authorize");
+    keeps_the_keys(&run);
+    run.quits();
+}
 
-    let words = run.chat.elements().into_iter().filter_map(|info| info.text).collect::<String>();
-    assert!(!words.contains(KEY));
-    let mut found = files_with_a_key(&machine.world.root.path);
-    found.retain(|name| !name.starts_with("opencode") || !name.contains(".db"));
-    assert_eq!(found, Vec::<String>::new());
+/// A service the user wrote into their configuration, with the client they have there and a header it wants. The sign-in
+/// goes by both, their file stays as it is, and their account there is theirs to see to as that with an extension is.
+#[test]
+fn a_user_signs_in_to_a_connector_they_wrote_themselves_and_leaves_it() {
+    let machine = machine("own-connector-account");
+    let (notes, address) = Notes::serves(&machine);
+    let server = json!({
+        "type": "remote", "url": address, "headers": { "X-Team": "atelier" }, "oauth": { "client_id": "client-of-mine" },
+    });
+    let written = json!({ "mcp": { "servers": { NAME: server } } }).to_string();
+    let file = machine.world.root.compose().layout.path(LayoutKey::Config).to_path_buf();
+    write(&file, written.as_bytes());
+    let mut run = Run::start(&machine);
+    let row = written_key(&Written::Connector(NAME.to_owned()));
+    let [sign_in, menu] = ["authorize", "menu"].map(|part| format!("{row}:{part}"));
+    let says = |rt: &Runtime<WindowShell>| {
+        let row = node(rt, &row)?;
+        <&DirectoryRow>::try_from(&row).ok()?.description.as_ref().map(words_of)
+    };
+    let lists_it = |run: &mut Run<'_>| {
+        go(&mut run.chat, Surface::Customization);
+        press(&mut run.chat, "app/customize-connectors");
+    };
+    let comes_to_say = |run: &mut Run<'_>, word: Message| {
+        until_within(&mut run.chat, ENGINE_PATIENCE, word.key(), |rt| says(rt).as_deref() == Some(word.key()));
+    };
+    let is_in = |run: &mut Run<'_>| {
+        until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the sign-in", |rt| !is_open(rt));
+        comes_to_say(run, Message::CustomizationWrittenReady);
+    };
+
+    // A page the user left open belongs to nothing any more. They hand in where the next one ended.
+    lists_it(&mut run);
+    comes(&mut run, &sign_in);
+    let given_up = page_after(&mut run, |rt| press_only(rt, &sign_in));
+    press(&mut run.chat, CANCEL);
+    let late = goes_to(&agreed(&given_up));
+    assert!(late.is_none_or(|status| status >= 400), "{late:?}");
+    let page = page_after(&mut run, |rt| press_only(rt, &sign_in));
+    assert_eq!((field(&page, "client_id").as_str(), notes.did().given), ("client-of-mine", 0));
+    hands_in(&mut run.chat, &agreed(&page));
+    is_in(&mut run);
+    assert!(adds(&mut run, "first").contains("it is noted"));
+
+    // Another account. The one there is stays for as long as the next one is not complete.
+    lists_it(&mut run);
+    page_after(&mut run, |rt| choose_only(rt, &menu, Message::ConnectorAccountChange));
+    press(&mut run.chat, CANCEL);
+    assert!(adds(&mut run, "still").contains("it is noted"));
+    lists_it(&mut run);
+    let next = page_after(&mut run, |rt| choose_only(rt, &menu, Message::ConnectorAccountChange));
+    assert_eq!(goes_to(&agreed(&next)), Some(200));
+    is_in(&mut run);
+    assert!(adds(&mut run, "other").contains("it is noted"));
+    let [one, two] = [1, 2].map(|number| format!("{KEY}call-{number}"));
+    assert_eq!(notes.did().calls, [one.clone(), one, two]);
+    assert_eq!(notes.did().teams, ["atelier"; 3]);
+    assert_eq!(notes.did().clients, Vec::<String>::new(), "they have a client there");
+
+    // They leave it: the service gets back what it gave, and the connector asks for it from then on.
+    lists_it(&mut run);
+    choose_in(&mut run.chat, &menu, Message::AccountSignOut);
+    comes(&mut run, &sign_in);
+    assert!(notes.did().taken_back.iter().any(|key| key.ends_with("-2")), "{:?}", notes.did().taken_back);
+    assert!(!adds(&mut run, "gone").contains("it is noted"));
+
+    // It does not answer as they leave it once more: the row says that it did not confirm that, until they are signed in
+    // again.
+    let signs_in = |run: &mut Run<'_>| {
+        let page = page_after(run, |rt| press_only(rt, &sign_in));
+        assert_eq!(goes_to(&agreed(&page)), Some(200));
+        is_in(run);
+    };
+    lists_it(&mut run);
+    signs_in(&mut run);
+    notes.did().keeps = true;
+    choose_in(&mut run.chat, &menu, Message::AccountSignOut);
+    comes_to_say(&mut run, Message::ConnectorAccountUnconfirmed);
+    assert!(!adds(&mut run, "gone too").contains("it is noted"));
+    assert_eq!(notes.did().calls.len(), 3);
+    lists_it(&mut run);
+    signs_in(&mut run);
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "what they wrote is theirs");
+    keeps_the_keys(&run);
     run.quits();
 }
 

@@ -6,6 +6,7 @@ use std::path::Path;
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::change::ConnectorTurn;
+use codepuppy_extensions::connection::{AuthorizationRequest, ConnectorOf};
 use codepuppy_extensions::definition::{ConnectorDefinition, cloud_entries, connector_definitions};
 use codepuppy_extensions::key::{PackageKey, counts_in};
 use serde_json::{Value, json};
@@ -76,6 +77,16 @@ impl RuntimePackage {
             project: self.project(),
             setup: self.setup_of(entry),
             is_on: true,
+        })
+    }
+
+    /// What is asked of the user's account with its `connector`. `None` for one nobody signs in to.
+    pub fn account(&self, connector: &ConnectorDefinition) -> Option<AuthorizationRequest> {
+        Some(AuthorizationRequest {
+            of: ConnectorOf::in_package(&self.key()?, connector)?,
+            name: self.entry_of(connector)?.host_name.clone()?,
+            project: self.project(),
+            connector: connector.name.clone(),
         })
     }
 

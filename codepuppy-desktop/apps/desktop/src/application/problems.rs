@@ -2,7 +2,7 @@
 //! off the extensions and the models whenever it is shown, and is gone as soon as they work again.
 
 use codepuppy_extensions::standing::PackageTrouble;
-use feature_customization::{CustomizationChannel, ItemRef};
+use feature_customization::{AccountOf, CustomizationChannel, ItemRef};
 
 use super::*;
 use crate::bindings::problems::{self as problems_binding, Problem};
@@ -61,11 +61,13 @@ impl DesktopHost {
             Some(Problem::Start(of, obstacle)) if obstacle.way_on().is_some() => {
                 return self.core.borrow_mut().help_start(window, &of);
             }
-            Some(Problem::Start(..) | Problem::Connector { .. }) => {
+            Some(problem @ (Problem::Start(..) | Problem::Connector { .. })) => {
                 self.set_surface(window, Surface::Customization);
-                let (channel, mut core) = (Some(CustomizationChannel::Connectors), self.core.borrow_mut());
-                core.own::<ExtensionsScope>().show_package(window, channel, None);
-                return Ok(());
+                let channel = Some(CustomizationChannel::Connectors);
+                self.core.borrow_mut().own::<ExtensionsScope>().show_package(window, channel, None);
+                let Problem::Connector { name, wants_sign_in: true } = problem else { return Ok(()) };
+                let of = AccountOf::Written(name);
+                return self.customization_action(window, CustomizationAction::AuthorizeConnector(of));
             }
             Some(Problem::Package { item, trouble, .. }) => (item, trouble),
         };
@@ -78,7 +80,8 @@ impl DesktopHost {
         }
         match trouble {
             PackageTrouble::NeedsSignIn => {
-                self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: None })
+                let of = AccountOf::Package { item, part: None };
+                self.customization_action(window, CustomizationAction::AuthorizeConnector(of))
             }
             PackageTrouble::Disconnected => {
                 self.customization_action(window, CustomizationAction::TestConnection { item, part: None })

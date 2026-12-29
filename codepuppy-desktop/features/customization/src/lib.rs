@@ -32,6 +32,7 @@ mod start;
 mod tools;
 mod written;
 
+pub use account::AccountOf;
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use calls::{CALLS_AGAIN, CALLS_MORE, CallView, CallsPress, CallsView};
 pub use card::{installed_key, offer_key, part_key};
@@ -681,20 +682,11 @@ pub enum FeatureAction {
     /// Opens the configuration with the user's editor.
     OpenConfiguration,
     GrantProjectTrust(ProjectId),
-    /// Signs in with the service of this connector, or without one of the first that waits for it.
-    AuthorizeConnector {
-        item: ItemRef,
-        part: Option<String>,
-    },
+    /// Signs in with the service of this connector.
+    AuthorizeConnector(AccountOf),
     /// Signs in to this connector with another account, which takes the place of the one there is.
-    ChangeConnectorAccount {
-        item: ItemRef,
-        part: String,
-    },
-    SignOutConnector {
-        item: ItemRef,
-        part: String,
-    },
+    ChangeConnectorAccount(AccountOf),
+    SignOutConnector(AccountOf),
     /// Tests this connector, or without one all of them.
     TestConnection {
         item: ItemRef,
@@ -794,9 +786,9 @@ impl FeatureAction {
             | Self::ToggleWritten { .. }
             | Self::RemoveWritten(_)
             | Self::OpenConfiguration
-            | Self::AuthorizeConnector { .. }
-            | Self::ChangeConnectorAccount { .. }
-            | Self::SignOutConnector { .. }
+            | Self::AuthorizeConnector(_)
+            | Self::ChangeConnectorAccount(_)
+            | Self::SignOutConnector(_)
             | Self::ResetQuarantine(_)
             | Self::RefreshCatalog
             | Self::ReadAgain
@@ -878,7 +870,7 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
         INSTALLED_REMOVE => FeatureAction::Uninstall(item()?),
         INSTALLED_AUTHORIZE => {
             let package = installed().filter(is(RuntimeStatus::NeedsAuth))?;
-            FeatureAction::AuthorizeConnector { item: package.item.clone(), part: None }
+            FeatureAction::AuthorizeConnector(AccountOf::Package { item: package.item.clone(), part: None })
         }
         INSTALLED_RESET => {
             FeatureAction::ResetQuarantine(installed().filter(is(RuntimeStatus::Quarantined))?.item.clone())
@@ -914,7 +906,8 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
         }
         PART_AUTHORIZE => {
             let (package, part) = props.part_at(index)?;
-            FeatureAction::AuthorizeConnector { item: package.item.clone(), part: Some(part.id.clone()) }
+            let (item, part) = (package.item.clone(), Some(part.id.clone()));
+            FeatureAction::AuthorizeConnector(AccountOf::Package { item, part })
         }
         PART_TEST => {
             let (package, part) = props.part_at(index)?;

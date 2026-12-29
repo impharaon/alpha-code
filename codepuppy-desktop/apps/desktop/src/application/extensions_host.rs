@@ -79,8 +79,8 @@ use codepuppy_extensions::chat_install::{
     ChatInstall, ChatInstalls, ChatPackage, InChat, InstallFailure, InstallFault, PackageSource,
 };
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, ConnectionRecordV1, ConnectionRefusal, Connections, NoSignIn,
-    SignInCandidate, is_signed_in, next_sign_in, outstanding, sign_in_of,
+    AuthorizationFailure, ConnectionRecordV1, ConnectionRefusal, Connections, ConnectorOf, NoSignIn, is_signed_in,
+    next_sign_in, outstanding, sign_in_of,
 };
 use codepuppy_extensions::connector_accounts::{
     AccountDone, Authorizer, ConnectorAccounts, NotBooked, PendingSignIn, PendingSignOut,
@@ -89,9 +89,7 @@ use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::{ConvertedLocal, FieldMatch, LocalFileRefusal};
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
-use codepuppy_extensions::definition::{
-    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition,
-};
+use codepuppy_extensions::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition};
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
@@ -135,7 +133,7 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
-use codepuppy_extensions::written::{WrittenConnectors, WrittenState};
+use codepuppy_extensions::written::{WrittenConnectors, WrittenState, WrittenWord};
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
 use codepuppy_platform::{
@@ -500,12 +498,12 @@ pub enum ConnectorWord {
         seen: Seen,
     },
     /// Of the one of this name in the user's own configuration.
-    Written(String, Seen),
+    Written(String, WrittenWord),
 }
 
 impl ConnectorWord {
     pub fn is_starting(&self) -> bool {
-        let (Self::OfPackage { seen, .. } | Self::Written(_, seen)) = self;
+        let (Self::OfPackage { seen, .. } | Self::Written(_, WrittenWord { seen, .. })) = self;
         seen.works == Works::Loading
     }
 }
@@ -514,7 +512,8 @@ impl ConnectorWord {
 pub struct ListedConnectors {
     pub by: EngineGeneration,
     pub of_packages: Vec<Works>,
-    pub written: Vec<Works>,
+    /// Those the user wrote, each with whether it keeps a sign-in of theirs there.
+    pub written: Vec<(Works, bool)>,
 }
 
 /// A file of a project that a window shows, as it was read.
@@ -1497,7 +1496,9 @@ impl ExtensionsHost {
                 Some(ConnectorWord::OfPackage { package, entry, seen })
             });
             let written = names.into_iter().zip(written).zip(listed.written);
-            let written = written.map(|((name, revision), works)| ConnectorWord::Written(name, seen(revision, works)));
+            let written = written.map(|((name, revision), (works, is_signed_in))| {
+                ConnectorWord::Written(name, WrittenWord { seen: seen(revision, works), is_signed_in })
+            });
             of_packages.chain(written).collect()
         })
     }
@@ -1511,7 +1512,7 @@ impl ExtensionsHost {
                     let word = Begun { package, entry, step: BegunStep::Word(seen) };
                     now.holds(&word) && self.heard.hear((word.package, word.entry), seen, self.present())
                 }
-                ConnectorWord::Written(name, seen) => self.written.hear(&name, seen, self.present()),
+                ConnectorWord::Written(name, word) => self.written.hear(&name, word, self.present()),
             };
             is_new || is_news
         })
@@ -1558,6 +1559,7 @@ impl ExtensionsHost {
     /// that are on in it are those of `written`. Returns whether these are others than before.
     pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>) -> bool {
         let are_others = self.written.now_on(written, &self.starts());
+        self.end_what_is_out_of_use();
         let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
@@ -1627,7 +1629,7 @@ impl ExtensionsHost {
                 })
             })
         });
-        InUse { connectors: connectors.collect(), engine: self.present() }
+        InUse { connectors: connectors.collect(), written: self.written.on().clone(), engine: self.present() }
     }
 
     /// Where the connectors that are switched on go. One that waits is among them: its service is asked for the
@@ -1912,7 +1914,7 @@ impl ExtensionsHost {
             in_chats: self.chat_installs.in_chats(|account| self.installs.is_here(account)),
             skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
-            written: self.written.states(self.present(), self.reads_configuration(), &starts),
+            written: self.written.states(self.present(), self.reads_configuration(), &starts, &self.accounts),
             starts: starts.news(),
             turned: self.turns.turned().to_vec(),
             builtin: self.builtin().clone(),

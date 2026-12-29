@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, PackageId, ServerConnectionKey,
-    ServerEndpoint, ServerOwner, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, InstallScope, PackageId,
+    ServerConnectionKey, ServerEndpoint, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -49,8 +49,9 @@ use codepuppy_desktop::runtime::{
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
+    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf,
 };
+use codepuppy_extensions::key::PackageKey;
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::reach::ConnectorService;
@@ -565,12 +566,14 @@ fn desk_with(
 
 fn request() -> AuthorizationRequest {
     AuthorizationRequest {
-        package: PackageId::new(PACKAGE).unwrap(),
-        entry_id: "mcp:notes".into(),
+        of: ConnectorOf::Package {
+            package: PackageKey { id: PackageId::new(PACKAGE).unwrap(), scope: InstallScope::Global },
+            entry: "mcp:notes".into(),
+            login: LoginNeed { service_id: "notes".into(), server_url: ADDRESS.into() },
+        },
         name: "notes".into(),
         project: None,
         connector: "Notes".into(),
-        login: LoginNeed { service_id: "notes".into(), server_url: ADDRESS.into() },
     }
 }
 
@@ -607,6 +610,8 @@ fn signs_in(desk: &Desk, course: &SignInCourse) -> thread::JoinHandle<Result<Aut
 }
 
 const SIGN_IN: &str = "POST /api/integration/mcp_1/connect/oauth";
+/// What a sign-out has the engine do with the connector.
+const LEAVES: [&str; 2] = ["POST /api/experimental/mcp/notes/disconnect", "POST /api/experimental/mcp/notes/connect"];
 const GIVE_UP: &str = "DELETE /api/integration/mcp_1/connect/oauth/con_1";
 
 /// The browser that finished the sign-in and did not find its way back: the user opens the page again, or hands in the
@@ -716,8 +721,6 @@ fn a_sign_in_that_begins_anew_has_the_engine_register_there_again_and_takes_noth
 /// One that is off stays so.
 #[test]
 fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was() {
-    const LEAVES: [&str; 2] =
-        ["POST /api/experimental/mcp/notes/disconnect", "POST /api/experimental/mcp/notes/connect"];
     let said = || Said { state: "connected", signed_in: true, connects_to: "needs_auth", ..Said::default() };
     let engine = Engine::start(said());
     let desk_of_it = desk("signs-out", &engine);
@@ -733,6 +736,34 @@ fn a_sign_out_ends_the_sign_in_in_the_engine_and_leaves_the_connector_as_it_was(
     let failure = desk.connectors.sign_out(&request()).unwrap_err();
     assert_eq!(failure.fault, SignInFault::OutOfReach);
     assert!(engine.said.lock().unwrap().signed_in);
+}
+
+/// A connector the user wrote into the configuration the engine has from there. The sign-in is with that as it stands, and
+/// so is the way out: nobody tells the engine of another one. Whether it keeps a sign-in it says with how the connector is.
+#[test]
+fn the_user_signs_in_to_a_connector_of_their_own_and_out_of_it_as_the_engine_has_it() {
+    let own = |name: &str| {
+        let written = Sha256Digest::hash_bytes(b"as it is written");
+        let of = ConnectorOf::Written { name: name.into(), written };
+        AuthorizationRequest { of, name: name.into(), project: None, connector: name.into() }
+    };
+    let sign_in = vec!["pending", "complete"];
+    let engine = Engine::start(Said { state: "needs_auth", connects_to: "needs_auth", sign_in, ..Said::default() });
+    let desk = desk("own-account", &engine);
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let says = || launcher.listed(&[], &[String::from("notes")]).map(|listed| listed.written);
+    assert_eq!(says(), Some(vec![(Works::NeedsSignIn, false)]));
+    assert_eq!(authorize(&desk, &own("notes")).unwrap().service_id, "notes");
+    assert_eq!((engine.done(), says()), (vec![SIGN_IN.to_owned()], Some(vec![(Works::Yes, true)])));
+    assert_eq!(desk.connectors.sign_out(&own("notes")), Ok(false), "this engine cannot say what the service said");
+    assert_eq!((engine.done(), says()), (LEAVES.map(String::from).to_vec(), Some(vec![(Works::NeedsSignIn, false)])));
+    assert_eq!(engine.said.lock().unwrap().done_in, ["/work"; 3]);
+
+    // One it does not have stays as unknown to it.
+    let unknown = authorize(&desk, &own("another")).unwrap_err();
+    assert!(matches!(unknown, AuthorizationFailure::Failed(failure) if failure.fault == SignInFault::OutOfReach));
+    assert_eq!(engine.done(), Vec::<String>::new());
 }
 
 #[test]
@@ -1255,7 +1286,7 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
     // Of those the user has in the configuration it says how they are as well, and of no package under such a name.
     let own = ["tracker", "notes", "nowhere"].map(String::from);
     let of_the_user = |on: &[ConnectorLaunch]| launcher.listed(on, &own).map(|listed| listed.written);
-    let says_so = |tracker| Some(vec![tracker, Works::Unseen, Works::Unseen]);
+    let says_so = |tracker| Some([tracker, Works::Unseen, Works::Unseen].map(|works| (works, false)).to_vec());
     assert_eq!((of_the_user(&on), of_the_user(&[])), (says_so(Works::Failed(None)), says_so(Works::Failed(None))));
     for path in ["/work/a", "/work/b"] {
         let mut said = engine.said.lock().unwrap();

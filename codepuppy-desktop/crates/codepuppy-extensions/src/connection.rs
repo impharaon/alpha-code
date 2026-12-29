@@ -66,18 +66,41 @@ pub struct AuthorizedAccount {
     pub expires_at: Option<UtcTimestamp>,
 }
 
-/// One connector's request for the sign-in its definition requires.
+/// A connector the user can have an account with the service of.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectorOf {
+    /// The one with the id `entry` in the definition of a package, at the service of `login`.
+    Package { package: PackageKey, entry: String, login: LoginNeed },
+    /// The one they wrote into the configuration under this name, as it is `written`. What it signs in with stands there
+    /// or is up to its service: the engine alone goes by it, and nobody changes any of it.
+    Written { name: String, written: Sha256Digest },
+}
+
+impl ConnectorOf {
+    /// The `connector` of `package`, at the service it signs in with as it is set up now. `None` where that is none.
+    pub fn in_package(package: &PackageKey, connector: &ConnectorDefinition) -> Option<Self> {
+        let login = sign_in_of(connector)?;
+        Some(Self::Package { package: package.clone(), entry: connector.entry_id.clone(), login })
+    }
+}
+
+/// What is asked of the account with one connector: the sign-in its definition requires, another one, or the way out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizationRequest {
-    pub package: PackageId,
-    pub entry_id: String,
+    pub of: ConnectorOf,
     /// What the engine calls the connector.
     pub name: String,
     /// The project its package is installed for; `None` for one that is for everybody. Of two that are called the
     /// same it says which.
     pub project: Option<CanonicalDirectory>,
     pub connector: String,
-    pub login: LoginNeed,
+}
+
+impl AuthorizationRequest {
+    /// What an account with its service is kept by.
+    pub fn service_id(&self) -> &str {
+        if let ConnectorOf::Package { login, .. } = &self.of { &login.service_id } else { &self.name }
+    }
 }
 
 /// Why nothing was authorized.
@@ -357,16 +380,6 @@ pub(crate) fn signed_out(
     connected.into_iter().filter(is_meant).map(|record| record.without(component, at)).collect()
 }
 
-/// A connector the user may be asked to sign in for.
-#[derive(Clone, Debug)]
-pub struct SignInCandidate {
-    pub connector: ConnectorDefinition,
-    /// What it still waits for ([`outstanding`]).
-    pub waits_for: ConnectorNeeds,
-    /// Its service refused what is held or asks for a sign-in nobody announced.
-    pub is_asked: bool,
-}
-
 /// Why there is nobody to sign in for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSignIn {
@@ -375,19 +388,22 @@ pub enum NoSignIn {
     KeysFirst,
 }
 
-/// Which of `candidates` the user signs in for, and with what: the first that waits for a sign-in, or else the first
-/// whose service asked for one. One that `is_anew` takes the place of what they are signed in with, which nobody has to
-/// ask for.
-pub fn next_sign_in(
-    candidates: Vec<SignInCandidate>,
+/// Which of the `connectors` of a package the user signs in to: the first that waits for a sign-in, or else the first
+/// whose service refused what is held or asks for one nobody announced (`is_asked`). What each still waits for is in
+/// `unmet` ([`outstanding`]). One that `is_anew` takes the place of what they are signed in with, which nobody has to ask
+/// for.
+pub fn next_sign_in<'a>(
+    connectors: &'a [ConnectorDefinition],
+    unmet: &[(ConnectorDefinition, ConnectorNeeds)],
+    is_asked: impl Fn(&ConnectorDefinition) -> bool,
     is_anew: bool,
-) -> Result<(ConnectorDefinition, LoginNeed), NoSignIn> {
-    let waits = candidates.iter().any(|one| !one.waits_for.is_empty());
-    let found = candidates.iter().find_map(|one| Some((&one.connector, one.waits_for.login.clone()?)));
-    let asked = || candidates.iter().filter(|one| is_anew || one.is_asked);
-    let found = found.or_else(|| asked().find_map(|one| Some((&one.connector, sign_in_of(&one.connector)?))));
-    let (connector, login) = found.ok_or(if waits { NoSignIn::KeysFirst } else { NoSignIn::Nothing })?;
-    Ok((connector.clone(), login))
+) -> Result<&'a ConnectorDefinition, NoSignIn> {
+    let waits_for = |one: &ConnectorDefinition| unmet.iter().find(|(own, _)| own == one).map(|(_, needs)| needs);
+    let announced = connectors.iter().find(|one| waits_for(one).is_some_and(|needs| needs.login.is_some()));
+    let asked = || connectors.iter().find(|one| (is_anew || is_asked(one)) && sign_in_of(one).is_some());
+    let is_waiting = || connectors.iter().any(|one| waits_for(one).is_some_and(|needs| !needs.is_empty()));
+    let nobody = || if is_waiting() { NoSignIn::KeysFirst } else { NoSignIn::Nothing };
+    announced.or_else(asked).ok_or_else(nobody)
 }
 
 /// What a connector still has to be given: the needs of its definition no authorization covers.
@@ -678,16 +694,20 @@ mod tests {
 
     #[test]
     fn the_user_signs_in_for_what_waits_for_it_before_what_was_refused_and_after_its_keys() {
-        let candidate = |connector: ConnectorDefinition, waits_for: ConnectorNeeds, is_asked| SignInCandidate {
-            connector,
-            waits_for,
-            is_asked,
+        let candidate = |connector: ConnectorDefinition, waits_for: ConnectorNeeds, is_asked: bool| {
+            (connector, waits_for, is_asked)
         };
         let none = ConnectorNeeds::default;
         let docs = remote("mcp:docs", "https://docs.example/mcp", None);
         let notes = remote("mcp:notes", "https://notes.example/mcp", Some("notes"));
-        let next = |candidates, is_anew| {
-            next_sign_in(candidates, is_anew).map(|(connector, login)| (connector.entry_id, login.service_id))
+        let next = |candidates: Vec<(ConnectorDefinition, ConnectorNeeds, bool)>, is_anew| {
+            let connectors: Vec<_> = candidates.iter().map(|(connector, ..)| connector.clone()).collect();
+            let waits = candidates.iter().filter(|(_, needs, _)| !needs.is_empty());
+            let unmet: Vec<_> = waits.map(|(connector, needs, _)| (connector.clone(), needs.clone())).collect();
+            let is_asked =
+                |of: &ConnectorDefinition| candidates.iter().any(|(one, _, is_asked)| one == of && *is_asked);
+            let next = next_sign_in(&connectors, &unmet, is_asked, is_anew)?;
+            Ok((next.entry_id.clone(), sign_in_of(next).unwrap().service_id))
         };
         let found = |candidates| next(candidates, false);
         let silent = candidate(docs.clone(), none(), false);

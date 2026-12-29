@@ -8,10 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use crate::key::PackageKey;
-
-/// A connector: its package, and its entry there.
-type Connector = (PackageKey, String);
+use crate::sign_in::SignInTo;
 
 #[derive(Clone, Debug, Default)]
 pub struct SignInLine(Arc<Line>);
@@ -28,16 +25,16 @@ struct Places {
     /// How many there were so far. Each has that as its number, so none is ever given twice.
     given: u64,
     /// Those somebody stands at, each with the connector it is of.
-    taken: BTreeMap<u64, Connector>,
+    taken: BTreeMap<u64, SignInTo>,
     /// The last one of each connector of which the ledger has what was carried out.
-    booked: HashMap<Connector, u64>,
+    booked: HashMap<SignInTo, u64>,
 }
 
 /// A place in it, which is left when this is dropped.
 #[derive(Debug)]
 pub struct Place {
     line: SignInLine,
-    connector: Connector,
+    connector: SignInTo,
     number: u64,
 }
 
@@ -45,14 +42,13 @@ pub struct Place {
 #[derive(Debug)]
 pub struct CarriedOut {
     line: SignInLine,
-    connector: Connector,
+    connector: SignInTo,
     number: u64,
 }
 
 impl SignInLine {
-    /// The last place, for something the user just asked of the connector `entry` of `package`.
-    pub fn stand(&self, package: &PackageKey, entry: &str) -> Place {
-        let connector = (package.clone(), entry.to_owned());
+    /// The last place, for something the user just asked of the account with `connector`.
+    pub fn stand(&self, connector: SignInTo) -> Place {
         let mut places = self.places();
         places.given += 1;
         let number = places.given;
@@ -110,14 +106,15 @@ mod tests {
     use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 
     use super::*;
+    use crate::key::PackageKey;
 
     const SOON: Duration = Duration::from_secs(20);
 
-    fn package(project: Option<&str>) -> PackageKey {
+    fn connector(project: Option<&str>, entry: &str) -> SignInTo {
         let scope = project.map_or(InstallScope::Global, |project| InstallScope::Project {
             project_id: ProjectId::new(project).unwrap(),
         });
-        PackageKey { id: PackageId::new("acme:notes").unwrap(), scope }
+        SignInTo::Package(PackageKey { id: PackageId::new("acme:notes").unwrap(), scope }, Some(entry.to_owned()))
     }
 
     /// `place` says when its turn is, and is left after that once this was heard.
@@ -137,14 +134,17 @@ mod tests {
     #[test]
     fn what_is_asked_of_one_connector_is_carried_out_in_that_order_and_holds_up_no_other() {
         let line = SignInLine::default();
-        let first = line.stand(&package(None), "mcp:notes");
-        let [second, third, fourth] = [(); 3].map(|()| line.stand(&package(None), "mcp:notes"));
-        let of_another = line.stand(&package(None), "mcp:board");
-        let of_a_project = line.stand(&package(Some("a")), "mcp:notes");
+        let first = line.stand(connector(None, "mcp:notes"));
+        let [second, third, fourth] = [(); 3].map(|()| line.stand(connector(None, "mcp:notes")));
+        let of_another = line.stand(connector(None, "mcp:board"));
+        let of_a_project = line.stand(connector(Some("a"), "mcp:notes"));
+        let of_the_users = line.stand(SignInTo::Written(String::from("mcp:notes")));
 
         first.wait();
         assert!(waits(of_another).recv_timeout(SOON).is_ok(), "that is another connector");
-        assert!(waits(of_a_project).recv_timeout(SOON).is_ok(), "and so is this one");
+        for place in [of_a_project, of_the_users] {
+            assert!(waits(place).recv_timeout(SOON).is_ok(), "and so is this one");
+        }
         let [second, fourth] = [second, fourth].map(waits);
         // Whoever goes before it is their turn leaves nobody waiting for them, and lets nobody pass.
         drop(third);
@@ -157,10 +157,10 @@ mod tests {
         assert!(line.places().taken.is_empty());
 
         // The ledger hears of them the other way round.
-        let of_another = line.stand(&package(None), "mcp:board").carried_out();
+        let of_another = line.stand(connector(None, "mcp:board")).carried_out();
         assert!(fourth.counts());
         assert!(!second.counts(), "that is over by now");
         assert!(of_another.counts(), "another connector has its own");
-        assert!(line.stand(&package(None), "mcp:notes").carried_out().counts(), "so has what is asked afterwards");
+        assert!(line.stand(connector(None, "mcp:notes")).carried_out().counts(), "so has what is asked afterwards");
     }
 }

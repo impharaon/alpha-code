@@ -12,6 +12,9 @@ use super::*;
 const OPEN: &str = "customization/written-open";
 pub(crate) const SWITCH: &str = "customization/written-switch";
 pub(crate) const REMOVE: &str = "customization/written-remove";
+const AUTHORIZE: &str = "customization/written-authorize";
+const CHANGE: &str = "customization/written-account-change";
+const SIGN_OUT: &str = "customization/written-sign-out";
 /// That the configuration does not count, on the channels that list what the user wrote into it.
 pub const UNREAD_KEY: &str = "customization/written-unread";
 pub(crate) const CONFIGURATION_OPEN: &str = "customization.configuration.open";
@@ -48,6 +51,12 @@ pub struct WrittenView {
     pub failed_at: Option<Message>,
     /// How far the start of a connector on this computer is, or what it stopped at. That says more than the two above.
     pub start: Option<StartView>,
+    /// The service of a connector wants the user to sign in.
+    pub wants_sign_in: bool,
+    /// They are signed in there.
+    pub is_signed_in: bool,
+    /// They signed out last, and its service did not confirm that.
+    pub is_unconfirmed: bool,
 }
 
 /// Why what the configuration says now does not count.
@@ -91,7 +100,7 @@ fn state(own: &WrittenView) -> Option<Message> {
         RuntimeStatus::Ready => Some(Message::CustomizationWrittenReady),
         RuntimeStatus::Enabled => Some(Message::CustomizationStatusEnabled),
         RuntimeStatus::Failed => own.failed_at,
-        _ => None,
+        _ => own.is_unconfirmed.then_some(Message::ConnectorAccountUnconfirmed),
     }
 }
 
@@ -106,7 +115,11 @@ pub(crate) fn card(props: &ViewProps, at: usize) -> Option<Node> {
     let row = match &own.entry {
         Written::Connector(_) => {
             let turn_on = MenuItem::new(Message::CustomizationTurnOn).on(own.status.switched_on());
-            let menu = menu.item(turn_on.press((SWITCH, at))).separator().item(remove);
+            // Whoever has an account there sees to it here, as in the menu of a connector of an extension.
+            let account = [(Message::ConnectorAccountChange, CHANGE), (Message::AccountSignOut, SIGN_OUT)];
+            let account = account.into_iter().filter(|_| own.is_signed_in && !own.wants_sign_in);
+            let account = account.map(|(words, list)| MenuItem::new(words).press((list, at)));
+            let menu = menu.item(turn_on.press((SWITCH, at))).items(account).separator().item(remove);
             let start = own.start.as_ref();
             // One that works says nothing about it, as a package does not, and one with a start says it in its line.
             let (word, status) = own.status.word();
@@ -115,7 +128,9 @@ pub(crate) fn card(props: &ViewProps, at: usize) -> Option<Node> {
             let has_stopped = start.is_some_and(|start| start.stopped.is_some());
             let line = start.map(|start| start.line.clone().into()).or_else(|| state(own).map(ChoiceLabel::from));
             let help = start.and_then(|start| start.button(&key, at));
-            let actions = help.into_iter().chain([menu.into()]).collect();
+            let sign_in = Button::new(format!("{key}:authorize"), Message::CustomizationAuthorize).sm();
+            let sign_in = own.wants_sign_in.then(|| sign_in.press((AUTHORIZE, at)).into());
+            let actions = help.into_iter().chain(sign_in).chain([menu.into()]).collect();
             let logo = card::logo(&key, name, name, LogoSize::Medium);
             let row = row.description(line).in_trouble(has_stopped).lead(nodes![logo]).badge(badge).actions(actions);
             return Some(match start.and_then(|start| start.details(&key)) {
@@ -161,6 +176,9 @@ pub(crate) fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<Featu
             FeatureAction::ToggleWritten { entry: own.entry.clone(), enabled: !own.status.switched_on() }
         }
         REMOVE => FeatureAction::RemoveWritten(own()?.entry.clone()),
+        AUTHORIZE => FeatureAction::AuthorizeConnector(AccountOf::Written(own()?.entry.name().clone())),
+        CHANGE => FeatureAction::ChangeConnectorAccount(AccountOf::Written(own()?.entry.name().clone())),
+        SIGN_OUT => FeatureAction::SignOutConnector(AccountOf::Written(own()?.entry.name().clone())),
         _ => return None,
     })
 }

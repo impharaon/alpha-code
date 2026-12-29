@@ -975,6 +975,8 @@ pub struct Chat {
     pub updated: Option<u64>,
     /// The files its last turn changed so far, each as `GET /api/session/{id}/diff` says it.
     pub changed: Vec<Value>,
+    /// The next message goes into the turn whose changes these are, so that they stay.
+    pub keeps_changes: bool,
     /// Where it was taken back to, as the engine says it.
     pub revert: Value,
     /// Who its turns go to, as the engine was told last.
@@ -1179,7 +1181,9 @@ impl EngineState {
             "metadata": payload["metadata"], "files": payload["files"], "skills": payload["skills"],
         }));
         (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
-        chat.changed.clear();
+        if !chat.keeps_changes {
+            chat.changed.clear();
+        }
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
     }

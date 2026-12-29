@@ -3293,18 +3293,13 @@ fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
             tells("session.tool.success", json!({ "id": id, "metadata": metadata }));
         }
     }
-    // So many stand behind one line.
-    let folded = |rt: &Runtime<WindowShell>| {
-        let clock = |info: &codepuppy_ui::host::ElementInfo| {
-            info.key.as_deref().is_some_and(|key| key.ends_with(":steps:clock"))
-        };
-        let line = rt.elements().into_iter().find(clock)?;
-        let is_all = line.text.is_some_and(|text| text.starts_with("Step 3"));
-        is_all.then(|| line.key.unwrap().trim_end_matches(":clock").to_owned())
+    // A turn that runs lists the last ones, and those before them behind a line.
+    let earlier = |rt: &Runtime<WindowShell>| {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":steps:all"))
     };
-    until(&mut rt, "the three steps", |rt| folded(rt).is_some());
-    let fold = folded(&rt).unwrap();
-    press(&mut rt, &fold);
+    until(&mut rt, "the line for the first ones", |rt| earlier(rt).is_some());
+    let line = earlier(&rt).unwrap();
+    press(&mut rt, &line);
     let opens = |rt: &mut Runtime<WindowShell>, call: &str, words: &str| {
         let step = format!("conversation/item-tool:{call}");
         until(rt, call, |rt| element(rt, &step).is_some());

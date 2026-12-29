@@ -1219,7 +1219,7 @@ impl HostCore {
         let unwanted = self.cloud.host.held().transcripts.unwanted();
         for job in unwanted {
             // One that cannot be told now is with the next look.
-            self.record_stop(None, job, true).ok();
+            self.record_stop(job, true).ok();
         }
     }
 

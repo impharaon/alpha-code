@@ -24,8 +24,8 @@ use crate::outgoing::{
 use crate::service::probe_submission;
 use crate::unsent::UnsentTexts;
 use crate::{
-    CommandSent, ControlFailure, DomainError, DraftKey, EngineControl, EngineControlPort, PromptReconcilePort,
-    QueuedPrompt, ReconcileOutcome, SentCommand, SessionService, Snapshot, SubmissionRecord,
+    CommandSent, ControlFailure, DomainError, DraftKey, EngineControl, EngineControlPort, PreparedPrompt,
+    PromptReconcilePort, QueuedPrompt, ReconcileOutcome, SentCommand, SessionService, Snapshot, SubmissionRecord,
 };
 
 /// Whose a message is: who was signed in as it was pressed, and so who pays for it. Nothing that is learned later
@@ -692,6 +692,54 @@ impl SessionService {
         self.snapshot.outgoing.insert(id.clone(), rec);
         self.snapshot.unsent.given_back.insert(id.clone(), chat.clone());
         Some(())
+    }
+
+    /// Those in `texts` that nobody here could claim before, as they were sent.
+    pub(crate) fn given_back_of(&self, texts: &UnsentTexts) -> Vec<Unclear> {
+        let given_back = &self.snapshot.unsent.given_back;
+        texts.sent().filter(|sent| given_back.contains_key(&sent.submission.message_id)).collect()
+    }
+
+    /// What nobody here could claim is known by now as it was `sent`, with its files and all else the engine does not say:
+    /// the user has that instead. One they changed since, sent again or took away stays that way.
+    pub(crate) fn is_as_it_was_sent(&mut self, sent: Unclear) {
+        let Unclear { pressed, submission, draft: confirmed, comments, .. } = sent;
+        let id = submission.message_id.clone();
+        let numbers = comments.taken().iter().map(|comment| comment.id.0);
+        self.comments_written = numbers.fold(self.comments_written, u64::max);
+        let place = self.snapshot.unsent.untouched(&id).cloned();
+        let rec = self.snapshot.outgoing.get_mut(&id).filter(|rec| match rec.is_in_draft() {
+            true => place.is_some(),
+            false => rec.is_being_taken_back(),
+        });
+        if let Some(rec) = rec {
+            // An engine may have it still, and what is known of that stays as it is.
+            (rec.submission, rec.confirmed) = (submission.clone(), confirmed.clone());
+            (rec.comments, rec.disk_dirty) = (comments.clone(), true);
+        }
+        let Some(key) = place else { return };
+        if let Some(known) = self.snapshot.submissions.get_mut(&id) {
+            (known.submission, known.confirmed) = (submission.clone(), confirmed.clone());
+            known.comments = comments.clone();
+        }
+        self.purge_draft_copies_by_id(&id, None, false);
+        self.snapshot.unsent.is_replaced(&id);
+        self.put_back(PreparedPrompt {
+            key,
+            pressed,
+            whose: Whose::NotKnown,
+            submission,
+            confirmed,
+            starts_chat: false,
+            commands: BTreeMap::new(),
+            ends_edit: false,
+            comments,
+            repeats: Vec::new(),
+            unclear: Vec::new(),
+            there: BTreeSet::new(),
+            is_unclear: false,
+        });
+        self.snapshot.sync_outgoing_to_unsent();
     }
 
     /// What nobody here could claim was made by a command that is known by now: what the user has back is what they wrote

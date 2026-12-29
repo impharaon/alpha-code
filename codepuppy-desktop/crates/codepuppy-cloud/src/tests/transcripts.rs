@@ -287,7 +287,7 @@ fn a_job_two_projects_wait_for_is_stopped_when_both_have_left() {
 
     // It is stopped, and whoever attaches the video after that has a job of his own.
     assert!(one.held.let_go(&job("job_clip")));
-    one.jobs.leave(&job("job_clip"), &account(1), one.h.storage.as_ref()).unwrap();
+    one.jobs.leave(&job("job_clip"), &account(1)).unwrap();
     one.h.transport.answer(status("cancelled", None));
     let planner = CloudRequestPlanner::new(&one.limits, &one.consents);
     one.jobs.look(&one.jobs.runs(), &planner, &one.h.ctx());
@@ -307,7 +307,7 @@ fn a_job_a_tool_call_waits_for_as_well_is_not_stopped_because_the_video_was_take
     let (caller, call) = (Sha256Digest::hash_bytes(b"call_1"), CloudToolCall::transcript_of(CLIP, 3_000).unwrap());
     let planner = CloudRequestPlanner::new(&one.limits, &one.consents);
     let asked = one.jobs.start_video(caller, &call, CLIP, &planner, &one.h.ctx()).unwrap();
-    one.jobs.leave(&job("job_clip"), &account(1), one.h.storage.as_ref()).unwrap();
+    one.jobs.leave(&job("job_clip"), &account(1)).unwrap();
     assert_eq!(one.jobs.unwanted(&account(1)), []);
     one.h.transport.answer(status("cancelled", None));
     one.jobs.cancel_video(caller, &asked.request_id, &planner, &one.h.ctx()).unwrap();

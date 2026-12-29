@@ -417,6 +417,11 @@ impl<D: Clone + Default + PartialEq> Kept<D> {
         self.unread.as_ref().is_some_and(Unread::is_none)
     }
 
+    /// Whether the disk takes nothing for now: the last look could not say which files there are.
+    pub const fn takes_nothing(&self) -> bool {
+        self.is_begun && self.unread.is_none()
+    }
+
     /// What lies there for certain.
     pub const fn stored(&self) -> Option<&D> {
         self.stored.as_ref()
@@ -728,7 +733,12 @@ mod tests {
             assert!(!kept.is_to_write(at(60), |_| false) && kept.is_to_look(at(5)));
             let look = kept.look().unwrap();
             kept.looks(at(5));
+            assert!(
+                kept.takes_nothing() && !Kept::new(store.clone()).takes_nothing(),
+                "that one was not looked at yet"
+            );
             assert_eq!(kept.found(look.run()), [typed("since"), typed("before")], "{told}");
+            assert!(!kept.takes_nothing());
 
             next_list_breaks_off(told);
             assert!(!write(&mut kept, &typed("all of it")));

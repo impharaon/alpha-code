@@ -235,6 +235,11 @@ impl ServerScope {
         Some(LiveEngine { generation, fence_taken_back: engine.keeps_out_of_the_fence_of(generation) })
     }
 
+    /// Whether the running engine still has a folder open that the user took back.
+    pub(super) fn keeps_a_folder_taken_back(&self) -> bool {
+        self.engine.as_ref().is_some_and(|engine| engine.keeps_out_of_the_fence_of(self.generation))
+    }
+
     /// Whether the engine of `generation` runs and everything is asked under it: only then is what it asks for a request.
     pub(super) fn runs(&self, generation: EngineGeneration) -> bool {
         generation == self.generation && self.engine.as_ref().is_none_or(|engine| takes_answers(engine, generation))
@@ -245,6 +250,50 @@ impl ServerScope {
         let lost = self.engine.as_ref()?.take_loss()?;
         self.news.lost = Some(lost);
         Some(lost)
+    }
+
+    /// Whether an engine runs that a control could reach.
+    pub(super) fn is_reachable(&self) -> bool {
+        match &self.engine {
+            Some(engine) => engine.is_running(EnginePurpose::Interactive),
+            None => self.control.is_some(),
+        }
+    }
+
+    /// Keeps the engine that reported `turn` for as long as that turn of `session` runs on it.
+    pub(super) fn follow_turn(&self, session: &SessionId, turn: TurnChange) {
+        let Some(engine) = &self.engine else { return };
+        match turn {
+            TurnChange::Started(generation) => {
+                engine.turn_started_in(session, generation);
+            }
+            TurnChange::Ended(generation) => engine.turn_ended_in(session, generation),
+        }
+    }
+
+    /// The projects and chats could not be read. An engine that is not there does not list what changed meanwhile either;
+    /// the next one lists it all.
+    fn leaves_chats_unread(&mut self, is_offline: bool) {
+        self.news.chats_failed = true;
+        if is_offline {
+            self.news.chats.forget(&());
+        }
+    }
+
+    /// `window` waits for the history of `session`, which is due. Returns what an earlier read was reported with there.
+    fn is_awaited_by(&mut self, window: WindowId, session: SessionId) -> Option<HostError> {
+        let told = self.news.opened.entry(session.clone()).or_default().insert(window, None);
+        self.news.histories.want(session);
+        told.flatten()
+    }
+
+    /// No window waits any more for what it opened. Returns what each was told of a read that failed.
+    pub(super) fn nothing_is_awaited(&mut self) -> impl Iterator<Item = (WindowId, Option<HostError>)> + use<> {
+        if let Some(engine) = &self.engine {
+            engine.nobody_waits();
+        }
+        self.news.left_open.clear();
+        std::mem::take(&mut self.news.opened).into_values().flatten()
     }
 
     /// What hears of running turns where no engine starts on demand.
@@ -575,25 +624,6 @@ impl HostCore {
         self.advance_approval_fence(fence);
         let changed = codepuppy_preview::Command::FenceChanged { account_epoch, engine_generation: generation };
         self.preview(changed).ok();
-    }
-
-    /// Whether an engine runs that a control could reach.
-    pub(super) fn engine_reachable(&self) -> bool {
-        match &self.server.engine {
-            Some(engine) => engine.is_running(EnginePurpose::Interactive),
-            None => self.server.control.is_some(),
-        }
-    }
-
-    /// Keeps the engine that reported `turn` for as long as that turn of `session` runs on it.
-    pub(super) fn follow_turn(&self, session: &SessionId, turn: TurnChange) {
-        let Some(engine) = &self.server.engine else { return };
-        match turn {
-            TurnChange::Started(generation) => {
-                engine.turn_started_in(session, generation);
-            }
-            TurnChange::Ended(generation) => engine.turn_ended_in(session, generation),
-        }
     }
 
     /// Applies what the current engine reported since the last poll.
@@ -936,11 +966,7 @@ impl HostCore {
 
     /// The projects and chats could not be read, for no engine unless there is another `reason`.
     pub(super) fn chats_unlisted(&mut self, reason: Option<HostError>) {
-        self.server.news.chats_failed = true;
-        // An engine that is not there does not list what changed meanwhile either; the next one lists it all.
-        if reason.is_none() {
-            self.server.news.chats.forget(&());
-        }
+        self.server.leaves_chats_unread(reason.is_none());
         let failure = reason.unwrap_or_else(|| ControlFailure::EngineOffline.into());
         for window in self.windows.ids() {
             let state = self.windows.get(&window);
@@ -957,7 +983,7 @@ impl HostCore {
             return Ok(());
         }
         self.server.chats_changed();
-        if self.engine_reachable() {
+        if self.server.is_reachable() {
             return Ok(());
         }
         let owner = LeaseOwner::Window { id: window };
@@ -1021,20 +1047,8 @@ impl HostCore {
     /// `window` opened `session`: its history is due, and a read that fails is reported there. What
     /// an earlier read was reported with goes.
     pub(super) fn read_for(&mut self, window: WindowId, session: SessionId) {
-        let told = self.server.news.opened.entry(session.clone()).or_default().insert(window, None);
-        self.windows.take_back(window, told.flatten());
-        self.server.news.histories.want(session);
-    }
-
-    /// No window waits any more for what it opened, nor shows that it could not be read.
-    pub(super) fn nothing_is_awaited(&mut self) {
-        if let Some(engine) = self.server.engine() {
-            engine.nobody_waits();
-        }
-        self.server.news.left_open.clear();
-        for (window, told) in std::mem::take(&mut self.server.news.opened).into_values().flatten() {
-            self.windows.take_back(window, told);
-        }
+        let told = self.server.is_awaited_by(window, session);
+        self.windows.take_back(window, told);
     }
 
     /// The engine answered for `session`: its history is here, or there is no such chat, and then the page of
@@ -4848,7 +4862,7 @@ mod tests {
         host.settings_intent(settings_win, UiIntent::Choose { listbox: ALLOWED, index: 0 }).unwrap();
         for _ in 0..200 {
             host.poll_background();
-            if host.core.borrow().folder_taken_back()
+            if host.core.borrow().server.keeps_a_folder_taken_back()
                 && host.core.borrow().approvals.policy().rules().unwrap().grants_in(&partitions).is_empty()
             {
                 break;

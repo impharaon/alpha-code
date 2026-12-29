@@ -1850,7 +1850,7 @@ impl HostCore {
     /// The package with connectors whose page the window of `state` shows, where the tools of those are to be known:
     /// once the user turned to them, and at once while an engine runs that can tell them.
     pub(super) fn package_with_tools(&self, state: &WindowState) -> Option<ItemRef> {
-        let item = state.parts.extensions().wants_tools(self.engine_reachable())?;
+        let item = state.parts.extensions().wants_tools(self.server.is_reachable())?;
         let row = self.extensions.view.package(&item.id, &item.scope).filter(|row| !row.connectors.is_empty());
         (state.shows(Surface::Customization) && row.is_some()).then(|| item.clone())
     }

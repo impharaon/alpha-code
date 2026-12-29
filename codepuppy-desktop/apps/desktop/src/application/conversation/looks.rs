@@ -46,7 +46,7 @@ impl HostCore {
     pub(super) fn show_files(&self, page: &mut ViewProps, state: &WindowState, models: &ModelsSnapshot) {
         let own = &self.conversation;
         let timeline = page.session.clone().and_then(|session| own.snapshot().timeline(&session));
-        let running = self.engine_reachable().then(|| self.server.generation());
+        let running = self.server.is_reachable().then(|| self.server.generation());
         let readers = page.folder.as_ref().and_then(|folder| own.readers.stand_in(folder, running));
         let known = conversation_binding::KnownFiles { looks: &own.files, readers };
         conversation_binding::show_files(page, timeline, known);
@@ -68,7 +68,7 @@ impl HostCore {
     }
 
     fn look_at_next_file(&mut self, pages: &[&ViewProps]) {
-        let is_reachable = self.server.engine().is_some() && self.engine_reachable();
+        let is_reachable = self.server.engine().is_some() && self.server.is_reachable();
         let files = pages.iter().flat_map(|page| page.files().map(move |file| (*page, file)));
         let shown = files.map(|(page, file)| ShownFile {
             name: file.id(),
@@ -139,7 +139,7 @@ impl HostCore {
 
     /// Asks the engine where the readers stand, for a page with a file that waits for one or was not read.
     fn ask_about_readers(&mut self, pages: &[&ViewProps]) {
-        let Some(engine) = self.server.engine().cloned().filter(|_| self.engine_reachable()) else { return };
+        let Some(engine) = self.server.engine().cloned().filter(|_| self.server.is_reachable()) else { return };
         let folders = pages.iter().filter(|page| page.has_unread_files()).filter_map(|page| page.folder.as_ref());
         let generation = self.server.generation();
         let Some(folder) = self.conversation.readers.next(generation, folders) else { return };

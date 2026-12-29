@@ -49,9 +49,7 @@ impl DesktopHost {
                 self.set_surface(window, Surface::Conversation);
                 self.go_to_chat_in(window, Some(known.unwrap_or(folder)), Some(session))
             }
-            (ActivityPress::Stop(_), _, Some(ActivityStop::Task(job))) => {
-                self.core.borrow_mut().stop_job(Some(window), job)
-            }
+            (ActivityPress::Stop(_), _, Some(ActivityStop::Task(job))) => self.core.borrow_mut().stop_job(job),
             (ActivityPress::Stop(_), _, Some(ActivityStop::Component(part))) => {
                 self.stop_runtime(part);
                 Ok(())

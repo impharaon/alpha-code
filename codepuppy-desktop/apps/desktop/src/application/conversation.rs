@@ -879,7 +879,7 @@ impl HostCore {
         // Only what the timeline took is news: a repeated or late event says nothing about the turn
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
-            self.follow_turn(&session, turn);
+            self.server.follow_turn(&session, turn);
             // The chat a subagent works for shows that it is at work.
             self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
             // It went on just now, which decides where it stands among the others.
@@ -922,9 +922,9 @@ impl HostCore {
         self.show_new_name(&session, name.as_deref());
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
-            Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
+            Some(ExecutionStatus::Running { .. }) => self.server.follow_turn(&session, TurnChange::Started(generation)),
             Some(ExecutionStatus::Idle | ExecutionStatus::CutOff) => {
-                self.follow_turn(&session, TurnChange::Ended(generation));
+                self.server.follow_turn(&session, TurnChange::Ended(generation));
                 self.archive_turns(&session);
             }
             _ => {}
@@ -1026,7 +1026,7 @@ impl HostCore {
     /// Whether the engine can be told to stop a turn now. The session domain asks once per turn, so it is only told
     /// when the question can leave. That finds a place even while the lane is full of others.
     fn stop_ready(&self) -> Result<(), HostError> {
-        if !self.engine_reachable() {
+        if !self.server.is_reachable() {
             return Err(ControlFailure::EngineOffline.into());
         }
         self.server.engine().map(|_| self.kernel.lanes.control.has_kept_room()).transpose()?;
@@ -1211,7 +1211,10 @@ impl HostCore {
         self.conversation.session.apply(codepuppy_session::Command::AccountChanged(account)).ok();
         self.tell_of_returned();
         self.with_own::<ConversationScope, _>(|own, effects| own.tell_of_checkpoints(effects)).1.ok();
-        self.nothing_is_awaited();
+        // Nor does one show that what it waited for could not be read.
+        for (window, told) in self.server.nothing_is_awaited() {
+            self.windows.take_back(window, told);
+        }
         self.trails_begin_here();
         for window in self.windows.ids() {
             let Some(session) = self.chat_session(window) else { continue };
@@ -1244,7 +1247,7 @@ impl HostCore {
         if shown || self.server.engine().is_none() || self.conversation.is_yet_to_begin(session) {
             return Ok(());
         }
-        if self.engine_reachable() {
+        if self.server.is_reachable() {
             self.read_for(window, session.clone());
             return Ok(());
         }

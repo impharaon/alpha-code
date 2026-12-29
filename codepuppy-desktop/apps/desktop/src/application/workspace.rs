@@ -1554,7 +1554,7 @@ impl HostCore {
             // Whoever comes back looks at the folder as it is then.
             self.workspace.facts.remove(&left.workspace);
         }
-        if self.engine_reachable() {
+        if self.server.is_reachable() {
             self.look_for_chats(window).ok();
         }
         // What the pane shows is authorised again in the workspace the window is in now; a file

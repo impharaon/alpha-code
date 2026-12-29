@@ -505,8 +505,10 @@ impl SessionService {
             Command::WindowClosed { window } => self.window_closed(window),
             Command::UnsentRead { texts } => {
                 let of_this_run = self.snapshot.outgoing.keys().cloned().collect();
+                let given_back = self.given_back_of(&texts);
                 let texts = self.for_this_account(texts);
                 self.unsent_read(texts);
+                given_back.into_iter().for_each(|sent| self.is_as_it_was_sent(sent));
                 self.finds_who_made_it();
                 self.nothing_goes_on_by_itself(&of_this_run);
             }

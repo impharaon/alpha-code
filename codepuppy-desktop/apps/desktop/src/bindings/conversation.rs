@@ -64,7 +64,7 @@ use crate::bindings::{chat_installs, models as models_binding, providers as prov
 
 mod files;
 
-pub use files::{KnownFiles, large_picture, picture_route, show_files};
+pub use files::{KnownFiles, find_task_files, large_picture, picture_route, show_files};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -408,6 +408,7 @@ fn tool_card(
         expanded: folds(tool).then(|| calls.opened.contains(id)),
         connector_calls: Vec::new(),
         tasks: Vec::new(),
+        given: files::given(id, tool),
     }
 }
 

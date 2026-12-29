@@ -13,6 +13,7 @@ mod elicitation;
 mod ending;
 mod failure;
 mod files;
+mod given;
 mod helpers;
 mod installs;
 mod models;
@@ -47,6 +48,7 @@ pub use elicitation::{
     ElicitationControl, ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView,
     elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
+pub use given::{GivenFileView, GivenPlace};
 pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use installs::{InstallHelp, InstallView};
 pub use models::{
@@ -84,6 +86,8 @@ const PICTURES: &str = "conversation/pictures";
 /// The times in the texts, which a recording plays from.
 const TIMES: &str = "conversation/times";
 const FILES: &str = "conversation/files";
+/// The files a step gave, each with its number there.
+const GIVEN: &str = "conversation/given";
 /// What a step made or began.
 const OPENS: &str = "conversation/opens";
 /// The buttons on the card of an extension.
@@ -389,6 +393,8 @@ pub struct ToolCardView {
     pub connector_calls: Vec<ConnectorCallView>,
     /// The tasks these go on with.
     pub tasks: Vec<TaskView>,
+    /// The files it gave. They stand under the answer.
+    pub given: Vec<GivenFileView>,
 }
 
 /// One row of a chat: a part of one of its messages.
@@ -1442,6 +1448,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: FILES, index } => {
             let (row, number) = props.pressed(index)?;
             files::pressed(props.turns.get(&row.message)?, number).map(FeatureAction::OpenLink)
+        }
+        UiIntent::Choose { listbox: GIVEN, index } => {
+            let (row, number) = props.pressed(index)?;
+            given::pressed(row, number)
         }
         // Where the user scrolled is no action of the page (see `scroll_intent`).
         UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,

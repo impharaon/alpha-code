@@ -76,6 +76,19 @@ impl ProjectOutput {
         })
     }
 
+    /// Where the file is saved that the cloud calls `id` and names `name` among those of `run`. One without an id is known
+    /// by its name while no other file has it. `None` for one that is not there.
+    pub fn saved(&self, run: &str, id: Option<&str>, name: &str) -> Option<&SavedFile> {
+        let files = &self.0.iter().find(|saved| saved.run == run)?.files;
+        let last = |name: &str| name.rsplit(['/', '\\']).next().map(str::to_owned);
+        let mut named = files.iter().filter(|file| match id {
+            Some(id) => file.id.as_deref() == Some(id),
+            None => last(&file.name) == last(name),
+        });
+        let file = named.next().filter(|_| named.next().is_none())?;
+        (file.state != Some(FileState::Missing)).then_some(file)
+    }
+
     /// The runs there is something to say of, the one that was saved last first and those nobody knows the time of
     /// last: all of them, or with `ordered_by` those that these sessions ordered. The `owed` ones are among them, also
     /// without any file yet.
@@ -245,6 +258,35 @@ mod tests {
         ]);
         assert_eq!(output.usage(), ProjectUsage { bytes: 13, files: 3 });
         assert_eq!(ProjectOutput::default().usage(), ProjectUsage::default());
+    }
+
+    /// Two files of one name are saved under two, so the id the cloud gave says which one is meant.
+    #[test]
+    fn a_file_of_a_run_is_found_by_its_id_and_by_a_name_that_only_one_has() {
+        let file = |id: Option<&str>, name: &str, path: &str, state| SavedFile {
+            name: name.to_owned(),
+            id: id.map(str::to_owned),
+            path: path.to_owned(),
+            bytes: None,
+            state,
+        };
+        let there = Some(FileState::Verified);
+        let files = vec![
+            file(Some("art_a"), "out/report.md", "report.md", there),
+            file(Some("art_b"), "report.md", "art_b-report.md", there),
+            file(Some("art_c"), "chart.png", "chart.png", there),
+            file(Some("art_d"), "gone.md", "gone.md", Some(FileState::Missing)),
+            file(None, "notes.txt", "notes.txt", None),
+        ];
+        let output = ProjectOutput::new(vec![SavedRun { files, ..run("job_1", None, None, &[]) }]);
+        let saved = |id, name| output.saved("job_1", id, name).map(|file| file.path.as_str());
+        assert_eq!(
+            (saved(Some("art_a"), "report.md"), saved(Some("art_b"), "report.md")),
+            (Some("report.md"), Some("art_b-report.md"))
+        );
+        assert_eq!((saved(None, "report.md"), saved(None, "chart.png")), (None, Some("chart.png")));
+        assert_eq!((saved(None, "notes.txt"), saved(Some("art_x"), "notes.txt")), (Some("notes.txt"), None));
+        assert_eq!((saved(Some("art_d"), "gone.md"), output.saved("job_2", None, "notes.txt")), (None, None));
     }
 
     #[test]

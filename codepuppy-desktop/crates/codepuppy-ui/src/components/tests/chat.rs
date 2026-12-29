@@ -681,6 +681,24 @@ fn an_extension_the_assistant_installed_says_how_it_is_and_what_can_be_done() {
     assert_eq!(sent(&mut rt), [GO, UiIntent::Command("sample.open")]);
 }
 
+/// The measures are those of `.a-media-row` and `.a-media-thumb` in `cards.css`.
+#[test]
+fn a_file_that_was_handed_over_stands_with_its_picture_and_opens() {
+    let seen = ProducedFile::new("test/seen", "chart.png").label("打开 chart.png");
+    let seen = seen.handed("PNG", Some(picture(320, 200))).press(("test/files", 1));
+    let gone = ProducedFile::new("test/gone", "report.pdf").handed("PDF", None);
+    let mut rt = window(nodes![seen, gone]);
+    for words in ["chart.png", "PNG", "report.pdf", "PDF"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+    }
+    let height = |key: &str| element(&rt, key).rect[3];
+    assert_eq!((height("test/seen"), height("test/gone")), (68.0, 68.0), "as high as its picture, seen or not");
+    assert_eq!(read(&rt, "test/seen").label(), Some("打开 chart.png"));
+    assert_eq!(stops(&mut rt), ["test/seen"]);
+    press_at(&mut rt, "test/seen");
+    assert_eq!(sent(&mut rt), [choose("test/files", 1)]);
+}
+
 #[test]
 fn what_a_turn_ended_with_is_said_with_its_way_on() {
     let failed = TurnNotice::new("test/failed", TurnEnd::Failed, text("这轮回复没有完成"));

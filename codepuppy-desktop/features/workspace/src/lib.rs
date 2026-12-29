@@ -628,6 +628,8 @@ pub struct PreviewPaneView {
     pub file: Option<String>,
     /// The block of an answer it is on, by its language.
     pub answer: Option<String>,
+    /// The file it is on that is only in the answer of a call, by its name.
+    pub given: Option<String>,
     /// The view of a connector it is on.
     pub view: Option<ConnectorViewFacts>,
     /// What a native view shows can be made larger and smaller.

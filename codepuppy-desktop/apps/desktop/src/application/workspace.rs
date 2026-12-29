@@ -1105,6 +1105,9 @@ impl HostCore {
                 }))
             }));
         }
+        if let Some(source) = self.given_source(&grant.resource) {
+            return Some(source);
+        }
         // Only a part of a message has such a text; the authority is asked about nothing else again.
         if let Some(text) = self.message_text(&grant.resource)
             && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
@@ -1285,6 +1288,9 @@ impl HostCore {
         if let Some(view) = self.connector_view(window) {
             workspace_binding::show_connector_view(&mut props.preview, &view);
         }
+        let shown = pane.as_ref().and_then(codepuppy_preview::PaneSnapshot::current);
+        let given = shown.and_then(|shown| answers::given_in(self.conversation.snapshot(), &shown.resource));
+        props.preview.given = given.map(|(_, facts)| facts.name);
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);
@@ -2102,6 +2108,10 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
                 let plan = codepuppy_preview::ReadPlan::McpApp { view_id: view_id.clone() };
                 let granted = codepuppy_preview::AuthorisedResource { fence: fence.clone(), location: None, plan };
                 return has_view(self.session, view_id).then_some(granted).ok_or(refused);
+            }
+            if let Some((_, facts)) = answers::given_in(self.session, resource) {
+                let plan = codepuppy_preview::ReadPlan::Bytes { facts, integrity: Default::default() };
+                return Ok(codepuppy_preview::AuthorisedResource { fence: fence.clone(), location: None, plan });
             }
             let markdown = || codepuppy_preview::ContentFacts {
                 claimed_media_type: Some(String::from("text/markdown")),

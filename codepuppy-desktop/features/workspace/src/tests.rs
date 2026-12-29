@@ -502,6 +502,12 @@ fn an_authorised_preview_shows_its_text_and_the_way_through_the_files_that_were_
             PreviewPaneState::Ready { format: PreviewFormat::Code, integrity: Some(integrity), body };
         assert_eq!(status(&view(&product)), Some((says.0, says.1.into())));
     }
+    // What a call handed over goes by its name, and nobody recorded it.
+    product.preview.given = Some(String::from("说明.rs"));
+    let page = view(&product);
+    assert_eq!(status(&page), None);
+    let shown = <&CodeView>::try_from(page.find("workspace/preview-text").unwrap()).unwrap();
+    assert_eq!((&shown.label, shown.language.as_deref()), (&ChoiceLabel::Text(String::from("说明.rs")), Some("rs")));
 }
 
 /// What became of a save stands with the file, whether it is still edited or not.

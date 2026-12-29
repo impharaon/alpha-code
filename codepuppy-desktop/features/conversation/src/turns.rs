@@ -12,6 +12,7 @@ use crate::composer::{look, name};
 use crate::ending::{Ending, rests};
 use crate::failure::again as tried_again;
 use crate::files;
+use crate::given;
 use crate::installs;
 use crate::steps::{self, Course};
 use crate::{
@@ -290,6 +291,7 @@ fn turn(
         TimelineItemView::Attachment(file) => Some(attachments::given(file, catalog)),
         _ => None,
     }));
+    nodes.extend(given::node(&key, &done, catalog));
     nodes.extend(installs::nodes(&done));
     let is_work = |row: &&TimelineRowView| {
         !matches!(row.item, TimelineItemView::CompactionSummary { .. } | TimelineItemView::Stopped { .. })

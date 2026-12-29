@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 
-use crate::produced::{WORK_FOLDER, below};
+use crate::produced::{below, is_work_file};
 use crate::review::ReviewFile;
 use crate::review_lines::TurnReview;
 
@@ -78,7 +78,7 @@ impl TurnFiles {
         let changed = self.0.get(session).and_then(|chat| chat.changed.get(opened));
         let mut files = changed.cloned().unwrap_or_default();
         let made = made.iter().filter_map(|path| below(folder?, path));
-        for path in made.filter(|path| is_document(path) && !path.split('/').any(|part| part == WORK_FOLDER)) {
+        for path in made.filter(|path| is_document(path) && !is_work_file(path)) {
             if files.iter().all(|file| file.path != path) {
                 files.push(TurnFile { name: path.clone(), path, much: None, is_there: true });
             }

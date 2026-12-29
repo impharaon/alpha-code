@@ -237,7 +237,7 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 | `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .model(..) .kept((level, words)) .used(..)`. |
 | `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
 | `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |
-| `ProducedFile::new(key, name).size(..).press(..)` | A file a turn made or changed. |
+| `ProducedFile::new(key, name).size(..).press(..)` | A file a turn made or changed. `.handed(kind, picture)` for one the assistant hands over: larger, with its picture small. |
 | `ExtensionCard::new(key, icon, does, name)` | An extension the assistant looked for or installed: `.meta(..)` at the end of its head, and below that `.lead(..) .title(..) .about(..) .lines(..) .state(..) .actions(..)`. |
 | `ChatNotice::new(key, words)` | A chat that is read, cannot be read or is empty: `.busy() .hint(..) .retry(..)`. |
 

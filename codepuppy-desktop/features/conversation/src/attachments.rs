@@ -104,11 +104,16 @@ fn size_words(bytes: u64) -> String {
 }
 
 impl ViewProps {
-    /// Every file the page shows: over the text, and of the messages that are on their way and that arrived.
+    /// Every file the page shows: over the text, of the messages that are on their way and that arrived, and those the
+    /// calls gave.
     pub fn files(&self) -> impl Iterator<Item = &AttachmentChipView> {
-        let arrived = self.timeline.iter().filter_map(|row| match &row.item {
-            TimelineItemView::Attachment(file) => Some(file),
-            _ => None,
+        let arrived = self.timeline.iter().flat_map(|row| {
+            let (sent, given) = match &row.item {
+                TimelineItemView::Attachment(file) => (Some(file), None),
+                TimelineItemView::ToolCard(card) => (None, Some(card.given.iter().map(|given| &given.file))),
+                _ => (None, None),
+            };
+            sent.into_iter().chain(given.into_iter().flatten())
         });
         self.attachments.iter().chain(self.sending.iter().flat_map(|sending| &sending.attachments)).chain(arrived)
     }
@@ -119,9 +124,13 @@ impl ViewProps {
     }
 
     pub fn files_mut(&mut self) -> impl Iterator<Item = &mut AttachmentChipView> {
-        let arrived = self.timeline.iter_mut().filter_map(|row| match &mut row.item {
-            TimelineItemView::Attachment(file) => Some(file),
-            _ => None,
+        let arrived = self.timeline.iter_mut().flat_map(|row| {
+            let (sent, given) = match &mut row.item {
+                TimelineItemView::Attachment(file) => (Some(file), None),
+                TimelineItemView::ToolCard(card) => (None, Some(card.given.iter_mut().map(|given| &mut given.file))),
+                _ => (None, None),
+            };
+            sent.into_iter().chain(given.into_iter().flatten())
         });
         let sending = self.sending.iter_mut().flat_map(|sending| &mut sending.attachments);
         self.attachments.iter_mut().chain(sending).chain(arrived)

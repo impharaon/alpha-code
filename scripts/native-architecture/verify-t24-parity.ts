@@ -197,6 +197,8 @@ type UpstreamGroup = Entry & {
   consumers: Citation[]
   probes: Citation[]
   facts: Fact[]
+  /** The test that failed once `place` of `file`, where the component is used, was taken out. */
+  missedBy: { test: string; file: string; place: string }
   hold: string
 }
 type Authority = {
@@ -1232,7 +1234,19 @@ function checkUpstream(groups: UpstreamGroup[], errors: string[]): void {
     for (const citation of [...consumers, ...probes]) checkCitation(citation, report)
     for (const fact of facts) checkFact(fact, report)
     checkEvidenceOf({ ...group, consumers, probes, facts }, report)
+    checkMissed({ ...group, consumers }, report)
   })
+}
+
+/** Taken out where it is used, a component was missed by a test of its group. Neither the use nor the test goes unnoticed. */
+function checkMissed({ missedBy, consumers, verificationTests }: UpstreamGroup, report: Report): void {
+  const { test, file, place } = missedBy ?? {}
+  if (blank(test) || blank(file) || blank(place)) return report("names no test that failed with it taken out")
+  const found = testProof(test)
+  if ("error" in found) report(`was missed by a test that is gone: ${found.error}`)
+  else if (!list(verificationTests).includes(test)) report(`was missed by ${test}, which it does not cite`)
+  if (!consumers.some((used) => used.file === file && list(used.contains).includes(place)))
+    report(`was taken out at \`${place}\` of ${file}, which is none of its uses`)
 }
 
 /** What the group stands for, where it is used and what probed it are about its own components. */
@@ -1991,6 +2005,37 @@ export const T24_MUTATIONS: Mutation[] = [
       })),
     ),
   ),
+  // Nor does the test that failed without it.
+  ...T24_MANIFEST.upstreamGroups.map(({ id, missedBy: { test } }) => {
+    const [file, name] = test.split("::") as [string, string]
+    return {
+      name: `${id} is missed by nobody any more: ${name}`,
+      product: () => commentedOut(file, `fn ${name}(`),
+      expects: `upstream group ${id} was missed by a test that is gone: test ${name} is not in ${file}`,
+    }
+  }),
+  {
+    name: "a component is used and no test ever failed without it",
+    change: (manifest) => {
+      delete (entryOf(manifest.upstreamGroups, "engine-model-registration") as Partial<UpstreamGroup>).missedBy
+    },
+    expects: "upstream group engine-model-registration names no test that failed with it taken out",
+  },
+  {
+    name: "a component was taken out where nothing uses it",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "engine-config-interpretation").missedBy.place = "port: input.port"
+    },
+    expects:
+      "upstream group engine-config-interpretation was taken out at `port: input.port` of packages/ext/host/main/engine-server-options.ts, which is none of its uses",
+  },
+  {
+    name: "a component was missed by a test its group does not cite",
+    change: (manifest) => {
+      entryOf(manifest.upstreamGroups, "rune-ui-primitives").missedBy.test = JOURNEY
+    },
+    expects: `upstream group rune-ui-primitives was missed by ${JOURNEY}, which it does not cite`,
+  },
   {
     name: "a component is there without its own manifest",
     change: (manifest) => {

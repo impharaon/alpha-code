@@ -3104,6 +3104,10 @@
           "contains": ["rune = { workspace = true }", "rune-headless = { workspace = true }"]
         },
         {
+          "file": "codepuppy-desktop/crates/codepuppy-ui/src/render.rs",
+          "contains": ["render_with(node, &context, parts, &Rc::new(dispatch))"]
+        },
+        {
           "file": "codepuppy-desktop/apps/desktop/src/shell.rs",
           "contains": ["open_window(WindowSpec::from_app(format!(\"window-{}\", window.get())"]
         }
@@ -3133,6 +3137,11 @@
           "equals": "adc701182843aa571988547015c31c3117d3b82f"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/crates/codepuppy-ui/src/widgets/tests.rs::feature_trees_render_into_accessible_rune_elements_that_dispatch_intents",
+        "file": "codepuppy-desktop/crates/codepuppy-ui/src/render.rs",
+        "place": "render_with(node, &context, parts, &Rc::new(dispatch))"
+      },
       "hold": "只用无品牌的 Rune 基础件。上游的界面、选择器、会话视图、代码视图、终端和输入框组件都依赖 `opencode-kit`，它会带入上游品牌、联网和 WebSocket 依赖，被 `forbidden_ui_closure` 禁止。本校验每次核对 `Cargo.lock` 里没有 `opencode*` 包，界面文字里没有上游名称。上游组件不再依赖 `opencode-kit` 时可以重新评估。",
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
@@ -3187,6 +3196,11 @@
           "equals": "2.6.7"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up",
+        "file": "packages/core/src/session/runner/step.ts",
+        "place": "llm.stream("
+      },
       "hold": "回合编排仍由 `packages/core` 承担，随引擎运行在受管 sidecar 里，桌面不重写。2.6.7 已按官方提交并入，候选包里的引擎就是它。",
       "nativeOwnerCrate": "codepuppy-session",
       "nativeSourceFiles": [
@@ -3238,6 +3252,11 @@
           "equals": "2.6.7"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
+        "file": "packages/core/src/session/model-request.ts",
+        "place": "ai.request({"
+      },
       "hold": "候选包在 2.6.7 引擎里使用 TypeScript AI SDK。Rust AI SDK 在同一引擎里对本机端点验过三条路由，没有进入生产。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
@@ -3291,6 +3310,11 @@
           "equals": "active"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
+        "file": "packages/protocol/src/groups/model.ts",
+        "place": "\"/api/model\""
+      },
       "hold": "引擎只报告它注册了哪些模型，桌面从 `GET /api/model` 读取（任务说明写的 `GET /config/providers` 不是当前接口）。目录、路由和「可用、不可用、未知」三种判断归 CodePuppy。",
       "nativeOwnerCrate": "codepuppy-models",
       "nativeSourceFiles": [
@@ -3303,7 +3327,8 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::ac07_a_keyed_model_the_engine_did_not_register_is_offered_and_blocked_by_its_own_name",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::unknown_registrations_are_discovered_by_starting_the_engine_and_counted_as_that",
-        "codepuppy-desktop/crates/codepuppy-engine/src/ports/tests.rs::registered_models_are_read_live_and_tagged_with_the_connected_generation"
+        "codepuppy-desktop/crates/codepuppy-engine/src/ports/tests.rs::registered_models_are_read_live_and_tagged_with_the_connected_generation",
+        "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
@@ -3380,6 +3405,11 @@
           "equals": "tool execution"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up",
+        "file": "packages/core/src/plugin/internal.ts",
+        "place": "ReadTool.Plugin,"
+      },
       "hold": "`bash`（引擎里叫 `shell`）、`read`、`edit`、`write`、`glob` 和 `grep` 仍由引擎执行。文件读写经 `execution-file-worker`，进程在 `codepuppy-fence` 里运行。上游没有围栏接缝，执行路径属于接管文件，升级前要逐个移植。",
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
@@ -3446,6 +3476,11 @@
           "equals": "the 2.6.7 tree itself"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up",
+        "file": "packages/core/src/mcp/connection.ts",
+        "place": "McpClient.connect("
+      },
       "hold": "MCP 协议的连接、列工具和调用由引擎承担。CodePuppy 管连接器准入、信任、凭据引用和单实例代理。升级探针没有连过 MCP，所以升级前要补这一项。",
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
@@ -3524,6 +3559,11 @@
           "equals": "the 2.6.7 tree itself"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up",
+        "file": "packages/core/src/config/codepuppy-project-gate.ts",
+        "place": "runtimePluginTargets("
+      },
       "hold": "`packages/ext` 作为第一方插件在引擎进程里把关。第三方宿主代码要用户授权，由 `host-code-supervisor` 熔断：反复崩溃后隔离，只有用户能放回。",
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
@@ -3588,6 +3628,11 @@
           "equals": "v1 history conversion"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up",
+        "file": "packages/ext/host/main/engine-server-options.ts",
+        "place": "path: input.databasePath"
+      },
       "hold": "会话历史由引擎写进自己的 `opencode.db`。桌面只经接口读取，不打开这个库。EP-03 不采用库里保存的批准，批准只以 CodePuppy 的规则为准。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
@@ -3622,7 +3667,7 @@
         },
         {
           "file": "packages/ext/host/main/engine-server-options.ts",
-          "contains": ["content: input.config.content"]
+          "contains": ["...(input.config.file ? { file: input.config.file } : {}),", "content: input.config.content"]
         }
       ],
       "probes": [
@@ -3638,6 +3683,11 @@
           "equals": "t06-driver: injection ok=true"
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier",
+        "file": "packages/ext/host/main/engine-server-options.ts",
+        "place": "...(input.config.file ? { file: input.config.file } : {}),"
+      },
       "hold": "引擎解释配置，CodePuppy 决定写进去什么：四层合并后投影成 `user-last-good.jsonc` 和 `engine-global`。用户的原文件不改。写入只归 `codepuppy-settings` 和 `codepuppy-permissions`。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
@@ -3723,6 +3773,11 @@
           "equals": 0
         }
       ],
+      "missedBy": {
+        "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
+        "file": "packages/server/src/handlers/event.ts",
+        "place": ".subscribe(ctx.query.types)"
+      },
       "hold": "引擎经 `sidecar.ts` 运行，桌面用 HTTP、SSE 和私有控制管道与它通信。候选包带着自己的 Node 24.24.0 和引擎 2.6.7，断开事件流后自动重连并补齐。上游的 `opencode-kit`、`opencode-runtime` 和 `opencode-servers` 会让桌面再有一个引擎客户端，所以不链接。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
@@ -3826,13 +3881,19 @@
           "equals": true
         }
       ],
+      "missedBy": {
+        "test": "packages/codepuppy-engine-native/src/call.rs::hands_out_one_request_and_decodes_its_answer_in_parts_without_a_gap",
+        "file": "packages/codepuppy-engine-native/src/call.rs",
+        "place": "Client::builder().transport(Arc::new(wire))"
+      },
       "hold": "2.6.7 受管引擎可以在构建时换成 Rust AI SDK，平台、自带密钥和自定义端点三条路由在本机端点上与 TypeScript 版逐回合一致，六个切换轴的隔离证明都通过。生产切换由 `ADR-037#switch` 拦住，需要单独的议题、决策、PR 和行为门禁。桌面不链接 `opencode-ai`。",
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": ["codepuppy-desktop/crates/codepuppy-engine/src/model_stream.rs"],
       "requiredSymbols": ["LocalModelStream", "RouteCredentials"],
       "verificationTests": [
         "codepuppy-desktop/crates/codepuppy-engine/src/model_stream/tests.rs::a_missing_byok_key_fails_the_call_and_never_asks_the_platform_route",
-        "codepuppy-desktop/crates/codepuppy-engine/src/model_stream/tests.rs::each_route_takes_only_its_own_credential"
+        "codepuppy-desktop/crates/codepuppy-engine/src/model_stream/tests.rs::each_route_takes_only_its_own_credential",
+        "packages/codepuppy-engine-native/src/call.rs::hands_out_one_request_and_decodes_its_answer_in_parts_without_a_gap"
       ],
       "provenBy": "codepuppy-desktop/crates/codepuppy-engine/src/model_stream/tests.rs::a_missing_byok_key_fails_the_call_and_never_asks_the_platform_route",
       "evidenceLevel": "②",

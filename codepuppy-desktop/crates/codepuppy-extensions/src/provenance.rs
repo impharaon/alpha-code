@@ -133,9 +133,9 @@ impl InstalledAs {
         shelf: &CatalogShelf,
         installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
     ) -> Result<Self, ConversionRefusal> {
-        let definition = &made.plugin.definition;
-        let provenance = Provenance { runs: runs(definition), ..Provenance::of(definition) };
-        Self::known_by(&PackageFacts { provenance, ..PackageFacts::of(definition) }, made, shelf, installed)
+        let mut facts = PackageFacts::of(&made.plugin.definition);
+        facts.provenance.runs = runs(&made.plugin.definition);
+        Self::known_by(&facts, made, shelf, installed)
     }
 
     fn known_by<'a>(

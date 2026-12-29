@@ -137,14 +137,28 @@ fn reach(server: &ProxyServer, until: Instant) -> Result<TcpStream, DialFailure>
     if is_own_port(server.port) && addresses.iter().any(|address| address.ip().is_loopback()) {
         return Err(DialFailure::ProxyLoop);
     }
-    connect_any(&addresses, until).map_err(unreachable)
+    match server.kind {
+        ProxyKind::Https => reach_encrypted(server, &addresses, until),
+        _ => connect_any(&addresses, until).map_err(unreachable),
+    }
+}
+
+/// The same to one that wants TLS before anything is said to it.
+#[cfg(target_os = "macos")]
+fn reach_encrypted(server: &ProxyServer, at: &[SocketAddr], until: Instant) -> Result<TcpStream, DialFailure> {
+    super::tls::reach(&server.host, at, until)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reach_encrypted(_: &ProxyServer, _: &[SocketAddr], _: Instant) -> Result<TcpStream, DialFailure> {
+    Err(DialFailure::ProxyUnsupported)
 }
 
 fn ask(stream: &TcpStream, server: &ProxyServer, target: &EgressTarget, until: Instant) -> Result<(), DialFailure> {
     let (link, login) = (Link { stream, until }, server.login.as_ref());
     match server.kind {
-        ProxyKind::Http => ask_http(&link, login, target),
-        ProxyKind::Https => Err(DialFailure::ProxyUnsupported),
+        // One that wants TLS hears it through that.
+        ProxyKind::Http | ProxyKind::Https => ask_http(&link, login, target),
         ProxyKind::Socks4 => ask_socks4(&link, login, target),
         ProxyKind::Socks5 => ask_socks5(&link, login, target),
     }
@@ -229,6 +243,13 @@ fn ask_socks5(link: &Link<'_>, login: Option<&ProxyLogin>, target: &EgressTarget
         }
         _ => Err(DialFailure::ProxyRefused),
     }
+}
+
+/// [`through`] the proxy at `url` to `target`, for the tests of the encrypted way.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn through_for_tests(url: &str, target: &str, until: Instant) -> Result<TcpStream, DialFailure> {
+    let (server, target) = (ProxyServer::of_url(url), super::parse_authority(target));
+    through(&server.ok_or(DialFailure::Unresolved)?, &target.map_err(|_| DialFailure::Unresolved)?, None, until)
 }
 
 /// The connection to a proxy while it is asked, until `until`.
@@ -644,7 +665,7 @@ mod tests {
         let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let open = UserProxyServer::start(ProxyKind::Socks4, SOCKS4_THROUGH);
         let script = format!(
-            "function FindProxyForURL() {{ return 'PROXY 127.0.0.1:{closed}; HTTPS 127.0.0.1:{0}; SOCKS 127.0.0.1:{0}' }}",
+            "function FindProxyForURL() {{ return 'PROXY 127.0.0.1:{closed}; HTTPS 127.0.0.1:{closed}; SOCKS 127.0.0.1:{}' }}",
             open.port
         );
         let server = TestServer::start(vec![Reply::Status(200, script.leak())]);

@@ -887,10 +887,10 @@ impl HostCore {
     pub(super) fn send_control(&mut self, window: Option<WindowId>, control: EngineControl) -> Result<(), HostError> {
         // No engine makes transcripts: the cloud does, for the host.
         let made_here = match &control {
-            EngineControl::StartTranscript { key, kind, url } if self.makes_transcripts() => {
+            EngineControl::StartTranscript { key, kind, url } if self.server.makes_transcripts() => {
                 Some(self.start_transcript(key, *kind, url))
             }
-            EngineControl::CancelTranscript { key, job } if self.makes_transcripts() => {
+            EngineControl::CancelTranscript { key, job } if self.server.makes_transcripts() => {
                 self.cancel_transcript(key, job.clone());
                 Some(Ok(()))
             }

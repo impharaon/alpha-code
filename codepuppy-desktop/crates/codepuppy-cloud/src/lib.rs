@@ -13,7 +13,7 @@
 //! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
 //! - [`tasks`]: the form of a cloud ability and the task it becomes, and [`preflight`], whether the account
 //!   may send it now.
-//! - [`delivery`]: how what a task made gets to this computer.
+//! - [`delivery`]: how what a task made gets to this computer, and [`returns`], how whoever ordered it goes on with it.
 //! - [`activity`]: what the cloud reports about a job, and how a run is shown.
 //! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
 //!   cursor, moderation keywords and the wallet session ticket.
@@ -35,6 +35,7 @@ pub mod limits;
 pub mod native_call;
 pub mod outcome;
 pub mod preflight;
+pub mod returns;
 pub mod schedules;
 pub mod tasks;
 pub mod tools;
@@ -43,7 +44,7 @@ pub mod video_archive;
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Standing, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage, ImageSaveFailure, SavedImage};
 pub use calls::{CallAnswer, CallUnderWay, CallsUnderWay, EngineCall, Hearer, JobNews, OwedAnswer, caller_of};
-pub use delivery::{Attempt, Delivery, DueRun, MadeFile, RunReturn, STATUS_FILE};
+pub use delivery::{Attempt, Delivery, DueRun, MadeFile, STATUS_FILE};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use follow::{Errand, Heard, TaskFollower};
 pub use jobs::{
@@ -55,6 +56,7 @@ pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, Pay
 pub use native_call::InputRefusal;
 pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
 pub use preflight::{Admission, AdmissionCache, AdmissionSaid, TaskAdmission, Verdict};
+pub use returns::{BackDue, RunReturn, TakingEngine};
 pub use schedules::{
     FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
 };

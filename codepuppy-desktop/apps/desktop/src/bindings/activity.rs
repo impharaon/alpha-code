@@ -224,7 +224,7 @@ mod tests {
             phase: RunPhase::Job(phase),
             kind: Some(String::from("research")),
             created_at: UtcTimestamp::from_epoch_millis(0),
-            order: Some(TaskOrder { kind: None, folder, session }),
+            order: Some(TaskOrder { kind: None, folder, session, run: None }),
             request_body: None,
             failure: None,
             ended_at: None,

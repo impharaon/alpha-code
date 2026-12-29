@@ -245,7 +245,7 @@ fn what_the_assistant_hands_over_is_seen_under_its_answer_and_opens_beside_it() 
 
     let folder = machine.world.directory();
     let body = json!({ "autonomy": "pipeline", "kind": "code-review", "input": { "code": "fn main() {}" } });
-    let order = Some(TaskOrder { kind: Some("code-review".to_owned()), folder, session: None });
+    let order = Some(TaskOrder { kind: Some("code-review".to_owned()), folder, session: None, run: None });
     let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, body.to_string());
     chat.host.cloud_dispatch(&CloudToolCall { order, ..task }).unwrap();
     let job = "job_acct_a_1";

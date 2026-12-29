@@ -1172,7 +1172,7 @@ mod tests {
         EngineRuntimePorts, EngineSite, EngineStart, LazyRegistration,
     };
     use crate::runtime::resource_registry::DataRootKey;
-    use crate::runtime::{StartFailure, StopReport};
+    use crate::runtime::{StartFailure, StopReport, lock_at_once};
     use codepuppy_automation::{
         CLOUD_JOB_POLL_EVERY as CLOUD_EVERY, SCHEDULE_FOLLOW_EVERY as FOLLOW_EVERY,
         SCHEDULE_RETRY_AFTER as RETRY_AFTER, ZONE_REFRESH_EVERY as ZONE_EVERY,
@@ -5556,6 +5556,37 @@ mod tests {
         drive(&host, "the end", has_ended);
         assert_eq!(only_run(&host).phase, RunPhase::Cancelled);
         assert_eq!(world.cloud.stopped.lock().unwrap().len(), 1);
+    }
+
+    /// What a task of the cloud made for a run waits for as long as nobody can say whether that goes on: while the
+    /// automations are changed, before they were read, and while they cannot be.
+    #[test]
+    fn nobody_says_whether_a_run_goes_on_while_the_automations_are_changed_or_cannot_be_read() {
+        let world = World::new("run-goes-on").with_hourly();
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        let run = only_run(&host).run_id;
+        let says = |host: &DesktopHost| lock_at_once(host.core.borrow().automation.shared())?.goes_on(&run);
+        assert_eq!(says(&host), Some(true));
+        let held = hold_automation_lane(&host);
+        assert_eq!(says(&host), None);
+        held.send(()).unwrap();
+        rest(&host);
+        assert_eq!(says(&host), Some(true));
+        press(&mut rt, "automation/stop-run");
+        drive(&host, "the end", has_ended);
+        assert_eq!(says(&host), Some(false));
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+
+        *world.disk.automations.lock().unwrap() = Some(b"{ torn".to_vec());
+        let host = world.start();
+        assert_eq!(says(&host), None, "they were not read yet");
+        let (_, _rt) = open(&host);
+        rest(&host);
+        assert_eq!((says(&host), host.core.borrow().automations().is_read()), (None, true));
     }
 
     #[test]

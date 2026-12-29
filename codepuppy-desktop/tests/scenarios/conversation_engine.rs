@@ -43,11 +43,12 @@ use codepuppy_contracts::entities::{
     AccountId, ApprovalScope, AutomationId, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId,
     SessionId,
 };
-use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, LayoutKey};
 use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_desktop::bindings::activity::ACTIVITY_KEY;
 use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key, chat_part_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
@@ -3415,28 +3416,115 @@ fn what_was_removed_while_no_engine_ran_is_carried_out_by_none() {
     }
 }
 
+/// How a task is handed to the cloud.
+const DISPATCH: &str = "POST /v1/cloud/jobs";
+
+/// How many messages of `turn` say that a task of the cloud is back.
+fn of_tasks(turn: &[String]) -> usize {
+    turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count()
+}
+
+/// The folder on `machine` that what the cloud task `job` made is saved in.
+fn folder_of(machine: &Machine, job: &str) -> PathBuf {
+    Path::new(machine.world.directory().as_str()).join(".codepuppy/runs").join(job)
+}
+
+/// From now on the cloud says of its task `job` that it is done and made a report.
+fn is_done_in_the_cloud(machine: &Machine, job: &str) {
+    let mut platform = machine.world.platform.state();
+    platform.schedules.files.insert(String::from(job), vec![("art_report", "report.md", &b"three things"[..])]);
+    platform.jobs.insert(String::from(job), json!({ "finalAnswer": "Three things." }));
+}
+
+impl Run<'_> {
+    /// The user asks `question`, and the assistant hands a task about it to the cloud, which the user allows. Its turn
+    /// ends with that.
+    fn hands_to_the_cloud(&mut self, question: &str) {
+        let (machine, before) = (self.machine, self.machine.world.platform.count(DISPATCH));
+        choose_tier(&mut self.rt, PermissionTier::Ask);
+        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": question } });
+        machine.gateway.calls_next(&format!("call_cloud_{before}"), "cloud_dispatch", &input);
+        machine.gateway.says_next("it is on its way");
+        self.send(question, SEND);
+        self.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+        assert_eq!(machine.world.platform.count(DISPATCH), before);
+        press(&mut self.rt, &card("allow-once"));
+        self.ends_with("it is on its way");
+        assert_eq!(machine.world.platform.count(DISPATCH), before + 1);
+    }
+
+    /// A new automation runs at once, hands a task to the cloud and ends its turn. Only the task is left of it then.
+    fn has_an_automation_ask_the_cloud(&mut self) {
+        let machine = self.machine;
+        go(&mut self.rt, Surface::Automations);
+        fill(&mut self.rt, "automation/sentence", "每天 9 点汇总周报");
+        press(&mut self.rt, "automation/new-create");
+        self.wait("the automation", |rt| automation_row(rt, "汇总周报").is_some());
+        show_automation(&mut self.rt, "汇总周报");
+        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
+        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
+        machine.gateway.says_next("it is on its way");
+        press(&mut self.rt, "automation/run-now");
+        // The task is with the cloud before the turn that ordered it ends.
+        let is_all = |run: &RunRecord| told(machine).len() == 2 && run.stage() == RunStage::AwaitsCloud;
+        self.waits_for_the_run("the end of its turn", is_all);
+        self.waits(20);
+        assert_eq!((told(machine).len(), runs_of(&self.host)[0].stage()), (2, RunStage::AwaitsCloud));
+    }
+
+    /// The automations go on by the clock until `done` is so of their first run.
+    fn waits_for_the_run(&mut self, what: &str, done: impl Fn(&RunRecord) -> bool) {
+        let clock = Arc::clone(&self.machine.world.clock);
+        self.wait(what, |rt| {
+            clock.advance_millis(50);
+            host_of(rt).poll_automation_schedule();
+            runs_of(host_of(rt)).first().is_some_and(&done)
+        });
+    }
+
+    /// Waits for `file`, which is written without a press.
+    fn waits_for_file(&mut self, file: &Path) {
+        let clock = Arc::clone(&self.machine.world.clock);
+        self.wait("the file", |_| {
+            clock.advance_millis(50);
+            file.exists()
+        });
+    }
+
+    /// Waits until the chat says `reply` by itself.
+    fn goes_on_with(&mut self, reply: &str) {
+        let clock = Arc::clone(&self.machine.world.clock);
+        self.wait("the chat goes on", |rt| {
+            clock.advance_millis(50);
+            shows(rt, reply)
+        });
+        self.ends_with(reply);
+    }
+
+    /// The application and its engine go on for a while, and the model is asked for nothing.
+    fn asks_nobody_meanwhile(&mut self) {
+        let (machine, before) = (self.machine, told(self.machine).len());
+        for _ in 0..100 {
+            machine.world.clock.advance_millis(100);
+            self.host.poll_automation_schedule();
+            self.host.poll_background();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(told(machine).len(), before, "{:?}", told(machine).last());
+    }
+}
+
 /// The assistant hands a task to the cloud and ends its turn. Once the task is done and its files are here, the chat
 /// goes on with them by itself, once; also where the application was closed meanwhile and the chat is opened again. A
 /// task that failed comes back as well: the assistant has to say so.
 #[test]
 fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
-    const DISPATCH: &str = "POST /v1/cloud/jobs";
-    let of_task = |turn: &Vec<String>| turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count();
     for (is_closed, is_done) in [(false, true), (true, true), (false, false)] {
         let machine = machine(&format!("chat-cloud-{is_closed}-{is_done}"));
         let mut run = Run::start(&machine);
         run.begins();
-        choose_tier(&mut run.rt, PermissionTier::Ask);
-        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
-        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
-        machine.gateway.says_next("it is on its way");
-        run.send("look it up in the cloud", SEND);
-        run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
-        assert_eq!(machine.world.platform.count(DISPATCH), 0);
-        press(&mut run.rt, &card("allow-once"));
-        run.ends_with("it is on its way");
+        run.hands_to_the_cloud("What is new?");
         let session = run.session();
-        assert_eq!(machine.world.platform.count(DISPATCH), 1);
         let still_runs = if is_closed {
             run.quits();
             None
@@ -3445,28 +3533,21 @@ fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
         };
 
         let job = "job_acct_a_1";
-        let files = if is_done { vec![("art_report", "report.md", &b"three things"[..])] } else { Vec::new() };
-        {
-            let mut platform = machine.world.platform.state();
-            platform.schedules.files.insert(String::from(job), files);
-            let ended = if is_done { json!({ "finalAnswer": "Three things." }) } else { json!("failed") };
-            platform.jobs.insert(String::from(job), ended);
+        if is_done {
+            is_done_in_the_cloud(&machine, job);
+        } else {
+            machine.world.platform.state().jobs.insert(String::from(job), json!("failed"));
         }
         machine.gateway.says_next("three things came back");
         let mut run = still_runs.unwrap_or_else(|| Run::starts_again(&machine, &session));
-        let clock = Arc::clone(&machine.world.clock);
-        run.wait("the chat goes on", |rt| {
-            clock.advance_millis(50);
-            shows(rt, "three things came back")
-        });
-        run.ends_with("three things came back");
+        run.goes_on_with("three things came back");
         let turns = told(&machine);
         let last = turns.last().unwrap();
-        assert_eq!((turns.len(), of_task(last)), (3, 1), "{turns:?}");
-        let folder = format!("{}/.codepuppy/runs/{job}", machine.world.directory().as_str());
-        let here = |file: &str| last.iter().any(|text| text.contains(&format!("{folder}/{file}")));
-        assert!(here("status.json") && Path::new(&folder).join("status.json").exists(), "{last:?}");
-        let report = std::fs::read_to_string(Path::new(&folder).join("artifacts/report.md"));
+        assert_eq!((turns.len(), of_tasks(last)), (3, 1), "{turns:?}");
+        let folder = folder_of(&machine, job);
+        let here = |file: &str| last.iter().any(|text| text.contains(folder.join(file).to_str().unwrap()));
+        assert!(here("status.json") && folder.join("status.json").exists(), "{last:?}");
+        let report = std::fs::read_to_string(folder.join("artifacts/report.md"));
         assert_eq!((here("artifacts/report.md"), report.ok().as_deref()), (is_done, is_done.then_some("three things")));
 
         // Nobody is told of it again, neither by this engine nor by the next one.
@@ -3476,7 +3557,7 @@ fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
         run.asks("still there?", "yes");
         run.waits(20);
         let turns = told(&machine);
-        assert_eq!((turns.len(), of_task(turns.last().unwrap())), (5, 1), "{turns:?}");
+        assert_eq!((turns.len(), of_tasks(turns.last().unwrap())), (5, 1), "{turns:?}");
         assert_eq!(machine.world.platform.count(DISPATCH), 1);
         assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none(), "{:?}", drawn(&run.rt));
         run.quits();
@@ -3492,27 +3573,7 @@ fn a_run_of_an_automation_goes_on_with_what_its_cloud_task_made() {
         let machine = machine(&format!("run-cloud-{is_closed}"));
         let mut run = Run::start(&machine);
         run.begins();
-        go(&mut run.rt, Surface::Automations);
-        fill(&mut run.rt, "automation/sentence", "每天 9 点汇总周报");
-        press(&mut run.rt, "automation/new-create");
-        run.wait("the automation", |rt| automation_row(rt, "汇总周报").is_some());
-        show_automation(&mut run.rt, "汇总周报");
-        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
-        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
-        machine.gateway.says_next("it is on its way");
-        press(&mut run.rt, "automation/run-now");
-        let clock = Arc::clone(&machine.world.clock);
-        let goes_on = |rt: &Runtime<WindowShell>| {
-            clock.advance_millis(50);
-            host_of(rt).poll_automation_schedule();
-        };
-        let stage = |rt: &Runtime<WindowShell>| runs_of(host_of(rt))[0].stage();
-        run.wait("the end of its turn", |rt| {
-            goes_on(rt);
-            told(&machine).len() == 2 && stage(rt) == RunStage::AwaitsCloud
-        });
-        run.waits(20);
-        assert_eq!(stage(&run.rt), RunStage::AwaitsCloud);
+        run.has_an_automation_ask_the_cloud();
         let still_runs = if is_closed {
             run.quits();
             None
@@ -3520,31 +3581,138 @@ fn a_run_of_an_automation_goes_on_with_what_its_cloud_task_made() {
             Some(run)
         };
 
-        let job = "job_acct_a_1";
-        {
-            let mut platform = machine.world.platform.state();
-            platform.schedules.files.insert(String::from(job), vec![("art_report", "report.md", &b"three things"[..])]);
-            platform.jobs.insert(String::from(job), json!({ "finalAnswer": "Three things." }));
-        }
-        let folder = format!("{}/.codepuppy/runs/{job}", machine.world.directory().as_str());
+        is_done_in_the_cloud(&machine, "job_acct_a_1");
+        let report = folder_of(&machine, "job_acct_a_1").join("artifacts/report.md");
         let written = Path::new(machine.world.directory().as_str()).join("weekly.md");
         let notes = json!({ "path": written, "content": "three things came back" });
         machine.gateway.calls_next("call_write", "write", &notes);
         machine.gateway.says_next("the weekly notes are written");
         let mut run = still_runs.unwrap_or_else(|| Run::start(&machine));
-        run.wait("the end of the run", |rt| {
-            goes_on(rt);
-            runs_of(host_of(rt)).first().is_some_and(|run| run.phase.is_terminal())
-        });
+        run.waits_for_the_run("the end of the run", |run| run.phase.is_terminal());
         let [ended] = <[RunRecord; 1]>::try_from(runs_of(&run.host)).unwrap();
         assert!(matches!(ended.phase, RunPhase::Succeeded { .. }), "{:?}", ended.phase);
         assert_eq!(ended.summary.as_deref(), Some("the weekly notes are written"));
         assert_eq!(std::fs::read_to_string(&written).ok().as_deref(), Some("three things came back"));
         let turns = told(&machine);
-        let of_task = |turn: &Vec<String>| turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count();
-        assert_eq!((turns.len(), of_task(&turns[2])), (4, 1), "{turns:?}");
-        assert!(turns[2].iter().any(|text| text.contains(&format!("{folder}/artifacts/report.md"))), "{turns:?}");
-        assert_eq!(machine.world.platform.count("POST /v1/cloud/jobs"), 1);
+        assert_eq!((turns.len(), of_tasks(&turns[2])), (4, 1), "{turns:?}");
+        assert!(turns[2].iter().any(|text| text.contains(report.to_str().unwrap())), "{turns:?}");
+        assert_eq!(machine.world.platform.count(DISPATCH), 1);
         run.quits();
     }
+}
+
+/// The user stops a task in the title bar after the assistant ended its turn. How it ended is kept with the project, and
+/// the chat stays as it is: the model is asked for no word about it, by this engine or by the next one.
+#[test]
+fn a_chat_does_not_go_on_with_a_cloud_task_the_user_stopped() {
+    let (machine, job) = (machine("chat-cloud-stopped"), "job_acct_a_1");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.hands_to_the_cloud("What is new?");
+    let session = run.session();
+    press(&mut run.rt, ACTIVITY_KEY);
+    let keys = run.rt.elements().into_iter().filter_map(|element| Some(element.key?.to_string()));
+    let stops: Vec<_> = keys.filter(|key| key.starts_with(ACTIVITY_KEY) && key.ends_with("-stop")).collect();
+    let [stop] = <[String; 1]>::try_from(stops).unwrap();
+    press(&mut run.rt, &stop);
+    run.wait("the cloud hears of it", |_| machine.world.platform.count(&format!("{DISPATCH}/{job}/cancel")) == 1);
+    machine.world.platform.state().jobs.insert(String::from(job), json!("cancelled"));
+    let status = folder_of(&machine, job).join("status.json");
+    run.waits_for_file(&status);
+    run.asks_nobody_meanwhile();
+    run.quits();
+
+    let mut run = Run::starts_again(&machine, &session);
+    run.asks_nobody_meanwhile();
+    run.asks("still there?", "yes");
+    let turns = told(&machine);
+    assert_eq!((turns.len(), of_tasks(&turns[2])), (3, 0), "{turns:?}");
+    let said: Value = serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
+    assert_eq!(said["status"], "cancelled");
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none(), "{:?}", drawn(&run.rt));
+    run.quits();
+}
+
+/// The user stops a run of which only its cloud task is left, and that is done before the cloud hears of it. The next
+/// start can read what the cloud has and not the automations: nobody goes on with what comes back as long as it is not
+/// known whether it is still wanted, and once it is, nobody does either.
+#[test]
+fn what_a_stopped_run_left_in_the_cloud_is_gone_on_with_by_nobody_also_while_the_automations_cannot_be_read() {
+    let (machine, job) = (machine("run-cloud-unread"), "job_acct_a_1");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.has_an_automation_ask_the_cloud();
+    let session = runs_of(&run.host)[0].staged.session_id.clone();
+    run.quits();
+    is_done_in_the_cloud(&machine, job);
+    // The wish came as far as the automations, and no further.
+    let composed = machine.world.root.compose();
+    let automations = composed.layout.path(LayoutKey::Automations).join(".ledger.json");
+    let mut stopped: Value = serde_json::from_slice(&std::fs::read(&automations).unwrap()).unwrap();
+    stopped["runs"][0]["stopWanted"] = json!(true);
+    write(&automations, b"{");
+
+    let mut run = Run::start(&machine);
+    run.host.open_chat_session(id_of(&run.rt), Some(session.clone())).unwrap();
+    run.waits_for_file(&folder_of(&machine, job).join("artifacts/report.md"));
+    run.asks_nobody_meanwhile();
+    assert_eq!(told(&machine).len(), 2, "{:?}", told(&machine).last());
+    run.wait("the chat as it was", |rt| rows(rt).last().is_some_and(|last| last == "it is on its way"));
+    run.quits();
+
+    write(&automations, stopped.to_string().as_bytes());
+    let mut run = Run::starts_again(&machine, &session);
+    run.waits_for_the_run("the end of the run", |run| run.phase.is_terminal());
+    run.asks_nobody_meanwhile();
+    assert_eq!(told(&machine).len(), 2);
+    let on_record = std::fs::read_to_string(composed.cloud_state.path(CloudStateFile::PendingRuns)).unwrap();
+    assert!(!on_record.contains(job), "{on_record}");
+    run.quits();
+}
+
+/// A run of an automation went on with what its cloud task made, and is over. The user goes on in its chat, where the
+/// engine that had the run still runs: what a task of the user makes there comes back to that chat as to every other one.
+#[test]
+fn a_chat_an_automation_used_goes_on_with_the_cloud_task_of_the_user() {
+    let machine = machine("chat-cloud-after-run");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.has_an_automation_ask_the_cloud();
+    is_done_in_the_cloud(&machine, "job_acct_a_1");
+    machine.gateway.says_next("the weekly notes are written");
+    run.waits_for_the_run("the end of the run", |run| run.phase.is_terminal());
+    let session = runs_of(&run.host)[0].staged.session_id.clone();
+    run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
+    go(&mut run.rt, Surface::Conversation);
+    run.ends_with("the weekly notes are written");
+
+    run.hands_to_the_cloud("And next week?");
+    is_done_in_the_cloud(&machine, "job_acct_a_2");
+    machine.gateway.says_next("three more things came back");
+    run.goes_on_with("three more things came back");
+    let turns = told(&machine);
+    assert_eq!((turns.len(), of_tasks(turns.last().unwrap())), (6, 2), "{turns:?}");
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none(), "{:?}", drawn(&run.rt));
+    run.quits();
+}
+
+/// The engine cannot read a chat for a moment, just as its task is back. The chat goes on with that as soon as it can,
+/// once, and nobody has to open anything for it.
+#[test]
+fn a_chat_that_could_not_be_read_for_a_moment_goes_on_with_its_cloud_task_all_the_same() {
+    let machine = machine("chat-cloud-unread");
+    let is_its = "if (run.directory !== context.location.directory) return \"elsewhere\"";
+    let fails_once = "if (Reflect.set(globalThis, \"asked\", (Reflect.get(globalThis, \"asked\") ?? 0) + 1) && \
+                      Reflect.get(globalThis, \"asked\") === 1) throw Error(\"the chat cannot be read\")";
+    machine.changes_engine("packages/ext/src/cloud-tools.ts", is_its, &format!("{is_its}\n{fails_once}"));
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.hands_to_the_cloud("What is new?");
+    is_done_in_the_cloud(&machine, "job_acct_a_1");
+    machine.gateway.says_next("three things came back");
+    run.goes_on_with("three things came back");
+    run.asks_nobody_meanwhile();
+    let turns = told(&machine);
+    assert_eq!((turns.len(), of_tasks(turns.last().unwrap())), (3, 1), "{turns:?}");
+    run.quits();
 }

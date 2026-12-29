@@ -163,9 +163,10 @@ impl Provenance {
         let of = |field: &str| source.get(field).and_then(Value::as_str).unwrap_or_default();
         let kind = SourceKind::of(source);
         // The branch or tag somebody asked for stands behind the address, the commit it was then beside it. What a list
-        // names may be of another repository than the list.
-        let named = of("locator").split_once('#').filter(|(page, _)| *page == of("repository"));
-        let reference = named.map_or("", |(_, reference)| reference);
+        // names may be of another repository than the list. A list that lies in a folder has the address of that.
+        let named = of("locator").strip_prefix(of("repository")).unwrap_or_default();
+        let of_folder = || named.strip_prefix("/tree/")?.split('/').next().filter(|named| *named != "HEAD");
+        let reference = named.strip_prefix('#').or_else(of_folder).unwrap_or_default();
         let commit: String = of("commit").chars().take(12).collect();
         let place = match kind {
             SourceKind::Catalog | SourceKind::Own => Vec::new(),
@@ -360,6 +361,21 @@ mod tests {
             (
                 json!({ "kind": "marketplace", "ecosystem": "codex", "locator": page, "repository": page }),
                 SourceKind::CodexMarket,
+                page.to_owned(),
+            ),
+            (
+                json!({ "kind": "marketplace", "locator": format!("{page}/tree/v2/a"), "repository": page, "pluginPath": "a/b" }),
+                SourceKind::ClaudeMarket,
+                format!("{page} · v2 · a/b"),
+            ),
+            (
+                json!({ "kind": "marketplace", "locator": format!("{page}/tree/HEAD/a"), "repository": page, "pluginPath": "a/b" }),
+                SourceKind::ClaudeMarket,
+                format!("{page} · a/b"),
+            ),
+            (
+                json!({ "kind": "marketplace", "locator": format!("{page}s/tree/v2/a"), "repository": page }),
+                SourceKind::ClaudeMarket,
                 page.to_owned(),
             ),
             (

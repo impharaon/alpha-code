@@ -290,6 +290,84 @@ fn a_plugin_is_found_again_by_the_list_it_was_chosen_from() {
     assert!(!web.urls().iter().any(|url| url.contains(NPM)), "nobody asked for the other one");
 }
 
+/// The released client looked for the list at the root of the repository, where it is not or another one lies.
+#[test]
+fn a_plugin_is_found_again_by_a_list_that_lies_in_a_folder_of_its_repository() {
+    let (web, mut desk) = (Web::default(), SourceDesk::default());
+    let [first, second] = ["0a", "0b"].map(|digits| digits.repeat(20));
+    let list = listing(json!([{ "name": "kit", "source": "./kit" }]));
+    let place = archive("me/many#main");
+    let has = |commit: &str, list_of_team: &str, does: &str| {
+        let [of_all, of_team] = ["Do what the other one does.", does].map(skill);
+        let files = [
+            (LIST, list.as_str()),
+            ("kit/SKILL.md", &of_all),
+            ("teams/a b/.claude-plugin/marketplace.json", list_of_team),
+            ("teams/a b/kit/SKILL.md", &of_team),
+        ];
+        web.put(&place, &packed(commit, &files));
+    };
+    has(&first, &list, "Do it.");
+    let [kit, of_all] = ["/teams/a%20b", ""].map(|folder| {
+        let found = Found::at_address(&format!("https://github.com/me/many/tree/main{folder}"), &web);
+        let Ok(Found::Market(market)) = found else { panic!("a list") };
+        Installed::before(market.take(0, &web), &[])
+    });
+    let place_of = |one: &Installed| one.facts.provenance.place.clone();
+    assert_eq!(place_of(&kit), format!("https://github.com/me/many · main · {} · teams/a b/kit", short("0a")));
+    assert_eq!(place_of(&of_all), format!("https://github.com/me/many · main · {} · kit", short("0a")));
+    assert_ne!(kit.key, of_all.key, "each is the one of its own list");
+    web.urls();
+    assert_eq!(check(&mut desk, &web, &[&kit, &of_all]), Checked::Current);
+    assert_eq!(web.urls(), [place.as_str(), place.as_str()]);
+
+    has(&second, &list, "Do it well.");
+    assert_eq!(check(&mut desk, &web, &[&kit, &of_all]), Checked::Newer(1));
+    assert_eq!([&kit, &of_all].map(|one| newer(&desk, one)), [Some(&*short("0b")), None]);
+    let later = updated(&mut desk, &web, &kit);
+    assert_eq!(check(&mut desk, &web, &[&later]), Checked::Current, "it is known by the same list from then on");
+    // Only that list says that it has it no more, and only when it can be read.
+    has(&second, &listing(json!([{ "name": "other", "source": "./kit" }])), "Do it well.");
+    assert_eq!(check(&mut desk, &web, &[&later, &of_all]), Checked::Gone(1));
+    web.fail(&place, FetchFault::Network);
+    assert_eq!(check(&mut desk, &web, &[&later]), Checked::Unreached(1));
+
+    // A folder of the official repository is that plugin, not the list of all.
+    let official = Web::here("codeload/anthropics/claude-plugins-official/tar.gz/HEAD");
+    web.put(&official, &packed(&first, &[(LIST, &list), ("plugins/one/SKILL.md", &skill("Do it."))]));
+    let page = "https://github.com/anthropics/claude-plugins-official/tree/HEAD/plugins/one";
+    let one = Installed::before(Found::at_address(page, &web), &[]);
+    web.urls();
+    assert_eq!(check(&mut desk, &web, &[&one]), Checked::Current);
+    assert_eq!(web.urls(), [official]);
+}
+
+/// Claude Code and Codex have each plugin in a folder, and in some the list of its marketplace lies beside it.
+#[test]
+fn a_plugin_that_another_tool_had_is_checked_by_its_folder() {
+    let (web, mut desk) = (Web::default(), SourceDesk::default());
+    let folder = "/me/.claude/plugins/cache/list/kit/1.0.0";
+    let list = listing(json!([{ "name": "kit", "source": "./" }, { "name": "other", "source": "./other" }]));
+    let has = |does: &str| web.folder(folder, &[(LIST, &list), ("SKILL.md", &skill(does))]);
+    has("Do it.");
+    let kept = |id: &str, name: &str| {
+        let wanted = Wanted::Kept { folder: folder.to_owned(), id: id.to_owned(), name: name.to_owned() };
+        Installed::before(wanted.fetch(&web), &[])
+    };
+    let [kit, same] = [kept("local:0a", "kit"), kept("local:0b", "kit")];
+    assert_eq!(kit.facts.provenance.place, format!("{folder} · kit"));
+    assert_eq!(check(&mut desk, &web, &[&kit, &same]), Checked::Current);
+    has("Do it well.");
+    assert_eq!(check(&mut desk, &web, &[&kit, &same]), Checked::Newer(2), "each is a package of its own");
+    let later = updated(&mut desk, &web, &kit);
+    assert_eq!(check(&mut desk, &web, &[&later]), Checked::Current);
+    // That the folder is not there says nothing of whether there is something newer.
+    let elsewhere = later.facts.provenance.source.to_string().replace("1.0.0", "0.9.0");
+    let mut moved = later;
+    moved.facts.provenance.source = serde_json::from_str(&elsewhere).unwrap();
+    assert_eq!(check(&mut desk, &web, &[&moved]), Checked::Unreached(1));
+}
+
 #[test]
 fn a_folder_has_something_newer_when_what_is_in_it_changed() {
     let (web, mut desk) = (Web::default(), SourceDesk::default());

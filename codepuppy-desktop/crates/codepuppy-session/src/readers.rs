@@ -20,27 +20,22 @@ pub struct FileReaders {
 }
 
 impl FileReaders {
-    /// The engine of `generation` runs: what another one said counts no more. Returns whether it is another one.
-    pub fn go_by(&mut self, generation: EngineGeneration) -> bool {
-        let is_another = self.engine.replace(generation) != Some(generation);
-        if is_another {
-            self.states.clear();
-            self.asked.clear();
-        }
-        is_another
-    }
-
     /// The connectors may not be as they were. Until the engine says so they stand where they stood.
     pub fn changed(&mut self) {
         self.asked.clear();
     }
 
-    /// The folder to ask about next, out of `folders`: those of the chats with a file that waits for its reader or was
-    /// not read. It is taken to be asked about from now on.
+    /// The folder to ask the engine of `running` about next, out of `folders`: those of the chats with a file that waits
+    /// for its reader or was not read. It is taken to be asked about from now on. What another engine said counts no more.
     pub fn next<'a>(
         &mut self,
+        running: EngineGeneration,
         folders: impl IntoIterator<Item = &'a CanonicalDirectory>,
     ) -> Option<CanonicalDirectory> {
+        if self.engine.replace(running) != Some(running) {
+            self.states.clear();
+            self.asked.clear();
+        }
         let next = folders.into_iter().find(|folder| !self.asked.contains(*folder))?;
         self.asked.insert(next.clone());
         Some(next.clone())

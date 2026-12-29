@@ -48,7 +48,7 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
-use crate::application::connector_apps::ConnectorAppsPort;
+use crate::application::ConnectorAppsPort;
 use crate::application::extensions_host::CustomizationServices;
 use crate::application::system::SystemPorts;
 use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};

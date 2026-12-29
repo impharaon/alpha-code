@@ -138,7 +138,6 @@ pub mod automation_wakes;
 pub(crate) mod background;
 mod begin;
 pub(crate) mod cloud;
-pub mod connector_apps;
 mod conversation;
 mod customization;
 mod data_clear;
@@ -184,7 +183,7 @@ pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
 pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;
-pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
+pub use workspace::{ConnectorAppsPort, FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the

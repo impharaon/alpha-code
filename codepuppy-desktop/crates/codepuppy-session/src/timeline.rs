@@ -33,7 +33,7 @@ use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindin
 use crate::{AttachmentRef, LastAgent, LastModel};
 
 pub use facts::{MessageFacts, SaidAs, Span, TokenCount, TurnFacts, TurnPhase};
-pub use given::given_part;
+pub use given::{FileSource, StoredFile, given_part};
 pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 
@@ -99,6 +99,11 @@ impl AttachmentPart {
     /// file.
     pub fn as_sent(&self) -> Option<&str> {
         Some(self.url.as_str()).filter(|url| url.starts_with("data:"))
+    }
+
+    /// Whether somebody knows where it is, so that it can go out once more.
+    pub const fn may_go_again(&self) -> bool {
+        !self.url.is_empty()
     }
 
     /// The attachment that sends it once more. `address` is the address of a file by its path in the folder of the
@@ -492,6 +497,18 @@ impl SessionTimeline {
 
     pub fn message(&self, id: &MessageId) -> Option<&TimelineMessage> {
         self.messages.get(id)
+    }
+
+    /// The calls whose connectors show their result in a view of their own, in order, each with when its step ended.
+    pub fn viewed_calls(&self) -> impl Iterator<Item = (&str, Option<UtcTimestamp>)> {
+        let facts = self.messages().iter().flat_map(|message| &message.parts).filter_map(|part| match &part.content {
+            PartContent::ToolCall(step) => Some(&step.display.facts),
+            _ => None,
+        });
+        let calls = facts.flat_map(|facts| {
+            facts.connector_calls.iter().flat_map(|calls| calls.iter()).map(|call| (call, facts.time.ended))
+        });
+        calls.filter(|(call, _)| call.view.is_some()).map(|(call, ended)| (call.call_id.as_str(), ended))
     }
 
     pub const fn status(&self) -> &ExecutionStatus {

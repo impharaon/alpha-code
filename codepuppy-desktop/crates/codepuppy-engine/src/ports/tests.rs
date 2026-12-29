@@ -13,6 +13,7 @@ use codepuppy_contracts::models::ReasoningVariantId;
 use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AGENT};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_models::RegisteredFor;
+use codepuppy_session::timeline::StoredFile;
 use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
@@ -2458,8 +2459,8 @@ fn a_file_that_went_out_is_given_back_as_it_was_sent() {
     });
     let engine = external(&server);
     let sent = |session: &str, message: &str, part: &str, limit| {
-        let part = PartId::new(part).unwrap();
-        engine.sent_file(&SessionId::new(session).unwrap(), &MessageId::new(message).unwrap(), &part, limit)
+        let file = StoredFile::Sent(PartId::new(part).unwrap());
+        engine.stored_file(&SessionId::new(session).unwrap(), &MessageId::new(message).unwrap(), &file, limit)
     };
     assert_eq!(sent("ses_1", "msg_1", "msg_1:file:1", 7), Ok(Some(b"picture".to_vec())));
     assert_eq!(sent("ses_1", "msg_1", "msg_1:file:1", 6), Ok(None), "it is larger");
@@ -2487,7 +2488,8 @@ fn a_file_a_call_gave_is_there_as_the_call_gave_it() {
     let engine = external(&server);
     let given = |session: &str, call: &str, index, limit| {
         let (session, message) = (SessionId::new(session).unwrap(), MessageId::new("msg_1").unwrap());
-        engine.given_file(&session, &message, (&PartId::new(call).unwrap(), index), limit)
+        let file = StoredFile::Given { call: PartId::new(call).unwrap(), index };
+        engine.stored_file(&session, &message, &file, limit)
     };
     assert_eq!(given("ses_1", "tool:call_1", 1, 7), Ok(Some(b"picture".to_vec())));
     assert_eq!(given("ses_1", "tool:call_1", 1, 6), Ok(None), "it is larger");

@@ -94,8 +94,8 @@ impl HostCore {
             conversation_binding::say_when_plans_return(&mut props, |at| self.shell.offset_at(at), &catalog);
         }
         if let Some(session) = &props.session {
-            conversation_binding::show_tasks(&mut props.timeline, &self.connector_tasks(session));
-            let icon_of = |connector: &str, tool: &str| self.connector_icon(window, connector, tool);
+            conversation_binding::show_tasks(&mut props.timeline, &self.workspace.connector_tasks(session));
+            let icon_of = |connector: &str, tool: &str| self.workspace.connector_icon(state, connector, tool);
             conversation_binding::show_icons(&mut props.timeline, icon_of);
         }
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {

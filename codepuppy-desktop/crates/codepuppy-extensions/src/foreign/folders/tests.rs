@@ -14,8 +14,8 @@ use crate::foreign_import::{
 use crate::governance::RemovalTracker;
 use crate::key::PackageKey;
 use crate::secrets::PackageSecrets;
+use crate::sources::Kept;
 use crate::sources::desk::Wanted;
-use crate::sources::search::Lists;
 use crate::sources::{Answer, FetchFault, Question, Waiter};
 
 /// The files of this computer by their paths, links from one folder to another, and when folders were written.
@@ -24,7 +24,7 @@ struct Disk {
     files: BTreeMap<String, String>,
     links: BTreeMap<String, String>,
     written: BTreeMap<String, u64>,
-    lists: Lists,
+    kept: Kept,
 }
 
 impl Disk {
@@ -118,8 +118,8 @@ impl SourcePorts for Disk {
         serde_json::from_slice(content).ok()
     }
 
-    fn lists(&self) -> &Lists {
-        &self.lists
+    fn kept(&self) -> &Kept {
+        &self.kept
     }
 
     fn fetch(&self, url: &str, _: Duration, _: &Waiter) -> Result<Vec<u8>, FetchFault> {

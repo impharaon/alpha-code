@@ -232,12 +232,7 @@ mod tests {
     fn sources() -> crate::plugin_sources::SystemSources {
         let http = std::sync::Arc::new(crate::SystemHttpClient::default());
         let read = |content: &[u8]| serde_json::from_slice(content).ok();
-        crate::plugin_sources::SystemSources::new(
-            http,
-            read,
-            None,
-            codepuppy_extensions::sources::search::Lists::default(),
-        )
+        crate::plugin_sources::SystemSources::new(http, read, None, codepuppy_extensions::sources::Kept::default())
     }
 
     fn temp_root(tag: &str) -> PathBuf {

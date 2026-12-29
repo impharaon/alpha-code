@@ -3596,6 +3596,10 @@ messages! {
         en: "The tool configuration is incomplete, so it cannot connect yet"
     }
     InstallCardTryAgain = "install.card.try-again" { zh: "未能安装，请重试。", en: "Installation failed. Try again." }
+    InstallCardNotSearched = "install.card.not-searched" {
+        zh: "请先搜索插件，再安装所选条目。",
+        en: "Search for plugins first, then install the selected item."
+    }
     InstallCardAllowCode = "install.card.allow-code" {
         zh: "请前往定制中心允许此插件运行代码",
         en: "Allow this plugin to run its code in the customization center"

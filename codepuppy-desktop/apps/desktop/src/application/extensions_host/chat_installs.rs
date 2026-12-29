@@ -3,37 +3,53 @@
 //! [`codepuppy_extensions::chat_install`].
 
 use codepuppy_contracts::entities::SessionId;
-use codepuppy_engine::sidecar_wire::{HubRequestQuery, HubRequestRecord, HubRequestReply, InstalledPart};
-use codepuppy_extensions::assistant::InstallPlan;
-use codepuppy_extensions::chat_install::{AllowedInstalls, Goes, InstallCard};
+use codepuppy_engine::sidecar_wire::{
+    HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectScope, InstalledNow, InstalledPart,
+};
+use codepuppy_extensions::chat_install::{AllowedInstalls, AskedInstall, Goes, InstallCard, NoInstall};
 use codepuppy_extensions::install_desk::{ChatAsk, ChatStep};
 
 use super::*;
 
 impl ExtensionsHost {
-    /// What the card of an install of `id` says, for `project` or for all of them, and what allowing it agrees to. `None`
-    /// for one the catalog does not offer: nobody can agree to it.
+    /// The package that is installed as `id` for `project` or for all of them, in whichever version.
+    fn installed_as(&self, id: &PackageId, project: Option<&CanonicalDirectory>) -> Option<&LedgerPackage> {
+        let is_it = |row: &&LedgerPackage| row.key.id == *id && row.project_path.as_ref() == project;
+        self.committed.packages.iter().find(is_it)
+    }
+
+    /// What an install of `asked` would be of now, for the project at `project` or for all of them.
+    fn asked_package(
+        &self,
+        asked: &AskedInstall<'_>,
+        project: Option<&CanonicalDirectory>,
+    ) -> Result<ChatPackage, NoInstall> {
+        let installed = |id: &PackageId| {
+            let package = self.installed_as(id, project).and_then(|row| self.runtime_package(&row.key));
+            package.map(|package| package.entries.iter().map(|entry| entry.entry.clone()).collect()).unwrap_or_default()
+        };
+        asked.package(&self.shelf, self.committed.others(), installed, &|content| parse_jsonc(content).ok())
+    }
+
+    /// What the card of the install `request` is about says, for `project` or for all of them, and what allowing it
+    /// agrees to. `None` for one that would be of nothing: nobody can agree to it.
     pub fn install_card(
         &self,
-        id: &str,
+        request: &HubInstallSubjectRequest,
         project: Option<(ProjectId, CanonicalDirectory)>,
         language: &str,
     ) -> Option<InstallCard> {
-        let offer = self.shelf.offer_in_chat(id).ok()?;
-        Some(InstallCard::of(&offer.package, project, language))
+        let package = self.asked_package(&request.asked(), project.as_ref().map(|(_, folder)| folder)).ok()?;
+        Some(InstallCard::of(&package.definition, package.plan(language), project))
     }
 
-    /// What an install would be of, for the card the engine asks with. It is of what the catalog offers now.
+    /// What an install would be of now, for the card the engine asks with.
     pub fn hub_install_subject(&self, request: &HubInstallSubjectRequest, language: &str) -> HubInstallSubjectReply {
-        // A plugin made in a chat has to be packaged first, which this app does not do.
-        let InstallSubjectRef::Reference(id) = &request.subject else {
-            return HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable);
-        };
-        self.shelf.offer_in_chat(id).map_or_else(
-            |failure| HubInstallSubjectReply::failed(failure.into()),
-            |Offer { package, .. }| {
-                HubInstallSubjectReply::shown(InstallPlan::of(&package, language), &package.definition.digest)
-            },
+        let folder = request.directory.as_ref().filter(|_| request.scope == Some(InstallSubjectScope::ThisProject));
+        let project = folder.and_then(|folder| CanonicalDirectory::new(folder.clone()).ok());
+        self.asked_package(&request.asked(), project.as_ref()).map_or_else(
+            |nothing| HubInstallSubjectReply::failed(nothing.failure.into()),
+            |package| HubInstallSubjectReply::shown(package.plan(language), &package.definition.digest),
         )
     }
 
@@ -47,20 +63,21 @@ impl ExtensionsHost {
         allowed: &Mutex<AllowedInstalls>,
         language: &str,
     ) -> Result<(), HubInstallRefusal> {
-        // A plugin made in a chat has to be packaged first, which this app does not do.
-        let (true, HubInstallRef::Id { id }) = (self.installs.is_here(account), &request.subject) else {
+        if !self.installs.is_here(account) {
             return Err(HubInstallRefusal::Unavailable);
-        };
+        }
         let project = request.project()?;
         if let Some(is_the_same) = self.chat_installs.is_known(&request.request_id, account, request) {
             return if is_the_same { Ok(()) } else { Err(HubInstallRefusal::Invalid) };
         }
-        let (name, goes) = match self.shelf.offer_in_chat(id) {
-            Ok(offer) => {
-                let name = offer.package.definition.text(language).name.clone();
-                (name, self.begin_from_chat(offer, request, project, account, allowed))
+        let asked = request.asked();
+        let is_due = asked.is_due(&self.searches);
+        let (name, goes) = match is_due.and_then(|()| self.asked_package(&asked, project.as_ref())) {
+            Ok(package) => {
+                let name = package.definition.text(language).name.clone();
+                (name, self.begin_from_chat(package, request, project, account, allowed))
             }
-            Err(failure) => (id.clone(), Goes::Nowhere(failure, CustomizationError::NotOffered.to_string())),
+            Err(NoInstall { failure, detail }) => (asked.name(), Goes::Nowhere(failure, detail)),
         };
         let install = ChatInstall { asked: request.clone(), name, goes };
         self.chat_installs.remember(request.request_id.clone(), account, install);
@@ -69,14 +86,14 @@ impl ExtensionsHost {
 
     fn begin_from_chat(
         &mut self,
-        offer: Offer,
+        package: ChatPackage,
         request: &HubInstallRequest,
         project: Option<CanonicalDirectory>,
         account: AccountEpoch,
         allowed: &Mutex<AllowedInstalls>,
     ) -> Goes<CustomizationError> {
-        let definition = Arc::new(offer.package.definition.clone());
-        let subject = InstallSubject::of(&definition, project.as_ref());
+        let definition = &package.definition;
+        let subject = InstallSubject::of(definition, project.as_ref());
         // The card was for this one, whatever comes of it.
         let session = SessionId::new(request.session_id.clone()).ok();
         let agreed = session.and_then(|session| lock(allowed).take(&session, account, &subject));
@@ -88,13 +105,12 @@ impl ExtensionsHost {
             request: request.request_id.clone(),
             subject,
             account,
-            decision: self.decide(&definition, project.as_ref(), InstallConsent::None, false),
+            decision: self.decide(definition, project.as_ref(), InstallConsent::None, false),
             runs_code: definition.host_code,
-            allowed: agreed.and_then(|scope| LedgerScope::of(scope, project)).map(|scope| {
-                let source = PackageSource::Catalog(offer.clone());
-                PendingConsent { definition, notices: Vec::new(), scope, source }
-            }),
-            of: offer,
+            allowed: agreed
+                .and_then(|scope| LedgerScope::of(scope, project))
+                .map(|scope| PendingConsent::of(package.clone(), scope)),
+            of: package,
         };
         let (agreed, answer, goes) = match self.installs.ask_in_chat(ask) {
             ChatStep::Is(goes) => return goes,
@@ -116,14 +132,13 @@ impl ExtensionsHost {
 
     /// What became of the install an engine of `account` asked for under the name in `query`.
     pub fn hub_request(&self, query: &HubRequestQuery, account: AccountEpoch) -> HubRequestReply {
-        let parts = |subject: &InstallSubject| {
-            let is_it = |row: &&LedgerPackage| row.key.id == subject.id && row.project_path == subject.project;
-            let row = self.committed.packages.iter().find(is_it);
-            let package = row.and_then(|row| self.runtime_package(&row.key));
-            package.map(InstalledPart::all_of).unwrap_or_default()
+        let now = |subject: &InstallSubject| {
+            let row = self.installed_as(&subject.id, subject.project.as_ref())?;
+            let parts = self.runtime_package(&row.key).map(InstalledPart::all_of).unwrap_or_default();
+            Some(InstalledNow::of(&row.facts.provenance, parts))
         };
         let install = self.chat_installs.of(&query.request_id, account);
-        let record = install.map(|install| HubRequestRecord::of(query.request_id.clone(), install, parts));
+        let record = install.map(|install| HubRequestRecord::of(query.request_id.clone(), install, now));
         HubRequestReply::Known { record }
     }
 }

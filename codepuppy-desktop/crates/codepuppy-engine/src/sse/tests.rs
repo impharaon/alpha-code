@@ -1604,7 +1604,7 @@ fn permission_asked_preserves_save_and_policy_metadata() {
 
 /// What `confirm` of `packages/ext/src/policy/gate.ts` tells of an install: what its tool was called with.
 #[test]
-fn the_package_an_install_is_asked_about_is_the_one_its_tool_was_called_with() {
+fn an_install_is_asked_about_by_what_its_tool_was_called_with() {
     let asked = |args: Value, by: &str| {
         let event = json!({ "type": "permission.asked", "location": { "directory": "/work/repo" }, "data": {
             "id": "per_1", "sessionID": SESSION, "action": "plugin::codepuppy_hub_install",
@@ -1615,14 +1615,12 @@ fn the_package_an_install_is_asked_about_is_the_one_its_tool_was_called_with() {
         } });
         let said = projector().project(&event);
         let [EngineLiveNotification::ApprovalAsked(asked)] = said.as_slice() else { panic!("{said:?}") };
-        asked.asked_package().map(|(id, is_for_project)| (id.to_owned(), is_for_project))
+        asked.asked_install()
     };
-    let video = |is_for_project| Some((String::from("package:video"), is_for_project));
-    assert_eq!(asked(json!({ "id": "package:video" }), "install"), video(false));
-    assert_eq!(asked(json!({ "id": "package:video", "scope": "all-projects" }), "install"), video(false));
-    assert_eq!(asked(json!({ "id": "package:video", "scope": "this-project" }), "install"), video(true));
-    // One that is made in the chat has no id, and any other tool may be called with one.
-    assert_eq!(asked(json!({ "name": "mine", "files": {} }), "install"), None);
-    assert_eq!(asked(json!({ "id": "package:video" }), "policy"), None);
+    let video = json!({ "id": "package:video", "scope": "this-project" });
+    assert_eq!(asked(video.clone(), "install"), HubInstallSubjectRequest::of_call(&video));
+    assert!(asked(video.clone(), "install").is_some());
+    // Any other tool may be called with the same.
+    assert_eq!(asked(video, "policy"), None);
     assert_eq!(asked(json!(null), "install"), None);
 }

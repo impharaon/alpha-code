@@ -54,12 +54,11 @@ use codepuppy_engine::configuration::{ConfigurationUse, HandOver, InEffect};
 use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
-    HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
-    HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord,
-    HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow,
-    InstallSubjectFailure, InstallSubjectRef, JsonDocument, NativeFileSyncFailure, NativeFileSyncReply, RemoteSkill,
-    RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
-    SkillResources, StatusObservation, WireBytes,
+    HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallRequest, HubInstallSubjectReply,
+    HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord, HubStatusItem, HubStatusReply,
+    HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow, JsonDocument, NativeFileSyncFailure,
+    NativeFileSyncReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
+    SkillConsentFailure, SkillConsentReply, SkillResources, StatusObservation, WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -76,7 +75,9 @@ use codepuppy_extensions::catalog_trust::{
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
-use codepuppy_extensions::chat_install::{ChatInstall, ChatInstalls, InChat, InstallFailure, InstallFault};
+use codepuppy_extensions::chat_install::{
+    ChatInstall, ChatInstalls, ChatPackage, InChat, InstallFailure, InstallFault, PackageSource,
+};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
     ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, sign_in_of,
@@ -108,6 +109,7 @@ use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
 use codepuppy_extensions::own_connector::OwnPackage;
+use codepuppy_extensions::own_plugin::Searches;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::provenance::InstalledAs;
 use codepuppy_extensions::reach::ConnectorService;
@@ -836,13 +838,6 @@ impl CatalogFetch {
 type Files = BTreeMap<String, Vec<u8>>;
 type Keys = BTreeMap<String, Redacted<String>>;
 
-/// Where the files of a package come from.
-enum PackageSource {
-    Catalog(Offer),
-    /// From elsewhere: they are what it was converted to, and these are the keys that stood in it.
-    Import(Files, Keys),
-}
-
 /// What an install was agreed to as. It goes with the install through every step of it.
 struct InstallOrder {
     scope: LedgerScope,
@@ -1089,6 +1084,12 @@ struct PendingConsent {
     source: PackageSource,
 }
 
+impl PendingConsent {
+    fn of(ChatPackage { definition, source }: ChatPackage, scope: LedgerScope) -> Self {
+        Self { definition, notices: Vec::new(), scope, source }
+    }
+}
+
 /// A `plugin` from elsewhere, as it is installed in `scope`, with the `keys` that stood in it.
 fn imported(plugin: ConvertedPlugin, keys: Keys, scope: LedgerScope) -> Result<PendingConsent, CustomizationError> {
     let accepted = plugin.accept().map_err(CustomizationError::Import)?;
@@ -1126,11 +1127,13 @@ pub struct ExtensionsHost {
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
     /// What the page asks about for a chat is pinned to what the catalog offered when that asked.
-    installs: InstallDesk<PendingConsent, Offer, CustomizationError>,
+    installs: InstallDesk<PendingConsent, ChatPackage, CustomizationError>,
     /// Of those on their way, the ones the user allowed in chats whose files nobody fetches yet.
     agreed: Vec<PackageFetch>,
     /// The installs chats asked for, for whoever asks what became of one.
     chat_installs: ChatInstalls<ChatInstall<HubInstallRequest, CustomizationError>>,
+    /// The searches of the assistant that a plugin it makes may follow.
+    searches: Searches,
     /// How often the user removed each package since this host is here.
     removals: RemovalTracker,
     skills: SkillConsents,
@@ -1172,6 +1175,12 @@ struct Committed {
 }
 
 impl Committed {
+    /// Those that are not of the catalogue, each with what is known of it.
+    fn others(&self) -> impl Iterator<Item = (&PackageId, &PackageFacts)> {
+        let packages = self.packages.iter().filter(|package| !package.is_from_catalog);
+        packages.map(|package| (&package.key.id, package.facts.as_ref()))
+    }
+
     /// The package of `key` as the engine sees it.
     fn runtime(&self, key: &PackageKey) -> Option<&RuntimePackage> {
         let mut packages = self.snapshot.as_ref()?.packages.iter();
@@ -1410,6 +1419,7 @@ impl ExtensionsHost {
             installs: InstallDesk::default(),
             agreed: Vec::new(),
             chat_installs: ChatInstalls::default(),
+            searches: Searches::default(),
             removals: RemovalTracker::default(),
             skills: SkillConsents::default(),
             usable: HashSet::new(),
@@ -1887,9 +1897,9 @@ impl ExtensionsHost {
             let definition = Arc::clone(&waiting.definition);
             (window, ConsentView { key, definition, notices: waiting.notices.clone() })
         });
-        let requested = self.installs.asked_in_chats().map(|(request, subject, offer)| RequestedView {
+        let requested = self.installs.asked_in_chats().map(|(request, subject, package)| RequestedView {
             request: request.to_owned(),
-            definition: Arc::new(offer.package.definition.clone()),
+            definition: Arc::clone(&package.definition),
             directory: subject.project.clone(),
         });
         ExtensionsView {
@@ -2364,9 +2374,8 @@ impl ExtensionsHost {
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
         let (id, facts) = (made.plugin.package_id(), PackageFacts::of(&made.plugin.definition));
-        let others = self.committed.packages.iter().filter(|row| !row.is_from_catalog);
-        let others = others.map(|row| (&row.key.id, row.facts.as_ref()));
-        match InstalledAs::of((&id.map_err(CustomizationError::Import)?, &facts), &self.shelf, others) {
+        let found = (&id.map_err(CustomizationError::Import)?, &facts);
+        match InstalledAs::of(found, &self.shelf, self.committed.others()) {
             InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
             InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
             InstalledAs::Itself => {}
@@ -2444,10 +2453,8 @@ impl ExtensionsHost {
         scope: LedgerScope,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        let (offer, answer) = self.installs.confirm(request, account).ok_or(CustomizationError::RequestGone)?;
-        let definition = Arc::new(offer.package.definition.clone());
-        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source: PackageSource::Catalog(offer) };
-        self.go_on(agreed, answer, InstallConsent::Definition, account)
+        let (package, answer) = self.installs.confirm(request, account).ok_or(CustomizationError::RequestGone)?;
+        self.go_on(PendingConsent::of(package, scope), answer, InstallConsent::Definition, account)
     }
 
     /// Nothing comes of what the engine asked for under `request`: the user declined it, or nobody can

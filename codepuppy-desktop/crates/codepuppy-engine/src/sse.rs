@@ -25,6 +25,7 @@ use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
 use crate::connection::DirectoryRefusal;
 use crate::session_shapes::tool_part_id;
+use crate::sidecar_wire::HubInstallSubjectRequest;
 
 mod phase;
 pub(crate) mod projector;
@@ -202,12 +203,10 @@ impl EngineApproval {
         self.gate("directory").filter(|value| !value.trim().is_empty())
     }
 
-    /// The package an install is asked about by its id in the catalog, as the tool was called with it, and whether it is
-    /// for the project of the chat alone. `None` for anything else and for a plugin that was made in the chat.
-    pub fn asked_package(&self) -> Option<(&str, bool)> {
+    /// The install the user is asked about, as its tool was called for it. `None` for anything else.
+    pub fn asked_install(&self) -> Option<HubInstallSubjectRequest> {
         let args = self.metadata.get("args").filter(|_| self.asked_by() == Some(AskedBy::Install))?;
-        let text = |field: &str| args.get(field).and_then(serde_json::Value::as_str);
-        Some((text("id")?, text("scope") == Some("this-project")))
+        HubInstallSubjectRequest::of_call(args)
     }
 
     /// Whether a shell is to run what this names: the engine asks for its own action, the gate of the extension

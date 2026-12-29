@@ -5,6 +5,7 @@ use codepuppy_engine::sidecar_wire::{
     HubDiagnosticsRequest, MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis,
     PartDiagnosis, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest,
 };
+use codepuppy_extensions::assistant::{Asked, Place};
 use codepuppy_extensions::connection::missing_keys;
 use codepuppy_extensions::wants::wants;
 
@@ -155,16 +156,24 @@ impl ExtensionsHost {
         }
     }
 
-    /// The packages of the catalog that fit what is looked for.
-    pub fn search_sources(&self, request: &SourcesSearchRequest, search: String, language: &str) -> SourcesSearchReply {
+    /// What each of the places the assistant looks in has of what is looked for.
+    pub fn search_sources(
+        &mut self,
+        request: &SourcesSearchRequest,
+        search: String,
+        language: &str,
+    ) -> SourcesSearchReply {
+        let asked = Asked::everywhere(|place| match place {
+            Place::Catalog => self.shelf.search(&request.query, language),
+        });
+        self.searches.went_to(&search, &asked);
         let is_on = |id: &PackageId| {
             let rows = self.committed.packages.iter().filter(|row| row.key.id == *id);
             rows.filter(|row| counts_at(row, &request.directory))
                 .map(|row| row.enabled)
                 .reduce(|one, other| one || other)
         };
-        let found = self.shelf.search(&request.query, language);
-        SourcesSearchReply::Found { result: SearchResult::of_catalog(search, request.query.clone(), found, is_on) }
+        SourcesSearchReply::Found { result: SearchResult::of(search, request.query.clone(), asked, is_on) }
     }
 
     /// What the user has set of an installed package and what it still wants of them. What they typed is not in it, and

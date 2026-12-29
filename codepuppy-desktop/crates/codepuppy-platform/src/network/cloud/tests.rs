@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use codepuppy_account::{Edition, EndpointUrl};
+use codepuppy_cloud::chosen_files::ChosenFile;
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime};
 use codepuppy_cloud::{
-    ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudContext, CloudJobService, CloudRequestPlanner,
-    CloudToolCall, FirstPartyCloudTool, IdempotencyKey, LedgerCursor, ScheduleForm, SourceRange, UploadConsentLedger,
-    UploadIntent, VideoSource,
+    AccountNow, ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudContext, CloudJobService,
+    CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, LedgerCursor, ScheduleForm, SourceRange,
+    TaskForm, UploadConsentLedger, UploadIntent, VideoSource,
 };
+use codepuppy_contracts::entities::{AccountId, CanonicalDirectory};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
@@ -540,6 +543,60 @@ fn whoever_waits_for_a_clip_hears_how_much_of_the_clip_has_left() {
 }
 
 /// An upload without its bytes would be refused for good; it stays here and can be sent later.
+/// Files the user had to agree to leave with a permit of the website for exactly that list, a new one every time. Without one
+/// nothing of them leaves, and files nobody was asked about need none.
+#[test]
+fn files_the_user_agreed_to_leave_with_a_permit_for_their_list_and_not_without() {
+    let limits = CheckedLimits::locked().unwrap();
+    let review = json!({ "kind": "cloud", "behavior": { "pipelineKind": "code-review", "inputContract": [] } });
+    let form = TaskForm::of(&review).unwrap();
+    let now = AccountNow { epoch: AccountEpoch::new(1), id: Some(AccountId::new("usr_1").unwrap()) };
+    let folder = CanonicalDirectory::new("/work/a").unwrap();
+    let task = |content: &str| {
+        let file = ChosenFile { path: String::from("a.md"), bytes: content.as_bytes().to_vec() };
+        let bare = form.prepare(&BTreeMap::new(), &now).unwrap();
+        let (task, _) = bare.with_files(vec![file], &folder, "2026-12-28T10:00:00.000Z", &limits).unwrap();
+        plan(1, "req_files", &task.authorize(&now, folder.clone()).unwrap().1)
+    };
+    let taken = || Reply::json(202, r#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#);
+    let server = TestServer::start(vec![
+        taken(),
+        Reply::json(200, r#"{"upload_consent":"permit-1"}"#),
+        taken(),
+        Reply::json(200, r#"{"upload_consent":"permit-2"}"#),
+        taken(),
+        Reply::json(503, "{}"),
+        Reply::json(200, "{}"),
+        Reply::json(401, "{}"),
+    ]);
+    let (transport, _) = transport(&server.base(), CloudRouteTable::desktop_baseline());
+    let done = Ok(CloudAnswer::Accepted { job: CloudJobId::new("job_1").unwrap() });
+    assert_eq!(transport.send(&task("fn main() {}")), done);
+    assert_eq!(server.next_request().header("x-codepuppy-upload-consent"), None);
+
+    let request = task("me@example.com");
+    for permit in ["permit-1", "permit-2"] {
+        assert_eq!(transport.send(&request), done);
+        let asked = server.next_request();
+        assert_eq!(asked.request_line(), "POST /auth/upload-consent HTTP/1.1");
+        assert_eq!(asked.header("authorization").unwrap(), format!("Bearer {TOKEN}"));
+        let list = request.agreed().unwrap();
+        let sha256 = Sha256Digest::hash_bytes(list.as_bytes()).to_hex();
+        let expected = json!({ "schema_version": 1, "manifest": list, "manifest_sha256": sha256 });
+        assert_eq!(serde_json::from_slice::<Value>(&asked.body).unwrap(), expected);
+        let sent = server.next_request();
+        assert_eq!(sent.request_line(), "POST /v1/cloud/jobs HTTP/1.1");
+        assert_eq!(sent.header("x-codepuppy-upload-consent").unwrap(), permit);
+        assert_eq!(sent.body, request.body());
+    }
+    let none = || CloudFailure::InvalidRequest { code: Some(String::from("upload-consent-issuance-failed")) };
+    for failure in [none(), none(), CloudFailure::Unauthorized] {
+        let came = transport.send_observed(&request);
+        assert_eq!((came.answer, came.never_sent), (Err(MutationFailure::definite(failure)), true));
+        assert_eq!(server.next_request().request_line(), "POST /auth/upload-consent HTTP/1.1");
+    }
+}
+
 #[test]
 fn an_upload_whose_file_is_gone_never_leaves() {
     let server = TestServer::start(vec![Reply::json(200, "{}")]);

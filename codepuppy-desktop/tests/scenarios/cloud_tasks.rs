@@ -48,6 +48,8 @@ const ABILITY: &str = "customization/offer/package:cloud-tasks/";
 /// The forms of `package:cloud-tasks`, in the order of the page: the review, which has no fields, then a question, then
 /// code and the type of a document.
 const REVIEW: &str = "cloud-task/start#0";
+const PICK: &str = "cloud-task/files#0";
+const AGREE: &str = "cloud-task/files-agree#0";
 const QUESTION: &str = "cloud-task/field-00";
 const CODE: &str = "cloud-task/field-01";
 const START: &str = "cloud-task/start#1";
@@ -57,6 +59,7 @@ const AGAIN: &str = "cloud-task/1:failure-way";
 const DISMISS: &str = "cloud-task/dismiss#1";
 const ACTIVITY: &str = "app/activity";
 const DISPATCH: &str = "POST /v1/cloud/jobs";
+const PERMIT: &str = "POST /auth/upload-consent";
 const ADMISSION: &str = "GET /v1/cloud/account-status";
 const REPORT: &[u8] = "# 结论\n三件事".as_bytes();
 
@@ -287,6 +290,80 @@ fn a_review_sends_the_changes_of_the_chosen_project_and_says_which() {
     let sent = dispatched(&world);
     assert_eq!((sent.len(), sent[1]["input"]["diff"].as_str().unwrap().contains("+fn two() {}")), (2, true));
     assert!(scope(&rt, Message::CloudReviewLastCommit), "{:?}", page(&rt));
+}
+
+/// Files of a project go to a review as they are, and what it says comes to that project. What may have to be protected in
+/// them the user reads before, and it leaves once they agreed, with a permit for exactly that list each time. Nothing
+/// leaves of files from elsewhere, without an answer, and without a permit.
+#[test]
+fn a_review_sends_the_files_the_user_chose_and_asks_about_what_may_have_to_be_protected() {
+    let world = World::new("cloud-files");
+    let (_host, mut rt) = opened_on(&world);
+    let home = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = home.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(project.join("src/.env"), "MAIL=me@example.com\n").unwrap();
+    std::fs::write(home.join("elsewhere.txt"), "mine alone\n").unwrap();
+    let asked_for = |rt: &Runtime<WindowShell>, title: Message| {
+        let (_, options) = rt.file_dialog().unwrap_or_else(|| panic!("no dialog: {:?}", page(rt)));
+        assert_eq!(options.title, said(rt, title));
+        options.directory.clone()
+    };
+    let choose = |rt: &mut Runtime<WindowShell>, files: Option<&[&str]>| {
+        press(rt, PICK);
+        refresh(rt);
+        asked_for(rt, Message::CloudReviewProject);
+        rt.resolve_file_dialog(Some(project.clone())).unwrap();
+        refresh(rt);
+        assert_eq!(asked_for(rt, Message::CloudFilesChoose), Some(project.clone()));
+        let files = files.map(|files| files.iter().map(|file| project.join(file)).collect());
+        rt.resolve_file_dialog_files(files).unwrap();
+        settled(rt);
+    };
+    let asked = || [DISPATCH, PERMIT].map(|line| world.platform.count(line));
+    choose(&mut rt, None);
+    choose(&mut rt, Some(&["src/main.rs", "../elsewhere.txt"]));
+    assert!(tells(&rt, Message::CloudFilesUnread), "{:?}", page(&rt));
+    assert_eq!(asked(), [0, 0]);
+
+    let main = json!({ "path": "src/main.rs", "content": "fn main() {}\n" });
+    choose(&mut rt, Some(&["src/main.rs"]));
+    let sent = dispatched(&world);
+    assert_eq!(
+        (asked(), &sent[0]["kind"], &sent[0]["upload"]["files"]),
+        ([1, 0], &json!("code-review"), &json!([main]))
+    );
+    assert!(tells(&rt, Message::CloudFilesUnasked), "{:?}", page(&rt));
+    done(&world, "job_acct_a_1", vec![("art_report", "review.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+    let kept = project.join(".codepuppy/runs/job_acct_a_1/artifacts/review.md");
+    assert_eq!(std::fs::read(kept).unwrap(), REPORT, "{:?}", page(&rt));
+
+    let both = ["src/main.rs", "src/.env"];
+    choose(&mut rt, Some(&both));
+    assert!(tells(&rt, Message::CloudFilesFound) && element(&rt, AGREE).is_some(), "{:?}", page(&rt));
+    press(&mut rt, "cloud-task/files-decline#0");
+    settled(&mut rt);
+    assert!(element(&rt, AGREE).is_none(), "{:?}", page(&rt));
+    assert_eq!(asked(), [1, 0]);
+
+    choose(&mut rt, Some(&both));
+    world.platform.state().next.insert(PERMIT.into(), vec![Fate::Refused(503, "busy")].into());
+    press(&mut rt, AGREE);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudFilesNoPermit) && element(&rt, AGREE).is_none(), "{:?}", page(&rt));
+    assert_eq!(asked(), [1, 1]);
+
+    choose(&mut rt, Some(&both));
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost].into());
+    press(&mut rt, AGREE);
+    settled(&mut rt);
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), asked()), (2, [3, 3]), "one task, asked for twice: {:?}", page(&rt));
+    let settings = json!({ "path": "src/.env", "content": "MAIL=me@example.com\n" });
+    assert_eq!(sent[1]["upload"]["files"], json!([settings, main]));
+    assert!(tells(&rt, Message::CloudTaskQueued), "{:?}", page(&rt));
 }
 
 /// Nobody hears whether the cloud took the task. It is asked for under its key until somebody does, and pressed

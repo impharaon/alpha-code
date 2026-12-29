@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase, extract_answered_text};
 use crate::artifact::{ArtifactRef, GeneratedImage, ImageSaveFailure, SavedImage};
 use crate::delivery::{Attempt, Delivery, DueRun, LocalIoFailure, RunReturn, SOON, Tries};
+use crate::envelope;
 use crate::outcome::CloudCallFailure;
 use crate::tasks::TaskOrder;
 use crate::tools::{
@@ -1660,7 +1661,8 @@ impl CloudJobService {
     ) -> Result<DispatchOutcome, DomainError> {
         let (_, run) = self.current_run(request_id, ctx)?;
         let body = run.request_body.ok_or(DomainError::InvalidCall)?;
-        let call = CloudToolCall { order: run.order, ..CloudToolCall::new(run.tool, body) };
+        let has_files = envelope::has_files(&body);
+        let call = CloudToolCall { order: run.order, has_files, ..CloudToolCall::new(run.tool, body) };
         self.send_again_inner(request_id, &call, planner, false, false, ctx)
     }
 

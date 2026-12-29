@@ -73,6 +73,8 @@ pub(crate) enum SystemAsk {
     ChooseFolder { start: Option<PathBuf> },
     /// The user chooses the folder for what this task in the cloud makes.
     TaskFolder { task: TaskKey, title: Message },
+    /// The user chooses a project and then files of it, which go with this task to the cloud.
+    TaskFiles { task: TaskKey },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
@@ -975,7 +977,7 @@ impl WindowShell {
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
             // The form it is for goes on as if none was chosen.
-            SystemAsk::TaskFolder { task, .. } if self.has_dialog => {
+            SystemAsk::TaskFolder { task, .. } | SystemAsk::TaskFiles { task } if self.has_dialog => {
                 self.host.task_folder_chosen(self.window, task, Ok(None));
             }
             SystemAsk::TaskFolder { task, title } => {
@@ -985,6 +987,31 @@ impl WindowShell {
                 tx.open_folder(options, move |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
                     shell.host.task_folder_chosen(shell.window, task, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::TaskFiles { task } => {
+                let catalog = I18nCatalog::new(locale);
+                let [title, next] =
+                    [Message::CloudReviewProject, Message::CloudFilesChoose].map(|own| catalog.text(own));
+                self.has_dialog = true;
+                let options = FileDialogOptions { title: title.to_owned(), ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, tx| {
+                    let folder = match chosen {
+                        Ok(Some(folder)) => folder,
+                        none => {
+                            shell.has_dialog = false;
+                            let none = none.map_err(|error| error.kind());
+                            return shell.host.task_folder_chosen(shell.window, task, none);
+                        }
+                    };
+                    let directory = Some(folder.clone());
+                    let options =
+                        FileDialogOptions { title: next.to_owned(), directory, ..FileDialogOptions::default() };
+                    tx.open_files(options, move |shell: &mut Self, chosen, _| {
+                        shell.has_dialog = false;
+                        let chosen = chosen.map_err(|error| error.kind());
+                        shell.host.task_files_chosen(shell.window, task, folder, chosen);
+                    });
                 });
             }
             SystemAsk::Quit => tx.quit(),

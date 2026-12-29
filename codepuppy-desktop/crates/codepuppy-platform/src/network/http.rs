@@ -179,11 +179,13 @@ fn split_authority(authority: &str) -> Result<(&str, Option<u16>), RequestError>
 
 /// The header a service of the Anthropic kind reads its key from.
 const API_KEY_HEADER: &str = "x-api-key";
+/// The header the gateway reads the permit for the user's files from (`codepuppy-cloud-jobs.ts`).
+const PERMIT_HEADER: &str = "x-codepuppy-upload-consent";
 
 /// Is told how much of a body has left, again and again while it does.
 pub type SentPort = Arc<dyn Fn(usize) + Send + Sync>;
 
-/// One HTTP request. Headers carry no secret; the bearer token and the key travel separately.
+/// One HTTP request. Headers carry no secret; the bearer token, the key and the permit travel separately.
 #[derive(Clone)]
 pub struct HttpRequest {
     verb: HttpVerb,
@@ -191,6 +193,7 @@ pub struct HttpRequest {
     headers: Vec<(String, String)>,
     bearer: Option<Redacted<String>>,
     api_key: Option<Redacted<String>>,
+    permit: Option<Redacted<String>>,
     body: Vec<u8>,
     sent: Option<SentPort>,
     timeout: Duration,
@@ -198,15 +201,16 @@ pub struct HttpRequest {
 
 impl HttpRequest {
     pub fn new(verb: HttpVerb, url: HttpUrl, timeout: Duration) -> Self {
-        Self { verb, url, headers: Vec::new(), bearer: None, api_key: None, body: Vec::new(), sent: None, timeout }
+        let (headers, body) = (Vec::new(), Vec::new());
+        Self { verb, url, headers, bearer: None, api_key: None, permit: None, body, sent: None, timeout }
     }
 
-    /// Adds a header. `Authorization`, `x-api-key`, `Host`, `Content-Length`, `Connection` and
+    /// Adds a header. `Authorization`, `x-api-key`, the one of a permit, `Host`, `Content-Length`, `Connection` and
     /// `Transfer-Encoding` are owned by the client and refused here.
     pub fn header(mut self, name: &str, value: &str) -> Result<Self, RequestError> {
-        let reserved = ["authorization", API_KEY_HEADER, "host", "content-length", "connection", "transfer-encoding"]
-            .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        let owned = ["authorization", API_KEY_HEADER, PERMIT_HEADER, "host", "content-length", "connection"];
+        let mut owned = owned.iter().chain(&["transfer-encoding"]);
+        let reserved = owned.any(|owned| name.eq_ignore_ascii_case(owned));
         let name_ok = !name.is_empty()
             && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
         let value_ok = value.bytes().all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f));
@@ -229,10 +233,18 @@ impl HttpRequest {
         Ok(self)
     }
 
+    /// Sends the permit for the files in the body, on the terms of [`Self::bearer`].
+    pub fn permit(mut self, permit: Redacted<String>) -> Result<Self, RequestError> {
+        self.permit = Some(credential(permit)?);
+        Ok(self)
+    }
+
     /// The header lines that carry a secret, as they are written out.
     fn credential_lines(&self) -> impl Iterator<Item = String> + '_ {
         let bearer = self.bearer.iter().map(|token| format!("Authorization: Bearer {}", token.expose_secret()));
-        bearer.chain(self.api_key.iter().map(|key| format!("{API_KEY_HEADER}: {}", key.expose_secret())))
+        let keys = [(API_KEY_HEADER, &self.api_key), (PERMIT_HEADER, &self.permit)];
+        let line = |(name, secret): (&str, &Redacted<String>)| format!("{name}: {}", secret.expose_secret());
+        bearer.chain(keys.into_iter().filter_map(|(name, secret)| Some((name, secret.as_ref()?))).map(line))
     }
 
     pub fn body(mut self, body: Vec<u8>) -> Self {
@@ -291,6 +303,7 @@ impl fmt::Debug for HttpRequest {
             .field("headers", &self.headers)
             .field("bearer", &self.bearer)
             .field("api_key", &self.api_key)
+            .field("permit", &self.permit)
             .field("body_bytes", &self.body.len())
             .field("timeout", &self.timeout)
             .finish()

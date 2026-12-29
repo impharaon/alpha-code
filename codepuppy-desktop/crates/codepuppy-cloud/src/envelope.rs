@@ -57,9 +57,19 @@ impl EnvelopeRefusal {
     }
 }
 
-/// Checks the task in `body` and completes it into the document the jobs API takes, under `key`.
-pub(crate) fn seal(body: &[u8], key: &IdempotencyKey) -> Result<Vec<u8>, DomainError> {
-    let task: Map<String, Value> = serde_json::from_slice(body).map_err(|_| DomainError::InvalidCall)?;
+/// The member of a task that has the files the user chose for it ([`crate::chosen_files`]).
+pub(crate) const FILES: &str = "upload";
+
+/// Whether the application put files the user chose into the task in `body`. Nobody else's task gets past [`seal`] with any.
+pub(crate) fn has_files(body: &[u8]) -> bool {
+    serde_json::from_slice::<Map<String, Value>>(body).is_ok_and(|task| task.contains_key(FILES))
+}
+
+/// Checks the task in `body` and completes it into the document the jobs API takes, under `key`. What the user chose and
+/// agreed to is not looked at again: `with_files` is for a task of the application that has it.
+pub(crate) fn seal(body: &[u8], key: &IdempotencyKey, with_files: bool) -> Result<Vec<u8>, DomainError> {
+    let mut task: Map<String, Value> = serde_json::from_slice(body).map_err(|_| DomainError::InvalidCall)?;
+    let files = with_files.then(|| task.remove(FILES)).flatten();
     if task.iter().any(|(name, value)| names_upload(name, value)) {
         return Err(EnvelopeRefusal::UploadGateRequired.into());
     }
@@ -84,6 +94,7 @@ pub(crate) fn seal(body: &[u8], key: &IdempotencyKey) -> Result<Vec<u8>, DomainE
     sealed.insert(String::from("artifact_policy"), json!({ "delivery": "descriptor_only" }));
     sealed.insert(String::from("idempotency_key"), json!(key.as_str()));
     sealed.extend(task);
+    sealed.extend(files.map(|files| (String::from(FILES), files)));
     let sealed = serde_json::to_vec(&sealed).map_err(|_| DomainError::InvalidCall)?;
     let actual = u64::try_from(sealed.len()).unwrap_or(u64::MAX);
     if actual > DISPATCH_MAX_BYTES {
@@ -124,6 +135,11 @@ fn scan(value: &Value, field: String, hits: &mut Vec<SecretHit>) {
         }
         _ => {}
     }
+}
+
+/// Whether `text` has what looks like a secret.
+pub(crate) fn holds_secret(text: &str) -> bool {
+    PATTERNS.iter().any(|(_, matches)| matches(text.as_bytes()))
 }
 
 type Matcher = fn(&[u8]) -> bool;
@@ -169,17 +185,17 @@ const PATTERNS: [(&str, Matcher); 7] = [
 ];
 
 /// `\w`.
-const fn word(byte: u8) -> bool {
+pub(crate) const fn word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// `[A-Za-z0-9_-]`.
-const fn token(byte: u8) -> bool {
+pub(crate) const fn token(byte: u8) -> bool {
     word(byte) || byte == b'-'
 }
 
 /// `\b` in front of the byte at `at`.
-fn boundary(text: &[u8], at: usize) -> bool {
+pub(crate) fn boundary(text: &[u8], at: usize) -> bool {
     let is_word = |index: Option<usize>| index.and_then(|index| text.get(index)).is_some_and(|byte| word(*byte));
     is_word(at.checked_sub(1)) != is_word(Some(at))
 }
@@ -193,7 +209,7 @@ fn starts<'a>(text: &'a [u8], prefix: &'a [u8]) -> impl Iterator<Item = usize> +
 }
 
 /// How many bytes from `at` on are `allowed`.
-fn run(text: &[u8], at: usize, allowed: impl Fn(u8) -> bool) -> usize {
+pub(crate) fn run(text: &[u8], at: usize, allowed: impl Fn(u8) -> bool) -> usize {
     text.get(at..).unwrap_or_default().iter().take_while(|byte| allowed(**byte)).count()
 }
 

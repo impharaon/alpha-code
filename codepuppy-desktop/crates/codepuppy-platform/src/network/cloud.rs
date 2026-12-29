@@ -16,9 +16,11 @@
 //!
 //! Headers: `Authorization: Bearer` with the credential of the request's epoch and purpose,
 //! `X-Request-Id` (the desktop baseline's correlation header) and, on mutating routes,
-//! `Idempotency-Key` with the domain's key.
+//! `Idempotency-Key` with the domain's key. A task with files the user had to agree to goes with a permit of the website for
+//! exactly the list they agreed to; without one nothing of it leaves.
 
 pub mod attachment;
+pub mod chosen;
 pub mod clip;
 pub mod output;
 pub mod runs;
@@ -28,13 +30,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_account::{EndpointKey, EndpointSet};
+use codepuppy_cloud::chosen_files::NO_PERMIT;
 use codepuppy_cloud::{
     ArtifactRef, CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod,
     ReconcileFinding, SendObservation,
 };
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, RequestId};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
-use serde_json::Value;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest};
+use serde_json::{Value, json};
 
 use crate::network::account::EndpointSource;
 use crate::network::http::{HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, TransportFailure};
@@ -45,6 +48,8 @@ use crate::network::{ambiguity, percent_encode};
 pub const DEFAULT_CLOUD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the page of the account waits for what it shows (`packages/ui-mac/src/main/codepuppy-account.ts`).
 const DISPLAY_READ_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a permit is waited for (`packages/ui-mac/src/main/codepuppy-web-upload-consent.ts`).
+const PERMIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest `error.code` kept from a refusal body.
 const MAX_ERROR_CODE_BYTES: usize = 128;
 
@@ -155,7 +160,7 @@ impl CloudRouteTable {
     /// an address it does not know would pass for one that says nothing was received.
     pub fn desktop_baseline() -> Self {
         let mut table = Self::new();
-        let entries: [(CloudRoute, EndpointKey, &str); 21] = [
+        let entries: [(CloudRoute, EndpointKey, &str); 22] = [
             (CloudRoute::WebSearch, EndpointKey::Platform, "/v1/tools/web_search"),
             (CloudRoute::WebFetch, EndpointKey::Platform, "/v1/tools/web_fetch"),
             (CloudRoute::Vision, EndpointKey::Platform, "/v1/tools/vision"),
@@ -177,6 +182,7 @@ impl CloudRouteTable {
             (CloudRoute::LedgerPage, EndpointKey::Account, "/v1/billing/transactions"),
             (CloudRoute::ArchiveTurn, EndpointKey::Web, "/api/chat-archive/turns"),
             (CloudRoute::ArchiveKeywords, EndpointKey::Web, "/api/chat-archive/keywords"),
+            (CloudRoute::UploadPermit, EndpointKey::Web, "/auth/upload-consent"),
         ];
         for (route, base, template) in entries {
             if let Ok(path) = CloudPath::parse(template) {
@@ -281,6 +287,7 @@ impl PlatformCloudTransport {
         let bearer = target.bearer.clone().ok_or(CloudFailure::Unauthorized)?;
         let timeout = match target.route {
             CloudRoute::AccountOverview | CloudRoute::LedgerPage => self.timeout.min(DISPLAY_READ_TIMEOUT),
+            CloudRoute::UploadPermit => self.timeout.min(PERMIT_TIMEOUT),
             _ => self.timeout,
         };
         HttpRequest::new(verb, url, timeout)
@@ -289,6 +296,32 @@ impl PlatformCloudTransport {
             .and_then(|request| request.bearer(bearer.clone()))
             .map(|request| (request, bearer))
             .map_err(|_| CloudFailure::ContractIncompatible)
+    }
+
+    /// The permit for the files in `request`, where the user had to agree to them. It is good for one task and less than a
+    /// minute, so every time the request leaves it is asked for again.
+    fn permit(
+        &self,
+        request: &DirectCloudHttpRequest,
+        bearer: Option<Redacted<String>>,
+    ) -> Result<Option<Redacted<String>>, CloudFailure> {
+        let Some(list) = request.agreed() else { return Ok(None) };
+        let route = CloudRoute::UploadPermit;
+        let endpoint = self.routes.endpoint(route).ok_or(CloudFailure::ContractIncompatible)?;
+        let target = Target { bearer, route, endpoint, job: None, schedule: None, request_id: request.request_id() };
+        let (http, _) = self.build(&target, HttpVerb::Post, &[])?;
+        let sha256 = Sha256Digest::hash_bytes(list.as_bytes()).to_hex();
+        let asked = json!({ "schema_version": 1, "manifest": list, "manifest_sha256": sha256 });
+        let http = http.header("Content-Type", "application/json").map_err(|_| CloudFailure::ContractIncompatible)?;
+        let none = || CloudFailure::InvalidRequest { code: Some(NO_PERMIT.to_owned()) };
+        let answer = self.http.exchange(&http.body(asked.to_string().into_bytes())).map_err(|_| none())?;
+        if answer.status == 401 {
+            return Err(CloudFailure::Unauthorized);
+        }
+        let said: Option<Value> = serde_json::from_slice(&answer.body).ok().filter(|_| answer.status == 200);
+        let permit =
+            said.as_ref().and_then(|said| said.get("upload_consent")?.as_str()).filter(|text| !text.is_empty());
+        permit.map(|permit| Some(Redacted::new(permit.to_owned()))).ok_or_else(none)
     }
 
     /// Builds the signed HTTP request for one direct cloud call without sending it.
@@ -340,7 +373,12 @@ impl PlatformCloudTransport {
     /// whether the transport proved the request never reached the server (`Unreachable`/`NotPermitted`).
     fn exchange_observed(&self, request: &DirectCloudHttpRequest, bearer: Option<Redacted<String>>) -> SendObservation {
         let correlation = request.request_id().as_str();
-        let http = match self.build_http(request, bearer) {
+        let permitted = self.permit(request, bearer.clone()).map_err(MutationFailure::definite).and_then(|permit| {
+            let http = self.build_http(request, bearer)?;
+            let Some(permit) = permit else { return Ok(http) };
+            http.permit(permit).map_err(|_| MutationFailure::definite(CloudFailure::ContractIncompatible))
+        });
+        let http = match permitted {
             Ok(http) => http,
             Err(failure) => return SendObservation { answer: Err(failure), retry_after_s: None, never_sent: true },
         };

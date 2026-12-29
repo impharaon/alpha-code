@@ -3,19 +3,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use codepuppy_cloud::chosen_files::{FilePreview, FilesRefusal, Finding, NO_PERMIT, UploadPreview};
 use codepuppy_cloud::delivery::{DiskFailure, LocalIoFailure};
 use codepuppy_cloud::{
-    Admission, AdmissionCache, AdmissionSaid, CloudFailure, Delivery, DispatchOutcome, DomainError as CloudError,
-    EnvelopeRefusal, FirstPartyCloudTool, JobPhase, Lacks, RunActivity, RunPhase, Stopping, TaskAdmission, TaskControl,
-    TaskField, TaskForm, Verdict,
+    AccountNow, Admission, AdmissionCache, AdmissionSaid, CloudFailure, Delivery, DispatchOutcome,
+    DomainError as CloudError, EnvelopeRefusal, FirstPartyCloudTool, JobPhase, Lacks, PreparedTask, RunActivity,
+    RunPhase, Stopping, TaskAdmission, TaskControl, TaskField, TaskForm, Verdict,
 };
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_platform::filesystem::ReviewOf;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, grouped};
 use codepuppy_workspace::GitError;
 use feature_customization::cloud_task::{
-    CloudTaskCancel, CloudTaskControl, CloudTaskFailure, CloudTaskField, CloudTaskGate, CloudTaskStep,
-    CloudTaskVerdict, CloudTaskView, CloudTaskWay,
+    CloudFileView, CloudFilesView, CloudTaskCancel, CloudTaskControl, CloudTaskFailure, CloudTaskField, CloudTaskGate,
+    CloudTaskStep, CloudTaskVerdict, CloudTaskView, CloudTaskWay,
 };
 
 use crate::application::cloud::tasks::{ShownTask, TaskKey, TaskPage, TaskStep};
@@ -46,6 +47,18 @@ pub(crate) fn no_changes(failure: Option<&GitError>) -> CloudTaskFailure {
     trouble(words, None)
 }
 
+/// Why the files the user chose were not sent.
+pub(crate) fn no_files(refusal: FilesRefusal) -> CloudTaskFailure {
+    let words = match refusal {
+        FilesRefusal::TooMany => Message::CloudFilesTooMany,
+        FilesRefusal::TooMuch => Message::CloudFilesTooMuch,
+        FilesRefusal::TooLarge => Message::CloudFilesTooLarge,
+        FilesRefusal::NotText => Message::CloudFilesNotText,
+        FilesRefusal::Unread => Message::CloudFilesUnread,
+    };
+    trouble(words, None)
+}
+
 /// What a code of the platform means for whoever wants a task (`cloud-failure-copy.ts`).
 pub(crate) fn trouble_of(code: &str) -> Option<CloudTaskFailure> {
     let (words, way) = match code {
@@ -53,6 +66,7 @@ pub(crate) fn trouble_of(code: &str) -> Option<CloudTaskFailure> {
         "account_allowance_exhausted" => (Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
         "account_wallet_insufficient" => (Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
         "account_suspended" => (Message::CloudTaskSuspended, None),
+        NO_PERMIT => (Message::CloudFilesNoPermit, None),
         "pipeline_kind_retired" => (Message::CloudTaskRetired, None),
         "pipeline_input_invalid" | "unknown_pipeline_kind" => (Message::CloudTaskChanged, None),
         _ => return None,
@@ -80,26 +94,32 @@ pub(crate) fn stop_failure(came: &Stopping) -> Option<CloudTaskFailure> {
     }
 }
 
+/// What of a project went with a task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Went {
+    /// These changes of it.
+    Changes(ReviewOf),
+    /// Files that nothing was found in, so nobody was asked about them.
+    Files,
+}
+
 /// What came of a task that was to be sent.
 pub(crate) enum Sent {
     Taken {
         request: RequestId,
-        /// Which changes of a project went with it, where it takes those.
-        reviewed: Option<ReviewOf>,
+        went: Option<Went>,
     },
+    /// The user is asked about its files first.
+    Asks(Box<PreparedTask>, UploadPreview),
     Failed(CloudTaskFailure),
     /// Its account has left: nobody is there to be told.
     Left,
     Error(CloudError),
 }
 
-pub(crate) fn sent(
-    outcome: Result<DispatchOutcome, CloudError>,
-    reviewed: Option<ReviewOf>,
-    catalog: &I18nCatalog,
-) -> Sent {
+pub(crate) fn sent(outcome: Result<DispatchOutcome, CloudError>, went: Option<Went>, catalog: &I18nCatalog) -> Sent {
     Sent::Failed(match outcome {
-        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken { request: request_id, reviewed },
+        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken { request: request_id, went },
         Ok(DispatchOutcome::Refused { failure, .. }) => refused(&failure),
         Ok(DispatchOutcome::NotReceived { .. }) => trouble(Message::CloudTaskUnreachable, None),
         Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Sent::Left,
@@ -131,6 +151,8 @@ pub(crate) struct Shown<'a> {
     pub(crate) is_named: bool,
     /// The page says itself what goes to the cloud.
     pub(crate) is_told: bool,
+    /// Who looks at it: nobody else is asked about the files of an account.
+    pub(crate) current: &'a AccountNow,
 }
 
 /// What the work of `kind` is called, in the words of the released client (`main/activity-ipc.ts`). The platform may
@@ -313,10 +335,45 @@ fn step_of_run(run: &RunActivity, is_copied: bool, is_stop_asked: bool) -> (Clou
 fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
     match (&shown.page.step, shown.run) {
         (TaskStep::Choosing { .. } | TaskStep::Sending, _) => (CloudTaskStep::Sending, None),
-        (TaskStep::Open | TaskStep::Sent { .. }, Some(run)) => {
+        (TaskStep::Open | TaskStep::Asking { .. } | TaskStep::Sent { .. }, Some(run)) => {
             step_of_run(run, shown.page.is_copied, shown.is_stop_asked)
         }
-        (TaskStep::Open | TaskStep::Sent { .. }, None) => (CloudTaskStep::Open, None),
+        (TaskStep::Open | TaskStep::Asking { .. } | TaskStep::Sent { .. }, None) => (CloudTaskStep::Open, None),
+    }
+}
+
+/// `bytes` as the released client writes them (`upload-consent-dialog.tsx`).
+fn size(bytes: u64) -> String {
+    let tenths = |unit: u64| (bytes * 10 + unit / 2) / unit;
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..10_240 => format!("{}.{} KB", tenths(1024) / 10, tenths(1024) % 10),
+        10_240..1_048_576 => format!("{} KB", (bytes + 512) / 1024),
+        _ => format!("{}.{} MB", tenths(1_048_576) / 10, tenths(1_048_576) % 10),
+    }
+}
+
+/// What the user reads of the files that wait for them to agree.
+fn asks(preview: &UploadPreview, catalog: &I18nCatalog) -> CloudFilesView {
+    let found = |(finding, count): (&Finding, &usize)| {
+        let words = match finding {
+            Finding::Contact => Message::CloudFilesContact,
+            Finding::Identity => Message::CloudFilesIdentity,
+            Finding::Credential => Message::CloudFilesCredential,
+            Finding::Protected => Message::CloudFilesProtected,
+        };
+        catalog.filled(words, &count.to_string())
+    };
+    let file = |file: &FilePreview| CloudFileView {
+        path: file.path.clone(),
+        size: size(file.bytes),
+        is_flagged: file.is_flagged,
+    };
+    let count = catalog.filled(Message::CloudFilesCount, &preview.files.len().to_string());
+    CloudFilesView {
+        found: preview.findings.iter().map(found).collect(),
+        count: count.replacen("{}", &size(preview.bytes), 1),
+        files: preview.files.iter().map(file).collect(),
     }
 }
 
@@ -362,6 +419,7 @@ pub(crate) fn page_views(
                     is_stop_asked,
                     is_named,
                     is_told: input.is_told,
+                    current: &AccountNow { epoch: input.epoch, id: input.account.cloned() },
                 },
                 catalog,
             )
@@ -390,6 +448,8 @@ pub(crate) fn standalone_view(run: &RunActivity, is_copied: bool, is_stop_asked:
         tells_cost: false,
         start: None,
         works_on: None,
+        takes_files: false,
+        asks: None,
         waits_for: None,
         step,
         failure,
@@ -428,13 +488,21 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
         verdict: said.filter(|_| !page.is_quiet).and_then(|own| verdict(&own.said, catalog)),
         tells_cost: said.is_none_or(|own| own.said == AdmissionSaid::Nothing),
         start: form.takes_changes().then_some(Message::CloudReviewStart),
-        works_on: page.reviewed.map(|of| {
-            let of = match of {
-                ReviewOf::Uncommitted => Message::CloudReviewUncommitted,
-                ReviewOf::LastCommit => Message::CloudReviewLastCommit,
+        works_on: page.went.map(|went| {
+            let of = match went {
+                Went::Files => return catalog.text(Message::CloudFilesUnasked).to_owned(),
+                Went::Changes(ReviewOf::Uncommitted) => Message::CloudReviewUncommitted,
+                Went::Changes(ReviewOf::LastCommit) => Message::CloudReviewLastCommit,
             };
             catalog.filled(Message::CloudReviewScope, catalog.text(of))
         }),
+        takes_files: form.takes_changes(),
+        asks: match &page.step {
+            TaskStep::Asking { prepared, preview } if prepared.check_current(shown.current).is_ok() => {
+                Some(asks(preview, catalog))
+            }
+            _ => None,
+        },
         waits_for,
         step,
         failure: page.failure.clone().or(came),

@@ -1568,6 +1568,91 @@ messages! {
         zh: "选择要审查的项目目录",
         en: "Pick the project directory to review"
     }
+    CloudFilesChoose = "cloud.files.choose" { zh: "选择本次上传的文件", en: "Choose the files to send" }
+    CloudFilesPick = "cloud.files.pick" { zh: "选择文件并发送", en: "Select files & send" }
+    CloudFilesHint = "cloud.files.hint" {
+        zh: "只读取和发送你明确选择的文件。每次发现受保护信息都会请你确认；未发现时会直接发送。",
+        en: "Only the files you explicitly select are read and sent. Each time protected information is found, you are asked to confirm; otherwise, the files are sent directly."
+    }
+    CloudFilesTitle = "cloud.files.title" {
+        zh: "请确认发送到 Code Puppy 云的内容",
+        en: "Confirm what to send to Code Puppy Cloud"
+    }
+    CloudFilesIntro = "cloud.files.intro" {
+        zh: "本次代码审查任务只发送你明确选择的文件。其中发现了可能需要保护的信息，请确认后再发送。",
+        en: "The code review task sends only the files you explicitly selected. They contain information that may need protection. Please confirm before sending."
+    }
+    CloudFilesFound = "cloud.files.found" {
+        zh: "这次发送包含受隐私保护的信息",
+        en: "This upload contains protected information"
+    }
+    CloudFilesContact = "cloud.files.contact" {
+        zh: "{} 个文件可能含有邮箱或电话号码",
+        en: "{} files may contain email addresses or phone numbers"
+    }
+    CloudFilesIdentity = "cloud.files.identity" {
+        zh: "{} 个文件含疑似个人身份信息",
+        en: "{} file(s) contain possible personal identity information"
+    }
+    CloudFilesCredential = "cloud.files.credential" {
+        zh: "{} 个文件可能含有密码、令牌等登录凭据",
+        en: "{} files may contain credentials such as passwords or tokens"
+    }
+    CloudFilesProtected = "cloud.files.protected" {
+        zh: "{} 个文件位于存放凭据或其它受保护内容的路径",
+        en: "{} files are in paths used for credentials or other protected content"
+    }
+    CloudFilesOnly = "cloud.files.only" { zh: "仅发送明确选择的文件", en: "Only the selected files" }
+    CloudFilesOnlyHint = "cloud.files.only-hint" {
+        zh: "项目中的其它文件不会被发送",
+        en: "No other project files will be sent"
+    }
+    CloudFilesCount = "cloud.files.count" { zh: "{} 个文件，共 {}", en: "{} files, {} in total" }
+    CloudFilesList = "cloud.files.list" { zh: "查看清单", en: "View manifest" }
+    CloudFilesFlagged = "cloud.files.flagged" { zh: "含隐私信息", en: "Protected info" }
+    CloudFilesPurpose = "cloud.files.purpose" { zh: "用途", en: "Purpose" }
+    CloudFilesPurposeReview = "cloud.files.purpose-review" {
+        zh: "分析所选文件并提供整理后的审查意见。内容只用于本次任务，不用于训练。",
+        en: "Analyze the selected files and provide organized review feedback. The content is used only for this task, not for training."
+    }
+    CloudFilesRetention = "cloud.files.retention" { zh: "保留", en: "Retention" }
+    CloudFilesRetentionStandard = "cloud.files.retention-standard" {
+        zh: "内容按 Code Puppy 的标准任务保留策略保存，你可随时申请提前删除。",
+        en: "Content is stored under Code Puppy's standard task retention policy. You can request early deletion at any time."
+    }
+    CloudFilesCovers = "cloud.files.covers" {
+        zh: "同意仅对上面列出的文件有效。取消后，不会发送内容，也不会创建云端记录。",
+        en: "This consent applies only to the files listed above. Canceling sends no content and creates no cloud record."
+    }
+    CloudFilesSend = "cloud.files.send" { zh: "同意并发送", en: "Agree & send" }
+    CloudFilesUnasked = "cloud.files.unasked" {
+        zh: "检查未发现受保护信息，文件已直接发送。",
+        en: "The check found no protected information, so the files were sent without further confirmation."
+    }
+    CloudFilesUnread = "cloud.files.unread" {
+        zh: "无法读取或确认所选文件范围，本次没有发送内容。请重新选择文件。",
+        en: "The selected file scope could not be read or confirmed. Nothing was sent. Select the files again."
+    }
+    CloudFilesNoPermit = "cloud.files.no-permit" {
+        zh: "暂时无法取得本次上传所需的凭据，没有发送内容。请稍后重试。",
+        en: "Credentials for this upload could not be prepared. Nothing was sent. Try again later."
+    }
+    CloudFilesTooMany = "cloud.files.too-many" {
+        zh: "一次最多发送 256 个文件。请减少文件数量后重试。",
+        en: "You can send up to 256 files at a time. Select fewer files and try again."
+    }
+    CloudFilesTooMuch = "cloud.files.too-much" {
+        zh: "所选文件总量超过 100 MiB。请减少文件或缩小文件大小后重试。",
+        en: "The selected files exceed 100 MiB in total. Select fewer or smaller files and try again."
+    }
+    CloudFilesTooLarge = "cloud.files.too-large" {
+        zh: "本次上传请求超过 256 KiB。请减少所选文件或缩短文本内容后重试。",
+        en: "This upload request exceeds 256 KiB. Select fewer files or shorten the text content and try again."
+    }
+    CloudFilesNotText = "cloud.files.not-text" {
+        zh: "这里只支持上传 UTF-8 文本文件。请换用符合格式的文件。",
+        en: "Only UTF-8 text files can be uploaded here. Choose files in that format."
+    }
     CloudReviewScope = "cloud.review.scope" { zh: "审查范围: {}", en: "Review scope: {}" }
     CloudReviewUncommitted = "cloud.review.uncommitted" { zh: "未提交的改动", en: "uncommitted changes" }
     CloudReviewLastCommit = "cloud.review.last-commit" { zh: "最近一次提交", en: "last commit" }

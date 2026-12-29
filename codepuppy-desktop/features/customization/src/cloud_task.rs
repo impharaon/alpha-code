@@ -5,8 +5,8 @@
 
 use codepuppy_contracts::entities::RequestId;
 use codepuppy_ui::components::{
-    Align, Button, Ink, InlineNotice, Justify, KeyValueList, Select, SettingGroup, Stack, Text, TextArea, TextField,
-    TextSize,
+    Align, Badge, Button, CollapsibleGroup, Dialog, Ink, InlineNotice, Justify, KeyValueList, Select, SettingGroup,
+    Stack, Text, TextArea, TextField, TextSize,
 };
 use codepuppy_ui::{ChoiceLabel, DrawnFor, Message, Node, Tone, UiIntent, nodes};
 
@@ -31,6 +31,10 @@ const CANCEL: &str = "cloud-task/cancel";
 const DISMISS: &str = "cloud-task/dismiss";
 const WAY_ON: &str = "cloud-task/way-on";
 const COPY: &str = "cloud-task/copy";
+/// Chooses files of a project for the task, and answers whether they may leave.
+const PICK: &str = "cloud-task/files";
+const AGREE: &str = "cloud-task/files-agree";
+const DECLINE: &str = "cloud-task/files-decline";
 /// Here it is that of the form times [`FILES`] and that of the file.
 const FILE: &str = "cloud-task/file";
 const FILES: usize = 1_000;
@@ -161,6 +165,25 @@ pub enum CloudTaskStep {
     },
 }
 
+/// What the user reads before the files they chose leave, as something in them may have to be protected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudFilesView {
+    /// What was found, one line each.
+    pub found: Vec<String>,
+    /// How many files these are and how much they have.
+    pub count: String,
+    pub files: Vec<CloudFileView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudFileView {
+    /// Where it is in its project.
+    pub path: String,
+    pub size: String,
+    /// Something was found in it.
+    pub is_flagged: bool,
+}
+
 /// The form of one ability.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CloudTaskView {
@@ -183,6 +206,10 @@ pub struct CloudTaskView {
     pub start: Option<Message>,
     /// What the task works on, which nobody filled in.
     pub works_on: Option<String>,
+    /// It works on files of a project as well, which the user chooses.
+    pub takes_files: bool,
+    /// The files that wait for the user to agree.
+    pub asks: Option<CloudFilesView>,
     /// What still has to be filled in.
     pub waits_for: Option<String>,
     pub step: CloudTaskStep,
@@ -214,6 +241,11 @@ pub enum CloudTaskAction {
         value: Option<String>,
     },
     Start(CloudTaskId),
+    /// Files of a project are chosen for the task.
+    Pick(CloudTaskId),
+    /// The files it was asked about go, or nothing does.
+    Agree(CloudTaskId),
+    Decline(CloudTaskId),
     Cancel {
         task: Option<CloudTaskId>,
         request: RequestId,
@@ -243,6 +275,9 @@ impl CloudTaskAction {
         match self {
             Self::Choose { .. }
             | Self::Start(_)
+            | Self::Pick(_)
+            | Self::Agree(_)
+            | Self::Decline(_)
             | Self::Cancel { .. }
             | Self::Dismiss { .. }
             | Self::GoOn { .. }
@@ -361,6 +396,41 @@ fn made(index: usize, step: &CloudTaskStep) -> Vec<Node> {
     children
 }
 
+/// Whether the files the user chose may leave.
+fn asked(index: usize, files: &CloudFilesView) -> Node {
+    let of = |what: &str| format!("cloud-task/{index}:files-{what}");
+    let small = |key: &str, words: ChoiceLabel| Text::new(of(key), words).size(TextSize::Small);
+    let file = |(at, file): (usize, &CloudFileView)| {
+        let path = small(&format!("path{at}"), file.path.clone().into()).code();
+        let flag = file
+            .is_flagged
+            .then(|| Badge::new(of(&format!("flag{at}")), Message::CloudFilesFlagged).tone(Tone::Warning).into());
+        let size = small(&format!("size{at}"), file.size.clone().into()).muted();
+        let children = [path.into()].into_iter().chain(flag).chain([size.into()]).collect();
+        Stack::row(of(&format!("file{at}"))).gap(8).align(Align::Center).children(children).into()
+    };
+    let found = InlineNotice::new(of("found"), Tone::Warning, files.found.join("\n")).title(Message::CloudFilesFound);
+    let only = Stack::column(of("only")).gap(2).children(nodes![
+        Text::new(of("only-word"), Message::CloudFilesOnly),
+        small("only-hint", Message::CloudFilesOnlyHint.into()).muted(),
+    ]);
+    let rows = Stack::column(of("rows")).gap(4).scrolls_at(240);
+    let rows = rows.children(files.files.iter().enumerate().map(file).collect());
+    let list = CollapsibleGroup::new(of("list"), Message::CloudFilesList).note(files.count.clone());
+    let terms = KeyValueList::new(of("terms"))
+        .item(Message::CloudFilesPurpose, Message::CloudFilesPurposeReview)
+        .item(Message::CloudFilesRetention, Message::CloudFilesRetentionStandard);
+    let covers = small("covers", Message::CloudFilesCovers.into()).muted();
+    let decline = Button::ghost(format!("{DECLINE}#{index}"), Message::CommonCancel).press((DECLINE, index));
+    let agree = Button::primary(format!("{AGREE}#{index}"), Message::CloudFilesSend).press((AGREE, index));
+    Dialog::new(of("asked"), Message::CloudFilesTitle)
+        .description(Message::CloudFilesIntro)
+        .close((DECLINE, index))
+        .children(nodes![found, only, list.children(nodes![rows]), terms, covers])
+        .footer(nodes![decline, agree])
+        .into()
+}
+
 /// The form `task`, the one at `index` of its page. `first` is the index of its first field there.
 pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
     let of = |what: &str| format!("cloud-task/{index}:{what}");
@@ -380,6 +450,9 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
         children.push(account(index, &task.account));
     }
     children.extend(task.verdict.as_ref().filter(|_| !task.is_busy()).map(|own| verdict(index, own)));
+    if task.takes_files {
+        children.push(Text::new(of("files-hint"), Message::CloudFilesHint).size(TextSize::Small).muted().into());
+    }
     let works_on = task.works_on.clone().map(|what| Text::new(of("works-on"), what).size(TextSize::Small).secondary());
     let mut ways: Vec<Node> = works_on.into_iter().map(Node::from).chain(beside(index, task)).collect();
     if task.can_dismiss {
@@ -389,13 +462,24 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
     }
     if !task.is_entry_only {
         let label = match task.step {
-            CloudTaskStep::Sending => Message::CloudTaskSending,
-            CloudTaskStep::Running { .. } => Message::CloudTaskRunning,
-            CloudTaskStep::Open | CloudTaskStep::Done { .. } => task.start.unwrap_or(Message::CloudTaskStart),
+            CloudTaskStep::Sending => Some(Message::CloudTaskSending),
+            CloudTaskStep::Running { .. } => Some(Message::CloudTaskRunning),
+            CloudTaskStep::Open | CloudTaskStep::Done { .. } => None,
         };
-        let start = Button::primary(cloud_task_start(index), label).enabled(task.is_open());
+        let start = task.start.unwrap_or(Message::CloudTaskStart);
+        // The last button is the one that says how far it is.
+        let start = if task.takes_files {
+            Button::new(cloud_task_start(index), start)
+        } else {
+            Button::primary(cloud_task_start(index), label.unwrap_or(start))
+        };
+        let start = start.enabled(task.is_open());
         let start = start.blocked(task.waits_for.clone().filter(|_| task.is_open()).map(ChoiceLabel::Text));
         ways.push(start.press((START, index)).into());
+        if task.takes_files {
+            let pick = Button::primary(format!("{PICK}#{index}"), label.unwrap_or(Message::CloudFilesPick));
+            ways.push(pick.enabled(task.is_open()).press((PICK, index)).into());
+        }
     }
     if !ways.is_empty() {
         children.push(Stack::row(of("ways")).justify(Justify::End).align(Align::Center).children(ways).into());
@@ -405,6 +489,7 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
         let notice = InlineNotice::new(of("failure"), Tone::Danger, failure.words.clone());
         children.push(notice.actions(way_on(of("failure-way"), index, failure)).into());
     }
+    children.extend(task.asks.as_ref().map(|files| asked(index, files)));
     let form = Stack::column(of("form")).gap(12).children(children);
     let title = task.name.clone().unwrap_or_else(|| Message::CloudTaskTitle.into());
     SettingGroup::new(of("group"), title).bare().children(nodes![form]).into()
@@ -429,6 +514,9 @@ pub fn action(tasks: &[CloudTaskView], intent: UiIntent) -> Option<CloudTaskActi
             let task = tasks.get(index).filter(|task| !task.is_entry_only)?;
             CloudTaskAction::Start(task.id.clone()?)
         }
+        PICK => CloudTaskAction::Pick(tasks.get(index).filter(|task| task.takes_files)?.id.clone()?),
+        AGREE => CloudTaskAction::Agree(tasks.get(index).filter(|task| task.asks.is_some())?.id.clone()?),
+        DECLINE => CloudTaskAction::Decline(tasks.get(index).filter(|task| task.asks.is_some())?.id.clone()?),
         CANCEL => {
             let task = tasks.get(index)?;
             CloudTaskAction::Cancel { task: task.id.clone(), request: task.request.clone()? }

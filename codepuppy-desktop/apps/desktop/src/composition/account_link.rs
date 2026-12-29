@@ -245,6 +245,7 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
         // A video question is a job too; its clip travels with the dispatch.
         CloudRoute::JobDispatch
         | CloudRoute::JobCancel
+        | CloudRoute::UploadPermit
         | CloudRoute::VideoUnderstand
         | CloudRoute::ScheduleMake
         | CloudRoute::ScheduleChange

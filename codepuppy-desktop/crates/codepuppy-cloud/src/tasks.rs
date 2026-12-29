@@ -10,8 +10,11 @@ use serde_json::{Map, Value, json};
 
 use crate::activity::{RunActivity, RunPhase};
 use crate::calls::Hearer;
+use crate::chosen_files::{self, ChosenFile, FilesRefusal, UploadPreview};
+use crate::envelope::{self, FILES};
 use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome};
-use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool};
+use crate::limits::CheckedLimits;
+use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, PayloadClass};
 use crate::{AccountNow, DomainError};
 
 /// The ability that checks changes of code; it takes them from a project and not from a field.
@@ -338,10 +341,10 @@ pub struct PreparedTask {
     changes: Changes,
 }
 
-/// What a task has of the changes of a project.
+/// What a task has of a project: its changes, or files of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Changes {
-    /// It takes none, or has them.
+    /// It takes nothing, or has it.
     None,
     /// It is not sent before it has them.
     Unread {
@@ -358,7 +361,8 @@ struct AskedBefore {
 }
 
 impl PreparedTask {
-    /// Whether the changes of the chosen project are still to be read, for [`Self::with_changes`].
+    /// Whether the changes of the chosen project are still to be read, for [`Self::with_changes`], or files of it, for
+    /// [`Self::with_files`].
     pub const fn lacks_changes(&self) -> bool {
         matches!(self.changes, Changes::Unread { .. })
     }
@@ -380,6 +384,37 @@ impl PreparedTask {
             self.task = serde_json::to_vec(&task).ok()?;
         }
         Some(self)
+    }
+
+    /// The task with `files` of the project `folder`, where its results go, and what the user reads before it leaves.
+    /// `created_at` is now, as RFC 3339 has it. The same files as the cloud never answered for are the same wish.
+    pub fn with_files(
+        mut self,
+        files: Vec<ChosenFile>,
+        folder: &CanonicalDirectory,
+        created_at: &str,
+        limits: &CheckedLimits,
+    ) -> Result<(Self, UploadPreview), FilesRefusal> {
+        let most = limits.payload_limit(PayloadClass::Control);
+        let (upload, preview) = chosen_files::upload(files, self.account.as_str(), created_at, most)?;
+        let is_the_same = |before: &AskedBefore| {
+            let body = serde_json::from_slice::<Value>(&before.body).unwrap_or_default();
+            before.folder == *folder && body[FILES]["files"] == upload["files"]
+        };
+        match std::mem::replace(&mut self.changes, Changes::None) {
+            Changes::Unread { asked_before: Some(before) } if is_the_same(&before) => {
+                (self.task, self.resend_of) = (before.body, Some(before.request));
+            }
+            _ => {
+                let mut task: Value = serde_json::from_slice(&self.task).unwrap_or_default();
+                task[FILES] = upload;
+                self.task = task.to_string().into_bytes();
+            }
+        }
+        self.folder = Some(folder.clone());
+        let sealed = envelope::seal(&self.task, &IdempotencyKey::of(""), true).map_err(|_| FilesRefusal::TooLarge)?;
+        let size = u64::try_from(sealed.len()).unwrap_or(u64::MAX);
+        if size > most { Err(FilesRefusal::TooLarge) } else { Ok((self, preview)) }
     }
 
     pub const fn account(&self) -> &AccountId {
@@ -422,7 +457,9 @@ impl PreparedTask {
         }
         let folder = self.folder.unwrap_or(folder);
         let order = TaskOrder { kind: Some(self.kind), folder, session: None };
-        let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task) };
+        let has_files = envelope::has_files(&self.task);
+        let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task);
+        let call = CloudToolCall { order: Some(order), has_files, ..call };
         Ok((self.account, call))
     }
 }

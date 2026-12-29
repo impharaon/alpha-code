@@ -8,6 +8,7 @@
 //! - [`jobs`]: the pending-runs ledger and read-only reconciliation of ambiguous submissions,
 //!   so a billable request is charged at most once (AC-13).
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
+//! - [`chosen_files`]: the files a user chooses for a task, and what of them they are asked about.
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
 //! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
 //! - [`tasks`]: the form of a cloud ability and the task it becomes, and [`preflight`], whether the account
@@ -25,6 +26,7 @@
 pub mod activity;
 pub mod artifact;
 pub mod calls;
+pub mod chosen_files;
 pub mod delivery;
 pub mod envelope;
 pub mod follow;

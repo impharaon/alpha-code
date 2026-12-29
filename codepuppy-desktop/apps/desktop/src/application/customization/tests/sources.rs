@@ -10,7 +10,7 @@ const MARKETPLACE: &str = "https://github.com/anthropics/claude-plugins-official
 /// Our own host has the official marketplaces.
 const ITS_ARCHIVE: &str = "https://github-hk.codepuppy.cn/codeload/anthropics/claude-plugins-official/tar.gz/HEAD";
 
-fn recorded(path: &str) -> Vec<u8> {
+pub(super) fn recorded(path: &str) -> Vec<u8> {
     read(&repo(&format!("packages/ext/test-fixtures/plugin-helper/{path}")))
 }
 

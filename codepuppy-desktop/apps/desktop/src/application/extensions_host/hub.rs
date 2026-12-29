@@ -6,21 +6,13 @@ use codepuppy_engine::sidecar_wire::{
     PartDiagnosis, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest,
 };
 use codepuppy_extensions::connection::missing_keys;
+use codepuppy_extensions::sources::search::Search;
+use codepuppy_extensions::sources::searched::{Installed, SearchedSources, candidates};
 use codepuppy_extensions::wants::wants;
 
 use super::*;
 
 impl ExtensionsHost {
-    /// `none`, or the names of the secrets a package's connectors take, never their values.
-    fn authorization_word(connectors: &[ConnectorDefinition]) -> String {
-        let names: BTreeSet<&str> =
-            connectors.iter().flat_map(|connector| &connector.needs.secrets).map(String::as_str).collect();
-        if names.is_empty() {
-            return String::from("none");
-        }
-        format!("secret:{}", names.into_iter().collect::<Vec<_>>().join(","))
-    }
-
     /// What is installed and what can be, as the engine's own tools list it for `request`.
     pub fn hub_view(&self, request: &HubViewRequest, language: &str) -> HubViewReply {
         let mut warnings = Vec::new();
@@ -31,140 +23,58 @@ impl ExtensionsHost {
             warnings.push(String::from("catalog unavailable: it was not refreshed since the app started"));
         }
         let view = self.view();
-        let reason = |code, detail: Option<&str>| Some(HubStateReason { code, detail: detail.map(str::to_owned) });
         let installed = view.packages.iter().map(|row| {
-            let package = &row.package;
-            let elsewhere = !counts_at(package, &request.directory);
-            let not_loaded = |why| (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some(why)));
-            let (state, state_reason) = match row.standing.state() {
-                PackageRuntimeState::Disabled => (HubStateWord::Installed, reason(HubReasonCode::Disabled, None)),
-                _ if elsewhere => not_loaded("This package applies to another project"),
-                PackageRuntimeState::Works => (HubStateWord::Available, None),
-                PackageRuntimeState::Active => not_loaded("no engine that runs has confirmed it yet"),
-                PackageRuntimeState::PendingReload => {
-                    (HubStateWord::ReloadPending, reason(HubReasonCode::ReloadWaiting, None))
-                }
-                PackageRuntimeState::NotLoaded => {
-                    (HubStateWord::ReloadPending, reason(HubReasonCode::ReloadFailed, None))
-                }
-                PackageRuntimeState::Failed => not_loaded("its connector does not work"),
-                PackageRuntimeState::NeedsAuth(_) => not_loaded("needs authorization"),
-                PackageRuntimeState::NeedsConsent(_) => not_loaded("needs the user's consent"),
-                PackageRuntimeState::Quarantined(_) => not_loaded("stopped after crashes"),
-            };
-            let (display_name, description) = self.texts(package, language);
-            let connectors = self.runtime_package(&package.key).map(connectors_of).unwrap_or_default();
-            HubViewRow {
-                id: package.key.id.as_str().to_owned(),
-                scope: Some(match package.key.scope {
-                    InstallScope::Global => HubRowScope::Global,
-                    InstallScope::Project { .. } => HubRowScope::Project,
-                }),
-                name: package.key.id.as_str().to_owned(),
-                kind: String::from("package"),
-                display_name,
-                description,
-                installed: true,
-                enabled: package.enabled,
-                state,
-                state_reason,
-                authorization: Self::authorization_word(&connectors),
-                price_note: None,
-                agent_note: None,
-            }
+            let (key, is_here) = (&row.package.key, counts_at(&row.package, &request.directory));
+            let connectors = self.runtime_package(key).map(connectors_of).unwrap_or_default();
+            let found = HubViewRow::of(&key.id, self.texts(&row.package, language), &connectors);
+            found.installed(&key.scope, &row.standing, is_here)
         });
-        let present = |id: &PackageId| view.packages.iter().any(|row| &row.package.key.id == id);
-        let offered = view.catalog.iter().filter(|offer| !present(&offer.definition.id)).map(|offer| {
-            let text = offer.definition.text(language);
-            HubViewRow {
-                id: offer.definition.id.as_str().to_owned(),
-                scope: None,
-                name: offer.definition.id.as_str().to_owned(),
-                kind: String::from("package"),
-                display_name: text.name.clone(),
-                description: text.description.clone(),
-                installed: false,
-                enabled: false,
-                state: HubStateWord::NotInstalled,
-                state_reason: None,
-                authorization: Self::authorization_word(&offer.definition.connectors),
-                price_note: None,
-                agent_note: None,
-            }
+        let is_new = |id: &PackageId| view.packages.iter().all(|row| row.package.key.id != *id);
+        let offered = view.catalog.iter().map(|offer| &offer.definition).filter(|offer| is_new(&offer.id));
+        let offered = offered.map(|offer| {
+            let text = offer.text(language).clone();
+            HubViewRow::of(&offer.id, (text.name, text.description), &offer.connectors)
         });
-        let query = request.query.as_deref().map(|query| query.trim().to_lowercase()).unwrap_or_default();
-        let matches = |row: &HubViewRow| {
-            [&row.id, &row.name, &row.display_name, &row.description]
-                .into_iter()
-                .any(|text| text.to_lowercase().contains(&query))
-        };
-        let rows = installed.chain(offered).filter(matches).collect();
-        HubViewReply::View { view: HubView { directory: request.directory.clone(), rows, warnings } }
+        HubViewReply::View { view: HubView::of(request, installed.chain(offered), warnings) }
     }
 
-    /// The state and next actions of the packages that apply at `request.directory`, in the words of
-    /// `extension-status-projection.ts`.
+    /// The state and next actions of the packages that apply at `request.directory`.
     pub fn hub_status(&self, request: &HubStatusRequest, language: &str) -> HubStatusReply {
         if let Some(error) = self.store.unavailable_error() {
             return HubStatusReply::Failed { error: format!("package ledger unreadable: {error}") };
         }
-        let asked = |row: &&PackageView| {
-            let package = &row.package;
-            let id = request.package_id.as_deref();
-            let kind = request.kind.as_deref();
-            counts_at(package, &request.directory)
-                && id.is_none_or(|id| {
-                    package.key.id.as_str() == id || package.components.iter().any(|component| component.entry_id == id)
-                })
-                && kind.is_none_or(|kind| package.components.iter().any(|component| component.kind.word() == kind))
+        let is_asked = |row: &&PackageView| {
+            let parts = row.package.components.iter().map(|part| (part.kind, part.entry_id.as_str()));
+            counts_at(&row.package, &request.directory)
+                && request.is_about(&row.package.key.id, &parts.collect::<Vec<_>>())
         };
         let view = self.view();
-        let items = view.packages.iter().filter(asked).map(|row| self.status_of(row, language));
+        let items = view.packages.iter().filter(is_asked).map(|row| self.status_of(row, language));
         HubStatusReply::Items { items: items.collect() }
     }
 
     fn status_of(&self, row: &PackageView, language: &str) -> HubStatusItem {
-        let (state, actions) = Self::status_words(row);
-        HubStatusItem {
-            package_id: row.package.key.id.as_str().to_owned(),
-            scope_key: row.package.key.project().unwrap_or_default().to_owned(),
-            name: Some(self.texts(&row.package, language).0),
-            state: state.to_owned(),
-            actions: actions.iter().map(|action| (*action).to_owned()).collect(),
-            operation: String::from("idle"),
-            observation: StatusObservation::Current,
-        }
+        let name = self.texts(&row.package, language).0;
+        HubStatusItem::of(&row.package.key, name, &row.standing, !row.connectors.is_empty())
     }
 
-    fn status_words(row: &PackageView) -> (&'static str, &'static [&'static str]) {
-        let is_signed_in = row.standing.is_signed_in;
-        match row.standing.state() {
-            PackageRuntimeState::Disabled => ("disabled", &["details"]),
-            PackageRuntimeState::Quarantined(_) => ("startup_isolated", &["details", "retry"]),
-            PackageRuntimeState::NeedsConsent(_) | PackageRuntimeState::NotLoaded => ("error", &["details", "retry"]),
-            PackageRuntimeState::NeedsAuth(ConnectorWait::Key) => ("needs_config", &["configure", "get_api_key"]),
-            PackageRuntimeState::NeedsAuth(ConnectorWait::SignIn) => ("needs_auth", &["authorize"]),
-            PackageRuntimeState::PendingReload | PackageRuntimeState::Active => ("unknown", &["details"]),
-            PackageRuntimeState::Failed if is_signed_in => ("authorized_disconnected", &["reconnect", "reauthorize"]),
-            PackageRuntimeState::Failed => ("error", &["reconnect", "details"]),
-            PackageRuntimeState::Works => match (row.connectors.is_empty(), is_signed_in) {
-                (true, _) => ("enabled", &["details"]),
-                (false, true) => ("enabled", &["reconnect", "reauthorize", "details"]),
-                (false, false) => ("enabled", &["reconnect", "details"]),
-            },
-        }
-    }
-
-    /// The packages of the catalog that fit what is looked for.
-    pub fn search_sources(&self, request: &SourcesSearchRequest, search: String, language: &str) -> SourcesSearchReply {
-        let is_on = |id: &PackageId| {
-            let rows = self.committed.packages.iter().filter(|row| row.key.id == *id);
-            rows.filter(|row| counts_at(row, &request.directory))
-                .map(|row| row.enabled)
-                .reduce(|one, other| one || other)
-        };
+    /// What fits what is looked for: in the catalog, and of what `outside` came to. It is kept as `search`.
+    pub fn search_sources(
+        &mut self,
+        request: &SourcesSearchRequest,
+        search: String,
+        outside: &Search,
+        language: &str,
+    ) -> SourcesSearchReply {
         let found = self.shelf.search(&request.query, language);
-        SourcesSearchReply::Found { result: SearchResult::of_catalog(search, request.query.clone(), found, is_on) }
+        let in_catalog = found.as_ref().map(Vec::len);
+        self.searches.keep(search.clone(), SearchedSources::of(outside, in_catalog));
+        let here = self.committed.packages.iter().filter(|row| counts_at(row, &request.directory));
+        let here = here.map(|row| Installed { id: &row.key.id, facts: &row.facts, is_on: row.enabled });
+        let here: Vec<_> = here.collect();
+        let candidates = candidates(found.unwrap_or_default(), self.shelf.packages(), outside, &here);
+        let query = request.query.clone();
+        SourcesSearchReply::Found { result: SearchResult::of(search, query, in_catalog, outside.told(), candidates) }
     }
 
     /// What the user has set of an installed package and what it still wants of them. What they typed is not in it, and

@@ -11,6 +11,7 @@ use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, rend
 
 use super::*;
 
+mod outside;
 mod sources;
 
 fn item(id: &str) -> ItemRef {
@@ -633,8 +634,13 @@ fn a_search_finds_names_and_descriptions_wherever_the_package_is_listed() {
     let page = view(&skills);
     let review = page.find("customization/found").unwrap().children();
     assert_eq!(review.iter().map(Node::key).collect::<Vec<_>>(), ["customization/builtin/command:review"]);
+    // What another channel lists of the catalog is found from every one of them.
+    assert_eq!(found("构建"), ["customization/offer/skill:build"]);
+    let tasks = ViewProps { search: String::from("research"), ..on(CustomizationChannel::Skills) };
+    let page = view(&tasks);
+    let tasks = page.find("customization/found").unwrap().children();
+    assert_eq!(tasks.iter().map(Node::key).collect::<Vec<_>>(), ["customization/offer/package:cloud/cloud:research"]);
     let mut rt = runtime(search("没有的东西"));
-    assert_eq!(says(&rt, "customization/no-match").1, "没有找到匹配的扩展，请换个关键词试试。");
     assert_eq!(press(&mut rt, &clear_key(SEARCH_KEY)), Some(FeatureAction::ClearSearch));
 }
 

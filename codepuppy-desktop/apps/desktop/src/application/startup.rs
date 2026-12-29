@@ -396,7 +396,7 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`.
     fn finish_lanes(&mut self, deadline: Instant) {
         self.finish_settings_until(deadline);
-        for lane in LaneName::ALL.into_iter().filter(|lane| !lane.is_left()) {
+        for lane in LaneName::all().filter(|lane| !lane.is_left()) {
             let ended = self.kernel.lane(lane).finish_until(deadline);
             self.absorb_jobs(ended);
         }
@@ -411,7 +411,7 @@ impl HostCore {
         let waiting = self.end_look_ups();
         left.count(&waiting);
         self.absorb_jobs(waiting);
-        for lane in LaneName::ALL {
+        for lane in LaneName::all() {
             let ended = self.kernel.lane(lane).end();
             left.count(&ended);
             self.absorb_jobs(ended);
@@ -424,11 +424,11 @@ impl HostCore {
     fn stop_lanes(&mut self, deadline: Instant) {
         // None accepts anything more before the first is waited for, so they end side by side.
         self.settings.close();
-        for lane in LaneName::ALL {
+        for lane in LaneName::all() {
             self.kernel.lane(lane).close();
         }
         self.settings.stop_until(deadline);
-        for lane in LaneName::ALL {
+        for lane in LaneName::all() {
             // Whatever an update is at, the next start goes on from there.
             let soon = deadline.min(Instant::now() + DROP_GRACE);
             self.kernel.lane(lane).stop_until(if lane.is_left() { soon } else { deadline });

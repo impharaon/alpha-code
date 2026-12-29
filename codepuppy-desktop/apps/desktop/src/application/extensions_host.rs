@@ -55,11 +55,10 @@ use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
-    HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord,
-    HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow,
-    InstallSubjectFailure, InstallSubjectRef, JsonDocument, NativeFileSyncFailure, NativeFileSyncReply, RemoteSkill,
-    RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
-    SkillResources, StatusObservation, WireBytes,
+    HubInstallSubjectReply, HubInstallSubjectRequest, HubStatusItem, HubStatusReply, HubStatusRequest, HubView,
+    HubViewReply, HubViewRequest, HubViewRow, InstallSubjectFailure, InstallSubjectRef, JsonDocument,
+    NativeFileSyncFailure, NativeFileSyncReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction,
+    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillResources, WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -119,6 +118,7 @@ pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
     AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
 };
+use codepuppy_extensions::sources::searched::Searches;
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
 };
@@ -1150,6 +1150,8 @@ pub struct ExtensionsHost {
     committed: Committed,
     /// The packages of this app that could not be installed, each with the reason.
     not_preinstalled: Known<Vec<(String, CustomizationError)>>,
+    /// What was read and looked for outside the catalogue.
+    searches: Searches,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1420,6 +1422,7 @@ impl ExtensionsHost {
             attempts: HashMap::new(),
             committed: Committed::default(),
             not_preinstalled: Known::default(),
+            searches: Searches::default(),
         };
         if let Some(recovered) = host.store.recover(now, true, TRUST_PROMPT_VERSION) {
             host.apply_recovered(recovered, now, true);
@@ -2196,7 +2199,8 @@ impl ExtensionsHost {
     /// What extensions from outside the catalogue are read by.
     pub(super) fn sources(&self) -> SystemSources {
         let CustomizationServices { http, terms, .. } = &self.services;
-        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone())
+        let lists = self.searches.lists.clone();
+        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone(), lists)
     }
 
     /// What a refresh asks the published catalog for.

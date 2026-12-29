@@ -128,15 +128,19 @@ const fn failed(why: Option<ChatInstallFailure>) -> (Message, Option<(Message, I
     }
 }
 
-/// What an installed package is and where it runs, in the words of its card.
-fn installed(row: &PackageView, catalog: &I18nCatalog) -> (String, (IconName, String)) {
-    let (package, facts) = (&row.package, &row.package.facts);
-    let kind = match PackageKind::of(facts) {
+pub(super) const fn kind_words(kind: PackageKind) -> Message {
+    match kind {
         PackageKind::Connector => Message::ContextConnector,
         PackageKind::Skill => Message::ContextSkill,
         PackageKind::Agent => Message::CustomizationForeignKindAgent,
         PackageKind::Package => Message::CustomizationPackage,
-    };
+    }
+}
+
+/// What an installed package is and where it runs, in the words of its card.
+fn installed(row: &PackageView, catalog: &I18nCatalog) -> (String, (IconName, String)) {
+    let (package, facts) = (&row.package, &row.package.facts);
+    let kind = kind_words(PackageKind::of(facts));
     // What its publisher lists is there once it works.
     let tools = facts.tools.len();
     let tools = (row.standing.state() == PackageRuntimeState::Works && tools > 0)

@@ -381,7 +381,7 @@ impl DesktopHost {
             }
             PageTextField::SourceAddress => core.own::<ExtensionsScope>().type_source(window, &text),
             PageTextField::Builtin => core.own::<ExtensionsScope>().type_builtin(window, text),
-            PageTextField::PackageSearch => core.own::<ExtensionsScope>().type_search(window, text),
+            PageTextField::PackageSearch => core.type_search(window, &text),
             PageTextField::Option { field, .. } => core.own::<ExtensionsScope>().type_option(window, field, text),
             PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),

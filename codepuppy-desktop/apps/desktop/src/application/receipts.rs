@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn work_runs_off_the_host_thread_and_settles_on_it_on_every_lane() {
-        for lane in LaneName::ALL {
+        for lane in LaneName::all() {
             let host = host("applied");
             let open = || host.open_window(Surface::Workspace).window();
             let (window, other, notes) = (open(), open(), Notes::default());
@@ -592,7 +592,7 @@ mod tests {
         host.flush_background();
         let (writes, notes) = (Arc::clone(&host.core.borrow().kernel.writes), Notes::default());
         let emptied = writes.shut(std::time::Instant::now()).unwrap();
-        for lane in LaneName::ALL {
+        for lane in LaneName::all() {
             let (begun, name) = (notes.clone(), format!("{lane:?}"));
             let work = move || {
                 begun.note(name);
@@ -605,7 +605,7 @@ mod tests {
             .into_iter()
             .chain(reads)
             .chain(LaneName::REQUESTS)
-            .chain(LaneName::SOURCES)
+            .chain(LaneName::sources())
             .map(|lane| format!("{lane:?}"))
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -620,7 +620,7 @@ mod tests {
         assert_eq!(begun, apart);
         drop(emptied);
         host.core.borrow_mut().finish_all();
-        assert_eq!(notes.take().len(), LaneName::ALL.len() - apart.len());
+        assert_eq!(notes.take().len(), LaneName::all().count() - apart.len());
     }
 
     /// At the end of the application nothing begins any more, and what changed until then is still written down.

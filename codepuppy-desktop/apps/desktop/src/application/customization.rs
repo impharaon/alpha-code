@@ -22,6 +22,7 @@ use codepuppy_extensions::foreign_import::{
 };
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
+use codepuppy_extensions::sources::search::Query;
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -160,8 +161,6 @@ pub struct CustomizationWindow {
     shown: Shown,
     /// The tab of the page that is shown.
     tab: usize,
-    /// What the window searches for.
-    search: String,
     dialog: Option<PageDialog>,
     /// How many dialogs were opened so far. An answer is for the one its press was made in.
     opened: u64,
@@ -175,7 +174,7 @@ pub struct CustomizationWindow {
     own_refused: Option<OwnConnectorRefusal<BaseUrlRejection>>,
     /// Discovered Claude Code and Codex setup entries for this window's import dialog.
     foreign: ForeignImportSession,
-    /// What the window adds from outside the catalogue.
+    /// What the window looks for, and adds from outside the catalogue.
     sources: SourceDesk,
     /// What the window has in the field for the words of an ability of the engine.
     builtin_text: String,
@@ -197,13 +196,12 @@ impl WindowPart for CustomizationWindow {
             self.own_connector = left.own_connector;
         }
         self.waiting.extend(left.waiting);
-        if self.sources == SourceDesk::default() {
-            self.sources = left.sources;
-        }
         self.said = self.said.take().or(left.said);
         // What was typed is of the package that is shown.
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
-            put_back(&mut self.search, left.search);
+            if self.sources == SourceDesk::default() {
+                self.sources = left.sources.come_back();
+            }
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
             (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
             self.foreign = left.foreign;
@@ -265,7 +263,7 @@ impl CustomizationWindow {
     }
 
     pub fn search(&self) -> &str {
-        &self.search
+        self.sources.search().typed()
     }
 
     fn open(&mut self, dialog: PageDialog) {
@@ -415,6 +413,8 @@ pub(super) enum ExtensionsEffect {
     LookAgain,
     /// Engines may not have heard that these plugins were switched off.
     TellAgain(Vec<ConnectorTurn>),
+    /// Ask the sources for the rest of what a window looks for.
+    LookOutside(WindowId, Vec<Query>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
     /// The user's own configuration may say something else now, and the engines that run are to work by it.
@@ -896,6 +896,12 @@ impl ExtensionsScope {
         })
     }
 
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
+    /// more. The last of these is what counts.
+    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
+        self.power = Some(change);
+    }
+
     /// Reads what is published now without anybody having pressed for it: nobody waits for the answer or hears that there
     /// was none. What was taken back is known from then on, and a page that has no catalog to show says so itself.
     fn read_catalog(&self) -> Job<Self> {
@@ -1206,14 +1212,6 @@ impl Own<'_, ExtensionsScope> {
         }
     }
 
-    /// `window` typed `text` as what it searches for, which is found in the list.
-    pub(super) fn type_search(&mut self, window: WindowId, text: String) {
-        if let Some(page) = self.window(window) {
-            page.search = text;
-            page.show(Shown::List);
-        }
-    }
-
     /// Keeps `text` for the option at index `field` of the entry `window` shows, until it is saved.
     pub(super) fn type_option(&mut self, window: WindowId, field: usize, text: String) {
         let Some((scope, page)) = self.both(window) else { return };
@@ -1231,7 +1229,7 @@ impl Own<'_, ExtensionsScope> {
     ) {
         if let Some(page) = self.window(window) {
             page.channel = channel.unwrap_or(page.channel);
-            page.search.clear();
+            page.sources.stop_search();
             page.show(selected.map_or(Shown::List, Shown::Package));
         }
     }
@@ -1321,6 +1319,7 @@ impl HostCore {
         match effect {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
+            ExtensionsEffect::LookOutside(window, queries) => self.look_outside(window, queries),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::FollowConfiguration => {
                 // A lane that is full is asked again when the document is read again.
@@ -1762,12 +1761,6 @@ impl HostCore {
         result
     }
 
-    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke before it judges any
-    /// more. The last of these is what counts.
-    pub(super) const fn tell_supervisor(&mut self, change: PowerChange) {
-        self.extensions.power = Some(change);
-    }
-
     /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after
     /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code. What the
     /// ledger did not take so far of how the code went is told again, and that such an engine is to go for as long as it
@@ -2024,7 +2017,7 @@ impl DesktopHost {
             }
             CustomizationAction::SelectChannel(channel) => {
                 page.channel = channel;
-                page.search.clear();
+                page.sources.stop_search();
                 page.show(Shown::List);
                 core.reread_unread();
             }
@@ -2033,7 +2026,7 @@ impl DesktopHost {
                 core.reread_unread();
             }
             CustomizationAction::ShowTab(tab) => page.tab = tab,
-            CustomizationAction::ClearSearch => page.search.clear(),
+            CustomizationAction::ClearSearch => page.sources.stop_search(),
             CustomizationAction::Open(dialog) => {
                 page.open(dialog);
                 if let PageDialog::Rewrite(at) = dialog {
@@ -2088,8 +2081,18 @@ impl DesktopHost {
                 page.sources.close();
             }
             CustomizationAction::ChooseFolder => core.windows.ask_system(window, SystemAsk::ExtensionFolder),
-            CustomizationAction::AddFromAddress => core.add_from_address(window)?,
-            CustomizationAction::AddFromMarket(at) => core.add_from_market(window, at)?,
+            CustomizationAction::AddFromAddress => core.ask_source(window, SourceDesk::ask_for_address)?,
+            CustomizationAction::AddFromMarket(at) => core.ask_source(window, |desk| desk.take(at))?,
+            CustomizationAction::AddFound(id) => core.ask_source(window, |desk| desk.take_hit(&id))?,
+            CustomizationAction::SearchAgain => {
+                let missing = page.sources.search_again();
+                core.look_outside(window, missing);
+            }
+            CustomizationAction::Diagnose(source) => page.sources.diagnose(source),
+            CustomizationAction::CopyDiagnosis { source, text } => {
+                page.sources.copied(source);
+                core.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
+            }
             CustomizationAction::ReadAgain => match core.extensions.reading() {
                 Reading::Failed => core.retry_extensions()?,
                 // An open ledger stays open: what it has under way goes on.
@@ -2428,6 +2431,7 @@ mod tests {
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
     mod plugin_code;
+    mod search;
     mod sources;
 
     const NOW: i64 = 1_765_000_000_000;

@@ -11,7 +11,7 @@ impl DesktopHost {
         if let Some(engine) = core.server.engine() {
             engine.power_changed(change == PowerChange::WillSleep);
         }
-        core.tell_supervisor(change);
+        core.extensions.tell_supervisor(change);
         if let PowerChange::Woke { .. } = change {
             // What came due meanwhile starts now, and not with the next look at the clock.
             core.follow_renewal();

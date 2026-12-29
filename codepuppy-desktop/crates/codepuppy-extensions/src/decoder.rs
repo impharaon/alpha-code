@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::admission::{PACKAGE_SCHEMA, archive_tree};
 use crate::package_validator::{KERNEL_REVISION, extension_name, may_be_digest_of, package_id_form, symlink_fault};
-pub(crate) use shape::{Ecosystem, image_name, integer, is_web_address};
+pub(crate) use shape::{Ecosystem, ImageName, image_name, integer, is_web_address};
 use shape::{Object, UnknownField, names, optional_string, pointer, relative};
 
 mod host;

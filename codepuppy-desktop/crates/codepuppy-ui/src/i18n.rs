@@ -1688,10 +1688,6 @@ messages! {
     CustomizationSearchSkills = "customization.search.skills" { zh: "搜索技能", en: "Search skills" }
     CustomizationSearchAgents = "customization.search.agents" { zh: "搜索助手", en: "Search agents" }
     CustomizationSearchPackages = "customization.search.packages" { zh: "搜索扩展包", en: "Search packages" }
-    CustomizationNoMatch = "customization.no-match" {
-        zh: "没有找到匹配的扩展，请换个关键词试试。",
-        en: "No matching extensions found. Try another search term."
-    }
     CustomizationCheck = "customization.check" { zh: "检查更新", en: "Check for updates" }
     CustomizationChecking = "customization.checking" { zh: "检查中…", en: "Checking…" }
     CustomizationUpdateAll = "customization.update-all" { zh: "全部更新", en: "Update all" }
@@ -2093,6 +2089,51 @@ messages! {
     CustomizationSourceCodex = "customization.source.codex" { zh: "Codex 插件市场", en: "Codex plugin marketplace" }
     CustomizationSourceNpm = "customization.source.npm" { zh: "npm 插件包", en: "npm plugin package" }
     CustomizationSourceRegistry = "customization.source.registry" { zh: "官方 MCP", en: "Official MCP" }
+    CustomizationNeedsKey = "customization.needs-key" { zh: "需要密钥", en: "Needs an API key" }
+    CustomizationFound = "customization.found" { zh: "搜索结果 · {}", en: "Search results · {}" }
+    CustomizationNoneFound = "customization.found.none" {
+        zh: "本次查询没有匹配条目。",
+        en: "No matching entries in this query."
+    }
+    CustomizationSearchesAgain = "customization.found.again" {
+        zh: "正在按原词重试，其余来源已显示的结果保留。",
+        en: "Retrying the same search. Results other sources already showed stay."
+    }
+    CustomizationSearchAgain = "customization.found.retry" { zh: "按原词重试", en: "Retry same search" }
+    CustomizationSourceHttp = "customization.source.http" {
+        zh: "来源服务暂时不可用，请重试。",
+        en: "The source service is unavailable. Try again."
+    }
+    CustomizationSourceFormat = "customization.source.format" {
+        zh: "未能解析来源返回的内容，请重试。",
+        en: "Could not read the source response. Try again."
+    }
+    CustomizationDiagnose = "customization.source.diagnose" { zh: "诊断", en: "Diagnose" }
+    CustomizationDiagnoseHide = "customization.source.diagnose.hide" { zh: "收起诊断", en: "Hide diagnosis" }
+    CustomizationDiagnosis = "customization.source.diagnosis" {
+        zh: "来源 {}，阶段 {}，原因 {}，记录时刻 {}",
+        en: "Source {}, stage {}, reason {}, recorded {}"
+    }
+    CustomizationDiagnosisCopy = "customization.source.diagnosis.copy" {
+        zh: "复制脱敏诊断",
+        en: "Copy redacted diagnosis"
+    }
+    CustomizationDiagnosisCopied = "customization.source.diagnosis.copied" {
+        zh: "已复制脱敏诊断",
+        en: "Redacted diagnosis copied"
+    }
+    CustomizationStageConnection = "customization.source.stage.connection" {
+        zh: "连接来源",
+        en: "Connecting to the source"
+    }
+    CustomizationStageStatus = "customization.source.stage.status" {
+        zh: "读取响应状态",
+        en: "Reading the response status"
+    }
+    CustomizationStageContent = "customization.source.stage.content" {
+        zh: "校验返回内容",
+        en: "Checking the returned content"
+    }
     CustomizationNotRunning = "customization.not-running" { zh: "未能启用：{}", en: "Could not enable: {}" }
     CustomizationNotRunningDefinition = "customization.not-running.definition" {
         zh: "来源提供的定义无效",

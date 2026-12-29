@@ -4,14 +4,23 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_extensions::assistant::{InstallPlan, Reaches, search};
+use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, ProjectId};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_extensions::admission::LedgerEntryKind;
+use codepuppy_extensions::assistant::{Author, InstallPlan, Reaches, search};
 use codepuppy_extensions::catalog::{CatalogPackage, PluginCatalog};
 use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, Goes, InstallFailure, InstallFault};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
+use codepuppy_extensions::container::DockerState;
+use codepuppy_extensions::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds};
 use codepuppy_extensions::governance::InstallSubject;
 use codepuppy_extensions::install_desk::InstallAnswer;
+use codepuppy_extensions::key::PackageKey;
+use codepuppy_extensions::provenance::SourceKind;
 use codepuppy_extensions::settings::SettingKind;
+use codepuppy_extensions::sources::search::{Failed, Outside, Told};
+use codepuppy_extensions::sources::searched::Candidate;
+use codepuppy_extensions::sources::{FetchFault, SourceRefusal};
 use codepuppy_extensions::standing::{ConnectorWait, Held, Standing, Unagreed, Works};
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_extensions::wants::{Want, Wanted};
@@ -81,28 +90,63 @@ fn a_search_is_answered_with_what_was_found_and_with_every_place_that_said_nothi
     let packages = published();
     let found = search(&packages, "git", "zh");
     let matched = found.len();
-    let result = SearchResult {
-        search_id: String::from("search-1"),
-        query: request.query,
-        sources: vec![
-            PlaceAsked::Ok { source: PackagePlace::Catalog, matched, skipped: 0 },
-            PlaceAsked::Failed {
-                source: PackagePlace::McpRegistry,
-                reason: PlaceFault::Network,
-                detail: String::from("not asked"),
-            },
-        ],
-        candidates: found
-            .into_iter()
-            .map(|found| {
-                let installed = (found.id.as_str() == "mcp:git").then_some(false);
-                Candidate::of(found, installed)
-            })
-            .collect(),
+    let mut candidates: Vec<_> = found
+        .into_iter()
+        .map(|found| Candidate {
+            installed: (found.id == "mcp:git").then(|| (found.package.clone(), false)),
+            found,
+            same_as: None,
+        })
+        .collect();
+    // One of each other place, as `sources::search` finds them.
+    let mut elsewhere = |from, id: &str, publisher, source: Value| {
+        let mut found = candidates[0].found.clone();
+        (found.id, found.from, found.publisher, found.source) = (id.to_owned(), from, publisher, Some(source));
+        found.package = PackageId::new("registry:git-1").unwrap();
+        candidates.push(Candidate { found, installed: None, same_as: None });
+        candidates.len() - 1
     };
-    let sent = [SourcesSearchReply::Found { result }, SourcesSearchReply::Failed { error: String::from("gone") }]
-        .map(|reply| answered(KIND, message.clone(), &HostReply::SourcesSearch(reply)));
-    assert_eq!(parsed_by(&sent.clone().map(|sent| ("parseSourcesSearchReply", sent))), sent);
+    let github = |name: &str| Some(Author::GitHub(name.to_owned()));
+    let repository = json!({ "kind": "marketplace", "repository": "https://github.com/a/b", "pluginPath": "plugins/git",
+        "locator": "https://github.com/a/b" });
+    let of_claude = elsewhere(SourceKind::ClaudeMarket, "marketplace:claude:a/b#git", github("a"), repository);
+    let named = Some(Author::Named(String::from("somebody")));
+    let npm = json!({ "kind": "npm", "locator": "git-kit", "version": "1.0.1" });
+    let of_npm = elsewhere(SourceKind::Npm, "npm:git-kit@1.0.1", named, npm);
+    let domain = Some(Author::Domain(String::from("example.com")));
+    let record =
+        json!({ "kind": "mcp-registry", "locator": "https://registry.example", "serverName": "com.example/git" });
+    let of_registry = elsewhere(SourceKind::Registry, "mcp-registry:com.example/git@1.0.1", domain, record);
+    candidates[of_registry].same_as = Some(String::from("mcp:git"));
+    candidates[of_registry].found.needs_key = true;
+    candidates[of_registry].found.image = Some(String::from("docker.io/a/b:1"));
+    candidates[of_npm].found.is_hosted = None;
+
+    let failed = |why| Failed { why, at: UtcTimestamp::from_epoch_millis(0), is_open: false, is_copied: false };
+    let failures = [
+        failed(SourceRefusal::Fetch(FetchFault::Slow)),
+        failed(SourceRefusal::Fetch(FetchFault::Http(503))),
+        failed(SourceRefusal::Unreadable),
+    ];
+    let told = |from, found, is_asking, failed| Told { from, found, skipped: 2, is_asking, failed };
+    let of = |told: [Told<'_>; 4]| {
+        SearchResult::of(String::from("search-1"), request.query.clone(), Some(matched), told, candidates.clone())
+    };
+    let result = of([
+        told(Outside::Claude, 1, false, None),
+        told(Outside::Codex, 0, false, Some(&failures[1])),
+        told(Outside::Npm, 1, false, Some(&failures[2])),
+        told(Outside::Registry, 1, true, None),
+    ]);
+    let found = HostReply::SourcesSearch(SourcesSearchReply::Found { result: result.clone() });
+    let states = [DockerState::Answers, DockerState::Stopped, DockerState::Unclear, DockerState::Missing];
+    let known = [None].into_iter().chain(states.map(Some)).map(|state| found.clone().with_docker(|| state));
+    let gone = HostReply::SourcesSearch(SourcesSearchReply::Failed { error: String::from("gone") });
+    let sent: Vec<_> = known.chain([gone]).map(|reply| answered(KIND, message.clone(), &reply)).collect();
+    let parsed: Vec<_> = sent.iter().map(|sent| ("parseSourcesSearchReply", sent.clone())).collect();
+    assert_eq!(parsed_by(&parsed), sent, "the engine reads every one of them");
+    let docker: Vec<_> = sent.iter().map(|sent| sent["result"]["docker"].as_str()).collect();
+    assert_eq!(docker, [None, Some("ready"), Some("not-running"), Some("not-running"), Some("not-installed"), None]);
     assert!(matched > 1, "{matched}");
     assert_eq!(
         sent[0]["result"]["candidates"][0],
@@ -113,41 +157,60 @@ fn a_search_is_answered_with_what_was_found_and_with_every_place_that_said_nothi
             "upstream": { "version": "1.0.1" },
         })
     );
-    assert_eq!(sent[0]["result"]["sources"][1]["source"], "mcp-registry");
+    // What was found counts for nothing where the place did not say all it has: that is not known to be nothing.
+    assert_eq!(
+        sent[0]["result"]["sources"],
+        json!([
+            { "source": "catalog", "status": "ok", "matched": matched, "skipped": 0 },
+            { "source": "claude-marketplace", "status": "ok", "matched": 1, "skipped": 2 },
+            { "source": "codex-marketplace", "status": "failed", "reason": "http", "detail": "HTTP 503" },
+            { "source": "opencode-npm", "status": "failed", "reason": "format",
+              "detail": SourceRefusal::Unreadable.to_string() },
+            { "source": "mcp-registry", "status": "failed", "reason": "network",
+              "detail": "the source did not finish in time" },
+        ])
+    );
+    let mut nothing_there = result.clone();
+    nothing_there.candidates.clear();
+    for other in [
+        HostReply::SourcesSearch(SourcesSearchReply::Found { result: nothing_there }),
+        HostReply::HubView(HubViewReply::Failed { error: String::from("gone") }),
+    ] {
+        assert_eq!(other.clone().with_docker(|| panic!("nothing of it runs in Docker")), other);
+    }
+    let late = of(Outside::ALL.map(|from| told(from, 0, false, Some(&failures[0]))));
+    let late = serde_json::to_value(late.sources).unwrap();
+    let late: Vec<_> = late.as_array().unwrap()[1..].iter().map(|said| said["reason"].clone()).collect();
+    assert_eq!(late, ["network"; 4]);
+    let candidates = &sent[0]["result"]["candidates"];
+    let said = |at: usize| {
+        let of = |field: &str| candidates[at][field].clone();
+        [of("source"), of("publisher"), of("upstream"), of("sameAs"), of("runs"), of("needsLogin"), of("container")]
+    };
+    let version = "1.0.1";
+    assert_eq!(
+        json!([said(of_claude), said(of_npm), said(of_registry)]),
+        json!([
+            ["claude-marketplace", { "kind": "github", "account": "a" },
+             { "repository": "https://github.com/a/b", "path": "plugins/git", "version": version }, null, "local", false,
+             null],
+            // Anybody may call themselves something there.
+            ["opencode-npm", null, { "npm": "git-kit", "version": version }, null, null, null, null],
+            ["mcp-registry", { "kind": "domain", "domain": "example.com" },
+             { "serverName": "com.example/git", "version": version }, "mcp:git", "local", true,
+             { "image": "docker.io/a/b:1" }],
+        ])
+    );
 }
 
 #[test]
-fn a_search_says_where_nobody_looked_and_that_there_is_no_catalog_is_not_that_nothing_fits() {
-    let packages = published();
-    let is_on = |id: &PackageId| (id.as_str() == "mcp:git").then_some(false);
-    let of = |found| SearchResult::of_catalog(String::from("search-1"), String::from("git"), found, is_on);
-    let elsewhere = [
-        PackagePlace::ClaudeMarketplace,
-        PackagePlace::CodexMarketplace,
-        PackagePlace::OpencodeNpm,
-        PackagePlace::McpRegistry,
-    ];
-    let silent = |source, reason, detail: &str| PlaceAsked::Failed { source, reason, detail: detail.to_owned() };
-    let asked = |catalog| {
-        let nobody = |place| silent(place, PlaceFault::Network, "This app does not search there");
-        [catalog].into_iter().chain(elsewhere.map(nobody)).collect::<Vec<_>>()
-    };
-
-    let found = search(&packages, "git", "zh");
-    let result = of(Some(found.clone()));
-    assert_eq!((result.search_id.as_str(), result.query.as_str()), ("search-1", "git"));
-    let matched = found.len();
-    assert_eq!(result.sources, asked(PlaceAsked::Ok { source: PackagePlace::Catalog, matched, skipped: 0 }));
-    let candidates = found.into_iter().map(|found| {
-        let installed = is_on(&found.id);
-        Candidate::of(found, installed)
-    });
-    assert_eq!(result.candidates, candidates.collect::<Vec<_>>());
-    let none = of(Some(Vec::new()));
-    assert_eq!(none.sources[0], PlaceAsked::Ok { source: PackagePlace::Catalog, matched: 0, skipped: 0 });
-    let gone = of(None);
-    let catalog = silent(PackagePlace::Catalog, PlaceFault::Format, "Customization catalog is unavailable");
-    assert_eq!((gone.sources, gone.candidates), (asked(catalog), Vec::new()));
+fn that_there_is_no_catalog_is_not_that_nothing_fits() {
+    let of =
+        |in_catalog| SearchResult::of(String::from("one"), String::from("git"), in_catalog, [], Vec::new()).sources;
+    let source = PackagePlace::Catalog;
+    assert_eq!(of(Some(0)), [PlaceAsked::Ok { source, matched: 0, skipped: 0 }]);
+    let detail = String::from("Customization catalog is unavailable");
+    assert_eq!(of(None), [PlaceAsked::Failed { source, reason: PlaceFault::Format, detail }]);
 }
 
 #[test]
@@ -446,6 +509,140 @@ fn standing(change: impl FnOnce(&mut Standing)) -> Standing {
         Standing { is_on: true, allowed: Ok(()), waits: None, is_signed_in: false, works: Works::Unseen };
     change(&mut standing);
     standing
+}
+
+/// The words are those of `HubStateWord` and `HubReasonCode` of `packages/ext/host/main/codepuppy-sidecar-messages.ts` and
+/// of `extension-status-projection.ts` of the released client.
+#[test]
+fn a_package_is_listed_with_how_it_is_and_with_what_the_user_can_do_about_it() {
+    let failed = Works::Failed(None);
+    let ways = [
+        (standing(|is| is.is_on = false), "installed disabled", "disabled details"),
+        (standing(|is| is.works = Works::Yes), "available", "enabled reconnect details"),
+        (
+            standing(|is| (is.works, is.is_signed_in) = (Works::Yes, true)),
+            "available",
+            "enabled reconnect reauthorize details",
+        ),
+        (standing(|_| {}), "installed not-loaded", "unknown details"),
+        (standing(|is| is.works = Works::Loading), "reload-pending reload-waiting", "unknown details"),
+        (standing(|is| is.works = Works::NotLoaded), "reload-pending reload-failed", "error details retry"),
+        (standing(|is| is.works = failed), "installed not-loaded", "error reconnect details"),
+        (
+            standing(|is| (is.works, is.is_signed_in) = (failed, true)),
+            "installed not-loaded",
+            "authorized_disconnected reconnect reauthorize",
+        ),
+        (
+            standing(|is| is.waits = Some(ConnectorWait::Key)),
+            "installed not-loaded",
+            "needs_config configure get_api_key",
+        ),
+        (standing(|is| is.waits = Some(ConnectorWait::SignIn)), "installed not-loaded", "needs_auth authorize"),
+        (
+            standing(|is| is.allowed = Err(Held::Unagreed(Unagreed::Code))),
+            "installed not-loaded",
+            "error details retry",
+        ),
+        (
+            standing(|is| is.allowed = Err(Held::Broken(TripReason::ImportCrash))),
+            "installed not-loaded",
+            "startup_isolated details retry",
+        ),
+    ];
+    let id = PackageId::new("package:github").unwrap();
+    let project = InstallScope::Project { project_id: ProjectId::new("project-1").unwrap() };
+    let row = |keys: &[&str]| {
+        let needs = ConnectorNeeds { secrets: keys.iter().map(|key| (*key).to_owned()).collect(), login: None };
+        let connectors = ["b", "a"].map(|name| ConnectorDefinition {
+            entry_id: format!("mcp:{name}"),
+            name: name.to_owned(),
+            endpoint: ConnectorEndpoint::Http { url: None, event_stream: false },
+            needs: needs.clone(),
+        });
+        HubViewRow::of(&id, (String::from("GitHub"), String::from("Issues")), &connectors)
+    };
+    let mut rows = vec![row(&["TOKEN", "KEY"])];
+    rows.extend(ways.iter().map(|(standing, ..)| row(&[]).installed(&InstallScope::Global, standing, true)));
+    rows.push(row(&[]).installed(&project, &ways[1].0, false));
+    let request = HubViewRequest { directory: String::from("/w"), session_id: None, agent: None, query: None };
+    let view = HubView::of(&request, rows, vec![String::from("catalog unavailable")]);
+    let items = ways.iter().enumerate().map(|(number, (standing, ..))| {
+        let scope = if number == 0 { project.clone() } else { InstallScope::Global };
+        HubStatusItem::of(&PackageKey { id: id.clone(), scope }, String::from("GitHub"), standing, true)
+    });
+    let skills_alone = HubStatusItem::of(
+        &PackageKey { id: id.clone(), scope: InstallScope::Global },
+        String::from("GitHub"),
+        &ways[1].0,
+        false,
+    );
+    let items = items.chain([skills_alone]).collect();
+
+    let message = json!({ "id": 7, "directory": "/w" });
+    let sent = [
+        answered("codepuppy.hub.view.request", message.clone(), &HostReply::HubView(HubViewReply::View { view })),
+        answered("codepuppy.hub.status.request", message, &HostReply::HubStatus(HubStatusReply::Items { items })),
+    ];
+    let read = [("parseHubViewReply", sent[0].clone()), ("parseHubStatusReply", sent[1].clone())];
+    assert_eq!(parsed_by(&read), sent);
+
+    let listed = sent[0]["view"]["rows"].as_array().unwrap();
+    let words = |row: &Value| {
+        let words = [&row["state"], &row["stateReason"]["code"]].map(|word| word.as_str().map(str::to_owned));
+        words.into_iter().flatten().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!((words(&listed[0]).as_str(), &listed[0]["scope"]), ("not-installed", &Value::Null));
+    assert_eq!((&listed[0]["installed"], &listed[0]["authorization"]), (&json!(false), &json!("secret:KEY,TOKEN")));
+    let stated = sent[1]["items"].as_array().unwrap();
+    let whole = |item: &Value| {
+        let actions = item["actions"].as_array().unwrap().iter();
+        [&item["state"]].into_iter().chain(actions).map(|word| word.as_str().unwrap()).collect::<Vec<_>>().join(" ")
+    };
+    for ((standing, state, status), (row, item)) in ways.iter().zip(listed[1..].iter().zip(stated)) {
+        assert_eq!((words(row).as_str(), whole(item).as_str()), (*state, *status), "{standing:?}");
+        assert_eq!((&row["enabled"], &row["scope"]), (&json!(standing.is_on), &json!("global")), "{standing:?}");
+    }
+    assert_eq!([&stated[0]["scopeKey"], &stated[1]["scopeKey"]], ["project-1", ""]);
+    assert_eq!(whole(stated.last().unwrap()), "enabled details", "there is nothing to connect again");
+    let elsewhere = listed.last().unwrap();
+    assert_eq!((words(elsewhere).as_str(), &elsewhere["scope"]), ("installed not-loaded", &json!("project")));
+    assert_eq!(elsewhere["stateReason"]["detail"], "This package applies to another project");
+}
+
+#[test]
+fn a_question_names_packages_by_their_words_and_by_what_is_in_them() {
+    let id = |id: &str| PackageId::new(id).unwrap();
+    let row = |of: &str, name: &str, about: &str| HubViewRow::of(&id(of), (name.to_owned(), about.to_owned()), &[]);
+    for (query, wanted) in [
+        (None, vec!["package:github", "package:time"]),
+        (Some(" GitHub "), vec!["package:github"]),
+        (Some("时钟"), vec!["package:time"]),
+        (Some("issues"), vec!["package:github"]),
+        (Some("package:"), vec!["package:github", "package:time"]),
+        (Some("nothing of it"), vec![]),
+    ] {
+        let query = query.map(str::to_owned);
+        let request = HubViewRequest { directory: String::from("/w"), session_id: None, agent: None, query };
+        let rows = [row("package:github", "GitHub", "Issues and pull requests"), row("package:time", "时钟", "")];
+        let found = HubView::of(&request, rows, Vec::new()).rows;
+        assert_eq!(found.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), wanted, "{:?}", request.query);
+    }
+
+    let parts = [(LedgerEntryKind::Mcp, "mcp:github"), (LedgerEntryKind::Skill, "skill:review")];
+    for (package_id, kind, wanted) in [
+        (None, None, true),
+        (Some("package:github"), None, true),
+        (Some("skill:review"), None, true),
+        (Some("package:time"), None, false),
+        (None, Some("skill"), true),
+        (None, Some("agent"), false),
+        (Some("mcp:github"), Some("agent"), false),
+    ] {
+        let (package_id, kind) = (package_id.map(str::to_owned), kind.map(str::to_owned));
+        let request = HubStatusRequest { directory: String::from("/w"), package_id, kind };
+        assert_eq!(request.is_about(&id("package:github"), &parts), wanted, "{request:?}");
+    }
 }
 
 #[test]

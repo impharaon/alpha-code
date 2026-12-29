@@ -84,26 +84,35 @@ pub(crate) fn menu(channel: CustomizationChannel) -> Vec<MenuItem> {
     folder.into_iter().chain([MenuItem::new(Message::CustomizationAddGit).press(ADDRESS)]).collect()
 }
 
-/// The row of the plugin at `at`, or that it is installed, which its page tells more of.
-fn row(props: &ViewProps, at: usize, offer: &SourceOffer) -> Node {
-    let say = props.catalog_of();
-    let key = source_offer_key(at);
-    let is_it = |package: &InstalledPackage| !package.is_of_project() && package.item.id.as_str() == offer.package;
-    let installed = props.installed.iter().position(is_it);
+/// The row `key` of what a source has: what it is, where it is from and why nothing came of it.
+fn told_of(key: &str, offer: &SourceOffer) -> DirectoryRow {
     let told = offer.refused.as_ref().unwrap_or(&offer.description);
-    let row = DirectoryRow::new(key.clone(), offer.name.clone()).description(card::described(&told.clone().into()));
-    let row = row.lead(nodes![card::logo(&key, "", &offer.name, LogoSize::Medium)]);
+    let row = DirectoryRow::new(key.to_owned(), offer.name.clone()).description(card::described(&told.clone().into()));
     let mut badges = vec![card::source(format!("{key}:from"), offer.from)];
     if offer.refused.is_some() {
         badges.push(StatusMark::new(format!("{key}:refused"), Status::Error).label(Message::InstallCardUnread).into());
     }
-    let row = row.badge(badges);
-    if let Some(installed) = installed.filter(|_| !offer.is_busy) {
-        let mark = StatusMark::new(format!("{key}:installed"), Status::Success).label(Message::CustomizationInstalled);
-        return row.meta(nodes![mark]).open((INSTALLED_OPEN, installed)).into();
-    }
+    row.lead(nodes![card::logo(key, "", &offer.name, LogoSize::Medium)]).badge(badges)
+}
+
+/// The same with the button that `adds` it.
+pub(crate) fn offered(say: I18nCatalog, key: &str, offer: &SourceOffer, adds: UiIntent) -> DirectoryRow {
     let add = say.filled(Message::CustomizationInstallNamed, &offer.name);
-    row.actions(vec![card::add(format!("{key}:add"), add, offer.is_busy, (TAKE, at).into())]).into()
+    told_of(key, offer).actions(vec![card::add(format!("{key}:add"), add, offer.is_busy, adds)])
+}
+
+/// The row of the plugin at `at`, or that it is installed, which its page tells more of.
+fn row(props: &ViewProps, at: usize, offer: &SourceOffer) -> Node {
+    let key = source_offer_key(at);
+    let is_it = |package: &InstalledPackage| !package.is_of_project() && package.item.id.as_str() == offer.package;
+    match props.installed.iter().position(is_it).filter(|_| !offer.is_busy) {
+        Some(installed) => {
+            let mark = StatusMark::new(format!("{key}:installed"), Status::Success);
+            let mark = mark.label(Message::CustomizationInstalled);
+            told_of(&key, offer).meta(nodes![mark]).open((INSTALLED_OPEN, installed)).into()
+        }
+        None => offered(props.catalog_of(), &key, offer, (TAKE, at).into()).into(),
+    }
 }
 
 pub(crate) fn dialog(props: &ViewProps) -> Option<Node> {

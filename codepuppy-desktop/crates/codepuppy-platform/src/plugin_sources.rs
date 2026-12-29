@@ -5,13 +5,17 @@ use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use codepuppy_account::GITHUB_RELAY_HOST;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_extensions::conversion::plugin::{Node, Tree};
-use codepuppy_extensions::sources::{FetchFault, LARGEST_DOWNLOAD, LARGEST_FOLDER, SourcePorts};
+use codepuppy_extensions::sources::search::{Lists, Search, TIME};
+use codepuppy_extensions::sources::{
+    Answer, FetchFault, LARGEST_DOWNLOAD, LARGEST_FOLDER, Question, SourcePorts, Waiter,
+};
 use serde_json::Value;
 
 use crate::clock::SystemClock;
@@ -23,6 +27,7 @@ use crate::hardening::restrict_directory_to_owner;
 use crate::network::{HttpExchangePort, HttpRequest, HttpUrl, HttpVerb, TransportFailure, user_proxy};
 use crate::process::ProcessSpec;
 use crate::programs::locate_program;
+use crate::proxy::{EgressDialer, NarrowProxy, UserProxyDialer, parse_authority};
 use crate::pty::{PtyError, SessionTerms};
 use crate::subprocess::printed_or_complained;
 use crate::user_variable;
@@ -61,31 +66,94 @@ pub struct SystemSources {
     read_jsonc: fn(&[u8]) -> Option<Value>,
     terms: Option<Arc<OutsideTerms>>,
     clock: SystemClock,
+    lists: Lists,
+    /// Who connects to a server whose address came of a source.
+    dialer: Arc<dyn EgressDialer>,
+    /// Whether whoever asks still waits for any of it.
+    goes_on: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl SystemSources {
-    /// `terms` are for the commands of a marketplace; without them none is run.
+    /// `terms` are for the commands of a marketplace; without them none is run. `lists` are those of the official
+    /// marketplaces that were read before.
     pub fn new(
         http: Arc<dyn HttpExchangePort>,
         read_jsonc: fn(&[u8]) -> Option<Value>,
         terms: Option<Arc<OutsideTerms>>,
+        lists: Lists,
     ) -> Self {
-        Self { http, read_jsonc, terms, clock: SystemClock::new() }
+        let (clock, dialer) = (SystemClock::new(), Arc::new(UserProxyDialer::default()));
+        Self { http, read_jsonc, terms, clock, lists, dialer, goes_on: Arc::new(|| true) }
+    }
+
+    /// The same for somebody who waits only for as long as it `goes_on`.
+    #[must_use]
+    pub fn as_long_as(self, goes_on: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { goes_on: Arc::new(goes_on), ..self }
+    }
+
+    /// Looks for `words` in all of them at once, while this thread does what is to be done `beside`. Comes back when every
+    /// one has said what it has, or that it does not say it.
+    pub fn search(&self, words: &str, beside: impl FnOnce()) -> Search {
+        let (mut search, mut due) = Search::at_once(words);
+        let mut beside = Some(beside);
+        thread::scope(|scope| {
+            let (tell, told) = mpsc::channel();
+            while search.is_asking() {
+                for query in due.drain(..) {
+                    let (tells, asked) = (tell.clone(), query.clone());
+                    let ask = move || tells.send(asked.answer(self)).ok();
+                    if thread::Builder::new().spawn_scoped(scope, ask).is_err() {
+                        tell.send(query.lost()).ok();
+                    }
+                }
+                beside.take().into_iter().for_each(|beside| beside());
+                // None of them takes longer than its source may.
+                let Ok(answered) = told.recv_timeout(TIME + CLONE) else { break };
+                due = search.take_in(answered, self.clock.now_utc());
+            }
+        });
+        search
+    }
+}
+
+const fn fault(failure: TransportFailure) -> FetchFault {
+    match failure {
+        TransportFailure::ResponseTooLarge => FetchFault::TooLarge,
+        TransportFailure::Timeout => FetchFault::Slow,
+        _ => FetchFault::Network,
     }
 }
 
 impl SourcePorts for SystemSources {
-    fn fetch(&self, url: &str, time: Duration) -> Result<Vec<u8>, FetchFault> {
+    fn fetch(&self, url: &str, time: Duration, waiter: &Waiter) -> Result<Vec<u8>, FetchFault> {
         let url = HttpUrl::parse(url).map_err(|_| FetchFault::Network)?;
         let is_ours = url.host() == GITHUB_RELAY_HOST;
         let request = HttpRequest::new(HttpVerb::Get, url, time).keeping(LARGEST_DOWNLOAD);
         let request = if is_ours { request } else { request.to_others() };
-        match self.http.exchange(&request) {
-            Ok(answer) if (200..300).contains(&answer.status) => Ok(answer.body),
-            Ok(answer) => Err(FetchFault::Http(answer.status)),
-            Err(TransportFailure::ResponseTooLarge) => Err(FetchFault::TooLarge),
-            Err(_) => Err(FetchFault::Network),
-        }
+        let (waiter, goes_on) = (waiter.clone(), Arc::clone(&self.goes_on));
+        let request = request.while_waited_for(move || goes_on() && !waiter.is_gone());
+        let answer = self.http.exchange(&request).map_err(fault)?;
+        if (200..300).contains(&answer.status) { Ok(answer.body) } else { Err(FetchFault::Http(answer.status)) }
+    }
+
+    fn ask(&self, question: &Question<'_>) -> Result<Answer, FetchFault> {
+        let url = HttpUrl::parse(question.url).ok().filter(HttpUrl::is_https).ok_or(FetchFault::Network)?;
+        let server = parse_authority(&url.authority()).map_err(|_| FetchFault::Network)?;
+        // Whoever wrote the address may have meant something in the network of this computer: the proxy tells.
+        let proxy = NarrowProxy::to(vec![server], Arc::clone(&self.dialer)).map_err(|_| FetchFault::Network)?;
+        let request = HttpRequest::new(HttpVerb::Get, url, question.time).through(proxy.address());
+        let request = request.header("Accept", question.accepts).map_err(|_| FetchFault::Network)?;
+        let request = match question.pass {
+            Some(pass) => request.bearer(pass.clone()).map_err(|_| FetchFault::Network)?,
+            None => request,
+        };
+        let answer = self.http.exchange(&request).map_err(fault)?;
+        Ok(Answer { status: answer.status, headers: answer.headers, body: answer.body })
+    }
+
+    fn pause(&self, time: Duration) {
+        thread::sleep(time);
     }
 
     fn relay(&self) -> &str {
@@ -94,6 +162,10 @@ impl SourcePorts for SystemSources {
 
     fn now(&self) -> MonotonicInstant {
         self.clock.monotonic()
+    }
+
+    fn lists(&self) -> &Lists {
+        &self.lists
     }
 
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String> {
@@ -269,13 +341,21 @@ fn mode_of(found: &Metadata) -> u32 {
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::cell::Cell;
+    use std::net::TcpStream;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
 
+    use codepuppy_contracts::primitives::Redacted;
+    use codepuppy_extensions::sources::search::Outside;
     use codepuppy_extensions::sources::{Found, SourceRefusal};
 
     use super::*;
-    use crate::network::HttpResponse;
+    use crate::network::test_server::{Reply, TestServer};
+    use crate::network::{HttpResponse, SystemHttpClient};
+    use crate::proxy::{DialFailure, DialScope, EgressTarget};
 
     /// A server that says `status` and writes down what it was asked.
     struct Server(Result<u16, TransportFailure>, Mutex<Vec<String>>);
@@ -291,7 +371,7 @@ mod tests {
     fn sources(answer: Result<u16, TransportFailure>) -> (SystemSources, Arc<Server>) {
         let server = Arc::new(Server(answer, Mutex::default()));
         let read = |content: &[u8]| serde_json::from_slice(content).ok();
-        (SystemSources::new(Arc::clone(&server) as Arc<dyn HttpExchangePort>, read, None), server)
+        (SystemSources::new(Arc::clone(&server) as Arc<dyn HttpExchangePort>, read, None, Lists::default()), server)
     }
 
     #[test]
@@ -303,16 +383,153 @@ mod tests {
             (Ok(302), Err(FetchFault::Http(302))),
             (Ok(404), Err(FetchFault::Http(404))),
             (Err(TransportFailure::ResponseTooLarge), Err(FetchFault::TooLarge)),
-            (Err(TransportFailure::Timeout), Err(FetchFault::Network)),
+            (Err(TransportFailure::Timeout), Err(FetchFault::Slow)),
             (Err(TransportFailure::Unreachable), Err(FetchFault::Network)),
         ] {
             let (sources, server) = sources(answer);
-            assert_eq!(sources.fetch(url, time), expected, "{answer:?}");
+            assert_eq!(sources.fetch(url, time, &Waiter::default()), expected, "{answer:?}");
             assert_eq!(*server.1.lock().unwrap(), [format!("{url} 30s")]);
         }
         let (sources, server) = sources(Ok(200));
-        assert_eq!(sources.fetch("http://example.com/a", time), Err(FetchFault::Network));
+        assert_eq!(sources.fetch("http://example.com/a", time, &Waiter::default()), Err(FetchFault::Network));
         assert!(server.1.lock().unwrap().is_empty(), "only by https");
+    }
+
+    /// One after another they would take two minutes, and nobody waits as long.
+    #[test]
+    fn all_sources_are_looked_through_beside_each_other() {
+        /// Answers once four of them are asked at the same time, and nobody who comes alone.
+        #[derive(Default)]
+        struct Four(Mutex<(usize, usize)>, Condvar);
+        impl HttpExchangePort for Four {
+            fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+                let mut asked = self.0.lock().unwrap();
+                asked.0 += 1;
+                asked.1 += 1;
+                self.1.notify_all();
+                let soon = Duration::from_secs(20);
+                let (mut asked, late) = self.1.wait_timeout_while(asked, soon, |asked| asked.1 < 4).unwrap();
+                asked.0 -= 1;
+                assert!(!late.timed_out(), "only {} of them", asked.1);
+                let url = request.url().as_str();
+                let body: &[u8] = if url.contains("/npmjs/") {
+                    br#"{"objects":[{"package":{"name":"kit","version":"1.0.0"}}],"total":1}"#
+                } else if url.contains("/mcp-registry/") {
+                    br#"{"servers":[],"metadata":{}}"#
+                } else if url.contains("/anthropics/") {
+                    br#"{"plugins":[]}"#
+                } else {
+                    b"no list"
+                };
+                Ok(HttpResponse { status: 200, headers: Vec::new(), body: body.to_vec() })
+            }
+        }
+        let four = Arc::new(Four::default());
+        let sources = SystemSources { http: four.clone(), ..sources(Ok(200)).0 };
+        let at_the_same_time = Cell::new(0);
+        let found = sources.search("kit", || {
+            let asked = four.1.wait_while(four.0.lock().unwrap(), |asked| asked.1 < 4).unwrap();
+            at_the_same_time.set(asked.1);
+        });
+        assert!(!found.is_asking() && at_the_same_time.get() >= 4, "nor does what is done beside it wait for that");
+        let told: Vec<_> = found.told().map(|told| (told.from, told.found, told.is_whole())).collect();
+        use Outside::{Claude, Codex, Npm, Registry};
+        assert_eq!(told, [(Claude, 0, true), (Codex, 0, false), (Npm, 1, true), (Registry, 0, true)]);
+        assert_eq!(
+            *four.0.lock().unwrap(),
+            (0, 5),
+            "the list that cannot be read is asked for where it is at home as well"
+        );
+    }
+
+    /// The application is about to empty its data, and waits for whoever answers an engine.
+    #[test]
+    fn no_source_is_waited_for_once_it_does_not_go_on() {
+        /// Says nothing for as long as somebody waits for it.
+        #[derive(Default)]
+        struct Silent(Mutex<usize>, Condvar);
+        impl HttpExchangePort for Silent {
+            fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+                *self.0.lock().unwrap() += 1;
+                self.1.notify_all();
+                let until = Instant::now() + Duration::from_secs(20);
+                while request.is_waited_for() {
+                    assert!(Instant::now() < until, "{} is still waited for", request.url().as_str());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(TransportFailure::ConnectionLost)
+            }
+        }
+        let (silent, goes_on) = (Arc::new(Silent::default()), Arc::new(AtomicBool::new(true)));
+        let asks = Arc::clone(&goes_on);
+        let sources = SystemSources { http: silent.clone(), ..sources(Ok(200)).0 };
+        let found = sources.as_long_as(move || asks.load(Ordering::Relaxed)).search("kit", || {
+            drop(silent.1.wait_while(silent.0.lock().unwrap(), |asked| *asked < 4).unwrap());
+            goes_on.store(false, Ordering::Relaxed);
+        });
+        assert!(!found.is_asking() && found.told().all(|told| told.failed.is_some()));
+    }
+
+    /// Reaches a server of this test in place of the one that is named, and writes down which that was.
+    struct Dialer(u16, Mutex<Vec<(String, DialScope)>>);
+
+    impl EgressDialer for Dialer {
+        fn dial(&self, target: &EgressTarget, scope: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+            self.1.lock().unwrap().push((target.authority(), scope));
+            TcpStream::connect(("127.0.0.1", self.0)).map_err(|_| DialFailure::Unreachable)
+        }
+    }
+
+    /// The address of a registry, and that of whoever gives out its passes, stand in what somebody published.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_server_a_source_names_is_reached_only_where_it_is_out_in_public() {
+        // It speaks no TLS, so what is asked of it ends there: that somebody came to it is what counts.
+        let far = TestServer::start(vec![Reply::Raw(b"not tls".to_vec())]);
+        let dialer = Arc::new(Dialer(far.port, Mutex::default()));
+        let sources =
+            SystemSources { http: Arc::new(SystemHttpClient::default()), dialer: dialer.clone(), ..sources(Ok(200)).0 };
+        let pass = Redacted::new(String::from("one"));
+        let ask = |url: &str| {
+            let question =
+                Question { url, accepts: "application/json", pass: Some(&pass), time: Duration::from_secs(20) };
+            sources.ask(&question).unwrap_err()
+        };
+        for inside in [
+            "https://127.0.0.1/v2/",
+            "https://10.0.0.7/token",
+            "https://169.254.169.254/latest",
+            "https://[::1]:5000/v2/",
+            "https://localhost:5000/v2/",
+            "http://registry.example.com/v2/",
+        ] {
+            assert_eq!(ask(inside), FetchFault::Network, "{inside}");
+        }
+        assert!(dialer.1.lock().unwrap().is_empty());
+        assert_eq!(ask("https://registry.example.com/v2/"), FetchFault::Network);
+        assert_eq!(*dialer.1.lock().unwrap(), [(String::from("registry.example.com:443"), DialScope::PublicOnly)]);
+    }
+
+    /// What it answers comes as it is: a registry says in its refusal where a pass is had.
+    #[test]
+    fn a_server_a_source_names_is_told_what_is_wanted_and_shown_the_pass_it_gave() {
+        struct Registry;
+        impl HttpExchangePort for Registry {
+            fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+                assert_eq!(request.headers(), [(String::from("Accept"), String::from("application/json"))]);
+                let status = if request.has_bearer() { 200 } else { 401 };
+                let headers = vec![(String::from("www-authenticate"), String::from("Bearer"))];
+                Ok(HttpResponse { status, headers, body: b"content".to_vec() })
+            }
+        }
+        let sources = SystemSources { http: Arc::new(Registry), ..sources(Ok(200)).0 };
+        let pass = Redacted::new(String::from("one"));
+        for (pass, status) in [(None, 401), (Some(&pass), 200)] {
+            let (url, time) = ("https://registry.example.com/v2/", Duration::from_secs(30));
+            let answer = sources.ask(&Question { url, accepts: "application/json", pass, time }).unwrap();
+            let headers = vec![(String::from("www-authenticate"), String::from("Bearer"))];
+            assert_eq!(answer, Answer { status, headers, body: b"content".to_vec() });
+        }
     }
 
     /// FIPS 180-4, the digest of `abc`.

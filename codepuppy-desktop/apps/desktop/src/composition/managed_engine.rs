@@ -912,7 +912,8 @@ impl Question {
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
             (asked, Some((answers, admitted)), Some(engine)) => {
-                answers.answer_admitted(admitted, &engine.asking(), asked)
+                let docker = || engine.launches.docker_state(&|place| engine.reaches(place));
+                answers.answer_admitted(admitted, &engine.asking(), asked).map(|answer| answer.with_docker(docker))
             }
             _ => None,
         };

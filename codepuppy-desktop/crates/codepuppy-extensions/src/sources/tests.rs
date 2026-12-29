@@ -9,18 +9,24 @@ use super::market::Place;
 use super::*;
 use crate::encoding::encode_base64;
 
-const CLAUDE: &[u8] = include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/claude-selection.tar.gz");
-const CODEX: &[u8] = include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/codex/selection.tar.gz");
-const HUB: &[u8] = include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/package.tgz");
-const HUB_SAYS: &[u8] =
+pub(super) const CLAUDE: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/claude-selection.tar.gz");
+pub(super) const CODEX: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/codex/selection.tar.gz");
+pub(super) const HUB: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/package.tgz");
+pub(super) const HUB_SAYS: &[u8] =
     include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/metadata.json");
 const CLAUDE_COMMIT: &str = "b5b01ac4f889fec0c4c6bb89f27ca7c8574473f6";
 const CLAUDE_PAGE: &str = "https://github.com/anthropics/claude-plugins-official";
-const RELAY: &str = "https://relay.example.com";
+pub(super) const RELAY: &str = "https://relay.example.com";
 
 /// The network and the disk as a test wants them. What nobody put there is not there.
 pub(super) struct Web {
+    pub lists: Lists,
     answers: RefCell<BTreeMap<String, Result<Vec<u8>, FetchFault>>>,
+    /// What a server says to whoever shows this pass.
+    servers: RefCell<BTreeMap<(String, Option<String>), Answer>>,
     folders: RefCell<BTreeMap<String, Tree>>,
     /// What was asked, in its order, with the seconds that were given for it.
     pub asked: RefCell<Vec<(String, u64)>>,
@@ -32,7 +38,9 @@ pub(super) struct Web {
 impl Default for Web {
     fn default() -> Self {
         Self {
+            lists: Lists::default(),
             answers: RefCell::default(),
+            servers: RefCell::default(),
             folders: RefCell::default(),
             asked: RefCell::default(),
             now: Cell::default(),
@@ -50,6 +58,12 @@ impl Web {
         self.answers.borrow_mut().insert(url.to_owned(), Err(fault));
     }
 
+    pub fn answers(&self, url: &str, pass: Option<&str>, status: u16, headers: &[(&str, &str)], body: &[u8]) {
+        let headers = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+        let answer = Answer { status, headers, body: body.to_vec() };
+        self.servers.borrow_mut().insert((url.to_owned(), pass.map(str::to_owned)), answer);
+    }
+
     pub fn folder(&self, path: &str, files: &[(&str, &str)]) {
         let file = |content: &str| Node::File { mode: 0o644, content: content.as_bytes().to_vec() };
         let tree = files.iter().map(|(path, content)| ((*path).to_owned(), file(content))).collect();
@@ -58,6 +72,11 @@ impl Web {
 
     pub fn urls(&self) -> Vec<String> {
         self.asked.borrow_mut().drain(..).map(|(url, _)| url).collect()
+    }
+
+    /// How much time went by.
+    pub fn went_by(&self) -> Duration {
+        self.now.get()
     }
 }
 
@@ -70,7 +89,8 @@ fn digest(content: &[u8]) -> Vec<u8> {
 }
 
 impl SourcePorts for Web {
-    fn fetch(&self, url: &str, time: Duration) -> Result<Vec<u8>, FetchFault> {
+    fn fetch(&self, url: &str, time: Duration, waiter: &Waiter) -> Result<Vec<u8>, FetchFault> {
+        assert!(!waiter.is_gone(), "nobody waits for {url}");
         self.asked.borrow_mut().push((url.to_owned(), time.as_secs()));
         let answer = self.answers.borrow().get(url).cloned().unwrap_or(Err(FetchFault::Network));
         if answer.is_err() {
@@ -79,12 +99,26 @@ impl SourcePorts for Web {
         answer
     }
 
+    fn ask(&self, question: &Question<'_>) -> Result<Answer, FetchFault> {
+        self.asked.borrow_mut().push((question.url.to_owned(), question.time.as_secs()));
+        let pass = question.pass.map(|pass| pass.expose_secret().clone());
+        self.servers.borrow().get(&(question.url.to_owned(), pass)).cloned().ok_or(FetchFault::Network)
+    }
+
+    fn pause(&self, time: Duration) {
+        self.now.set(self.now.get() + time);
+    }
+
     fn relay(&self) -> &str {
         RELAY.trim_start_matches("https://")
     }
 
     fn now(&self) -> MonotonicInstant {
         MonotonicInstant::from_nanos(u64::try_from(self.now.get().as_nanos()).unwrap())
+    }
+
+    fn lists(&self) -> &Lists {
+        &self.lists
     }
 
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String> {

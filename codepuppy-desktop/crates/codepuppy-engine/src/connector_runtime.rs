@@ -402,9 +402,9 @@ impl TaskBook {
         true
     }
 
-    /// Whether the engine of `generation` told of the task `id`.
+    /// Whether the engine of `generation` told of the task `id`, or one that came after it.
     pub fn is_of(&self, id: &str, generation: EngineGeneration) -> bool {
-        self.tasks.get(id).is_some_and(|known| known.generation == generation)
+        self.tasks.get(id).is_some_and(|known| known.generation >= generation)
     }
 
     /// The engine to ask for the tasks of the chat `session`: the one that `runs`, once.
@@ -474,16 +474,17 @@ impl TaskBook {
         }
     }
 
-    /// Whoever was to take up the task `id` is done: whether an engine has it now.
-    pub fn is_taken_up(&mut self, id: &str, has_it: bool) {
+    /// Whoever was to take up the task `id` is done. `answered` is the engine that said which tasks it has: where this one
+    /// is none of them nobody can end it any more. `None` where the engine was lost before it said so, or none could be
+    /// asked: that says nothing of the task, and the wish stands for the next one.
+    pub fn is_taken_up(&mut self, id: &str, answered: Option<EngineGeneration>) {
+        if answered.is_some_and(|engine| !self.is_of(id, engine)) {
+            return self.end_failed(id);
+        }
         let Some(known) = self.tasks.get_mut(id) else { return };
         known.is_awaited = false;
-        if has_it {
-            // An engine that is lost each time is not started for it forever.
-            known.is_tried();
-        } else {
-            self.end_failed(id);
-        }
+        // An engine that is lost each time is not started for it forever.
+        known.is_tried();
     }
 
     /// Nobody can tell the connector that the task `id` is to end.
@@ -678,11 +679,38 @@ mod tests {
             book.put(next, seen(0, "connected"));
             assert!(book.is_of("k/t1", next) && book.left_behind(Some(next)).is_empty(), "{lost}");
             assert_eq!([(); 2].map(|()| step(&mut book, Some(next))), [Some(Some(next)), None], "{lost}");
-            book.is_taken_up("k/t1", true);
+            book.is_taken_up("k/t1", Some(next));
             book.end_answered("k/t1", true);
             let task = &book.of("ses_1")[0];
             assert_eq!((task.cancel_requested, task.end), (true, TaskEnd::Settled), "{lost}");
             assert_eq!(step(&mut book, None), None, "{lost}");
+        }
+    }
+
+    /// The engine that takes a task up is lost before it says whether it has it. That is no answer: the next one ends it,
+    /// whether that tells of the task before anybody noticed the loss or after. An engine that says it has no such task is
+    /// one, unless a later one has it by then.
+    #[test]
+    fn the_wish_outlives_an_engine_that_is_lost_before_it_says_whether_it_has_the_task() {
+        let [first, second, third] = [1, 2, 3].map(EngineGeneration::new);
+        for (is_told_first, answered) in [(false, None), (true, None), (true, Some(second))] {
+            let mut book = TaskBook::default();
+            book.put(first, seen(7, "connected"));
+            assert!(book.end("k/t1"));
+            assert_eq!(step(&mut book, None), Some(None));
+            if is_told_first {
+                book.put(third, seen(0, "connected"));
+            }
+            book.is_taken_up("k/t1", answered);
+            assert_eq!(book.of("ses_1")[0].end, TaskEnd::Wanted, "{is_told_first} {answered:?}");
+            if !is_told_first {
+                assert_eq!(step(&mut book, Some(third)), Some(None), "it is asked for the task as well");
+                book.put(third, seen(0, "connected"));
+                book.is_taken_up("k/t1", Some(third));
+            }
+            assert_eq!([(); 2].map(|()| step(&mut book, Some(third))), [Some(Some(third)), None], "{is_told_first}");
+            book.end_answered("k/t1", true);
+            assert_eq!(book.of("ses_1")[0].end, TaskEnd::Settled);
         }
     }
 
@@ -727,14 +755,14 @@ mod tests {
         assert_eq!((end(&book), step(&mut book, Some(engine))), (TaskEnd::Failed, None), "it does not take it");
         assert!(book.end("k/t1") && end(&book) == TaskEnd::Wanted);
         assert_eq!(step(&mut book, None), Some(None));
-        book.is_taken_up("k/t1", false);
+        book.is_taken_up("k/t1", Some(engine.next()));
         assert_eq!((end(&book), step(&mut book, None)), (TaskEnd::Failed, None), "no engine has it");
 
         // Each engine that takes it up is lost before its connector is there.
         book.end("k/t1");
         for turn in 0..MOST_TRIES {
             assert_eq!((end(&book), step(&mut book, None)), (TaskEnd::Wanted, Some(None)), "{turn}");
-            book.is_taken_up("k/t1", true);
+            book.is_taken_up("k/t1", None);
         }
         assert_eq!(end(&book), TaskEnd::Failed);
 

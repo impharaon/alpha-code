@@ -1329,7 +1329,7 @@ fn read_at_most(mut pipe: impl Read, cap: usize) -> (Vec<u8>, bool) {
 
 /// The git the user installed. On macOS `/usr/bin/git` only offers to install the developer tools
 /// when there are none, so the tools themselves are looked for.
-fn installed_git() -> Option<PathBuf> {
+pub(crate) fn installed_git() -> Option<PathBuf> {
     let name = if host_target() == HostTarget::Windows { "git.exe" } else { "git" };
     let known: &[&str] = match host_target() {
         HostTarget::MacOs => &[

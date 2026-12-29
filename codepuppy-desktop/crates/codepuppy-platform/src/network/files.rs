@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::http::{HttpUrl, config_value, system_curl};
+use super::http::{HttpUrl, config_value, proxy_config, system_curl};
 use super::user_proxy;
 use crate::subprocess::{RunError, ToolRun, run_while};
 
@@ -103,9 +103,9 @@ impl CurlFileFetcher {
         config.push_str(&format!("max-filesize = {}\nwrite-out = \"%{{http_code}} %{{url_effective}}\"\n", file.bytes));
         if file.url.is_loopback() {
             config.push_str("noproxy = \"*\"\n");
-        } else if let Some(proxy) = user_proxy().map_err(|_| FileFetchFailure::Unreachable)? {
-            config.push_str(&format!("proxy = {}\n", value(proxy.url.expose_secret())?));
-            config.push_str(&format!("noproxy = {}\n", value(&proxy.bypass.join(","))?));
+        } else {
+            let proxy = user_proxy().map_err(|_| FileFetchFailure::Unreachable)?;
+            config.push_str(&proxy_config(proxy.as_ref()).map_err(|_| FileFetchFailure::Disk)?);
         }
         if from > 0 {
             config.push_str(&format!("continue-at = {from}\n"));

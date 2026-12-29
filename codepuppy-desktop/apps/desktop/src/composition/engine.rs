@@ -2765,6 +2765,8 @@ pub(crate) mod tests {
     use codepuppy_permissions::partitions::account_partition;
 
     use super::*;
+    use crate::runtime::TaskSubmitError;
+    use crate::runtime::resource_registry::RuntimeWork;
 
     struct StandInPorts(EngineGeneration);
 
@@ -2956,6 +2958,20 @@ pub(crate) mod tests {
         (comes_up, go_on)
     }
 
+    /// The thread that ends the first engine is at it only once the other end is told or gone.
+    struct EndsLate(Mutex<Option<Receiver<()>>>);
+
+    impl TaskExecutor for EndsLate {
+        fn execute(&self, label: &'static str, work: RuntimeWork) -> Result<(), TaskSubmitError> {
+            let from = (label == "runtime-stop").then(|| self.0.lock().unwrap().take()).flatten();
+            let work = move || {
+                from.into_iter().for_each(|from| _ = from.recv());
+                work();
+            };
+            ThreadExecutor.execute(label, Box::new(work))
+        }
+    }
+
     fn by_and_by(what: &str, is_so: impl Fn() -> bool) {
         let began = std::time::Instant::now();
         while !is_so() {
@@ -2971,6 +2987,15 @@ pub(crate) mod tests {
 
     /// The same with the clock they go by.
     fn engines_at(activator: &Arc<StandInActivator>, data_root: &str) -> (LazyEngine, Arc<ManualClock>) {
+        engines_by(Arc::new(ThreadExecutor), activator, data_root)
+    }
+
+    /// The same with `executor` for what starts and ends them.
+    fn engines_by(
+        executor: Arc<dyn TaskExecutor>,
+        activator: &Arc<StandInActivator>,
+        data_root: &str,
+    ) -> (LazyEngine, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
         let ids = Arc::new(SequentialIdMint::default());
         let diagnostics = Arc::new(RuntimeDiagnostics::default());
@@ -2980,8 +3005,8 @@ pub(crate) mod tests {
             account_epoch: AccountEpoch::new(1),
             generation: EngineGeneration::new(1),
         };
-        let engine = LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock.clone(), ids, diagnostics);
-        (engine, clock)
+        let activator = Arc::<StandInActivator>::clone(activator);
+        (LazyEngine::run_by(executor, activator, site, clock.clone(), ids, diagnostics), clock)
     }
 
     /// An engine runs once it can be held. Before that nobody takes it for one: what is asked of it goes nowhere, and
@@ -3124,7 +3149,9 @@ pub(crate) mod tests {
     #[test]
     fn an_engine_that_was_told_to_stop_runs_no_more_before_its_end_has_begun() {
         let activator = Arc::new(StandInActivator::default());
-        let engine = engines(&activator, "/test/told-to-stop");
+        let (goes_on, ends_from) = channel::<()>();
+        let ends_late = Arc::new(EndsLate(Mutex::new(Some(ends_from))));
+        let (engine, _) = engines_by(ends_late, &activator, "/test/told-to-stop");
         let demand = EngineDemand::user("test");
         let start = || engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
         start().unwrap();
@@ -3133,12 +3160,10 @@ pub(crate) mod tests {
             let instances = engine.generations.instances();
             (instances[&first].key.clone(), instances[&first].generation)
         };
-        // Its end waits for this one.
-        let life = engine.generations.life();
         assert!(engine.registry.retire(&key, instance));
-        let seen = (engine.is_running(demand.purpose), engine.running_generation());
-        drop(life);
-        assert_eq!(seen, (false, None));
+        assert_eq!((engine.is_running(demand.purpose), engine.running_generation()), (false, None));
+        assert!(engine.generations.instances().contains_key(&first), "its end has not begun");
+        drop(goes_on);
         start().unwrap();
         assert!(engine.running_generation().is_some_and(|next| next > first));
     }

@@ -59,6 +59,14 @@ impl HostCore {
         self.finish_awaited(|_| true);
     }
 
+    /// Ends what the closing of a dialog began in `window`, which says so when that did not go.
+    pub(super) fn end_with(&mut self, window: WindowId, done: Result<(), HostError>) {
+        if let Err(error) = done {
+            self.windows.tell(window, error);
+        }
+        self.kernel.redraw();
+    }
+
     /// Waits for every prompt on its way in a lane that is `awaited`, then for every other queued job and for what
     /// the start still restores. Engine events use [`Self::finish_jobs`], so a slow prompt never holds them up.
     fn finish_awaited(&mut self, awaited: fn(&LaneName) -> bool) {

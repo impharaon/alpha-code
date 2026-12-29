@@ -540,9 +540,6 @@ impl DesktopHost {
                 Ok(())
             }
         };
-        if let Err(error) = done {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, done);
     }
 }

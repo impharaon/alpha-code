@@ -101,9 +101,6 @@ impl DesktopHost {
             Ok(Some(folder)) => core.move_connector(window, of, &folder),
             Err(_) => Err(HostError::OperationRefused(Message::WorkspaceOpenProjectFailed)),
         };
-        if let Err(error) = begun {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, begun);
     }
 }

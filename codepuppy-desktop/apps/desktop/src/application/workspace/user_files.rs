@@ -396,10 +396,7 @@ impl DesktopHost {
                 Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceOpenProjectFailed))
             }
         };
-        if let Err(error) = done {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, done);
     }
 
     /// The dialog [`SystemAsk::SaveCopy`] opened in `window` for `file` was closed.
@@ -410,9 +407,6 @@ impl DesktopHost {
             Ok(Some(place)) => core.copy_to(window, file, CopyPlace::chosen_now(place)),
             Err(_) => Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceFileCopyFailed)),
         };
-        if let Err(error) = done {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, done);
     }
 }

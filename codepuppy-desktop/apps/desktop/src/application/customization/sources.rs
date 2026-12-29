@@ -207,9 +207,6 @@ impl DesktopHost {
             }
             Err(_) => Err(HostError::OperationRefused(Message::CustomizationFolderUnread)),
         };
-        if let Err(error) = begun {
-            core.windows.tell(window, error);
-        }
-        core.kernel.redraw();
+        core.end_with(window, begun);
     }
 }

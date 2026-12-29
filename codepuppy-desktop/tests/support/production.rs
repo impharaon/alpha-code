@@ -39,6 +39,7 @@ use codepuppy_platform::{
     InMemoryMasterKeyStore, KeyStoreLabel, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsSecretSource, SecretSource,
     TransportFailure,
 };
+use codepuppy_preview::PagePort;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     HistorySnapshot, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
@@ -185,6 +186,8 @@ pub struct CountingEngine {
     pub inbox: Arc<ModelInbox>,
     pub live: Arc<ScriptedLive>,
     account: OnceLock<Arc<AccountLink>>,
+    /// What draws pages of HTML for it.
+    pub page_drawer: OnceLock<Arc<dyn PagePort>>,
     /// How often what models are called with changed in a way only a new engine takes.
     access: AtomicUsize,
     /// How often a folder was taken back from the fence.
@@ -315,6 +318,7 @@ impl CountingEngine {
             inbox: Arc::default(),
             live: Arc::default(),
             account: OnceLock::new(),
+            page_drawer: OnceLock::new(),
             access: AtomicUsize::new(0),
             taken_back: AtomicUsize::new(0),
             is_configured_anew: AtomicBool::new(false),
@@ -453,6 +457,10 @@ impl EngineActivatorPort for CountingEngine {
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.account.set(account).ok();
+    }
+
+    fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
+        self.page_drawer.set(drawer).ok();
     }
 
     fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {

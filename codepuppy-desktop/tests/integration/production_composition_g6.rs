@@ -51,7 +51,7 @@ use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::CustomizationError;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
-use codepuppy_desktop::composition::engine::{EngineDemand, EngineStart};
+use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineDemand, EngineStart};
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::composition::production::{Wired, production_ports};
@@ -81,7 +81,10 @@ use codepuppy_platform::{
     PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, WebSurfaceHandle, directory_identity,
     host_target,
 };
-use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_preview::{
+    CancellationToken, PageMeasure, PagePort, PageSize, PageTrouble, Picture, PictureJob, PreviewBody,
+    PreviewRequestId, PreviewStatus, SealedPage, UnseenPage, decode_picture,
+};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_settings::runtimes::{self, RuntimeId};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
@@ -95,7 +98,7 @@ use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use fixtures::endpoint;
-use packages::{PLUGIN_ENTRY, definition, host_code, install, pid, prefixed};
+use packages::{PLUGIN_ENTRY, definition, host_code, install, pid, prefixed, repo};
 use production::*;
 use serde_json::{Value, json};
 use support::*;
@@ -1457,10 +1460,12 @@ fn asking_engine(questions: &Value) -> String {
     let asks = format!(
         r#"const asked = {questions}
         for (const message of asked) if ("sidecarGeneration" in message) {{
-          message.sidecarGeneration = String(started.bootstrap.sidecarGeneration)
+          const [named, own] = [message.sidecarGeneration, started.bootstrap.sidecarGeneration]
+          message.sidecarGeneration = typeof named === "number" ? Number(own) : String(own)
         }}
+        const answered = asked.filter((message) => !message.type.endsWith(".cancel"))
         const answers = Promise.withResolvers()
-        waiting.push({{ left: asked.length, received: [], answers }})
+        waiting.push({{ left: answered.length, received: [], answers }})
         asked.forEach((message) => port.postMessage(message))
         answers.promise.then(({{ received }}) => {{
           // A line of the log is not longer than what the catalog has.
@@ -1655,6 +1660,177 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let report = host.shutdown(Duration::from_secs(20));
     assert_eq!(report.owned_children_remaining, 0);
     assert_eq!(processes_of(&entry), 0);
+}
+
+const POSTER: &str = "<canvas width=320 height=200></canvas><img src=logo.png><img src=gone.png>";
+const POSTER_COLOUR: [u8; 4] = [30, 80, 220, 255];
+/// A page that never gets ready.
+const ENDLESS: &str = "<script>for(;;){}</script>";
+
+/// Draws pages where there is no view: [`POSTER`] in its colour and with what it finds beside it, and [`ENDLESS`] never.
+struct Painter;
+
+struct Painted(SealedPage);
+
+impl PagePort for Painter {
+    fn version(&self) -> String {
+        String::from("played")
+    }
+
+    fn open_unseen<'a>(&'a self, page: SealedPage) -> Result<Box<dyn UnseenPage + 'a>, PageTrouble> {
+        Ok(Box::new(Painted(page)))
+    }
+}
+
+impl UnseenPage for Painted {
+    fn measured(&mut self) -> Result<PageMeasure, PageTrouble> {
+        let SealedPage { html, beside, within, stop, .. } = &self.0;
+        if **html == *ENDLESS.as_bytes() {
+            let end = Instant::now() + *within;
+            while !stop.is_cancelled() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return Err(PageTrouble::Over);
+        }
+        assert_eq!(**html, *POSTER.as_bytes());
+        assert_eq!(beside.file("logo.png"), Some(("image/png", b"a logo".to_vec())));
+        assert_eq!(beside.file("gone.png"), None);
+        Ok(PageMeasure { width: 1440.0, height: 900.0, canvas: [Some(320.0), Some(200.0)], undrawn: 1 })
+    }
+
+    fn canvas(&mut self, PageSize { width, height }: PageSize) -> Result<Picture, PageTrouble> {
+        let rgba = POSTER_COLOUR.repeat((width * height) as usize);
+        Ok(Picture { width, height, rgba: rgba.into() })
+    }
+
+    fn piece(&mut self, _: u32, _: PageSize) -> Result<Picture, PageTrouble> {
+        Err(PageTrouble::Lost(String::from("nobody looks at a page here")))
+    }
+
+    fn blocked(&mut self) -> Result<Vec<String>, PageTrouble> {
+        Ok(vec![String::from("https:")])
+    }
+}
+
+/// The engine asks over its pipe for a page of HTML the assistant wrote. It is a picture in the project then, and the
+/// receipt says how it was made and what is missing in it. A page the engine takes back ends at once: the start of this
+/// one waits for every answer.
+#[test]
+fn a_page_of_html_an_engine_asks_for_is_a_picture_in_the_project() {
+    let runtime = node();
+    let root = TempRoot::new("g6-pages", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let workspace = folder.join("home").join("code-puppy");
+    let asks = |id: u32, kind: &str, name: &str, html: &str| {
+        let page = workspace.join(name);
+        let mut request = json!({ "kind": kind, "path": page });
+        if kind == "design" {
+            request["outputPath"] = json!(page.with_extension("png"));
+        }
+        let input = json!({
+            "caller": { "location": { "directory": workspace }, "sessionID": "ses_1" },
+            "checkId": format!("chk_{id}"), "revision": 0, "request": request,
+            "sourceSha256": Sha256Digest::hash_bytes(html.as_bytes()).to_hex(),
+        });
+        json!({
+            "type": "codepuppy.document.host.request", "id": id, "sidecarGeneration": 0,
+            "request": { "operation": "chromiumRender", "input": input },
+        })
+    };
+    let questions = json!([
+        asks(20, "html", "endless.html", ENDLESS),
+        asks(21, "design", "poster.html", POSTER),
+        { "type": "codepuppy.document.host.cancel", "id": 20, "sidecarGeneration": 0 },
+    ]);
+
+    // An installation that makes documents, as far as it is looked at before one is made.
+    let app = folder.join("app");
+    let entry = app.join("engine/engine.mjs");
+    let pinned = std::fs::read_to_string(repo().join("packages/ext/resources/pinned-files.json")).unwrap();
+    let launchers = json!({ "schemaVersion": 1, "platform": "darwin-arm64", "pinSet": "0".repeat(64), "files": {} });
+    for (path, content) in [
+        (workspace.join("endless.html"), ENDLESS.to_owned()),
+        (workspace.join("poster.html"), POSTER.to_owned()),
+        (workspace.join("logo.png"), String::from("a logo")),
+        (entry.clone(), asking_engine(&questions)),
+        (entry.with_file_name("ext").join("server.js"), String::new()),
+        (entry.with_file_name("pinned-files.json"), pinned),
+        (app.join("connector-launchers/runtime.json"), launchers.to_string()),
+        (app.join("office-mcp/tools.json"), json!({ "formats": {} }).to_string()),
+        (app.join("office-runtime/bin/python3"), String::new()),
+        (app.join("document-assets/assets.json"), String::from("{}")),
+        (app.join("document-runtime/recalculate.xba"), String::new()),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let config = ManagedEngineConfig {
+        install: EngineInstall {
+            runtime,
+            entry: entry.clone(),
+            fence_addon: entry.clone(),
+            ext_plugin: Some(entry.with_file_name("ext")),
+            office_manifest: app.join("office-mcp/tools.json"),
+        },
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    // Before the views of the host, which no thread draws here.
+    activator.draw_pages_with(Arc::new(Painter));
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+
+    let output = activator.process(EnginePurpose::Interactive).unwrap().output();
+    let told = output.iter().filter_map(|line| line.strip_prefix("told "));
+    let told: Vec<Value> = told.map(|reply| serde_json::from_str(reply).unwrap()).collect();
+    let answer = |id: u32| told.iter().find(|reply| reply["id"] == id).unwrap_or_else(|| panic!("{id}: {output:?}"));
+    assert_eq!(answer(20)["value"]["code"], "timeout", "{}", answer(20));
+    assert_eq!(answer(21)["value"]["status"], "rendered", "{}", answer(21));
+    let receipt = &answer(21)["value"]["receipt"];
+    let png = std::fs::read(workspace.join("poster.png")).unwrap();
+    let digest = Sha256Digest::hash_bytes(&png);
+    assert_eq!(receipt["artifactPath"], json!(workspace.join("poster.png")), "{receipt}");
+    assert_eq!((&receipt["artifactSha256"], &receipt["rendererVersion"]), (&json!(digest.to_hex()), &json!("played")));
+    let missing =
+        ["1 image decode(s) failed", "local reference unavailable: gone.png", "external reference blocked: https:"];
+    assert_eq!(receipt["diagnostics"], json!(missing));
+    let (request, cancel) = (PreviewRequestId::new(1), CancellationToken::default());
+    let picture = decode_picture(&PictureJob { window, request, source_digest: digest, cancel }, &png).unwrap();
+    assert_eq!((picture.width, picture.height, &picture.rgba[..4]), (320, 200, &POSTER_COLOUR[..]));
+    // Its page is kept with the receipt, where the check of the document looks for both.
+    let kept = Path::new(receipt["pages"][0]["path"].as_str().unwrap());
+    assert!(kept.starts_with(workspace.join(".document-output/chk_21/0")), "{kept:?}");
+    assert_eq!(std::fs::read(kept).unwrap(), png);
+    let written: Value = serde_json::from_slice(&std::fs::read(kept.with_file_name("receipt.json")).unwrap()).unwrap();
+    assert_eq!(&written, receipt);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
+}
+
+/// The pages an engine asks for are drawn in the views of the host that has it.
+#[test]
+fn a_host_hands_its_engines_the_views_their_pages_are_drawn_in() {
+    let (root, outside) = (TempRoot::new("g6-views", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let (roots, seams) = (EngineStorageRoots::IsolatedUnderDataRoot, outside.seams());
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
+    assert!(outside.engine.page_drawer.get().is_some());
+    drop(composed);
 }
 
 /// Code of a plugin that does not return, in a real engine process: nothing in there hears that it is to stop, and the

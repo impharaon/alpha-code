@@ -15,16 +15,18 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_engine::sidecar_wire::{
-    DocumentAnswer, DocumentBootstrap, DocumentCaller, DocumentEnvironment, DocumentNotice, DocumentPlace,
-    DocumentPythonEnvironment, DocumentRequest, DocumentRuntimeStage, DocumentRuntimeState, DocumentUserFile,
-    LauncherPlatform, PinnedArchive, RenderFault, UserFilesQuestion,
+    DocumentAnswer, DocumentBootstrap, DocumentCaller, DocumentEnvironment, DocumentKind, DocumentNotice,
+    DocumentPlace, DocumentPythonEnvironment, DocumentRequest, DocumentRuntimeStage, DocumentRuntimeState,
+    DocumentUserFile, DocumentViewport, LauncherPlatform, PageRender, PinnedArchive, RenderFault, UserFilesQuestion,
 };
 use codepuppy_extensions::published::{NoList, PublishedPackage};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::fs_identity::digest_contained_file;
 use codepuppy_platform::own_files;
+use codepuppy_platform::page_files::PageRequestFiles;
 use codepuppy_platform::process::EndState;
+use codepuppy_preview::{NotDrawn, PageFault, PageOrder, PagePort, PageSize, PageUse, PagesUnderWay};
 use codepuppy_storage::relative_path;
 use codepuppy_storage::runtime_snapshot::read_published;
 use serde::Deserialize;
@@ -268,8 +270,13 @@ impl Drop for Used {
 
 // ── the documents of one engine ──────────────────────────────────────────────────────────────
 
+/// What draws pages of HTML, once the host has it.
+pub(super) type PageDrawer = Arc<OnceLock<Arc<dyn PagePort>>>;
+
 /// What is known of the engine that asks.
 pub(super) struct Asking<'a> {
+    /// The number of its request.
+    pub request: u64,
     /// Whether it may write there itself: the host writes nothing for it that it could not.
     pub may_write: &'a dyn Fn(&Path) -> bool,
     pub user_files: &'a dyn Fn(&UserFilesQuestion) -> Result<Vec<DocumentUserFile>, String>,
@@ -285,6 +292,9 @@ pub(super) struct Documents {
     account: AccountPartition,
     generation: EngineGeneration,
     in_use: Arc<InUse>,
+    drawer: PageDrawer,
+    /// The pages of HTML that are drawn for it now.
+    pages: PagesUnderWay,
     tells: OnceLock<Tells>,
     now: Mutex<Now>,
     /// Something of it moved.
@@ -316,7 +326,13 @@ struct Now {
 }
 
 impl Documents {
-    pub fn new(kit: DocumentKit, account: AccountPartition, generation: EngineGeneration, in_use: Arc<InUse>) -> Self {
+    pub fn new(
+        kit: DocumentKit,
+        account: AccountPartition,
+        generation: EngineGeneration,
+        in_use: Arc<InUse>,
+        drawer: PageDrawer,
+    ) -> Self {
         let now = Now {
             office: DocumentRuntimeState::preparing(DocumentRuntimeStage::Download),
             said: 0,
@@ -332,7 +348,8 @@ impl Documents {
             is_closed: false,
             put_away_by: None,
         };
-        Self { kit, account, generation, in_use, tells: OnceLock::new(), now: Mutex::new(now), moved: Condvar::new() }
+        let (pages, tells, now, moved) = (PagesUnderWay::default(), OnceLock::new(), Mutex::new(now), Condvar::new());
+        Self { kit, account, generation, in_use, drawer, pages, tells, now, moved }
     }
 
     /// What the engine is told of it as it starts.
@@ -397,10 +414,7 @@ impl Documents {
             DocumentRequest::Environment { caller } => {
                 self.environment(caller, host).map(|environment| DocumentAnswer::Environment(Box::new(environment)))
             }
-            DocumentRequest::RenderPage { .. } => Ok(DocumentAnswer::NotRendered {
-                code: RenderFault::Runtime,
-                detail: String::from("this host does not draw pages of HTML"),
-            }),
+            DocumentRequest::RenderPage { input } => self.draw_page(input, host),
             DocumentRequest::Defer { input } => done(self.defer(input, host)),
             DocumentRequest::RecordCheck { input } => done(self.record_check(input, host)),
             DocumentRequest::UserFiles { input } => {
@@ -414,6 +428,47 @@ impl Documents {
             | DocumentRequest::ReadyUnregister { .. } => Ok(self.at_once(asked).unwrap_or(DocumentAnswer::Done)),
         };
         answer.unwrap_or_else(DocumentAnswer::Failed)
+    }
+
+    /// The pages of HTML that are drawn for the engine now.
+    pub fn pages(&self) -> &PagesUnderWay {
+        &self.pages
+    }
+
+    /// Has a page of HTML drawn for the chat that asks.
+    fn draw_page(&self, asked: &PageRender, host: &Asking<'_>) -> Result<DocumentAnswer, String> {
+        let PageRender { caller, check_id, revision, request, source_sha256 } = asked;
+        let size = |DocumentViewport { width, height }| PageSize { width, height };
+        let order = PageOrder {
+            check: check_id.clone(),
+            revision: *revision,
+            // The wire takes no other document for one.
+            is_for: if request.kind == DocumentKind::Design { PageUse::Design } else { PageUse::Html },
+            source: request.path.clone(),
+            source_digest: *source_sha256,
+            target: request.output_path.clone(),
+            viewport: request.viewport.map(size),
+        };
+        let id = fresh_name()?;
+        let folder = &caller.location.directory;
+        let files = PageRequestFiles::new(folder, &order, [WORK, &id], host.may_write).map_err(said)?;
+        let drawer = self.drawer.get().map(|drawer| &**drawer);
+        let drawn = self.pages.draw(host.request, (&order, &id), &files, files.beside(), drawer);
+        let wrong = |error: serde_json::Error| error.to_string();
+        let NotDrawn { fault, detail, artifact } = match drawn {
+            Ok(receipt) => return serde_json::to_value(receipt).map(DocumentAnswer::Rendered).map_err(wrong),
+            Err(refused) => refused,
+        };
+        let code = match fault {
+            PageFault::InvalidInput => RenderFault::InvalidInput,
+            PageFault::SourceMissing => RenderFault::SourceMissing,
+            PageFault::SourceChanged => RenderFault::SourceChanged,
+            PageFault::Runtime => RenderFault::Runtime,
+            PageFault::Raster => RenderFault::Raster,
+            PageFault::Timeout => RenderFault::Timeout,
+        };
+        let artifact = artifact.map(serde_json::to_value).transpose().map_err(wrong)?;
+        Ok(DocumentAnswer::NotRendered { code, detail, artifact })
     }
 
     /// The real folder of the chat that asks, which its engine has to be able to write itself.
@@ -481,6 +536,7 @@ impl Documents {
     /// The engine is gone: nothing goes on for it. Waits until what was being brought here was put away, for as long as
     /// that may take since this was said first. Until it is, it may still write where the documents are made.
     pub fn close(&self) -> EndState {
+        self.pages.end();
         let mut now = self.now();
         now.is_closed = true;
         let until = *now.put_away_by.get_or_insert_with(|| Instant::now() + office::PUT_AWAY_WITHIN);

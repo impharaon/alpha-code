@@ -59,6 +59,7 @@ use codepuppy_permissions::tool_inventory::ToolInventory;
 use codepuppy_permissions::tool_policy::{KnownRule, ToolPolicyRecord, ToolPolicySelector, ToolRulePlace, ToolRules};
 use codepuppy_platform::EndState;
 use codepuppy_platform::package_managers::Destination;
+use codepuppy_preview::PagePort;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
@@ -376,6 +377,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
+    /// Hands over what draws the pages of HTML its engines ask for, once. An activator whose engines ask for none has no
+    /// use for it.
+    fn draw_pages_with(&self, _drawer: Arc<dyn PagePort>) {}
     /// Hands the user's own configuration, as it is stored now, to the engines that run, with `builtin` in it. They
     /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
@@ -1204,6 +1208,11 @@ impl LazyEngine {
         // The composition hands them over once.
         self.generations.answers.set(answers.clone()).ok();
         self.activator.answer_with(answers);
+    }
+
+    /// Hands `drawer` to what starts the engines.
+    pub(super) fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
+        self.activator.draw_pages_with(drawer);
     }
 
     /// [`EngineActivatorPort::left_over`].

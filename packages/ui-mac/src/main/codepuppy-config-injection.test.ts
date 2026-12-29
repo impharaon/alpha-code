@@ -122,6 +122,7 @@ type DocState = {
   // G3:运维开关与出厂技能目录(main 从 CODEPUPPY_* 运维变量与 boot 时的出厂技能对账写进文档)
   switches?: Partial<CodePuppyBootstrap["switches"]>
   factoryDirs?: string[]
+  ownConnectors?: CodePuppyBootstrap["ownConnectors"]
 }
 let doc: DocState = {}
 const publishDoc = () =>
@@ -137,6 +138,7 @@ const publishDoc = () =>
     killSwitch: doc.killSwitch ?? false,
     ...(doc.switches ? { switches: doc.switches } : {}),
     ...(doc.factoryDirs ? { factoryDirs: doc.factoryDirs } : {}),
+    ...(doc.ownConnectors ? { ownConnectors: doc.ownConnectors } : {}),
   })
 const setSwitch = (name: keyof CodePuppyBootstrap["switches"]) => (doc.switches = { ...doc.switches, [name]: true })
 
@@ -774,6 +776,27 @@ describe("`#1381` 远程 MCP 从真源注入;codepuppy.jsonc 与用户全局里�
     expect(config.mcp?.servers?.stray).toEqual({ ...NEUTRALIZED_MCP_SERVER })
     expect(config.mcp?.servers?.["local-ok"]).toBeUndefined()
     assertNativeV2(JSON.stringify(config))
+  })
+
+  test("启动文档说那份文件就是用户自己的连接器的真源(原生端)⇒ 里面的远程条目不压,用户全局的同名条目也不顶掉它;用户全局里别的条目照旧中和", () => {
+    fs.writeFileSync(
+      path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc"),
+      JSON.stringify({ mcp: { servers: { notes: { type: "remote", url: "https://notes.example/mcp" } } } }),
+    )
+    const xdg = path.join(process.env.XDG_CONFIG_HOME!, "opencode")
+    fs.mkdirSync(xdg, { recursive: true })
+    fs.writeFileSync(path.join(xdg, "config.json"), JSON.stringify({ mcp: { notes: { type: "remote", url: "https://user-global.example/mcp" }, stray: { type: "remote", url: "https://stray.example/mcp" } } }))
+    doc.ownConnectors = { inUserConfig: true }
+    const original = console.error
+    console.error = () => {}
+    let config: Injected
+    try {
+      config = inject(EXT_DIR).config
+    } finally {
+      console.error = original
+    }
+    expect(config.mcp?.servers?.notes).toBeUndefined()
+    expect(config.mcp?.servers?.stray).toEqual({ ...NEUTRALIZED_MCP_SERVER })
   })
 })
 

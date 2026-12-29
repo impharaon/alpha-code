@@ -474,6 +474,15 @@ struct MemoryWire {
     inject_disabled: bool,
 }
 
+/// Where the user writes the remote connectors of their own. For this application that is the file at
+/// `paths.userConfig`, which nothing inside the fence can write, and there is no other place for them. An engine that is
+/// not told so leaves out every one it finds there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnConnectorsWire {
+    in_user_config: bool,
+}
+
 /// A bootstrap document the sidecar's `parseCodePuppyBootstrap` accepts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -501,6 +510,7 @@ pub struct CodePuppyBootstrap {
     model_timeouts: Option<ModelTimeouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<MemoryWire>,
+    own_connectors: OwnConnectorsWire,
 }
 
 /// `{file:<absolute path>}` (`/^\{file:[^}]+\}$/`).
@@ -666,6 +676,7 @@ impl CodePuppyBootstrap {
             launchers,
             model_timeouts,
             memory: memory_inject_disabled.then_some(MemoryWire { inject_disabled: true }),
+            own_connectors: OwnConnectorsWire { in_user_config: true },
         })
     }
 

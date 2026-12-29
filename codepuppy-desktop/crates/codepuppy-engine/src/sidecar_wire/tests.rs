@@ -248,6 +248,7 @@ fn launched_start_golden() -> Value {
             "sidecarGeneration": 1,
             "modelTimeouts": { "headersMs": 30_000, "chunkMs": 60_000 },
             "memory": { "injectDisabled": true },
+            "ownConnectors": { "inUserConfig": true },
         },
         "packageManagerEnvironment": { "GOCACHE": "/u/U/cache/go-build" },
         "credentials": {},

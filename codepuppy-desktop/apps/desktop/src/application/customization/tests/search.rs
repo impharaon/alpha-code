@@ -36,6 +36,12 @@ fn put(desk: &Desk, url: &str, answer: &Value) {
 /// A desk whose sources answer, with nothing where nobody put anything for the `words`.
 fn desk(name: &str, words: &[&str]) -> Desk {
     let desk = Desk::new(name);
+    all_answer(&desk, words);
+    desk
+}
+
+/// All the sources of `desk` answer from now on, as [`desk`] says.
+pub(super) fn all_answer(desk: &Desk, words: &[&str]) {
     let claude = json!({ "name": "claude-plugins-official", "plugins": [
         {
             "name": "context7",
@@ -56,18 +62,17 @@ fn desk(name: &str, words: &[&str]) -> Desk {
     let codex = json!({ "name": "openai-curated", "plugins": [
         { "name": "figma", "source": { "source": "local", "path": "./plugins/figma" }, "category": "Creativity" },
     ] });
-    put(&desk, &claude_list(), &claude);
-    put(&desk, &format!("{HOST}/raw/openai/plugins/main/.agents/plugins/marketplace.json"), &codex);
+    put(desk, &claude_list(), &claude);
+    put(desk, &format!("{HOST}/raw/openai/plugins/main/.agents/plugins/marketplace.json"), &codex);
     // npm answers with others when it has nothing. Here it has no more than these.
     let mut others: Value = serde_json::from_slice(&recorded("opencode/npm/empty-search.json")).unwrap();
     others["total"] = json!(others["objects"].as_array().unwrap().len());
     for words in words {
-        put(&desk, &npm(words), &others);
+        put(desk, &npm(words), &others);
         desk.web.put(&servers(words), recorded("registry/empty-search.json"));
     }
     let figma: Value = serde_json::from_slice(&recorded("registry/figma-registry-version.json")).unwrap();
-    put(&desk, &servers("figma"), &json!({ "servers": [figma], "metadata": { "count": 1 } }));
-    desk
+    put(desk, &servers("figma"), &json!({ "servers": [figma], "metadata": { "count": 1 } }));
 }
 
 /// What the page has from outside, each with where it is from and what it says of itself.

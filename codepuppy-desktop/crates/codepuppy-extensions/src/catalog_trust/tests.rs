@@ -14,7 +14,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Redacted};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::assistant::{Asked, Origin, Place};
+use crate::assistant::{Origin, Place};
 use crate::catalog_shelf::CatalogShelf;
 use crate::chat_install::{AskedInstall, ChatInstallFailure, NoInstall};
 use crate::conversion::ConvertedPlugin;
@@ -23,7 +23,7 @@ use crate::encoding::format_iso_utc;
 use crate::facts::PackageFacts;
 use crate::foreign::SecretValue;
 use crate::kept_catalog::KeptCatalog;
-use crate::own_plugin::{Draft, DraftRefusal, Searches};
+use crate::own_plugin::Draft;
 use crate::provenance::InstalledAs;
 use crate::tests::Ledger;
 use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
@@ -770,8 +770,7 @@ fn a_chat_finds_and_is_offered_only_what_can_be_installed() {
     assert_eq!(of(&shelf), (found(&["mcp:fetch"]), [unknown, is_offered, unknown, unknown]));
 }
 
-/// BR-08 of `plugin-helper-and-hub`: what the assistant made is the user's own, unless the catalogue has the same. It is
-/// made after a search; what is listed can be asked for at any time.
+/// BR-08 of `plugin-helper-and-hub`: what the assistant made is the user's own, unless the catalogue has the same.
 #[test]
 fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
     let mut w = world();
@@ -807,14 +806,6 @@ fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
         [from_catalogue.clone(), from_catalogue]
     );
     assert_eq!(of(&shelf, &AskedInstall::Listed("mcp:gone")), nothing(ChatInstallFailure::UnknownId));
-
-    let mut searches = Searches::default();
-    let is_due = |searches: &Searches| [&made, &AskedInstall::Listed("mcp:kit")].map(|asked| asked.is_due(searches));
-    let too_early = NoInstall::from(DraftRefusal::NotSearched);
-    assert_eq!(too_early.failure, ChatInstallFailure::NotSearched);
-    assert_eq!(is_due(&searches), [Err(too_early), Ok(())]);
-    searches.went_to("search-1", &[Asked { place: Place::Catalog, found: Some(Vec::new()) }]);
-    assert_eq!(is_due(&searches), [Ok(()), Ok(())]);
 }
 
 /// What the assistant calls a connector is nobody's choice. Everything else of it is what the user allowed: with another

@@ -14,7 +14,8 @@ use crate::conversion::plugin::ReadJsonc;
 use crate::definition::PackageDefinition;
 use crate::facts::PackageFacts;
 use crate::own_connector::OwnPackage;
-use crate::own_plugin::{Draft, DraftRefusal, Made, Searches};
+use crate::own_plugin::{Draft, DraftRefusal, Made};
+use crate::sources::searched::Searches;
 
 /// What a chat asks to install.
 #[derive(Clone, Debug, PartialEq)]

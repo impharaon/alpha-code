@@ -114,7 +114,6 @@ use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::OwnPackage;
-use codepuppy_extensions::own_plugin::Searches;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::provenance::InstalledAs;
 use codepuppy_extensions::reach::ConnectorService;
@@ -126,7 +125,7 @@ pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
     AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
 };
-use codepuppy_extensions::sources::searched;
+use codepuppy_extensions::sources::searched::Searches;
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
 };
@@ -1141,8 +1140,6 @@ pub struct ExtensionsHost {
     agreed: Vec<PackageFetch>,
     /// The installs chats asked for, for whoever asks what became of one.
     chat_installs: ChatInstalls<ChatInstall<HubInstallRequest, CustomizationError>>,
-    /// The searches of the assistant that a plugin it makes may follow.
-    searches: Searches,
     /// How often the user removed each package since this host is here.
     removals: RemovalTracker,
     skills: SkillConsents,
@@ -1162,8 +1159,8 @@ pub struct ExtensionsHost {
     committed: Committed,
     /// The packages of this app that could not be installed, each with the reason.
     not_preinstalled: Known<Vec<(String, CustomizationError)>>,
-    /// What was read and looked for outside the catalogue.
-    outside: searched::Searches,
+    /// What was read outside the catalogue, and what the assistant looked for.
+    searches: Searches,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1352,7 +1349,6 @@ impl ExtensionsHost {
             installs: InstallDesk::default(),
             agreed: Vec::new(),
             chat_installs: ChatInstalls::default(),
-            searches: Searches::default(),
             removals: RemovalTracker::default(),
             skills: SkillConsents::default(),
             usable: HashSet::new(),
@@ -1363,7 +1359,7 @@ impl ExtensionsHost {
             attempts: HashMap::new(),
             committed: Committed::default(),
             not_preinstalled: Known::default(),
-            outside: searched::Searches::default(),
+            searches: Searches::default(),
         };
         if let Some(recovered) = host.store.recover(now, true, TRUST_PROMPT_VERSION) {
             host.apply_recovered(recovered, now, true);
@@ -2192,7 +2188,7 @@ impl ExtensionsHost {
     /// What extensions from outside the catalogue are read by.
     pub(super) fn sources(&self) -> SystemSources {
         let CustomizationServices { http, terms, .. } = &self.services;
-        let lists = self.outside.lists.clone();
+        let lists = self.searches.lists.clone();
         SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone(), lists)
     }
 

@@ -1715,7 +1715,8 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
 /// AC-17 of `SPEC-plugin-helper-and-hub` (BR-10): the model looks for an extension and installs it. The user is asked
 /// once, on a card in the chat which names it. Then it works, and the model hears in the same turn that it is there
 /// instead of waiting for an answer nobody gives; how the extension stands it can ask for later. The page of the
-/// extensions was never open. What no place has the model makes itself, and works with it once the user allowed that.
+/// extensions was never open. What none of the five sources has the model makes itself, and works with it once the user
+/// allowed that.
 #[test]
 fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowed_it() {
     let machine = machine("chat-finds-an-extension").with_the_own_tools_listed();
@@ -1763,9 +1764,11 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     let extension = report["extensions"].as_array().unwrap().iter().find(|it| it["packageId"] == "package:filing");
     assert_eq!(extension.map(|it| &it["enabled"]), Some(&json!(false)), "{told}");
 
+    machine.world.platform.has_nothing_outside("weekly%20report");
     let found = run.calls(&[("codepuppy_hub_search", json!({ "query": "weekly report" }))]).pop().unwrap();
     let found: Value = serde_json::from_str(&found).unwrap();
     assert_eq!(found["candidates"], json!([]), "{found}");
+    assert!(found["sources"].as_array().unwrap().iter().all(|source| source["status"] == "ok"), "{found}");
     let skill = "---\nname: weekly\ndescription: Write the weekly report\n---\nSay weekly.\n";
     let made = json!({
         "searchId": found["searchId"], "name": "My week", "description": "Writes the weekly report",

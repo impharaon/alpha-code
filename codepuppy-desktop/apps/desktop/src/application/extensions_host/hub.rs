@@ -1,13 +1,10 @@
 //! What the engine's own tools are told of the packages: what is installed, what can be and what fits a search, and how
 //! each is, with what it waits for and which part of it keeps it from working.
 
-use std::slice;
-
 use codepuppy_engine::sidecar_wire::{
     HubDiagnosticsRequest, ListedPackage, MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest,
     PackageDiagnosis, PartDiagnosis, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest,
 };
-use codepuppy_extensions::assistant::{Asked, Place};
 use codepuppy_extensions::connection::missing_keys;
 use codepuppy_extensions::sources::search::Search;
 use codepuppy_extensions::sources::searched::{Installed, SearchedSources, candidates};
@@ -62,14 +59,13 @@ impl ExtensionsHost {
         outside: &Search,
         language: &str,
     ) -> SourcesSearchReply {
-        let catalog = Asked { place: Place::Catalog, found: self.shelf.search(&request.query, language) };
-        self.searches.went_to(&search, slice::from_ref(&catalog));
-        let in_catalog = catalog.found.as_ref().map(Vec::len);
-        self.outside.keep(search.clone(), SearchedSources::of(outside, in_catalog));
+        let listed = self.shelf.search(&request.query, language);
+        let in_catalog = listed.as_ref().map(Vec::len);
+        self.searches.keep(search.clone(), SearchedSources::of(outside, in_catalog));
         let here = self.committed.packages.iter().filter(|row| row.counts_at(&request.directory));
         let here = here.map(|row| Installed { id: &row.key.id, facts: &row.facts, is_on: row.enabled });
         let here: Vec<_> = here.collect();
-        let candidates = candidates(catalog.found.unwrap_or_default(), self.shelf.packages(), outside, &here);
+        let candidates = candidates(listed.unwrap_or_default(), self.shelf.packages(), outside, &here);
         let query = request.query.clone();
         SourcesSearchReply::Found { result: SearchResult::of(search, query, in_catalog, outside.told(), candidates) }
     }

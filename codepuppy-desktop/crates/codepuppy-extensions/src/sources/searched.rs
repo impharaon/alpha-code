@@ -2,7 +2,7 @@
 //! nobody has one yet (`decorate`, `searchedSources` and `allPluginSourcesSucceeded` of
 //! `packages/ui-mac/src/main/plugin-sources.ts`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::PackageId;
@@ -11,6 +11,7 @@ use super::search::{Lists, Outside, Search};
 use crate::assistant::Found;
 use crate::catalog::CatalogPackage;
 use crate::facts::PackageFacts;
+use crate::own_plugin::DraftRefusal;
 use crate::provenance::SourceKind;
 
 /// A package that is installed where the assistant works.
@@ -119,22 +120,35 @@ impl SearchedSources {
     }
 }
 
+/// How many searches are remembered. The oldest is forgotten first.
+pub const REMEMBERED: usize = 256;
+
 /// What is kept of the sources for as long as the app runs.
 #[derive(Clone, Debug, Default)]
 pub struct Searches {
     /// What the official marketplaces have.
     pub lists: Lists,
-    of_assistant: BTreeMap<String, SearchedSources>,
+    of_assistant: VecDeque<(String, SearchedSources)>,
 }
 
 impl Searches {
     /// The assistant knows what it looked for as `search`.
     pub fn keep(&mut self, search: String, searched: SearchedSources) {
-        self.of_assistant.insert(search, searched);
+        self.of_assistant.push_back((search, searched));
+        if self.of_assistant.len() > REMEMBERED {
+            self.of_assistant.pop_front();
+        }
     }
 
     /// What came of the one that is called `search`. `None` where nobody looked for anything under that name.
     pub fn of(&self, search: &str) -> Option<&SearchedSources> {
-        self.of_assistant.get(search)
+        self.of_assistant.iter().find(|(known, _)| known == search).map(|(_, searched)| searched)
+    }
+
+    /// Whether the assistant may make a plugin for the user after the one that is called `search`: what a source has that
+    /// did not say so is not missing.
+    pub fn check(&self, search: &str) -> Result<(), DraftRefusal> {
+        let were_all = self.of(search).is_some_and(SearchedSources::were_all_searched);
+        if were_all { Ok(()) } else { Err(DraftRefusal::NotSearched) }
     }
 }

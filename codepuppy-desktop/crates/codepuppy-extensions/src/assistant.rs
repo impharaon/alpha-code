@@ -47,30 +47,10 @@ impl PackageKind {
     }
 }
 
-/// The places this application looks for packages in when the assistant searches. One that is added here is asked, and
-/// a plugin of the user's own is made only once it has answered as well.
+/// The place a package is installed from for the assistant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Catalog,
-}
-
-impl Place {
-    pub const ALL: [Self; 1] = [Self::Catalog];
-}
-
-/// What one of them has of what is looked for, the best first. `None` where it did not answer, which is not that it has
-/// nothing.
-#[derive(Clone, Debug)]
-pub struct Asked {
-    pub place: Place,
-    pub found: Option<Vec<Found>>,
-}
-
-impl Asked {
-    /// All of them, with what `ask` hears from each.
-    pub fn everywhere(ask: impl Fn(Place) -> Option<Vec<Found>>) -> Vec<Self> {
-        Place::ALL.into_iter().map(|place| Self { place, found: ask(place) }).collect()
-    }
 }
 
 /// Whose a package is that is about to be installed.

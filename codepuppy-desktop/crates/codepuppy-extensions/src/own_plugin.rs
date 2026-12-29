@@ -3,12 +3,9 @@
 //! become a package the way a folder does ([`plugin`]). By what it is known, and that it is the user's own, says this
 //! application and nobody who hands it files.
 
-use std::collections::VecDeque;
-
 use codepuppy_contracts::entities::PackageId;
 use serde_json::{Map, Value, json};
 
-use crate::assistant::Asked;
 use crate::catalog_shelf::CatalogShelf;
 use crate::conversion::local::{ConvertedLocal, package_id};
 use crate::conversion::plugin::{self, Node, PluginOrigin, ReadJsonc, Tree};
@@ -149,39 +146,10 @@ fn needs_of(entry: &Value) -> Map<String, Value> {
     NEEDS.iter().filter_map(|member| Some(((*member).to_owned(), entry.get(*member)?.clone()))).collect()
 }
 
-/// How many searches are remembered. The oldest is forgotten first.
-const REMEMBERED: usize = 256;
-
-/// The searches every place answered that was asked. The assistant makes a plugin only after one of them: what a place
-/// has that could not say so is not missing.
-#[derive(Debug, Default)]
-pub struct Searches(VecDeque<String>);
-
-impl Searches {
-    /// The search `id` went to these places.
-    pub fn went_to(&mut self, id: &str, asked: &[Asked]) {
-        if asked.iter().any(|one| one.found.is_none()) {
-            return;
-        }
-        self.0.push_back(id.to_owned());
-        if self.0.len() > REMEMBERED {
-            self.0.pop_front();
-        }
-    }
-
-    /// Whether a plugin may be made after the search `id`.
-    pub fn check(&self, id: &str) -> Result<(), DraftRefusal> {
-        if self.0.iter().any(|known| known == id) { Ok(()) } else { Err(DraftRefusal::NotSearched) }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::slice;
-
     use super::*;
-    use crate::assistant::Place;
     use crate::provenance::SourceKind;
 
     const REPORT: &str = "---\nname: report\ndescription: Apply my report format\n---\nUse my report format.\n";
@@ -300,20 +268,5 @@ mod tests {
             other.needs = one.needs.clone();
             assert_eq!(own(&other, &there).unwrap_err(), DraftRefusal::NotOneConnector);
         }
-    }
-
-    #[test]
-    fn a_plugin_is_made_only_after_every_place_said_what_it_has() {
-        let [silent, there] = [None, Some(Vec::new())].map(|found| Asked { place: Place::Catalog, found });
-        let mut searches = Searches::default();
-        searches.went_to("silent", slice::from_ref(&silent));
-        searches.went_to("answered", slice::from_ref(&there));
-        searches.went_to("half", &[there.clone(), silent]);
-        let not = Err(DraftRefusal::NotSearched);
-        assert_eq!(["silent", "answered", "half", "unknown"].map(|id| searches.check(id)), [not, Ok(()), not, not]);
-        for at in 0..REMEMBERED {
-            searches.went_to(&at.to_string(), slice::from_ref(&there));
-        }
-        assert_eq!(["answered", "0"].map(|id| searches.check(id)), [not, Ok(())]);
     }
 }

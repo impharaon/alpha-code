@@ -4,9 +4,13 @@
 use codepuppy_extensions::own_plugin::ONE_CONNECTOR_NEEDED;
 use codepuppy_ui::components::Text;
 
+use super::search::all_answer;
 use super::*;
 
 const REPORT: &str = "---\nname: weekly\ndescription: Write my weekly report\n---\nThree lines, no more.\n";
+/// 周报 and 数据库, as the sources are asked for them.
+const WEEKLY: &str = "%E5%91%A8%E6%8A%A5";
+const DATABASE: &str = "%E6%95%B0%E6%8D%AE%E5%BA%93";
 
 /// What the tool is called with after the search `search`: a skill in `text`, or whatever `files` are.
 fn draft(search: &str, files: Value) -> Value {
@@ -74,7 +78,7 @@ fn what_the_assistant_made_is_the_users_own_once_they_allowed_it_and_is_switched
     let (desk, engine) = (Desk::new("made-in-the-chat"), CountingIdleEngine::default());
     desk.has_a_folder();
     let mut rt = chat_of(&desk, &engine);
-    // Before the places were asked, and while one of them does not say what it has, nothing is made.
+    // Before the sources were asked, and while one of the five does not say what it has, nothing is made.
     let too_early = |rt: &Runtime<WindowShell>, search: &str| {
         let (code, detail) = why_not(rt, request(&report(search, REPORT)));
         assert_eq!(code, "not-searched", "{detail}");
@@ -83,6 +87,9 @@ fn what_the_assistant_made_is_the_users_own_once_they_allowed_it_and_is_switched
     let (unanswered, _) = searches(&rt, "周报");
     too_early(&rt, &unanswered);
     desk.web.publish(1, &[Offer::connector(false)]);
+    let (catalogue_alone, _) = searches(&rt, "周报");
+    too_early(&rt, &catalogue_alone);
+    all_answer(&desk, &[WEEKLY]);
     let (search, found) = searches(&rt, "周报");
     assert_eq!(found, 0);
 
@@ -170,6 +177,7 @@ fn what_was_made_otherwise_than_the_card_said_or_wrongly_is_not_installed() {
     let (desk, engine) = (Desk::new("made-wrongly"), CountingIdleEngine::default());
     desk.has_a_folder();
     desk.web.publish(1, &[Offer::connector(false)]);
+    all_answer(&desk, &[WEEKLY]);
     let mut rt = chat_of(&desk, &engine);
     let (search, _) = searches(&rt, "周报");
 
@@ -205,6 +213,7 @@ fn what_the_catalogue_has_under_the_same_name_is_installed_from_there() {
     desk.has_a_folder();
     let offer = Offer::connector(false);
     desk.web.publish(1, std::slice::from_ref(&offer));
+    all_answer(&desk, &[DATABASE]);
     let mut rt = chat_of(&desk, &engine);
     let (search, _) = searches(&rt, "数据库");
     let entry = &offer.definition["entries"][0];

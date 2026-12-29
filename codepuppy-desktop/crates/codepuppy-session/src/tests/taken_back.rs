@@ -249,6 +249,26 @@ fn a_waiting_message_goes_on_in_the_composer_it_was_taken_back_in() {
     }
 }
 
+/// Neither of the two texts loses a space at its ends: the code in them keeps its indentation. Only where nothing is
+/// written yet does nothing stand before it.
+#[test]
+fn both_texts_stay_as_they_were_written() {
+    let chat = key(1, Some("ses_1"));
+    for (since, whole) in [
+        ("    return x", "    return x\n\n    return y\n"),
+        ("if x:\n    return x\n", "if x:\n    return x\n\n\n    return y\n"),
+        (" \n", "    return y\n"),
+    ] {
+        let (mut sessions, ids, mut engine) = (SessionService::new(), SequentialIdMint::default(), Engine::default());
+        writes(&mut sessions, &chat, "    return y\n");
+        let item = engine.gets(&mut sessions, &ids, &chat);
+        writes(&mut sessions, &chat, since);
+        sessions.take_back_waiting(&chat, &item, dir());
+        engine.goes_on(&mut sessions);
+        assert_eq!(has(&sessions, &chat).0, whole, "{since:?}");
+    }
+}
+
 /// The engine is at it by then: it is in the chat and in no composer, and what is written there stays as it is.
 #[test]
 fn a_message_the_engine_was_at_first_comes_back_nowhere() {

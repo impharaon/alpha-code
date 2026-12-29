@@ -191,10 +191,7 @@ impl Draft {
 
     /// What was written `later` goes behind what is here, with everything it takes along. What was chosen for it counts.
     pub(crate) fn goes_on_with(&mut self, later: Self) {
-        let before = self.text.trim();
-        if !later.text.trim().is_empty() {
-            self.text = if before.is_empty() { later.text } else { format!("{before}\n\n{}", later.text) };
-        }
+        self.text = on_its_way::joined(&self.text, &later.text);
         for file in later.attachments {
             if !self.attachments.iter().any(|kept| kept.url == file.url) {
                 self.attachments.push(file);

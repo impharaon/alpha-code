@@ -51,6 +51,7 @@ use codepuppy_contracts::runtime::{
 };
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_engine::configuration::{ConfigurationUse, HandOver, InEffect};
+use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
@@ -82,22 +83,24 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
-use codepuppy_extensions::conversion::local::LocalFileRefusal;
+use codepuppy_extensions::conversion::local::{ConvertedLocal, LocalFileRefusal};
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition, cloud_entries, connector_definitions,
 };
+use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
 use codepuppy_extensions::foreign_import::{
     CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, ForeignBatchItem, ForeignFailure, ForeignInstallDecision,
     ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
-    project_existing_entries,
+    prepare_foreign_secrets, project_existing_entries,
 };
 use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
+use codepuppy_extensions::host_names::{Part, host_names};
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
 use codepuppy_extensions::install_desk::{self, InstallDesk};
 use codepuppy_extensions::kept_catalog;
@@ -106,6 +109,7 @@ use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
 use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
+use codepuppy_extensions::provenance::InstalledAs;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
 pub use codepuppy_extensions::secrets::PackageCredential;
@@ -123,6 +127,7 @@ use codepuppy_extensions::supervisor::{
     TripReason, Unrecorded,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
+use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
     make_executable,
@@ -616,6 +621,8 @@ pub struct CustomizationServices {
     pub launcher: Option<Arc<dyn ConnectorLauncher>>,
     /// The folder of the packages this app comes with.
     pub preinstalled: Option<PathBuf>,
+    /// On what terms the command of a marketplace says where a plugin is.
+    pub terms: Option<Arc<OutsideTerms>>,
 }
 
 impl Default for CustomizationServices {
@@ -627,6 +634,7 @@ impl Default for CustomizationServices {
             authorizer: None,
             launcher: None,
             preinstalled: None,
+            terms: None,
         }
     }
 }
@@ -826,12 +834,13 @@ impl CatalogFetch {
 }
 
 type Files = BTreeMap<String, Vec<u8>>;
+type Keys = BTreeMap<String, Redacted<String>>;
 
 /// Where the files of a package come from.
 enum PackageSource {
     Catalog(Offer),
-    /// The user picked a file; they are what it was converted to.
-    Import(Files),
+    /// From elsewhere: they are what it was converted to, and these are the keys that stood in it.
+    Import(Files, Keys),
 }
 
 /// What an install was agreed to as. It goes with the install through every step of it.
@@ -864,6 +873,7 @@ pub struct PackageFiles {
     code: Option<(HostCodeRuntime, String)>,
     /// The publication it was taken from; `None` for an import.
     set: Option<Arc<CoherentCatalogSet>>,
+    keys: Keys,
     order: InstallOrder,
 }
 
@@ -904,7 +914,7 @@ fn checked_files(
     packages: &Path,
 ) -> Result<CheckedFiles, CustomizationError> {
     let files = match source {
-        PackageSource::Import(files) => files,
+        PackageSource::Import(files, _) => files,
         PackageSource::Catalog(Offer { package, .. }) => {
             let here = unpacked(&packages.join(definition.content.digest().to_hex()), definition);
             here.map_or_else(|| fetch_files(http, &package), Ok)?
@@ -926,9 +936,9 @@ impl PackageFetch {
     /// installed: the ledger names it once it is committed, and sweeps it away otherwise.
     pub fn run(self) -> Result<PackageFiles, CustomizationError> {
         let Self { http, definition, source, packages, runtime, order } = self;
-        let set = match &source {
-            PackageSource::Import(_) => None,
-            PackageSource::Catalog(offer) => Some(Arc::clone(&offer.set)),
+        let (set, keys) = match &source {
+            PackageSource::Import(_, keys) => (None, keys.clone()),
+            PackageSource::Catalog(offer) => (Some(Arc::clone(&offer.set)), Keys::new()),
         };
         let (files, code) = match checked_files(http.as_ref(), &definition, source, &packages) {
             Ok(checked) => checked,
@@ -937,7 +947,7 @@ impl PackageFetch {
                 return Err(error);
             }
         };
-        let package = PackageFiles { definition, files, code, set, order };
+        let package = PackageFiles { definition, files, code, set, keys, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
         package
             .trees(&packages, &runtime)
@@ -987,13 +997,20 @@ fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
     ForeignFailure::from_install_error(kind)
 }
 
-fn component_records(definition: &PackageDefinition, runtime: Option<&HostCodeRuntime>) -> Vec<ComponentRecord> {
+/// The parts of `definition`, each under the one of `names` at its place, or else as its author calls it.
+fn component_records(
+    definition: &PackageDefinition,
+    names: Vec<String>,
+    runtime: Option<&HostCodeRuntime>,
+) -> Vec<ComponentRecord> {
+    let names = names.into_iter().map(Some).chain(std::iter::repeat(None));
     definition
         .entries
         .iter()
-        .map(|entry| ComponentRecord {
+        .zip(names)
+        .map(|(entry, name)| ComponentRecord {
             kind: entry.kind,
-            name: entry.name.clone(),
+            name: name.unwrap_or_else(|| entry.name.clone()),
             entry_id: entry.id.clone(),
             component_digest: definition.digest,
             enabled: true,
@@ -1070,6 +1087,13 @@ struct PendingConsent {
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
+}
+
+/// A `plugin` from elsewhere, as it is installed in `scope`, with the `keys` that stood in it.
+fn imported(plugin: ConvertedPlugin, keys: Keys, scope: LedgerScope) -> Result<PendingConsent, CustomizationError> {
+    let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+    let source = PackageSource::Import(accepted.files, keys);
+    Ok(PendingConsent { definition: Arc::new(accepted.definition), notices: accepted.notices, scope, source })
 }
 
 /// Where the packages of the data root live.
@@ -2021,12 +2045,21 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
-        self.save_loads(at);
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
         let (options, secrets) = entered.saved_over(&package.options);
-        self.db(at)?.save_package_config(key, &PackageConfig { options, secrets }, at)?;
+        self.save_config(key, &PackageConfig { options, secrets }, at)
+    }
+
+    fn save_config(
+        &mut self,
+        key: &PackageKey,
+        config: &PackageConfig,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
+        self.save_loads(at);
+        self.db(at)?.save_package_config(key, config, at)?;
         self.settle(at)
     }
 
@@ -2167,6 +2200,12 @@ impl ExtensionsHost {
         self.skills = SkillConsents::default();
     }
 
+    /// What extensions from outside the catalogue are read by.
+    pub(super) fn sources(&self) -> SystemSources {
+        let CustomizationServices { http, terms, .. } = &self.services;
+        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone())
+    }
+
     /// What a refresh asks the published catalog for.
     pub fn catalog_fetch(&self) -> Result<CatalogFetch, CustomizationError> {
         match (&self.services.catalog, self.shelf.trust()) {
@@ -2291,55 +2330,74 @@ impl ExtensionsHost {
     /// are; what a closed one was asked is dropped.
     pub fn request_install(
         &mut self,
-        (window, account): (WindowId, AccountEpoch),
+        by: (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         id: &PackageId,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        if !self.installs.is_here(account) {
-            return Err(CustomizationError::ConsentChanged);
-        }
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let subject = InstallSubject::of(&definition, scope.project_path());
-        if let Some(install) = self.installs.on_its_way(&subject, account) {
-            return Ok(InstallStep::OnItsWay(install));
-        }
-        let consent = InstallConsent::Package;
-        let asks = self.decide(&definition, scope.project_path(), consent, false) == InstallDecision::AsksUser;
-        let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, notices: Vec::new(), scope, source };
-        if !asks {
-            let answer = self.installs.take_question(&subject, account);
-            return self.go_on(install, answer, consent, account);
-        }
-        self.installs.ask((window, account), open, subject, install);
-        Ok(InstallStep::AwaitsConsent)
+        let install = PendingConsent { definition, notices: Vec::new(), scope, source: PackageSource::Catalog(offer) };
+        self.request(by, open, install, false)
     }
 
-    /// Asks `window` to agree to a plugin converted from another ecosystem. Nothing of it is written
+    /// Asks a window to agree to a plugin converted from another ecosystem. Nothing of it is written
     /// before (ADR-023#import).
     pub fn request_import(
         &mut self,
-        (window, account): (WindowId, AccountEpoch),
+        by: (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         plugin: ConvertedPlugin,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
+        self.request(by, open, imported(plugin, Keys::new(), scope)?, true)
+    }
+
+    /// Starts the install of an extension a window got from a source as [`Self::request_install`] starts one: as the
+    /// catalogue's own where that is the same, or in the place of one from elsewhere that is.
+    pub fn request_found(
+        &mut self,
+        by: (WindowId, AccountEpoch),
+        open: &BTreeSet<WindowId>,
+        mut made: ConvertedLocal,
+        scope: LedgerScope,
+    ) -> Result<InstallStep, CustomizationError> {
+        let (id, facts) = (made.plugin.package_id(), PackageFacts::of(&made.plugin.definition));
+        let others = self.committed.packages.iter().filter(|row| !row.is_from_catalog);
+        let others = others.map(|row| (&row.key.id, row.facts.as_ref()));
+        match InstalledAs::of((&id.map_err(CustomizationError::Import)?, &facts), &self.shelf, others) {
+            InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
+            InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
+            InstalledAs::Itself => {}
+        }
+        let keys = prepare_foreign_secrets(&made.secrets).map_err(CustomizationError::Setting)?;
+        self.request(by, open, imported(made.plugin, keys, scope)?, false)
+    }
+
+    /// Goes on with `install`, once the user of `window` agreed where that `needs_consent` or runs its own code.
+    fn request(
+        &mut self,
+        (window, account): (WindowId, AccountEpoch),
+        open: &BTreeSet<WindowId>,
+        install: PendingConsent,
+        needs_consent: bool,
+    ) -> Result<InstallStep, CustomizationError> {
         if !self.installs.is_here(account) {
             return Err(CustomizationError::ConsentChanged);
         }
-        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
-        let source = PackageSource::Import(accepted.files);
-        let definition = Arc::new(accepted.definition);
-        let subject = InstallSubject::of(&definition, scope.project_path());
+        let (definition, project) = (&install.definition, install.scope.project_path());
+        let subject = InstallSubject::of(definition, project);
         if let Some(install) = self.installs.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let install = PendingConsent { definition, notices: accepted.notices, scope, source };
-        self.installs.ask((window, account), open, subject, install);
-        Ok(InstallStep::AwaitsConsent)
+        let consent = InstallConsent::Package;
+        if needs_consent || self.decide(definition, project, consent, false) == InstallDecision::AsksUser {
+            self.installs.ask((window, account), open, subject, install);
+            return Ok(InstallStep::AwaitsConsent);
+        }
+        let answer = self.installs.take_question(&subject, account);
+        self.go_on(install, answer, consent, account)
     }
 
     /// Goes on with an install the user of `account` agreed to as `consent` says, unless there is nothing to install.
@@ -2351,14 +2409,20 @@ impl ExtensionsHost {
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
         let PendingConsent { definition, scope, source, .. } = agreed;
+        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         if self.decide_now(&definition, scope.project_path(), consent, false)? == InstallDecision::IsThere {
+            // A key that is another one by now changes nothing else about it.
+            if let PackageSource::Import(_, keys) = source
+                && !keys.is_empty()
+            {
+                self.save_config(&key, &PackageConfig { options: BTreeMap::new(), secrets: keys }, self.last_seen)?;
+            }
             answer.installed();
             return Ok(InstallStep::IsThere);
         }
         // The ledger is there before any file is: its next recovery clears what an end in between leaves.
         self.db(self.last_seen)?;
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
-        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let removals = self.removals.stamp(&key);
         self.installs.begin(InstallSubject::of(&definition, scope.project_path()), account, &answer);
         Ok(InstallStep::Fetch(Box::new(PackageFetch {
@@ -2436,7 +2500,7 @@ impl ExtensionsHost {
 
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
-        let PackageFiles { definition, code, set, order, .. } = package;
+        let PackageFiles { definition, code, set, keys, order, .. } = package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
@@ -2457,6 +2521,19 @@ impl ExtensionsHost {
             _ => {}
         }
         let previous = self.committed.packages.iter().find(|row| row.key == key);
+        let is_listed = set.is_some();
+        let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != key);
+        // What the catalogue lists is made to go together.
+        let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
+        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).collect();
+        let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
+        let parts = definition.entries.iter().map(|part| Part {
+            id: &part.id,
+            kind: part.kind,
+            name: &part.name,
+            held: held(&part.id),
+        });
+        let names = host_names(&definition.id, is_listed, &parts.collect::<Vec<_>>(), &others);
         let (runtime, source_key) = code.as_ref().map(|(runtime, source)| (runtime, source.clone())).unzip();
         let grants = source_key.iter().filter(|_| *consent == InstallConsent::Definition).map(|source| GrantRecord {
             capability: HOST_CODE_CAPABILITY.to_owned(),
@@ -2472,20 +2549,21 @@ impl ExtensionsHost {
             } else {
                 DesiredState::Disabled
             },
-            install_metadata_json: set.is_some().then(|| {
+            install_metadata_json: is_listed.then(|| {
                 json!({ "installChannel": { "kind": "catalog", "catalogId": definition.id.as_str() } }).to_string()
             }),
             preinstalled: *scope == LedgerScope::Global
                 && PREINSTALL_SEED.contains(&definition.id.as_str())
                 && !self.is_tombstoned(&definition.id)?,
-            components: component_records(definition, runtime),
+            components: component_records(definition, names, runtime),
             grants: grants.collect(),
             source_key,
             scope: scope.clone(),
         };
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let trees = package.trees(&roots.packages, &roots.runtime);
-        self.install_with(&install, &trees, None, at)?;
+        let config = PackageConfig { options: BTreeMap::new(), secrets: keys.clone() };
+        self.install_with(&install, &trees, Some(&config).filter(|config| !config.secrets.is_empty()), at)?;
         Ok(true)
     }
 
@@ -2620,7 +2698,7 @@ impl ExtensionsHost {
             desired_state: if is_on { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
-            components: component_records(definition, None),
+            components: component_records(definition, Vec::new(), None),
             grants: Vec::new(),
             source_key: None,
             scope,
@@ -2763,8 +2841,9 @@ fn seen_skill(key: &SkillKey, server_name: &str, entry: &RemoteSkill, root: Opti
 // ledger's types to it and back.
 
 /// Admits `install` through the extensions domain and returns the row it derived, with the fields
-/// admission passes through unchanged taken from `install`.
+/// admission passes through unchanged taken from `install`, and what its parts are called here.
 fn admit(install: &PackageInstall) -> Result<PackageInstall, InstallRefusal> {
+    let called = |id: &str| install.components.iter().find(|part| part.entry_id == id).map(|part| part.name.clone());
     let admitted = admission::admit(&PackageAdmissionInput {
         package_id: install.package_id.clone(),
         target_scope: install.scope.install_scope(),
@@ -2805,7 +2884,7 @@ fn admit(install: &PackageInstall) -> Result<PackageInstall, InstallRefusal> {
             .into_iter()
             .map(|component| ComponentRecord {
                 kind: component.kind,
-                name: component.name,
+                name: called(&component.entry_id).unwrap_or(component.name),
                 entry_id: component.entry_id,
                 component_digest: component.component_digest,
                 enabled: component.enabled,

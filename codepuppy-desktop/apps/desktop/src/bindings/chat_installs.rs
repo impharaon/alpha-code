@@ -13,6 +13,7 @@ use feature_customization::Reading;
 
 use super::customization::{name_of, status};
 use super::problems::action;
+use super::sources::source;
 use crate::application::extensions_host::{ExtensionsView, PackageView};
 use crate::application::language;
 
@@ -141,7 +142,7 @@ fn installed(row: &PackageView, catalog: &I18nCatalog) -> (String, (IconName, St
     let tools = (row.standing.state() == PackageRuntimeState::Works && tools > 0)
         .then(|| catalog.filled(Message::InstallTools, &tools.to_string()));
     let about = [Some(catalog.text(kind).to_owned()), tools].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let from = if package.is_from_catalog { Message::InstallFromHub } else { Message::CustomizationFromFolder };
+    let from = if package.is_from_catalog { Message::InstallFromHub } else { source(facts.provenance.kind) };
     let from = catalog.text(from);
     let from = match facts.is_hosted() {
         Some(true) => (IconName::Cloud, catalog.filled(Message::InstallRunsElsewhere, from)),
@@ -344,6 +345,7 @@ mod tests {
         let on = Standing { is_on: true, allowed: Ok(()), waits: None, is_signed_in: false, works: Works::Yes };
         let git = |standing: Standing| {
             let facts = PackageFacts::of(&json!({
+                "source": { "kind": "folder", "locator": "/me/git" },
                 "entries": [{ "kind": "mcp", "id": "mcp:git", "sourceName": "git", "transport": "stdio" }],
                 "presentation": { "tools": ["status", "log"] },
             }));

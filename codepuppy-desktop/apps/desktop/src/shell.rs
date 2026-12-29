@@ -73,6 +73,8 @@ pub(crate) enum SystemAsk {
     ChooseFolder { start: Option<PathBuf> },
     /// The user chooses the folder for what this task in the cloud makes.
     TaskFolder(TaskKey),
+    /// The user chooses the folder of an extension.
+    ExtensionFolder,
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
@@ -989,6 +991,7 @@ impl WindowShell {
             }
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
+            | SystemAsk::ExtensionFolder
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
             | SystemAsk::Place { .. }
@@ -1000,6 +1003,15 @@ impl WindowShell {
                 tx.open_folder(options, |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
                     shell.host.folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::ExtensionFolder => {
+                let title = I18nCatalog::new(locale).text(Message::CustomizationChooseFolder).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+                tx.open_folder(options, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.extension_folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
                 });
             }
             SystemAsk::SaveCopy { file, name } => {

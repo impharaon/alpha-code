@@ -21,6 +21,7 @@ use codepuppy_extensions::foreign_import::{
     ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
+use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -31,7 +32,7 @@ use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
     BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
-    OptionValue, OwnConnectorField, PageDialog, Reading, Shown, SkillRef, option_field,
+    OptionValue, OwnConnectorField, PageDialog, Reading, SOURCE_ADDRESS_KEY, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
@@ -42,9 +43,11 @@ use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
 use crate::bindings::sidebar::PackageList;
+use crate::shell::SystemAsk;
 use crate::windows::PageTextField;
 
 mod project_trust;
+mod sources;
 
 use self::project_trust::ProjectAsked;
 pub(crate) use self::project_trust::{ProjectAnswer, ProjectQuestion};
@@ -110,6 +113,8 @@ enum Awaited {
     Package(PackageId),
     /// The connector the window typed.
     OwnConnector,
+    /// What the window asked of a source outside the catalogue.
+    Source(Asked),
     Other,
 }
 
@@ -170,6 +175,8 @@ pub struct CustomizationWindow {
     own_refused: Option<OwnConnectorRefusal<BaseUrlRejection>>,
     /// Discovered Claude Code and Codex setup entries for this window's import dialog.
     foreign: ForeignImportSession,
+    /// What the window adds from outside the catalogue.
+    sources: SourceDesk,
     /// What the window has in the field for the words of an ability of the engine.
     builtin_text: String,
     /// The presses of the window that are not answered yet, by their number.
@@ -190,6 +197,9 @@ impl WindowPart for CustomizationWindow {
             self.own_connector = left.own_connector;
         }
         self.waiting.extend(left.waiting);
+        if self.sources == SourceDesk::default() {
+            self.sources = left.sources;
+        }
         self.said = self.said.take().or(left.said);
         // What was typed is of the package that is shown.
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
@@ -237,8 +247,8 @@ impl CustomizationWindow {
         self.tab
     }
 
-    pub const fn dialog(&self) -> Option<PageDialog> {
-        self.dialog
+    pub fn dialog(&self) -> Option<PageDialog> {
+        if self.sources.is_open() { Some(PageDialog::Source) } else { self.dialog }
     }
 
     /// The dialog the field keyed `key` is in, and what it is about.
@@ -248,9 +258,10 @@ impl CustomizationWindow {
             PageDialog::Import => key == IMPORT_INPUT_KEY,
             PageDialog::OwnConnector => OwnConnectorField::from_key(key).is_some(),
             PageDialog::Rewrite(_) => key == BUILTIN_TEXT_KEY,
+            PageDialog::Source => key == SOURCE_ADDRESS_KEY,
             PageDialog::DisableDefault | PageDialog::Defaults => false,
         };
-        Some((&self.shown, self.dialog.filter(is_in)?))
+        Some((&self.shown, self.dialog().filter(is_in)?))
     }
 
     pub fn search(&self) -> &str {
@@ -258,7 +269,10 @@ impl CustomizationWindow {
     }
 
     fn open(&mut self, dialog: PageDialog) {
-        self.dialog = Some(dialog);
+        match dialog {
+            PageDialog::Source => self.sources.open(),
+            dialog => self.dialog = Some(dialog),
+        }
         self.opened += 1;
     }
 
@@ -278,6 +292,7 @@ impl CustomizationWindow {
     fn show(&mut self, shown: Shown) {
         let before = self.selected().cloned();
         (self.shown, self.tab, self.dialog) = (shown, 0, None);
+        self.sources.close();
         if self.selected() != before.as_ref() {
             self.option_drafts.clear();
         }
@@ -317,6 +332,10 @@ impl CustomizationWindow {
         &self.foreign
     }
 
+    pub const fn sources(&self) -> &SourceDesk {
+        &self.sources
+    }
+
     pub fn builtin_text(&self) -> &str {
         &self.builtin_text
     }
@@ -324,7 +343,7 @@ impl CustomizationWindow {
     /// What the page says of the presses of the window: that one is on its way which has no place of its own to
     /// say so, or what the last ended in.
     pub fn notice(&self) -> Option<Said> {
-        if self.waiting.values().any(|awaited| *awaited == Awaited::Other) {
+        if self.sources.works_on_page() || self.waiting.values().any(|awaited| *awaited == Awaited::Other) {
             return Some(Said::new(ToastLook::Busy, Message::CommonLoading));
         }
         self.said.clone()
@@ -344,11 +363,18 @@ impl CustomizationWindow {
         self.waiting.values().any(|awaited| matches!(awaited, Awaited::Package(package) if package == id))
     }
 
+    /// [`Self::waits_for`] of a package that is only known by the words of a source.
+    pub fn installs(&self, id: &str) -> bool {
+        self.waiting.values().any(|awaited| matches!(awaited, Awaited::Package(package) if package.as_str() == id))
+    }
+
     /// The press `number` came to this. What the window was asked since goes on.
     fn answer(&mut self, number: u64, said: Option<Said>) {
-        if self.waiting.remove(&number).is_some() {
-            self.tell(said);
+        let Some(awaited) = self.waiting.remove(&number) else { return };
+        if let Awaited::Source(asked) = awaited {
+            self.sources.give_up(asked);
         }
+        self.tell(said);
     }
 
     fn tell(&mut self, said: Option<Said>) {
@@ -816,7 +842,8 @@ impl ExtensionsScope {
                     effects.settle(ExtensionsEffect::AnswerJoined);
                     Step::GoesOn
                 }
-                InstallStep::AwaitsConsent | InstallStep::IsThere => Step::Ends(None),
+                InstallStep::IsThere => own.installed(press, installing),
+                InstallStep::AwaitsConsent => Step::Ends(None),
             },
         )
     }
@@ -1963,6 +1990,7 @@ impl DesktopHost {
                     import_path: typed.import_path,
                     own_connector: typed.own_connector,
                     search: typed.search,
+                    sources: typed.sources,
                     builtin_text: typed.builtin_text,
                     ..drawn.clone()
                 };
@@ -2057,7 +2085,11 @@ impl DesktopHost {
             CustomizationAction::CloseDialog => {
                 page.dialog = None;
                 page.option_drafts.clear();
+                page.sources.close();
             }
+            CustomizationAction::ChooseFolder => core.windows.ask_system(window, SystemAsk::ExtensionFolder),
+            CustomizationAction::AddFromAddress => core.add_from_address(window)?,
+            CustomizationAction::AddFromMarket(at) => core.add_from_market(window, at)?,
             CustomizationAction::ReadAgain => match core.extensions.reading() {
                 Reading::Failed => core.retry_extensions()?,
                 // An open ledger stays open: what it has under way goes on.
@@ -2394,6 +2426,8 @@ mod tests {
     use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
+
+    mod sources;
 
     const NOW: i64 = 1_765_000_000_000;
     const DAY: i64 = 86_400_000;
@@ -3131,6 +3165,7 @@ mod tests {
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
                 preinstalled: None,
+                terms: None,
             }
         }
 
@@ -6031,6 +6066,7 @@ mod tests {
             authorizer: Some(Arc::<SignIn>::clone(&desk.user)),
             launcher: Some(Arc::<Launcher>::clone(&desk.launcher)),
             preinstalled: None,
+            terms: None,
         };
         rt.state.host().connect_customization(services).unwrap();
         settle(&mut rt);

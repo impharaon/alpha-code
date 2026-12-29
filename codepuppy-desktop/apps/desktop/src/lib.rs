@@ -49,6 +49,7 @@ pub mod bindings {
     pub mod review;
     pub mod settings;
     pub mod sidebar;
+    pub(crate) mod sources;
     pub mod status;
     pub(crate) mod tool_rules;
     pub mod updates;

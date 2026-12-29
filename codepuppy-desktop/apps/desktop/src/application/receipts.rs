@@ -605,6 +605,7 @@ mod tests {
             .into_iter()
             .chain(reads)
             .chain(LaneName::REQUESTS)
+            .chain(LaneName::SOURCES)
             .map(|lane| format!("{lane:?}"))
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

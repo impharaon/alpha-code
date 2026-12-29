@@ -8,14 +8,16 @@ use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, ProjectId}
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_extensions::assistant::{Author, Found, InstallPlan, Reaches, search};
 use codepuppy_extensions::catalog::{CatalogPackage, PluginCatalog};
-use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, Goes, InstallFailure, InstallFault};
+use codepuppy_extensions::chat_install::{
+    ChatInstall, ChatInstallFailure, Goes, InstallFailure, InstallFault, NoInstall, RestsOn, Shown,
+};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::container::DockerState;
-use codepuppy_extensions::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds};
+use codepuppy_extensions::declared::ONE_CONNECTOR_NEEDED;
+use codepuppy_extensions::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition};
 use codepuppy_extensions::governance::InstallSubject;
 use codepuppy_extensions::install_desk::InstallAnswer;
 use codepuppy_extensions::key::PackageKey;
-use codepuppy_extensions::own_plugin::ONE_CONNECTOR_NEEDED;
 use codepuppy_extensions::provenance::{NotRunning, NotRunningReason, SourceKind};
 use codepuppy_extensions::settings::SettingKind;
 use codepuppy_extensions::sources::search::{Failed, Outside, Told};
@@ -122,7 +124,10 @@ fn a_search_is_answered_with_what_was_found_and_with_every_place_that_said_nothi
     candidates[of_registry].found.image = Some(String::from("docker.io/a/b:1"));
     candidates[of_npm].found.is_hosted = None;
 
-    let failed = |why| Failed { why, at: UtcTimestamp::from_epoch_millis(0), is_open: false, is_copied: false };
+    let failed = |why| {
+        let at = UtcTimestamp::from_epoch_millis(0);
+        Failed { why, at, reference: String::from("ref_1"), is_open: false, is_copied: false }
+    };
     let failures = [
         failed(SourceRefusal::Fetch(FetchFault::Slow)),
         failed(SourceRefusal::Fetch(FetchFault::Http(503))),
@@ -255,13 +260,26 @@ fn an_install_card_is_told_what_it_is_about_or_that_nobody_knows() {
     let Ok(SidecarInbound::HubInstallSubject(request)) = taken(KIND, message.clone()) else { panic!() };
     assert_eq!(request.subject, InstallSubjectRef::Reference(String::from("mcp:git")));
     assert_eq!((request.scope, request.directory.as_deref()), (Some(InstallSubjectScope::ThisProject), Some("/w")));
+    assert_eq!(request.project(), Some(CanonicalDirectory::new("/w").unwrap()));
+    let for_all = HubInstallSubjectRequest { scope: Some(InstallSubjectScope::AllProjects), ..request.clone() };
+    let nowhere = HubInstallSubjectRequest { directory: Some(String::from("w")), ..request.clone() };
+    assert_eq!([for_all, nowhere].map(|request| request.project()), [None, None]);
     assert_eq!(request.connector.and_then(|connector| connector.loopback_ports), Some(vec![8080]));
 
+    let of = |plan: InstallPlan, definition: &PackageDefinition| {
+        let PackageDefinition { id, digest, .. } = definition.clone();
+        HubInstallSubjectReply::of(Ok(Shown { id, digest, plan, rests_on: RestsOn::default() }))
+    };
     let shown = |id: &str| {
         let package = package(id);
-        HubInstallSubjectReply::shown(InstallPlan::of(&package, "zh"), &package.definition.digest)
+        of(InstallPlan::of(&package, "zh"), &package.definition)
     };
-    let dev_kit = package("package:dev-kit").definition.clone();
+    let failed = |failure| HubInstallSubjectReply::of(Err(NoInstall { failure, detail: String::from("not told") }));
+    let mut own: Value = serde_json::from_str(&package("package:dev-kit").definition.json).unwrap();
+    own["source"] = json!({ "kind": "created", "locator": "dev-kit" });
+    let own = PackageDefinition::read(&own).unwrap();
+    let mut from_npm = InstallPlan::of(&package("mcp:git"), "zh");
+    (from_npm.from, from_npm.publisher) = (SourceKind::Npm, None);
     let mut everywhere = InstallPlan::of(&package("mcp:git"), "zh");
     everywhere.reaches = vec![
         Reaches::Ports { name: String::from("Sketchpad"), ports: vec![9876, 9877] },
@@ -271,10 +289,11 @@ fn an_install_card_is_told_what_it_is_about_or_that_nobody_knows() {
     let sent = [
         shown("mcp:git"),
         shown("package:supabase"),
-        HubInstallSubjectReply::shown(everywhere, &Sha256Digest::hash_bytes(b"")),
-        HubInstallSubjectReply::shown(InstallPlan::of_own(&dev_kit, "zh"), &dev_kit.digest),
-        HubInstallSubjectReply::failed(InstallSubjectFailure::UnknownEntry),
-        HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable),
+        of(everywhere, &own),
+        of(InstallPlan::of_other(&own, None, "zh"), &own),
+        of(from_npm, &own),
+        failed(ChatInstallFailure::UnknownId),
+        failed(ChatInstallFailure::SourceUnreachable),
     ]
     .map(|reply| answered(KIND, message.clone(), &HostReply::HubInstallSubject(reply)));
     assert_eq!(parsed_by(&sent.clone().map(|sent| ("parseHubInstallSubjectReply", sent))), sent);
@@ -290,6 +309,8 @@ fn an_install_card_is_told_what_it_is_about_or_that_nobody_knows() {
     let ways: Vec<_> = sent[2]["subject"]["connects"].as_array().unwrap().iter().map(|way| &way["kind"]).collect();
     assert_eq!(ways, ["ports", "app", "container"]);
     assert_eq!((&sent[3]["subject"]["source"], sent[3]["subject"].get("publisher")), (&json!("created"), None));
+    assert_eq!(sent[4]["subject"]["source"], "opencode-npm");
+    assert_eq!([&sent[5]["code"], &sent[6]["code"]], ["unknown_entry", "unavailable"]);
 }
 
 /// The tool asks for its card, is asked about by the engine and hands on what it made, each in a message of its own.
@@ -330,12 +351,22 @@ fn what_the_assistant_made_is_one_draft_in_all_that_is_said_of_it() {
         let Ok(SidecarInbound::HubInstall(install)) = taken(INSTALL, message) else { panic!() };
         assert_eq!(install.asked(), told);
     }
-    // One that is listed goes by its id, and what is neither is no install.
-    let listed = HubInstallSubjectRequest::of_call(&json!({ "id": "mcp:git" })).unwrap();
-    assert_eq!(
-        (listed.asked(), listed.scope),
-        (AskedInstall::Listed("mcp:git"), Some(InstallSubjectScope::AllProjects))
-    );
+    // One that somebody has goes by its id, and what is neither is no install.
+    let id = "npm:kit@1.0.0";
+    for needs in [&json!({}), &needs] {
+        let told = AskedInstall::Listed { id, needs: needs.as_object().unwrap().clone() };
+        let call = HubInstallSubjectRequest::of_call(&with(&json!({ "id": id }), needs)).unwrap();
+        assert_eq!((call.asked(), call.scope), (told.clone(), Some(InstallSubjectScope::AllProjects)));
+        let connector = if *needs == json!({}) { json!({}) } else { json!({ "connector": needs }) };
+        let card = with(&json!({ "type": CARD, "id": 7, "ref": id, "scope": "all-projects" }), &connector);
+        let Ok(SidecarInbound::HubInstallSubject(card)) = taken(CARD, card) else { panic!() };
+        assert_eq!(card.asked(), told);
+        let message = json!({ "type": INSTALL, "id": 7, "requestId": "install_0001", "directory": "/work/repo",
+            "sessionID": "ses_1", "agent": "build", "ref": { "kind": "id", "id": id }, "scope": "all-projects" });
+        let message = json!({ "message": with(&message, &connector) });
+        let Ok(SidecarInbound::HubInstall(install)) = taken(INSTALL, message) else { panic!() };
+        assert_eq!(install.asked(), told);
+    }
     for neither in [json!({ "name": "kit" }), said(json!({})), Value::Null] {
         assert_eq!(HubInstallSubjectRequest::of_call(&neither), None, "{neither}");
     }

@@ -3,8 +3,9 @@
 
 use codepuppy_contracts::entities::{InstallScope, ProjectId};
 use codepuppy_contracts::session::InstallCall;
-use codepuppy_extensions::assistant::{InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
+use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches};
 use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat};
+use codepuppy_extensions::provenance::SourceKind;
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_ui::components::{Mark, Status};
 use codepuppy_ui::{BrandName, I18nCatalog, IconName, Locale, Message};
@@ -28,9 +29,13 @@ pub(crate) fn subject(plan: &InstallPlan, catalog: &I18nCatalog) -> (IconName, S
     (icon, catalog.filled(named, &plan.name))
 }
 
-/// Whom it is from, what it brings along and needs, and what of this computer it goes to: a line each.
+/// Whom it is from, what it brings along, what of that runs by itself, what it needs, and what of this computer it goes
+/// to: a line each.
 pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
-    let counted = |(count, words): (usize, Message)| (count > 0).then(|| catalog.filled(words, &count.to_string()));
+    let counted = |parts: &[(usize, Message)]| {
+        let parts = parts.iter().filter(|(count, _)| *count > 0);
+        parts.map(|(count, words)| catalog.filled(*words, &count.to_string())).collect::<Vec<_>>().join(" · ")
+    };
     let brings = [
         (plan.connectors, Message::InstallConnectors),
         (plan.skills, Message::InstallSkills),
@@ -38,7 +43,11 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
         (plan.commands, Message::InstallCommands),
         (plan.tools, Message::InstallTools),
     ];
-    let brings: Vec<String> = brings.into_iter().filter_map(counted).collect();
+    let runs_itself = [
+        (plan.hooks, Message::InstallHooks),
+        (plan.monitors, Message::InstallMonitors),
+        (plan.language_servers, Message::InstallLanguageServers),
+    ];
     let sign_in = plan.needs_sign_in.then(|| catalog.filled(Message::InstallNeedsSignIn, &plan.name));
     let key = plan.needs_key.then(|| catalog.text(Message::InstallNeedsKey).to_owned());
     let needs: Vec<String> = sign_in.into_iter().chain(key).collect();
@@ -46,18 +55,18 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
         Some(Publisher::CodePuppy) => Message::InstallFromCodePuppy,
         Some(Publisher::Official) => Message::InstallFromOfficial,
         Some(Publisher::Community) => Message::InstallFromCommunity,
-        None => match plan.origin {
-            Origin::At(Place::Catalog) => Message::InstallFromHub,
-            Origin::Own => Message::CustomizationSourceOwn,
-        },
+        None if plan.from == SourceKind::Catalog => Message::InstallFromHub,
+        None => source(plan.from),
     });
     let said = [
         (Message::InstallSource, source.to_owned()),
-        (Message::InstallContents, brings.join(" · ")),
+        (Message::InstallContents, counted(&brings)),
+        (Message::InstallRunsItself, counted(&runs_itself)),
         (Message::InstallNeeds, needs.join(" · ")),
     ];
     let said = said.into_iter().filter(|(_, what)| !what.is_empty()).map(|(words, what)| catalog.filled(words, &what));
-    said.chain(plan.reaches.iter().map(|reaches| goes_to(reaches, catalog))).collect()
+    let code = plan.runs_code.then(|| catalog.text(Message::CustomizationRunsCodeShort).to_owned());
+    said.chain(code).chain(plan.reaches.iter().map(|reaches| goes_to(reaches, catalog))).collect()
 }
 
 fn goes_to(reaches: &Reaches, catalog: &I18nCatalog) -> String {
@@ -174,6 +183,10 @@ pub(crate) fn card(call: &InstallCall, known: &Known<'_>, catalog: &I18nCatalog)
     let from = match call.source.as_deref() {
         Some("catalog") => Some(Message::InstallFromHub),
         Some("created") => Some(Message::CustomizationSourceOwn),
+        Some("claude-marketplace") => Some(Message::CustomizationSourceClaude),
+        Some("codex-marketplace") => Some(Message::CustomizationSourceCodex),
+        Some("opencode-npm") => Some(Message::CustomizationSourceNpm),
+        Some("mcp-registry") => Some(Message::CustomizationSourceRegistry),
         _ => None,
     };
     let from = from.map(|from| (IconName::CircleHelp, catalog.text(from).to_owned()));
@@ -264,13 +277,15 @@ mod tests {
     fn the_card_of_an_install_says_whom_it_is_from_what_it_brings_and_what_it_goes_to() {
         let plan = InstallPlan {
             name: "数据库".into(),
-            origin: Origin::At(Place::Catalog),
+            from: SourceKind::Catalog,
             kind: PackageKind::Package,
             publisher: Some(Publisher::Community),
             connectors: 2,
             skills: 1,
-            agents: 0,
-            commands: 0,
+            hooks: 2,
+            monitors: 1,
+            language_servers: 3,
+            runs_code: true,
             tools: 12,
             needs_sign_in: true,
             needs_key: true,
@@ -279,6 +294,7 @@ mod tests {
                 Reaches::App { identifier: "com.figma.Desktop".into() },
                 Reaches::Container { image: format!("mcp/postgres:1.2@sha256:{}", "a".repeat(64)) },
             ],
+            ..InstallPlan::default()
         };
         let zh = I18nCatalog::new(Locale::ZhCn);
         assert_eq!(subject(&plan, &zh), (IconName::Package, "数据库 扩展包".into()));
@@ -287,27 +303,28 @@ mod tests {
             [
                 "来源：第三方社区",
                 "内容：2 个连接器 · 1 个技能 · 12 个工具",
+                "会自动运行：2 个 hooks · 1 个后台监视 · 3 个语言服务",
                 "需要：登录 数据库 账户 · 填写密钥",
+                "运行代码 · 无沙盒",
                 "它会连接本机的 Postgres（端口 5432、5433）",
                 "它会连接本机正在运行的 com.figma.Desktop",
                 "它会用 Docker 运行 mcp/postgres:1.2",
             ]
         );
-        let bare = InstallPlan {
-            kind: PackageKind::Skill,
-            publisher: None,
-            connectors: 0,
-            tools: 0,
-            needs_sign_in: false,
-            needs_key: false,
-            reaches: Vec::new(),
-            ..plan
-        };
+        let bare =
+            InstallPlan { kind: PackageKind::Skill, name: plan.name.clone(), skills: 1, ..InstallPlan::default() };
         let en = I18nCatalog::new(Locale::EnUs);
         assert_eq!(subject(&bare, &en).1, "the 数据库 skill");
         assert_eq!(lines(&bare, &en), ["Source: Customization center", "Contents: Skills: 1"]);
-        let own = InstallPlan { origin: Origin::Own, ..bare };
-        assert_eq!(lines(&own, &zh), ["来源：我的插件", "内容：1 个技能"]);
+        for (from, words) in [
+            (SourceKind::Own, "来源：我的插件"),
+            (SourceKind::ClaudeMarket, "来源：Claude 插件市场"),
+            (SourceKind::CodexMarket, "来源：Codex 插件市场"),
+            (SourceKind::Npm, "来源：npm 插件包"),
+            (SourceKind::Registry, "来源：官方 MCP"),
+        ] {
+            assert_eq!(lines(&InstallPlan { from, ..bare.clone() }, &zh), [words, "内容：1 个技能"]);
+        }
     }
 
     /// What a card of `call` shows where `installed` is, as far as `ledger` was read: what it says of the extension and
@@ -357,10 +374,18 @@ mod tests {
             let failed = says(InstallStage::Failed(Some(code.to_owned())));
             assert_eq!(failed, ["Git", why, "", "", "未能安装", help], "{code}");
         }
-        let own = InstallCall { source: Some("created".into()), ..call(InstallStage::Asks) };
-        assert_eq!(shown(&own, Vec::new(), Reading::Known)[2], "我的插件");
-        let unnamed = InstallCall { source: Some("npm".into()), ..call(InstallStage::Asks) };
-        assert_eq!(shown(&unnamed, Vec::new(), Reading::Known)[2], "", "nobody knows where it is from");
+        for (source, words) in [
+            ("created", "我的插件"),
+            ("claude-marketplace", "Claude 插件市场"),
+            ("codex-marketplace", "Codex 插件市场"),
+            ("opencode-npm", "npm 插件包"),
+            ("mcp-registry", "官方 MCP"),
+            // Nobody knows where it is from.
+            ("npm", ""),
+        ] {
+            let call = InstallCall { source: Some(source.into()), ..call(InstallStage::Asks) };
+            assert_eq!(shown(&call, Vec::new(), Reading::Known)[2], words, "{source}");
+        }
     }
 
     /// That one was installed stays true, whatever the extension is now (AC-10 of the execution feedback).

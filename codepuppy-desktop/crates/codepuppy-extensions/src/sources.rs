@@ -6,11 +6,13 @@
 //! * [`address`]: what a typed address names.
 //! * [`search`]: what the sources have for some words, and the extension a hit is of.
 //! * [`desk`]: adding from a source, as the page has it from the press on.
+//! * [`ahead`]: what a chat wants installed, read before the user is asked about it.
 //!
 //! Everything that comes from outside is only read here, within limits of size and time, and nothing of it runs. What
 //! the network and the computer are needed for goes through [`SourcePorts`].
 
 pub mod address;
+pub mod ahead;
 mod archive;
 pub mod desk;
 mod images;
@@ -27,6 +29,7 @@ use codepuppy_contracts::primitives::Redacted;
 use serde_json::{Value, json};
 
 use self::address::{Address, GitHubPlace, encoded, is_commit};
+use self::ahead::Ahead;
 use self::archive::{ArchiveFault, Unpacked};
 pub use self::archive::{LARGEST_DOWNLOAD, LARGEST_FOLDER};
 use self::market::{Entry, LISTS, NPM, OFFICIAL, Place};
@@ -105,6 +108,14 @@ impl Answer {
     }
 }
 
+/// What was read of the sources before, for as long as the app runs.
+#[derive(Clone, Debug, Default)]
+pub struct Kept {
+    /// What the official marketplaces have.
+    lists: Lists,
+    pub(crate) ahead: Ahead,
+}
+
 /// What this needs of the network and the computer. Every call waits.
 pub trait SourcePorts {
     /// What `url` answers within `time`, of at most [`LARGEST_DOWNLOAD`] bytes. It is given up once `waiter` is gone.
@@ -116,8 +127,8 @@ pub trait SourcePorts {
     /// The host of ours that has the public sources too.
     fn relay(&self) -> &str;
     fn now(&self) -> MonotonicInstant;
-    /// What was read of the official marketplaces before. It is the same every time.
-    fn lists(&self) -> &Lists;
+    /// What was read before. It is the same every time.
+    fn kept(&self) -> &Kept;
     /// The repository at `url` as it is now, with the commit that is; or what git says.
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String>;
     /// Where the folder `path` really is, and what is in it; or why it cannot be read.
@@ -557,4 +568,4 @@ impl Market {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
+pub(crate) mod tests;

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{
-    AskedInstall, CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind, made,
-    scrub_diagnostic_line,
+    AskedInstall, CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind, listed,
+    made, scrub_diagnostic_line,
 };
 
 /// Bytes in a message, which is JSON: two hexadecimal digits each.
@@ -107,7 +107,7 @@ pub struct HubInstallRequest {
 impl HubInstallRequest {
     pub fn asked(&self) -> AskedInstall<'_> {
         match &self.subject {
-            HubInstallRef::Id { id } => AskedInstall::Listed(id),
+            HubInstallRef::Id { id } => listed(id, self.connector.as_ref()),
             HubInstallRef::Created { draft } => made(draft, self.connector.as_ref()),
         }
     }

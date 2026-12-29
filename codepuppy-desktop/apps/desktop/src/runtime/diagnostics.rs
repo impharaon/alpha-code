@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 use codepuppy_contracts::entities::{EngineGeneration, RequestId};
-use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::ports::{IdMintPort, MonotonicInstant};
 use codepuppy_contracts::runtime::{
     ActivationReason, ActivationRecord, RuntimeEvent, RuntimeState, StartupPhase, TransitionGuard,
 };
@@ -215,6 +215,16 @@ impl RuntimeDiagnostics {
         if let Some(log) = self.log.get() {
             log.write(APPLICATION_LOG, &text());
         }
+    }
+
+    /// What writes down what it is given as [`Self::note`] does, under a number of `ids` that whoever sees it can tell us.
+    pub fn refers(self: &Arc<Self>, ids: &Arc<dyn IdMintPort>) -> Box<dyn Fn(&str) -> String> {
+        let (own, ids) = (Arc::clone(self), Arc::clone(ids));
+        Box::new(move |what| {
+            let number = ids.mint_request_id().map(|id| id.as_str().to_owned()).unwrap_or_default();
+            own.note(|| format!("{what} ({number})"));
+            number
+        })
     }
 
     /// Writes down that something failed on this thread, as [`Self::note`] does. On the thread that draws it may be a

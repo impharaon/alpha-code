@@ -290,6 +290,8 @@ pub struct PlatformState {
     pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
+    /// What our host has of the sources outside the catalog, by its path there with the question.
+    pub outside: BTreeMap<String, Vec<u8>>,
     /// Whose sessions of the website were made for the page of a wallet, in order.
     pub wallets_opened: Vec<String>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
@@ -654,6 +656,11 @@ impl Platform {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
+        if let Some(place) = path.strip_prefix("/outside/") {
+            let question = if asked.query.is_empty() { place.to_owned() } else { format!("{place}?{}", asked.query) };
+            let known = state.lock().unwrap().outside.get(&question).cloned();
+            return known.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
+        }
         let (gate, fate) = {
             let mut state = state.lock().unwrap();
             let is_change = path.starts_with("/v1/cloud/schedules") && !asked.line.starts_with("GET ");
@@ -853,6 +860,24 @@ impl Platform {
         self.state.lock().unwrap()
     }
 
+    /// The marketplaces, npm and the MCP registry say that they have nothing for `words`, which stand here as they do in
+    /// an address.
+    pub fn has_nothing_outside(&self, words: &str) {
+        let lists = [
+            "anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json",
+            "openai/plugins/main/.agents/plugins/marketplace.json",
+        ];
+        let lists = lists.map(|list| (format!("raw/{list}"), json!({ "name": "official", "plugins": [] })));
+        let npm = format!("npmjs/-/v1/search?text={words}%20keywords%3Aopencode-plugin&size=250&from=0");
+        let registry = format!("mcp-registry/v0.1/servers?search={words}&version=latest&limit=100");
+        let searches = [
+            (npm, json!({ "objects": [], "total": 0, "time": "" })),
+            (registry, json!({ "servers": [], "metadata": { "count": 0 } })),
+        ];
+        let all = lists.into_iter().chain(searches).map(|(asked, said)| (asked, said.to_string().into_bytes()));
+        self.state().outside.extend(all);
+    }
+
     /// How often `line` was asked for.
     pub fn count(&self, line: &str) -> usize {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
@@ -876,9 +901,10 @@ impl Platform {
 pub const PROVIDER_LIST_LINE: &str = "GET /v1/byok-catalog";
 
 /// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
-/// catalog, the server of the published connector, and the services of models.
-pub const ELSEWHERE: [(&str, &str); 6] = [
+/// catalog, what lies outside it, the server of the published connector, and the services of models.
+pub const ELSEWHERE: [(&str, &str); 7] = [
     ("https://codepuppy.cn/catalog/", "/catalog/"),
+    ("https://github-hk.codepuppy.cn/", "/outside/"),
     ("https://mcp.supabase.com/", "/connector/"),
     ("https://api.deepseek.com/", "/service/api.deepseek.com/"),
     ("https://api.minimaxi.com/", "/service/api.minimaxi.com/"),

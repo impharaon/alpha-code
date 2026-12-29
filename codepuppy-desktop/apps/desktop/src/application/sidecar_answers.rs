@@ -38,6 +38,7 @@ use codepuppy_extensions::chat_install::AllowedInstalls;
 use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
+use codepuppy_platform::plugin_sources::SystemSources;
 use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
@@ -277,7 +278,7 @@ impl DelegatedAnswers for HostDomains {
     /// The engine hears at once that it was taken on, and by its name what becomes of it (`codepuppy.hub.request`).
     fn install(&self, engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
         let (account, allowed) = (engine.account_epoch, self.allowed.as_ref());
-        let asked = self.packages(|host| host.request_from_chat(request, account, allowed, self.language))?;
+        let asked = self.packages(|host| host.request_from_chat(request, account, allowed, self.language, false))?;
         self.notes.extensions.store(true, Ordering::SeqCst);
         Some(asked.map_or_else(HubInstallReply::refused, |()| HubInstallReply::ACCEPTED))
     }
@@ -617,6 +618,7 @@ impl SidecarAnswers {
             }
             SidecarInbound::HubInstallSubject(request) => {
                 self.ask_catalog(admitted);
+                request.asked().read(false, &self.sources(admitted)?);
                 let subject = |host: &mut ExtensionsHost| host.hub_install_subject(request, self.language);
                 HostReply::HubInstallSubject(self.extensions(admitted, subject)?)
             }
@@ -624,9 +626,7 @@ impl SidecarAnswers {
                 HostReply::HubRequest(self.extensions(admitted, |host| host.hub_request(query, engine.account_epoch))?)
             }
             SidecarInbound::SourcesSearch(request) => {
-                let gate = Arc::clone(&self.gate);
-                let sources = self.extensions(admitted, |host| host.sources())?.as_long_as(move || !gate.is_shut());
-                let outside = sources.search(&request.query, || self.ask_catalog(admitted));
+                let outside = self.sources(admitted)?.search(&request.query, || self.ask_catalog(admitted));
                 let search = self.ids.mint_request_id().ok()?.as_str().to_owned();
                 let find = |host: &mut ExtensionsHost| host.search_sources(request, search, &outside, self.language);
                 HostReply::SourcesSearch(self.extensions(admitted, find)?)
@@ -791,6 +791,12 @@ impl SidecarAnswers {
 
     fn extensions<T>(&self, admitted: &AdmittedAnswer, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
         if admitted.is_current() { self.packages.ask(ask) } else { None }
+    }
+
+    /// What the extensions from outside the catalog are read by, until the data root is cleared.
+    fn sources(&self, admitted: &AdmittedAnswer) -> Option<SystemSources> {
+        let gate = Arc::clone(&self.gate);
+        Some(self.extensions(admitted, |host| host.sources())?.as_long_as(move || !gate.is_shut()))
     }
 
     /// Reads what is published now before an engine hears what the catalog has, unless that was read a moment ago: no

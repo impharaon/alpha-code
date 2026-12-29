@@ -7,10 +7,9 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::admission::LedgerEntryKind;
-use codepuppy_extensions::assistant::{Author, InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
-use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, Told};
+use codepuppy_extensions::assistant::{Author, InstallPlan, PackageKind, Publisher, Reaches};
+use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, NoInstall, Shown, Told};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::container::DockerState;
 use codepuppy_extensions::governance::InstallSubject;
@@ -56,32 +55,16 @@ pub enum PackagePlace {
     Created,
 }
 
-impl From<Place> for PackagePlace {
-    fn from(place: Place) -> Self {
-        match place {
-            Place::Catalog => Self::Catalog,
-        }
-    }
-}
-
-impl From<Origin> for PackagePlace {
-    fn from(origin: Origin) -> Self {
-        match origin {
-            Origin::At(place) => place.into(),
-            Origin::Own => Self::Created,
-        }
-    }
-}
-
 impl PackagePlace {
-    /// Where what came by `kind` is looked for. What somebody brought by themselves is nowhere else.
+    /// Where what came by `kind` is from. A folder and an address are no places the assistant asks.
     const fn of(kind: SourceKind) -> Self {
         match kind {
             SourceKind::ClaudeMarket => Self::ClaudeMarketplace,
             SourceKind::CodexMarket => Self::CodexMarketplace,
             SourceKind::Npm => Self::OpencodeNpm,
             SourceKind::Registry => Self::McpRegistry,
-            SourceKind::Catalog | SourceKind::Own | SourceKind::Folder | SourceKind::Git => Self::Catalog,
+            SourceKind::Own => Self::Created,
+            SourceKind::Catalog | SourceKind::Folder | SourceKind::Git => Self::Catalog,
         }
     }
 }
@@ -381,7 +364,7 @@ impl From<InstallPlan> for InstallSubjectShown {
         });
         Self {
             name: plan.name,
-            source: plan.origin.into(),
+            source: PackagePlace::of(plan.from),
             kind: kind_word(plan.kind),
             contents: (connectors + skills + agents + commands + tools > 0).then_some(contents),
             needs: needs.into_iter().flatten().collect(),
@@ -414,8 +397,13 @@ impl From<ChatInstallFailure> for InstallSubjectFailure {
 }
 
 impl HubInstallSubjectReply {
-    pub fn shown(plan: InstallPlan, definition: &Sha256Digest) -> Self {
-        Self::Shown { ok: true, subject: Box::new(plan.into()), reference_digest: definition.to_prefixed() }
+    pub fn of(shown: Result<Shown, NoInstall>) -> Self {
+        match shown {
+            Ok(Shown { plan, digest, .. }) => {
+                Self::Shown { ok: true, subject: Box::new(plan.into()), reference_digest: digest.to_prefixed() }
+            }
+            Err(nothing) => Self::failed(nothing.failure.into()),
+        }
     }
 
     pub const fn failed(code: InstallSubjectFailure) -> Self {

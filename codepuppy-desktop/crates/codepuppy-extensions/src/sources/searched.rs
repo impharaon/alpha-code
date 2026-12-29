@@ -2,15 +2,17 @@
 //! nobody has one yet (`decorate`, `searchedSources` and `allPluginSourcesSucceeded` of
 //! `packages/ui-mac/src/main/plugin-sources.ts`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::PackageId;
 
-use super::search::{Lists, Outside, Search};
+use super::Kept;
+use super::search::{Outside, Search};
 use crate::assistant::Found;
 use crate::catalog::CatalogPackage;
 use crate::facts::PackageFacts;
+use crate::own_plugin::DraftRefusal;
 use crate::provenance::SourceKind;
 
 /// A package that is installed where the assistant works.
@@ -119,22 +121,46 @@ impl SearchedSources {
     }
 }
 
+/// How many searches are remembered beside those a card rests on. The oldest is forgotten first.
+pub const REMEMBERED: usize = 256;
+
+/// Those of the assistant, by name, or what was read for it. The card of an install rests on one of them, and has it for
+/// as long as it waits for the user.
+pub(super) type Remembered<T> = VecDeque<(String, Arc<T>)>;
+
+/// Forgets the oldest of `all` that no card rests on, until there are fewer than `most` of these.
+pub(super) fn make_room<T>(all: &mut Remembered<T>, most: usize) {
+    let is_free = |(_, one): &(String, Arc<T>)| Arc::strong_count(one) == 1;
+    while all.iter().filter(|one| is_free(one)).count() >= most
+        && let Some(oldest) = all.iter().position(is_free)
+    {
+        all.remove(oldest);
+    }
+}
+
 /// What is kept of the sources for as long as the app runs.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Searches {
-    /// What the official marketplaces have.
-    pub lists: Lists,
-    of_assistant: BTreeMap<String, SearchedSources>,
+    pub kept: Kept,
+    of_assistant: Remembered<SearchedSources>,
 }
 
 impl Searches {
     /// The assistant knows what it looked for as `search`.
     pub fn keep(&mut self, search: String, searched: SearchedSources) {
-        self.of_assistant.insert(search, searched);
+        make_room(&mut self.of_assistant, REMEMBERED);
+        self.of_assistant.push_back((search, Arc::new(searched)));
     }
 
     /// What came of the one that is called `search`. `None` where nobody looked for anything under that name.
-    pub fn of(&self, search: &str) -> Option<&SearchedSources> {
-        self.of_assistant.get(search)
+    pub fn of(&self, search: &str) -> Option<&Arc<SearchedSources>> {
+        self.of_assistant.iter().find(|(known, _)| known == search).map(|(_, searched)| searched)
+    }
+
+    /// Whether the assistant may make a plugin for the user after the one that is called `search`: what a source has that
+    /// did not say so is not missing.
+    pub fn check(&self, search: &str) -> Result<(), DraftRefusal> {
+        let were_all = self.of(search).is_some_and(|searched| searched.were_all_searched());
+        if were_all { Ok(()) } else { Err(DraftRefusal::NotSearched) }
     }
 }

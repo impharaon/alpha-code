@@ -2361,8 +2361,8 @@ messages! {
     CustomizationDiagnose = "customization.source.diagnose" { zh: "诊断", en: "Diagnose" }
     CustomizationDiagnoseHide = "customization.source.diagnose.hide" { zh: "收起诊断", en: "Hide diagnosis" }
     CustomizationDiagnosis = "customization.source.diagnosis" {
-        zh: "来源 {}，阶段 {}，原因 {}，记录时刻 {}",
-        en: "Source {}, stage {}, reason {}, recorded {}"
+        zh: "来源 {}，阶段 {}，原因 {}，记录时刻 {}，参考号 {}",
+        en: "Source {}, stage {}, reason {}, recorded {}, reference {}"
     }
     CustomizationDiagnosisCopy = "customization.source.diagnosis.copy" {
         zh: "复制脱敏诊断",
@@ -4087,6 +4087,10 @@ messages! {
     InstallAgents = "install.contents.agents" { zh: "{} 个助手", en: "Assistants: {}" }
     InstallCommands = "install.contents.commands" { zh: "{} 个命令", en: "Commands: {}" }
     InstallTools = "install.contents.tools" { zh: "{} 个工具", en: "Tools: {}" }
+    InstallRunsItself = "install.runs-itself" { zh: "会自动运行：{}", en: "Runs by itself: {}" }
+    InstallHooks = "install.runs-itself.hooks" { zh: "{} 个 hooks", en: "Hooks: {}" }
+    InstallMonitors = "install.runs-itself.monitors" { zh: "{} 个后台监视", en: "Background monitors: {}" }
+    InstallLanguageServers = "install.runs-itself.language-servers" { zh: "{} 个语言服务", en: "Language servers: {}" }
     InstallNeeds = "install.needs" { zh: "需要：{}", en: "Needs: {}" }
     InstallNeedsSignIn = "install.needs.sign-in" { zh: "登录 {} 账户", en: "Sign in to your {} account" }
     InstallNeedsKey = "install.needs.key" { zh: "填写密钥", en: "An API key" }

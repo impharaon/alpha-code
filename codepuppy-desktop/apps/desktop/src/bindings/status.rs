@@ -410,9 +410,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
         CustomizationError::ProjectUnread => Message::WorkspaceFilesFailed,
         CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
-        CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
-            Message::CustomizationImportFailed
-        }
+        CustomizationError::ImportUnread(_)
+        | CustomizationError::Import(_)
+        | CustomizationError::Place(_)
+        | CustomizationError::ImportUnfit(_) => Message::CustomizationImportFailed,
         CustomizationError::Untestable => Message::CustomizationCannotTest,
         CustomizationError::NotConnected(_) => Message::AppServiceMissing,
         CustomizationError::ConnectionRecord(_) | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => {

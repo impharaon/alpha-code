@@ -20,15 +20,16 @@ impl Own<'_, ExtensionsScope> {
     /// What a source was asked for `window` came to this: the page shows it, and the rest is asked for.
     fn looked(&mut self, window: WindowId, answered: Answered, effects: &mut Effects) {
         let at = self.clock.now_utc();
-        let rest = self.window(window).map(|page| page.presses.sources.looked(answered, at)).unwrap_or_default();
+        let own = self.both(window);
+        let rest = own.map(|(own, page)| page.presses.sources.looked(answered, at, &own.refers)).unwrap_or_default();
         effects.raise(ExtensionsEffect::LookOutside(window, rest));
     }
 
     /// Nobody could ask for `query`, of what `window` looks for.
     fn not_looked(&mut self, window: WindowId, query: Query) {
         let at = self.clock.now_utc();
-        if let Some(page) = self.window(window) {
-            page.presses.sources.lost(query, at);
+        if let Some((own, page)) = self.both(window) {
+            page.presses.sources.lost(query, at, &own.refers);
         }
     }
 
@@ -69,20 +70,34 @@ impl HostCore {
     /// Asks for what `window` wants to know, each thing beside the others.
     pub(super) fn look_outside(&mut self, window: WindowId, queries: impl IntoIterator<Item = Query>) {
         for query in queries {
-            let (host, unasked, lost) = (Arc::clone(&self.extensions.host), query.clone(), query.clone());
+            let (host, lost) = (Arc::clone(&self.extensions.host), query.clone());
             let ask = move || {
                 let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
                 let answered = query.answer(&sources);
-                Box::new(move |own: &mut Own<'_, ExtensionsScope>, _: Standing, effects: &mut Effects| {
-                    own.looked(window, answered, effects);
-                    None
-                }) as Settle<ExtensionsScope>
+                told(move |own: &mut Own<'_, ExtensionsScope>, _, effects| own.looked(window, answered, effects))
             };
             let ask = Job::on(self.kernel.lanes.source(), ask).asked_in(window).within(&[Scope::Window]).lost_untold();
-            if self.submit(ask.if_lost(move |own, _, _| own.not_looked(window, lost))).is_err() {
-                self.own::<ExtensionsScope>().not_looked(window, unasked);
-            }
+            self.go_on(ask.if_lost(move |own, _, _| own.not_looked(window, lost))).ok();
         }
+    }
+
+    /// Reads what a chat wants to install at the source that has it, and goes on with the install. It may take minutes and
+    /// holds nothing else up.
+    pub(super) fn read_for_chat(&mut self, unread: UnreadInstall<HubInstallRequest>) -> Result<(), HostError> {
+        let (host, allowed) = (Arc::clone(&self.extensions.host), Arc::clone(&self.extensions.allowed));
+        let (language, asked) = (language(self.kernel.locale), unread.clone());
+        let go_on = move |own: &mut Own<'_, ExtensionsScope>, _: Standing, effects: &mut Effects| {
+            effects.go_on(own.chats_job(move |host| {
+                host.request_from_chat(&unread.asked, unread.account, &allowed, language, true).ok();
+            }));
+        };
+        let lost = go_on.clone();
+        let read = move || {
+            let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
+            asked.asked.asked().read(asked.has_agreed, &sources);
+            told(go_on)
+        };
+        self.go_on(Job::on(self.kernel.lanes.source(), read).within(&[]).lost_untold().if_lost(lost))
     }
 
     /// Asks a source for what `window` chose of it. It may take minutes and holds nothing else up.

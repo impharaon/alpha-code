@@ -1,12 +1,18 @@
 //! A plugin the assistant makes for the user in a chat, by what its tool sends (`packages/ext/src/hub-tools.ts`,
 //! `codepuppy_hub_create`) and what the user presses.
 
-use codepuppy_extensions::own_plugin::ONE_CONNECTOR_NEEDED;
+use codepuppy_extensions::declared::ONE_CONNECTOR_NEEDED;
+use codepuppy_extensions::sources::searched::REMEMBERED;
 use codepuppy_ui::components::Text;
 
+use super::found::card;
+use super::search::all_answer;
 use super::*;
 
 const REPORT: &str = "---\nname: weekly\ndescription: Write my weekly report\n---\nThree lines, no more.\n";
+/// 周报 and 数据库, as the sources are asked for them.
+const WEEKLY: &str = "%E5%91%A8%E6%8A%A5";
+const DATABASE: &str = "%E6%95%B0%E6%8D%AE%E5%BA%93";
 
 /// What the tool is called with after the search `search`: a skill in `text`, or whatever `files` are.
 fn draft(search: &str, files: Value) -> Value {
@@ -34,7 +40,7 @@ fn searches(rt: &Runtime<WindowShell>, query: &str) -> (String, usize) {
 }
 
 /// What the tool is told of the end of the install `asked`.
-fn end(rt: &Runtime<WindowShell>, asked: &str) -> Value {
+pub(super) fn end(rt: &Runtime<WindowShell>, asked: &str) -> Value {
     let told = ask(rt, SidecarInbound::HubRequest(HubRequestQuery { request_id: asked.to_owned() }));
     let HostReply::HubRequest(HubRequestReply::Known { record: Some(record) }) = told else { panic!("{told:?}") };
     serde_json::to_value(record).unwrap()["outcome"].take()
@@ -74,7 +80,7 @@ fn what_the_assistant_made_is_the_users_own_once_they_allowed_it_and_is_switched
     let (desk, engine) = (Desk::new("made-in-the-chat"), CountingIdleEngine::default());
     desk.has_a_folder();
     let mut rt = chat_of(&desk, &engine);
-    // Before the places were asked, and while one of them does not say what it has, nothing is made.
+    // Before the sources were asked, and while one of the five does not say what it has, nothing is made.
     let too_early = |rt: &Runtime<WindowShell>, search: &str| {
         let (code, detail) = why_not(rt, request(&report(search, REPORT)));
         assert_eq!(code, "not-searched", "{detail}");
@@ -83,6 +89,9 @@ fn what_the_assistant_made_is_the_users_own_once_they_allowed_it_and_is_switched
     let (unanswered, _) = searches(&rt, "周报");
     too_early(&rt, &unanswered);
     desk.web.publish(1, &[Offer::connector(false)]);
+    let (catalogue_alone, _) = searches(&rt, "周报");
+    too_early(&rt, &catalogue_alone);
+    all_answer(&desk, &[WEEKLY]);
     let (search, found) = searches(&rt, "周报");
     assert_eq!(found, 0);
 
@@ -103,11 +112,7 @@ fn what_the_assistant_made_is_the_users_own_once_they_allowed_it_and_is_switched
     };
     notes_of(&mut rt, 2, "codepuppy_hub_create", of_call(InstallStage::Asks, None));
     assert_eq!(install_card(&rt), ["安装扩展\n等待你允许安装『周报』"]);
-    let card = page(&rt);
-    let target = card.component::<ApprovalTarget>("conversation/approval:target").unwrap();
-    assert_eq!(target.target.as_deref(), Some("周报 技能"));
-    let scope = card.component::<Text>("conversation/approval:scope").unwrap();
-    assert_eq!(told(&scope.words), "来源：我的插件\n内容：1 个技能");
+    assert_eq!(card(&rt), (String::from("周报 技能"), String::from("来源：我的插件\n内容：1 个技能")));
     assert_eq!(desk.installed_count(), 0);
 
     let request_of = request(&made);
@@ -170,6 +175,7 @@ fn what_was_made_otherwise_than_the_card_said_or_wrongly_is_not_installed() {
     let (desk, engine) = (Desk::new("made-wrongly"), CountingIdleEngine::default());
     desk.has_a_folder();
     desk.web.publish(1, &[Offer::connector(false)]);
+    all_answer(&desk, &[WEEKLY]);
     let mut rt = chat_of(&desk, &engine);
     let (search, _) = searches(&rt, "周报");
 
@@ -198,33 +204,81 @@ fn what_was_made_otherwise_than_the_card_said_or_wrongly_is_not_installed() {
     assert_eq!((became(&rt, &other).as_str(), desk.installed_count()), ("committed", 1));
 }
 
-/// One the catalogue has is installed as that, with what its publisher says of it (`planConvertedInstall`).
+/// The user may take their time over a card, whatever else is looked for meanwhile. It names each part of the plugin that
+/// runs without anybody calling it.
+#[test]
+fn a_card_names_what_runs_by_itself_and_holds_for_as_long_as_it_waits() {
+    let (desk, engine) = (Desk::new("made-and-waits"), CountingIdleEngine::default());
+    desk.has_a_folder();
+    desk.web.publish(1, &[Offer::connector(false)]);
+    all_answer(&desk, &[WEEKLY]);
+    let mut rt = chat_of(&desk, &engine);
+    let (search, _) = searches(&rt, "周报");
+    let ends = json!([{ "hooks": [{ "type": "command", "command": "echo done" }] }]);
+    let hooks = json!({ "hooks": { "SessionEnd": ends, "Stop": ends } });
+    let watches = json!([{ "name": "log", "command": "tail -f week.log", "description": "Tells of errors" }]);
+    let reads = json!({ "notes": { "command": "notes-server", "extensionToLanguage": { ".note": "notes" } } });
+    let file = |path: &str, text: &str| json!({ "path": path, "text": text });
+    let made = draft(
+        &search,
+        json!([
+            file("skills/weekly/SKILL.md", REPORT),
+            file("hooks/hooks.json", &hooks.to_string()),
+            file("monitors/monitors.json", &watches.to_string()),
+            file(".lsp.json", &reads.to_string()),
+        ]),
+    );
+    asks_on_a_card(&mut rt, &engine, "per_1", made.clone());
+    let says = "来源：我的插件\n内容：1 个技能\n会自动运行：2 个 hooks · 1 个后台监视 · 1 个语言服务";
+    assert_eq!(card(&rt).1, says);
+    for _ in 0..REMEMBERED {
+        searches(&rt, "周报");
+    }
+    let request = request(&made);
+    let asked = request.request_id.clone();
+    goes_on_with(&rt, &engine, request);
+    press(&mut rt, "conversation/approval:allow-once");
+    until(&mut rt, "nothing became of it", |rt| became(rt, &asked) != "submitted");
+    assert_eq!((became(&rt, &asked).as_str(), desk.installed_count()), ("committed", 1));
+}
+
+/// One the catalogue has is installed as that, with what its publisher says of it (`planConvertedInstall`). That there is
+/// another of its name in a project of the user's says nothing against it.
 #[test]
 fn what_the_catalogue_has_under_the_same_name_is_installed_from_there() {
     let (desk, engine) = (Desk::new("made-and-listed"), CountingIdleEngine::default());
     desk.has_a_folder();
     let offer = Offer::connector(false);
     desk.web.publish(1, std::slice::from_ref(&offer));
+    all_answer(&desk, &[DATABASE]);
     let mut rt = chat_of(&desk, &engine);
     let (search, _) = searches(&rt, "数据库");
     let entry = &offer.definition["entries"][0];
     let url: String = entry["url"].as_array().unwrap().iter().map(|part| part.as_str().unwrap()).collect();
-    let servers = json!({ "mcpServers": { "db": { "type": "http", "url": url } } }).to_string();
-    let mut same = draft(&search, json!([{ "path": ".mcp.json", "text": servers }]));
-    same["name"] = offer.definition["name"].clone();
-
-    asks_on_a_card(&mut rt, &engine, "per_1", same.clone());
-    let card = page(&rt);
-    let scope = card.component::<Text>("conversation/approval:scope").unwrap();
-    assert!(told(&scope.words).starts_with("来源：Code Puppy"), "{}", told(&scope.words));
-    let request = request(&same);
-    let asked = request.request_id.clone();
-    goes_on_with(&rt, &engine, request);
-    press(&mut rt, "conversation/approval:allow-once");
-    until(&mut rt, "it is not installed", |rt| became(rt, &asked) == "committed");
+    let at = |url: &str| {
+        let servers = json!({ "mcpServers": { "db": { "type": "http", "url": url } } }).to_string();
+        let mut made = draft(&search, json!([{ "path": ".mcp.json", "text": servers }]));
+        made["name"] = offer.definition["name"].clone();
+        made
+    };
+    let mut goes = |card: &str, made: Value, scope: &str| {
+        let mut input = made.clone();
+        input["scope"] = scope.into();
+        asks_on_a_card(&mut rt, &engine, card, input);
+        let mut request = request(&made);
+        request.scope = install_request("none", scope, "/tmp/cp-hub-project").scope;
+        let asked = request.request_id.clone();
+        goes_on_with(&rt, &engine, request);
+        let (_, says) = self::card(&rt);
+        press(&mut rt, "conversation/approval:allow-once");
+        until(&mut rt, "it is not installed", |rt| became(rt, &asked) == "committed");
+        says
+    };
+    let mine = goes("per_1", at("https://db.example.com/mcp"), "this-project");
+    assert!(mine.starts_with("来源：我的插件"), "{mine}");
+    let listed = goes("per_2", at(&url), "all-projects");
+    assert!(listed.starts_with("来源：Code Puppy"), "{listed}");
     let installed = desk.ledger().installed_packages().unwrap();
-    assert_eq!(
-        installed.iter().map(|row| (&row.key.id, row.is_from_catalog)).collect::<Vec<_>>(),
-        [(&offer.key().id, true)]
-    );
+    let mut from_catalog = installed.iter().filter(|row| row.is_from_catalog).map(|row| &row.key.id);
+    assert_eq!((from_catalog.next(), from_catalog.next(), installed.len()), (Some(&offer.key().id), None, 2));
 }

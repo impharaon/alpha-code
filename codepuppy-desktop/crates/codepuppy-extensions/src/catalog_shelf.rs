@@ -68,10 +68,11 @@ impl CatalogShelf {
         Some(Offer { package: Arc::clone(package), set: Arc::clone(set) })
     }
 
-    /// The package that is the same extension as `found`, which is from elsewhere, and has all that has.
+    /// The package that is the same extension as `found`, which is from elsewhere, and has all that has. It can be
+    /// installed.
     pub fn stands_for(&self, found: &PackageFacts) -> Option<&PackageId> {
         let is_it = |package: &&Arc<CatalogPackage>| {
-            found.provenance.is_all_in(&package.facts) && !self.is_denied(&package.definition)
+            found.provenance.is_all_in(&package.facts) && self.is_installable(&package.definition)
         };
         self.packages().iter().find(is_it).map(|package| &package.definition.id)
     }

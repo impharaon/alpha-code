@@ -2,17 +2,19 @@
 //! `packages/ext/test-fixtures/plugin-helper` are from is in the `provenance.json` beside each. Of the lists of the two
 //! marketplaces only the plugins the words are for stand here, as they do in the recorded ones.
 
+use codepuppy_platform::system::log_files::{LogFiles, LogPort};
 use codepuppy_ui::components::{InlineNotice, Text, clear_key};
 use codepuppy_ui::i18n::I18nCatalog;
 use feature_customization::{SEARCH_KEY, hit_key, source_failure_key};
 
 use super::sources::recorded;
 use super::*;
+use crate::application::input::tests::run_tool;
 
 /// Our own host has every source.
-const HOST: &str = "https://github-hk.codepuppy.cn";
+pub(super) const HOST: &str = "https://github-hk.codepuppy.cn";
 const FIGMA: &str = "mcp-registry:com.figma.mcp/mcp@1.0.3";
-const CONTEXT7: &str = "marketplace:claude:anthropics/claude-plugins-official#context7";
+pub(super) const CONTEXT7: &str = "marketplace:claude:anthropics/claude-plugins-official#context7";
 const HUB: &str = "npm:opencode-skills-hub@0.0.5";
 
 fn claude_list() -> String {
@@ -34,6 +36,12 @@ fn put(desk: &Desk, url: &str, answer: &Value) {
 /// A desk whose sources answer, with nothing where nobody put anything for the `words`.
 fn desk(name: &str, words: &[&str]) -> Desk {
     let desk = Desk::new(name);
+    all_answer(&desk, words);
+    desk
+}
+
+/// All the sources of `desk` answer from now on, as [`desk`] says.
+pub(super) fn all_answer(desk: &Desk, words: &[&str]) {
     let claude = json!({ "name": "claude-plugins-official", "plugins": [
         {
             "name": "context7",
@@ -50,22 +58,30 @@ fn desk(name: &str, words: &[&str]) -> Desk {
             "description": "Figma design platform integration.",
             "source": { "source": "url", "url": "https://github.com/figma/mcp-server-guide.git" },
         },
+        {
+            "name": "explanatory-output-style",
+            "description": "Adds educational insights about implementation choices and codebase patterns (mimics the \
+                            deprecated Explanatory output style)",
+            "author": { "name": "Anthropic", "email": "support@anthropic.com" },
+            "source": "./plugins/explanatory-output-style",
+            "category": "learning",
+            "homepage": "https://github.com/anthropics/claude-plugins-public/tree/main/plugins/explanatory-output-style",
+        },
     ] });
     let codex = json!({ "name": "openai-curated", "plugins": [
         { "name": "figma", "source": { "source": "local", "path": "./plugins/figma" }, "category": "Creativity" },
     ] });
-    put(&desk, &claude_list(), &claude);
-    put(&desk, &format!("{HOST}/raw/openai/plugins/main/.agents/plugins/marketplace.json"), &codex);
+    put(desk, &claude_list(), &claude);
+    put(desk, &format!("{HOST}/raw/openai/plugins/main/.agents/plugins/marketplace.json"), &codex);
     // npm answers with others when it has nothing. Here it has no more than these.
     let mut others: Value = serde_json::from_slice(&recorded("opencode/npm/empty-search.json")).unwrap();
     others["total"] = json!(others["objects"].as_array().unwrap().len());
     for words in words {
-        put(&desk, &npm(words), &others);
+        put(desk, &npm(words), &others);
         desk.web.put(&servers(words), recorded("registry/empty-search.json"));
     }
     let figma: Value = serde_json::from_slice(&recorded("registry/figma-registry-version.json")).unwrap();
-    put(&desk, &servers("figma"), &json!({ "servers": [figma], "metadata": { "count": 1 } }));
-    desk
+    put(desk, &servers("figma"), &json!({ "servers": [figma], "metadata": { "count": 1 } }));
 }
 
 /// What the page has from outside, each with where it is from and what it says of itself.
@@ -173,6 +189,10 @@ fn a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again() {
     let desk = desk("search-again", &["figma"]);
     let answer = desk.web.files.lock().unwrap().remove(&servers("figma")).unwrap();
     let mut rt = desk.start();
+    let logs = desk.compose().layout.path(LayoutKey::Logs).to_path_buf();
+    let log = Arc::new(LogFiles::start(&logs, desk.clock.clone()).unwrap());
+    host(&rt).runtime_diagnostics().write_to(log.clone());
+    log.begin();
     press(&mut rt, "app/customize-skills");
     type_text(&mut rt, SEARCH_KEY, "figma");
     assert_eq!(from(&rt), [Message::CustomizationSourceClaude, Message::CustomizationSourceCodex]);
@@ -189,13 +209,27 @@ fn a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again() {
     press(&mut rt, &format!("{key}:diagnose"));
     let known = line(&rt, &format!("{key}:diagnosis")).unwrap();
     let at = format_iso_utc(UtcTimestamp::from_epoch_millis(NOW));
-    assert!(known.starts_with("来源 官方 MCP，阶段 连接来源，原因 ") && known.ends_with(&at), "{known}");
+    let reference = |known: &str| known.rsplit_once("，参考号 ").map(|(_, reference)| reference.to_owned()).unwrap();
+    let first = reference(&known);
+    let end = format!("，记录时刻 {at}，参考号 {first}");
+    assert!(known.starts_with("来源 官方 MCP，阶段 连接来源，原因 ") && known.ends_with(&end), "{known}");
+    // Whoever is told that number finds it in the log of the app, which has nothing of what was looked for.
+    log.settle(Duration::from_secs(20));
+    let written = run_tool("/bin/sh", &["-c", "cat \"$1\"/*/main.log", "sh", logs.to_str().unwrap()], &desk.root);
+    let noted = written.lines().find(|line| line.contains(&first)).unwrap_or_else(|| panic!("{written}"));
+    assert!(noted.contains("extension source Registry: Connection: ") && !written.contains("figma"), "{written}");
     press(&mut rt, &format!("{key}:copy"));
     assert_eq!(rt.take_copy_request().expect("what is known of it").content().text(), known);
     settle(&mut rt);
     assert!(props_of(&rt).outside.failed[0].is_copied);
     press(&mut rt, &format!("{key}:diagnose"));
     assert_eq!(line(&rt, &format!("{key}:diagnosis")), None);
+
+    // That it fails once more is another failure.
+    press(&mut rt, &format!("{key}:again"));
+    press(&mut rt, &format!("{key}:diagnose"));
+    let second = reference(&line(&rt, &format!("{key}:diagnosis")).unwrap());
+    assert!(!second.is_empty() && second != first, "{first} {second}");
 
     // It is asked for the same words once more, and nobody else is.
     desk.web.put(&servers("figma"), answer);

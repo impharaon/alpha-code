@@ -15,10 +15,13 @@ fn runs_code() -> ConsentItem {
     ConsentItem::new(Message::CustomizationRunsCode).icon(IconName::SquareTerminal)
 }
 
+fn noted(notes: &[String]) -> impl Iterator<Item = ConsentItem> {
+    notes.iter().map(|note| ConsentItem::new(note.clone()).icon(IconName::Info))
+}
+
 fn consent(props: &ViewProps, prompt: &ConsentPrompt) -> Node {
-    let notes = prompt.notes.iter().map(|note| ConsentItem::new(note.clone()).icon(IconName::Info));
     let fields = import::matched(props, &prompt.fields);
-    let items = prompt.runs_code.then(runs_code).into_iter().chain(fields).chain(notes).collect();
+    let items = prompt.runs_code.then(runs_code).into_iter().chain(fields).chain(noted(&prompt.notes)).collect();
     ConsentDialog::new(CONSENT_KEY, Message::CustomizationInstallConfirm, items)
         .description(named(&prompt.name, &prompt.description))
         .allow_label(Message::CustomizationConsentAllow)
@@ -34,7 +37,8 @@ fn requested(prompt: &InstallPrompt) -> Node {
         None => ConsentItem::new(Message::CustomizationForAll).icon(IconName::Globe),
     };
     let package = ConsentItem::new(prompt.package.as_str().to_owned()).icon(IconName::Package);
-    let items = [package, scope].into_iter().chain(prompt.runs_code.then(runs_code)).collect();
+    let code = prompt.runs_code.then(runs_code);
+    let items = [package, scope].into_iter().chain(code).chain(noted(&prompt.notes)).collect();
     ConsentDialog::new(REQUEST_KEY, Message::CustomizationInstallConfirm, items)
         .description(named(&prompt.name, &prompt.description))
         .allow_label(Message::CustomizationInstallConfirm)

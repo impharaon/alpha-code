@@ -224,6 +224,7 @@ fn asked() -> ViewProps {
             package: PackageId::new("pkg.guard").unwrap(),
             directory: Some(String::from("/work/repo")),
             runs_code: true,
+            notes: Vec::new(),
         }),
         skills: vec![skill("skill://a", "a"), skill("skill://b", "b")],
         ..full()
@@ -1477,8 +1478,9 @@ fn an_install_from_a_chat_names_what_goes_where_and_the_answer_is_for_that_one()
     let mut everywhere = asked();
     let prompt = everywhere.requested.as_mut().unwrap();
     (prompt.directory, prompt.runs_code) = (None, false);
+    prompt.notes = vec![String::from("notify · 当前没有对应触发时机")];
     let items = consent_items(view(&everywhere).find(REQUEST_KEY).unwrap());
-    assert_eq!(items[1..], ["pkg.guard", "生效范围：我的所有项目"]);
+    assert_eq!(items[1..], ["pkg.guard", "生效范围：我的所有项目", "notify · 当前没有对应触发时机"]);
 }
 
 #[test]

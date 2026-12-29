@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_engine::sidecar_wire::{InstallSubjectScope, PackageLanguageOpen};
+use codepuppy_engine::sidecar_wire::{HubInstallRequest, InstallSubjectScope, PackageLanguageOpen};
 use codepuppy_engine::{ConnectorCalls, EngineApproval, EngineConnectionHandle};
 use codepuppy_extensions::call_log::{CallLog, CallTurn, CallsOf};
 use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, CatalogSummary};
 use codepuppy_extensions::change::{WaitingCall, denied};
-use codepuppy_extensions::chat_install::{AllowedInstalls, InstallCard};
+use codepuppy_extensions::chat_install::{AllowedInstalls, InstallCard, UnreadInstall};
 use codepuppy_extensions::conversion::ConvertedPlugin;
 pub use codepuppy_extensions::foreign_import::ForeignFailure;
 use codepuppy_extensions::foreign_import::{
@@ -30,7 +30,7 @@ use codepuppy_extensions::presses::{Awaited, Presses};
 use codepuppy_extensions::rounds::Rounds;
 use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
-use codepuppy_extensions::sources::search::Query;
+use codepuppy_extensions::sources::search::{Query, Refer};
 use codepuppy_extensions::start::StartId;
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
@@ -51,7 +51,7 @@ use super::extensions_host::{
     InstallStep, PackageFetch, PackageView, ShownFile,
 };
 use super::local_import::read_import;
-use super::receipts::nothing;
+use super::receipts::{nothing, told};
 use super::*;
 use crate::bindings::package_tools;
 use crate::bindings::sidebar::PackageList;
@@ -86,6 +86,8 @@ pub(super) struct ExtensionsScope {
     source: PackagesLedgerSource,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
     clock: Arc<dyn ClockPort>,
+    /// Writes down what failed, and says under which number.
+    refers: Box<Refer<'static>>,
     /// When what runs is looked at again.
     rounds: Rounds,
     /// The folders of the windows as the connectors were last told of them.
@@ -314,6 +316,8 @@ pub(super) enum ExtensionsEffect {
     TellAgain(Vec<ConnectorTurn>),
     /// Ask the sources for the rest of what a window looks for.
     LookOutside(WindowId, Vec<Query>),
+    /// Ask a source for what a chat wants to install.
+    ReadForChat(Box<UnreadInstall<HubInstallRequest>>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
     /// The user's own configuration may say something else now, and the engines that run are to work by it. These are
@@ -412,6 +416,7 @@ impl ExtensionsScope {
         runtime_snapshot: ExtensionRuntimeSnapshotStore,
         generation: EngineGeneration,
         clock: Arc<dyn ClockPort>,
+        refers: Box<Refer<'static>>,
         is_staged: bool,
     ) -> Self {
         let host = ExtensionsHost::open(packages, runtime_snapshot.clone(), generation, clock.as_ref());
@@ -433,6 +438,7 @@ impl ExtensionsScope {
             source,
             runtime_snapshot,
             clock,
+            refers,
             rounds: Rounds::default(),
             shown: BTreeSet::new(),
             leaves_open: false,
@@ -686,6 +692,20 @@ impl ExtensionsScope {
         fetch.within(&[]).lost_untold().if_lost(|own, _, effects| {
             own.fetching -= 1;
             effects.settle(ExtensionsEffect::AnswerJoined);
+        })
+    }
+
+    /// Goes on with what chats asked to install after `act`: the files of the ones are fetched, and the sources of the
+    /// others are read.
+    fn chats_job(&self, act: impl FnOnce(&mut ExtensionsHost) + Send + 'static) -> Job<Self> {
+        let due = |host: &mut ExtensionsHost| {
+            act(host);
+            host.take_due()
+        };
+        self.view_step(due, |own, (agreed, unread), effects| {
+            agreed.into_iter().for_each(|fetch| effects.go_on(own.quiet_install_job(fetch)));
+            unread.into_iter().for_each(|unread| effects.raise(ExtensionsEffect::ReadForChat(Box::new(unread))));
+            None
         })
     }
 
@@ -1219,6 +1239,7 @@ impl HostCore {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::LookOutside(window, queries) => self.look_outside(window, queries),
+            ExtensionsEffect::ReadForChat(unread) => self.read_for_chat(*unread)?,
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration(written) => {
@@ -1317,19 +1338,13 @@ impl HostCore {
     }
 
     /// Shows the installed packages as they are behind every change that is queued, with what could not be read before,
-    /// and fetches what the user allowed engines to install in chats.
+    /// and goes on with what engines asked to install in chats.
     pub(super) fn reread_extensions(&mut self) -> Result<(), TaskSubmitError> {
         let clock = Arc::clone(&self.extensions.clock);
         let read = move |host: &mut ExtensionsHost| {
             host.read_again(clock.now_utc());
-            host.take_agreed()
         };
-        self.submit(self.extensions.view_step(read, |own, agreed, effects| {
-            for fetch in agreed {
-                effects.go_on(own.quiet_install_job(fetch));
-            }
-            None
-        }))
+        self.submit(self.extensions.chats_job(read))
     }
 
     /// The user comes to where they see what could not be read, which is read again.
@@ -2469,6 +2484,7 @@ pub(super) mod tests {
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
+    mod found;
     mod freed;
     mod made;
     mod plugin_code;
@@ -5734,7 +5750,7 @@ pub(super) mod tests {
 
     /// What becomes of `request` of an engine of `account` at once, which the user allowed on no card.
     fn asks(packages: &mut ExtensionsHost, request: &HubInstallRequest, account: AccountEpoch) -> String {
-        packages.request_from_chat(request, account, &Mutex::default(), "zh").unwrap();
+        packages.request_from_chat(request, account, &Mutex::default(), "zh", false).unwrap();
         stands(packages, request, account)
     }
 

@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::PackageId;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::admission::LedgerEntryKind;
 use crate::catalog::CatalogPackage;
@@ -18,12 +18,13 @@ use crate::facts::{self, PackageFacts};
 use crate::provenance::SourceKind;
 
 /// What a package is to the user, by its parts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PackageKind {
     Connector,
     Skill,
     Agent,
     /// Several parts, or one of another kind.
+    #[default]
     Package,
 }
 
@@ -47,40 +48,6 @@ impl PackageKind {
     }
 }
 
-/// The places this application looks for packages in when the assistant searches. One that is added here is asked, and
-/// a plugin of the user's own is made only once it has answered as well.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    Catalog,
-}
-
-impl Place {
-    pub const ALL: [Self; 1] = [Self::Catalog];
-}
-
-/// What one of them has of what is looked for, the best first. `None` where it did not answer, which is not that it has
-/// nothing.
-#[derive(Clone, Debug)]
-pub struct Asked {
-    pub place: Place,
-    pub found: Option<Vec<Found>>,
-}
-
-impl Asked {
-    /// All of them, with what `ask` hears from each.
-    pub fn everywhere(ask: impl Fn(Place) -> Option<Vec<Found>>) -> Vec<Self> {
-        Place::ALL.into_iter().map(|place| Self { place, found: ask(place) }).collect()
-    }
-}
-
-/// Whose a package is that is about to be installed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    At(Place),
-    /// The assistant made it for the user.
-    Own,
-}
-
 /// Who wrote a package, as its publisher says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publisher {
@@ -101,17 +68,34 @@ pub enum Reaches {
     Container { image: String },
 }
 
+impl Reaches {
+    /// Whether whoever was `shown` that knows of all of it: of each port by the name it is for, of the very application
+    /// and the very image.
+    pub(crate) fn is_among(&self, shown: &[Self]) -> bool {
+        let Self::Ports { name, ports } = self else { return shown.contains(self) };
+        let has = |seen: &Self, port: &u16| matches!(seen, Self::Ports { name: own, ports } if own == name && ports.contains(port));
+        ports.iter().all(|port| shown.iter().any(|seen| has(seen, port)))
+    }
+}
+
 /// What an install of a package brings along.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallPlan {
     pub name: String,
-    pub origin: Origin,
+    pub from: SourceKind,
     pub kind: PackageKind,
+    /// Who vouches for it at the catalogue.
     pub publisher: Option<Publisher>,
     pub connectors: usize,
     pub skills: usize,
     pub agents: usize,
     pub commands: usize,
+    /// Nobody calls these: each runs by itself at what it waits for.
+    pub hooks: usize,
+    pub monitors: usize,
+    pub language_servers: usize,
+    /// It has code of its own that the engine loads, which nothing holds back.
+    pub runs_code: bool,
     /// The tools its publisher lists.
     pub tools: usize,
     /// The user has to sign in with a service before all of it works.
@@ -252,33 +236,50 @@ impl InstallPlan {
             "community" => Some(Publisher::Community),
             _ => None,
         };
-        let (written, origin) = (written(&package.definition), Origin::At(Place::Catalog));
-        Self { publisher, ..Self::of_parts(&package.definition, &written, &package.facts, origin, language) }
+        let (definition, name) = (&package.definition, package.definition.text(language).name.clone());
+        let own = (name, SourceKind::Catalog, kind(definition));
+        Self { publisher, ..Self::of_parts(definition, &written(definition), &package.facts, own) }
     }
 
-    /// That of a plugin of the user's own. Nobody else publishes it, whatever it says.
-    pub fn of_own(definition: &PackageDefinition, language: &str) -> Self {
+    /// That of a package that is not of the catalogue. Nobody vouches for it, whatever it says. One that somebody `found`
+    /// is called what it was called there.
+    pub fn of_other(definition: &PackageDefinition, found: Option<&Found>, language: &str) -> Self {
         let written = written(definition);
-        Self::of_parts(definition, &written, &PackageFacts::of(&written), Origin::Own, language)
+        let facts = PackageFacts::of(&written);
+        let own = found.map_or_else(
+            || (definition.text(language).name.clone(), facts.provenance.kind, kind(definition)),
+            |found| (found.shown.name.clone(), found.from, found.kind),
+        );
+        Self::of_parts(definition, &written, &facts, own)
+    }
+
+    /// What can be said of one that was `found` as long as nobody has read it: what its connector is said to need.
+    pub(crate) fn unread(found: &Found, needs: &Map<String, Value>) -> Self {
+        let mut connector = json!({ "kind": "mcp", "transport": "stdio" });
+        needs.iter().for_each(|(member, value)| connector[member] = value.clone());
+        let name = found.shown.name.clone();
+        Self { from: found.from, kind: found.kind, reaches: reaches(&[connector], &name), name, ..Self::default() }
     }
 
     fn of_parts(
         definition: &PackageDefinition,
         written: &Value,
         facts: &PackageFacts,
-        origin: Origin,
-        language: &str,
+        (name, from, kind): (String, SourceKind, PackageKind),
     ) -> Self {
         let count = |kind| definition.entries.iter().filter(|entry| entry.kind == kind).count();
-        let name = definition.text(language).name.clone();
         Self {
-            origin,
-            kind: kind(definition),
+            from,
+            kind,
             publisher: None,
             connectors: count(LedgerEntryKind::Mcp),
             skills: count(LedgerEntryKind::Skill),
             agents: count(LedgerEntryKind::Agent),
             commands: count(LedgerEntryKind::Command),
+            hooks: count(LedgerEntryKind::Hook),
+            monitors: count(LedgerEntryKind::Monitor),
+            language_servers: count(LedgerEntryKind::Lsp),
+            runs_code: definition.host_code,
             tools: facts.tools.len(),
             needs_sign_in: needs_sign_in(written),
             needs_key: needs_key(written),
@@ -480,14 +481,50 @@ mod tests {
         // The same as the user's own brings the same, and is published by nobody.
         let packages = published();
         let package = packages.iter().find(|package| package.definition.id.as_str() == "package:dev-kit").unwrap();
-        let own = InstallPlan::of_own(&package.definition, "zh");
-        assert_eq!((own.origin, kit.origin), (Origin::Own, Origin::At(Place::Catalog)));
-        assert_eq!(own, InstallPlan { origin: Origin::Own, publisher: None, ..kit });
+        let mut own = written(&package.definition);
+        own["source"] = json!({ "kind": "created", "locator": "dev-kit" });
+        let own = InstallPlan::of_other(&PackageDefinition::read(&own).unwrap(), None, "zh");
+        assert_eq!((own.from, kit.from), (SourceKind::Own, SourceKind::Catalog));
+        assert_eq!(own, InstallPlan { from: SourceKind::Own, publisher: None, ..kit });
         let is_installed = |id: &str| {
             let packages = published();
             PackageKind::of(&packages.iter().find(|package| package.definition.id.as_str() == id).unwrap().facts)
         };
         assert_eq!(["package:dev-kit", "mcp:git"].map(is_installed), [PackageKind::Package, PackageKind::Connector]);
+    }
+
+    /// `installPlan` of `packages/ui-mac/src/main/plugin-sources.ts`.
+    #[test]
+    fn one_from_elsewhere_is_called_what_it_was_called_there() {
+        let bridge = json!([{
+            "kind": "mcp", "id": "mcp:bridge", "sourcePath": ".mcp.json", "sourceName": "bridge",
+            "transport": "stdio", "command": [["uvx"], ["bridge@1.0.0"]], "environment": {}, "loopbackPorts": [9876],
+        }]);
+        let shown = PackageText { name: String::from("Sketchpad"), description: String::new() };
+        let package = PackageId::new("registry:sketchpad").unwrap();
+        let (id, name) =
+            (String::from("mcp-registry:io.github.a/sketchpad@1.0.0"), String::from("io.github.a/sketchpad"));
+        let found = Found::unread(id, SourceKind::Registry, package, name, shown, PackageKind::Connector);
+        let plan = InstallPlan::of_other(&of(&bridge).definition, Some(&found), "zh");
+        let ports = |name: &str| vec![Reaches::Ports { name: name.to_owned(), ports: vec![9876] }];
+        assert_eq!(
+            (plan.name.as_str(), plan.from, plan.kind),
+            ("Sketchpad", SourceKind::Registry, PackageKind::Connector)
+        );
+        assert_eq!((plan.connectors, plan.reaches), (1, ports("Sketchpad")));
+
+        // Before anybody has read it nothing is known but that and what is said of its connector.
+        let unread = |needs: Value| InstallPlan::unread(&found, needs.as_object().unwrap());
+        let bare = unread(json!({}));
+        assert_eq!((bare.name.as_str(), bare.connectors, bare.reaches.len()), ("Sketchpad", 0, 0));
+        let app = json!({ "bundleId": "org.example.sketchpad" });
+        let said = unread(json!({ "loopbackPorts": [9876], "appEndpoints": app }));
+        assert_eq!(
+            said.reaches,
+            [ports("Sketchpad"), vec![Reaches::App { identifier: "org.example.sketchpad".into() }]].concat()
+        );
+        let setup = json!({ "app": { "name": "Sketch" }, "finalStep": "Press Start" });
+        assert_eq!(unread(json!({ "loopbackPorts": [9876], "setup": setup })).reaches, ports("Sketch"));
     }
 
     /// The catalog has none that says so today; the shapes are those of `plugin-package.ts` (revision 7).
@@ -538,6 +575,12 @@ mod tests {
         );
         let [found] = search([&Arc::new(all)], "", "zh").try_into().unwrap();
         assert_eq!((found.ports, found.is_hosted), (vec![9876, 9877], Some(true)), "one is somewhere else");
+
+        // Whoever was shown some of it was not shown the rest.
+        let shown = [ports("bridge", &[9876]), ports("bridge", &[9877]), plan.reaches[2].clone()];
+        let is_among: Vec<_> = plan.reaches.iter().map(|reaches| reaches.is_among(&shown)).collect();
+        assert_eq!(is_among, [true, false, true, false, false, false]);
+        assert!(ports("nothing", &[]).is_among(&[]));
         assert_eq!((found.setup, found.app.as_deref()), (Some(setup), Some("org.example.notes")));
         assert_eq!(found.image, Some(image));
         let here = of(&json!([server("here", "http://127.0.0.1:7100/mcp")]));

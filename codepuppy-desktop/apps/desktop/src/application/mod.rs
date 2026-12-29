@@ -472,6 +472,7 @@ impl DesktopHost {
             runtime_snapshot,
             engine_generation,
             Arc::clone(&clock),
+            diagnostics.refers(&ids),
             is_staged,
         );
         let mut automations = AutomationHost::unread(automations, automation_engine, engine.clone());

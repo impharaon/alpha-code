@@ -515,6 +515,8 @@ pub struct InstallPrompt {
     pub directory: Option<String>,
     /// It runs its own code (ADR-040#host-code), which confirming covers.
     pub runs_code: bool,
+    /// What of an extension from outside is not here, or not as it was, one line each.
+    pub notes: Vec<String>,
 }
 
 /// Which content of a connector's skill the user is asked about.

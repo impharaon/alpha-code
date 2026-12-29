@@ -1243,7 +1243,12 @@ pub struct HubInstallSubjectRequest {
     pub connector: Option<ConnectorDeclaration>,
 }
 
-/// What the assistant made as `draft` says, whose connector needs what `connector` says.
+/// The package `id` names, whose connector needs what `connector` says.
+fn listed<'a>(id: &'a str, connector: Option<&ConnectorDeclaration>) -> AskedInstall<'a> {
+    AskedInstall::Listed { id, needs: connector.map(ConnectorDeclaration::members).unwrap_or_default() }
+}
+
+/// The same for what the assistant made as `draft` says.
 fn made<'a>(draft: &'a CreatedPluginDraft, connector: Option<&ConnectorDeclaration>) -> AskedInstall<'a> {
     let files = draft.files.iter().map(|file| (file.path.clone(), file.text.clone()));
     let made = Draft {
@@ -1275,9 +1280,15 @@ impl HubInstallSubjectRequest {
 
     pub fn asked(&self) -> AskedInstall<'_> {
         match &self.subject {
-            InstallSubjectRef::Reference(id) => AskedInstall::Listed(id),
+            InstallSubjectRef::Reference(id) => listed(id, self.connector.as_ref()),
             InstallSubjectRef::Created(CreatedDraftRef::Created { draft }) => made(draft, self.connector.as_ref()),
         }
+    }
+
+    /// The folder of the project it is for; `None` for all of them, and where nobody knows which folder that is.
+    pub fn project(&self) -> Option<CanonicalDirectory> {
+        let folder = self.directory.as_ref().filter(|_| self.scope == Some(InstallSubjectScope::ThisProject));
+        folder.and_then(|folder| CanonicalDirectory::new(folder.clone()).ok())
     }
 }
 

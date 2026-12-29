@@ -23,16 +23,20 @@ export type PostActivationTailDeps<Editor> = {
   pollMs?: number
 }
 
-export function postActivationTail<Editor>(deps: PostActivationTailDeps<Editor>) {
+/** 把 transform(重新)放到最后:先登记新的再撤旧的,中间不出现没有它的空档;几次放置排队,不并发。 */
+export function placedLast<Editor>(deps: Pick<PostActivationTailDeps<Editor>, "transform" | "apply">) {
   let current: { dispose(): Promise<void> } | undefined
   let queue: Promise<void> = Promise.resolve()
-  /** 把 transform(重新)放到最后:先登记新的再撤旧的,中间不出现没有它的空档;几次放置排队,不并发。 */
-  const place = () =>
+  return () =>
     (queue = queue.catch(() => undefined).then(async () => {
       const previous = current
       current = await deps.transform((editor) => deps.apply(editor))
       await previous?.dispose()
     }))
+}
+
+export function postActivationTail<Editor>(deps: PostActivationTailDeps<Editor>) {
+  const place = placedLast(deps)
   /** 等这一批激活结束再放;等不到就记一行。 */
   const settle = async () => {
     const timeout = deps.settleTimeoutMs ?? 60_000

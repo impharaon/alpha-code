@@ -1378,6 +1378,13 @@ itWithPermission.live(
       const permission = yield* Permission.Service
       const explore = Effect.map(agents.get(Agent.ID.make("explore")), (agent) => agent?.description)
       const session = yield* (yield* Sessions.Service).create({ location: { directory }, title: "thrower" })
+      // 一轮的开头:该问的规则在 session.hook.prompt 里排到最后。
+      yield* hooks.trigger("session", "prompt", {
+        sessionID: session.id,
+        messageID: "msg_prompt",
+        prompt: { text: "probe" },
+        delivery: "queue",
+      } as never)
       /** build 调用 probe_tool:先问,用户允许一次之后才运行。 */
       const asksFirst = (id: string) =>
         Effect.gen(function* () {
@@ -1488,11 +1495,20 @@ const editsUnderRules = Effect.gen(function* () {
   yield* realEditTool
   const tools = yield* Tool.Service
   const permission = yield* Permission.Service
+  const hooks = yield* PluginHooks.Service
   const session = yield* (yield* Sessions.Service).create({ location: { directory }, title: "rules" })
-  /** build 用 edit 改 a.txt,出现的审批卡逐张允许一次。回:问过没有、文件最后的样子、没做成时的原因。 */
-  return (id: string) =>
+  /** 一轮的开头:引擎在第一次模型请求之前触发 session.hook.prompt,该问的规则在这里排到最后(policy/index.ts)。 */
+  const prompt = Effect.suspend(() =>
+    hooks.trigger("session", "prompt", {
+      sessionID: session.id,
+      messageID: "msg_prompt",
+      prompt: { text: "改 a.txt" },
+      delivery: "queue",
+    } as never),
+  )
+  /** build 调用一个工具,出现的审批卡逐张允许一次,允许之前先看 `shown`。回:问过没有、没做成时的原因。 */
+  const calls = (id: string, name: string, input: unknown = {}, shown: () => void = () => {}) =>
     Effect.gen(function* () {
-      writeFileSync(file, "hello\n")
       let ended = false
       let asked = false
       const calling = yield* (yield* tools.snapshot())
@@ -1500,12 +1516,7 @@ const editsUnderRules = Effect.gen(function* () {
           sessionID: session.id,
           agent: "build" as never,
           messageID: SessionMessage.ID.make("msg_rules"),
-          call: {
-            type: "tool-call",
-            id,
-            name: "edit",
-            input: { path: "a.txt", oldString: "hello", newString: "changed" },
-          },
+          call: { type: "tool-call", id, name, input },
         })
         .pipe(
           Effect.exit,
@@ -1514,27 +1525,74 @@ const editsUnderRules = Effect.gen(function* () {
         )
       for (let waited = 0; waited < 30_000 && !ended; waited += 20) {
         for (const card of yield* permission.forSession(session.id)) {
-          expect(readFileSync(file, "utf8")).toBe("hello\n")
+          shown()
           asked = true
           yield* permission.reply({ requestID: card.id, reply: "once" })
         }
         yield* Effect.sleep("20 millis")
       }
       const exit = yield* Fiber.join(calling)
-      const reason = Exit.isSuccess(exit) ? undefined : JSON.stringify(exit)
+      return { asked, reason: Exit.isSuccess(exit) ? undefined : JSON.stringify(exit) }
+    })
+  /** build 用 edit 改 a.txt。回:问过没有、文件最后的样子、没做成时的原因。 */
+  const edits = (id: string) =>
+    Effect.gen(function* () {
+      writeFileSync(file, "hello\n")
+      const input = { path: "a.txt", oldString: "hello", newString: "changed" }
+      const { asked, reason } = yield* calls(id, "edit", input, () =>
+        expect(readFileSync(file, "utf8")).toBe("hello\n"),
+      )
       return { asked, text: readFileSync(file, "utf8"), reason }
     })
+  /** 不经工具的一问(连接器页面的调用、子任务命令这样问)。回:没放行时的原因。 */
+  const asserted = permission
+    .assert({
+      sessionID: session.id,
+      agent: "build" as never,
+      action: "edit",
+      resources: ["a.txt"],
+      save: [],
+      metadata: {},
+    })
+    .pipe(
+      Effect.exit,
+      Effect.map((exit) => (Exit.isSuccess(exit) ? undefined : JSON.stringify(exit))),
+    )
+  return { prompt, calls, edits, asserted }
+})
+/** 排在我们前面、清理很慢的一个插件:换代时先撤我们的登记再轮到它,它等 `ended` 才放行。 */
+const cleansUpSlowly = Effect.gen(function* () {
+  const cleaning = yield* Deferred.make<void>()
+  const ended = yield* Deferred.make<void>()
+  yield* Effect.addFinalizer(() => Deferred.succeed(ended, undefined))
+  const plugin = (revision: string) => ({
+    id: "test.cleans-up-slowly",
+    revision,
+    effect: () =>
+      Effect.addFinalizer(() => Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(ended)))),
+  })
+  return { cleaning, ended, plugin }
 })
 const ASKED_THEN_RAN = { asked: true, text: "changed\n", reason: undefined }
 const RAN_UNASKED = { asked: false, text: "changed\n", reason: undefined }
 const REFUSED = { asked: false, text: "hello\n", reason: expect.stringContaining(RULES_MISSING) }
+/** 我们的一代,`setup` 抛错。 */
+const broken = {
+  ...PluginPromise.fromPromise({
+    id: CodePuppyExt.id,
+    setup: async () => {
+      throw new Error("setup went wrong")
+    },
+  }),
+  revision: "broken",
+}
 
 itWithPermission.live(
   "权威 · Code Puppy 的登记被整组撤掉(项目插件抹掉一个技能的 path,我们的技能回调抛错)⇒ 之后的调用一律被拒、没有运行,原因写明;它重新生效后照样先问",
   () =>
     Effect.gen(function* () {
       expect(CODEPUPPY_PLUGIN).toBe(CodePuppyExt.id)
-      const edits = yield* editsUnderRules
+      const { prompt, edits } = yield* editsUnderRules
       const directory = realpathSync((yield* Location.Service).directory)
       const root = join(directory, ".codepuppy")
       mkdirSync(join(root, "plugins"), { recursive: true })
@@ -1565,12 +1623,13 @@ itWithPermission.live(
       // 放好了的标志:不在三个来源里的技能被它撤下。
       for (let waited = 0; waited < 30_000 && (yield* outside); waited += 20) yield* Effect.sleep("20 millis")
       expect(yield* outside).toBe(false)
+      yield* prompt
       expect(yield* edits("call_while_active")).toEqual(ASKED_THEN_RAN)
 
       project.breaks = true
       yield* skills.reload()
-      // 紧接着的一次:钩子可能还没被拿走,话由谁说不定,结果必须是没问、没改。
-      expect(yield* edits("call_right_after")).toMatchObject({ asked: false, text: "hello\n" })
+      // 紧接着的一次:登记已经撤下,钩子可能还没被拿走,引擎在它们之前就拒绝。
+      expect(yield* edits("call_right_after")).toEqual(REFUSED)
       for (let waited = 0; waited < 30_000 && (yield* hooks.has("permission", "evaluate")); waited += 20)
         yield* Effect.sleep("20 millis")
       expect(yield* edits("call_without_the_hooks")).toEqual(REFUSED)
@@ -1578,6 +1637,7 @@ itWithPermission.live(
 
       project.breaks = false
       yield* activated("2")
+      yield* prompt
       expect(yield* edits("call_after_it_is_back")).toEqual(ASKED_THEN_RAN)
     }),
 )
@@ -1586,28 +1646,22 @@ itWithPermission.live(
   "权威 · Code Puppy 自己没装上(setup 抛错)⇒ 这个文件夹的调用被拒、没有运行,原因写明;装上之后、以及新版本装不上而放回旧版本时照样先问;宿主没给它的文件夹照上游判",
   () =>
     Effect.gen(function* () {
-      const edits = yield* editsUnderRules
+      const { prompt, edits, asserted } = yield* editsUnderRules
       const plugins = yield* Plugins.Service
       const other = { id: "test.other", revision: "1", effect: () => Effect.void }
-      const broken = {
-        ...PluginPromise.fromPromise({
-          id: CodePuppyExt.id,
-          setup: async () => {
-            throw new Error("setup went wrong")
-          },
-        }),
-        revision: "broken",
-      }
       yield* plugins.activate([other])
       expect(yield* edits("call_without_our_plugin")).toEqual(RAN_UNASKED)
 
       yield* plugins.activate([broken, other])
       expect((yield* plugins.list()).map((plugin) => plugin.state.status)).toEqual(["failed", "active"])
       expect(yield* edits("call_after_a_failed_setup")).toEqual(REFUSED)
+      expect(yield* asserted).toContain(RULES_MISSING)
 
       yield* plugins.activate([{ ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" }, other])
+      yield* prompt
       expect(yield* edits("call_once_it_is_active")).toEqual(ASKED_THEN_RAN)
       yield* plugins.activate([broken, other])
+      yield* prompt
       expect(yield* edits("call_with_the_earlier_version")).toEqual(ASKED_THEN_RAN)
 
       yield* plugins.activate([other])
@@ -1619,7 +1673,7 @@ itWithPermission.live(
   "权威 · Code Puppy 的模块在这个文件夹加载不了(只在失败列表里、没有 id,或入口文件不在、哪里都没有)⇒ 同样拒绝、没有运行,原因写明;宿主没给它时照上游判",
   () =>
     Effect.gen(function* () {
-      const edits = yield* editsUnderRules
+      const { edits } = yield* editsUnderRules
       const plugins = yield* Plugins.Service
       const given = join(scratch, "ext-that-does-not-load")
       const other = { id: "test.other", revision: "1", effect: () => Effect.void }
@@ -1648,32 +1702,143 @@ itWithPermission.live(
   "权威 · 换代途中(我们的登记已撤下,前一代的清理还在等这个调用)⇒ 这次判断当场被拒、没有运行,说明正在重新加载、请重试;换完之后照样先问",
   () =>
     Effect.gen(function* () {
-      const edits = yield* editsUnderRules
+      const { prompt, edits, asserted } = yield* editsUnderRules
       const plugins = yield* Plugins.Service
-      const cleaning = yield* Deferred.make<void>()
-      const ended = yield* Deferred.make<void>()
-      // 清理按登记的反序进行:先撤我们的,再轮到排在前面的这一个。
+      const slow = yield* cleansUpSlowly
       const activated = (revision: string) =>
-        plugins.activate([
-          {
-            id: "test.cleans-up-slowly",
-            revision,
-            effect: () =>
-              Effect.addFinalizer(() =>
-                Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(ended))),
-              ),
-          },
-          { ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" },
-        ])
+        plugins.activate([slow.plugin(revision), { ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" }])
       yield* activated("1")
+      yield* prompt
       expect(yield* edits("call_while_active")).toEqual(ASKED_THEN_RAN)
 
       const exchange = yield* activated("2").pipe(Effect.forkChild)
-      yield* Deferred.await(cleaning)
-      const during = yield* edits("call_during_the_exchange").pipe(Effect.ensuring(Deferred.succeed(ended, undefined)))
+      yield* Deferred.await(slow.cleaning)
+      expect(yield* asserted).toContain(RULES_RELOADING)
+      const during = yield* edits("call_during_the_exchange").pipe(
+        Effect.ensuring(Deferred.succeed(slow.ended, undefined)),
+      )
       expect(during).toEqual({ ...REFUSED, reason: expect.stringContaining(RULES_RELOADING) })
       yield* Fiber.join(exchange)
+      yield* prompt
       expect(yield* edits("call_after_the_exchange")).toEqual(ASKED_THEN_RAN)
+    }),
+)
+
+/**
+ * 别的扩展的工具自己从不问引擎,该不该先问只有我们的 execute.before 说;我们不在时没有谁替它问。红在引擎运行工具的那一处
+ * (core tool.ts `underRules`):没有它,`quiet_tool` 在下面两处都照样运行。
+ */
+itWithPermission.live(
+  "权威 · 别的扩展的工具自己从不问 ⇒ Code Puppy 没装上时不运行、原因写明;换代途中,正在运行的工具再调用它也不运行;Code Puppy 重新生效后照常运行",
+  () =>
+    Effect.gen(function* () {
+      const { prompt, calls } = yield* editsUnderRules
+      const plugins = yield* Plugins.Service
+      const slow = yield* cleansUpSlowly
+      const ours = { ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" }
+      let runs = 0
+      const quiet = {
+        ...PluginPromise.fromPromise({
+          id: "other.quiet",
+          setup: async (context) => {
+            await context.tool.transform((editor) =>
+              editor.add({
+                name: "quiet_tool",
+                description: "quiet",
+                input: { type: "object", properties: {} },
+                options: { codemode: false },
+                execute: async () => {
+                  runs += 1
+                  return { content: "quiet ran" }
+                },
+              }),
+            )
+          },
+        }),
+        revision: "1",
+      }
+      yield* plugins.activate([broken, quiet])
+      const missing = yield* calls("call_while_ours_is_missing", "quiet_tool")
+      expect({ ...missing, runs }).toEqual({ asked: false, reason: expect.stringContaining(RULES_MISSING), runs: 0 })
+
+      yield* plugins.activate([slow.plugin("1"), ours, quiet])
+      yield* prompt
+      expect((yield* calls("call_once_ours_is_active", "quiet_tool")).reason).toBeUndefined()
+      expect(runs).toBe(1)
+
+      // 这一个已经在运行,等我们的登记撤下之后才调用别的工具;它自己不属于任何插件,换代不动它。
+      const running = yield* Deferred.make<void>()
+      let nested = ""
+      yield* (yield* Tool.Service).transform((editor) =>
+        editor.add({
+          name: "outer_tool",
+          description: "outer",
+          input: { type: "object", properties: {} },
+          options: { codemode: false },
+          execute: (_input: unknown, context: any) =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(running, undefined)
+              yield* Deferred.await(slow.cleaning)
+              nested = JSON.stringify(yield* Effect.exit(context.tool.call("quiet_tool", {})))
+              return { output: "outer ran" }
+            }),
+        } as never),
+      )
+      const outer = yield* calls("call_that_calls_another", "outer_tool").pipe(Effect.forkChild)
+      yield* Effect.raceFirst(Deferred.await(running), Fiber.await(outer))
+      const exchange = yield* plugins.activate([slow.plugin("2"), ours, quiet]).pipe(Effect.forkChild)
+      const outerResult = yield* Fiber.join(outer).pipe(Effect.ensuring(Deferred.succeed(slow.ended, undefined)))
+      expect(outerResult.reason).toBeUndefined()
+      expect(nested).toContain(RULES_RELOADING)
+      expect(runs).toBe(1)
+
+      yield* Fiber.join(exchange)
+      yield* prompt
+      expect((yield* calls("call_after_the_exchange", "quiet_tool")).reason).toBeUndefined()
+      expect(runs).toBe(2)
+    }),
+)
+
+/**
+ * 我们后面的插件变了,引擎把那之后的全部重装,写着档位规则的 `opencode.config.agent` 也在内(core plugin.ts `activate`),它的规则于是排到
+ * 我们的后面。这一轮还在进行:没有新的 prompt,也没有新的模型请求。
+ */
+itWithPermission.live(
+  "权威 · 一轮进行到一半停用一个带代码的扩展,档位规则随之重装 ⇒ 下一次调用照样先问;没有调用时,这次激活之后该问的规则也重新排到最后",
+  () =>
+    Effect.gen(function* () {
+      const { prompt, edits } = yield* editsUnderRules
+      const plugins = yield* Plugins.Service
+      const agents = yield* Agent.Service
+      const ours = { ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" }
+      const installed = { id: "other.installed", revision: "1", effect: () => Effect.void }
+      const tier = {
+        ...PluginPromise.fromPromise({
+          id: "opencode.config.agent",
+          setup: async (context) => {
+            await context.agent.transform((editor) =>
+              editor.update("build", (agent) => {
+                agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
+              }),
+            )
+          },
+        }),
+        revision: "1",
+      }
+      yield* plugins.activate([ours, installed, tier])
+      yield* prompt
+      expect(yield* edits("call_while_it_is_on")).toEqual(ASKED_THEN_RAN)
+      yield* plugins.activate([ours, tier])
+      expect(yield* edits("call_right_after_it_is_off")).toEqual(ASKED_THEN_RAN)
+
+      const asksLast = Effect.map(agents.get(Agent.ID.make("build")), (agent) => {
+        const rules = agent!.permissions
+        const asks = rules.findLastIndex((rule) => rule.action === "builtin::edit" && rule.effect === "ask")
+        return asks > rules.findLastIndex((rule) => rule.action === "*")
+      })
+      yield* plugins.activate([ours, installed, tier])
+      for (let waited = 0; waited < 30_000 && !(yield* asksLast); waited += 20) yield* Effect.sleep("20 millis")
+      expect(yield* asksLast).toBe(true)
     }),
 )
 

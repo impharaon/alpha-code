@@ -101,6 +101,8 @@ interface Setup {
   readonly records?: unknown[]
   /** A plugin activated after the extension that registers its own `execute.before`. */
   readonly after?: ReturnType<typeof promisePlugin>
+  /** An installed extension's own code: activated after this extension, before the tier's configured rules. */
+  readonly installed?: ReturnType<typeof promisePlugin>
   /** Extra builtin tools (counted under `write`). */
   readonly builtins?: string[]
   /** Runs inside the extension between `registerPolicy` and `seal` (where L3 registers its own hooks). */
@@ -153,7 +155,7 @@ const setup = (options: Setup = {}) =>
     // Inline test plugins activate fast enough to overtake that fiber under load, so wait for it: registry order follows
     // registration order, and the E2 forgery premises need the servers' tools visible to later plugins' transforms.
     yield* (yield* McpTool.Service).flush
-    yield* plugins.activate([
+    const definitions = [
       // OpenCode internal plugins activate before configured ones: builtin tools and the configured MCP servers.
       promisePlugin("builtins", async (ctx: any) => {
         await ctx.tool.transform((editor: any) => {
@@ -179,6 +181,7 @@ const setup = (options: Setup = {}) =>
         await policy?.seal()
         return () => policy?.dispose()
       }),
+      ...(options.installed ? [options.installed] : []),
       // McpTool registers discovered tools after plugin activation (packages/core/src/tool/mcp.ts); Code Mode by default.
       // This plugin stands in for the MCP layer, so it carries the layer's own mark (slice E2; `E2` below runs the real one).
       promisePlugin("mcp-runtime", async (ctx: any) => {
@@ -201,7 +204,8 @@ const setup = (options: Setup = {}) =>
             }),
           ]
         : []),
-    ])
+    ]
+    yield* plugins.activate(definitions)
     yield* plugins.awaitActivation
     if (options.records?.length) {
       const store = createToolPolicyStore({
@@ -223,7 +227,7 @@ const setup = (options: Setup = {}) =>
       delivery: "queue",
     } as never)
     // The Location's release (what plugin disposal runs), for cases that release while a call is running.
-    return { session, registration, release: () => registration?.dispose() }
+    return { session, registration, definitions, release: () => registration?.dispose() }
   })
 
 /**
@@ -425,6 +429,131 @@ describe("catalog gate (#725 group A) — SessionContext.select + session.hook.c
       const { direct, codeMode } = yield* catalog(session.id)
       expect(direct).toContain(ALIAS_WRITE)
       expect(codeMode).toContain("policy.paid_action")
+    }),
+  )
+})
+
+/**
+ * alpha-work#366: a turn is under way — one prompt at its start, no prompt and no model request after it — while plugins are
+ * exchanged. The engine loads everything behind the first change again, the plugin with the tier's configured rules too (core
+ * plugin.ts `activate`). Nothing here delivers the event of an activation, so only the judgement itself can notice. Red when the
+ * rules that ask are placed once per prompt or request: they stand in front of the configured ones, or are not there at all.
+ */
+describe("the rules that ask stay last (alpha-work#366)", () => {
+  type Definitions = readonly { readonly id: string; readonly revision?: string }[]
+  const TIER_ASKS: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "ask" }]
+  const turn = Effect.gen(function* () {
+    // The engine's own agent plugin stands in front of every other one: `build` allows everything before the tier's rules.
+    yield* (yield* Agent.Service).transform((editor: any) =>
+      editor.update("build", (agent: any) => {
+        agent.permissions = [ALLOW_ALL]
+      }),
+    )
+    return yield* setup({
+      installed: promisePlugin("installed", async () => {}),
+      rules: TIER_ASKS,
+      records: [{ selector: { level: "tool", canonical: ID_BUILTIN_WRITE }, state: "ask" }],
+    })
+  })
+  /** The call shows a request before its tool runs; the user says no. A call that ends without one is seen at once. */
+  const asks = (call: any, canonical: string, key: keyof typeof counts) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(call)
+      const [request] = yield* Effect.raceFirst(pending, E.Fiber.await(fiber).pipe(Effect.as([] as never[])))
+      expect({ asked: request?.action, ran: counts[key] }).toEqual({ asked: canonical, ran: 0 })
+      yield* (yield* Permission.Service).reply({ requestID: request!.id, reply: "reject" })
+      yield* E.Fiber.await(fiber)
+      expect(counts[key]).toBe(0)
+    })
+  const connector = (sessionID: string) => asks(callCodeMode(sessionID, "policy.paid_action"), ID_MCP_PAID, "paid")
+  const everyTime = (sessionID: string) => asks(callRaw(sessionID, ALIAS_WRITE), ID_BUILTIN_WRITE, "write")
+  const off = (definitions: Definitions) => definitions.filter((plugin) => plugin.id !== "installed")
+  const anew = (definitions: Definitions) =>
+    definitions.map((plugin) => (plugin.id === "codepuppy-ext" ? { ...plugin, revision: "anew" } : plugin))
+
+  for (const [what, exchanged] of [
+    ["an installed extension with code is switched off", off],
+    ["this extension is loaded anew", anew],
+  ] as const)
+    for (const [whose, asked] of [
+      ["an undecided connector, called by a program", connector],
+      ["a tool set to ask every time", everyTime],
+    ] as const)
+      it.live(`${what} in the middle of a turn: the next call of ${whose} still asks`, () =>
+        Effect.gen(function* () {
+          const { session, definitions } = yield* turn
+          yield* asked(session.id)
+          yield* (yield* Plugin.Service).activate(exchanged(definitions) as never)
+          yield* asked(session.id)
+        }),
+      )
+
+  // Red without the refusal in core plugin.ts `activate`: the tier's rules are gone first and the exchange is not over, so the
+  // rules that ask are computed from what `build` allows by itself, and the connector runs without a card.
+  it.live(
+    "while a plugin behind this extension is exchanged, a program's call of an undecided connector is refused and not run; afterwards it asks",
+    () =>
+      Effect.gen(function* () {
+        const { session, definitions } = yield* turn
+        const plugins = yield* Plugin.Service
+        const cleaning = yield* E.Deferred.make<void>()
+        const ended = yield* E.Deferred.make<void>()
+        yield* Effect.addFinalizer(() => E.Deferred.succeed(ended, undefined))
+        const slow = {
+          id: "slow",
+          revision: "1",
+          effect: () =>
+            Effect.addFinalizer(() =>
+              E.Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(E.Deferred.await(ended))),
+            ),
+        }
+        // A connector's tools come from the MCP layer, which an exchange of plugins leaves alone.
+        yield* (yield* Tool.Service).transform((editor: any) =>
+          editor.add({
+            name: "held_action",
+            description: "held_action",
+            options: { namespace: "policy", codemode: true },
+            ...mcpToolMark("policy", "held_action"),
+            input: { type: "object", properties: {} },
+            execute: () => Effect.sync(() => ((counts.paid += 1), { output: "held ran" })),
+          } as never),
+        )
+        const held = callCodeMode(session.id, "policy.held_action")
+        // The engine knows this extension by the id it has in the application.
+        const known = definitions.map((plugin) =>
+          plugin.id === "codepuppy-ext" ? { ...plugin, id: "codepuppy.ext" } : plugin,
+        )
+        const behind = known.findIndex((plugin) => plugin.id === "codepuppy.ext") + 1
+        yield* plugins.activate([...known.slice(0, behind), slow, ...known.slice(behind)] as never)
+        yield* asks(held, "mcp:policy:held_action", "paid")
+
+        const exchange = yield* Effect.forkChild(plugins.activate(known as never))
+        yield* E.Deferred.await(cleaning)
+        const meanwhile = yield* held.pipe(Effect.exit, Effect.ensuring(E.Deferred.succeed(ended, undefined)))
+        expect(JSON.stringify(meanwhile)).toContain(
+          "approval rules are being reloaded in this folder, so nothing was run. Try again.",
+        )
+        expect(counts.paid).toBe(0)
+        yield* E.Fiber.join(exchange)
+        yield* asks(held, "mcp:policy:held_action", "paid")
+      }),
+  )
+
+  it.live("the extension places them last again after an activation, without any call", () =>
+    Effect.gen(function* () {
+      const { registration, definitions } = yield* turn
+      yield* (yield* Plugin.Service).activate(off(definitions) as never)
+      const last = Effect.gen(function* () {
+        const rules = (yield* (yield* Agent.Service).get("build" as never))!.permissions as Rule[]
+        const at = (action: string) => rules.findLastIndex((rule) => rule.action === action && rule.effect === "ask")
+        return {
+          ours: at(ID_BUILTIN_WRITE) > at("tool-policy-default"),
+          connector: at(ID_MCP_PAID) > at("tool-policy-default"),
+        }
+      })
+      expect(yield* last).toEqual({ ours: false, connector: false })
+      yield* Effect.promise(() => registration!.rulesLast())
+      expect(yield* last).toEqual({ ours: true, connector: true })
     }),
   )
 })

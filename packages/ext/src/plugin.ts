@@ -834,7 +834,13 @@ export const CodePuppyExt: Plugin.Plugin = {
       })
       void timeoutTail.settle().catch((cause) => error(`[@codepuppy/ext] model timeout defaults not placed: ${describe(cause)}`))
       void (async () => {
-        for await (const _ of context.event.subscribe({ types: ["plugin.updated"], signal: providerTail.signal })) await Promise.all([tail.place(), timeoutTail.place(), agentTail.place(), skillTail.place()])
+        for await (const _ of context.event.subscribe({ types: ["plugin.updated"], signal: providerTail.signal })) {
+          await Promise.all([tail.place(), timeoutTail.place(), agentTail.place(), skillTail.place()])
+          // #366: behind the tier's configured rules, which the same activation may have loaded anew.
+          await policy
+            .rulesLast()
+            .catch((cause) => error(`[@codepuppy/ext] approval rules not placed anew: ${describe(cause)}`))
+        }
       })().catch((cause) => {
         if (!providerTail.signal.aborted) error(`[@codepuppy/ext] plugin event subscription ended: ${describe(cause)}`)
       })

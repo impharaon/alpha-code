@@ -56,7 +56,7 @@ pub use drawing::{
     SeenPicture, Sight,
 };
 pub use image::{
-    DrawSvg, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    DrawMedia, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
 };
 pub use integrity::{

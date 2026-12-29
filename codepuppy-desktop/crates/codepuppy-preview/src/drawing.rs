@@ -14,8 +14,8 @@ use std::time::Duration;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::image::{pixels_of, png_of};
-use crate::{CancellationToken, Picture};
+use crate::image::{SmallPicture, decode_shown, png_of};
+use crate::{CancellationToken, DrawMedia, Picture};
 
 /// How long the page may take for one drawing. After that its source is shown, and the page that did not answer is
 /// closed.
@@ -108,10 +108,13 @@ pub enum DrawingState {
 }
 
 impl DrawingState {
-    /// What is shown of `file`, which came as a picture: one that is as large as it has pixels. It takes its time.
-    pub fn of_picture(file: &[u8]) -> Self {
-        let Some(picture) = pixels_of(file, &CancellationToken::default()) else { return Self::Refused("".into()) };
-        let [width, height] = [picture.width, picture.height].map(|side| side as f32);
+    /// What is shown of `file`, which came as a picture: one that is as large as it has pixels, or as it says of a drawing
+    /// (SVG). What is not decoded here is drawn by `draw`. It takes its time, and ends early when nobody waits for it.
+    pub fn of_picture(file: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Self {
+        let Some(SmallPicture { picture, size: (width, height) }) = decode_shown(file, draw, cancel) else {
+            return Self::Refused("".into());
+        };
+        let [width, height] = [width, height].map(|side| side as f32);
         Self::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture) })
     }
 }
@@ -587,6 +590,8 @@ fn told(news: &mut BTreeMap<Viewer, u64>, now: u64, entry: &Entry) {
 #[allow(clippy::panic)]
 mod tests {
     use super::*;
+    use crate::MediaFormat;
+    use crate::image::tests::{AVIF, bytes_of};
 
     const HERE: WindowId = WindowId::new(1);
     const THERE: WindowId = WindowId::new(2);
@@ -610,6 +615,11 @@ mod tests {
     fn pixels(bytes: usize) -> Drawn {
         let picture = Picture { width: (bytes / 4) as u32, height: 1, rgba: vec![0; bytes].into() };
         Drawn { width: 9.0, height: 8.0, ascent: 6.0, margin: 2.0, picture: Some(picture) }
+    }
+
+    /// What is shown of `file` where the system draws nothing.
+    fn of(file: &[u8]) -> DrawingState {
+        DrawingState::of_picture(file, |_, _| None, &CancellationToken::default())
     }
 
     fn see(shelf: &mut DrawingShelf, viewer: &str, drawing: &Drawing, sight: Sight) -> bool {
@@ -902,7 +912,7 @@ mod tests {
         shelf.loaded(both[0].digest("test 1"), None);
         loaded(&mut shelf, "none", 3);
         assert_eq!(work(&mut shelf), ["decode 3"]);
-        done(&mut shelf, "none", DrawingState::of_picture(b"<html>"));
+        done(&mut shelf, "none", of(b"<html>"));
         assert_eq!(
             both.each_ref().map(|one| shelf.find(one)),
             [DrawingState::Unloaded, DrawingState::Refused("".into())]
@@ -918,14 +928,36 @@ mod tests {
     #[test]
     fn a_picture_is_as_large_as_it_has_pixels() {
         let file = include_bytes!("../samples/pillow.png");
-        let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture) }) =
-            DrawingState::of_picture(file)
-        else {
+        let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture) }) = of(file) else {
             panic!("it is a picture");
         };
         assert_eq!([width, height, ascent, margin], [48.0, 32.0, 32.0, 0.0]);
         assert_eq!([picture.width, picture.height], [48, 32]);
-        assert_eq!(DrawingState::of_picture(&file[..60]), DrawingState::Refused("".into()));
+        assert_eq!(of(&file[..60]), DrawingState::Refused("".into()));
+    }
+
+    #[test]
+    fn what_the_system_draws_is_as_large_as_it_says_and_what_it_cannot_draw_is_refused() {
+        /// White, and as large as the file has to be drawn.
+        fn drawn(file: &[u8], format: MediaFormat) -> Option<Vec<u8>> {
+            let (width, height) = match format {
+                MediaFormat::Avif => (48, 32),
+                _ => (80, 60),
+            };
+            let document = std::str::from_utf8(file).unwrap_or(r#"width="80" height="60""#);
+            assert!(document.contains(r#"width="80" height="60""#), "two pixels for a point: {document}");
+            png_of(&Picture { width, height, rgba: vec![255; (width * height * 4) as usize].into() })
+        }
+        let (drawing, photo) = (b"<svg width='40' height='30'><rect/></svg>", bytes_of(AVIF));
+        for (file, points, pixels) in [(&drawing[..], [40.0, 30.0], [80, 60]), (&photo, [48.0, 32.0], [48, 32])] {
+            let shown = DrawingState::of_picture(file, drawn, &CancellationToken::default());
+            let DrawingState::Drawn(Drawn { width, height, ascent, margin, picture: Some(picture) }) = shown else {
+                panic!("the system draws it: {shown:?}");
+            };
+            assert_eq!([width, height, ascent, margin], [points[0], points[1], points[1], 0.0]);
+            assert_eq!([picture.width, picture.height], pixels);
+            assert_eq!(of(file), DrawingState::Refused("".into()), "its words stand there");
+        }
     }
 
     #[test]

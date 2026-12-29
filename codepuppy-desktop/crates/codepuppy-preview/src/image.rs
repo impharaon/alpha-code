@@ -31,7 +31,9 @@ mod webp;
 /// itself.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
 
-pub use svg::DrawSvg;
+/// Has the system make a picture (PNG) of a file of this format, with nothing in it that is not in the file. `None`
+/// when it cannot, or takes too long.
+pub type DrawMedia = fn(&[u8], MediaFormat) -> Option<Vec<u8>>;
 
 /// The pixels of an image as they are drawn: sRGB red, green, blue and straight alpha, rows from the top.
 #[derive(Clone, PartialEq, Eq)]
@@ -106,14 +108,16 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
 }
 
 /// The pixels of `source` with no more of them than the `rooms` need that it is seen in; `None` where
-/// [`decode_picture`] has none, but for a drawing: that one is drawn by `draw`.
-pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawSvg) -> Option<SmallPicture> {
+/// [`decode_picture`] has none, but for a drawing (SVG) and AVIF: those are drawn by `draw`.
+pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawMedia) -> Option<SmallPicture> {
     let summary = ImageSummary::of(source);
-    if summary.media_type == Some(MediaFormat::Svg.media_type()) {
+    if summary.media() == Some(MediaFormat::Svg) {
         return svg::small(source, summary.size, rooms, draw);
     }
     let cancel = CancellationToken::default();
-    let (picture, size) = (pixels_of(source, &cancel)?, summary.size?);
+    let picture = raster_of(source, draw, &cancel)?;
+    // A large AVIF is made of parts, and may say the size of one of them first.
+    let size = summary.size.filter(|_| summary.is_decoded()).unwrap_or((picture.width, picture.height));
     let (width, height) = (picture.width as usize, picture.height as usize);
     let step = rooms.iter().map(|room| room.step(picture.width, picture.height)).min().unwrap_or(1);
     if step == 1 {
@@ -125,7 +129,27 @@ pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawSvg) -> Opti
     Some(SmallPicture { picture: canvas.finish()?, size })
 }
 
-/// The same of any bytes.
+/// `source` as a page shows it in its own size, which has a point for each pixel. Of a drawing (SVG) that is the size it
+/// says, with two pixels for a point.
+pub(crate) fn decode_shown(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Option<SmallPicture> {
+    let summary = ImageSummary::of(source);
+    if summary.media() == Some(MediaFormat::Svg) {
+        return svg::small(source, summary.size, &[PictureRoom::Whole(u32::MAX, u32::MAX)], draw);
+    }
+    let picture = raster_of(source, draw, cancel)?;
+    let size = (picture.width, picture.height);
+    Some(SmallPicture { picture, size })
+}
+
+/// The pixels of any image that has some. AVIF is not decoded here: `draw` makes another of it that is.
+fn raster_of(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Option<Picture> {
+    match ImageSummary::of(source).media() {
+        Some(MediaFormat::Avif) => pixels_of(&draw(source, MediaFormat::Avif)?, cancel),
+        _ => pixels_of(source, cancel),
+    }
+}
+
+/// The pixels of any bytes that are decoded here.
 pub(crate) fn pixels_of(source: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     match ImageSummary::of(source).media_type? {
         "image/png" => png::decode(source, cancel),
@@ -511,7 +535,7 @@ pub(crate) mod tests {
          fd2f7fdca71fa9ecffc4eb99cbe8f3fdb8bfd9aff48fa35a4a49815bf3080000";
 
     /// Real 48 by 32 AVIF encoded by macOS 26.3.1 `/usr/bin/sips -s format avif` from `samples/pillow.png`.
-    const AVIF: &str = "000000206674797061766966000000004d695072617669666d6961666d696631000001216d65746100000000 \
+    pub(crate) const AVIF: &str = "000000206674797061766966000000004d695072617669666d6961666d696631000001216d65746100000000 \
          0000002168646c72000000000000000070696374000000000000000000000000000000002464696e660000001c6472656600000000000000 \
          010000000c75726c20000000010000000e7069746d0000000000010000002369696e6600000000000100000015696e666502000000000100 \
          0061763031000000008169707270000000606970636f00000013636f6c726e636c78000200020006800000000c636c6c6900cb0040000000 \
@@ -918,11 +942,31 @@ pub(crate) mod tests {
         };
         assert_eq!([0, 1, 2].map(|channel| u32::from(small.rgba[channel])), [0, 1, 2].map(mean));
         assert_eq!(decode_small(&sample[..sample.len() / 2], &[whole(20, 12)], NOT_DRAWN), None);
-        assert_eq!(decode_small(&bytes_of(AVIF), &[whole(20, 12)], NOT_DRAWN), None, "of a type that is not decoded");
     }
 
     /// For what has pixels itself.
-    const NOT_DRAWN: DrawSvg = |document| panic!("{} bytes are to be drawn", document.len());
+    const NOT_DRAWN: DrawMedia = |file, format| panic!("{} bytes of {format:?} are to be drawn", file.len());
+
+    #[test]
+    fn what_the_system_makes_of_an_avif_is_shown_small_and_in_its_own_size() {
+        /// All white, and larger than what the file says first, as of one that is made of parts.
+        fn drawn(file: &[u8], format: MediaFormat) -> Option<Vec<u8>> {
+            assert_eq!((file, format), (bytes_of(AVIF).as_slice(), MediaFormat::Avif), "the file itself is drawn");
+            assert_eq!(ImageSummary::of(file).size, Some((48, 32)));
+            Some(stored_png(96, &vec![vec![0xff; 12]; 64]))
+        }
+        let cancel = CancellationToken::default();
+        let small = decode_small(&bytes_of(AVIF), &[PictureRoom::Whole(48, 48)], drawn).unwrap();
+        assert_eq!((small.size, small.picture.width, small.picture.height), ((96, 64), 48, 32));
+        let shown = decode_shown(&bytes_of(AVIF), drawn, &cancel).unwrap();
+        assert_eq!((shown.size, shown.picture.width, shown.picture.height), ((96, 64), 96, 64));
+        assert!(shown.picture.rgba.iter().all(|value| *value == 255));
+        // The system may be one that cannot, or make something else of it.
+        for nothing in [(|_, _| None) as DrawMedia, |_, _| Some(b"no picture".to_vec())] {
+            assert_eq!(decode_small(&bytes_of(AVIF), &[PictureRoom::Whole(48, 48)], nothing), None);
+            assert_eq!(decode_shown(&bytes_of(AVIF), nothing, &cancel), None);
+        }
+    }
 
     #[test]
     fn a_drawing_says_its_size_and_its_words() {

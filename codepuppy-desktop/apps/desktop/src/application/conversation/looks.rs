@@ -4,8 +4,8 @@
 
 use codepuppy_engine::reader_states;
 use codepuppy_engine::sidecar_wire::CloudAccessState;
+use codepuppy_platform::media_drawer::draw_media;
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path, attachment_size};
-use codepuppy_platform::svg::draw_svg;
 use codepuppy_preview::{DueLook, FileLook, ShownFile};
 use codepuppy_session::timeline::FileSource;
 use codepuppy_ui::I18nCatalog;
@@ -86,7 +86,7 @@ impl HostCore {
             }
             DueLook::Picture => {
                 let content = pages.iter().find_map(|page| self.content_of(page, &name));
-                content.map(|content| Box::new(move || Some(FileLook::of_picture(&content()?, draw_svg))) as _)
+                content.map(|content| Box::new(move || Some(FileLook::of_picture(&content()?, draw_media))) as _)
             }
         };
         let (read, unread) = (name.clone(), name.clone());
@@ -166,7 +166,7 @@ impl HostCore {
         self.own::<ConversationScope>().look_at(window, Some(LargePicture::of(id.clone())))?;
         let Some(content) = content else { return Ok(()) };
         let decode = move || -> Settle<ConversationScope> {
-            let picture = content().and_then(|content| LargePicture::decode(&content, draw_svg));
+            let picture = content().and_then(|content| LargePicture::decode(&content, draw_media));
             Box::new(move |own, _, _| {
                 if let Some(looked) = own.window(window).and_then(|part| part.looks_at.as_mut()) {
                     looked.is_read(&id, picture);

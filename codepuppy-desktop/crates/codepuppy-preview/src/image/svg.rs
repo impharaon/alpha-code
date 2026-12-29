@@ -1,13 +1,10 @@
 //! A drawing (SVG) where it is only shown small. The system makes a picture of a document that is as large as the
 //! document says: so that is what is changed in it, for the rooms it is seen in, and nothing else.
 
-use super::{PictureRoom, SmallPicture, pixels_of};
+use super::{DrawMedia, PictureRoom, SmallPicture, pixels_of};
+use crate::content::MediaFormat;
 use crate::convert::xml::{Event, Xml};
 use crate::office::CancellationToken;
-
-/// Has the system make a picture (PNG) of a document, with nothing in it that is not in the document. `None` when it
-/// cannot, or takes too long.
-pub type DrawSvg = fn(&str) -> Option<Vec<u8>>;
 
 /// How large a drawing is that does not say it (CSS 2.2, 10.3.2 and 10.6.2).
 const UNSAID: (u32, u32) = (300, 150);
@@ -25,14 +22,14 @@ pub(super) fn small(
     source: &[u8],
     size: Option<(u32, u32)>,
     rooms: &[PictureRoom],
-    draw: DrawSvg,
+    draw: DrawMedia,
 ) -> Option<SmallPicture> {
     let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
     let is_left_out = |event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name));
     if Xml::new(document).any(is_left_out) {
         return None;
     }
-    let drawn = draw(&resized(document, size, drawn_size(size, rooms))?)?;
+    let drawn = draw(resized(document, size, drawn_size(size, rooms))?.as_bytes(), MediaFormat::Svg)?;
     let picture = pixels_of(&drawn, &CancellationToken::default())?;
     let is_seen = picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0);
     is_seen.then_some(SmallPicture { picture, size })
@@ -82,6 +79,7 @@ fn resized(document: &str, (across, down): (u32, u32), (width, height): (u32, u3
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::image::decode_shown;
     use crate::image::tests::{bytes_of, stored_png};
     use crate::{Picture, decode_small};
 
@@ -136,7 +134,9 @@ mod tests {
     #[test]
     fn a_drawing_is_shown_as_the_system_draws_it_and_as_large_as_it_says() {
         /// All white and as large as the document says, unless there is nothing in it.
-        fn drawn(document: &str) -> Option<Vec<u8>> {
+        fn drawn(document: &[u8], format: MediaFormat) -> Option<Vec<u8>> {
+            assert_eq!(format, MediaFormat::Svg);
+            let document = std::str::from_utf8(document).unwrap();
             let side = |name: &str| document.split_once(&format!(" {name}=\""))?.1.split_once('"')?.0.parse().ok();
             let (width, height): (u32, usize) = (side("width")?, usize::try_from(side("height")?).ok()?);
             if document.contains("nothing") {
@@ -153,6 +153,9 @@ mod tests {
         assert_eq!(look("<svg width='400' height='300'></svg>"), Some(((400, 300), (80, 60))));
         assert_eq!(look("<svg viewBox='0 0 16 8'></svg>"), Some(((16, 8), (32, 16))));
         assert_eq!(look("<svg></svg>"), Some(((300, 150), (80, 40))), "it does not say how large it is");
+        // In its own size it has two pixels for a point, as the screen has.
+        let shown = decode_shown(b"<svg width='40' height='30'></svg>", drawn, &CancellationToken::default()).unwrap();
+        assert_eq!((shown.size, shown.picture.width, shown.picture.height), ((40, 30), 80, 60));
         for (what, document) in [
             ("there is nothing in it to be seen", "<svg width='400' height='300'><g id='nothing'/></svg>"),
             ("the system cannot draw it", "<svg width='400' height='300'><broken></svg>"),

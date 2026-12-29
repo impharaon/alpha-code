@@ -11,9 +11,11 @@ use std::time::Duration;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_preview::{
-    Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork, SeenPicture, Sight,
+    CancellationToken, Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork,
+    SeenPicture, Sight,
 };
 
+use crate::media_drawer::draw_media;
 use crate::network::PictureFilePort;
 use crate::web_surface::{
     DRAWING_LIBRARIES, ManagedWebSurfaceCarrier, NativeWebViewBackend, WebSurfaceCarrier, WebSurfaceHandle,
@@ -205,7 +207,7 @@ impl DrawingDesk {
                 self.tell(|shelf| shelf.loaded(digest, file));
             }
             PictureWork::Decode(file) => {
-                let state = DrawingState::of_picture(file);
+                let state = DrawingState::of_picture(file, draw_media, &CancellationToken::default());
                 self.tell(|shelf| shelf.done(digest, state));
             }
         }));
@@ -408,6 +410,36 @@ mod tests {
         assert!(is_drawn(&desk, &cat));
         desk.leave(HERE, "a");
         assert!(desk.seen("cat").file.is_none() && desk.find(&cat) == DrawingState::Awaited);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drawing_and_a_photo_in_avif_come_as_pixels_and_what_the_system_cannot_draw_is_refused() {
+        let folder = std::env::temp_dir().join(format!("cp-desk-avif-{}", std::process::id()));
+        let head = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><rect width='40' height='30'";
+        let web = Arc::new(Web::default());
+        web.answers("drawing", Some(format!("{head}/></svg>").as_bytes()));
+        web.answers("photo", Some(&crate::media_drawer::tests::blue_photo(&folder)));
+        web.answers("cut", Some(head.as_bytes()));
+        let desk = DrawingDesk::new(None, Some(web));
+        let woken = woken(&desk);
+        let all = ["drawing", "photo", "cut"].map(picture);
+        desk.see(HERE, "a", &all, Sight::OnScreen);
+        while all.iter().any(|one| desk.find(one) == DrawingState::Awaited) {
+            woken.recv_timeout(SOON).unwrap();
+        }
+        let sizes = all.each_ref().map(|one| match desk.find(one) {
+            DrawingState::Drawn(Drawn {
+                width,
+                height,
+                picture: Some(Picture { width: across, height: down, .. }),
+                ..
+            }) => Some(([width, height], [across, down])),
+            _ => None,
+        });
+        // A drawing has two pixels for a point, as the screen has, and a photo one for each of its own.
+        assert_eq!(sizes, [Some(([40.0, 30.0], [80, 60])), Some(([48.0, 32.0], [48, 32])), None]);
+        assert_eq!(desk.find(&all[2]), DrawingState::Refused("".into()));
     }
 
     /// As many as are loaded at the same time end their threads, and the next one is there all the same.

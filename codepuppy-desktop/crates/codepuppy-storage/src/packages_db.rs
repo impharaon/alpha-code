@@ -18,7 +18,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -36,6 +36,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::published::Contents;
 use codepuppy_extensions::receiver::goes_to_the_same;
 use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, StoredQuarantine, decide_left_over_tx};
 use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
@@ -313,6 +314,26 @@ impl Cleanup {
     }
 }
 
+/// What lies here that nobody needs any more, all of it looked up before any of it goes: what could not be read takes
+/// nothing with it.
+struct Unneeded {
+    /// How many content trees there are.
+    all: usize,
+    content: Vec<PathBuf>,
+    /// What changes that are over left in the staging folder, and credentials.
+    beside: Vec<PathBuf>,
+}
+
+impl Unneeded {
+    /// Removes it and says what is left of the contents.
+    fn remove(self) -> (KeptContent, Cleanup) {
+        let mut cleanup = Cleanup::default();
+        self.beside.iter().chain(&self.content).for_each(|entry| remove_tree(entry, &mut cleanup));
+        let unneeded = self.content.iter().filter(|entry| cleanup.deferred.contains(entry)).count();
+        (KeptContent { all: self.all - self.content.len() + unneeded, unneeded }, cleanup)
+    }
+}
+
 /// Outcome of startup recovery.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -372,6 +393,8 @@ pub struct PackagesDb {
     /// Seals package credentials before they reach the disk and authenticates them on read.
     sealer: Arc<dyn CredentialSealer>,
     recovered: AtomicBool,
+    /// The contents that stay though no committed row references them.
+    held: Mutex<Contents>,
 }
 
 impl std::fmt::Debug for PackagesDb {
@@ -680,6 +703,7 @@ impl PackagesDb {
             hardening,
             sealer,
             recovered: AtomicBool::new(false),
+            held: Mutex::new(Some(BTreeSet::new())),
         };
         db.secure_files()?;
         Ok(db)
@@ -1250,23 +1274,42 @@ impl PackagesDb {
         Ok(found)
     }
 
+    /// `contents` stay from now on though no row references them, as somebody still goes by them.
+    pub(super) fn hold(&self, contents: Contents) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = contents;
+    }
+
     /// What lies here of packages; `None` while a change is prepared, whose content no row names yet.
     pub fn kept_content(&self) -> Result<Option<KeptContent>, PackagesDbError> {
-        let connection = self.lock();
-        if is_prepared(&connection)? {
-            return Ok(None);
-        }
-        let (all, unneeded) = self.content(&connection)?;
-        Ok(Some(KeptContent { all, unneeded: unneeded.len() }))
+        let found = self.unneeded(&self.lock())?;
+        Ok(found.map(|found| KeptContent { all: found.all, unneeded: found.content.len() }))
     }
 
     /// Removes what no package needs any more, and says what is left.
     pub fn free_content(&self) -> Result<Option<KeptContent>, PackagesDbError> {
-        self.collect_garbage()?;
-        self.kept_content()
+        let connection = self.lock();
+        Ok(self.unneeded(&connection)?.map(|found| found.remove().0))
     }
 
-    /// How many content trees there are, and those no committed row references.
+    /// Removes staging directories of no live transaction, and content trees and credentials no committed row
+    /// references. Skipped while any transaction is prepared, because its staged content is not yet
+    /// referenced by a committed row.
+    fn collect_garbage(&self) -> Result<Cleanup, PackagesDbError> {
+        let connection = self.lock();
+        Ok(self.unneeded(&connection)?.map(|found| found.remove().1).unwrap_or_default())
+    }
+
+    /// What nobody needs of what lies here; `None` while a change is prepared.
+    fn unneeded(&self, connection: &Connection) -> Result<Option<Unneeded>, PackagesDbError> {
+        if is_prepared(connection)? {
+            return Ok(None);
+        }
+        let (all, content) = self.content(connection)?;
+        let beside = [self.left_staging(connection)?, self.left_credentials(connection)?].concat();
+        Ok(Some(Unneeded { all, content, beside }))
+    }
+
+    /// How many content trees there are, and those that no committed row references and nobody still goes by.
     fn content(&self, connection: &Connection) -> Result<(usize, Vec<PathBuf>), PackagesDbError> {
         let live_content: Vec<String> = connection
             .prepare(
@@ -1279,12 +1322,14 @@ impl PackagesDb {
             .iter()
             .map(|digest| parse_digest(digest).map(|digest| digest.to_hex()))
             .collect::<Result<_, _>>()?;
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut all, mut unneeded) = (0, Vec::new());
         for root in [&self.packages, &self.runtime] {
             for entry in entries(root)? {
                 all += 1;
                 let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-                if !live_hex.iter().any(|hex| hex == name) {
+                let is_held = held.as_ref().is_none_or(|held| held.contains(name));
+                if !is_held && !live_hex.iter().any(|hex| hex == name) {
                     unneeded.push(entry);
                 }
             }
@@ -1292,48 +1337,37 @@ impl PackagesDb {
         Ok((all, unneeded))
     }
 
-    /// Removes staging directories of no live transaction, and content trees and credentials no committed row
-    /// references. Skipped while any transaction is prepared, because its staged content is not yet
-    /// referenced by a committed row.
-    fn collect_garbage(&self) -> Result<Cleanup, PackagesDbError> {
-        let connection = self.lock();
-        let mut cleanup = Cleanup::default();
-        if is_prepared(&connection)? {
-            return Ok(cleanup);
-        }
-        let live_staging: Vec<String> = connection
+    /// The staging directories of no live transaction.
+    fn left_staging(&self, connection: &Connection) -> Result<Vec<PathBuf>, PackagesDbError> {
+        let live: Vec<String> = connection
             .prepare("SELECT staging_dir FROM tx_log WHERE state = 'committed' AND staging_dir IS NOT NULL")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
-        let (_, unneeded) = self.content(&connection)?;
-        for entry in entries(&self.staging)? {
-            if !live_staging.iter().any(|dir| Path::new(dir) == entry) {
-                remove_tree(&entry, &mut cleanup);
-            }
-        }
-        unneeded.iter().for_each(|entry| remove_tree(entry, &mut cleanup));
+        let mut left = entries(&self.staging)?;
+        left.retain(|entry| !live.iter().any(|dir| Path::new(dir) == entry));
+        Ok(left)
+    }
+
+    /// The credentials no committed row references. A key that was replaced or removed goes at once, whoever still has
+    /// the package it was for.
+    fn left_credentials(&self, connection: &Connection) -> Result<Vec<PathBuf>, PackagesDbError> {
         let live_secrets: Vec<String> = connection
             .prepare("SELECT credential_path FROM package_secrets")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
-        let live_secret_paths: HashSet<&Path> = live_secrets.iter().map(Path::new).collect();
-        for package in entries(&self.package_secrets)? {
-            if !fs::symlink_metadata(&package).is_ok_and(|found| found.is_dir()) {
-                continue;
-            }
-            for entry in entries(&package)? {
-                if !live_secret_paths.iter().any(|path| path.starts_with(&entry)) {
-                    remove_tree(&entry, &mut cleanup);
-                } else if fs::symlink_metadata(&entry).is_ok_and(|found| found.is_dir()) {
-                    for file in entries(&entry)? {
-                        if !live_secret_paths.contains(file.as_path()) {
-                            remove_tree(&file, &mut cleanup);
-                        }
-                    }
+        let live: HashSet<&Path> = live_secrets.iter().map(Path::new).collect();
+        let is_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
+        let mut left = Vec::new();
+        for package in entries(&self.package_secrets)?.iter().filter(|package| is_folder(package)) {
+            for entry in entries(package)? {
+                if !live.iter().any(|path| path.starts_with(&entry)) {
+                    left.push(entry);
+                } else if is_folder(&entry) {
+                    left.extend(entries(&entry)?.into_iter().filter(|file| !live.contains(file.as_path())));
                 }
             }
         }
-        Ok(cleanup)
+        Ok(left)
     }
 
     /// Turns a package on or off; the runtime snapshot must then be republished.

@@ -2392,6 +2392,17 @@ impl LazyEngine {
         self.latest().filter(|(_, state)| *state == RuntimeState::Ready).map(|(generation, _)| generation)
     }
 
+    /// The engines that are there, those that still start or end among them. One the host let go of goes by no number
+    /// here until it has ended: it may be the first there was.
+    pub fn there(&self) -> Vec<EngineGeneration> {
+        let mut there: Vec<_> = self.generations.instances().keys().copied().collect();
+        // Looked at after the book: whoever had left that by then was ending already.
+        if self.registry.is_in_between(ResourceKind::Engine) {
+            there.push(EngineGeneration::new(0));
+        }
+        there
+    }
+
     /// The engine that registered last and was not let go of yet, and how it is with that.
     fn latest(&self) -> Option<(EngineGeneration, RuntimeState)> {
         let generation = self.generations.latest().as_ref().map(|(generation, _)| *generation)?;
@@ -2747,8 +2758,11 @@ pub(crate) mod tests {
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_permissions::partitions::account_partition;
+    use codepuppy_platform::{BrowserError, BrowserOpener, HttpUrl};
 
+    use super::super::connectors::{EngineConnectorLauncher, EngineConnectors};
     use super::*;
+    use crate::application::extensions_host::ConnectorLauncher;
     use crate::runtime::TaskSubmitError;
     use crate::runtime::resource_registry::RuntimeWork;
 
@@ -2868,6 +2882,8 @@ pub(crate) mod tests {
         hangs_through: AtomicUsize,
         /// This one of them comes up just then all the same.
         comes_up: AtomicUsize,
+        /// What goes on while the next one ends, and what is known of that then.
+        ends: Mutex<Option<Box<dyn FnOnce() -> StopReport + Send>>>,
         /// What the next one registers is read late.
         reads_late: Mutex<Option<Late>>,
     }
@@ -2902,7 +2918,8 @@ pub(crate) mod tests {
 
         fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
             self.stops.fetch_add(1, Ordering::SeqCst);
-            StopReport::Released
+            let ends = self.ends.lock().unwrap().take();
+            ends.map_or(StopReport::Released, |ends| ends())
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
@@ -3212,6 +3229,49 @@ pub(crate) mod tests {
         drop(goes_on);
         start().unwrap();
         assert!(engine.running_generation().is_some_and(|next| next > first));
+    }
+
+    /// What an engine may still use stays as long as that is there: from before its process begins until it has ended, when
+    /// nobody can hold it any more either, and for good where nobody can say that it has.
+    #[test]
+    fn an_engine_is_there_from_before_it_starts_until_it_has_ended_for_certain() {
+        struct NoBrowser;
+        impl BrowserOpener for NoBrowser {
+            fn open(&self, _: &HttpUrl) -> Result<(), BrowserError> {
+                Err(BrowserError::Unavailable)
+            }
+        }
+        let activator = Arc::new(StandInActivator::default());
+        let engine = Arc::new(engines(&activator, "/test/there"));
+        let connectors = EngineConnectors::new(Arc::clone(&engine), Arc::new(NoBrowser), None);
+        let launcher = Arc::new(EngineConnectorLauncher(Arc::new(connectors)));
+        let numbers = |numbers: &[u64]| numbers.iter().copied().map(EngineGeneration::new).collect::<Vec<_>>();
+        let (looks, looked) = channel();
+        let of_it = Arc::downgrade(&launcher);
+        let look = move || looks.send(of_it.upgrade().unwrap().engines()).unwrap();
+        let seen = || looked.recv_timeout(Duration::from_secs(20)).unwrap();
+        let as_it_starts = look.clone();
+        assert!(engine.generations.settles_first.set(Box::new(move |_| as_it_starts())).is_ok());
+        assert_eq!(launcher.engines(), []);
+        for (number, report) in [(1, StopReport::Released), (2, StopReport::Unconfirmed)] {
+            let as_it_ends = look.clone();
+            *activator.ends.lock().unwrap() = Some(Box::new(move || {
+                as_it_ends();
+                report
+            }));
+            engine.give_back(engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap());
+            assert_eq!((seen(), launcher.engines()), (numbers(&[number, 0]), numbers(&[number])));
+            let (key, instance) = {
+                let instances = engine.generations.instances();
+                let runs = &instances[&EngineGeneration::new(number)];
+                (runs.key.clone(), runs.generation)
+            };
+            assert!(engine.registry.retire(&key, instance));
+            assert_eq!(seen(), numbers(&[0]), "the host let go of it, and it has not ended yet");
+            let is_over = |state: &RuntimeState| !matches!(state, RuntimeState::Ready | RuntimeState::Stopping);
+            by_and_by("its end", || engine.registry.states(ResourceKind::Engine).iter().all(is_over));
+            assert_eq!(launcher.engines(), if report == StopReport::Released { numbers(&[]) } else { numbers(&[0]) });
+        }
     }
 
     /// A turn waits for what holds an engine that is behind in the files, but not for long, and neither for another turn

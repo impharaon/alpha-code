@@ -19,8 +19,8 @@ use serde_json::Value;
 #[cfg(test)]
 use super::CommitHooks;
 use super::{
-    CommittedTx, DesiredState, LedgerScope, Materialization, PackageConfig, PackageInstall, PackagesDb,
-    PackagesDbError, TxOp,
+    Cleanup, CommittedTx, DesiredState, LedgerScope, Materialization, PackageConfig, PackageInstall, PackagesDb,
+    PackagesDbError, TxOp, remove_tree,
 };
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
 use crate::runtime_snapshot::{ExtensionRuntimeSnapshotV1, RuntimeEntry, RuntimeScope};
@@ -295,7 +295,7 @@ impl PackagesDb {
     /// order: begin prepared tx -> write package/runtime trees -> verify incoming live skills are
     /// readable -> stage sealed secrets & commit SQLite rows -> return [`CommittedTx`] (whose
     /// [`finish`](Self::finish) sweeps old trees). Any failure rolls back the prepared transaction
-    /// and sweeps unreferenced trees and staged files/secrets without touching prior committed rows.
+    /// and takes back the trees and staged files/secrets it wrote, and nothing that was there before.
     pub fn commit_package_files(
         &self,
         install: &PackageInstall,
@@ -338,6 +338,8 @@ impl PackagesDb {
         #[cfg(test)] hooks: Option<CommitHooks<'_>>,
     ) -> Result<CommittedTx, PackageCommitError> {
         let prepared = self.begin(TxOp::Install, at)?;
+        let is_new = |root: &&Path| !exists_or_inaccessible(root);
+        let own: Vec<&Path> = trees.iter().map(|tree| tree.root.as_path()).filter(is_new).collect();
         let written = trees
             .iter()
             .try_for_each(|tree| write_tree(tree, self.hardening.as_ref(), &mut make_executable))
@@ -364,7 +366,7 @@ impl PackagesDb {
         });
         if committed.is_err() {
             self.abort(&prepared, at).ok();
-            self.collect_garbage().ok();
+            own.iter().for_each(|root| remove_tree(root, &mut Cleanup::default()));
         }
         committed
     }

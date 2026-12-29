@@ -545,6 +545,11 @@ pub trait ConnectorLauncher: Send + Sync {
         None
     }
 
+    /// Every engine that is there, those that still start or end among them. Waits for nothing.
+    fn engines(&self) -> Vec<EngineGeneration> {
+        self.present().into_iter().collect()
+    }
+
     /// How the engine that runs now says each of `on` is, and each connector the user has in the configuration
     /// themselves under a name of `written`. One it has not taken up as it is set now it says nothing of. Runs off the
     /// frame, starts nothing and keeps no engine from ending.
@@ -2085,6 +2090,10 @@ impl ExtensionsHost {
     pub fn connect(&mut self, services: CustomizationServices, runtime: Option<ConnectorRuntime>) {
         let shelf = services.catalog.as_ref().map(|source| CatalogShelf::new(source.roots.clone()));
         self.shelf = shelf.unwrap_or_default();
+        // Weakly: the answers for the engines keep this store, and what runs the connectors keeps the engines.
+        let launcher = services.launcher.as_ref().map(Arc::downgrade);
+        let engines = move || launcher.as_ref()?.upgrade().map(|launcher| launcher.engines());
+        self.store.go_by(move || engines().unwrap_or_default());
         self.services = services;
         self.runtime = runtime;
         self.note_turned();

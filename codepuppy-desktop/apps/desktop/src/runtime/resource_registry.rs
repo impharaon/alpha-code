@@ -1772,6 +1772,12 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         !state.slots.iter().any(|(key, slot)| key.kind() == kind && slot.may_be_alive())
     }
 
+    /// Whether a resource of `kind` starts, ends or could not be ended: something of it may be there that nobody can hold.
+    pub fn is_in_between(&self, kind: ResourceKind) -> bool {
+        let is_so = |slot: &Slot<H>| slot.may_be_alive() && slot.state() != RuntimeState::Ready;
+        self.lock().slots.iter().any(|(key, slot)| key.kind() == kind && is_so(slot))
+    }
+
     // ── effects ──────────────────────────────────────────────────────────────────────────────
 
     fn run(&self, effects: Vec<Effect<H>>) {

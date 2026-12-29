@@ -7,12 +7,13 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, EngineGeneration};
 use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_extensions::published::{Contents, ReadBefore, contents_of};
 
 use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvidersInvalid};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
@@ -56,15 +57,66 @@ impl std::fmt::Debug for DocumentFile {
 
 /// The engine's only installation and trust input (`ExtensionRuntimeSnapshotV1`). Whatever is installed is published
 /// only from committed ledger rows: that needs a [`LedgerCommit`], which only a committed `packages.db` transaction
-/// or a completed recovery hands out.
+/// or a completed recovery hands out. A clone knows what the others replaced.
 #[derive(Clone, Debug)]
 pub struct ExtensionRuntimeSnapshotStore {
     file: DocumentFile,
+    readers: Arc<Readers>,
+}
+
+/// Which engines are there, those that still start or end among them.
+type Engines = Arc<dyn Fn() -> Vec<EngineGeneration> + Send + Sync>;
+
+/// Who goes by the snapshot, and what they may still have open of one that another took the place of.
+struct Readers {
+    engines: Mutex<Engines>,
+    before: Mutex<ReadBefore>,
+}
+
+impl Readers {
+    fn there(&self) -> Vec<EngineGeneration> {
+        let engines = Arc::clone(&self.engines.lock().unwrap_or_else(PoisonError::into_inner));
+        engines()
+    }
+
+    fn before(&self) -> std::sync::MutexGuard<'_, ReadBefore> {
+        self.before.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for Readers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Readers").field("before", &self.before).finish_non_exhaustive()
+    }
 }
 
 impl ExtensionRuntimeSnapshotStore {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { file: DocumentFile::new(layout.path(LayoutKey::RuntimeSnapshot), hardening) }
+        let nobody: Engines = Arc::new(Vec::new);
+        Self {
+            file: DocumentFile::new(layout.path(LayoutKey::RuntimeSnapshot), hardening),
+            readers: Arc::new(Readers { engines: Mutex::new(nobody), before: Mutex::default() }),
+        }
+    }
+
+    /// `engines` says from now on which engines are there, those that still start or end among them.
+    pub fn go_by(&self, engines: impl Fn() -> Vec<EngineGeneration> + Send + Sync + 'static) {
+        *self.readers.engines.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(engines);
+    }
+
+    /// The contents the engines that are there have read of in a snapshot that another took the place of.
+    pub fn read_before(&self) -> Contents {
+        let engines = self.readers.there();
+        self.readers.before().held_by(&engines)
+    }
+
+    /// The contents the snapshot names that is there.
+    pub fn listed(&self) -> Contents {
+        match self.read() {
+            Ok(RawReadOutcome::Bytes(list)) => contents_of(&list),
+            Ok(RawReadOutcome::Missing) => Some(std::collections::BTreeSet::new()),
+            Err(_) => None,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -79,7 +131,7 @@ impl ExtensionRuntimeSnapshotStore {
     /// `committed` proves durable. Prefer [`publish_typed`](Self::publish_typed): these bytes are not
     /// checked against the published contract.
     pub fn publish(&self, _committed: &LedgerCommit, snapshot: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-        self.file.commit(snapshot)
+        self.replace(snapshot)
     }
 
     /// Atomically replaces the snapshot with `snapshot`, derived by
@@ -107,7 +159,16 @@ impl ExtensionRuntimeSnapshotStore {
 
     fn write(&self, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), MutationFailure<StorageFailure>> {
         let bytes = snapshot.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.file.commit(&bytes)
+        self.replace(&bytes)
+    }
+
+    fn replace(&self, snapshot: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        let before = self.listed();
+        let written = self.file.commit(snapshot);
+        // Asked only now, and however that ended: whoever began meanwhile may have read the one before.
+        let engines = self.readers.there();
+        self.readers.before().replaced(before, &engines);
+        written
     }
 }
 

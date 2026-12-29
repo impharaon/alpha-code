@@ -245,6 +245,38 @@ static NSUInteger never_covered(NSWindow *window, SEL name) {
   return real_occlusion(window, name) | NSWindowOcclusionStateVisible;
 }
 
+static void (*real_order)(NSWindow *, SEL, NSWindowOrderingMode, NSInteger);
+static void (*real_level)(NSWindow *, SEL, NSInteger);
+
+/// Whatever asks for it and wherever it is to go, a window that nobody is to see opens below everything there is, the
+/// picture of the desktop as well. It is never above that, not for a moment, and does not take the keyboard.
+static void behind(NSWindow *window) {
+  // The level right below that of the desktop is the one its picture has.
+  real_level(window, @selector(setLevel:), CGWindowLevelForKey(kCGMinimumWindowLevelKey) + 1);
+  real_order(window, @selector(orderWindow:relativeTo:), NSWindowBelow, 0);
+}
+static void ordered(NSWindow *window, SEL name, NSWindowOrderingMode place, NSInteger other) {
+  if (place == NSWindowOut) return real_order(window, name, place, other);
+  behind(window);
+}
+static void ordered_by(NSWindow *window, SEL name, id sender) { behind(window); }
+static void ordered_regardless(NSWindow *window, SEL name) { behind(window); }
+static void leveled(NSWindow *window, SEL name, NSInteger level) {}
+
+static void *instead(SEL name, void *does) {
+  return (void *)method_setImplementation(class_getInstanceMethod(NSWindow.class, name), (IMP)does);
+}
+
+static void stay_unseen(void) {
+  real_occlusion = instead(@selector(occlusionState), never_covered);
+  real_level = instead(@selector(setLevel:), leveled);
+  real_order = instead(@selector(orderWindow:relativeTo:), ordered);
+  for (NSString *name in @[ @"orderFront:", @"orderBack:", @"makeKeyAndOrderFront:" ])
+    instead(NSSelectorFromString(name), ordered_by);
+  instead(@selector(orderFrontRegardless), ordered_regardless);
+  setenv("CODEPUPPY_WINDOW_IS_BEHIND", @(getpid()).stringValue.UTF8String, 1);
+}
+
 static NSUInteger occlusion(NSWindow *window) {
   SEL name = @selector(occlusionState);
   return real_occlusion ? real_occlusion(window, name) : window.occlusionState;
@@ -495,16 +527,13 @@ __attribute__((constructor)) static void start(void) {
   offline = getenv("CODEPUPPY_WINDOW_OFFLINE") != NULL;
   // Only this program is driven, none that it starts.
   unsetenv("DYLD_INSERT_LIBRARIES");
+  if (getenv("CODEPUPPY_WINDOW_UNSEEN")) stay_unseen();
   const char *path = getenv("CODEPUPPY_WINDOW_DRIVER");
   struct sockaddr_un address = {.sun_family = AF_UNIX};
   if (!path || strlen(path) >= sizeof address.sun_path) return;
   strcpy(address.sun_path, path);
   Method next = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
   next_drawable = (void *)method_setImplementation(next, (IMP)remembered);
-  if (getenv("CODEPUPPY_WINDOW_UNSEEN")) {
-    Method covered = class_getInstanceMethod(NSWindow.class, @selector(occlusionState));
-    real_occlusion = (void *)method_setImplementation(covered, (IMP)never_covered);
-  }
   int server = socket(AF_UNIX, SOCK_STREAM, 0);
   if (bind(server, (struct sockaddr *)&address, sizeof address) != 0 || listen(server, 1) != 0) return;
   [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification

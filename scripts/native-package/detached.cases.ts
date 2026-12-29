@@ -89,6 +89,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(join(bundle, "Contents/Info.plist"), (other.identity ?? ((plist: string) => plist))(infoPlist(CHANNEL, other.plist ?? VERSION)))
   // The engines of two builds are not the same files.
   for (const file of [...Object.values(ENGINE_FILES), "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"]) write(engine(file), `${file} of ${buildId}\n`)
+  write(engine(ENGINE_FILES.drawingComponents), JSON.stringify([{ name: `draws-${buildId}`, version: "1.0.0", license: "MIT" }]))
   for (const { destination, requiredFiles } of SERVICES) for (const file of requiredFiles.length > 0 ? requiredFiles : ["a file"]) write(engine(/\.\w+$/.test(destination) ? destination : join(destination, file)), `${destination}\n`)
   renameSync(engine(NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
   // As the Python of the Office service names itself.

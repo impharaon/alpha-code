@@ -155,7 +155,7 @@ mod tests {
     use std::thread;
 
     use super::super::FetchFault;
-    use super::super::tests::{HUB_ID, Web, XCODE_ID};
+    use super::super::tests::{CLAUDE_PAGE, HUB_ID, Web, XCODE_ID};
     use super::*;
 
     const NOTHING: [&str; 0] = [];
@@ -236,9 +236,13 @@ mod tests {
         }
         assert_eq!(ran(&web), NOTHING);
         ahead.read(XCODE_ID, true, &web);
-        assert_eq!(ran(&web), ["run xcrun agent plugin path --plugin-format claude"]);
+        let command = "xcrun agent plugin path --plugin-format claude";
+        assert_eq!(ran(&web), [format!("run {command}")]);
         let made = ahead.known(XCODE_ID).read.unwrap();
-        assert_eq!(made.plugin.definition["source"]["locator"], "/opt/plugin");
+        assert_eq!(made.plugin.files.keys().collect::<Vec<_>>(), ["skills/one/SKILL.md"], "what it found");
+        // Its list is where it is found again, and the command tells whether that is the one the user agreed to.
+        let says = ["locator", "entryName", "command"].map(|field| made.plugin.definition["source"][field].as_str());
+        assert_eq!(says, [CLAUDE_PAGE, "xcode", command].map(Some));
         ahead.read(XCODE_ID, true, &web);
         assert_eq!(ran(&web), NOTHING, "what it found is kept");
     }

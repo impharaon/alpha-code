@@ -18,7 +18,7 @@ pub(super) const HUB: &[u8] =
 pub(super) const HUB_SAYS: &[u8] =
     include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/opencode/npm/metadata.json");
 const CLAUDE_COMMIT: &str = "b5b01ac4f889fec0c4c6bb89f27ca7c8574473f6";
-const CLAUDE_PAGE: &str = "https://github.com/anthropics/claude-plugins-official";
+pub(super) const CLAUDE_PAGE: &str = "https://github.com/anthropics/claude-plugins-official";
 pub(super) const RELAY: &str = "https://relay.example.com";
 /// The package of npm that was recorded, and the plugin of the marketplace that a command finds.
 pub(crate) const HUB_ID: &str = "npm:opencode-skills-hub@0.0.5";

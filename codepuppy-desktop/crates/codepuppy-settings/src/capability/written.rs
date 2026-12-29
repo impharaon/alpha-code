@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::{Map, Value};
 
 use super::{CapabilityDocument, CapabilityEditError, CapabilityKey};
@@ -89,6 +89,33 @@ pub struct WrittenConnector {
     works_in: Option<String>,
 }
 
+/// Where a connector is reached that is no program the engine starts. There may be a key in the address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenAddress {
+    pub url: Redacted<String>,
+    /// It speaks in an event stream, and is written to at another path than that of the address.
+    pub is_event_stream: bool,
+    /// As in [`WrittenConnector`].
+    pub revision: Sha256Digest,
+}
+
+/// Where the connectors are reached that are on in the document `text`, by name.
+pub fn connector_addresses(text: &str) -> Result<BTreeMap<String, WrittenAddress>, JsoncError> {
+    let members = parse_object(text)?;
+    let on = entries(&members, WrittenKind::Connector).filter(|(_, fields, _)| is_on(fields));
+    let reached = on.filter_map(|(name, fields, value)| {
+        let said = |member: &str| fields.get(member).and_then(Value::as_str);
+        let url = said("url").filter(|_| said("type") == Some("remote"))?;
+        let address = WrittenAddress {
+            url: Redacted::new(url.to_owned()),
+            is_event_stream: said("transport") == Some("sse"),
+            revision: revision(value),
+        };
+        Some((name.clone(), address))
+    });
+    Ok(reached.collect())
+}
+
 /// How an agent is reached.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WrittenMode {
@@ -141,7 +168,7 @@ impl Written {
         let connector = |(name, fields, value): (&String, &Map<String, Value>, &Value)| WrittenConnector {
             name: name.clone(),
             is_on: is_on(fields),
-            revision: Sha256Digest::hash_bytes(value.to_string().as_bytes()),
+            revision: revision(value),
             works_in: works_in(fields).map(str::to_owned),
         };
         Written {
@@ -227,6 +254,10 @@ fn entries(
     let object = below.iter().fold(members.get(first), |within, name| within?.get(name));
     let entries = object.and_then(Value::as_object).into_iter().flatten();
     entries.filter_map(|(name, value)| Some((name, value.as_object()?, value)))
+}
+
+fn revision(value: &Value) -> Sha256Digest {
+    Sha256Digest::hash_bytes(value.to_string().as_bytes())
 }
 
 fn is_on(fields: &Map<String, Value>) -> bool {
@@ -405,6 +436,33 @@ mod tests {
         for empty in ["{}", r#"{ "mcp": 1, "agents": [] }"#, r#"{ "mcp": { "servers": null } }"#] {
             assert_eq!(written(empty), Written::default(), "{empty}");
         }
+    }
+
+    #[test]
+    fn a_connector_that_is_on_is_reached_where_the_document_says() {
+        let text = DOCUMENT.replace(
+            r#""broken": "#,
+            r#""design": { "type": "remote", "url": "http://localhost:3845/mcp?key=mine" },
+      "off": { "type": "remote", "url": "http://localhost:3846/mcp", "disabled": true },
+      "old": { "type": "remote", "transport": "sse", "url": "http://localhost:3848/sse" },
+      "program": { "type": "local", "command": ["serves"], "url": "http://localhost:3847/mcp" },
+      "broken": "#,
+        );
+        let found = connector_addresses(&text).unwrap();
+        let reached: Vec<_> = found
+            .iter()
+            .map(|(name, address)| (name.as_str(), address.url.expose_secret().as_str(), address.is_event_stream))
+            .collect();
+        let expected = [
+            ("design", "http://localhost:3845/mcp?key=mine", false),
+            ("docs", "https://docs.example/mcp", false),
+            ("old", "http://localhost:3848/sse", true),
+        ];
+        assert_eq!(reached, expected);
+        assert_eq!(found["design"].revision, written(&text).connectors_on()["design"]);
+        assert!(!format!("{found:?}").contains("key=mine"), "a key in an address stays out of what is printed");
+        assert_eq!(connector_addresses("{}"), Ok(BTreeMap::new()));
+        assert!(connector_addresses("{ \"mcp\": ").is_err());
     }
 
     #[test]

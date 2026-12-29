@@ -519,6 +519,44 @@ fn a_user_signs_in_to_a_connector_they_wrote_themselves_and_leaves_it() {
     run.quits();
 }
 
+/// A program on this computer that the user wrote into their configuration, as a design tool has one. The fence keeps the
+/// engine from its port, and yet the assistant uses it: as the application starts, and after they turned it off and on.
+#[test]
+fn a_connector_the_user_wrote_on_this_computer_is_reached_from_behind_the_fence() {
+    let machine = machine("own-connector-here");
+    let program = Arc::<Mutex<Service>>::default();
+    let answers = Arc::clone(&program);
+    let origin = serve(move |asked| answers.lock().unwrap().speaks(asked, ""));
+    let server = json!({ "type": "remote", "url": format!("{origin}/{NAME}/mcp"), "headers": { "X-Team": "atelier" } });
+    let written = json!({ "mcp": { "servers": { NAME: server } } }).to_string();
+    let file = machine.world.root.compose().layout.path(LayoutKey::Config).to_path_buf();
+    write(&file, written.as_bytes());
+    let mut run = Run::start(&machine);
+    let row = written_key(&Written::Connector(NAME.to_owned()));
+    let is_ready = |rt: &Runtime<WindowShell>| {
+        let row = node(rt, &row).and_then(|row| <&DirectoryRow>::try_from(&row).ok()?.description.clone());
+        row.is_some_and(|says| words_of(&says) == Message::CustomizationWrittenReady.key())
+    };
+    let works = |run: &mut Run<'_>| {
+        go(&mut run.chat, Surface::Customization);
+        press(&mut run.chat, "app/customize-connectors");
+        until_within(&mut run.chat, ENGINE_PATIENCE, "that it works", is_ready);
+    };
+    works(&mut run);
+    assert!(adds(&mut run, "first").contains("it is noted"));
+    works(&mut run);
+    let menu = format!("{row}:menu");
+    choose_in(&mut run.chat, &menu, Message::CustomizationTurnOn);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "that it is off", |rt| !is_ready(rt));
+    choose_in(&mut run.chat, &menu, Message::CustomizationTurnOn);
+    works(&mut run);
+    assert!(adds(&mut run, "again").contains("it is noted"));
+    let program = program.lock().unwrap();
+    assert_eq!((program.calls.len(), program.teams.as_slice()), (2, &["atelier".to_owned(), "atelier".to_owned()][..]));
+    drop(program);
+    run.quits();
+}
+
 /// The service does not take the key any more in the middle of a chat. The step that failed has the way back in, and
 /// once the user went it the assistant goes on.
 #[test]

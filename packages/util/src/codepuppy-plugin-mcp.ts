@@ -12,7 +12,13 @@ export type McpProxyBinding = {
 }
 export type PluginMcpProxies = Record<string, readonly McpProxyBinding[]>
 const KEY = Symbol.for("codepuppy.plugin-mcp-proxies")
+const SENDER = Symbol.for("codepuppy.plugin-mcp-sender")
 const slot = globalThis as Record<symbol, unknown>
+
+/** Sends one request through a proxy with headers for that proxy alone. */
+export type PluginMcpSender = (request: Request, proxy: { url: string; headers: Record<string, string> }) => Promise<Response>
+/** `init.proxy` is of Bun's `fetch` alone. Node's passes over it, so a host on Node brings a sender of its own, for `http`. */
+export function installPluginMcpSender(send: PluginMcpSender): void { slot[SENDER] = send }
 
 export function publishPluginMcpProxies(value: unknown): void {
   if (!record(value) || !Object.values(value).every(bindings => Array.isArray(bindings) && bindings.every(binding =>
@@ -43,7 +49,9 @@ export function pluginMcpFetch(name: string, serverUrl: string, base: typeof glo
     // Only the declared SSE transport registers its protocol POST, after the SDK learns that endpoint.
     const post = transport === "sse" && method === "POST" && headers.get("content-type")?.startsWith("application/json") && pluginMcpLoopback(url) && url.origin === new URL(binding.serverUrl).origin
     if (!pluginMcpEndpoint(binding, url) && !post) return base(input, init)
-    const response = await base(input, { ...init, redirect: "manual", proxy: { url: binding.proxyUrl, headers: { "Proxy-Authorization": binding.proxyAuthorization, ...(post ? { [PLUGIN_MCP_SSE_ENDPOINT_HEADER]: binding.serverUrl } : {}) }, respectNoProxy: false } } as RequestInit)
+    const proxy = { url: binding.proxyUrl, headers: { "Proxy-Authorization": binding.proxyAuthorization, ...(post ? { [PLUGIN_MCP_SSE_ENDPOINT_HEADER]: binding.serverUrl } : {}) } }
+    const through = url.protocol === "http:" ? slot[SENDER] as PluginMcpSender | undefined : undefined
+    const response = await (through ? through(new Request(input as Request, { ...init, redirect: "manual" }), proxy) : base(input, { ...init, redirect: "manual", proxy: { ...proxy, respectNoProxy: false } } as RequestInit))
     if (init?.redirect === "manual" || response.status < 300 || response.status > 399 || !response.headers.has("location")) return response
     if (init?.redirect === "error") throw TypeError("MCP request redirected")
     const next = new URL(response.headers.get("location")!, url)

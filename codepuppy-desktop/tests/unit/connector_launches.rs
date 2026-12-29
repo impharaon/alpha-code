@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -160,6 +160,24 @@ impl Bench {
         let computer = ComputerDriver::new(plan, || true, None);
         let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), self.folder.clone()));
         Launches::new(files, Some(services), PathBuf::from("/home/user"), proxied, computer, reach)
+    }
+
+    /// A proxy for the first engine. It listens for as long as what decides about it is there.
+    fn proxied(&self) -> (Arc<EgressDesk>, Proxied) {
+        let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(self.layout.root()).unwrap() };
+        let policy = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy;
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
+        let desk = EgressDesk::new(
+            policy,
+            clock,
+            Arc::new(SequentialIdMint::default()),
+            Arc::new(DirectDialer::default()),
+            [7; 16],
+        );
+        let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+        let port = desk.listen(&proxy, fence).unwrap();
+        (desk, Proxied { proxy, port, fence })
     }
 
     fn runtime(&self) -> PathBuf {
@@ -534,20 +552,9 @@ fn a_start_hears_of_its_own_connections_until_it_gives_its_way_out_back() {
     let free = answered(&bench.launches(None), &begin, |_| {});
     assert_eq!(free, ConnectorLaunchReply::WayOut(ConnectorWayOut::default()), "as the user set up");
 
-    let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
-    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.layout.root()).unwrap() };
-    let policy = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy;
-    let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
-    let desk = EgressDesk::new(
-        policy,
-        clock,
-        Arc::new(SequentialIdMint::default()),
-        Arc::new(DirectDialer::default()),
-        [7; 16],
-    );
-    let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
-    let port = desk.listen(&proxy, fence).unwrap();
-    let launches = bench.launches(Some(Proxied { proxy: Arc::clone(&proxy), port, fence }));
+    let (_desk, proxied) = bench.proxied();
+    let port = proxied.port;
+    let launches = bench.launches(Some(proxied));
     let (heard, hears) = mpsc::channel();
     let reply = answered(&launches, &begin, move |evidence| drop(heard.send(evidence)));
     let ConnectorLaunchReply::WayOut(way_out) = reply else { panic!("{reply:?}") };
@@ -572,6 +579,107 @@ fn a_start_hears_of_its_own_connections_until_it_gives_its_way_out_back() {
     launches.ended(LaunchHolding::Egress, &identity("one"));
     assert_eq!(connect(), "403");
     assert!(hears.recv_timeout(Duration::from_millis(50)).is_err());
+}
+
+/// A program on this computer that says who asked it for what, once for each connection.
+fn program() -> (u16, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (hears, heard) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                if stream.read(&mut byte).unwrap_or_default() == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhere\n").ok();
+            if hears.send(String::from_utf8(head).unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    (port, heard)
+}
+
+/// What the user wrote of each connector that is on: its name and address.
+fn written(connectors: &[(&str, &str)]) -> BTreeMap<String, WrittenAddress> {
+    let servers: serde_json::Map<_, _> =
+        connectors.iter().map(|(name, url)| ((*name).to_owned(), json!({ "type": "remote", "url": url }))).collect();
+    codepuppy_settings::connector_addresses(&json!({ "mcp": { "servers": servers } }).to_string()).unwrap()
+}
+
+/// The fence keeps the engine from every port of this computer but that of the proxy, and the proxy keeps it from this
+/// computer. A connector the user wrote there is reached all the same: that one address, by its own pass.
+#[test]
+fn a_connector_the_user_wrote_on_this_computer_is_reached_and_nothing_else_there() {
+    let bench = Bench::new("ways", |_| unreachable!());
+    let (port, heard) = program();
+    let (other, unheard) = program();
+    let design = format!("http://localhost:{port}/mcp?key=mine");
+    let mine = written(&[("design", &design), ("docs", "https://docs.example/mcp"), ("lan", "http://10.0.0.9/mcp")]);
+
+    let free = bench.launches(None);
+    free.ways_to(|| Some(mine.clone()), |_, _| panic!("without a fence it reaches them by itself"));
+
+    let (_desk, proxied) = bench.proxied();
+    let (proxy, by) = (Arc::clone(&proxied.proxy), proxied.port);
+    let launches = bench.launches(Some(proxied));
+    let told = |launches: &Launches, mine: &BTreeMap<String, WrittenAddress>| {
+        let mut told = None;
+        launches.ways_to(|| Some(mine.clone()), |revision, ways| told = Some((revision, ways)));
+        told
+    };
+    let (revision, ways) = told(&launches, &mine).unwrap();
+    assert_eq!((revision, ways.keys().map(String::as_str).collect::<Vec<_>>()), (1, vec!["design"]));
+    let [way] = &ways["design"];
+    assert_eq!(way.server_url.expose_secret(), &design, "as the engine has it from the configuration");
+    assert_eq!(way.proxy_url, format!("http://127.0.0.1:{by}"));
+    let asks = |address: &str, pass: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", by)).unwrap();
+        let head = format!("POST {address} HTTP/1.1\r\nHost: here\r\n{pass}Content-Length: 0\r\n\r\n");
+        client.write_all(head.as_bytes()).unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).ok();
+        answer.split(' ').nth(1).unwrap_or_default().to_owned()
+    };
+    let pass_of = |way: &ConnectorWay| format!("Proxy-Authorization: {}\r\n", way.proxy_authorization.expose_secret());
+    let pass = pass_of(way);
+    assert_eq!(asks(&design, &pass), "200");
+    let head = heard.recv().unwrap();
+    assert!(head.starts_with("POST /mcp?key=mine HTTP/1.1\r\n") && !head.contains("Proxy-Authorization"), "{head}");
+    assert_eq!(asks(&design, ""), "407", "no other program goes this way");
+    for elsewhere in [format!("http://localhost:{other}/mcp"), format!("http://localhost:{port}/admin")] {
+        assert_eq!(asks(&elsewhere, &pass), "403", "{elsewhere}");
+    }
+
+    assert_eq!(told(&launches, &mine), None, "it knows them all");
+    launches.ways_to(|| None, |_, _| panic!("nobody could read the configuration"));
+    assert_eq!(asks(&design, &pass), "200", "and it is the same way still");
+    // Written anew it is another one, and the way to the one before is closed.
+    let moved = written(&[("design", &format!("http://localhost:{other}/mcp"))]);
+    let (revision, ways) = told(&launches, &moved).unwrap();
+    let [anew] = &ways["design"];
+    assert_eq!((revision, asks(&design, &pass)), (2, String::from("407")));
+    let there = anew.server_url.expose_secret();
+    assert_eq!(asks(there, &pass_of(anew)), "200");
+    assert!(unheard.recv().unwrap().starts_with("POST /mcp HTTP/1.1\r\n"));
+
+    // The engine that comes next has its own by the same name, which the one before does not take from it.
+    let (epoch, next) = (AccountEpoch::new(1), EngineGeneration::new(2));
+    let fence = ProxyFence { account_epoch: epoch, engine_generation: next };
+    proxy.advance_fence(fence);
+    let after = bench.launches(Some(Proxied { proxy: Arc::clone(&proxy), port: by, fence }));
+    let (revision, ways) = told(&after, &moved).unwrap();
+    let pass = pass_of(&ways["design"][0]);
+    assert_eq!(told(&launches, &written(&[])), None);
+    assert_eq!((revision, asks(there, &pass_of(anew)), asks(there, &pass)), (1, "407".to_owned(), "200".to_owned()));
+    assert_eq!(told(&after, &written(&[])), Some((2, ConnectorWays::new())), "it is off or gone");
+    assert_eq!(asks(there, &pass), "407");
 }
 
 #[cfg(unix)]

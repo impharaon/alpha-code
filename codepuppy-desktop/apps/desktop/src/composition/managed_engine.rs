@@ -40,7 +40,7 @@ use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudRunReady, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest,
+    CloudFailureNext, CloudRunReady, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWays,
     CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer,
     DocumentRequest, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime,
     HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubDiagnosticsReply, HubInstallRefusal,
@@ -97,6 +97,7 @@ use codepuppy_session::{
     PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall, WaitsThere,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
+use codepuppy_settings::{WrittenAddress, connector_addresses};
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::runtime_snapshot::read_what_counts;
 use codepuppy_storage::{
@@ -1913,9 +1914,21 @@ impl ManagedEngineActivator {
     /// engine would take up the one it has and call that a success.
     fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<HandOver, StartFailure>) {
         match handed {
-            Ok(_) => engine.load_packages(change),
+            Ok(_) => {
+                if let Some((process, _)) = engine.running.get() {
+                    let tell = |revision, ways| drop(process.notify(&HostNotice::ConnectorWays { revision, ways }));
+                    engine.launches.ways_to(|| self.connector_addresses(), tell);
+                }
+                engine.load_packages(change);
+            }
             Err(_) => self.desk.not_loaded(engine, change),
         }
+    }
+
+    /// Where the connectors are reached that are on in the configuration the engines read.
+    fn connector_addresses(&self) -> Option<BTreeMap<String, WrittenAddress>> {
+        let Ok(RawReadOutcome::Bytes(read)) = read_raw(self.user_config.last_good_path()) else { return None };
+        connector_addresses(std::str::from_utf8(&read).ok()?).ok()
     }
 
     /// Writes the platform's models and the direct providers as the engine of `generation` gets to know them.
@@ -2150,6 +2163,8 @@ impl ManagedEngineActivator {
             bootstrap,
             egress_credential: way_out.map(|way_out| way_out.credential),
             package_manager_environment: tools,
+            // They are known once its configuration is handed over.
+            connector_ways: ConnectorWays::default(),
             credentials,
             fence_required: true,
             seatbelt_profile,
@@ -2523,12 +2538,13 @@ impl ManagedEngineActivator {
         if self.desk.ownership.end_left_behind(self.config.limits.drain) != EndState::Ended {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
-        let Plan { spec, mut known, fence } = self.plan(start)?;
+        let Plan { mut spec, mut known, fence } = self.plan(start)?;
         known.loaded = AtomicU64::new(changes);
         let listed = live_packages(&self.layout);
         let is_unlisted = listed.is_err();
         let packages = listed.unwrap_or_default();
         self.hand_over_user_config(packages.skill_folders(), builtin)?;
+        known.launches.ways_to(|| self.connector_addresses(), |_, ways| spec.connector_ways = ways);
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
             cloud_ready: self.desk.cloud_ready(&known.asking()),

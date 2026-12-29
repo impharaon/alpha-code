@@ -34,14 +34,14 @@ use crate::connection::{ConnectionPhase, StopAuthority};
 use crate::connector_runtime::{ConnectorFault, ConnectorQuestion, ViewDocument, ViewOwner};
 use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
-use crate::sidecar_wire::tests::{bootstrap_input, storage};
+use crate::sidecar_wire::tests::{PASS, bootstrap_input, connector_ways, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
-    EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply,
-    HubInstallReply, HubRequestRecord, HubRequestReply, HubView, HubViewReply, JsonDocument, NativeFileSyncFailure,
-    NativeFileSyncReply, NetworkActivityReply, PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome,
-    ReloadReport, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, kind,
+    CloudAccessReply, CloudAccessState, ConnectorWays, CredentialRefEntry, CredentialUse, CredentialsReply,
+    CredentialsSnapshot, EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, HostCodeBeginReply,
+    HostCodeError, HostReply, HubInstallReply, HubRequestRecord, HubRequestReply, HubView, HubViewReply, JsonDocument,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply, PermissionCache,
+    PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound, SkillConsentCommand, SkillConsentFailure,
+    SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -84,6 +84,7 @@ pub(super) fn spec(root: &str) -> ManagedEngineSpec {
         bootstrap,
         egress_credential: None,
         package_manager_environment: PackageManagerEnvironment::default(),
+        connector_ways: ConnectorWays::default(),
         credentials: credentials("first-key"),
         fence_required: false,
         seatbelt_profile: None,
@@ -813,7 +814,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
         &bench,
         &bench.supervisor,
         "port.on('message', ({ data }) => {
-           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'hub.request.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'hub.request.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy', 'plugin-mcp-proxies']
            if (!kinds.some((kind) => data.type?.includes(kind))) return
            const bytes = data.result?.lease?.shellPrivateInput.data
            const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
@@ -871,7 +872,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
     process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
     process.notify(&HostNotice::EgressProxy(EgressProxyEnv::default())).unwrap();
-    eventually("every notice", || said(&process).len() == 12);
+    process.notify(&HostNotice::ConnectorWays { revision: 1, ways: connector_ways() }).unwrap();
+    eventually("every notice", || said(&process).len() == 13);
     let notices = said(&process).split_off(8);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
@@ -880,8 +882,10 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let report = SidecarInbound::Reloaded(ReloadReport { request, outcome: ReloadOutcome::Reloaded });
     eventually("the report", || lock(&bench.host.received).contains(&report));
     // The proxy of the user, for programs that read its name either way; then the user has none any more. What
-    // the engine prints of it is kept out of its output.
-    assert!(!process.output().iter().any(|line| line.contains("t22@")));
+    // the engine prints of it is kept out of its output, and so is its pass to a connector on this computer.
+    assert!(!process.output().iter().any(|line| line.contains("t22@") || line.contains(PASS)));
+    assert_eq!((&notices[4]["type"], &notices[4]["revision"]), (&json!("plugin-mcp-proxies"), &json!(1)));
+    assert_eq!(notices[4]["bindings"]["design"][0]["proxyAuthorization"], "[REDACTED]");
     let environment = &notices[2]["environment"];
     let proxy = proxy.replace('@', " at ");
     let proxy = proxy.as_str();

@@ -35,8 +35,8 @@ pub use draft::CapabilityDraft;
 pub use merge::ClashingPlace;
 use merge::Merged;
 pub use written::{
-    KnownEntries, Moved, NoEffect, Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind,
-    WrittenMode, WrittenRef, WrittenRule,
+    KnownEntries, Moved, NoEffect, Written, WrittenAddress, WrittenAgent, WrittenChange, WrittenConnector,
+    WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule, connector_addresses,
 };
 
 /// The top-level capability members an edit may touch, spelled as OpenCode 2 reads them. The

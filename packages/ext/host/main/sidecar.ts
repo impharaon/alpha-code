@@ -5,7 +5,8 @@ import { createHostCodeRequester } from "./host-code-requester"
 import { installRuntimePluginResolveGuard } from "./host-code-resolve-guard"
 // ADR-051:引擎进程不自封。导入引擎前安装默认 spawn floor 与沙盒文件工作进程;安装失败则不启动。
 import { installExecutionHost } from "./execution-host"
-import { publishPluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
+import { installPluginMcpSender, publishPluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
+import { sendThroughProxy } from "./plugin-mcp-sender"
 import * as fs from "node:fs"
 import { registerHooks } from "node:module"
 import * as http from "node:http"
@@ -207,6 +208,7 @@ async function start(command: StartCommand) {
     clock.end("fence")
     // DESIGN-stored-credentials-fence §4.2 T1:在注入与 import 引擎之前发布主进程交来的整表,再装上「装载前拉取」的来源(P)。
     publishCodePuppyCredentials(command.credentials)
+    installPluginMcpSender(sendThroughProxy)
     publishPluginMcpProxies(command.pluginMcpProxies ?? {})
     installCodePuppyCredentialSource(() => credentials.pull())
     const goesBy = startHeartbeat((message) => parentPort.postMessage(message), bootstrap.paths.globalRoot)

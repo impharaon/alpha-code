@@ -63,12 +63,13 @@ mod launch;
 mod listing;
 mod packages;
 
+pub(crate) use connectors::passes;
 pub use connectors::{
     AppEndpoints, ComputerHostGrant, ConfiguredCommand, ConnectorApp, ConnectorLaunchFailure, ConnectorLaunchReply,
-    ConnectorLaunchRequest, ConnectorLaunchState, ConnectorWayOut, ContainerStart, ContainerStarted, DockerFault,
-    EgressEvidence, FirstPartyBinding, LaunchHolding, LaunchIdentity, LaunchSnapshot, PinnedFileDelivery,
-    PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileProgress, PinnedFileRequest, PinnedFileSource,
-    PreparationPhase, PreparationProgress, PreparationStage, RuntimeDependencies, WorkspaceFault,
+    ConnectorLaunchRequest, ConnectorLaunchState, ConnectorWay, ConnectorWayOut, ConnectorWays, ContainerStart,
+    ContainerStarted, DockerFault, EgressEvidence, FirstPartyBinding, LaunchHolding, LaunchIdentity, LaunchSnapshot,
+    PinnedFileDelivery, PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileProgress, PinnedFileRequest,
+    PinnedFileSource, PreparationPhase, PreparationProgress, PreparationStage, RuntimeDependencies, WorkspaceFault,
 };
 pub use documents::{
     CheckAdmission, CheckRecord, DeferredCheckState, DeferredDocumentCheck, DocumentAnswer, DocumentArtifact,
@@ -122,6 +123,7 @@ pub mod kind {
     pub const FENCE_REVISION: &str = "fence-revision";
     pub const CREDENTIALS_SNAPSHOT: &str = "credentials.snapshot";
     pub const EGRESS_PROXY: &str = "egress-proxy";
+    pub const CONNECTOR_WAYS: &str = "plugin-mcp-proxies";
     pub const WRITE_PROBE_RESULT: &str = "write-probe-result";
     pub const STOP: &str = "stop";
     pub const CREDENTIALS_REPLY: &str = "credentials.reply";
@@ -373,6 +375,8 @@ struct StartBody<'a> {
     bootstrap: Option<&'a CodePuppyBootstrap>,
     #[serde(skip_serializing_if = "Option::is_none")]
     package_manager_environment: Option<&'a PackageManagerEnvironment>,
+    #[serde(rename = "pluginMcpProxies", skip_serializing_if = "Option::is_none")]
+    connector_ways: Option<&'a ConnectorWays>,
     credentials: &'a CredentialsTable,
 }
 
@@ -417,7 +421,8 @@ impl StartCommand {
 
     /// The secret values this command carries.
     pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
-        std::iter::once(&self.password).chain(self.credentials.secrets())
+        let passes = self.launch.iter().flat_map(|launch| passes(&launch.connector_ways));
+        std::iter::once(&self.password).chain(self.credentials.secrets()).chain(passes)
     }
 
     /// Attaches the launch documents. A Seatbelt fence needs a fence runtime; any other engine
@@ -470,6 +475,7 @@ impl StartCommand {
             fence,
             bootstrap: self.launch.as_ref().map(|launch| &launch.bootstrap),
             package_manager_environment: self.launch.as_ref().map(|launch| &launch.package_manager_environment),
+            connector_ways: self.launch.as_ref().map(|launch| &launch.connector_ways).filter(|ways| !ways.is_empty()),
             credentials: &self.credentials,
         };
         Ok(mux.notify(kind::START, &body)?)
@@ -659,6 +665,11 @@ pub enum HostNotice {
     Credentials(CredentialsSnapshot),
     /// Holds for what leaves the fence from here on.
     EgressProxy(EgressProxyEnv),
+    /// All the ways to connectors on this computer there are from here on, each time with a higher revision.
+    ConnectorWays {
+        revision: u64,
+        ways: ConnectorWays,
+    },
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,
     /// What became of a connection nobody had allowed, for the assistant to read.
@@ -695,6 +706,14 @@ impl HostNotice {
                 mux.notify(kind::CREDENTIALS_SNAPSHOT, &body)?
             }
             Self::EgressProxy(body) => mux.notify(kind::EGRESS_PROXY, body)?,
+            Self::ConnectorWays { revision, ways } => {
+                #[derive(Serialize)]
+                struct Ways<'a> {
+                    revision: u64,
+                    bindings: &'a ConnectorWays,
+                }
+                mux.notify(kind::CONNECTOR_WAYS, &Ways { revision: *revision, bindings: ways })?
+            }
             Self::NetworkAttached => {
                 let generation = mux.generation().ok_or(LedgerError::NoGeneration)?.get();
                 let message = NetworkAttachedMessage { message_type: kind::NETWORK_ATTACHED, generation };

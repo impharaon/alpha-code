@@ -20,7 +20,7 @@ use codepuppy_contracts::primitives::Redacted;
 use codepuppy_platform::addon_runners::AddonRunners;
 use serde::Serialize;
 
-use super::{PinnedFileKey, WireError};
+use super::{ConnectorWays, PinnedFileKey, WireError};
 
 /// Bootstrap document version this codec writes (`CODEPUPPY_BOOTSTRAP_VERSION`).
 pub const BOOTSTRAP_VERSION: u8 = 3;
@@ -755,6 +755,8 @@ impl fmt::Debug for FenceRuntime {
 pub struct EngineLaunch {
     pub bootstrap: CodePuppyBootstrap,
     pub package_manager_environment: PackageManagerEnvironment,
+    /// To the connectors on this computer that are in its configuration.
+    pub connector_ways: ConnectorWays,
     /// Required with a Seatbelt fence and refused without one.
     pub fence_runtime: Option<FenceRuntime>,
 }

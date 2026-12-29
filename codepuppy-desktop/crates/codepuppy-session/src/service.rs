@@ -37,7 +37,7 @@ use crate::composer::{
 use crate::dock::{CancelQueuedRequest, SendNow};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
-use crate::left_by_another::AccountSeen;
+use crate::left_by_another::{AccountSeen, Whose};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, joined, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
@@ -83,6 +83,7 @@ pub struct PreparedPrompt {
     pub(crate) key: DraftKey,
     /// The press it is of: one that is sent once more has the same id, and is of another press.
     pub(crate) pressed: Press,
+    pub(crate) whose: Whose,
     pub(crate) submission: PromptSubmissionSnapshot,
     pub(crate) confirmed: Draft,
     /// It is the first of a new chat.
@@ -97,6 +98,8 @@ pub struct PreparedPrompt {
     pub(crate) repeats: Vec<Repeated>,
     /// Those of them nobody knows the outcome of, to be asked for before it goes out.
     pub(crate) unclear: Vec<Unclear>,
+    /// And those of these that are known to be in the chat by now.
+    pub(crate) there: BTreeSet<MessageId>,
     /// It was sent before itself, and nobody knows what became of that.
     pub(crate) is_unclear: bool,
 }
@@ -150,6 +153,7 @@ impl PreparedPrompt {
         Self {
             key: sent.key.clone(),
             pressed: sent.pressed,
+            whose: sent.whose.clone(),
             submission: sent.submission.clone(),
             confirmed: sent.confirmed.clone(),
             starts_chat: false,
@@ -158,6 +162,7 @@ impl PreparedPrompt {
             comments: sent.comments.clone(),
             repeats: sent.repeats.clone(),
             unclear: sent.unclear.clone(),
+            there: BTreeSet::new(),
             is_unclear: false,
         }
     }
@@ -499,9 +504,11 @@ impl SessionService {
             }
             Command::WindowClosed { window } => self.window_closed(window),
             Command::UnsentRead { texts } => {
+                let of_this_run = self.snapshot.outgoing.keys().cloned().collect();
                 let texts = self.for_this_account(texts);
                 self.unsent_read(texts);
-                self.nothing_goes_on_by_itself();
+                self.finds_who_made_it();
+                self.nothing_goes_on_by_itself(&of_this_run);
             }
             Command::ChatShown { key } => {
                 self.chat_shown(&key);
@@ -575,7 +582,7 @@ impl SessionService {
             }
             Command::CompactAnswered { session, tier, result } => {
                 if matches!(result, Ok(()) | Err(ControlFailure::Unconfirmed)) {
-                    self.snapshot.unsent.summaries.insert(session.clone());
+                    self.snapshot.unsent.summaries.insert(session.clone(), self.whose_is_pressed_now());
                 }
                 let asked = self.tier_answered(&session, None, result);
                 if let (Some(tier), Ok(())) = (tier, result) {
@@ -614,6 +621,7 @@ impl SessionService {
             }
             Command::AccountIs(account) => self.account_is(account),
             Command::AccountUnread => self.account_unread(),
+            Command::UnsentLooked { is_all } => self.unsent_looked(is_all),
             Command::AccountChanged(account) => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
@@ -875,6 +883,7 @@ impl SessionService {
         let prepared = PreparedPrompt {
             key,
             pressed,
+            whose: self.whose_is_pressed_now(),
             submission,
             confirmed: draft,
             starts_chat,
@@ -883,6 +892,7 @@ impl SessionService {
             comments,
             repeats,
             unclear,
+            there: BTreeSet::new(),
             is_unclear,
         };
         if let Some(lifted) = self.lifted.as_ref().filter(|lifted| lifted.key == prepared.key) {
@@ -898,7 +908,7 @@ impl SessionService {
 
     /// Records that `prepared` is on its way to the engine.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, pressed, submission, confirmed, starts_chat, .. } = prepared;
+        let PreparedPrompt { key, pressed, whose, submission, confirmed, starts_chat, .. } = prepared;
         let PreparedPrompt { ends_edit, comments, .. } = prepared;
         let (repeats, unclear, message_id) = (prepared.repeats, prepared.unclear, submission.message_id.clone());
         let engine_gen = self
@@ -922,6 +932,7 @@ impl SessionService {
             let mut rec = OutgoingRecord {
                 key: key.clone(),
                 pressed,
+                whose: whose.clone(),
                 submission: submission.clone(),
                 confirmed: confirmed.clone(),
                 comments: comments.clone(),
@@ -995,6 +1006,7 @@ impl SessionService {
         let record = SubmissionRecord {
             key,
             pressed,
+            whose,
             submission,
             confirmed,
             state,
@@ -1129,9 +1141,12 @@ impl SessionService {
                 pressed: self.snapshot.press_of(message_id),
                 sent,
                 may_run: true,
+                is_not_found: false,
                 said: None,
+                made: BTreeSet::new(),
             };
-            self.snapshot.commands.entry(message_id.clone()).or_insert(of).may_run = true;
+            let of = self.snapshot.commands.entry(message_id.clone()).or_insert(of);
+            (of.may_run, of.is_not_found) = (true, false);
         }
         self.message_called(message_id, receipt.called);
         if self.snapshot.is_admitted(message_id) {
@@ -1741,8 +1756,10 @@ impl SessionService {
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, mut since: SessionService) {
         since.put_comments_down();
-        if since.account_seen == AccountSeen::Known && since.snapshot.unsent.account != self.snapshot.unsent.account {
-            self.account_changed(since.snapshot.unsent.account.clone());
+        if since.account_seen != self.account_seen
+            && let AccountSeen::Known(account) = &since.account_seen
+        {
+            self.account_changed(account.clone());
         }
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;
         since.presses_go_on_from(self.snapshot.unsent.pressed_last());

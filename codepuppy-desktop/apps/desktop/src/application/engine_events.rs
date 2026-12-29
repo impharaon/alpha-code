@@ -1665,6 +1665,10 @@ mod tests {
                 QueuedProbe::StillUnknown
             }
         }
+
+        fn in_queue(&self, _: &SessionId) -> Option<Vec<codepuppy_session::WaitsThere>> {
+            Some(Vec::new())
+        }
     }
 
     impl EngineControlPort for Handle {

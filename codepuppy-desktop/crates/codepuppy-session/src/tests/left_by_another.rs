@@ -15,7 +15,7 @@ use crate::service::PromptReceipt;
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
 use crate::{
     Command, ControlFailure, EngineControl, EngineControlPort, LookUp, OutgoingStep, PromptReconcilePort, QueuedPrompt,
-    SendWaits, SessionService, TakenOut, ToTakeOut, UnsentTexts,
+    SendWaits, SessionService, TakenOut, ToTakeOut, UnsentTexts, WaitsThere,
 };
 
 /// The engine of the account before, and those that came after it.
@@ -80,9 +80,23 @@ fn take_out(chat: &DraftKey, engine: EngineGeneration) -> OutgoingStep {
     OutgoingStep::TakeOut { chat: chat.session.clone().unwrap(), engine }
 }
 
-/// `engine` was asked for what is left in `chat`, and `taken` became of it.
+/// The disk has what it is to have.
+fn is_kept(sessions: &mut SessionService) {
+    sessions.keep_drafts();
+    let texts = sessions.snapshot().unsent.clone();
+    sessions.unsent_is_kept(Some(&texts));
+}
+
+/// `text` as it waits in a queue as `id`.
+fn queued(id: &MessageId, text: &str) -> QueuedPrompt {
+    let id = InboxItemId::new(id.as_str()).unwrap();
+    QueuedPrompt { id, text: text.to_owned(), delivery: PromptDelivery::Queue }
+}
+
+/// `engine` was asked for what is left in `chat` as that is now, and `taken` became of it.
 fn is_asked(sessions: &mut SessionService, chat: &DraftKey, engine: EngineGeneration, taken: TakenOut) {
     let chat = chat.session.clone().unwrap();
+    let taken = TakenOut { has_looked: sessions.snapshot().left_in(&chat).looks, ..taken };
     sessions.begin_outgoing_step(&OutgoingStep::TakeOut { chat: chat.clone(), engine });
     sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
 }
@@ -274,12 +288,16 @@ fn what_another_account_left_is_taken_out_by_the_next_run() {
 
 /// The engine names what a command makes, and that says nothing of what the user wrote. The first of three commands runs
 /// as the account changes and the others wait: those are in the input again, as they were written, once the engine has
-/// let go of what they made. The application is over before the change, after it or between two answers of the
-/// engine, or not at all. A chat at rest has nothing.
+/// let go of what they made. By which name each waits is on the disk before that, so the application can be over before
+/// the change, after it, or after any answer of the engine, also one it did not live to hear. The account can change
+/// once more meanwhile. A chat at rest has nothing.
 #[test]
 fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
     let made = ["msg_a", "msg_b", "msg_c"].map(|id| MessageId::new(id).unwrap());
-    for quits_at in [None, Some(0), Some(1), Some(2), Some(3)] {
+    for (quits_at, changes_again) in [None, Some(0), Some(1), Some(2), Some(3), Some(4)]
+        .into_iter()
+        .flat_map(|quits_at| [false, true].map(|changes_again| (quits_at, changes_again)))
+    {
         let (mut sessions, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
         let may_quit = |sessions: &mut SessionService, at: usize| {
             if quits_at == Some(at) {
@@ -303,20 +321,93 @@ fn the_commands_another_account_left_are_in_their_chat_as_they_were_written() {
         may_quit(&mut sessions, 1);
         sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
         assert_eq!(shown(&sessions, &chat), "", "one of them runs, and nobody knows yet which");
-        let taken = TakenOut { made: made[1..].to_vec(), gone: vec![made[2].clone()], ..TakenOut::default() };
-        is_asked(&mut sessions, &chat, B, taken);
-        assert_eq!(shown(&sessions, &chat), "/review", "{quits_at:?}");
+        if changes_again {
+            for who in ["a", "b"] {
+                sessions.apply(Command::AccountChanged(account(who))).unwrap();
+            }
+        }
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), ToTakeOut { looks: true, ..ToTakeOut::default() });
+        let waits = made[1..].iter().map(|id| WaitsThere::Said(queued(id, "# what the engine made of it"))).collect();
+        is_asked(&mut sessions, &chat, B, TakenOut { waits, is_all: true, ..TakenOut::default() });
+        let left = ToTakeOut { messages: made[1..].iter().cloned().collect(), looks: true };
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), left, "{quits_at:?}");
+        assert_eq!(next(&sessions, B, u64::MAX), [], "nothing is let go of that the disk does not have");
+        is_kept(&mut sessions);
+        assert_eq!(next(&sessions, B, 0), [take_out(&chat, B)], "{quits_at:?}");
         may_quit(&mut sessions, 2);
-        let left = ToTakeOut { messages: BTreeSet::from([made[1].clone()]), is_all: true };
+        is_asked(&mut sessions, &chat, B, TakenOut { is_all: false, ..gone(&made[2]) });
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        assert_eq!(shown(&sessions, &chat), "/review", "{quits_at:?}");
+        may_quit(&mut sessions, 3);
+        let left = ToTakeOut { messages: BTreeSet::from([made[1].clone()]), looks: true };
         assert_eq!(sessions.snapshot().left_in(&session("ses_1")), left);
         is_asked(&mut sessions, &chat, B, gone(&made[1]));
-        may_quit(&mut sessions, 3);
+        may_quit(&mut sessions, 4);
         assert!(!sessions.snapshot().has_a_next_step());
         sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
         let mut back = vec![shown(&sessions, &chat)];
         back.extend(sessions.snapshot().set_aside(&chat).iter().map(|aside| aside.said.text.clone()));
         back.sort();
         assert_eq!(back, ["/init mind the tests", "/review"], "{quits_at:?}");
+    }
+}
+
+/// The document of an earlier run cannot be read, so nobody can say of whom it is what waits in a queue: it is in its chat
+/// again as the engine has it. The document is read after all, before the engine let go of that or once it did: what it
+/// says of the same messages does not come once more, and a command is there as it was written.
+#[test]
+fn what_nobody_could_claim_is_there_once_when_its_document_is_read_after_all() {
+    for is_out in [false, true] {
+        let (mut earlier, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
+        let one = sends(&mut earlier, &ids, &chat, "one");
+        earlier.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: A });
+        earlier.settle_prompt_submission(&one, PromptAdmission::Admitted.into()).unwrap();
+        let review = sends(&mut earlier, &ids, &chat, "/review");
+        earlier.begin_outgoing_step(&OutgoingStep::Send { id: review.clone(), engine: A });
+        let command = SentCommand {
+            name: String::from("review"),
+            messages: BTreeSet::from([one.as_str().to_owned()]),
+            ..SentCommand::default()
+        };
+        let receipt = PromptReceipt { command: Some(command), ..PromptAdmission::Admitted.into() };
+        earlier.settle_prompt_submission(&review, receipt).unwrap();
+        earlier.keep_drafts();
+        let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+
+        let mut sessions = SessionService::new();
+        sessions.apply(Command::AccountIs(account("b"))).unwrap();
+        sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+        let later = sends(&mut sessions, &ids, &chat, "of b");
+        sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+        let made = MessageId::new("msg_made").unwrap();
+        let waits = [(&one, "one"), (&made, "# what the engine made of it")];
+        let waits = waits.map(|(id, text)| WaitsThere::Said(queued(id, text))).to_vec();
+        is_asked(&mut sessions, &chat, B, TakenOut { waits, is_all: true, ..TakenOut::default() });
+        is_kept(&mut sessions);
+        let is_let_go = |sessions: &mut SessionService| {
+            let gone = vec![one.clone(), made.clone()];
+            is_asked(sessions, &chat, B, TakenOut { gone, is_all: true, ..TakenOut::default() });
+        };
+        if is_out {
+            is_let_go(&mut sessions);
+        }
+        sessions.apply(Command::UnsentRead { texts }).unwrap();
+        sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
+        if !is_out {
+            // Nothing runs there, which is no word about what is still to be taken out.
+            let waits = vec![queued(&one, "one"), queued(&made, "# what the engine made of it")];
+            sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, waits)).unwrap();
+            assert!(!next(&sessions, B, u64::MAX).contains(&OutgoingStep::Send { id: later.clone(), engine: B }));
+            is_let_go(&mut sessions);
+        }
+        sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+        let mut back = vec![shown(&sessions, &chat)];
+        back.extend(sessions.snapshot().set_aside(&chat).iter().map(|aside| aside.said.text.clone()));
+        let mut words: Vec<_> = back.iter().flat_map(|text| text.split('\n')).filter(|line| !line.is_empty()).collect();
+        words.sort_unstable();
+        assert_eq!(words, ["/review", "one"], "is out: {is_out}");
+        let on_its_way: Vec<_> = sessions.snapshot().outgoing.keys().collect();
+        assert_eq!(on_its_way, [&later], "is out: {is_out}");
     }
 }
 
@@ -448,11 +539,11 @@ fn what_waits_for_an_unread_sign_in_can_be_taken_back() {
     assert_eq!(sessions.stop_waiting_in(&chats[0]).len(), 2);
     let mine = sends(&mut sessions, &ids, &chats[0], "mine");
     sessions.decide_outgoing_model(&mine, None, None);
-    let asked = OutgoingStep::Ask { id: sent[0].clone(), engine: B, session: session("ses_1") };
-    assert_eq!(next(&sessions, B, 0), std::slice::from_ref(&asked));
-    sessions.begin_outgoing_step(&asked);
-    let (id, probe) = (sent[0].clone(), QueuedProbe::Absent);
-    sessions.settle_step_outcome(StepOutcome::Asked { id, engine: B, probe, fence_revoked: false }, 0);
+    let back = OutgoingStep::ReturnToDraft { id: sent[0].clone() };
+    assert_eq!(next(&sessions, B, 0), std::slice::from_ref(&back));
+    sessions.begin_outgoing_step(&back);
+    assert_eq!(next(&sessions, B, 0), [take_out(&chats[0], B)]);
+    is_asked(&mut sessions, &chats[0], B, gone(&sent[0]));
     let steps = next(&sessions, B, 0);
     assert!(matches!(&steps[..], [OutgoingStep::Save { id, .. }] if *id == mine), "{steps:?}");
 }
@@ -483,12 +574,7 @@ fn what_is_removed_while_no_engine_runs_is_out_of_the_queue_before_anything_else
             sessions.settle_prompt_submission(&id, PromptAdmission::Admitted.into()).unwrap();
             id
         });
-        let queued = |(id, text): (&MessageId, &str)| QueuedPrompt {
-            id: InboxItemId::new(id.as_str()).unwrap(),
-            text: text.to_owned(),
-            delivery: PromptDelivery::Queue,
-        };
-        let inbox = || sent.iter().zip(["one", "two"]).map(queued).collect::<Vec<_>>();
+        let inbox = || sent.iter().zip(["one", "two"]).map(|(id, text)| queued(id, text)).collect::<Vec<_>>();
         let works = HistoryExecution::Running { turn_id: None };
         sessions.apply_history(session("ses_1"), history(A, works, inbox())).unwrap();
         sessions.engine_lost(A);
@@ -516,7 +602,7 @@ fn what_is_removed_while_no_engine_runs_is_out_of_the_queue_before_anything_else
         sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, inbox())).unwrap();
         assert_eq!(shows(&sessions), ["two"]);
         assert_eq!(shown(&sessions, &chat), "");
-        let left = ToTakeOut { messages: BTreeSet::from([sent[0].clone()]), is_all: false };
+        let left = ToTakeOut { messages: BTreeSet::from([sent[0].clone()]), looks: false };
         assert_eq!(sessions.snapshot().left_in(&session("ses_1")), left);
         let mine = sends(&mut sessions, &ids, &chat, "mine");
         let goes = |step: &OutgoingStep| matches!(step, OutgoingStep::Save { id, .. } | OutgoingStep::Send { id, .. } if *id == mine);
@@ -528,54 +614,95 @@ fn what_is_removed_while_no_engine_runs_is_out_of_the_queue_before_anything_else
     }
 }
 
-/// The queue of an engine: each item by its name, and whether a command made it or it is a request to sum the chat up.
-/// What the user wrote has none of that.
-struct Queue(Mutex<Vec<(MessageId, Option<bool>)>>);
+/// The queue of an engine, and what that answers to whoever tells it to let go of something, if it does not do that.
+struct Queue(Mutex<Vec<WaitsThere>>, Result<(), ControlFailure>);
 
 impl PromptReconcilePort for Queue {
     fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
         ReconcileOutcome::StillUnknown
     }
 
-    fn probe_queued(&self, _: &SessionId, id: &MessageId) -> QueuedProbe {
-        let is_there = self.0.lock().unwrap().iter().any(|(queued, _)| queued == id);
-        if is_there { QueuedProbe::StillQueued } else { QueuedProbe::Absent }
+    /// It does not find what is there.
+    fn probe_queued(&self, _: &SessionId, _: &MessageId) -> QueuedProbe {
+        QueuedProbe::Absent
     }
 
-    fn made_in_queue(&self, _: &SessionId) -> Option<Vec<(MessageId, bool)>> {
-        Some(self.0.lock().unwrap().iter().filter_map(|(id, made)| Some((id.clone(), (*made)?))).collect())
+    fn in_queue(&self, _: &SessionId) -> Option<Vec<WaitsThere>> {
+        Some(self.0.lock().unwrap().clone())
     }
 }
 
 impl EngineControlPort for Queue {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let EngineControl::CancelQueued { item, .. } = request else { panic!("{request:?}") };
-        self.0.lock().unwrap().retain(|(id, _)| id.as_str() != item.as_str());
+        self.1?;
+        self.0.lock().unwrap().retain(|waits| waits.item() != item);
         Ok(())
     }
 }
 
-/// What another account left is everything there is, and a request to sum the chat up that goes with it is told about.
-/// What the user removed goes alone.
+/// An engine lets go of what is named and says what else is there. That it does not find something says nothing unless it
+/// answered before that it lets go of it: then it did, or had nothing of it.
 #[test]
-fn an_engine_lets_go_of_all_another_account_sent_and_of_one_message_else() {
-    let [one, two, made, summary] = ["msg_1", "msg_2", "msg_made", "msg_summary"].map(|id| MessageId::new(id).unwrap());
-    for is_all in [true, false] {
-        let items = [(&one, None), (&two, None), (&made, Some(true)), (&summary, Some(false))];
-        let queue = Queue(Mutex::new(items.map(|(id, made)| (id.clone(), made)).to_vec()));
-        let left = ToTakeOut { messages: BTreeSet::from([one.clone()]), is_all };
-        let taken = crate::take_out(&queue, &queue, &session("ses_1"), &left);
-        let mut gone = taken.gone.clone();
-        gone.sort();
-        let expected = if is_all { vec![one.clone(), made.clone()] } else { vec![one.clone()] };
-        assert_eq!((gone, taken.has_no_summary, taken.is_all), (expected, is_all, true));
-        let there: Vec<_> = queue.0.into_inner().unwrap().into_iter().map(|(id, _)| id).collect();
-        assert_eq!(there, if is_all { vec![two.clone()] } else { vec![two.clone(), made.clone(), summary.clone()] });
+fn an_engine_lets_go_of_what_is_named_and_only_its_answer_says_so() {
+    let [one, two] = ["msg_1", "msg_2"].map(|id| MessageId::new(id).unwrap());
+    let summary = WaitsThere::Summary(InboxItemId::new("msg_summary").unwrap());
+    let there = [WaitsThere::Said(queued(&one, "one")), WaitsThere::Said(queued(&two, "two")), summary];
+    for (answer, is_gone) in [
+        (Ok(()), true),
+        (Err(ControlFailure::Unconfirmed), false),
+        (Err(ControlFailure::EngineOffline), false),
+        (Err(ControlFailure::Busy), false),
+    ] {
+        for looks in [true, false] {
+            let queue = Queue(Mutex::new(there.to_vec()), answer);
+            let left = ToTakeOut { messages: BTreeSet::from([one.clone()]), looks };
+            let taken = crate::take_out(&queue, &queue, &session("ses_1"), &left);
+            let gone = if is_gone { vec![one.clone()] } else { Vec::new() };
+            let waits = if looks { there[1..].to_vec() } else { Vec::new() };
+            assert_eq!(
+                taken,
+                TakenOut { arrived: Vec::new(), gone, waits, has_looked: looks, is_all: is_gone },
+                "{answer:?}"
+            );
+            let still = queue.0.into_inner().unwrap();
+            assert_eq!(still, if is_gone { &there[1..] } else { &there[..] }, "{answer:?}: nothing else is touched");
+        }
     }
+}
 
+/// An engine says nothing of what was taken back since it was asked: it is asked once more, and nothing goes to the chat
+/// before it answered for all of it.
+#[test]
+fn an_answer_is_none_for_what_was_taken_back_since_it_was_asked_for() {
     let (mut sessions, _, chats, sent) = two_wait();
     sessions.apply(Command::AccountChanged(account("b"))).unwrap();
-    is_asked(&mut sessions, &chats[0], B, TakenOut { has_no_summary: true, ..gone(&sent[0]) });
+    let (chat, asks) = (session("ses_1"), take_out(&chats[0], B));
+    for (gone, has_looked, is_over) in
+        [(vec![], true, false), (vec![sent[0].clone()], false, false), (vec![], true, true)]
+    {
+        assert!(next(&sessions, B, 0).contains(&asks));
+        sessions.begin_outgoing_step(&asks);
+        let taken = TakenOut { gone, has_looked, is_all: true, ..TakenOut::default() };
+        sessions.settle_step_outcome(StepOutcome::TakenOut { chat: chat.clone(), engine: B, taken }, 0);
+        is_kept(&mut sessions);
+        assert_eq!(sessions.snapshot().left_in(&chat) == ToTakeOut::default(), is_over);
+    }
+    assert!(!next(&sessions, B, 0).contains(&asks));
+}
+
+/// What another account left is everything there is, and a request to sum the chat up that goes with it is told about once
+/// the engine has let go of it.
+#[test]
+fn a_summary_another_account_asked_for_is_out_before_that_is_told() {
+    let (mut sessions, _, chats, sent) = two_wait();
+    let summary = MessageId::new("msg_summary").unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
+    let waits = vec![WaitsThere::Summary(InboxItemId::new("msg_summary").unwrap())];
+    is_asked(&mut sessions, &chats[0], B, TakenOut { waits, ..gone(&sent[0]) });
+    assert_eq!(sessions.take_dropped_summaries(), []);
+    is_kept(&mut sessions);
+    is_asked(&mut sessions, &chats[0], B, gone(&summary));
     assert_eq!(sessions.take_dropped_summaries(), [session("ses_1")]);
 }
 
@@ -588,7 +715,7 @@ fn a_summary_that_was_asked_for_is_remembered_until_the_chat_is_through() {
     };
     let is_left = |mut sessions: SessionService| {
         sessions.apply(Command::AccountChanged(account("b"))).unwrap();
-        sessions.snapshot().left_in(&session("ses_1")).is_all
+        sessions.snapshot().left_in(&session("ses_1")).looks
     };
     for (result, is_there) in [
         (Ok(()), true),

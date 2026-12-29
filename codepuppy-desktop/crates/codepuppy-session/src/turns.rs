@@ -102,6 +102,9 @@ impl SessionService {
         if !begins && !snapshot.turns.iter().any(|asked| asked.control.place_in() == Some(chat)) {
             return false;
         }
+        if begins {
+            snapshot.engines.is_asked_whose(chat);
+        }
         let after = snapshot.unsent.pressed_last();
         snapshot.turns.push(TurnAsked { window, control: control.clone(), after, is_out: false });
         true
@@ -110,13 +113,13 @@ impl SessionService {
     /// The next of them that the engine is to be asked for now, one at a time in each chat.
     pub fn next_turn(&mut self) -> Option<(Option<WindowId>, EngineControl)> {
         let Snapshot { turns, outgoing, engines, .. } = &mut self.snapshot;
-        // What another account left in a chat goes on with whatever begins there.
+        // What is to be taken out of a chat, or may have to be, goes on with whatever begins there.
         let is_held = |asked: &TurnAsked| {
             let chat = asked.control.place_in().filter(|_| asked.control.goes_on_in().is_some());
-            let is_of_unread =
-                |rec: &OutgoingRecord| rec.keeps_its_chat() && rec.submission.session_id.as_ref() == chat;
-            chat.is_some_and(|chat| engines.left.contains_key(chat))
-                || chat.is_some() && outgoing.values().any(is_of_unread)
+            let is_open = |rec: &OutgoingRecord| {
+                (rec.keeps_its_chat() || rec.is_being_taken_back()) && rec.submission.session_id.as_ref() == chat
+            };
+            chat.is_some_and(|chat| engines.left.contains_key(chat)) || chat.is_some() && outgoing.values().any(is_open)
         };
         let mut chats = BTreeSet::new();
         let next = turns.iter_mut().find(|asked| {

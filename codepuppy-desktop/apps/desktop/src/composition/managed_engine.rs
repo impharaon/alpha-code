@@ -91,7 +91,7 @@ use codepuppy_platform::{
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
-    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall, WaitsThere,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
@@ -2495,8 +2495,8 @@ impl PromptReconcilePort for WatchedPrompts {
         self.connection.probe_queued(session, message)
     }
 
-    fn made_in_queue(&self, session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
-        self.connection.made_in_queue(session)
+    fn in_queue(&self, session: &SessionId) -> Option<Vec<WaitsThere>> {
+        self.connection.in_queue(session)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

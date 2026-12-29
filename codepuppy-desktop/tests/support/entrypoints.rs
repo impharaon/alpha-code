@@ -1062,7 +1062,7 @@ pub struct EngineState {
     pub lose_next_answer: bool,
     /// The next message is refused: it is nowhere.
     pub refuses_next_message: bool,
-    /// It does not say which messages it has, nor that one came.
+    /// It does not say which messages it has, nor that one came, and lets go of none that waits.
     pub tells_nothing: bool,
     /// A turn that is told to stop is still ending.
     pub ends_slowly: bool,
@@ -1577,7 +1577,9 @@ impl Engine {
                 }
                 done()
             }
-            ("GET", ["inbox"] | ["message", _]) if state.tells_nothing => refused(500, "UnknownError"),
+            ("GET", ["inbox"] | ["message", _]) | ("DELETE", ["inbox", _]) if state.tells_nothing => {
+                refused(500, "UnknownError")
+            }
             ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
             ("PATCH", ["inbox", _]) if std::mem::take(&mut state.keeps_next_queued) => refused(500, "UnknownError"),
             ("PATCH", ["inbox", item]) => {

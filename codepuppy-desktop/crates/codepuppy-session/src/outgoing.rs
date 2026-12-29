@@ -1,10 +1,19 @@
-//! One record per outgoing message from the user's press until the message has ended (I-41, T15).
+//! One record per message from the press until it is proved what became of it (I-41, T15).
 //!
-//! Replaces the split tracking across `waiting`, `kept_queued`, `queued_moves`, `stays_in_old_fence`
-//! and `fence_handover.rs`. Every message fixed at the press lives here under its [`MessageId`] until:
-//! 1. It is seen as a user message of the chat (`Delivered`),
-//! 2. It is wholly back in a draft on disk (`ReturnToDraft`), or
-//! 3. It was dropped by the user (`OutgoingWish::Drop`) and no engine holds it.
+//! An [`OutgoingRecord`] says of a message what was fixed at the press: its [`MessageId`], its text and what was chosen for
+//! it, whose it is and in which chat, and since then on which engine it is or was. What is found out later (the model that
+//! was taken because the user chose none) is no choice of the user and makes no other message of it. What a command makes
+//! has a name of the engine's own, which is on the disk before anything of that name is taken out of a queue.
+//!
+//! It ends with one of these proofs and with nothing else:
+//! 1. The message is in its chat.
+//! 2. An engine answered that it lets go of it, and has nothing of it then.
+//! 3. The user took it back and no engine ever had it.
+//! 4. The user sent it again as it is, so that this is the same message, or said that it is over.
+//!
+//! No proof is that it was not found, that nobody answered, that a file cannot be read or that nobody knows yet who is
+//! signed in. What the user took back while an engine may have it that does not run is [left](crate::left_by_another) in
+//! its chat: nothing goes there before the next engine let go of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::comments::Claim;
 use crate::composer::{ENGINE_AGENT, Mentioned, SentCommand, mentioned_in};
 use crate::dock::InboxEvent;
-use crate::left_by_another::{Left, TakenOut};
+use crate::left_by_another::{Left, TakenOut, Whose, lets_go};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::prompt::{FileVersion, PromptOrigin, agent_of_tier, same_revision};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
@@ -192,6 +201,9 @@ pub struct Engines {
     revoked: BTreeSet<EngineGeneration>,
     /// What they may have that is not to be carried out, by its chat.
     pub(crate) left: BTreeMap<SessionId, Left>,
+    /// The chats whose queue was looked through in this run, while a file of an earlier one cannot be read. `None` when
+    /// each was.
+    pub(crate) unread: Option<BTreeSet<SessionId>>,
 }
 
 impl Engines {
@@ -246,7 +258,14 @@ impl Engines {
 
     /// Whether the message `id` is still to be taken out of the queue of its chat.
     pub(crate) fn is_left(&self, id: &MessageId) -> bool {
-        self.left.values().any(|left| left.messages.contains(id))
+        self.left.values().any(|left| left.has(id))
+    }
+
+    /// Something is to go to `chat`: first its queue is looked through once, if nobody can say whose what waits there is.
+    pub(crate) fn is_asked_whose(&mut self, chat: &SessionId) {
+        if self.unread.as_ref().is_some_and(|looked| !looked.contains(chat)) {
+            self.left.entry(chat.clone()).or_default().is_asked_whose();
+        }
     }
 
     /// Whether nothing may go to the chat of `rec` yet, for that has something that is not to be carried out.
@@ -259,6 +278,7 @@ impl Engines {
         since.newest.into_iter().for_each(|generation| self.there_is(generation));
         self.ended_by_itself |= since.ended_by_itself && self.newest == since.newest;
         self.revoked.extend(since.revoked);
+        self.unread = since.unread;
         for (chat, left) in since.left {
             self.left.entry(chat).or_default().goes_on_with(left);
         }
@@ -339,9 +359,9 @@ pub struct EndedOutgoingSend {
 /// One step emitted by the pure driver [`plan_outgoing_steps`] for the host to carry out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutgoingStep {
-    /// Finish a `Drop` wish locally because no live engine holds the message.
+    /// Finish a `Drop` wish locally: no engine that runs has the message. What a later one may have is left in its chat.
     DropLocal { id: MessageId },
-    /// Finish a `BackToDraft` wish or `Here` restart locally by returning the message to its draft.
+    /// The same for a `BackToDraft` wish, or for what an earlier run did not send: the message is a draft again.
     ReturnToDraft { id: MessageId },
     /// Reset a record whose target engine vanished or lost its fence before wire send back to `Here`.
     ResetToHere { id: MessageId },
@@ -426,6 +446,7 @@ pub struct OutgoingRecord {
     pub key: DraftKey,
     /// The press it is of ([`PreparedPrompt`]).
     pub(crate) pressed: Press,
+    pub(crate) whose: Whose,
     pub submission: PromptSubmissionSnapshot,
     pub confirmed: Draft,
     pub(crate) comments: Claim,
@@ -463,6 +484,7 @@ impl OutgoingRecord {
         Self {
             key: prepared.key.clone(),
             pressed: prepared.pressed,
+            whose: prepared.whose.clone(),
             submission: prepared.submission.clone(),
             confirmed: prepared.confirmed.clone(),
             comments: prepared.comments.clone(),
@@ -497,6 +519,7 @@ impl OutgoingRecord {
         PreparedPrompt {
             key: self.key.clone(),
             pressed: self.pressed,
+            whose: self.whose.clone(),
             submission,
             confirmed: self.confirmed.clone(),
             starts_chat: self.starts_chat,
@@ -505,6 +528,7 @@ impl OutgoingRecord {
             comments: self.comments.clone(),
             repeats: self.repeats.clone(),
             unclear: self.unclear.clone(),
+            there: BTreeSet::new(),
             is_unclear: self.is_unclear,
         }
     }
@@ -554,6 +578,16 @@ impl OutgoingRecord {
     const fn is_not_saved(&mut self) {
         self.saved_for = None;
         self.disk_dirty = true;
+    }
+
+    /// Whether an engine answered that it lets go of it. Nobody has it that is not found after that, and before it that says
+    /// nothing.
+    const fn was_let_go(&self) -> bool {
+        matches!(
+            self.place,
+            OutgoingPlace::Leaving { step: LeavingStep::Ask, .. }
+                | OutgoingPlace::Unknown { fence: UnknownFence::AskingAfterWithdraw, .. }
+        )
     }
 
     /// Whether it is of an earlier run and was asked for often enough, if it is a command: an engine that could not be
@@ -745,7 +779,9 @@ impl OutgoingRecord {
     }
 }
 
-fn finish_without_session(id: &MessageId, wish: OutgoingWish) -> OutgoingStep {
+/// What the user wants of a message that none of the engines that run is asked for. The next one that runs lets go of it
+/// before anything goes to its chat ([`Snapshot::is_left_in_the_queue`]).
+fn finish_here(id: &MessageId, wish: OutgoingWish) -> OutgoingStep {
     match wish {
         OutgoingWish::Drop => OutgoingStep::DropLocal { id: id.clone() },
         OutgoingWish::None | OutgoingWish::BackToDraft | OutgoingWish::Now => {
@@ -766,12 +802,18 @@ pub fn plan_outgoing_steps(
         let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
         earlier.any(|earlier| (earlier.goes_out() || earlier.keeps_its_chat()) && earlier.is_of_the_chat_of(rec))
     };
+    // Whatever goes to a chat has an engine go on with what waits there: also with what the user took back before.
+    let is_after_one_taken_back = |id: &MessageId, rec: &OutgoingRecord| {
+        let is_it = |(other, of): (&MessageId, &OutgoingRecord)| other != id && of.is_being_taken_back();
+        records.iter().any(|(other, of)| is_it((other, of)) && of.is_of_the_chat_of(rec))
+    };
     // Whether an engine lets go of one the user removed is known first: what says it goes out whole then, or without it.
     let is_removed =
         |repeated: &Repeated| records.get(&repeated.message).is_some_and(|rec| rec.wish == OutgoingWish::Drop);
     let world = OutgoingWorld {
         blocked_by_call: &|id, rec| {
             rec.repeats.iter().any(is_removed)
+                || is_after_one_taken_back(id, rec)
                 || rec.wish != OutgoingWish::Now && is_behind(rec)
                 || (world.blocked_by_call)(id, rec)
         },
@@ -791,12 +833,15 @@ fn plan_one_record(id: &MessageId, rec: &OutgoingRecord, world: &OutgoingWorld<'
     }
     if rec.from_restart {
         let Some(engine) = rec.place.engine() else {
-            return Some(finish_without_session(id, rec.wish));
+            return Some(finish_here(id, rec.wish));
         };
+        if rec.is_being_taken_back() {
+            return Some(finish_here(id, rec.wish));
+        }
         let target = world.is_running(engine).then_some(engine).or_else(|| world.current_engine.map(|e| e.generation));
         return Some(match (target, rec.submission.session_id.clone()) {
             (Some(ask_gen), Some(session)) => OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session },
-            (Some(_), None) => finish_without_session(id, rec.wish),
+            (Some(_), None) => finish_here(id, rec.wish),
             (None, _) => OutgoingStep::PrepareEngine { id: id.clone() },
         });
     }
@@ -824,13 +869,6 @@ fn plan_here(
             && let Some((session, item)) = rec.session_and_item(id)
         {
             return Some(OutgoingStep::Withdraw { id: id.clone(), engine: old, session, item });
-        }
-        if !world.is_running(old)
-            && matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft)
-            && let (Some(cur), Some(session)) =
-                (world.current_engine.filter(|c| c.generation != old), rec.submission.session_id.clone())
-        {
-            return Some(OutgoingStep::Ask { id: id.clone(), engine: cur.generation, session });
         }
     }
     match rec.wish {
@@ -909,29 +947,13 @@ fn plan_there(
             }
         }
         EnginePresence::Gone => {
-            let next_gen = world.next_valid_engine(engine);
-            match rec.wish {
-                OutgoingWish::Drop => match (next_gen, rec.submission.session_id.clone()) {
-                    (Some(ask_gen), Some(session)) => {
-                        Some(OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session })
-                    }
-                    _ => Some(OutgoingStep::DropLocal { id: id.clone() }),
-                },
-                OutgoingWish::BackToDraft => {
-                    if !revoked && let (Some(ask_gen), Some(session)) = (next_gen, rec.submission.session_id.clone()) {
-                        Some(OutgoingStep::Ask { id: id.clone(), engine: ask_gen, session })
-                    } else {
-                        Some(OutgoingStep::ReturnToDraft { id: id.clone() })
-                    }
-                }
-                OutgoingWish::None | OutgoingWish::Now => {
-                    let Some(session) = rec.submission.session_id.clone().filter(|_| !revoked) else {
-                        return Some(OutgoingStep::ResetToHere { id: id.clone() });
-                    };
-                    // No engine is started to ask for it: the next one that runs says it.
-                    next_gen.map(|engine| OutgoingStep::Ask { id: id.clone(), engine, session })
-                }
-            }
+            let (OutgoingWish::None | OutgoingWish::Now) = rec.wish else { return Some(finish_here(id, rec.wish)) };
+            let Some(session) = rec.submission.session_id.clone().filter(|_| !revoked) else {
+                return Some(OutgoingStep::ResetToHere { id: id.clone() });
+            };
+            // No engine is started to ask for it: the next one that runs says it.
+            let next = world.next_valid_engine(engine);
+            next.map(|engine| OutgoingStep::Ask { id: id.clone(), engine, session })
         }
     }
 }
@@ -956,19 +978,10 @@ fn plan_leaving(
             }
         };
     }
-    match rec.wish {
-        OutgoingWish::Drop => {
-            if let (Some(cur), Some(session)) =
-                (world.current_engine.filter(|c| c.generation != engine), rec.submission.session_id.clone())
-            {
-                Some(OutgoingStep::Ask { id: id.clone(), engine: cur.generation, session })
-            } else {
-                Some(OutgoingStep::DropLocal { id: id.clone() })
-            }
-        }
-        OutgoingWish::BackToDraft => Some(OutgoingStep::ReturnToDraft { id: id.clone() }),
-        OutgoingWish::None | OutgoingWish::Now => Some(OutgoingStep::ResetToHere { id: id.clone() }),
-    }
+    Some(match rec.wish {
+        OutgoingWish::Drop | OutgoingWish::BackToDraft => finish_here(id, rec.wish),
+        OutgoingWish::None | OutgoingWish::Now => OutgoingStep::ResetToHere { id: id.clone() },
+    })
 }
 
 fn plan_unknown(
@@ -1019,15 +1032,29 @@ impl Snapshot {
     /// The message `id` on its way as it goes out, with all that is known of the commands it takes to look for.
     pub fn prepared(&self, id: &MessageId) -> Option<PreparedPrompt> {
         let rec = self.outgoing.get(id)?;
-        let messages = rec.unclear.iter().map(|sent| &sent.submission.message_id).chain([id]);
-        Some(PreparedPrompt { commands: self.commands_of(messages), ..rec.to_prepared() })
+        let earlier = || rec.unclear.iter().map(|sent| &sent.submission.message_id);
+        let there = earlier().filter(|earlier| self.stays_there(earlier)).cloned().collect();
+        Some(PreparedPrompt { commands: self.commands_of(earlier().chain([id])), there, ..rec.to_prepared() })
+    }
+
+    /// An engine has the message `id`, and if that is a command nothing there says so by its name. What the user took back
+    /// of it meanwhile is not carried out if it waits there. Returns the chat of the command.
+    fn has_run(&mut self, id: &MessageId, rec: &OutgoingRecord) -> Option<SessionId> {
+        let command = self.commands.get_mut(id)?;
+        command.is_not_found = false;
+        command.said = (rec.wish != OutgoingWish::Drop).then(|| Box::new(PersistedOutgoing::from_record(rec)));
+        let chat = command.chat.clone();
+        if matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft) {
+            self.is_left_in_the_queue(&OutgoingRecord { is_unclear: true, ..rec.clone() });
+        }
+        Some(chat)
     }
 
     /// The commands an engine may be at in the chat of the message `id`: of whichever run, unless it never went out or
     /// what became of it is known.
     fn commands_at_work_beside(&self, id: &MessageId) -> BTreeSet<MessageId> {
         let chat = self.outgoing.get(id).and_then(|rec| rec.submission.session_id.as_ref());
-        let of_chat = self.commands.iter().filter(|(_, of)| of.may_run && Some(&of.chat) == chat);
+        let of_chat = self.commands.iter().filter(|(_, of)| of.may_be_at_work() && Some(&of.chat) == chat);
         of_chat.map(|(other, _)| other).filter(|other| *other != id && !self.is_admitted(other)).cloned().collect()
     }
 }
@@ -1150,10 +1177,10 @@ impl SessionService {
         }
     }
 
-    /// Another account is there or it is another run: what comes back here from an engine waits until the user goes on in
-    /// its chat, as [after a loss](Self::engine_lost).
-    pub(crate) fn nothing_goes_on_by_itself(&mut self) {
-        self.outlived.extend(self.snapshot.outgoing.keys().cloned());
+    /// Another account is there, or an earlier run left them: what comes back here of the messages `goes_on` does not say
+    /// waits until the user goes on in its chat, as [after a loss](Self::engine_lost).
+    pub(crate) fn nothing_goes_on_by_itself(&mut self, goes_on: &BTreeSet<MessageId>) {
+        self.outlived.extend(self.snapshot.outgoing.keys().filter(|id| !goes_on.contains(*id)).cloned());
     }
 
     /// `id` is here again. Whether it goes on by itself is up to [that](Self::nothing_goes_on_by_itself). What the user
@@ -1246,12 +1273,25 @@ impl SessionService {
     /// be asked for when only that knows of it.
     pub fn delete_waiting(&mut self, key: &DraftKey, item: &InboxItemId) -> Result<Option<EngineControl>, DomainError> {
         let is_set_aside = self.withdraw_aside(key, item);
-        let is_kept = |id: MessageId| self.set_outgoing_wish(&id, OutgoingWish::Drop);
+        let is_kept = |id: MessageId| self.is_unwanted(&id);
         if is_set_aside || MessageId::new(item.as_str()).is_ok_and(is_kept) {
             return Ok(None);
         }
         let session = key.session.clone().ok_or(DomainError::UnknownSession)?;
         Ok(Some(EngineControl::CancelQueued { session, item: item.clone() }))
+    }
+
+    /// The user does not want the message `id` any more. One that is a draft again while an engine may have it goes there as
+    /// well as here. Whether that is for this host to see to.
+    pub(crate) fn is_unwanted(&mut self, id: &MessageId) -> bool {
+        let engine = self.snapshot.engines.last().unwrap_or_else(|| EngineGeneration::new(1));
+        let Snapshot { outgoing, submissions, .. } = &mut self.snapshot;
+        if let Some(sent) = submissions.get(id).filter(|sent| sent.is_unknown() && !outgoing.contains_key(id)) {
+            let place = OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched };
+            let back = OutgoingRecord::from_prepared(&PreparedPrompt::again(sent));
+            outgoing.insert(id.clone(), OutgoingRecord { place, is_unclear: true, ..back });
+        }
+        self.set_outgoing_wish(id, OutgoingWish::Drop)
     }
 
     /// The user wants the message `item` sent now, in `tier`: whichever engine it goes to has it in that.
@@ -1318,14 +1358,9 @@ impl SessionService {
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::Ask { id, engine, .. } => {
-                if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
-                    let keep_place =
-                        rec.from_restart || matches!(rec.place, OutgoingPlace::There { engine: old } if old != *engine);
-                    if (!rec.is_in_draft() || rec.wish == OutgoingWish::Drop) && !keep_place {
-                        rec.place = OutgoingPlace::Leaving { engine: *engine, step: LeavingStep::Ask };
-                    }
-                    rec.active_step = Some(ActiveStep::Ask { engine: *engine });
-                }
+                // Where it is only its answer says.
+                let asked = self.snapshot.outgoing.get_mut(id);
+                asked.into_iter().for_each(|rec| rec.active_step = Some(ActiveStep::Ask { engine: *engine }));
                 self.snapshot.sync_outgoing_to_unsent();
             }
             OutgoingStep::DropLocal { id } => {
@@ -1381,7 +1416,7 @@ impl SessionService {
     fn another_command_goes(&mut self, id: &MessageId) {
         let Snapshot { commands, admitted, outgoing, .. } = &mut self.snapshot;
         let Some(mut goes) = commands.remove(id) else { return };
-        goes.may_run = true;
+        (goes.may_run, goes.is_not_found) = (true, false);
         let is_known = |id: &MessageId| admitted.values().any(|messages| messages.contains(id));
         for (_, of) in commands.iter_mut().filter(|(before, of)| of.chat == goes.chat && !is_known(before)) {
             of.sent.is_followed_by(id, &goes.sent);
@@ -1458,13 +1493,14 @@ impl SessionService {
         self.snapshot.sync_outgoing_to_unsent();
     }
 
-    /// Settles a `Withdraw` (`CancelQueued`) step on `engine`. Always transitions to `Ask` so the read-only
-    /// probe determines whether the message is truly absent, still queued, or already delivered (Rule 3 & 4).
+    /// The engine of `engine` was told to let go of `id`, and `result` is what it answered. Once it answered, what it has of
+    /// it says where that is; else it is told once more.
     pub fn settle_outgoing_withdraw(
         &mut self,
         id: &MessageId,
         engine: EngineGeneration,
-        _result: Result<(), ControlFailure>,
+        result: Result<(), ControlFailure>,
+        now_ms: u64,
     ) {
         let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
         if rec.active_step != Some(ActiveStep::Withdraw { engine }) {
@@ -1474,7 +1510,13 @@ impl SessionService {
         if rec.is_only_a_draft() {
             return self.finish_outgoing_return_to_draft(id);
         }
-        if matches!(rec.place, OutgoingPlace::Unknown { engine: e, .. } if e == engine)
+        if !lets_go(result) {
+            if !rec.is_in_draft() && rec.place.engine() == Some(engine) {
+                // Also when the engine said meanwhile that it has it.
+                rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw };
+            }
+            rec.note_failure(now_ms);
+        } else if matches!(rec.place, OutgoingPlace::Unknown { engine: e, .. } if e == engine)
             && rec.wish != OutgoingWish::Drop
         {
             rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::AskingAfterWithdraw };
@@ -1494,6 +1536,7 @@ impl SessionService {
         engine_fence_taken_back: bool,
         now_ms: u64,
     ) {
+        let is_left = self.snapshot.engines.is_left(id);
         let Some(rec) = self.snapshot.outgoing.get_mut(id) else { return };
         if rec.active_step != Some(ActiveStep::Ask { engine }) {
             return;
@@ -1502,6 +1545,10 @@ impl SessionService {
         let is_never_known = rec.was_asked_for() && self.snapshot.commands.contains_key(id);
         if rec.is_only_a_draft() {
             return self.finish_outgoing_return_to_draft(id);
+        }
+        if is_left && outcome != QueuedProbe::Delivered {
+            // The user took it back since it was asked for: only what lets go of it says where it is.
+            return;
         }
         match outcome {
             // It took no id along, so nobody may ever know. The user says what becomes of it then.
@@ -1515,10 +1562,8 @@ impl SessionService {
             }
             QueuedProbe::Delivered => {
                 rec.clear_backoff();
-                let ran = self.snapshot.commands.get_mut(id).map(|command| {
-                    command.said = Some(Box::new(PersistedOutgoing::from_record(rec)));
-                    command.chat.clone()
-                });
+                let rec = rec.clone();
+                let ran = self.snapshot.has_run(id, &rec);
                 self.settle_outgoing_delivered(id);
                 if let Some(chat) = ran {
                     self.snapshot.finds_what_was_called(&chat);
@@ -1554,8 +1599,7 @@ impl SessionService {
             QueuedProbe::Absent => {
                 rec.clear_backoff();
                 if let Some(command) = self.snapshot.commands.get_mut(id) {
-                    // One that left nothing by now never will.
-                    command.may_run = false;
+                    command.is_not_found = true;
                 }
                 let was_there_on_gone =
                     !rec.from_restart && matches!(rec.place, OutgoingPlace::There { engine: old } if old != engine);
@@ -1571,7 +1615,7 @@ impl SessionService {
                 let is_removed = wish == OutgoingWish::Drop;
                 match wish {
                     OutgoingWish::Drop | OutgoingWish::BackToDraft => {
-                        let rec = self.snapshot.outgoing.get_mut(id);
+                        let rec = self.snapshot.outgoing.get_mut(id).filter(|rec| rec.was_let_go());
                         if let Some(rec) = rec.filter(|_| is_removed || !already_in_draft) {
                             // Nobody has it: sent once more it is another message.
                             rec.place = OutgoingPlace::Here { prior_engine: None };
@@ -1638,10 +1682,10 @@ impl SessionService {
     /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and its draft. Where a
     /// later message or draft says it and an engine may have it after all, it is asked for before that one goes out.
     pub(crate) fn finish_outgoing_drop(&mut self, id: &MessageId) {
+        self.stops_before_it_goes(id);
         if let Some(rec) = self.snapshot.outgoing.get(id).cloned() {
             self.snapshot.is_left_in_the_queue(&rec);
         }
-        self.stops_before_it_goes(id);
         let mut unknown = None;
         if let Some(rec) = self.snapshot.outgoing.remove(id) {
             self.removes_draft_of(id, &rec);
@@ -1695,8 +1739,8 @@ impl SessionService {
             let cause = codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed;
             (sent.state, sent.unconfirmed) = (SubmissionState::Unconfirmed { cause }, Some(cause));
             self.snapshot.submissions.insert(id.clone(), sent);
-            if goes_on_in.is_some() {
-                // The user goes on writing it: the next engine that has it does not carry it out.
+            if goes_on_in.is_some() || rec.wish == OutgoingWish::BackToDraft {
+                // The user took it back: the next engine that has it does not carry it out.
                 self.snapshot.is_left_in_the_queue(&rec);
             }
             if !rec.is_in_draft() && !is_said_again {
@@ -1755,6 +1799,7 @@ impl SessionService {
         SubmissionRecord {
             key: rec.key.clone(),
             pressed: rec.pressed,
+            whose: rec.whose.clone(),
             submission: rec.submission.clone(),
             confirmed: rec.confirmed.clone(),
             state: SubmissionState::Sending,
@@ -1807,7 +1852,12 @@ impl SessionService {
         self.purge_draft_copies_by_id(message, Some(rec), true);
     }
 
-    fn purge_draft_copies_by_id(&mut self, message: &MessageId, rec: Option<&OutgoingRecord>, is_removed: bool) {
+    pub(crate) fn purge_draft_copies_by_id(
+        &mut self,
+        message: &MessageId,
+        rec: Option<&OutgoingRecord>,
+        is_removed: bool,
+    ) {
         let is_gone =
             |id: &MessageId| id == message || rec.is_some_and(|r| r.repeats.iter().any(|rep| &rep.message == id));
 
@@ -1823,7 +1873,7 @@ impl SessionService {
 
         for key in keys_to_clean {
             let back = self.back_in(&key);
-            if is_removed && back.last().is_some_and(|own| own.message != *message) {
+            if is_removed && back.last().is_none_or(|own| own.message != *message) {
                 self.snapshot.drafts.entry(key).and_modify(|draft| draft.loses_agent_of(is_gone));
                 continue;
             }
@@ -1930,9 +1980,7 @@ impl SessionService {
                 let mut release_key = None;
                 if already_delivered {
                     let rec = self.snapshot.outgoing.remove(id);
-                    if let Some((command, rec)) = self.snapshot.commands.get_mut(id).zip(rec.as_ref()) {
-                        command.said = Some(Box::new(PersistedOutgoing::from_record(rec)));
-                    }
+                    rec.iter().for_each(|rec| _ = self.snapshot.has_run(id, rec));
                     release_key = rec.map(|rec| rec.key);
                 } else if let Some(rec) = self.snapshot.outgoing.get_mut(id) {
                     if matches!(rec.active_step, Some(ActiveStep::Send { .. })) {
@@ -2046,7 +2094,7 @@ impl SessionService {
     pub fn settle_step_outcome(&mut self, outcome: StepOutcome, now_ms: u64) {
         match outcome {
             StepOutcome::Withdrawn { id, engine, result } => {
-                self.settle_outgoing_withdraw(&id, engine, result);
+                self.settle_outgoing_withdraw(&id, engine, result, now_ms);
             }
             StepOutcome::Asked { id, engine, probe, fence_revoked } => {
                 let revoked = fence_revoked || self.snapshot.engines.is_revoked(engine);
@@ -2096,7 +2144,8 @@ impl SessionService {
                 let others = others.map(|(id, other)| (id, other.as_named())).collect();
                 if let (Some(chat), pressed) = of {
                     let sent = SentCommand { others, ..command };
-                    let of = CommandSent { chat, pressed, sent, may_run: false, said: None };
+                    let made = BTreeSet::new();
+                    let of = CommandSent { chat, pressed, sent, may_run: false, is_not_found: false, said: None, made };
                     self.snapshot.commands.insert(id.clone(), of);
                 }
             }

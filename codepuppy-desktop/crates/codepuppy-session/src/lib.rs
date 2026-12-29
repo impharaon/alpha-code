@@ -56,7 +56,8 @@ pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedP
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
-pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, take_out};
+use left_by_another::Whose;
+pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, WaitsThere, take_out};
 pub use made_picture::{MadePicture, NotSaved, PictureOutcome, PictureRefusal};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
@@ -266,6 +267,7 @@ pub struct SubmissionRecord {
     pub unconfirmed: Option<AmbiguousSendCause>,
     /// The press this attempt is of.
     pub(crate) pressed: Press,
+    pub(crate) whose: Whose,
     /// When this submission attempt was sent.
     pub(crate) seq: HandOver,
     /// What an earlier attempt of this same id was sent as that nobody heard of, the one in the widest tier: what the
@@ -397,9 +399,28 @@ pub(crate) struct CommandSent {
     pub(crate) sent: SentCommand,
     /// It was written down to go out, so an engine may be at it. Before that its chat was only looked at.
     pub(crate) may_run: bool,
+    /// An engine was asked for it since and had nothing it left. What is found there later can be of it still.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) is_not_found: bool,
     /// What the user sent, from when an engine has it until nothing waits in its chat: what waits there does not say it.
+    /// It is nowhere else, so it stays until that is known, whoever is signed in by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) said: Option<Box<unsent::PersistedOutgoing>>,
+    /// The names an engine gave to what it left in the queue, as far as they were asked for.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) made: BTreeSet<MessageId>,
+}
+
+impl CommandSent {
+    /// Nothing of it waits anywhere any more.
+    pub(crate) fn is_over(&mut self) {
+        self.said = None;
+    }
+
+    /// Whether an engine may be at it, as far as one could say.
+    pub(crate) const fn may_be_at_work(&self) -> bool {
+        self.may_run && !self.is_not_found
+    }
 }
 
 /// The last message of a chat the engine got, or that is no message any more, and the tier the user sent it in, or one
@@ -680,7 +701,7 @@ impl Snapshot {
     /// Whether an engine may have the message `id`, as far as what it is says that: a command that was only looked at
     /// did not go out.
     pub(crate) fn may_have_gone(&self, id: &MessageId) -> bool {
-        self.commands.get(id).is_none_or(|of| of.may_run)
+        self.commands.get(id).is_none_or(CommandSent::may_be_at_work)
     }
 
     /// Those of the messages `ids` that are commands.
@@ -1100,6 +1121,11 @@ pub enum Command {
     AccountIs(Option<AccountId>),
     /// The sign-in is there and could not be read, so it is not known who that is.
     AccountUnread,
+    /// The files of earlier runs were looked at, and [each that could be read](Self::UnsentRead) was: `is_all` when that
+    /// is every one of them.
+    UnsentLooked {
+        is_all: bool,
+    },
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,
@@ -1223,10 +1249,9 @@ pub trait PromptReconcilePort: Send + Sync {
             ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
         }
     }
-    /// What waits in the queue of `session` by a name the engine gave it, and whether a command made it: else it is a
-    /// request to sum the chat up. `None` when the engine does not say.
-    fn made_in_queue(&self, _session: &SessionId) -> Option<Vec<(MessageId, bool)>> {
-        Some(Vec::new())
+    /// What waits in the queue of `session`. `None` when the engine does not say.
+    fn in_queue(&self, _session: &SessionId) -> Option<Vec<WaitsThere>> {
+        None
     }
     /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
     fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

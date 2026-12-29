@@ -1449,7 +1449,7 @@ fn what_waited_as_the_application_ended_waits_on_while_nobody_can_read_who_is_si
         goes_on_for(&world, &mut rt, 60);
         // In the chat until an engine says that it has it, and then above the input.
         let page = |rt: &Runtime<WindowShell>| (shows(rt, LEFT) || waiting(rt) == [LEFT], value(rt, COMPOSER));
-        let is_told = |rt: &Runtime<WindowShell>| says(rt, HELD) == Some(said(rt, Message::ModelsPurseUnread).as_str());
+        let is_told = |rt: &Runtime<WindowShell>| says(rt, HELD) == Some(Message::ModelsPurseUnread.key());
         assert_eq!(page(&rt), (true, String::new()), "{name}: {:?}", drawn(&rt));
         assert!(is_told(&rt) && element(&rt, HELD_SIGN_IN).is_some(), "{name}: {:?}", drawn(&rt));
         let is_there = |world: &World| world.engine.state().chats[&session].inbox.len();

@@ -1926,6 +1926,10 @@ messages! {
     CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
     CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
     CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationUpdateRuns = "customization.update-runs" {
+        zh: "允许后，会在你的电脑上运行这条命令来找到新版本：{}",
+        en: "Once you allow it, this command runs on your computer to find the new version: {}"
+    }
     CustomizationOwnUnread = "customization.own-unread" {
         zh: "读不到你自己添加的连接器和助手",
         en: "The connectors and agents you added yourself could not be read"

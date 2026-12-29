@@ -7,6 +7,7 @@ use codepuppy_contracts::entities::PackageId;
 
 use crate::key::PackageKey;
 use crate::sources::desk::{Asked, SourceDesk};
+use crate::sources::newer::Here;
 
 /// What a press waits for, as far as the page shows it at its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,11 +91,12 @@ impl Presses {
         self.installs(key.id.as_str()) || self.sources.updates(key)
     }
 
-    /// The next package to bring up to date of all the user wants to be. It has its turn once nothing else of the window is
-    /// on its way and the user `is_asked` nothing: each may ask them something, and shows it at the same place.
-    pub fn next_update(&mut self, is_asked: bool) -> Option<PackageKey> {
+    /// The next package to bring up to date of all the user wants to be, beside what is `here`. It has its turn once nothing
+    /// else of the window is on its way and the user `is_asked` nothing: each may ask them something, and shows it at the
+    /// same place.
+    pub fn next_update<'a>(&mut self, is_asked: bool, here: impl Iterator<Item = Here<'a>>) -> Option<PackageKey> {
         let is_busy = is_asked || !self.waits.is_empty();
-        self.sources.next_update(is_busy)
+        self.sources.next_update(is_busy, here)
     }
 
     /// The window waits for what it was asked before as well. What it was looking for and adding is there again where the
@@ -116,7 +118,6 @@ mod tests {
 
     use super::*;
     use crate::facts::PackageFacts;
-    use crate::sources::newer::Here;
 
     fn package(id: &str) -> Awaited {
         Awaited::Package(PackageId::new(id).unwrap())
@@ -185,7 +186,7 @@ mod tests {
         for (definition, is_from_catalog) in [(json!({}), true), (folder, false)] {
             let facts = PackageFacts::of(&definition);
             let (key, manifest, facts) = (&key, &manifest, &facts);
-            let one = Here { key, manifest, facts, is_from_catalog, is_outdated: false, is_withdrawn: false };
+            let one = Here { key, manifest, facts, is_from_catalog, offered: None, is_withdrawn: false };
             let mut presses = Presses::default();
             presses.begin(1, Awaited::Other);
             let (asks_catalog, others) = presses.sources.check([one].into_iter(), None, None).unwrap();
@@ -202,15 +203,29 @@ mod tests {
     fn what_is_to_be_brought_up_to_date_has_its_turn_once_nothing_else_is_on_its_way() {
         let [one, two] = ["package:one", "package:two"].map(key);
         let busy = |presses: &Presses| [&one, &two].map(|key| presses.is_busy_with(key));
+        let (manifest, facts) = (Sha256Digest::hash_bytes(b""), PackageFacts::of(&json!({})));
+        let is = |key| Here {
+            key,
+            manifest: &manifest,
+            facts: &facts,
+            is_from_catalog: true,
+            offered: Some("2.0.0"),
+            is_withdrawn: false,
+        };
+        let here = || [&one, &two].map(is).into_iter();
         let mut presses = Presses::default();
-        presses.sources.update_all([one.clone(), two.clone()]);
-        assert_eq!((busy(&presses), presses.next_update(true)), ([true; 2], None), "the user is asked something");
-        assert_eq!(presses.next_update(false).as_ref(), Some(&one));
+        presses.sources.update_all([one.clone(), two.clone()], here());
+        assert_eq!(
+            (busy(&presses), presses.next_update(true, here())),
+            ([true; 2], None),
+            "the user is asked something"
+        );
+        assert_eq!(presses.next_update(false, here()).as_ref(), Some(&one));
         presses.begin(1, package("package:one"));
-        assert_eq!((busy(&presses), presses.next_update(false)), ([true; 2], None), "the first is on its way");
+        assert_eq!((busy(&presses), presses.next_update(false, here())), ([true; 2], None), "the first is on its way");
         presses.answer(1);
-        assert_eq!((busy(&presses), presses.next_update(false).as_ref()), ([false, true], Some(&two)));
-        assert_eq!((busy(&presses), presses.next_update(false)), ([false; 2], None));
+        assert_eq!((busy(&presses), presses.next_update(false, here()).as_ref()), ([false, true], Some(&two)));
+        assert_eq!((busy(&presses), presses.next_update(false, here())), ([false; 2], None));
     }
 
     #[test]

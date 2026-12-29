@@ -16,6 +16,7 @@ use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::host_code::HostCodeRuntime;
 pub use codepuppy_extensions::key::PackageKey;
 use codepuppy_extensions::key::counts_in;
+use codepuppy_extensions::sources::newer::Here;
 use codepuppy_extensions::supervisor::{AttemptPhase, BeginAttempt, TripReason};
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
@@ -230,6 +231,12 @@ pub struct LedgerPackage {
 }
 
 impl LedgerPackage {
+    /// How it stands for whoever looks for something newer: the catalogue has the version `offered`, or has it no more.
+    pub fn beside<'a>(&'a self, offered: Option<&'a str>, is_withdrawn: bool) -> Here<'a> {
+        let Self { key, manifest_digest: manifest, facts, is_from_catalog, .. } = self;
+        Here { key, manifest, facts, is_from_catalog: *is_from_catalog, offered, is_withdrawn }
+    }
+
     /// The extensions domain's view of this committed row. A linked package has no content copy and
     /// is identified by its manifest digest.
     pub fn installed_package(&self) -> codepuppy_extensions::InstalledPackage {

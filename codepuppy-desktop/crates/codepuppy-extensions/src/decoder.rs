@@ -281,6 +281,7 @@ fn check_origin(package: &Object, errors: &mut Errors) {
                 "pluginPath",
                 "ecosystem",
                 "entryName",
+                "command",
                 "serverName",
                 "version",
                 "integrity",

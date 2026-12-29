@@ -41,7 +41,7 @@ impl Installed {
 
     const fn here(&self) -> Here<'_> {
         let Self { key, manifest, facts } = self;
-        Here { key, manifest, facts, is_from_catalog: false, is_outdated: false, is_withdrawn: false }
+        Here { key, manifest, facts, is_from_catalog: false, offered: None, is_withdrawn: false }
     }
 }
 
@@ -373,7 +373,7 @@ fn a_check_says_the_first_thing_there_is_to_say_once_everybody_answered() {
     });
     let listed = Here { is_from_catalog: true, ..away.here() };
     web.folder("/here", &[("SKILL.md", &other)]);
-    let is = |is_outdated: bool, is_withdrawn: bool| Here { is_outdated, is_withdrawn, ..listed };
+    let is = |is_newer: bool, is_withdrawn: bool| Here { offered: is_newer.then_some("2.0.0"), is_withdrawn, ..listed };
     for (catalog, says) in [
         (is(false, false), Checked::Current),
         (is(false, true), Checked::Gone(1)),
@@ -461,25 +461,121 @@ fn all_of_them_are_brought_up_to_date_one_after_the_other() {
         found
     });
     let [one, two, three] = &all;
+    let here = || all.iter().map(Installed::here);
     assert_eq!(check(&mut desk, &web, &[one, two, three]), Checked::Newer(3));
-    assert_eq!(desk.next_update(false), None);
-    desk.update_all([one, two].map(|it| it.key.clone()));
+    assert_eq!(desk.next_update(false, here()), None);
+    desk.update_all([one, two].map(|it| it.key.clone()), here());
     assert_eq!(all.each_ref().map(|it| desk.updates(&it.key)), [true, true, false]);
-    assert_eq!(desk.next_update(true), None, "the user is asked something");
-    assert_eq!(desk.next_update(false), Some(one.key.clone()));
+    assert_eq!(desk.next_update(true, here()), None, "the user is asked something");
+    assert_eq!(desk.next_update(false, here()), Some(one.key.clone()));
     let (asked, wanted) = desk.update(&one.key).unwrap();
     assert_eq!([one, two].map(|it| desk.updates(&it.key)), [true, true]);
     // One that does not come holds up no other.
     assert!(matches!(desk.found(asked, Err(SourceRefusal::Changed)), Came::Refused(SourceRefusal::Changed)));
     assert!(newer(&desk, one).is_some(), "it can be asked for again");
-    assert_eq!(desk.next_update(false), Some(two.key.clone()));
-    assert_eq!((desk.next_update(false), desk.updates(&two.key)), (None, false));
+    assert_eq!(desk.next_update(false, here()), Some(two.key.clone()));
+    assert_eq!((desk.next_update(false, here()), desk.updates(&two.key)), (None, false));
     // What was on its way as the page went is not begun when it comes back, and what was found is still known.
-    desk.update_all([two, three].map(|it| it.key.clone()));
+    desk.update_all([two, three].map(|it| it.key.clone()), here());
     let (late, _) = desk.update(&three.key).unwrap();
     desk.check([one.here()].into_iter(), None, None).unwrap();
     let mut desk = desk.come_back();
     assert!(!desk.is_checking() && !desk.updates(&two.key) && !desk.updates(&three.key));
     assert!(newer(&desk, three).is_some());
     assert!(matches!(desk.found(late, wanted.fetch(&web)), Came::Late));
+}
+
+/// Whoever has the marketplace now may be somebody else than who had it when the user chose from it.
+#[test]
+fn an_update_that_a_command_finds_waits_until_the_user_was_shown_it() {
+    let (web, mut desk) = (Web::default(), SourceDesk::default());
+    let place = archive("me/list#HEAD");
+    let says = |digits: &str, source: Value| {
+        let list = listing(json!([{ "name": "kit", "source": source }]));
+        let files = [(LIST, list.as_str()), ("kit/SKILL.md", &skill("Do it."))];
+        web.put(&place, &packed(&digits.repeat(20), &files));
+    };
+    let by = |command: &str| json!({ "source": "command", "command": command });
+    let ran = || web.urls().into_iter().filter(|url| url.starts_with("run ")).collect::<Vec<_>>();
+    let unseen = |command: &str| Unseen { command: command.into(), place: "https://github.com/me/list".into() };
+    says("0a", json!("./kit"));
+    let Ok(Found::Market(market)) = Found::at_address("me/list", &web) else { panic!("a list") };
+    let kit = Installed::before(market.take(0, &web), &[("/ownership/authored", "somebody else")]);
+
+    // It was a folder of the marketplace, and is what a command finds by now.
+    says("0b", by("xcrun where"));
+    assert_eq!((check(&mut desk, &web, &[&kit]), newer(&desk, &kit)), (Checked::Newer(1), Some(&*short("0b"))));
+    desk.update_all([kit.key.clone()], [kit.here()].into_iter());
+    assert_eq!(desk.next_update(false, [kit.here()].into_iter()), Some(kit.key.clone()));
+    assert_eq!(desk.update(&kit.key), None, "the press alone runs nothing");
+    assert_eq!((desk.asks(), ran()), (Some((&kit.key, &unseen("xcrun where"))), vec![]));
+    desk.update_all([kit.key.clone()], [kit.here()].into_iter());
+    assert_eq!(desk.next_update(false, [kit.here()].into_iter()), None, "nothing else is asked beside it");
+    // They do not want that, and the next press asks again.
+    assert!(desk.decline() && desk.asks().is_none() && !desk.decline());
+    assert_eq!((desk.update(&kit.key), newer(&desk, &kit)), (None, Some(&*short("0b"))));
+    // What they agree to is what they were shown, whatever a check finds meanwhile.
+    says("0c", by("xcrun elsewhere"));
+    assert_eq!(check(&mut desk, &web, &[&kit]), Checked::Newer(1));
+    let other =
+        PackageKey { scope: InstallScope::Project { project_id: ProjectId::new("this").unwrap() }, ..kit.key.clone() };
+    assert!(!desk.agree(&other) && desk.agree(&kit.key) && desk.asks().is_none());
+    let kit = updated(&mut desk, &web, &kit);
+    assert_eq!(ran(), ["run xcrun where"]);
+
+    // The same command goes on with one press, and another one is shown before it runs.
+    says("0d", by("xcrun where"));
+    assert_eq!(check(&mut desk, &web, &[&kit]), Checked::Newer(1));
+    let kit = updated(&mut desk, &web, &kit);
+    assert_eq!(ran(), ["run xcrun where"]);
+    says("0e", by("xcrun elsewhere"));
+    assert_eq!(check(&mut desk, &web, &[&kit]), Checked::Newer(1));
+    assert_eq!((desk.update(&kit.key), ran()), (None, vec![]));
+    assert_eq!(desk.asks(), Some((&kit.key, &unseen("xcrun elsewhere"))));
+    // Whoever comes after them is not asked, and has nothing brought up to date.
+    desk.update_all([kit.key.clone()], [kit.here()].into_iter());
+    desk.call_off_updates();
+    assert!(desk.asks().is_none() && desk.next_update(false, [kit.here()].into_iter()).is_none());
+    assert_eq!(newer(&desk, &kit), Some(&*short("0e")));
+}
+
+#[test]
+fn what_waits_for_its_turn_is_left_to_the_user_once_it_is_not_what_they_pressed_for() {
+    let (web, mut desk) = (Web::default(), SourceDesk::default());
+    let paths = ["/one", "/two", "/three", "/four"];
+    let holds = |path: &str, does: &str| web.folder(path, &[("SKILL.md", &skill(does))]);
+    let all = paths.map(|path| {
+        holds(path, "Do it.");
+        let found = Installed::before(Found::in_folder(path, &web), &[]);
+        holds(path, "Do it well.");
+        found
+    });
+    let [one, two, three, four] = &all;
+    // The catalogue has the last one.
+    let of_catalog = |version| Here { is_from_catalog: true, offered: Some(version), ..four.here() };
+    let here = |last| [one.here(), two.here(), three.here(), of_catalog(last)].into_iter();
+    assert_eq!(check(&mut desk, &web, &[one, two, three]), Checked::Newer(3));
+    let shown = newer(&desk, two).unwrap().to_owned();
+    let wants_all = |desk: &mut SourceDesk| desk.update_all(all.each_ref().map(|it| it.key.clone()), here("2.0.0"));
+    wants_all(&mut desk);
+    assert_eq!(desk.next_update(false, here("2.0.0")), Some(one.key.clone()));
+
+    // While the first is on its way there is something newer still of the second, and the third is another one by now.
+    holds("/two", "Do it better.");
+    assert_eq!(check(&mut desk, &web, &[one, two, three]), Checked::Newer(3));
+    let third = Installed {
+        manifest: Sha256Digest::hash_bytes(b"another"),
+        key: three.key.clone(),
+        facts: three.facts.clone(),
+    };
+    let now = |last| [one.here(), two.here(), third.here(), of_catalog(last)].into_iter();
+    assert_eq!(desk.next_update(false, now("3.0.0")), None, "nobody wanted these");
+    assert!(all.iter().all(|it| !desk.updates(&it.key)), "nothing waits any more");
+    assert!(newer(&desk, two).is_some_and(|version| version != shown), "the user can want it now");
+    // What was looked for again and is the same goes on.
+    wants_all(&mut desk);
+    assert_eq!(check(&mut desk, &web, &[one, two, three]), Checked::Newer(3));
+    let mut order = Vec::new();
+    order.extend(std::iter::from_fn(|| desk.next_update(false, here("2.0.0"))));
+    assert_eq!(order, all.each_ref().map(|it| it.key.clone()));
 }

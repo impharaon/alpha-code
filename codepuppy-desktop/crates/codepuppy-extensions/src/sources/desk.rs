@@ -7,7 +7,7 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::{PackageId, ProjectId};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
-use super::newer::{self, Checked, Here, Updates};
+use super::newer::{self, Checked, Here, Unseen, Updates};
 use super::search::{self, Hit, Outside, Query, Refer, Search};
 use super::{Found, Market, Offer, Plugin, SourcePorts, SourceRefusal};
 use crate::conversion::local::ConvertedLocal;
@@ -323,21 +323,43 @@ impl SourceDesk {
         self.updates.is_due(key) || self.waits.values().any(|place| matches!(place, Place::Update(own) if own == key))
     }
 
-    /// Asks for what is newer than the package `key`, once.
+    /// Asks for what is newer than the package `key`, once; or [`Self::asks`] the user first.
     pub fn update(&mut self, key: &PackageKey) -> Option<(Asked, Wanted)> {
-        let (wanted, place) = (self.updates.wanted(key)?, Place::Update(key.clone()));
-        if self.waits_at(&place) { None } else { Some((self.ask(place), wanted)) }
+        let place = Place::Update(key.clone());
+        let wanted = if self.waits_at(&place) { None } else { self.updates.wanted(key) }?;
+        Some((self.ask(place), wanted))
     }
 
-    /// The user wants all of `keys` up to date.
-    pub fn update_all(&mut self, keys: impl IntoIterator<Item = PackageKey>) {
-        self.updates.want(keys);
+    /// What has to run to bring a package up to date and did not find the one that is installed. The user is asked about
+    /// it before anything else.
+    pub fn asks(&self) -> Option<(&PackageKey, &Unseen)> {
+        self.updates.asks()
     }
 
-    /// The next of them. One comes after the other, for each may have something to ask of the user: none while the window
-    /// `is_busy` with anything.
-    pub fn next_update(&mut self, is_busy: bool) -> Option<PackageKey> {
-        if is_busy { None } else { self.updates.next() }
+    /// Whether they were asked about the package `key`, and agreed: [`Self::update`] goes on with what they were shown.
+    pub fn agree(&mut self, key: &PackageKey) -> bool {
+        self.updates.agree(key)
+    }
+
+    /// Whether they were asked anything, and did not agree. It is as it was before.
+    pub fn decline(&mut self) -> bool {
+        self.updates.decline()
+    }
+
+    /// The user wants all of `keys` up to date, as they stand `here`.
+    pub fn update_all<'a>(&mut self, keys: impl IntoIterator<Item = PackageKey>, here: impl Iterator<Item = Here<'a>>) {
+        self.updates.want(keys, here);
+    }
+
+    /// The next of them that stands `here` as it did then. One comes after the other, for each may have something to ask of
+    /// the user: none while the window `is_busy` with anything.
+    pub fn next_update<'a>(&mut self, is_busy: bool, here: impl Iterator<Item = Here<'a>>) -> Option<PackageKey> {
+        if is_busy || self.asks().is_some() { None } else { self.updates.next(here) }
+    }
+
+    /// Somebody else is signed in: what the one before wanted up to date and has not begun does not begin any more.
+    pub fn call_off_updates(&mut self) {
+        self.updates.call_off();
     }
 
     /// The user wants to know why the source at `place` of [`Outside::ALL`] did not answer, or no longer.

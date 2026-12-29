@@ -5,6 +5,16 @@ use codepuppy_ui::{IconName, Tone};
 
 use super::*;
 
+impl ConsentPrompt {
+    /// About the newer version of `item`, called `name`, that a command of a marketplace finds: whose command, and which.
+    /// Before it runs, nobody knows more of what it finds.
+    pub fn of_command(say: &I18nCatalog, item: ItemRef, name: String, [place, command]: [&str; 2]) -> Self {
+        let notes = [(Message::InstallSource, place), (Message::CustomizationUpdateRuns, command)];
+        let notes = notes.map(|(says, of)| say.filled(says, of)).into();
+        Self { item, name, description: String::new(), runs_code: false, fields: Vec::new(), notes }
+    }
+}
+
 /// One line that names a package and says what it does.
 fn named(name: &str, description: &str) -> String {
     let words = [name, description].map(str::trim).into_iter().filter(|words| !words.is_empty());

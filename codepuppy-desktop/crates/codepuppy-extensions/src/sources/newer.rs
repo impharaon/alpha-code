@@ -32,8 +32,8 @@ pub struct Here<'a> {
     pub manifest: &'a Sha256Digest,
     pub facts: &'a PackageFacts,
     pub is_from_catalog: bool,
-    /// The catalogue has a newer version of it.
-    pub is_outdated: bool,
+    /// The newer version of it that the catalogue has.
+    pub offered: Option<&'a str>,
     /// The catalogue has it no more.
     pub is_withdrawn: bool,
 }
@@ -107,6 +107,32 @@ struct Newer {
     /// The definition it is newer than.
     than: Sha256Digest,
     wanted: Wanted,
+    /// What has to run to find it, where that did not find the one that is installed.
+    unseen: Option<Unseen>,
+}
+
+/// A command nobody was shown so far. The user agrees to it before it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unseen {
+    pub command: String,
+    /// The marketplace that has it.
+    pub place: String,
+}
+
+/// What a package is to be brought up to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum To {
+    /// This version of the catalogue.
+    Listed(String),
+    Found(Newer),
+}
+
+/// One that waits for its turn, as it stood when the user wanted it up to date.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Due {
+    key: PackageKey,
+    than: Sha256Digest,
+    to: To,
 }
 
 /// What a place has now.
@@ -170,8 +196,8 @@ impl Own {
         PackageDefinition::read(&made).is_ok_and(|made| made.digest == self.manifest)
     }
 
-    fn newer(&self, version: String, wanted: Wanted) -> Stand {
-        Stand::Newer(Newer { version, than: self.manifest, wanted })
+    const fn newer(&self, version: String, wanted: Wanted) -> Newer {
+        Newer { version, than: self.manifest, wanted, unseen: None }
     }
 
     /// How it stands beside what is `made` of its place now.
@@ -183,7 +209,7 @@ impl Own {
         let source = &definition["source"];
         let state = text(source, "commit").or_else(|| text(definition, "treeDigest")?.strip_prefix("sha256:"));
         let version = text(source, "version").map(str::to_owned).or(state.map(beginning));
-        self.newer(version.unwrap_or_default(), Wanted::Made(Arc::clone(made)))
+        Stand::Newer(self.newer(version.unwrap_or_default(), Wanted::Made(Arc::clone(made))))
     }
 
     /// The same beside what `market` has, or which one of that is still to be read.
@@ -205,9 +231,13 @@ impl Own {
             }
             // Only its command knows what it has, and that runs once the user wants it. That a folder of this computer has
             // the list says nothing of what the command finds.
-            market::Place::Command { .. } => Ok(match text(&market.captured.source, "commit") {
+            market::Place::Command { command, .. } => Ok(match text(&market.captured.source, "commit") {
                 Some(commit) if !self.is_of(commit) => {
-                    self.newer(beginning(commit), Wanted::Listed(Arc::clone(market), at))
+                    let is_known = text(&self.source, "command") == Some(command);
+                    let place = text(&market.captured.source, "locator").unwrap_or_default().to_owned();
+                    let unseen = (!is_known).then(|| Unseen { command: command.clone(), place });
+                    let wanted = Wanted::Listed(Arc::clone(market), at);
+                    Stand::Newer(Newer { unseen, ..self.newer(beginning(commit), wanted) })
                 }
                 _ => Stand::Current,
             }),
@@ -227,7 +257,9 @@ impl Ask {
                 Err(why) => why.clone().into(),
                 Ok(Now::Release(hit)) => match hit.found.version.as_deref() {
                     Some(version) if text(&own.source, "version") == Some(version) => Stand::Current,
-                    version => own.newer(version.unwrap_or_default().to_owned(), Wanted::Hit(Arc::clone(hit))),
+                    version => {
+                        Stand::Newer(own.newer(version.unwrap_or_default().to_owned(), Wanted::Hit(Arc::clone(hit))))
+                    }
                 },
                 // There is no list any more.
                 Ok(Now::Plugin(_)) if !is_listed && own.entry().is_some() => Stand::Gone,
@@ -322,7 +354,9 @@ pub(super) struct Updates {
     found: HashMap<PackageKey, Newer>,
     check: Option<Check>,
     /// What is to be brought up to date, one after the other.
-    due: VecDeque<PackageKey>,
+    due: VecDeque<Due>,
+    /// What the user is asked about before its command runs.
+    asks: Option<(PackageKey, Newer)>,
 }
 
 impl Updates {
@@ -400,8 +434,8 @@ impl Updates {
         let Some(check) = self.check.as_mut().filter(|check| check.awaits_catalog) else { return };
         check.awaits_catalog = false;
         for one in here.filter(|one| check.about.contains(one.key)) {
-            check.newer += usize::from(one.is_outdated);
-            check.gone += usize::from(one.is_withdrawn && !one.is_outdated);
+            check.newer += usize::from(one.offered.is_some());
+            check.gone += usize::from(one.is_withdrawn && one.offered.is_none());
         }
     }
 
@@ -435,23 +469,68 @@ impl Updates {
         self.found.get(key).filter(|newer| newer.than == *manifest).map(|newer| newer.version.as_str())
     }
 
-    pub fn wanted(&self, key: &PackageKey) -> Option<Wanted> {
-        self.found.get(key).map(|newer| newer.wanted.clone())
+    /// What is newer than the package `key`, to be fetched right away. Where a command finds it that nobody was shown, the
+    /// user is asked about that first.
+    pub fn wanted(&mut self, key: &PackageKey) -> Option<Wanted> {
+        let newer = self.found.get(key)?;
+        if newer.unseen.is_some() {
+            self.asks = Some((key.clone(), newer.clone()));
+            return None;
+        }
+        Some(newer.wanted.clone())
     }
 
-    /// The user wants all of `keys` up to date.
-    pub fn want(&mut self, keys: impl IntoIterator<Item = PackageKey>) {
-        self.due = keys.into_iter().collect();
+    /// The command the user is asked about, and the package it is for.
+    pub fn asks(&self) -> Option<(&PackageKey, &Unseen)> {
+        let (key, newer) = self.asks.as_ref()?;
+        Some((key, newer.unseen.as_ref()?))
+    }
+
+    /// They agreed to that of the package `key`, if it is what they were asked about. What they were shown is what there
+    /// is of it from then on, whatever was found meanwhile.
+    pub fn agree(&mut self, key: &PackageKey) -> bool {
+        let agreed = self.asks.take_if(|(own, _)| own == key);
+        let is_agreed = agreed.is_some();
+        self.found.extend(agreed.map(|(key, newer)| (key, Newer { unseen: None, ..newer })));
+        is_agreed
+    }
+
+    /// They did not, if they were asked at all.
+    pub fn decline(&mut self) -> bool {
+        self.asks.take().is_some()
+    }
+
+    /// What `one` is to be brought up to as things stand.
+    fn due(&self, one: &Here<'_>) -> Option<Due> {
+        let found = || self.found.get(one.key).filter(|newer| newer.than == *one.manifest).cloned().map(To::Found);
+        let to = one.offered.map(|version| To::Listed(version.to_owned())).or_else(found)?;
+        Some(Due { key: one.key.clone(), than: *one.manifest, to })
+    }
+
+    /// The user wants all of `keys` up to date, as they stand `here`.
+    pub fn want<'a>(&mut self, keys: impl IntoIterator<Item = PackageKey>, here: impl Iterator<Item = Here<'a>>) {
+        let now: Vec<_> = here.filter_map(|one| self.due(&one)).collect();
+        self.due = keys.into_iter().filter_map(|key| now.iter().find(|due| due.key == key).cloned()).collect();
     }
 
     /// Whether the package `key` waits for its turn.
     pub fn is_due(&self, key: &PackageKey) -> bool {
-        self.due.contains(key)
+        self.due.iter().any(|due| due.key == *key)
     }
 
-    /// The next of them, for once the one before is done with.
-    pub fn next(&mut self) -> Option<PackageKey> {
-        self.due.pop_front()
+    /// The next of them, for once the one before is done with. One that stands otherwise `here` by now is left to the user,
+    /// who wanted something else.
+    pub fn next<'a>(&mut self, here: impl Iterator<Item = Here<'a>>) -> Option<PackageKey> {
+        if self.due.is_empty() {
+            return None;
+        }
+        let now: Vec<_> = here.filter_map(|one| self.due(&one)).collect();
+        std::iter::from_fn(|| self.due.pop_front()).find(|due| now.contains(due)).map(|due| due.key)
+    }
+
+    /// Whoever wanted something is gone: nothing begins any more for them.
+    pub fn call_off(&mut self) {
+        (self.due, self.asks) = (VecDeque::new(), None);
     }
 
     /// The same once what was on its way came to nothing.

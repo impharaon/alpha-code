@@ -163,6 +163,11 @@ impl Provenance {
         }
     }
 
+    /// The same of a plugin the assistant makes for the user. It may turn out to be one that somebody else has.
+    pub(crate) fn of_made(value: &Value) -> Self {
+        Self { runs: runs(value), ..Self::of(value) }
+    }
+
     /// Whether what is from here and what is from there is one extension: it is called the same and runs the same.
     pub fn is_same(&self, other: &Self) -> bool {
         self.runs.is_some() && self.runs == other.runs

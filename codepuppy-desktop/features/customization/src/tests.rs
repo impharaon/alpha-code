@@ -1366,6 +1366,39 @@ fn the_page_of_a_package_of_the_catalog_tells_what_it_is_before_it_is_installed(
     assert!(list.items.values.contains(&Some("约 10 分钟".to_owned().into())), "{:?}", list.items.values);
 }
 
+/// Installed or not, a package that needs the document runtime of the app says whether that is there, and what helps
+/// where it is not. No other package speaks of it.
+#[test]
+fn a_package_that_needs_the_document_runtime_says_whether_it_is_there() {
+    let there = "Code Puppy 自带的文档运行环境 ✓";
+    let missing = "Code Puppy 自带的文档运行环境 ✗ 缺失";
+    for (has_documents, words) in [(None, None), (Some(true), Some(there)), (Some(false), Some(missing))] {
+        let mut installed = showing(Shown::Package(item("package:kit")));
+        installed.installed[2].about.has_documents = has_documents;
+        let mut offered = offer_shown("package:base", None);
+        offered.offers[6].about.has_documents = has_documents;
+
+        let page = runtime(installed.clone());
+        assert_eq!(absent(&page, "customization/detail-documents"), words.is_none(), "{has_documents:?}");
+        if let Some(words) = words {
+            assert_eq!(says(&page, "customization/detail-documents").1, words);
+        }
+        let page = view(&offered);
+        let list = page.component::<KeyValueList>("customization/detail-list").unwrap();
+        let values: Vec<_> = list.items.values.iter().flatten().collect();
+        let is_told = |words: &str| values.contains(&&ChoiceLabel::from(words.to_owned()));
+        assert_eq!([there, missing].map(is_told), [there, missing].map(|own| words == Some(own)), "{values:?}");
+
+        for props in [installed, offered] {
+            let page = view(&props);
+            let helps =
+                page.component::<InlineNotice>("customization/detail-no-documents").map(|own| own.words.clone());
+            let expected = (has_documents == Some(false)).then_some(Message::CustomizationDocumentsRepair.into());
+            assert_eq!(helps, expected, "{has_documents:?}");
+        }
+    }
+}
+
 #[test]
 fn the_options_of_a_package_show_what_they_are_set_to_and_of_a_sensitive_one_only_that_it_is() {
     let shown = |value: &str| OptionValue::Shown(value.to_owned());

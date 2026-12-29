@@ -317,6 +317,8 @@ pub struct AboutPackage {
     pub licence: String,
     /// The programs it needs on this computer.
     pub programs: Vec<String>,
+    /// Whether the document runtime this app comes with is there, for a package that needs it and where that is known.
+    pub has_documents: Option<bool>,
     pub tools: Vec<String>,
     /// The keys it needs, by what they are called.
     pub keys: Vec<String>,

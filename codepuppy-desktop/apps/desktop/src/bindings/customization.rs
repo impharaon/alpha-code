@@ -366,7 +366,13 @@ pub fn written_ref(entry: &Written) -> WrittenRef {
     WrittenRef { kind, name: name.clone() }
 }
 
-fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&str) -> bool) -> AboutPackage {
+/// `documents` is whether the document runtime of this app is there, where that is known.
+fn about(
+    facts: &PackageFacts,
+    (name, description): (String, &str),
+    documents: Option<bool>,
+    is_on: impl Fn(&str) -> bool,
+) -> AboutPackage {
     let parts = facts.components.iter().map(|facts| part(facts, is_on(&facts.id))).collect();
     AboutPackage {
         description: first_line(description),
@@ -381,6 +387,7 @@ fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&
         category: facts.category.clone(),
         licence: facts.licence.clone(),
         programs: facts.programs.clone(),
+        has_documents: documents.filter(|_| facts.needs_document_runtime),
         tools: facts.tools.clone(),
         keys: facts.keys.clone(),
         parts,
@@ -409,7 +416,8 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
     let language = language(known.locale);
     let description = package.texts.as_ref().map(|texts| texts.text(language).description.as_str());
     let (name, description) = (name_of(package, language), description.unwrap_or_default());
-    let mut about = about(&package.facts, name, description, |part| package.has_on(part));
+    let documents = known.view.has_document_runtime;
+    let mut about = about(&package.facts, (name, description), documents, |part| package.has_on(part));
     for part in &mut about.parts {
         part.connector = row.connectors.iter().find(|held| held.entry_id == part.id).map(connector);
     }
@@ -521,7 +529,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         let (id, text) = (&offer.definition.id, offer.definition.text(language));
         Offer {
             package: id.clone(),
-            about: about(&offer.facts, text.name.clone(), &text.description, |_| true),
+            about: about(&offer.facts, (text.name.clone(), &text.description), view.has_document_runtime, |_| true),
             place: view.shelf.iter().flatten().position(|own| own == id).unwrap_or(usize::MAX),
             is_busy: window.waits_for(id),
         }
@@ -826,6 +834,8 @@ fn foreign_import_view(say: &I18nCatalog, known: &Known<'_>, window: &Customizat
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -833,5 +843,21 @@ mod tests {
         let of = |what| status(PackageRuntimeState::NeedsConsent(what));
         assert_eq!(of(Unagreed::Project), RuntimeStatus::NeedsProjectTrust);
         assert_eq!([of(Unagreed::Code), of(Unagreed::ProjectDenied)], [RuntimeStatus::NeedsConsent; 2]);
+    }
+
+    #[test]
+    fn only_a_package_that_needs_the_document_runtime_tells_whether_it_is_there() {
+        let told = |binding: &str, documents| {
+            let connector = json!({
+                "kind": "mcp", "id": "mcp:one", "sourceName": "one", "transport": "stdio",
+                "command": [[{ "binding": binding }], ["word"]],
+            });
+            let facts = PackageFacts::of(&json!({ "entries": [connector] }));
+            about(&facts, (String::from("one"), ""), documents, |_| true).has_documents
+        };
+        for documents in [None, Some(false), Some(true)] {
+            assert_eq!(told("bundledOfficePython", documents), documents);
+            assert_eq!(told("bundledNode", documents), None);
+        }
     }
 }

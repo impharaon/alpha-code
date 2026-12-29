@@ -126,6 +126,23 @@ fn a_newer_app_brings_its_packages_up_to_date_and_leaves_what_the_user_decided()
     assert_eq!(now, expected);
 }
 
+/// The page of the one package that works with it says whether the document runtime of the app is there.
+#[test]
+fn the_office_package_alone_needs_the_document_runtime_of_the_app() {
+    let desk = Desk::new("documents");
+    let mut host = desk.start(SHIPPED);
+    for is_there in [None, Some(true), Some(false)] {
+        host.connect(
+            CustomizationServices { has_document_runtime: is_there, ..CustomizationServices::default() },
+            None,
+        );
+        assert_eq!(host.view().has_document_runtime, is_there);
+    }
+    let view = host.view();
+    let need_it = view.packages.iter().filter(|row| row.package.facts.needs_document_runtime);
+    assert_eq!(need_it.map(|row| row.package.key.id.as_str()).collect::<Vec<_>>(), ["package:office"]);
+}
+
 #[test]
 fn a_package_that_cannot_be_installed_keeps_no_other_from_it() {
     let desk = Desk::new("broken");

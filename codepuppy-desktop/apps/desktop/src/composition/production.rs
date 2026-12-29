@@ -947,6 +947,7 @@ pub fn production_ports(
         // The host says it, which knows the language.
         mirrors: None,
         code_tools: engine.as_ref().and_then(|engine| engine.code_tools()),
+        has_document_runtime: engine.as_ref().and_then(|engine| Some(engine.slide_kit()?.has_runtime())),
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);

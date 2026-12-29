@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::admission::{self, LedgerEntryKind};
 use crate::connector_tools::{self, DeclaredTool, OfferedTool, ToolPresentation, ToolTexts};
 use crate::conversion::frontmatter::frontmatter;
+use crate::programs::needs_document_runtime;
 use crate::provenance::Provenance;
 
 /// How far the publisher stands behind a package.
@@ -112,6 +113,8 @@ pub struct PackageFacts {
     pub licence: String,
     /// The programs it needs on this computer.
     pub programs: Vec<String>,
+    /// It works with the document runtime this app comes with.
+    pub needs_document_runtime: bool,
     /// The tools it says it brings; which it really has shows once it is connected.
     pub tools: Vec<String>,
     tool_texts: ToolTexts,
@@ -260,6 +263,7 @@ impl PackageFacts {
             category: string(of("/presentation/category")),
             licence: string(of("/presentation/license")),
             programs: programs.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
+            needs_document_runtime: needs_document_runtime(value),
             tools: strings(of("/presentation/tools")),
             tool_texts: connector_tools::texts(value),
             keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
@@ -317,6 +321,13 @@ mod tests {
         let files = PackageFacts::of(&definition).files;
         assert_eq!(files, PackageDefinition::read(&definition).unwrap().file_digests());
         assert_eq!(files.len(), 24);
+    }
+
+    #[test]
+    fn only_a_package_the_document_runtime_starts_needs_it() {
+        let needs = |id| PackageFacts::of(&published(id)).needs_document_runtime;
+        assert!(needs("package:office"));
+        assert_eq!(["mcp:git", "package:computer-use", "package:core-skills", "package:video"].map(needs), [false; 4]);
     }
 
     #[test]

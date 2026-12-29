@@ -4757,7 +4757,7 @@
       "class": "previously-static",
       "proofSide": "native",
       "evidenceLevel": "⑤",
-      "gap": "登录、切换账户和退出都在真实引擎上对着测试服务走过：登记的名字是 Code Puppy，换账户另外登记一次，登好才收回原来的钥匙，退出时收回并删除。取消过的登录页回到下一次登录，只有引擎侧用例。没有连过真实的 OAuth 服务，候选包上没有走过。",
+      "gap": "登录、切换账户和退出都在真实引擎上对着测试服务走过：登记的名字是 Code Puppy，换账户另外登记一次，登好才收回原来的钥匙，退出时先删掉本机的钥匙再请服务收回，服务没有确认时连接器那一行会说明。取消过的登录页回到下一次登录，只有引擎侧用例。没有连过真实的 OAuth 服务，候选包上没有走过。",
       "nativeSourceFiles": ["codepuppy-desktop/crates/codepuppy-engine/src/connection/connectors.rs"],
       "requiredSymbols": ["start_sign_in", "sign_out"],
       "verificationTests": [

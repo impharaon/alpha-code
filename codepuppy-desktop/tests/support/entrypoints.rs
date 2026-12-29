@@ -656,8 +656,9 @@ impl Platform {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
-        if let Some(asked) = path.strip_prefix("/outside/") {
-            let known = state.lock().unwrap().outside.get(asked).cloned();
+        if let Some(place) = path.strip_prefix("/outside/") {
+            let question = if asked.query.is_empty() { place.to_owned() } else { format!("{place}?{}", asked.query) };
+            let known = state.lock().unwrap().outside.get(&question).cloned();
             return known.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
         let (gate, fate) = {

@@ -12,9 +12,9 @@ use std::time::Duration;
 use codepuppy_account::GITHUB_RELAY_HOST;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_extensions::conversion::plugin::{Node, Tree};
-use codepuppy_extensions::sources::search::{Lists, Search, TIME};
+use codepuppy_extensions::sources::search::{Search, TIME};
 use codepuppy_extensions::sources::{
-    Answer, FetchFault, LARGEST_DOWNLOAD, LARGEST_FOLDER, Question, SourcePorts, Waiter,
+    Answer, FetchFault, Kept, LARGEST_DOWNLOAD, LARGEST_FOLDER, Question, SourcePorts, Waiter,
 };
 use serde_json::Value;
 
@@ -66,7 +66,7 @@ pub struct SystemSources {
     read_jsonc: fn(&[u8]) -> Option<Value>,
     terms: Option<Arc<OutsideTerms>>,
     clock: SystemClock,
-    lists: Lists,
+    kept: Kept,
     /// Who connects to a server whose address came of a source.
     dialer: Arc<dyn EgressDialer>,
     /// Whether whoever asks still waits for any of it.
@@ -74,16 +74,15 @@ pub struct SystemSources {
 }
 
 impl SystemSources {
-    /// `terms` are for the commands of a marketplace; without them none is run. `lists` are those of the official
-    /// marketplaces that were read before.
+    /// `terms` are for the commands of a marketplace; without them none is run. `kept` is what was read before.
     pub fn new(
         http: Arc<dyn HttpExchangePort>,
         read_jsonc: fn(&[u8]) -> Option<Value>,
         terms: Option<Arc<OutsideTerms>>,
-        lists: Lists,
+        kept: Kept,
     ) -> Self {
         let (clock, dialer) = (SystemClock::new(), Arc::new(UserProxyDialer::default()));
-        Self { http, read_jsonc, terms, clock, lists, dialer, goes_on: Arc::new(|| true) }
+        Self { http, read_jsonc, terms, clock, kept, dialer, goes_on: Arc::new(|| true) }
     }
 
     /// The same for somebody who waits only for as long as it `goes_on`.
@@ -165,8 +164,8 @@ impl SourcePorts for SystemSources {
         self.clock.monotonic()
     }
 
-    fn lists(&self) -> &Lists {
-        &self.lists
+    fn kept(&self) -> &Kept {
+        &self.kept
     }
 
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String> {
@@ -372,7 +371,7 @@ mod tests {
     fn sources(answer: Result<u16, TransportFailure>) -> (SystemSources, Arc<Server>) {
         let server = Arc::new(Server(answer, Mutex::default()));
         let read = |content: &[u8]| serde_json::from_slice(content).ok();
-        (SystemSources::new(Arc::clone(&server) as Arc<dyn HttpExchangePort>, read, None, Lists::default()), server)
+        (SystemSources::new(Arc::clone(&server) as Arc<dyn HttpExchangePort>, read, None, Kept::default()), server)
     }
 
     #[test]

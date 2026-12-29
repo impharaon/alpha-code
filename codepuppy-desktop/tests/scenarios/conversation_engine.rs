@@ -1715,8 +1715,9 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
 /// AC-17 of `SPEC-plugin-helper-and-hub` (BR-10): the model looks for an extension and installs it. The user is asked
 /// once, on a card in the chat which names it. Then it works, and the model hears in the same turn that it is there
 /// instead of waiting for an answer nobody gives; how the extension stands it can ask for later. The page of the
-/// extensions was never open. What none of the five sources has the model makes itself, and works with it once the user
-/// allowed that.
+/// extensions was never open. What the catalogue does not have comes from where it is found in the same way, here from
+/// the marketplace of Claude as it was recorded (`packages/ext/test-fixtures/plugin-helper/provenance.json`). What none
+/// of the five sources has the model makes itself, and works with it once the user allowed that.
 #[test]
 fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowed_it() {
     let machine = machine("chat-finds-an-extension").with_the_own_tools_listed();
@@ -1734,25 +1735,33 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
         [":extension", ":extension/outcome"].map(label)
     };
     let done = Some(words.text(Message::InstallCardDone).to_owned());
+    // The model calls `tool`, the user allows on its card what is called `name`, and the model hears that it is there.
+    let gets = |run: &mut Run<'_>, tool: &str, input: &Value, (of, name): (Message, &str)| {
+        go(&mut run.rt, Surface::Conversation);
+        let turn = machine.gateway.turns().len();
+        let ends = format!("it is there after turn {turn}");
+        machine.gateway.calls_next(&format!("call_{turn}"), tool, input);
+        machine.gateway.says_next(&ends);
+        run.send("get it", SEND);
+        run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+        let asked = node(&run.rt, &card("target")).unwrap();
+        let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
+        assert_eq!(asked.target, Some(words.filled(of, name)));
+        press(&mut run.rt, &card("allow-once"));
+        run.ends_with(&ends);
+        let heard = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+        assert!(heard.starts_with("installed"), "{heard}");
+        let [said, outcome] = shown(&run.rt);
+        assert!(said.as_deref().is_some_and(|said| said.contains(name)), "{said:?}");
+        assert_eq!(outcome, done);
+    };
 
     let mut run = Run::start(&machine);
     run.begins();
     let found = run.calls(&[("codepuppy_hub_search", json!({ "query": "filing" }))]);
     assert!(found[0].contains("package:filing"), "{found:?}");
-    machine.gateway.calls_next("call_install", "codepuppy_hub_install", &json!({ "id": "package:filing" }));
-    machine.gateway.says_next("it is there");
-    run.send("install it", SEND);
-    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
-    let asked = node(&run.rt, &card("target")).unwrap();
-    let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
-    assert_eq!(asked.target, Some(words.filled(Message::InstallOfSkill, "Filing")));
-    press(&mut run.rt, &card("allow-once"));
-    run.ends_with("it is there");
-    let heard = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
-    assert!(heard.starts_with("installed"), "{heard}");
-    let [said, outcome] = shown(&run.rt);
-    assert!(said.as_deref().is_some_and(|said| said.contains("Filing")), "{said:?}");
-    assert_eq!(outcome, done);
+    let listed = json!({ "id": "package:filing" });
+    gets(&mut run, "codepuppy_hub_install", &listed, (Message::InstallOfSkill, "Filing"));
 
     let heard = run.calls(&[("skill", json!({ "id": "skill--filing" })), ("codepuppy_hub_status", json!({}))]);
     assert!(heard[0].contains("Say filing."), "{heard:?}");
@@ -1764,7 +1773,37 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     let extension = report["extensions"].as_array().unwrap().iter().find(|it| it["packageId"] == "package:filing");
     assert_eq!(extension.map(|it| &it["enabled"]), Some(&json!(false)), "{told}");
 
-    machine.world.platform.has_nothing_outside("weekly%20report");
+    let platform = &machine.world.platform;
+    platform.has_nothing_outside("frontend-design");
+    // As it stands in the list that comes with the archive: what was shown has to be what is taken.
+    let design = json!({ "name": "claude-plugins-official", "plugins": [{
+        "name": "frontend-design", "source": "./plugins/frontend-design", "category": "development",
+        "description": "Create distinctive, production-grade frontend interfaces with high design quality. \
+            Generates creative, polished code that avoids generic AI aesthetics.",
+        "author": { "name": "Anthropic", "email": "support@anthropic.com" },
+        "homepage": "https://github.com/anthropics/claude-plugins-public/tree/main/plugins/frontend-design",
+    }] });
+    let recorded = repo().join("packages/ext/test-fixtures/plugin-helper/claude-selection.tar.gz");
+    platform.state().outside.extend([
+        (
+            String::from("raw/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json"),
+            design.to_string().into_bytes(),
+        ),
+        (
+            String::from("codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main"),
+            std::fs::read(recorded).unwrap(),
+        ),
+    ]);
+    let id = "marketplace:claude:anthropics/claude-plugins-official#frontend-design";
+    let found = run.calls(&[("codepuppy_hub_search", json!({ "query": "frontend-design" }))]);
+    assert!(found[0].contains(id), "{found:?}");
+    let outside = json!({ "id": id });
+    gets(&mut run, "codepuppy_hub_install", &outside, (Message::InstallOfPackage, "frontend-design"));
+    let heard = run.calls(&[("skill", json!({ "id": "skill--frontend-design" })), ("codepuppy_hub_status", json!({}))]);
+    assert!(heard[0].contains("Approach this as the design lead"), "{heard:?}");
+    assert!(heard[1].contains("frontend-design"), "{heard:?}");
+
+    platform.has_nothing_outside("weekly%20report");
     let found = run.calls(&[("codepuppy_hub_search", json!({ "query": "weekly report" }))]).pop().unwrap();
     let found: Value = serde_json::from_str(&found).unwrap();
     assert_eq!(found["candidates"], json!([]), "{found}");
@@ -1774,20 +1813,7 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
         "searchId": found["searchId"], "name": "My week", "description": "Writes the weekly report",
         "files": [{ "path": "skills/weekly/SKILL.md", "text": skill }, { "path": "last.md", "text": "week ".repeat(20_000) }],
     });
-    machine.gateway.calls_next("call_make", "codepuppy_hub_create", &made);
-    machine.gateway.says_next("it is made");
-    run.send("make one", SEND);
-    run.wait("the card of what it made", |rt| element(rt, &card("allow-once")).is_some());
-    let asked = node(&run.rt, &card("target")).unwrap();
-    let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
-    assert_eq!(asked.target, Some(words.filled(Message::InstallOfSkill, "My week")));
-    press(&mut run.rt, &card("allow-once"));
-    run.ends_with("it is made");
-    let heard = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
-    assert!(heard.starts_with("installed"), "{heard}");
-    let [said, outcome] = shown(&run.rt);
-    assert!(said.as_deref().is_some_and(|said| said.contains("My week")), "{said:?}");
-    assert_eq!(outcome, done);
+    gets(&mut run, "codepuppy_hub_create", &made, (Message::InstallOfSkill, "My week"));
     let heard = run.calls(&[("skill", json!({ "id": "skill--weekly" }))]);
     assert!(heard[0].contains("Say weekly."), "{heard:?}");
     run.quits();

@@ -15,14 +15,13 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::session::InstallStage;
 
 use crate::assistant::InstallPlan;
-use crate::definition::PackageDefinition;
 use crate::governance::InstallSubject;
 use crate::install_desk::{AwaitedInstall, InstallEnd};
 use crate::own_plugin::DraftRefusal;
 
 mod asked;
 
-pub use asked::{AskedInstall, ChatPackage, NoInstall, PackageSource};
+pub use asked::{AskedInstall, ChatPackage, NoInstall, NoPackage, Shown};
 
 /// How many installs are remembered. The oldest is forgotten first.
 const REMEMBERED: usize = 256;
@@ -44,18 +43,13 @@ pub struct InstallCard {
 }
 
 impl InstallCard {
-    /// That of an install of `definition`, of which `plan` tells, for `project`, by its name and its folder, or for all
-    /// of them.
-    pub fn of(
-        definition: &PackageDefinition,
-        plan: InstallPlan,
-        project: Option<(ProjectId, CanonicalDirectory)>,
-    ) -> Self {
+    /// That of an install of what is `shown`, for `project`, by its name and its folder, or for all of them.
+    pub fn of(shown: Shown, project: Option<(ProjectId, CanonicalDirectory)>) -> Self {
         let (scope, folder) = match project {
             None => (InstallScope::Global, None),
             Some((project_id, folder)) => (InstallScope::Project { project_id }, Some(folder)),
         };
-        Self { subject: InstallSubject::of(definition, folder.as_ref()), scope, plan }
+        Self { subject: shown.subject(folder.as_ref()), scope, plan: shown.plan }
     }
 
     /// What the user of `account` agrees to who allows this for the tool of the chat `session`.
@@ -100,16 +94,21 @@ impl AllowedInstalls {
         self.0.retain(|(_, allowed)| of(allowed) != of(install));
     }
 
-    /// Where `subject` goes, if the user of `account` agreed to exactly that for the chat `session`. It counts for one
-    /// install.
-    pub fn take(
-        &mut self,
-        session: &SessionId,
-        account: AccountEpoch,
-        subject: &InstallSubject,
-    ) -> Option<InstallScope> {
-        let is_it = |one: &AllowedInstall| (&one.session, one.account, &one.subject) == (session, account, subject);
-        let at = self.0.iter().position(|(_, allowed)| is_it(allowed))?;
+    fn at(&self, session: &str, account: AccountEpoch, subject: &InstallSubject) -> Option<usize> {
+        let of = |one: &AllowedInstall| one.session.as_str() == session && one.account == account;
+        self.0.iter().position(|(_, allowed)| of(allowed) && allowed.subject == *subject)
+    }
+
+    /// Whether the user of `account` agreed to exactly `subject` for the chat called `session`, and no tool has asked for
+    /// it since.
+    pub fn holds(&self, session: &str, account: AccountEpoch, subject: &InstallSubject) -> bool {
+        self.at(session, account, subject).is_some()
+    }
+
+    /// Where `subject` goes, if the user of `account` agreed to exactly that for the chat called `session`. It counts for
+    /// one install.
+    pub fn take(&mut self, session: &str, account: AccountEpoch, subject: &InstallSubject) -> Option<InstallScope> {
+        let at = self.at(session, account, subject)?;
         self.0.remove(at).map(|(_, allowed)| allowed.scope)
     }
 
@@ -122,8 +121,7 @@ impl AllowedInstalls {
         subject: &InstallSubject,
         shown: Option<&str>,
     ) -> Result<Option<InstallScope>, NotAsShown> {
-        let session = SessionId::new(session).ok();
-        let scope = session.and_then(|session| self.take(&session, account, subject));
+        let scope = self.take(session, account, subject);
         subject.was_shown(shown).then_some(scope).ok_or(NotAsShown)
     }
 }
@@ -264,6 +262,13 @@ impl Became {
 pub enum Goes<E> {
     /// It came to nothing before anything of it was fetched, for this reason in the words of the log.
     Nowhere(ChatInstallFailure, String),
+    /// What it is of has to be read first, at the source outside the catalogue that has it. `has_agreed` says that the
+    /// user allowed the install by what is known of it without that.
+    ToRead {
+        has_agreed: bool,
+    },
+    /// That is read now.
+    Reads,
     /// It was installed before anybody asked.
     WasThere(InstallSubject),
     OnItsWay(InstallSubject, AwaitedInstall<E>),
@@ -293,6 +298,7 @@ impl<E: InstallFailure + Clone> Goes<E> {
     fn became(&self) -> (Became, Option<String>) {
         let (end, asks) = match self {
             Self::Nowhere(failure, detail) => return (Became::Failed(*failure), Some(detail.clone())),
+            Self::ToRead { .. } | Self::Reads => return (Became::OnItsWay, None),
             Self::WasThere(_) => return (Became::Installed, None),
             Self::OnItsWay(_, install) => (install.end(), false),
             Self::Asks(_, install) => (install.end(), true),
@@ -309,7 +315,7 @@ impl<E: InstallFailure + Clone> Goes<E> {
 
     const fn subject(&self) -> Option<&InstallSubject> {
         match self {
-            Self::Nowhere(..) => None,
+            Self::Nowhere(..) | Self::ToRead { .. } | Self::Reads => None,
             Self::WasThere(subject) | Self::OnItsWay(subject, _) | Self::Asks(subject, _) => Some(subject),
         }
     }
@@ -382,9 +388,12 @@ impl<W> Default for ChatInstalls<W> {
 }
 
 impl<W> ChatInstalls<W> {
-    /// `account` asked for `install` and calls it `request`.
+    /// `account` asked for `install` and calls it `request`. What it called so before is this by now.
     pub fn remember(&mut self, request: String, account: AccountEpoch, install: W) {
-        keep(&mut self.0, Asked { request, account, install });
+        match self.0.iter_mut().find(|asked| asked.request == request && asked.account == account) {
+            Some(asked) => asked.install = install,
+            None => keep(&mut self.0, Asked { request, account, install }),
+        }
     }
 
     /// The install that `account` asked for as `request`. Of those of another it is told nothing.
@@ -406,6 +415,27 @@ pub struct ChatInstall<Q, E> {
     pub asked: Q,
     pub name: String,
     pub goes: Goes<E>,
+}
+
+/// An install the tool of `account` `asked` for whose source is to be read before it goes on ([`Goes::ToRead`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadInstall<Q> {
+    pub asked: Q,
+    pub account: AccountEpoch,
+    pub has_agreed: bool,
+}
+
+impl<Q: Clone, E> ChatInstalls<ChatInstall<Q, E>> {
+    /// Those of the accounts that `is_here` names whose source is still to be read. Whoever takes one reads it.
+    pub fn take_unread(&mut self, is_here: impl Fn(AccountEpoch) -> bool) -> Vec<UnreadInstall<Q>> {
+        let here = self.0.iter_mut().filter(|asked| is_here(asked.account));
+        let unread = here.filter_map(|Asked { account, install, .. }| {
+            let Goes::ToRead { has_agreed } = install.goes else { return None };
+            install.goes = Goes::Reads;
+            Some(UnreadInstall { asked: install.asked.clone(), account: *account, has_agreed })
+        });
+        unread.collect()
+    }
 }
 
 impl<Q: PartialEq, E: InstallFailure + Clone> ChatInstalls<ChatInstall<Q, E>> {
@@ -431,10 +461,9 @@ mod tests {
     use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
-    use crate::assistant::{Origin, PackageKind, Place};
-    use crate::catalog::CatalogPackage;
-    use crate::facts::PackageFacts;
+    use crate::assistant::PackageKind;
     use crate::install_desk::InstallAnswer;
+    use crate::provenance::SourceKind;
 
     fn subject(id: &str, definition: &str, project: Option<&str>) -> InstallSubject {
         InstallSubject {
@@ -444,13 +473,10 @@ mod tests {
         }
     }
 
-    /// A card of `subject`, which goes to the project `shop` where it is for one.
-    fn card(subject: InstallSubject) -> InstallCard {
-        let shop = || InstallScope::Project { project_id: ProjectId::new("shop").unwrap() };
-        let scope = subject.project.as_ref().map_or(InstallScope::Global, |_| shop());
-        let plan = InstallPlan {
+    fn plan() -> InstallPlan {
+        InstallPlan {
             name: String::from("Git"),
-            origin: Origin::At(Place::Catalog),
+            from: SourceKind::Catalog,
             kind: PackageKind::Connector,
             publisher: None,
             connectors: 1,
@@ -461,25 +487,27 @@ mod tests {
             needs_sign_in: false,
             needs_key: false,
             reaches: Vec::new(),
-        };
-        InstallCard { subject, scope, plan }
+        }
+    }
+
+    /// A card of `subject`, which goes to the project `shop` where it is for one.
+    fn card(subject: InstallSubject) -> InstallCard {
+        let shop = || InstallScope::Project { project_id: ProjectId::new("shop").unwrap() };
+        let scope = subject.project.as_ref().map_or(InstallScope::Global, |_| shop());
+        InstallCard { subject, scope, plan: plan() }
     }
 
     #[test]
-    fn a_card_is_about_the_package_as_it_is_offered_and_goes_where_it_says() {
-        let value = crate::tests::corpus::definitions()["bases"]["bundle"].take();
-        let definition = PackageDefinition::read(&value).unwrap();
-        let (id, digest) = (definition.id.clone(), definition.digest);
-        let package = CatalogPackage { definition, payload: None, facts: PackageFacts::of(&value) };
+    fn a_card_is_about_what_was_shown_and_goes_where_it_says() {
+        let InstallSubject { id, digest, .. } = subject("mcp:git", "as offered", None);
         let (shop, folder) = (ProjectId::new("shop").unwrap(), CanonicalDirectory::new("/work/shop").unwrap());
         for (project, scope) in
             [(None, InstallScope::Global), (Some((shop.clone(), folder)), InstallScope::Project { project_id: shop })]
         {
             let subject =
                 InstallSubject { id: id.clone(), digest, project: project.as_ref().map(|(_, folder)| folder.clone()) };
-            let plan = InstallPlan::of(&package, "en");
-            let card = InstallCard { subject, scope, plan: plan.clone() };
-            assert_eq!(InstallCard::of(&package.definition, plan, project), card);
+            let shown = Shown { id: id.clone(), digest, plan: plan() };
+            assert_eq!(InstallCard::of(shown, project), InstallCard { subject, scope, plan: plan() });
         }
     }
 
@@ -490,7 +518,12 @@ mod tests {
         let git = || subject("mcp:git", "as offered", None);
         let named = || card(git()).allowed(session("ses_1"), account(1));
         let mut installs = AllowedInstalls::default();
-        let take = |installs: &mut AllowedInstalls| installs.take(&session("ses_1"), account(1), &git());
+        let take = |installs: &mut AllowedInstalls| {
+            let holds = installs.holds("ses_1", account(1), &git());
+            let taken = installs.take("ses_1", account(1), &git());
+            assert_eq!(taken.is_some(), holds, "to ask for it uses nothing up");
+            taken
+        };
         assert_eq!(take(&mut installs), None, "nobody allowed it");
         installs.allow(on("per_1"), named());
         for (chat, epoch, other) in [
@@ -500,7 +533,7 @@ mod tests {
             ("ses_1", 1, subject("mcp:git", "changed since", None)),
             ("ses_1", 1, subject("mcp:git", "as offered", Some("/work/shop"))),
         ] {
-            assert_eq!(installs.take(&session(chat), account(epoch), &other), None, "{chat} {epoch} {other:?}");
+            assert_eq!(installs.take(chat, account(epoch), &other), None, "{chat} {epoch} {other:?}");
         }
         assert_eq!(take(&mut installs), Some(InstallScope::Global));
         assert_eq!(take(&mut installs), None, "one card, one install");
@@ -516,7 +549,7 @@ mod tests {
         let there = subject("mcp:git", "as offered", Some("/work/shop"));
         let of_project = card(there.clone());
         installs.allow(on("per_6"), of_project.allowed(session("ses_1"), account(1)));
-        assert_eq!(installs.take(&session("ses_1"), account(1), &there), Some(of_project.scope.clone()));
+        assert_eq!(installs.take("ses_1", account(1), &there), Some(of_project.scope.clone()));
 
         installs.allow(on("per_7"), named());
         let other = card(subject("mcp:time", "as offered", None)).allowed(session("ses_1"), account(1));
@@ -645,7 +678,9 @@ mod tests {
         let told = |told: Told<'_>| format!("{told:?}");
         let there = |was_there| told(Told::Installed { subject: &git(), was_there });
         let on_its_way = Goes::OnItsWay(git(), answer.awaited());
-        assert_eq!(of(&on_its_way), (Became::OnItsWay, told(Told::OnItsWay)));
+        for goes in [&Goes::ToRead { has_agreed: true }, &Goes::Reads, &on_its_way] {
+            assert_eq!(of(goes), (Became::OnItsWay, told(Told::OnItsWay)));
+        }
         let asks = Goes::Asks(git(), answer.awaited());
         // The tool does not wait until the user comes to the page.
         assert_eq!(of(&asks), (Became::AsksOnPage, told(Told::Failed(ConsentRequired, nothing()))));
@@ -683,6 +718,26 @@ mod tests {
     }
 
     #[test]
+    fn whose_source_is_to_be_read_is_read_once_for_who_is_still_here() {
+        let account = AccountEpoch::new;
+        let mut installs = ChatInstalls::default();
+        let ask = |installs: &mut ChatInstalls<_>, epoch: u64, asked: &'static str, goes: Goes<Fails>| {
+            let install = ChatInstall { asked, name: asked.to_owned(), goes };
+            installs.remember(asked.to_owned(), account(epoch), install);
+        };
+        ask(&mut installs, 1, "hub", Goes::ToRead { has_agreed: false });
+        ask(&mut installs, 1, "xcode", Goes::ToRead { has_agreed: true });
+        ask(&mut installs, 1, "git", Goes::WasThere(subject("mcp:git", "as offered", None)));
+        ask(&mut installs, 2, "of another", Goes::ToRead { has_agreed: true });
+        let unread = |asked, epoch, has_agreed| UnreadInstall { asked, account: account(epoch), has_agreed };
+        let is_here = |epoch: u64| move |asked| asked == account(epoch);
+        assert_eq!(installs.take_unread(is_here(1)), [unread("hub", 1, false), unread("xcode", 1, true)]);
+        assert_eq!(installs.take_unread(is_here(1)), []);
+        assert_eq!(installs.of("hub", account(1)).unwrap().goes.told(), Told::OnItsWay);
+        assert_eq!(installs.take_unread(is_here(2)), [unread("of another", 2, true)]);
+    }
+
+    #[test]
     fn an_install_is_told_of_by_its_name_to_the_account_that_asked() {
         let mut installs = ChatInstalls::default();
         let account = AccountEpoch::new;
@@ -695,5 +750,10 @@ mod tests {
         installs.remember(String::from("other"), account(2), 7);
         let of = |epoch| installs.asked(move |asked| asked == account(epoch)).collect::<Vec<_>>();
         assert_eq!((of(2), of(1).len()), (vec![("other", &7)], REMEMBERED - 1));
+        // By then it is something else, and the others are as they were.
+        installs.remember(String::from("other"), account(2), 8);
+        installs.remember(String::from("other"), account(1), 9);
+        assert_eq!([1, 2].map(|epoch| installs.of("other", account(epoch))), [Some(&9), Some(&8)]);
+        assert_eq!(installs.of("req2", account(1)), None, "there is one more");
     }
 }

@@ -192,12 +192,23 @@ impl Hit {
         Some(Self { found, facts, what: What::Record(record.clone()) })
     }
 
+    /// Whether `id` names one that a source has, as those of the catalogue never do.
+    pub(crate) fn is_named(id: &str) -> bool {
+        ["marketplace:", "npm:", "mcp-registry:"].iter().any(|source| id.starts_with(source))
+    }
+
+    /// Whether only a command of its marketplace says where it is, which runs on this computer.
+    pub(super) fn runs_command(&self) -> bool {
+        let What::Listed(market, at) = &self.what else { return false };
+        matches!(market.entries.get(*at), Some((_, market::Place::Command { .. })))
+    }
+
     /// The one `id` names, for whoever has nothing but that. `None` where there is no such thing.
     pub fn find(id: &str, ports: &dyn SourcePorts) -> Result<Option<Arc<Self>>, SourceRefusal> {
         let reader = Reader::within(TIME, ports);
         let listed = OFFICIAL.iter().find_map(|(own, _)| Some((*own, id.strip_prefix(&marketplace(*own))?)));
         let hit = if let Some((ecosystem, name)) = listed {
-            let market = ports.lists().read(ecosystem, &reader)?;
+            let market = ports.kept().lists.read(ecosystem, &reader)?;
             let at = market.entries.iter().position(|(entry, _)| entry.name == name);
             at.and_then(|at| Self::listed(&market, at))
         } else if let Some((package, Some(version))) = id.strip_prefix("npm:").and_then(market::package) {
@@ -223,7 +234,7 @@ impl Hit {
                 let taken = market.take(*at, ports);
                 if matches!(taken, Err(SourceRefusal::Changed)) {
                     // The list has something else to show by now.
-                    ports.lists().forget(market.ecosystem);
+                    ports.kept().lists.forget(market.ecosystem);
                 }
                 taken
             }
@@ -379,7 +390,7 @@ impl Query {
             }
             _ if self.waiter.is_gone() => return self.lost(),
             Ask::Market(ecosystem) => {
-                ports.lists().read(*ecosystem, &reader).map(|market| (self.of_market(&market), Vec::new()))
+                ports.kept().lists.read(*ecosystem, &reader).map(|market| (self.of_market(&market), Vec::new()))
             }
             Ask::Npm(from) => self.of_npm(*from, &reader),
             Ask::Registry { words, after } => self.of_registry(words, after.as_deref(), &reader),

@@ -70,20 +70,34 @@ impl HostCore {
     /// Asks for what `window` wants to know, each thing beside the others.
     pub(super) fn look_outside(&mut self, window: WindowId, queries: impl IntoIterator<Item = Query>) {
         for query in queries {
-            let (host, unasked, lost) = (Arc::clone(&self.extensions.host), query.clone(), query.clone());
+            let (host, lost) = (Arc::clone(&self.extensions.host), query.clone());
             let ask = move || {
                 let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
                 let answered = query.answer(&sources);
-                Box::new(move |own: &mut Own<'_, ExtensionsScope>, _: Standing, effects: &mut Effects| {
-                    own.looked(window, answered, effects);
-                    None
-                }) as Settle<ExtensionsScope>
+                told(move |own: &mut Own<'_, ExtensionsScope>, _, effects| own.looked(window, answered, effects))
             };
             let ask = Job::on(self.kernel.lanes.source(), ask).asked_in(window).within(&[Scope::Window]).lost_untold();
-            if self.submit(ask.if_lost(move |own, _, _| own.not_looked(window, lost))).is_err() {
-                self.own::<ExtensionsScope>().not_looked(window, unasked);
-            }
+            self.go_on(ask.if_lost(move |own, _, _| own.not_looked(window, lost))).ok();
         }
+    }
+
+    /// Reads what a chat wants to install at the source that has it, and goes on with the install. It may take minutes and
+    /// holds nothing else up.
+    pub(super) fn read_for_chat(&mut self, unread: UnreadInstall<HubInstallRequest>) -> Result<(), HostError> {
+        let (host, allowed) = (Arc::clone(&self.extensions.host), Arc::clone(&self.extensions.allowed));
+        let (language, asked) = (language(self.kernel.locale), unread.clone());
+        let go_on = move |own: &mut Own<'_, ExtensionsScope>, _: Standing, effects: &mut Effects| {
+            effects.go_on(own.chats_job(move |host| {
+                host.request_from_chat(&unread.asked, unread.account, &allowed, language, true).ok();
+            }));
+        };
+        let lost = go_on.clone();
+        let read = move || {
+            let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
+            asked.asked.asked().read(asked.has_agreed, &sources);
+            told(go_on)
+        };
+        self.go_on(Job::on(self.kernel.lanes.source(), read).within(&[]).lost_untold().if_lost(lost))
     }
 
     /// Asks a source for what `window` chose of it. It may take minutes and holds nothing else up.

@@ -1,7 +1,7 @@
 //! A plugin the assistant makes for the user in a chat, by what its tool sends (`packages/ext/src/hub-tools.ts`,
 //! `codepuppy_hub_create`) and what the user presses.
 
-use codepuppy_extensions::own_plugin::ONE_CONNECTOR_NEEDED;
+use codepuppy_extensions::declared::ONE_CONNECTOR_NEEDED;
 use codepuppy_ui::components::Text;
 
 use super::search::all_answer;
@@ -38,7 +38,7 @@ fn searches(rt: &Runtime<WindowShell>, query: &str) -> (String, usize) {
 }
 
 /// What the tool is told of the end of the install `asked`.
-fn end(rt: &Runtime<WindowShell>, asked: &str) -> Value {
+pub(super) fn end(rt: &Runtime<WindowShell>, asked: &str) -> Value {
     let told = ask(rt, SidecarInbound::HubRequest(HubRequestQuery { request_id: asked.to_owned() }));
     let HostReply::HubRequest(HubRequestReply::Known { record: Some(record) }) = told else { panic!("{told:?}") };
     serde_json::to_value(record).unwrap()["outcome"].take()

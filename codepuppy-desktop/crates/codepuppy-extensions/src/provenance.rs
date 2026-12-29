@@ -119,39 +119,23 @@ impl InstalledAs {
     /// What `found` is installed as beside what is `installed` from elsewhere. One the user pointed at is not the one
     /// of the catalogue as soon as anything in it reads or is started differently, or it brings a key which that one
     /// would ask for: the released client went by the names of its skills and by which package a connector starts, and
-    /// installed the catalogue's in place of somebody's own version. One that is there follows the place it is from.
+    /// installed the catalogue's in place of somebody's own version. What the assistant calls the connectors of one it
+    /// made tells that from none: it thought of the name, and the user never chose it. One that is there follows the
+    /// place it is from.
     pub fn of<'a>(
         found: &ConvertedLocal,
         shelf: &CatalogShelf,
         installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
     ) -> Result<Self, ConversionRefusal> {
-        Self::known_by(&PackageFacts::of(&found.plugin.definition), found, shelf, installed)
-    }
-
-    /// The same of what the assistant `made` for the user, which may turn out to be one that somebody else has. What it
-    /// calls its connectors tells it from none: the assistant thought of that, and the user never chose it.
-    pub(crate) fn of_made<'a>(
-        made: &ConvertedLocal,
-        shelf: &CatalogShelf,
-        installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
-    ) -> Result<Self, ConversionRefusal> {
-        let mut facts = PackageFacts::of(&made.plugin.definition);
-        facts.provenance.runs = runs(&made.plugin.definition);
-        Self::known_by(&facts, made, shelf, installed)
-    }
-
-    fn known_by<'a>(
-        facts: &PackageFacts,
-        found: &ConvertedLocal,
-        shelf: &CatalogShelf,
-        installed: impl IntoIterator<Item = (&'a PackageId, &'a PackageFacts)>,
-    ) -> Result<Self, ConversionRefusal> {
+        let mut facts = PackageFacts::of(&found.plugin.definition);
+        // None from elsewhere is taken for the user's own that is there. A new one of theirs may be what somebody has.
+        facts.provenance.runs = runs(&found.plugin.definition);
         let id = found.plugin.package_id()?;
         let mut installed: Vec<_> = installed.into_iter().collect();
         if installed.iter().any(|(there, _)| **there == id) {
             return Ok(Self::Itself);
         }
-        if let Some(listed) = shelf.stands_for(facts).filter(|_| found.secrets.is_empty()) {
+        if let Some(listed) = shelf.stands_for(&facts).filter(|_| found.secrets.is_empty()) {
             return Ok(Self::Listed(listed.clone()));
         }
         installed.retain(|(_, there)| there.provenance.is_same(&facts.provenance));

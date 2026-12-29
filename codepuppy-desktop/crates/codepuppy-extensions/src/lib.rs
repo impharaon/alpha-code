@@ -28,6 +28,8 @@
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`own_connector`]: a connector the user types themselves, as a package of their own.
 //! * [`own_plugin`]: a plugin the assistant makes for the user in a chat, as a package of their own.
+//! * [`declared`]: what only whoever installs a connector can say that it needs.
+//! * [`to_install`]: what is about to be installed, and its place among what is there.
 //! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
 //!   agents, commands) with immediate secret separation (U-37).
 //! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
@@ -84,6 +86,7 @@ pub mod connector_tools;
 pub mod connector_verdict;
 pub mod container;
 pub mod conversion;
+pub mod declared;
 pub mod decoder;
 pub mod definition;
 pub mod encoding;
@@ -126,6 +129,7 @@ pub mod sources;
 pub mod standing;
 pub mod start;
 pub mod supervisor;
+pub mod to_install;
 pub mod wants;
 pub mod written;
 

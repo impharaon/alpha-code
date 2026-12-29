@@ -1,11 +1,11 @@
-//! The installs the assistant asks for in a chat, as the engine asks for them and the user allowed them. Who is asked
-//! about one, how it goes on and what became of it is said by [`codepuppy_extensions::install_desk`] and
-//! [`codepuppy_extensions::chat_install`].
+//! The installs the assistant asks for in a chat, as the engine asks for them and the user allowed them. What one is of,
+//! who is asked about it, how it goes on and what became of it is said by [`codepuppy_extensions::to_install`],
+//! [`codepuppy_extensions::install_desk`] and [`codepuppy_extensions::chat_install`].
 
-use codepuppy_engine::sidecar_wire::{
-    HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectScope, InstalledNow, InstalledPart,
+use codepuppy_engine::sidecar_wire::{HubRequestQuery, HubRequestRecord, HubRequestReply, InstalledNow, InstalledPart};
+use codepuppy_extensions::chat_install::{
+    AllowedInstalls, AskedInstall, ChatPackage, Goes, InstallCard, NoInstall, Shown, UnreadInstall,
 };
-use codepuppy_extensions::chat_install::{AllowedInstalls, AskedInstall, Goes, InstallCard, NoInstall};
 use codepuppy_extensions::install_desk::{ChatAsk, ChatStep};
 
 use super::*;
@@ -17,17 +17,23 @@ impl ExtensionsHost {
         self.committed.packages.iter().find(is_it)
     }
 
-    /// What an install of `asked` would be of now, for the project at `project` or for all of them.
-    fn asked_package(
+    /// What is here already where something is about to be installed, for the project at `project` or for all of them.
+    pub(super) fn here(&self, project: Option<&CanonicalDirectory>) -> Here<'_> {
+        let project = project.cloned();
+        let parts = move |id: &PackageId| {
+            let package = self.installed_as(id, project.as_ref()).and_then(|row| self.runtime_package(&row.key));
+            package.map(|package| package.entries.iter().map(|entry| entry.entry.clone()).collect()).unwrap_or_default()
+        };
+        Here { shelf: &self.shelf, others: self.committed.others().collect(), parts: Box::new(parts) }
+    }
+
+    fn shown(
         &self,
         asked: &AskedInstall<'_>,
         project: Option<&CanonicalDirectory>,
-    ) -> Result<ChatPackage, NoInstall> {
-        let installed = |id: &PackageId| {
-            let package = self.installed_as(id, project).and_then(|row| self.runtime_package(&row.key));
-            package.map(|package| package.entries.iter().map(|entry| entry.entry.clone()).collect()).unwrap_or_default()
-        };
-        asked.package(&self.shelf, self.committed.others(), installed, &|content| parse_jsonc(content).ok())
+        language: &str,
+    ) -> Result<Shown, NoInstall> {
+        asked.shown(&self.here(project), &self.searches, &|content| parse_jsonc(content).ok(), language)
     }
 
     /// What the card of the install `request` is about says, for `project` or for all of them, and what allowing it
@@ -38,65 +44,64 @@ impl ExtensionsHost {
         project: Option<(ProjectId, CanonicalDirectory)>,
         language: &str,
     ) -> Option<InstallCard> {
-        let package = self.asked_package(&request.asked(), project.as_ref().map(|(_, folder)| folder)).ok()?;
-        Some(InstallCard::of(&package.definition, package.plan(language), project))
+        let shown = self.shown(&request.asked(), project.as_ref().map(|(_, folder)| folder), language).ok()?;
+        Some(InstallCard::of(shown, project))
     }
 
     /// What an install would be of now, for the card the engine asks with.
     pub fn hub_install_subject(&self, request: &HubInstallSubjectRequest, language: &str) -> HubInstallSubjectReply {
-        let folder = request.directory.as_ref().filter(|_| request.scope == Some(InstallSubjectScope::ThisProject));
-        let project = folder.and_then(|folder| CanonicalDirectory::new(folder.clone()).ok());
-        self.asked_package(&request.asked(), project.as_ref()).map_or_else(
-            |nothing| HubInstallSubjectReply::failed(nothing.failure.into()),
-            |package| HubInstallSubjectReply::shown(package.plan(language), &package.definition.digest),
-        )
+        HubInstallSubjectReply::of(self.shown(&request.asked(), request.project().as_ref(), language))
     }
 
-    /// Takes on the install an engine of `account` asks for in a chat. One the user allowed on its card, which `allowed`
-    /// knows, goes on without another question, and its files are fetched next ([`Self::take_agreed`]). Any other waits
-    /// for the user on the page. What became of it is told by [`Self::hub_request`].
+    /// Takes on the install an engine of `account` asks for in a chat, or goes on with it once its source `is_read`. One
+    /// the user allowed on its card, which `allowed` knows, goes on without another question ([`Self::take_due`]). Any
+    /// other waits for the user on the page. What became of it is told by [`Self::hub_request`].
     pub fn request_from_chat(
         &mut self,
         request: &HubInstallRequest,
         account: AccountEpoch,
         allowed: &Mutex<AllowedInstalls>,
         language: &str,
+        is_read: bool,
     ) -> Result<(), HubInstallRefusal> {
         if !self.installs.is_here(account) {
             return Err(HubInstallRefusal::Unavailable);
         }
         let project = request.project()?;
-        if let Some(is_the_same) = self.chat_installs.is_known(&request.request_id, account, request) {
+        let known = self.chat_installs.is_known(&request.request_id, account, request);
+        if let Some(is_the_same) = known.filter(|_| !is_read) {
             return if is_the_same { Ok(()) } else { Err(HubInstallRefusal::Invalid) };
         }
-        let asked = request.asked();
-        let is_due = asked.is_due(&self.searches);
-        let (name, goes) = match is_due.and_then(|()| self.asked_package(&asked, project.as_ref())) {
+        let (asked, by) = (request.asked(), (request.session_id.as_str(), account));
+        let read_jsonc = |content: &[u8]| parse_jsonc(content).ok();
+        let package = asked.install(&self.here(project.as_ref()), &self.searches, &read_jsonc);
+        let (name, goes) = match package {
             Ok(package) => {
-                let name = package.definition.text(language).name.clone();
-                (name, self.begin_from_chat(package, request, project, account, allowed))
+                let agreed =
+                    package.agreed(&mut lock(allowed), by, project.as_ref(), request.shown.as_deref(), language);
+                let begin = |scope| self.begin_from_chat(package.clone(), request, project, account, scope);
+                let goes = agreed.map_or_else(|_| Goes::failed(&CustomizationError::ConsentChanged), begin);
+                (package.plan(language).name, goes)
             }
-            Err(NoInstall { failure, detail }) => (asked.name(), Goes::Nowhere(failure, detail)),
+            Err(nothing) => (asked.name(), nothing.goes(&lock(allowed), by, project.as_ref(), is_read)),
         };
+        asked.went(&goes, &self.searches);
         let install = ChatInstall { asked: request.clone(), name, goes };
         self.chat_installs.remember(request.request_id.clone(), account, install);
         Ok(())
     }
 
+    /// `agreed` is where it goes, if the user allowed it already.
     fn begin_from_chat(
         &mut self,
-        package: ChatPackage,
+        ChatPackage { install: package, .. }: ChatPackage,
         request: &HubInstallRequest,
         project: Option<CanonicalDirectory>,
         account: AccountEpoch,
-        allowed: &Mutex<AllowedInstalls>,
+        agreed: Option<InstallScope>,
     ) -> Goes<CustomizationError> {
         let definition = &package.definition;
         let subject = InstallSubject::of(definition, project.as_ref());
-        let shown = request.shown.as_deref();
-        let Ok(agreed) = lock(allowed).agreed(&request.session_id, account, &subject, shown) else {
-            return Goes::failed(&CustomizationError::ConsentChanged);
-        };
         self.settle(self.last_seen).ok();
         let ask = ChatAsk {
             request: request.request_id.clone(),
@@ -106,7 +111,7 @@ impl ExtensionsHost {
             runs_code: definition.host_code,
             allowed: agreed
                 .and_then(|scope| LedgerScope::of(scope, project))
-                .map(|scope| PendingConsent::of(package.clone(), scope)),
+                .map(|scope| PendingConsent { package: package.clone(), scope }),
             of: package,
         };
         let (agreed, answer, goes) = match self.installs.ask_in_chat(ask) {
@@ -122,9 +127,11 @@ impl ExtensionsHost {
         goes
     }
 
-    /// The installs the user allowed in chats whose files are still to be fetched, once.
-    pub fn take_agreed(&mut self) -> Vec<PackageFetch> {
-        std::mem::take(&mut self.agreed)
+    /// What installs of chats go on with, once: the files of those the user allowed, and the sources of those that are
+    /// from outside.
+    pub fn take_due(&mut self) -> (Vec<PackageFetch>, Vec<UnreadInstall<HubInstallRequest>>) {
+        let unread = self.chat_installs.take_unread(|account| self.installs.is_here(account));
+        (std::mem::take(&mut self.agreed), unread)
     }
 
     /// What became of the install an engine of `account` asked for under the name in `query`.

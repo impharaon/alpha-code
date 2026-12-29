@@ -20,10 +20,23 @@ pub(super) const HUB_SAYS: &[u8] =
 const CLAUDE_COMMIT: &str = "b5b01ac4f889fec0c4c6bb89f27ca7c8574473f6";
 const CLAUDE_PAGE: &str = "https://github.com/anthropics/claude-plugins-official";
 pub(super) const RELAY: &str = "https://relay.example.com";
+/// The package of npm that was recorded, and the plugin of the marketplace that a command finds.
+pub(crate) const HUB_ID: &str = "npm:opencode-skills-hub@0.0.5";
+pub(crate) const XCODE_ID: &str = "marketplace:claude:anthropics/claude-plugins-official#xcode";
+/// A server of the registry that Docker runs, and where its image says what it holds.
+pub(crate) const SPOTDB_ID: &str = "mcp-registry:ai.aliengiraffe/spotdb@0.1.0";
+pub(crate) const SPOTDB_IMAGE: &str = "https://registry-1.docker.io/v2/aliengiraffe/spotdb/manifests/0.1.0";
+const SPOTDB: &[u8] =
+    include_bytes!("../../../../../packages/ext/test-fixtures/plugin-helper/registry/spotdb-registry-version.json");
+/// One that is a program of this computer.
+pub(crate) const FIGMA_ID: &str = "mcp-registry:io.github.GLips/Figma-Context-MCP@0.13.2";
+const FIGMA: &[u8] = include_bytes!(
+    "../../../../../packages/ext/test-fixtures/plugin-helper/registry/figma-context-registry-version.json"
+);
 
 /// The network and the disk as a test wants them. What nobody put there is not there.
-pub(super) struct Web {
-    pub lists: Lists,
+pub(crate) struct Web {
+    pub kept: Kept,
     answers: RefCell<BTreeMap<String, Result<Vec<u8>, FetchFault>>>,
     /// What a server says to whoever shows this pass.
     servers: RefCell<BTreeMap<(String, Option<String>), Answer>>,
@@ -38,7 +51,7 @@ pub(super) struct Web {
 impl Default for Web {
     fn default() -> Self {
         Self {
-            lists: Lists::default(),
+            kept: Kept::default(),
             answers: RefCell::default(),
             servers: RefCell::default(),
             folders: RefCell::default(),
@@ -50,6 +63,27 @@ impl Default for Web {
 }
 
 impl Web {
+    /// Where our own host has `path`.
+    pub fn here(path: &str) -> String {
+        format!("{RELAY}/{path}")
+    }
+
+    /// The marketplace for Claude, a package of npm and two servers of the registry, as they answered.
+    pub fn recorded() -> Self {
+        let (web, list) = (Self::default(), ".claude-plugin/marketplace.json");
+        let Unpacked { mut tree, .. } = unpack(CLAUDE, LARGEST_FOLDER).unwrap();
+        let Some(Node::File { content, .. }) = tree.remove(list) else { panic!("no list") };
+        let official = "anthropics/claude-plugins-official";
+        web.put(&Self::here(&format!("raw/{official}/main/{list}")), &content);
+        web.put(&Self::here(&format!("codeload/{official}/tar.gz/refs/heads/main")), CLAUDE);
+        web.put(&Self::here("npmjs/opencode-skills-hub/0.0.5"), HUB_SAYS);
+        web.put(&Self::here("npmjs/opencode-skills-hub/-/opencode-skills-hub-0.0.5.tgz"), HUB);
+        let registry = |server: &str| Self::here(&format!("mcp-registry/v0.1/servers/{server}"));
+        web.put(&registry("ai.aliengiraffe%2Fspotdb/versions/0.1.0"), SPOTDB);
+        web.put(&registry("io.github.GLips%2FFigma-Context-MCP/versions/0.13.2"), FIGMA);
+        web
+    }
+
     pub fn put(&self, url: &str, content: &[u8]) {
         self.answers.borrow_mut().insert(url.to_owned(), Ok(content.to_vec()));
     }
@@ -117,8 +151,8 @@ impl SourcePorts for Web {
         MonotonicInstant::from_nanos(u64::try_from(self.now.get().as_nanos()).unwrap())
     }
 
-    fn lists(&self) -> &Lists {
-        &self.lists
+    fn kept(&self) -> &Kept {
+        &self.kept
     }
 
     fn clone_repository(&self, url: &str) -> Result<(Tree, String), String> {

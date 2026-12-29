@@ -5,13 +5,15 @@ use super::super::archive::{Unpacked, unpack};
 use super::super::market::LISTS;
 use super::super::searched::{Installed, REMEMBERED, SearchedSources, Searches, SourceSaid, candidates};
 use super::super::tests::{CLAUDE, CODEX, HUB, HUB_SAYS, RELAY, Web};
-use super::super::{LARGEST_FOLDER, Plugin};
+use super::super::{Kept, LARGEST_FOLDER, Plugin};
 use super::*;
 use crate::catalog::CatalogPackage;
+use crate::catalog_shelf::CatalogShelf;
 use crate::chat_install::{AskedInstall, ChatInstallFailure};
 use crate::conversion::plugin::Node;
 use crate::definition::PackageDefinition;
 use crate::own_plugin::Draft;
+use crate::to_install::Here;
 
 const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
 const CLAUDE_LIST: &str = "raw/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json";
@@ -643,18 +645,22 @@ fn a_source_that_did_not_answer_is_not_one_that_has_nothing() {
     searches.keep(String::from("two"), SearchedSources::of(&search, None));
     let were_all = |name: &str| searches.of(name).map(SearchedSources::were_all_searched);
     assert_eq!(["one", "two", "three"].map(were_all), [Some(true), Some(false), None]);
-    // Only after such a one the assistant makes a plugin. What somebody has can be asked for at any time.
-    let made = |searches: &Searches, search: &str| {
-        AskedInstall::Made { search, draft: Draft::default() }.is_due(searches).map_err(|not| not.failure)
+    // Only after such a one something the assistant made is looked at. What somebody has can be asked for at any time.
+    let shelf = CatalogShelf::default();
+    let here = Here { shelf: &shelf, others: Vec::new(), parts: Box::new(|_| Vec::new()) };
+    let why_not = |searches: &Searches, asked: AskedInstall<'_>| {
+        asked.install(&here, searches, &|_| None).err().unwrap().why.failure
     };
-    let not = Err(ChatInstallFailure::NotSearched);
-    assert_eq!(["one", "two", "three"].map(|name| made(&searches, name)), [Ok(()), not, not]);
-    assert_eq!(AskedInstall::Listed("mcp:kit").is_due(&searches), Ok(()));
+    let made = |searches: &Searches, search| why_not(searches, AskedInstall::Made { search, draft: Draft::default() });
+    use ChatInstallFailure::{InvalidDraft, NotSearched, SourceUnreachable};
+    assert_eq!(["one", "two", "three"].map(|name| made(&searches, name)), [InvalidDraft, NotSearched, NotSearched]);
+    let listed = AskedInstall::Listed { id: "mcp:kit", needs: serde_json::Map::new() };
+    assert_eq!(why_not(&searches, listed), SourceUnreachable);
     // What was looked for long ago is forgotten.
     for at in 0..REMEMBERED {
         searches.keep(at.to_string(), SearchedSources::of(&search, Some(0)));
     }
-    assert_eq!(["one", "0"].map(|name| made(&searches, name)), [not, Ok(())]);
+    assert_eq!(["one", "0"].map(|name| made(&searches, name)), [NotSearched, InvalidDraft]);
 }
 
 // ── What is taken ───────────────────────────────────────────────────────────────────────────
@@ -695,7 +701,7 @@ fn one_of_a_marketplace_is_taken_as_it_was_shown() {
         "./external_plugins/github".into();
     put(&web, &here(CLAUDE_LIST), &other);
     let mut web = web;
-    web.lists = Lists::default();
+    web.kept = Kept::default();
     let shown = Hit::find(id, &web).unwrap().unwrap();
     assert_ne!(shown, context7);
     assert_eq!(taken(&shown, &web).unwrap_err(), SourceRefusal::Changed);

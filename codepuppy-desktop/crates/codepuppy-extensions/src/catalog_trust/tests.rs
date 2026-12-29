@@ -14,7 +14,6 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Redacted};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::assistant::{Origin, Place};
 use crate::catalog_shelf::CatalogShelf;
 use crate::chat_install::{AskedInstall, ChatInstallFailure, NoInstall};
 use crate::conversion::ConvertedPlugin;
@@ -24,8 +23,10 @@ use crate::facts::PackageFacts;
 use crate::foreign::SecretValue;
 use crate::kept_catalog::KeptCatalog;
 use crate::own_plugin::Draft;
-use crate::provenance::InstalledAs;
+use crate::provenance::{InstalledAs, SourceKind};
+use crate::sources::searched::Searches;
 use crate::tests::Ledger;
+use crate::to_install::{Here, PackageSource};
 use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
 
 const T0: i64 = 1_700_000_000_000;
@@ -724,6 +725,9 @@ fn what_somebody_chose_is_the_one_of_the_catalogue_unless_it_is_there_or_brings_
     let there = |is_there: bool| is_there.then_some((&own, &listed.facts));
     assert_eq!(InstalledAs::of(&found, &shelf, there(false)), Ok(InstalledAs::Listed(listed.definition.id.clone())));
     assert_eq!(InstalledAs::of(&found, &shelf, there(true)), Ok(InstalledAs::Itself));
+    let placed = beside_nothing(&shelf).place(found.clone(), &serde_json::Map::new()).unwrap();
+    assert_eq!(placed.definition.digest, listed.definition.digest);
+    assert!(matches!(placed.source, PackageSource::Catalog(_)), "its publication vouches for it");
     let value = SecretValue::new(Redacted::new(String::from("FAKE-in-the-folder")));
     found.secrets.push(ExtractedSecret { need_id: String::from("need_1"), label: String::from("Key"), value });
     assert_eq!(InstalledAs::of(&found, &shelf, there(false)), Ok(InstalledAs::Itself));
@@ -770,6 +774,11 @@ fn a_chat_finds_and_is_offered_only_what_can_be_installed() {
     assert_eq!(of(&shelf), (found(&["mcp:fetch"]), [unknown, is_offered, unknown, unknown]));
 }
 
+/// Where nothing is installed yet.
+fn beside_nothing(shelf: &CatalogShelf) -> Here<'_> {
+    Here { shelf, others: Vec::new(), parts: Box::new(|_| Vec::new()) }
+}
+
 /// BR-08 of `plugin-helper-and-hub`: what the assistant made is the user's own, unless the catalogue has the same.
 #[test]
 fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
@@ -782,30 +791,33 @@ fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
         files: vec![(String::from(".mcp.json"), servers)],
         ..Draft::default()
     };
+    let own = draft.package(&beside_nothing(&shelf), &|_| None).unwrap().definition;
     let made = AskedInstall::Made { search: "search-1", draft };
+    let listed = |id: &'static str| AskedInstall::Listed { id, needs: serde_json::Map::new() };
     let of = |shelf: &CatalogShelf, asked: &AskedInstall<'_>| {
-        let found = asked.package(shelf, [], |_| Vec::new(), &|_| None);
-        found.map(|package| (package.definition.id.as_str().to_owned(), package.plan("en").origin))
+        let shown = asked.shown(&beside_nothing(shelf), &Searches::default(), &|_| None, "en")?;
+        Ok((shown.id.as_str().to_owned(), shown.plan.from))
     };
     let nothing = |failure| Err(NoInstall { failure, detail: String::from("the catalog does not offer this package") });
-    let own = made.package(&shelf, [], |_| Vec::new(), &|_| None).unwrap();
-    assert_eq!(of(&shelf, &made), Ok((own.definition.id.as_str().to_owned(), Origin::Own)));
-    assert_eq!(of(&shelf, &AskedInstall::Listed("mcp:kit")), nothing(ChatInstallFailure::SourceUnreachable));
+    assert_eq!(of(&shelf, &made), Ok((own.id.as_str().to_owned(), SourceKind::Own)));
+    assert_eq!(of(&shelf, &listed("mcp:kit")), nothing(ChatInstallFailure::SourceUnreachable));
 
-    let mut listed: Value = serde_json::from_str(&own.definition.json).unwrap();
-    listed["id"] = json!("mcp:kit");
-    listed["source"] = json!({ "kind": "listing", "locator": "mcp:kit" });
+    let mut manifest: Value = serde_json::from_str(&own.json).unwrap();
+    manifest["id"] = json!("mcp:kit");
+    manifest["source"] = json!({ "kind": "listing", "locator": "mcp:kit" });
     let mut payload: Value = serde_json::from_slice(&listing(&w.first.version, 1)).unwrap();
-    let listed = json!({ "id": "mcp:kit", "minKernelRevision": 9, "manifest": listed });
-    payload["packages"].as_array_mut().unwrap().push(listed);
+    let kit = json!({ "id": "mcp:kit", "minKernelRevision": 9, "manifest": manifest });
+    payload["packages"].as_array_mut().unwrap().push(kit);
     w.first.payload = payload.to_string().into_bytes();
     refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
-    let from_catalogue = Ok((String::from("mcp:kit"), Origin::At(Place::Catalog)));
-    assert_eq!(
-        [&made, &AskedInstall::Listed("mcp:kit")].map(|asked| of(&shelf, asked)),
-        [from_catalogue.clone(), from_catalogue]
-    );
-    assert_eq!(of(&shelf, &AskedInstall::Listed("mcp:gone")), nothing(ChatInstallFailure::UnknownId));
+    let from_catalogue = Ok((String::from("mcp:kit"), SourceKind::Catalog));
+    // The catalogue says itself what its connector needs.
+    let needs = json!({ "loopbackPorts": [9876] }).as_object().unwrap().clone();
+    let with_needs = AskedInstall::Listed { id: "mcp:kit", needs };
+    for asked in [&made, &listed("mcp:kit"), &with_needs] {
+        assert_eq!(of(&shelf, asked), from_catalogue, "{asked:?}");
+    }
+    assert_eq!(of(&shelf, &listed("mcp:gone")), nothing(ChatInstallFailure::UnknownId));
 }
 
 /// What the assistant calls a connector is nobody's choice. Everything else of it is what the user allowed: with another
@@ -816,7 +828,7 @@ fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_mor
     w.first.payload = listing(&w.first.version, usize::MAX);
     let mut shelf = CatalogShelf::new(vec![w.a.root()]);
     refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
-    let origin = |called: &str, arguments: &[&str], environment: Value, needs: Value| {
+    let from = |called: &str, arguments: &[&str], environment: Value, needs: Value| {
         let server = json!({ "command": "uvx", "args": arguments, "env": environment });
         let servers = json!({ "mcpServers": { called: server } }).to_string();
         let draft = Draft {
@@ -826,11 +838,11 @@ fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_mor
             needs: needs.as_object().unwrap().clone(),
         };
         let made = AskedInstall::Made { search: "search-1", draft };
-        made.package(&shelf, [], |_| Vec::new(), &|_| None).unwrap().plan("en").origin
+        made.shown(&beside_nothing(&shelf), &Searches::default(), &|_| None, "en").unwrap().plan.from
     };
     let (with, server, none) = ("--with=mcp==1.29.0", "mcp-server-fetch@2026.6.4", json!({}));
     for called in ["fetch", "web"] {
-        assert_eq!(origin(called, &[with, server], none.clone(), none.clone()), Origin::At(Place::Catalog), "{called}");
+        assert_eq!(from(called, &[with, server], none.clone(), none.clone()), SourceKind::Catalog, "{called}");
         for (arguments, environment, needs) in [
             (&["--python=3.12", with, server][..], none.clone(), none.clone()),
             (&[with, "mcp-server-fetch@2026.6.5"], none.clone(), none.clone()),
@@ -838,7 +850,7 @@ fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_mor
             (&[with, server], none.clone(), json!({ "loopbackPorts": [8080] })),
         ] {
             let told = format!("{called} {arguments:?} {environment} {needs}");
-            assert_eq!(origin(called, arguments, environment, needs), Origin::Own, "{told}");
+            assert_eq!(from(called, arguments, environment, needs), SourceKind::Own, "{told}");
         }
     }
 }

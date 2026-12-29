@@ -190,7 +190,10 @@ impl<S: UseCase> Job<S> {
     }
 }
 
-fn told<S: UseCase>(end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static) -> Settle<S> {
+/// The end of a job of which its window hears nothing by itself.
+pub(super) fn told<S: UseCase>(
+    end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static,
+) -> Settle<S> {
     Box::new(move |own, standing, effects| {
         end(own, standing, effects);
         None

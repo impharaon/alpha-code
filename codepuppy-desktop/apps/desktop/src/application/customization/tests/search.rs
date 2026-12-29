@@ -12,9 +12,9 @@ use super::*;
 use crate::application::input::tests::run_tool;
 
 /// Our own host has every source.
-const HOST: &str = "https://github-hk.codepuppy.cn";
+pub(super) const HOST: &str = "https://github-hk.codepuppy.cn";
 const FIGMA: &str = "mcp-registry:com.figma.mcp/mcp@1.0.3";
-const CONTEXT7: &str = "marketplace:claude:anthropics/claude-plugins-official#context7";
+pub(super) const CONTEXT7: &str = "marketplace:claude:anthropics/claude-plugins-official#context7";
 const HUB: &str = "npm:opencode-skills-hub@0.0.5";
 
 fn claude_list() -> String {

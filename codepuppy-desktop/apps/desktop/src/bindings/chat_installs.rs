@@ -3,8 +3,9 @@
 
 use codepuppy_contracts::entities::{InstallScope, ProjectId};
 use codepuppy_contracts::session::InstallCall;
-use codepuppy_extensions::assistant::{InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
+use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches};
 use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat};
+use codepuppy_extensions::provenance::SourceKind;
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_ui::components::{Mark, Status};
 use codepuppy_ui::{BrandName, I18nCatalog, IconName, Locale, Message};
@@ -46,10 +47,8 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
         Some(Publisher::CodePuppy) => Message::InstallFromCodePuppy,
         Some(Publisher::Official) => Message::InstallFromOfficial,
         Some(Publisher::Community) => Message::InstallFromCommunity,
-        None => match plan.origin {
-            Origin::At(Place::Catalog) => Message::InstallFromHub,
-            Origin::Own => Message::CustomizationSourceOwn,
-        },
+        None if plan.from == SourceKind::Catalog => Message::InstallFromHub,
+        None => source(plan.from),
     });
     let said = [
         (Message::InstallSource, source.to_owned()),
@@ -174,6 +173,10 @@ pub(crate) fn card(call: &InstallCall, known: &Known<'_>, catalog: &I18nCatalog)
     let from = match call.source.as_deref() {
         Some("catalog") => Some(Message::InstallFromHub),
         Some("created") => Some(Message::CustomizationSourceOwn),
+        Some("claude-marketplace") => Some(Message::CustomizationSourceClaude),
+        Some("codex-marketplace") => Some(Message::CustomizationSourceCodex),
+        Some("opencode-npm") => Some(Message::CustomizationSourceNpm),
+        Some("mcp-registry") => Some(Message::CustomizationSourceRegistry),
         _ => None,
     };
     let from = from.map(|from| (IconName::CircleHelp, catalog.text(from).to_owned()));
@@ -264,7 +267,7 @@ mod tests {
     fn the_card_of_an_install_says_whom_it_is_from_what_it_brings_and_what_it_goes_to() {
         let plan = InstallPlan {
             name: "数据库".into(),
-            origin: Origin::At(Place::Catalog),
+            from: SourceKind::Catalog,
             kind: PackageKind::Package,
             publisher: Some(Publisher::Community),
             connectors: 2,
@@ -306,8 +309,15 @@ mod tests {
         let en = I18nCatalog::new(Locale::EnUs);
         assert_eq!(subject(&bare, &en).1, "the 数据库 skill");
         assert_eq!(lines(&bare, &en), ["Source: Customization center", "Contents: Skills: 1"]);
-        let own = InstallPlan { origin: Origin::Own, ..bare };
-        assert_eq!(lines(&own, &zh), ["来源：我的插件", "内容：1 个技能"]);
+        for (from, words) in [
+            (SourceKind::Own, "来源：我的插件"),
+            (SourceKind::ClaudeMarket, "来源：Claude 插件市场"),
+            (SourceKind::CodexMarket, "来源：Codex 插件市场"),
+            (SourceKind::Npm, "来源：npm 插件包"),
+            (SourceKind::Registry, "来源：官方 MCP"),
+        ] {
+            assert_eq!(lines(&InstallPlan { from, ..bare.clone() }, &zh), [words, "内容：1 个技能"]);
+        }
     }
 
     /// What a card of `call` shows where `installed` is, as far as `ledger` was read: what it says of the extension and
@@ -357,10 +367,18 @@ mod tests {
             let failed = says(InstallStage::Failed(Some(code.to_owned())));
             assert_eq!(failed, ["Git", why, "", "", "未能安装", help], "{code}");
         }
-        let own = InstallCall { source: Some("created".into()), ..call(InstallStage::Asks) };
-        assert_eq!(shown(&own, Vec::new(), Reading::Known)[2], "我的插件");
-        let unnamed = InstallCall { source: Some("npm".into()), ..call(InstallStage::Asks) };
-        assert_eq!(shown(&unnamed, Vec::new(), Reading::Known)[2], "", "nobody knows where it is from");
+        for (source, words) in [
+            ("created", "我的插件"),
+            ("claude-marketplace", "Claude 插件市场"),
+            ("codex-marketplace", "Codex 插件市场"),
+            ("opencode-npm", "npm 插件包"),
+            ("mcp-registry", "官方 MCP"),
+            // Nobody knows where it is from.
+            ("npm", ""),
+        ] {
+            let call = InstallCall { source: Some(source.into()), ..call(InstallStage::Asks) };
+            assert_eq!(shown(&call, Vec::new(), Reading::Known)[2], words, "{source}");
+        }
     }
 
     /// That one was installed stays true, whatever the extension is now (AC-10 of the execution feedback).

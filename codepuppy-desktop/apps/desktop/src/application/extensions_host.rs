@@ -75,9 +75,7 @@ use codepuppy_extensions::catalog_trust::{
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
-use codepuppy_extensions::chat_install::{
-    ChatInstall, ChatInstalls, ChatPackage, InChat, InstallFailure, InstallFault, PackageSource,
-};
+use codepuppy_extensions::chat_install::{ChatInstall, ChatInstalls, InChat, InstallFailure, InstallFault};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, ConnectionRecordV1, ConnectionRefusal, Connections, NoSignIn,
     SignInCandidate, is_signed_in, next_sign_in, outstanding, sign_in_of,
@@ -97,7 +95,7 @@ use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_sto
 use codepuppy_extensions::foreign_import::{
     CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, ForeignBatchItem, ForeignFailure, ForeignInstallDecision,
     ForeignInstallErrorKind, ForeignTargetScope, decide_foreign_install, plan_foreign_install_config,
-    prepare_foreign_secrets, project_existing_entries,
+    project_existing_entries,
 };
 use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
@@ -115,7 +113,6 @@ use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, L
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
-use codepuppy_extensions::provenance::InstalledAs;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
 pub use codepuppy_extensions::secrets::PackageCredential;
@@ -134,6 +131,7 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
+use codepuppy_extensions::to_install::{Files, Here, Keys, PackageSource, PlaceRefusal, ToInstall};
 use codepuppy_extensions::written::{WrittenConnectors, WrittenState};
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
@@ -242,6 +240,8 @@ pub enum CustomizationError {
     Archive(ArchiveRefusal),
     #[error("the converted plugin was refused")]
     Import(ConversionRefusal),
+    #[error(transparent)]
+    Place(#[from] PlaceRefusal),
     #[error("the file to import cannot be read")]
     ImportUnread(PreviewReadError),
     #[error(transparent)]
@@ -350,6 +350,8 @@ pub struct RequestedView {
     /// The engine's own name for it.
     pub request: String,
     pub definition: Arc<PackageDefinition>,
+    /// What of an extension from outside is not here, or not as it was.
+    pub notices: Vec<ConversionNotice>,
     /// The project it is for; `None` for all of them.
     pub directory: Option<CanonicalDirectory>,
 }
@@ -864,9 +866,6 @@ impl CatalogFetch {
     }
 }
 
-type Files = BTreeMap<String, Vec<u8>>;
-type Keys = BTreeMap<String, Redacted<String>>;
-
 /// What an install was agreed to as. It goes with the install through every step of it.
 struct InstallOrder {
     scope: LedgerScope,
@@ -1074,33 +1073,8 @@ impl PackageCredentials {
 
 /// What an install goes on with once the user agrees to it.
 struct PendingConsent {
-    definition: Arc<PackageDefinition>,
-    fields: Vec<FieldMatch>,
-    notices: Vec<ConversionNotice>,
+    package: ToInstall,
     scope: LedgerScope,
-    source: PackageSource,
-}
-
-impl PendingConsent {
-    fn of(ChatPackage { definition, source }: ChatPackage, scope: LedgerScope) -> Self {
-        Self { definition, fields: Vec::new(), notices: Vec::new(), scope, source }
-    }
-}
-
-/// A `plugin` from elsewhere, as it is installed in `scope`: with what became of its `fields`, as far as somebody asked,
-/// and the `keys` that stood in it. What a field says of itself is not noted a second time.
-fn imported(
-    plugin: ConvertedPlugin,
-    fields: Vec<FieldMatch>,
-    keys: Keys,
-    scope: LedgerScope,
-) -> Result<PendingConsent, CustomizationError> {
-    let accepted = plugin.accept().map_err(CustomizationError::Import)?;
-    let source = PackageSource::Import(accepted.files, keys);
-    let mut notices = accepted.notices;
-    let is_said = |field: &String| fields.iter().any(|own| own.field == *field && own.becomes.is_err());
-    notices.retain(|notice| !notice.field.as_ref().is_some_and(is_said));
-    Ok(PendingConsent { definition: Arc::new(accepted.definition), fields, notices, scope, source })
 }
 
 /// Where the packages of the data root live.
@@ -1135,7 +1109,7 @@ pub struct ExtensionsHost {
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
     /// What the page asks about for a chat is pinned to what the catalog offered when that asked.
-    installs: InstallDesk<PendingConsent, ChatPackage, CustomizationError>,
+    installs: InstallDesk<PendingConsent, ToInstall, CustomizationError>,
     /// Of those on their way, the ones the user allowed in chats whose files nobody fetches yet.
     agreed: Vec<PackageFetch>,
     /// The installs chats asked for, for whoever asks what became of one.
@@ -1866,15 +1840,15 @@ impl ExtensionsHost {
             }
         });
         let consents = self.installs.asked_in_windows().map(|(window, waiting)| {
-            let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
-            let definition = Arc::clone(&waiting.definition);
-            let (fields, notices) = (waiting.fields.clone(), waiting.notices.clone());
+            let ToInstall { definition, fields, notices, .. } = waiting.package.clone();
+            let key = PackageKey { id: definition.id.clone(), scope: waiting.scope.install_scope() };
             (window, ConsentView { key, definition, fields, notices })
         });
         let starts = self.starts();
         let requested = self.installs.asked_in_chats().map(|(request, subject, package)| RequestedView {
             request: request.to_owned(),
             definition: Arc::clone(&package.definition),
+            notices: package.notices.clone(),
             directory: subject.project.clone(),
         });
         ExtensionsView {
@@ -2188,8 +2162,8 @@ impl ExtensionsHost {
     /// What extensions from outside the catalogue are read by.
     pub(super) fn sources(&self) -> SystemSources {
         let CustomizationServices { http, terms, .. } = &self.services;
-        let lists = self.searches.lists.clone();
-        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone(), lists)
+        let kept = self.searches.kept.clone();
+        SystemSources::new(Arc::clone(http), |content| parse_jsonc(content).ok(), terms.clone(), kept)
     }
 
     /// What a refresh asks the published catalog for.
@@ -2323,10 +2297,7 @@ impl ExtensionsHost {
     ) -> Result<InstallStep, CustomizationError> {
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
-        let definition = Arc::new(offer.package.definition.clone());
-        let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, fields: Vec::new(), notices: Vec::new(), scope, source };
-        self.request(by, open, install, false)
+        self.request(by, open, PendingConsent { package: offer.into(), scope }, false)
     }
 
     /// Asks a window to agree to a plugin converted from another ecosystem. Nothing of it is written
@@ -2339,26 +2310,21 @@ impl ExtensionsHost {
         fields: Vec<FieldMatch>,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        self.request(by, open, imported(plugin, fields, Keys::new(), scope)?, true)
+        let package = ToInstall::imported(plugin, fields).map_err(CustomizationError::Import)?;
+        self.request(by, open, PendingConsent { package, scope }, true)
     }
 
-    /// Starts the install of an extension a window got from a source as [`Self::request_install`] starts one: as the
-    /// catalogue's own where that is the same, or in the place of one from elsewhere that is.
+    /// Starts the install of an extension a window got from a source as [`Self::request_install`] starts one, beside what
+    /// is here already ([`Here::place`]).
     pub fn request_found(
         &mut self,
         by: (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
-        mut made: ConvertedLocal,
+        made: ConvertedLocal,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        let installed_as = InstalledAs::of(&made, &self.shelf, self.committed.others());
-        match installed_as.map_err(CustomizationError::Import)? {
-            InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
-            InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
-            InstalledAs::Itself => {}
-        }
-        let keys = prepare_foreign_secrets(&made.secrets).map_err(CustomizationError::Setting)?;
-        self.request(by, open, imported(made.plugin, Vec::new(), keys, scope)?, false)
+        let package = self.here(scope.project_path()).place(made, &Map::new())?;
+        self.request(by, open, PendingConsent { package, scope }, false)
     }
 
     /// Goes on with `install`, once the user of `window` agreed where that `needs_consent` or runs its own code.
@@ -2372,7 +2338,7 @@ impl ExtensionsHost {
         if !self.installs.is_here(account) {
             return Err(CustomizationError::ConsentChanged);
         }
-        let (definition, project) = (&install.definition, install.scope.project_path());
+        let (definition, project) = (&install.package.definition, install.scope.project_path());
         let subject = InstallSubject::of(definition, project);
         if let Some(install) = self.installs.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
@@ -2394,7 +2360,7 @@ impl ExtensionsHost {
         consent: InstallConsent,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        let PendingConsent { definition, scope, source, .. } = agreed;
+        let PendingConsent { package: ToInstall { definition, source, .. }, scope } = agreed;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         if self.decide_now(&definition, scope.project_path(), consent, false)? == InstallDecision::IsThere {
             // A key that is another one by now changes nothing else about it.
@@ -2431,7 +2397,7 @@ impl ExtensionsHost {
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
         let (package, answer) = self.installs.confirm(request, account).ok_or(CustomizationError::RequestGone)?;
-        self.go_on(PendingConsent::of(package, scope), answer, InstallConsent::Definition, account)
+        self.go_on(PendingConsent { package, scope }, answer, InstallConsent::Definition, account)
     }
 
     /// Nothing comes of what the engine asked for under `request`: the user declined it, or nobody can

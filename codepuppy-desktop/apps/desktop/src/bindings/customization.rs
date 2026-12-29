@@ -536,6 +536,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let requested = view.requested.first().map(|asked| {
         let text = asked.definition.text(language);
         InstallPrompt {
+            notes: asked.notices.iter().map(|notice| sources::note(&say, notice)).collect(),
             request: asked.request.clone(),
             name: text.name.clone(),
             description: text.description.clone(),

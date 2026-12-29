@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::PackageId;
 
-use super::search::{Lists, Outside, Search};
+use super::Kept;
+use super::search::{Outside, Search};
 use crate::assistant::Found;
 use crate::catalog::CatalogPackage;
 use crate::facts::PackageFacts;
@@ -126,8 +127,7 @@ pub const REMEMBERED: usize = 256;
 /// What is kept of the sources for as long as the app runs.
 #[derive(Clone, Debug, Default)]
 pub struct Searches {
-    /// What the official marketplaces have.
-    pub lists: Lists,
+    pub kept: Kept,
     of_assistant: VecDeque<(String, SearchedSources)>,
 }
 

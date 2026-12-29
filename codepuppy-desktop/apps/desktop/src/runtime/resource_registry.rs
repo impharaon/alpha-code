@@ -361,23 +361,15 @@ pub enum FenceChange {
 
 /// Set when nobody needs a start any more. A driver checks it between steps and gives up early.
 #[derive(Clone, Debug, Default)]
-pub struct CancelFlag {
-    is_set: Arc<AtomicBool>,
-    of_all: Option<Arc<AtomicBool>>,
-}
+pub struct CancelFlag(Arc<AtomicBool>);
 
 impl CancelFlag {
     pub fn is_cancelled(&self) -> bool {
-        self.is_set.load(Ordering::SeqCst) || self.of_all.as_ref().is_some_and(|all| all.load(Ordering::SeqCst))
-    }
-
-    /// The flag of one of the attempts of a start: it is given up with that, or alone for another one.
-    pub(crate) fn of_an_attempt(&self) -> Self {
-        Self { is_set: Arc::default(), of_all: Some(Arc::clone(&self.is_set)) }
+        self.0.load(Ordering::SeqCst)
     }
 
     pub(crate) fn cancel(&self) {
-        self.is_set.store(true, Ordering::SeqCst);
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -691,6 +683,7 @@ struct Waiter<H> {
     owner: LeaseOwner,
     activation: ActivationRecord,
     asked_at: MonotonicInstant,
+    wait_ms: u32,
     deadline: MonotonicInstant,
     decided: Option<Result<Leased<H>, AcquireError>>,
 }
@@ -1023,7 +1016,15 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         }
         state.waiters.insert(
             waiter,
-            Waiter { key, owner, activation, asked_at: now, deadline: after_millis(now, wait_ms), decided: None },
+            Waiter {
+                key,
+                owner,
+                activation,
+                asked_at: now,
+                wait_ms,
+                deadline: after_millis(now, wait_ms),
+                decided: None,
+            },
         );
         Ok(Acquisition::Waiting(waiter))
     }
@@ -1533,6 +1534,40 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
     /// longer in force. Its key stays, so the next request gets a new instance once this one is gone.
     pub fn retire(&self, key: &ResourceKey, generation: LeaseGeneration) -> bool {
         self.fence_if(key, |slot| slot.is_ready_at(generation))
+    }
+
+    /// Has another instance take the place of the one of `key` that runs or starts, whoever holds it. Whoever waits goes on
+    /// waiting, as long as they asked for from now on, and gets the next one: also who was given this one and did not
+    /// pick it up yet. Whether it was handed out or gives way is decided here alone. Returns which one ran.
+    pub fn replace(&self, key: &ResourceKey) -> Option<LeaseGeneration> {
+        let mut effects = Vec::new();
+        let ran = {
+            let (now, mut state) = (self.now(), self.lock());
+            let State { slots, waiters, .. } = &mut *state;
+            let slot = slots.get_mut(key)?;
+            for (id, waiter) in waiters.iter_mut().filter(|(_, waiter)| &waiter.key == key) {
+                match waiter.decided.take() {
+                    Some(Err(error)) => {
+                        waiter.decided = Some(Err(error));
+                        continue;
+                    }
+                    Some(Ok(leased)) => _ = slot.leases.remove(&leased.lease.lease_id),
+                    None => {}
+                }
+                slot.waiting.insert(*id);
+                waiter.deadline = after_millis(now, waiter.wait_ms);
+            }
+            let ran = (slot.state() == RuntimeState::Ready).then_some(slot.generation);
+            if matches!(slot.state(), RuntimeState::Starting | RuntimeState::Ready)
+                && slot.step(RuntimeEvent::Invalidate, &self.inner.diagnostics).is_ok()
+            {
+                self.begin_stop(&mut state, key, StopReason::Fenced, &mut effects);
+            }
+            ran
+        };
+        self.inner.changed.notify_all();
+        self.run(effects);
+        ran
     }
 
     /// [Stops](Self::retire) the instance of `generation` also while it is still starting: who waits for it is

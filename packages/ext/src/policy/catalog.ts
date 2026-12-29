@@ -13,7 +13,10 @@
 //     identity-axis `permission.assert` is judged by (gate.ts).
 // The rules must come after every configured rule (OpenCode appends config `permissions` in an internal plugin that
 // activates after configured plugins, packages/core/src/config/plugin/agent.ts), so the transform is registered once
-// plugin activation has settled (`ensureTail`), which also puts it after the extension's own transforms.
+// plugin activation has settled (`settle`), which also puts it after the extension's own transforms. A later activation loads
+// that internal plugin again, behind these rules, when a plugin before it changed (an extension with plugin code is switched
+// off). So they are placed anew after every activation (plugin.ts), and since its event may come later than the next call,
+// every judgement first makes sure that they stand last (`settle`).
 // `session.hook.context` (and `compaction` / `generate`, which carry the same tools) is the second layer for the request
 // in flight: it removes denied direct tools, and while the tail rules are not in place yet it removes the Code Mode runner
 // for that request (fail-closed).
@@ -25,6 +28,7 @@ import type { ToolPolicySnapshot } from "./resolver"
 import type { PermissionCache } from "../../../util/src/codepuppy-permission-timing"
 import { isComputerUseSpoof, isTierReadOnlyTool, namesBundledComputerUse } from "../hub-tools"
 import { packageToolRule } from "./identity"
+import { placedLast } from "../post-activation-tail"
 import type { Invocation } from "@codepuppy/kernel"
 
 export type PackageAgentPolicy = { invocation: Pick<Invocation, "availableTools" | "deniedTools">; bindings: Readonly<Record<string, string>> }
@@ -136,7 +140,11 @@ export interface CatalogDeps {
   readonly tools: () => Promise<readonly ToolFacts[]>
   readonly snapshot: () => Promise<ToolPolicySnapshot>
   /** Registers an agent transform on the plugin scope. */
-  readonly transform: (callback: (editor: AgentEditor) => void) => Promise<unknown>
+  readonly transform: (callback: (editor: AgentEditor) => void) => Promise<{ dispose(): Promise<void> }>
+  /** The rules the engine judges each agent by now, or only `agent`'s. */
+  readonly agents: (
+    agent?: string,
+  ) => Promise<readonly { readonly id: string; readonly permissions: readonly PermissionRule[] }[]>
   readonly reload: () => Promise<void>
   readonly log: (message: string, extra?: Record<string, unknown>) => void
 }
@@ -146,22 +154,29 @@ export interface AgentEditor {
   update(id: string, update: (agent: { permissions: PermissionRule[] }) => void): void
 }
 
+const rulesText = (rules: readonly PermissionRule[]) =>
+  JSON.stringify(rules.map((rule) => [rule.action, rule.resource, rule.effect]))
+
 export function createCatalog(deps: CatalogDeps) {
   /** Each agent's configured rules as the tail transform last saw them (before Code Puppy's own). */
   const configured = new Map<string, readonly PermissionRule[]>()
+  /** Each agent's rules as the tail transform last left them, its own at the end. */
+  const left = new Map<string, string>()
   let tools: readonly ToolFacts[] = []
   let snapshot: ToolPolicySnapshot | undefined
-  let tail: "none" | "pending" | "active" = "none"
+  let tail: "none" | "active" = "none"
   let signature = ""
 
   const apply = (editor: AgentEditor) => {
     for (const agent of editor.list()) {
-      configured.set(agent.id, [...agent.permissions])
-      if (!snapshot) continue
-      const extra = catalogRules(agent.permissions, tools, snapshot, deps.packageAgent?.(agent.id))
+      const before = [...agent.permissions]
+      configured.set(agent.id, before)
+      const extra = snapshot ? catalogRules(before, tools, snapshot, deps.packageAgent?.(agent.id)) : []
+      left.set(agent.id, rulesText([...before, ...extra]))
       if (extra.length > 0) editor.update(agent.id, (draft) => draft.permissions.push(...extra))
     }
   }
+  const placeLast = placedLast({ transform: deps.transform, apply })
 
   /** Recomputes the inputs; reloads agents when they changed so the next snapshot carries the new rules. */
   const refresh = async () => {
@@ -175,23 +190,33 @@ export function createCatalog(deps: CatalogDeps) {
     return true
   }
 
-  /**
-   * Registers the tail transform; callers run after plugin activation (prompt and context hooks), so it lands after
-   * every configured rule. Returns true when this call registered it.
-   */
-  const ensureTail = async () => {
-    if (tail !== "none") return false
-    tail = "pending"
+  /** Puts the tail transform behind every other one, for the first time or again. */
+  const place = async () => {
     await refresh()
-    await deps.transform(apply)
+    await placeLast()
+    if (tail === "active") return
     tail = "active"
     deps.log("tool policy catalog rules active")
+  }
+
+  /**
+   * Makes sure that the rules of `agent` (of every agent without one) end with Code Puppy's: placed when they never were, or
+   * when something came behind them; otherwise this only compares. Returns true when this call placed them.
+   */
+  const settle = async (agent?: string) => {
+    if (
+      tail === "active" &&
+      (await deps.agents(agent)).every((item) => left.get(item.id) === rulesText(item.permissions))
+    )
+      return false
+    await place()
     return true
   }
 
   return {
     refresh,
-    ensureTail,
+    place,
+    settle,
     tailActive: () => tail === "active",
     /** The agent's rules before Code Puppy's; undefined until the tail transform has seen the agent. */
     configured: (agent: string) => configured.get(agent),
@@ -200,10 +225,10 @@ export function createCatalog(deps: CatalogDeps) {
      * judges each name against facts derived for the registry once for this request, by technical ID (#233: one derivation
      * per request, not one per tool). Says whether the rules the agents had still held (design §4.3 ⑥).
      */
-    async prune(event: { tools: Record<string, unknown> }, denied: (name: string, facts: ReadonlyMap<string, ToolFacts>) => Promise<boolean>): Promise<PermissionCache> {
-      const registeredNow = await ensureTail()
+    async prune(event: { agent: string; tools: Record<string, unknown> }, denied: (name: string, facts: ReadonlyMap<string, ToolFacts>) => Promise<boolean>): Promise<PermissionCache> {
+      const first = tail !== "active"
       // Tools registered after the first prompt (an MCP server that connected later) get their rules now (review R1 #1).
-      const changed = registeredNow || (await refresh())
+      const changed = (await settle(event.agent)) || (await refresh())
       // A registration or reload runs every plugin's agent transform, which may change what facts read (an MCP entry a plugin
       // holds): the judge reads facts derived after them, as it did deriving per tool.
       const judged = changed ? await deps.tools() : tools
@@ -217,10 +242,10 @@ export function createCatalog(deps: CatalogDeps) {
       // this request (the patch tool's per-model choice), so a later hook could name it again.
       for (const facts of tools)
         if (deniedByIdentityOnly(facts) && !held.has(facts.technicalId) && (await denied(facts.technicalId, byId))) held.add(facts.technicalId)
-      const inPlace = !registeredNow && tail === "active"
-      if (!inPlace) held.add(CODE_MODE_TOOL)
+      // The first time, this request's Code Mode catalog was built without any of the rules.
+      if (first) held.add(CODE_MODE_TOOL)
       holdOut(event, held)
-      return !inPlace ? "bypass" : changed ? "miss" : "hit"
+      return first ? "bypass" : changed ? "miss" : "hit"
     },
   }
 }

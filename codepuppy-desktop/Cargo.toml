@@ -47,8 +47,9 @@ codepuppy-storage = { path = "crates/codepuppy-storage" }
 # `rune-markdown` is the parser alone.
 # Rune features: real window surfaces (Metal, WGSL, CPU fallback), the desktop shell, text editing
 # and input methods, selection, the accessibility tree and platform accessibility, embedded fonts,
-# PNG (the letters of the system's emoji font are PNG pictures: without it they stay blank), AAT (the
-# spacing Apple's fonts give their letters: without it the system font is set too tight or too wide).
+# PNG (the letters of the system's emoji font are PNG pictures: without it they stay blank), GIF, WebP and
+# what plays one of the three (a picture of an answer that moves), AAT (the spacing Apple's fonts give their
+# letters: without it the system font is set too tight or too wide).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -57,7 +58,7 @@ thiserror = "2"
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde"] }
 raw-window-handle = "0.6"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog", "png", "aat"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog", "png", "gif", "webp", "animated", "aat"] }
 rune-objc = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 # Without its feeds, its transport and its keys: what we offer and what we trust is in our own signed manifest.

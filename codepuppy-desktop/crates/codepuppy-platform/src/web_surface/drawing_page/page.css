@@ -19,6 +19,7 @@ body {
 #place.apart .katex-display {
   margin: 0;
 }
-#place svg {
+#place svg,
+#place img {
   display: block;
 }

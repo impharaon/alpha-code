@@ -17,7 +17,7 @@ use crate::components::draw::Picture;
 use crate::components::drawings::{Drawing, DrawingKind, DrawingState, Drawn};
 use crate::i18n::Message;
 use crate::icons::IconName;
-use crate::render::{UiIntent, raster_pixels};
+use crate::render::{UiIntent, film_pixels, raster_pixels};
 use crate::theme::ColorMode;
 
 /// The size of a formula between words and of one on its own lines, in sizes of the text (`.ui-math`,
@@ -80,11 +80,12 @@ fn diagram_fault(said: &str) -> Reason {
     }
 }
 
-/// The pixels of `drawn`, and nothing to see while they are away.
+/// The pixels of `drawn`, which change by themselves where it moves, and nothing to see while they are away.
 pub(super) fn pixels(drawn: &Drawn) -> Pixels {
-    match &drawn.picture {
-        Some(Picture { width, height, rgba }) => raster_pixels(*width, *height, rgba),
-        None => Pixels::from_shared(1, 1, Arc::new([0; 4])),
+    match (&drawn.picture, &drawn.film) {
+        (Some(still), Some(film)) => film_pixels(film, still),
+        (Some(Picture { width, height, rgba }), None) => raster_pixels(*width, *height, rgba),
+        (None, _) => Pixels::from_shared(1, 1, Arc::new([0; 4])),
     }
 }
 

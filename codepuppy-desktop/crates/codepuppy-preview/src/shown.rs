@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::EngineGeneration;
 
-use crate::image::{DrawSvg, PictureRoom, SmallPicture, decode_small};
+use crate::image::{DrawMedia, PictureRoom, SmallPicture, decode_small};
 
 /// The rooms a picture is seen in small, over the text and in a message, and the one it is seen in large: at two pixels a
 /// point.
@@ -23,7 +23,7 @@ pub struct FileLook {
 
 impl FileLook {
     /// The look of a picture that `content` is, as the pages show it small: [`decode_small`].
-    pub fn of_picture(content: &[u8], draw: DrawSvg) -> FileLook {
+    pub fn of_picture(content: &[u8], draw: DrawMedia) -> FileLook {
         FileLook { bytes: u64::try_from(content.len()).ok(), picture: decode_small(content, &SMALL, draw) }
     }
 }
@@ -132,7 +132,7 @@ impl LargePicture {
     }
 
     /// What there is to see large of a picture that `content` is.
-    pub fn decode(content: &[u8], draw: DrawSvg) -> Option<SmallPicture> {
+    pub fn decode(content: &[u8], draw: DrawMedia) -> Option<SmallPicture> {
         decode_small(content, &LARGE, draw)
     }
 
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_picture_that_is_none_still_says_how_large_it_is() {
-        assert_eq!(FileLook::of_picture(b"no picture", |_| None), look(10));
-        assert_eq!(LargePicture::decode(b"no picture", |_| None), None);
+        assert_eq!(FileLook::of_picture(b"no picture", |_, _| None), look(10));
+        assert_eq!(LargePicture::decode(b"no picture", |_, _| None), None);
     }
 }

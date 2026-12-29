@@ -187,10 +187,11 @@ pub const OFFICE_LAYOUT_CSP: &str = "default-src 'none'; script-src 'self'; styl
 pub const MEDIA_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; \
      media-src blob:; connect-src 'self'; frame-src 'none'; object-src 'none'; form-action 'none'; \
      base-uri 'none'; frame-ancestors 'none'";
-/// CSP of the page that draws formulas and diagrams of an answer. Its scripts are the application's own, a diagram
-/// brings the rules for its colours, and nothing is loaded that is not in the page.
+/// CSP of the page that draws formulas, diagrams and drawings (SVG) of an answer. Its scripts are the application's own,
+/// a diagram brings the rules for its colours, an image is one that is handed in whole, and nothing is loaded that is
+/// not in the page.
 pub const DRAWING_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-     font-src data:; connect-src 'none'; img-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; \
+     font-src data:; connect-src 'none'; img-src data:; media-src 'none'; frame-src 'none'; object-src 'none'; \
      form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 /// CSP of a page the assistant wrote, while it becomes a picture. Its scripts are its own and those of the files
 /// beside it, which its scheme serves; nothing is loaded from anywhere else.

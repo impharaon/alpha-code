@@ -53,7 +53,7 @@ impl Drawer {
     fn draws(&self, source: &str, [width, height, ascent]: [f32; 3]) {
         let rgba: Arc<[u8]> = [9; 4].into();
         let picture = Some(Picture { width: 1, height: 1, rgba });
-        self.says(source, DrawingState::Drawn(Drawn { width, height, ascent, margin: 4.0, picture }));
+        self.says(source, DrawingState::Drawn(Drawn { width, height, ascent, margin: 4.0, picture, film: None }));
     }
 
     /// The sources a block shows, and how near it is.
@@ -322,7 +322,7 @@ fn pixels_that_are_away_leave_their_place_and_a_window_hears_what_is_new() {
     let before = element(&rt, &block(0)).rect;
     rt.update(|window: &mut Window, _| window.slots.redrawn(0));
     assert!(!is_stale(&rt));
-    let away = Drawn { width: 60.0, height: 40.0, ascent: 30.0, margin: 4.0, picture: None };
+    let away = Drawn { width: 60.0, height: 40.0, ascent: 30.0, margin: 4.0, picture: None, film: None };
     drawer.says("x", DrawingState::Drawn(away));
     assert!(is_stale(&rt));
     show(&mut rt, answer("$x$"));

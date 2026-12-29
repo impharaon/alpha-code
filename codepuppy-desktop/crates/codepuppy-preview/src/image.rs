@@ -31,7 +31,9 @@ mod webp;
 /// itself.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
 
-pub use svg::DrawSvg;
+/// Has the system make a picture (PNG) of a file of this format, with nothing in it that is not in the file. `None`
+/// when it cannot, or takes too long.
+pub type DrawMedia = fn(&[u8], MediaFormat) -> Option<Vec<u8>>;
 
 /// The pixels of an image as they are drawn: sRGB red, green, blue and straight alpha, rows from the top.
 #[derive(Clone, PartialEq, Eq)]
@@ -106,14 +108,16 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
 }
 
 /// The pixels of `source` with no more of them than the `rooms` need that it is seen in; `None` where
-/// [`decode_picture`] has none, but for a drawing: that one is drawn by `draw`.
-pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawSvg) -> Option<SmallPicture> {
+/// [`decode_picture`] has none, but for a drawing (SVG) and AVIF: those are drawn by `draw`.
+pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawMedia) -> Option<SmallPicture> {
     let summary = ImageSummary::of(source);
-    if summary.media_type == Some(MediaFormat::Svg.media_type()) {
+    if summary.media() == Some(MediaFormat::Svg) {
         return svg::small(source, summary.size, rooms, draw);
     }
     let cancel = CancellationToken::default();
-    let (picture, size) = (pixels_of(source, &cancel)?, summary.size?);
+    let picture = raster_of(source, draw, &cancel)?;
+    // A large AVIF is made of parts, and may say the size of one of them first.
+    let size = summary.size.filter(|_| summary.is_decoded()).unwrap_or((picture.width, picture.height));
     let (width, height) = (picture.width as usize, picture.height as usize);
     let step = rooms.iter().map(|room| room.step(picture.width, picture.height)).min().unwrap_or(1);
     if step == 1 {
@@ -125,7 +129,46 @@ pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawSvg) -> Opti
     Some(SmallPicture { picture: canvas.finish()?, size })
 }
 
-/// The same of any bytes.
+/// `source` as a page shows it in its own size, which has a point for each pixel. Of a drawing (SVG) that is the size it
+/// says, with two pixels for a point.
+pub(crate) fn decode_shown(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Option<SmallPicture> {
+    let summary = ImageSummary::of(source);
+    if summary.media() == Some(MediaFormat::Svg) {
+        return svg::small(source, summary.size, &[PictureRoom::Whole(u32::MAX, u32::MAX)], draw);
+    }
+    let picture = raster_of(source, draw, cancel)?;
+    let size = (picture.width, picture.height);
+    Some(SmallPicture { picture, size })
+}
+
+/// The drawing (SVG) `source` as a page shows it in its own size; `None` for any other image.
+pub(crate) fn for_page(source: &[u8]) -> Option<String> {
+    let summary = ImageSummary::of(source);
+    if summary.media() == Some(MediaFormat::Svg) { svg::for_page(source, summary.size) } else { None }
+}
+
+/// The pixels of any image that has some. AVIF is not decoded here: `draw` makes another of it that is.
+fn raster_of(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Option<Picture> {
+    match ImageSummary::of(source).media() {
+        Some(MediaFormat::Avif) => pixels_of(&draw(source, MediaFormat::Avif)?, cancel),
+        _ => pixels_of(source, cancel),
+    }
+}
+
+/// The size of `source` and how many pictures it has, one after the other; `None` for an image of a type that has never
+/// more than one, or whose others are not played.
+pub(crate) fn pictures_in(source: &[u8]) -> Option<((u32, u32), usize)> {
+    let summary = ImageSummary::of(source);
+    let count = match summary.media_type? {
+        "image/gif" => gif::count(source),
+        "image/webp" => webp::count(source),
+        "image/png" => png::count(source),
+        _ => return None,
+    };
+    Some((summary.size?, count))
+}
+
+/// The pixels of any bytes that are decoded here.
 pub(crate) fn pixels_of(source: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     match ImageSummary::of(source).media_type? {
         "image/png" => png::decode(source, cancel),
@@ -511,7 +554,7 @@ pub(crate) mod tests {
          fd2f7fdca71fa9ecffc4eb99cbe8f3fdb8bfd9aff48fa35a4a49815bf3080000";
 
     /// Real 48 by 32 AVIF encoded by macOS 26.3.1 `/usr/bin/sips -s format avif` from `samples/pillow.png`.
-    const AVIF: &str = "000000206674797061766966000000004d695072617669666d6961666d696631000001216d65746100000000 \
+    pub(crate) const AVIF: &str = "000000206674797061766966000000004d695072617669666d6961666d696631000001216d65746100000000 \
          0000002168646c72000000000000000070696374000000000000000000000000000000002464696e660000001c6472656600000000000000 \
          010000000c75726c20000000010000000e7069746d0000000000010000002369696e6600000000000100000015696e666502000000000100 \
          0061763031000000008169707270000000606970636f00000013636f6c726e636c78000200020006800000000c636c6c6900cb0040000000 \
@@ -952,11 +995,137 @@ pub(crate) mod tests {
         };
         assert_eq!([0, 1, 2].map(|channel| u32::from(small.rgba[channel])), [0, 1, 2].map(mean));
         assert_eq!(decode_small(&sample[..sample.len() / 2], &[whole(20, 12)], NOT_DRAWN), None);
-        assert_eq!(decode_small(&bytes_of(AVIF), &[whole(20, 12)], NOT_DRAWN), None, "of a type that is not decoded");
     }
 
     /// For what has pixels itself.
-    const NOT_DRAWN: DrawSvg = |document| panic!("{} bytes are to be drawn", document.len());
+    const NOT_DRAWN: DrawMedia = |file, format| panic!("{} bytes of {format:?} are to be drawn", file.len());
+
+    #[test]
+    fn what_the_system_makes_of_an_avif_is_shown_small_and_in_its_own_size() {
+        /// All white, and larger than what the file says first, as of one that is made of parts.
+        fn drawn(file: &[u8], format: MediaFormat) -> Option<Vec<u8>> {
+            assert_eq!((file, format), (bytes_of(AVIF).as_slice(), MediaFormat::Avif), "the file itself is drawn");
+            assert_eq!(ImageSummary::of(file).size, Some((48, 32)));
+            Some(stored_png(96, &vec![vec![0xff; 12]; 64]))
+        }
+        let cancel = CancellationToken::default();
+        let small = decode_small(&bytes_of(AVIF), &[PictureRoom::Whole(48, 48)], drawn).unwrap();
+        assert_eq!((small.size, small.picture.width, small.picture.height), ((96, 64), 48, 32));
+        let shown = decode_shown(&bytes_of(AVIF), drawn, &cancel).unwrap();
+        assert_eq!((shown.size, shown.picture.width, shown.picture.height), ((96, 64), 96, 64));
+        assert!(shown.picture.rgba.iter().all(|value| *value == 255));
+        // The system may be one that cannot, or make something else of it.
+        for nothing in [(|_, _| None) as DrawMedia, |_, _| Some(b"no picture".to_vec())] {
+            assert_eq!(decode_small(&bytes_of(AVIF), &[PictureRoom::Whole(48, 48)], nothing), None);
+            assert_eq!(decode_shown(&bytes_of(AVIF), nothing, &cancel), None);
+        }
+    }
+
+    #[test]
+    fn a_gif_says_how_many_pictures_it_has_without_any_being_decoded() {
+        let moving = bytes_of(MOVING_GIF);
+        assert_eq!(pictures_in(&moving), Some(((20, 16), 2)));
+        assert_eq!([GIF, PASSES_GIF].map(|one| pictures_in(&bytes_of(one)).map(|(_, count)| count)), [Some(1); 2]);
+        assert_eq!(pictures_in(include_bytes!("../samples/pillow.jpg")), None);
+        // One that is cut has the pictures that are whole, and what comes after the end of one is none of it.
+        let counted = |bytes: &[u8]| pictures_in(bytes).map(|(_, count)| count);
+        assert_eq!(counted(&moving[..moving.len() - 3]), Some(1));
+        assert_eq!(counted(&[moving.as_slice(), &moving[13..]].concat()), Some(2));
+        for end in 0..moving.len() {
+            assert!(counted(&moving[..end]).is_none_or(|count| count <= 2), "{end} bytes");
+        }
+    }
+
+    /// Of a picture of a moving WebP: where its corner is, how large it is, and the file it is in by itself.
+    type Frame = ([u32; 2], [u32; 2], &'static str);
+    pub(crate) const FRAMES: [Frame; 2] = [([0, 0], [48, 32], LOSSLESS_WEBP), ([0, 0], [48, 32], LOSSY_WEBP)];
+
+    /// A WebP of this size that moves (RFC 9649, 2.7): each of the `pictures` for a tenth of a second.
+    pub(crate) fn moving_webp(size: [u32; 2], pictures: &[Frame]) -> Vec<u8> {
+        let three = |number: u32| number.to_le_bytes()[..3].to_vec();
+        let sides = |[across, down]: [u32; 2]| [three(across - 1), three(down - 1)].concat();
+        let part = |name: &[u8; 4], data: &[u8]| {
+            assert!(data.len().is_multiple_of(2));
+            [name.as_slice(), &u32::try_from(data.len()).unwrap().to_le_bytes(), data].concat()
+        };
+        let mut parts = part(b"VP8X", &[vec![0x12, 0, 0, 0], sides(size)].concat());
+        parts.extend(part(b"ANIM", &[0; 6]));
+        for ([left, top], own, file) in pictures {
+            let place = [three(left / 2), three(top / 2), sides(*own), three(100), vec![0]].concat();
+            parts.extend(part(b"ANMF", &[&place, &bytes_of(file)[12..]].concat()));
+        }
+        let length = u32::try_from(parts.len() + 4).unwrap().to_le_bytes();
+        [b"RIFF".as_slice(), &length, b"WEBP", &parts].concat()
+    }
+
+    /// A white PNG of this size that moves (PNG, third edition, 11.3.6): so many `pictures` for a tenth of a second each,
+    /// of which the first is also the one that stands still.
+    pub(crate) fn moving_png([width, height]: [u32; 2], pictures: u32) -> Vec<u8> {
+        let still = stored_png(width, &vec![vec![0xff; width.div_ceil(8) as usize]; height as usize]);
+        // It has a head, one part with the pixels and an end.
+        let (head, rest) = still.split_at(33);
+        let (pixels, end) = rest.split_at(rest.len() - 12);
+        let part = |name: &[u8; 4], data: &[u8]| {
+            let named = [name.as_slice(), data].concat();
+            [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &named, &png::crc32(&named).to_be_bytes()].concat()
+        };
+        let mut file = [head, &part(b"acTL", &[pictures.to_be_bytes(), [0; 4]].concat())].concat();
+        for picture in 0..pictures {
+            // The parts of all pictures have their numbers in one row, and the first picture has one part less.
+            let number = (2 * picture).saturating_sub(1);
+            let place = [number.to_be_bytes(), width.to_be_bytes(), height.to_be_bytes(), [0; 4], [0; 4]].concat();
+            file.extend(part(b"fcTL", &[&place[..], &[0, 1, 0, 10, 0, 0]].concat()));
+            if picture == 0 {
+                file.extend(pixels);
+            } else {
+                file.extend(part(b"fdAT", &[&(number + 1).to_be_bytes(), &pixels[8..pixels.len() - 4]].concat()));
+            }
+        }
+        [&file, end].concat()
+    }
+
+    #[test]
+    fn a_webp_and_a_png_say_as_well_how_many_pictures_they_have() {
+        let (webp, png) = (moving_webp([48, 32], &FRAMES), moving_png([48, 32], 3));
+        assert_eq!([&webp, &png].map(|file| pictures_in(file)), [Some(((48, 32), 2)), Some(((48, 32), 3))]);
+        // The first one of them stands still.
+        let white = Picture { width: 48, height: 32, rgba: vec![255; 48 * 32 * 4].into() };
+        assert_eq!([decoded(&webp), decoded(&png)], [decoded(&bytes_of(LOSSLESS_WEBP)), Some(white)]);
+        let counted = |bytes: &[u8]| pictures_in(bytes).map(|(_, count)| count);
+        for still in [LOSSLESS_WEBP, LOSSY_WEBP, ALPHA_WEBP] {
+            assert_eq!(counted(&bytes_of(still)), Some(1));
+        }
+        for still in [&include_bytes!("../samples/pillow.png")[..], include_bytes!("../samples/pillow-rgb.png")] {
+            assert_eq!(counted(still), Some(1));
+        }
+        // The one that stands still may be none of those that move. Behind the 20 bytes that say that they do, 38 say so.
+        let (head, moves, rest) = (&png[..33], &png[33..53], &png[91..]);
+        assert_eq!(counted(&[head, moves, rest].concat()), Some(2));
+        assert_eq!(counted(&[head, rest].concat()), Some(1), "nothing says that they move");
+        // One that is cut has the pictures that are there.
+        assert_eq!(counted(&webp[..webp.len() - 3]), Some(1));
+        for file in [&webp, &png] {
+            let whole = counted(file);
+            assert!((0..file.len()).all(|end| counted(&file[..end]).is_none_or(|count| Some(count) <= whole)));
+        }
+    }
+
+    #[test]
+    fn a_moving_webp_that_begins_with_a_part_of_it_is_clear_beside_that() {
+        let own = decoded(&bytes_of(LOSSLESS_WEBP)).unwrap();
+        let at = |corner: [u32; 2]| decoded(&moving_webp([60, 40], &[(corner, [48, 32], LOSSLESS_WEBP)]));
+        let whole = at([4, 2]).unwrap();
+        assert_eq!((whole.width, whole.height), (60, 40));
+        for (index, pixel) in whole.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (index % 60, index / 60);
+            let place = x.checked_sub(4).zip(y.checked_sub(2)).filter(|(x, y)| *x < 48 && *y < 32);
+            let expected = place.map_or([0; 4], |(x, y)| own.rgba.as_chunks::<4>().0[y * 48 + x]);
+            assert_eq!(*pixel, expected, "{x}, {y}");
+        }
+        assert_eq!([at([14, 0]), at([0, 10])], [None, None], "it stands out over the edge");
+        let endless = moving_webp([1 << 24, 1 << 24], &[([0, 0], [48, 32], LOSSLESS_WEBP)]);
+        assert_eq!(decoded(&endless), None, "it says that it has more pixels than any may have");
+    }
 
     #[test]
     fn a_drawing_says_its_size_and_its_words() {

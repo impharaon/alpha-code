@@ -1058,10 +1058,11 @@ fn is_drawing(policy: &SurfacePolicy) -> bool {
 
 /// Has the page in `handle` draw `drawing`, makes the view as large as that is, and tells `done` what it shows.
 fn draw(handle: WebSurfaceHandle, drawing: Drawing, done: mpsc::Sender<Result<Drawn, DrawingFailure>>) {
-    let (Some(view), Some(asked)) = (with_page(handle), request(&drawing)) else {
+    let Some(view) = with_page(handle) else {
         done.send(Err(DrawingFailure::NoPage)).ok();
         return;
     };
+    let asked = request(&drawing);
     let body = "return String(await globalThis.draw?.(JSON.parse(request)))";
     ask_page(&view, body, Some(("request", &asked)), move |said| {
         let laid = match laid(&drawing, &said) {

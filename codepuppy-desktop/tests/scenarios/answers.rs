@@ -2,7 +2,8 @@
 //! the Production desktop over an engine that speaks its own HTTP protocol. The numbers of a chart and a table are in
 //! the file the user names. A formula and a diagram are drawn where their source stood, without anybody touching the
 //! window. A drawing is made larger, copied as it was written, and opened by itself. A picture is loaded from where the
-//! answer says it is, and copied and saved from the menu on it. A time leads to the recording in the preview.
+//! answer says it is, moves if it is one that does, and is copied and saved from the menu on it. A time leads to the
+//! recording in the preview.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -201,7 +202,7 @@ impl DrawingPagePort for Drawer {
         }
         let [width, height] = if drawing.kind == DrawingKind::Diagram { [300.0, 150.0] } else { [60.0, 50.0] };
         let picture = Some(Picture { width: 1, height: 1, rgba: Arc::new([200, 0, 0, 255]) });
-        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture })
+        Ok(Drawn { width, height, ascent: 40.0, margin: 4.0, picture, film: None })
     }
 
     fn close_page(&self, _: WebSurfaceHandle) {}
@@ -479,6 +480,95 @@ fn a_picture_is_shown_copied_and_saved_as_it_came_and_one_that_does_not_come_say
     assert_eq!(asked.iter().filter(|asked| ***asked == cat).count(), 1, "{asked:?}");
     assert!(asked.iter().all(|(_, whose)| whose.is_none()), "{asked:?}");
     // What is not read in secret is not asked for at all.
+    world.nothing_left_this_computer();
+}
+
+/// A GIF of 40 by 24 pixels, of which the first is red, green and blue, a tenth of a second each, over and over.
+#[cfg(target_os = "macos")]
+fn moving() -> Vec<u8> {
+    let mut file = b"GIF89a\x28\0\x18\0\x91\0\0".to_vec();
+    file.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+    file.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+    for colour in 0..3 {
+        file.extend(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02");
+        file.extend([0x44 | colour << 3, 1, 0]);
+    }
+    file.push(0x3b);
+    file
+}
+
+/// A photo in AVIF, which the system makes of one in PNG. That one has 40 by 24 pixels.
+#[cfg(target_os = "macos")]
+fn photo(folder: &Path) -> Vec<u8> {
+    let [from, to] = ["made.png", "made.avif"].map(|name| folder.join(name));
+    fs::write(&from, include_bytes!("../../crates/codepuppy-preview/samples/pillow-rgb.png")).unwrap();
+    let mut sips = std::process::Command::new("/usr/bin/sips");
+    let made = sips.args(["-s", "format", "avif"]).arg(from).arg("--out").arg(&to).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+    fs::read(to).unwrap()
+}
+
+/// The first colour of each picture in the window as it is painted now.
+#[cfg(target_os = "macos")]
+fn corners(rt: &Runtime<WindowShell>) -> Vec<[u8; 3]> {
+    let pages = &rt.core().images.pages;
+    let painted = rt.instances().iter().filter(|instance| format!("{:?}", instance.kind()) == "Some(Image)");
+    let first = painted.map(|instance| {
+        let page = &pages[instance.params[0] as usize];
+        let at = (instance.uv[1] as u32 * page.width + instance.uv[0] as u32) as usize * 4;
+        [0, 1, 2].map(|channel| page.data()[at + channel])
+    });
+    first.collect()
+}
+
+/// As in the released client a picture that moves does so, and a drawing and a photo in AVIF are seen: the system makes
+/// pixels of these two. Each is copied as a picture and saved as the file it is.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_picture_that_moves_a_drawing_and_a_photo_in_avif_are_shown_copied_and_saved() {
+    const PLACE: &str = "https://codepuppy.cn/catalog/pictures";
+    const DRAWING: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'>\
+        <rect width='40' height='30' fill='navy'/></svg>";
+    let world = World::new("answers-pictures-kinds");
+    // The words, the file, the points it takes on the page, and the pixels that are copied.
+    let pictures = [
+        ("Moving", "moving.gif", moving(), [40.0, 24.0], (40, 24)),
+        ("Drawing", "drawing.svg", DRAWING.to_vec(), [40.0, 30.0], (80, 60)),
+        ("Photo", "photo.avif", photo(&world.folder.path), [40.0, 24.0], (40, 24)),
+    ];
+    for (_, name, file, ..) in &pictures {
+        world.platform.state().catalog.insert(format!("pictures/{name}"), file.clone());
+    }
+    let host = world.start();
+    let mut rt = window(&host, false);
+    let answer = pictures.each_ref().map(|(words, name, ..)| format!("![{words}]({PLACE}/{name})")).join("\n\n");
+    answered(&world, &mut rt, &answer);
+    for (words, _, _, size, _) in &pictures {
+        by_itself(&mut rt, words, |rt| picture(rt, words).is_some_and(|shown| shown.rect[2..] == *size));
+    }
+    for colour in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 0, 0]] {
+        by_itself(&mut rt, "the next picture", |rt| corners(rt).contains(&colour));
+    }
+    // It holds still as long as nobody sees the window.
+    rt.set_live_visible(false);
+    assert!(rt.animated_images_paused());
+    rt.set_live_visible(true);
+    assert!(!rt.animated_images_paused());
+
+    for (words, name, file, _, pixels) in &pictures {
+        let titles = picks(&mut rt, words, "copy");
+        assert!(titles.iter().all(Option::is_some), "{words}: {titles:?}");
+        let mut asked = rt.take_copy_request().expect("something is copied");
+        asked.encode_image().unwrap();
+        assert_eq!(asked.content().image().expect("a picture").size(), *pixels, "{words}");
+        picks(&mut rt, words, "save");
+        until(&mut rt, "the question where it goes", |rt| rt.file_dialog().is_some());
+        assert_eq!(rt.file_dialog().unwrap().1.file_name.as_deref(), Some(*name));
+        let place = world.folder.path.join(name);
+        save_to(&mut rt, Some(&place));
+        until(&mut rt, "the file", |_| fs::read(&place).is_ok_and(|there| there == *file));
+        assert_eq!(error(&rt), None);
+    }
     world.nothing_left_this_computer();
 }
 

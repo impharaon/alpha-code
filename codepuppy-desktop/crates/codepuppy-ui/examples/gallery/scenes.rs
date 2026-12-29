@@ -54,7 +54,7 @@ impl Drawings for Album {
             _ => return DrawingState::Unloaded,
         };
         let [width, height] = [picture.width, picture.height].map(|side| side as f32);
-        DrawingState::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture) })
+        DrawingState::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture), film: None })
     }
 
     fn see(&self, _: &str, _: &[Drawing], _: Sight) {}

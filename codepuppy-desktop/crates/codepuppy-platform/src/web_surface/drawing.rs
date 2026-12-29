@@ -1,5 +1,6 @@
-//! What the application and its page that draws formulas and diagrams (`drawing_page/`) say to each other.
+//! What the application and its page that draws formulas, diagrams and drawings (`drawing_page/`) say to each other.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use serde::Deserialize;
 use super::DRAWING_PAGE_CSP;
 use super::page::Answer;
 use super::partitioned::own_file_of_page;
+use crate::crypto::encode_base64;
 
 /// The libraries the page draws with (`packages/ext/package.json`).
 pub const DRAWING_LIBRARIES: &str = "katex 0.16.27, mermaid 11.17.2";
@@ -42,24 +44,28 @@ pub(super) fn drawing_page(folder: &Path) -> Option<Vec<Answer>> {
     own.into_iter().chain(libraries).collect()
 }
 
-/// What the page is asked, as JSON. `None` for a picture: that is loaded, and no page draws it.
-pub(super) fn request(drawing: &Drawing) -> Option<String> {
+/// What the page is asked, as JSON.
+pub(super) fn request(drawing: &Drawing) -> String {
     let Drawing { kind, source, size, ink: [red, green, blue], is_dark, width, scale: _ } = drawing;
-    let kind = match kind {
-        DrawingKind::Formula { is_apart: false } => "line",
-        DrawingKind::Formula { is_apart: true } => "apart",
-        DrawingKind::Diagram => "diagram",
-        DrawingKind::Picture => return None,
+    let written = || Cow::Borrowed(&**source);
+    let (kind, source) = match kind {
+        DrawingKind::Formula { is_apart: false } => ("line", written()),
+        DrawingKind::Formula { is_apart: true } => ("apart", written()),
+        DrawingKind::Diagram => ("diagram", written()),
+        // As the address of an image nothing in it runs, and it loads nothing.
+        DrawingKind::Picture => {
+            ("picture", Cow::Owned(format!("data:image/svg+xml;base64,{}", encode_base64(source.as_bytes()))))
+        }
     };
     let asked = serde_json::json!({
         "kind": kind,
-        "source": &**source,
+        "source": source,
         "size": f32::from(*size) / 100.0,
         "ink": format!("#{red:02x}{green:02x}{blue:02x}"),
         "dark": is_dark,
         "width": width,
     });
-    Some(asked.to_string())
+    asked.to_string()
 }
 
 /// How large the page says that a drawing is, in CSS pixels, and how the view is to be for its picture.
@@ -81,7 +87,7 @@ impl Laid {
 
     pub fn drawn(&self, picture: Picture) -> Drawn {
         let Self { width, height, ascent, margin, pixels: _ } = *self;
-        Drawn { width, height, ascent, margin, picture: Some(picture) }
+        Drawn { width, height, ascent, margin, picture: Some(picture), film: None }
     }
 }
 
@@ -132,17 +138,18 @@ mod tests {
 
     #[test]
     fn the_page_is_told_all_that_a_drawing_depends_on() {
-        let asked: serde_json::Value =
-            serde_json::from_str(&request(&diagram()).unwrap_or_default()).unwrap_or_default();
+        let asked =
+            |drawing: &Drawing| -> serde_json::Value { serde_json::from_str(&request(drawing)).unwrap_or_default() };
         let wanted = serde_json::json!({
             "kind": "diagram", "source": "flowchart TD\n  A[\"</script>\"] --> B",
             "size": 14.0, "ink": "#0102ff", "dark": true, "width": null,
         });
-        assert_eq!(asked, wanted);
-        let line = Drawing { kind: DrawingKind::Formula { is_apart: false }, width: Some(680), ..diagram() };
-        let asked: serde_json::Value = serde_json::from_str(&request(&line).unwrap_or_default()).unwrap_or_default();
-        assert_eq!([&asked["kind"], &asked["width"]], [&serde_json::json!("line"), &serde_json::json!(680)]);
-        assert_eq!(request(&Drawing { kind: DrawingKind::Picture, ..diagram() }), None);
+        assert_eq!(asked(&diagram()), wanted);
+        let line = asked(&Drawing { kind: DrawingKind::Formula { is_apart: false }, width: Some(680), ..diagram() });
+        assert_eq!([&line["kind"], &line["width"]], [&serde_json::json!("line"), &serde_json::json!(680)]);
+        // A drawing that came as a file is handed in as an image, which runs nothing and loads nothing.
+        let file = asked(&Drawing { kind: DrawingKind::Picture, source: Arc::from("<svg>\u{e9}</svg>"), ..diagram() });
+        assert_eq!([&file["kind"], &file["source"]], ["picture", "data:image/svg+xml;base64,PHN2Zz7DqTwvc3ZnPg=="]);
     }
 
     #[test]

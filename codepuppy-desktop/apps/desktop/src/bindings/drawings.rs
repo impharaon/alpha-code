@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_platform::DrawingDesk;
-use codepuppy_preview::{Drawing, DrawingKind, DrawingState, Drawn, Sight};
+use codepuppy_preview::{Drawing, DrawingKind, DrawingState, Drawn, Film, Sight};
 use codepuppy_ui::components::Picture;
 use codepuppy_ui::components::drawings::{self as ui, Drawings};
 
@@ -52,10 +52,11 @@ fn wanted(drawing: &ui::Drawing) -> Drawing {
 fn shown(state: DrawingState) -> ui::DrawingState {
     match state {
         DrawingState::Awaited => ui::DrawingState::Awaited,
-        DrawingState::Drawn(Drawn { width, height, ascent, margin, picture }) => {
+        DrawingState::Drawn(Drawn { width, height, ascent, margin, picture, film }) => {
             let picture =
                 picture.map(|codepuppy_preview::Picture { width, height, rgba }| Picture { width, height, rgba });
-            ui::DrawingState::Drawn(ui::Drawn { width, height, ascent, margin, picture })
+            let film = film.map(|Film { file, held }| ui::Film { file, held });
+            ui::DrawingState::Drawn(ui::Drawn { width, height, ascent, margin, picture, film })
         }
         DrawingState::Refused(why) => ui::DrawingState::Refused(why),
         DrawingState::Lost => ui::DrawingState::Lost,

@@ -53,11 +53,11 @@ pub use content::{
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use drawing::{
-    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork,
-    SeenPicture, Sight,
+    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, Film, PageStep, PictureFile, PictureFound,
+    PictureWork, SeenPicture, Sight,
 };
 pub use image::{
-    DrawSvg, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    DrawMedia, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
 };
 pub use integrity::{

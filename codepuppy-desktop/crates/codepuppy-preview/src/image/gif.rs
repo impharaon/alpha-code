@@ -52,6 +52,34 @@ impl<'a> Rest<'a> {
             data.extend_from_slice(self.bytes(usize::from(length))?);
         }
     }
+
+    /// Goes past the next part and says whether that is a picture. `None` at the end of all, and where a part is cut.
+    fn is_picture(&mut self) -> Option<bool> {
+        let [kind] = self.array()?;
+        match kind {
+            EXTENSION => self.bytes(1)?,
+            IMAGE => {
+                let [_, _, _, _, _, _, _, _, flags] = self.array()?;
+                self.colours(flags)?;
+                self.bytes(1)?
+            }
+            _ => return None,
+        };
+        loop {
+            let [length] = self.array()?;
+            if length == 0 {
+                return Some(kind == IMAGE);
+            }
+            self.bytes(usize::from(length))?;
+        }
+    }
+}
+
+/// How many whole pictures there are in `bytes`, which are played one after the other.
+pub(super) fn count(bytes: &[u8]) -> usize {
+    let mut rest = Rest(bytes.get(10..).unwrap_or_default());
+    let is_gif = rest.array().and_then(|[flags, _, _]| rest.colours(flags)).is_some();
+    std::iter::from_fn(|| rest.is_picture()).filter(|is_picture| is_gif && *is_picture).count()
 }
 
 /// Decodes the first picture; one that is cut decodes to nothing.

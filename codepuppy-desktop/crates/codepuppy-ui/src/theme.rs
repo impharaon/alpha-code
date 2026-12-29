@@ -271,10 +271,17 @@ impl DesktopTheme {
 
 /// What every window of the application is opened with: its letters are as thin as those of the released
 /// client, which turns the font smoothing of macOS off, Chinese is as wide as macOS sets it, and Tab stops at
-/// every control and not at text fields alone, whatever the system's keyboard navigation says.
+/// every control and not at text fields alone, whatever the system's keyboard navigation says. While nobody can see
+/// the window, a picture that moves holds still in it.
 pub fn dress_app<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     let [family, features] = PINGFANG;
-    app.font_smoothing(rune::FontSmoothing::Off).tab_visits_controls(true).family_features(family, features)
+    app.font_smoothing(rune::FontSmoothing::Off)
+        .tab_visits_controls(true)
+        .family_features(family, features)
+        .on_visibility(|_, is_seen, tx| {
+            tx.set_animated_images_paused(!is_seen);
+            tx.live_only();
+        })
 }
 
 #[cfg(test)]

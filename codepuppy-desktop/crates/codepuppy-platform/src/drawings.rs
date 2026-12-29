@@ -1,19 +1,22 @@
 //! The threads that have the formulas and diagrams of answers drawn and their pictures loaded. One page of the
-//! application, off the screen, draws the first two; a picture is loaded on a thread of its own. What is done next, how
-//! long it may take and what becomes of it is up to [`DrawingShelf`].
+//! application, off the screen, draws the first two and any picture the system does not, or only in part; a picture is
+//! loaded on a thread of its own. What is done next, how long it may take and what becomes of it is up to
+//! [`DrawingShelf`].
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_preview::{
-    Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork, SeenPicture, Sight,
+    CancellationToken, Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureFound,
+    PictureWork, SeenPicture, Sight,
 };
 
+use crate::media_drawer::draw_media;
 use crate::network::PictureFilePort;
 use crate::web_surface::{
     DRAWING_LIBRARIES, ManagedWebSurfaceCarrier, NativeWebViewBackend, WebSurfaceCarrier, WebSurfaceHandle,
@@ -56,7 +59,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// The drawings of all windows.
 pub struct DrawingDesk {
-    /// `None` leaves the source of formulas and diagrams.
+    /// `None` leaves the source of formulas and diagrams, and the words of a picture the system does not draw whole.
     page: Option<Arc<dyn DrawingPagePort>>,
     /// `None` leaves the words of pictures.
     pictures: Option<Arc<dyn PictureFilePort>>,
@@ -124,11 +127,18 @@ impl DrawingDesk {
         let mut held = self.held();
         let is_due = held.shelf.see(window, viewer, drawings, sight);
         self.go_on(&mut held.shelf);
-        let Some(page) = self.page.as_ref().filter(|_| is_due) else { return };
+        if is_due {
+            self.draw_on(&mut held);
+        }
+    }
+
+    /// Has the page go on, for which there is something to draw.
+    fn draw_on(self: &Arc<Self>, held: &mut Held) {
+        let Some(page) = &self.page else { return };
         if !held.is_drawing {
             let (desk, page) = (Arc::clone(self), Arc::clone(page));
             let draws = thread::Builder::new().name(String::from("drawings")).spawn(move || desk.draw(&*page));
-            // Without a thread the next one that is seen tries again.
+            // Without a thread the next one that is for the page tries again.
             held.is_drawing = draws.is_ok();
         }
         self.is_due.notify_one();
@@ -149,7 +159,7 @@ impl DrawingDesk {
     }
 
     /// Does one step after the other until there is no page and nothing to draw.
-    fn draw(&self, port: &dyn DrawingPagePort) {
+    fn draw(self: &Arc<Self>, port: &dyn DrawingPagePort) {
         let mut page = None;
         loop {
             let mut held = self.held();
@@ -164,6 +174,8 @@ impl DrawingDesk {
                     let came = page.ok_or(DrawingFailure::NoPage);
                     let came = came.and_then(|page| port.draw_in_page(page, &drawing, within));
                     self.tell(|shelf| shelf.drawn(came));
+                    // A picture that waited for the page leaves its place to the next.
+                    self.go_on(&mut self.held().shelf);
                 }
                 PageStep::Close => {
                     drop(held);
@@ -204,9 +216,14 @@ impl DrawingDesk {
                 let file = self.load(address);
                 self.tell(|shelf| shelf.loaded(digest, file));
             }
-            PictureWork::Decode(file) => {
-                let state = DrawingState::of_picture(file);
-                self.tell(|shelf| shelf.done(digest, state));
+            PictureWork::Decode { file, within } => {
+                let (file, has_page) = (Arc::clone(file), self.page.is_some());
+                let found = read_within(*within, move |cancel| PictureFound::of(&file, draw_media, has_page, cancel));
+                let mut is_for_page = false;
+                self.tell(|shelf| is_for_page = shelf.decoded(digest, found));
+                if is_for_page {
+                    self.draw_on(&mut self.held());
+                }
             }
         }));
         if done.is_err() {
@@ -231,11 +248,30 @@ impl DrawingDesk {
     }
 }
 
+/// What `reads` finds in a picture. One it is not done with in this time is lost, as one is that is too much for it: it
+/// hears that nobody waits any more, and what never ends keeps a thread of its own and nobody else.
+fn read_within(
+    within: Duration,
+    reads: impl FnOnce(&CancellationToken) -> PictureFound + Send + 'static,
+) -> PictureFound {
+    let cancel = CancellationToken::default();
+    let (tell, told) = mpsc::channel();
+    let waited_for = cancel.clone();
+    let read = move || drop(tell.send(reads(&waited_for)));
+    if thread::Builder::new().name(String::from("picture reader")).spawn(read).is_err() {
+        return PictureFound::Shown(DrawingState::Unloaded);
+    }
+    told.recv_timeout(within).unwrap_or_else(|_| {
+        cancel.cancel();
+        PictureFound::Shown(DrawingState::Lost)
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{Receiver, Sender};
 
     use codepuppy_preview::{DrawingKind, Picture};
 
@@ -317,7 +353,8 @@ mod tests {
         desk.see(THERE, "a", &[one.clone(), two.clone()], Sight::OnScreen);
         assert_eq!(desk.find(&one), DrawingState::Awaited);
         let dot = || Picture { width: 1, height: 1, rgba: Arc::new([9; 4]) };
-        let drawn = || Ok(Drawn { width: 7.0, height: 5.0, ascent: 4.0, margin: 1.0, picture: Some(dot()) });
+        let drawn =
+            || Ok(Drawn { width: 7.0, height: 5.0, ascent: 4.0, margin: 1.0, picture: Some(dot()), film: None });
         answers.send(drawn()).unwrap();
         assert_eq!(next(), "two in 1 within 10s");
         assert!(is_drawn(&desk, &one), "it is drawn once for both");
@@ -408,6 +445,94 @@ mod tests {
         assert!(is_drawn(&desk, &cat));
         desk.leave(HERE, "a");
         assert!(desk.seen("cat").file.is_none() && desk.find(&cat) == DrawingState::Awaited);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_drawing_and_a_photo_in_avif_come_as_pixels_and_what_the_system_cannot_draw_is_refused() {
+        let folder = std::env::temp_dir().join(format!("cp-desk-avif-{}", std::process::id()));
+        let head = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><rect width='40' height='30'";
+        let web = Arc::new(Web::default());
+        web.answers("drawing", Some(format!("{head}/></svg>").as_bytes()));
+        web.answers("photo", Some(&crate::media_drawer::tests::blue_photo(&folder)));
+        web.answers("cut", Some(head.as_bytes()));
+        let desk = DrawingDesk::new(None, Some(web));
+        let woken = woken(&desk);
+        let all = ["drawing", "photo", "cut"].map(picture);
+        desk.see(HERE, "a", &all, Sight::OnScreen);
+        while all.iter().any(|one| desk.find(one) == DrawingState::Awaited) {
+            woken.recv_timeout(SOON).unwrap();
+        }
+        let sizes = all.each_ref().map(|one| match desk.find(one) {
+            DrawingState::Drawn(Drawn {
+                width,
+                height,
+                picture: Some(Picture { width: across, height: down, .. }),
+                ..
+            }) => Some(([width, height], [across, down])),
+            _ => None,
+        });
+        // A drawing has two pixels for a point, as the screen has, and a photo one for each of its own.
+        assert_eq!(sizes, [Some(([40.0, 30.0], [80, 60])), Some(([48.0, 32.0], [48, 32])), None]);
+        assert_eq!(desk.find(&all[2]), DrawingState::Refused("".into()));
+    }
+
+    #[test]
+    fn a_drawing_the_system_draws_in_part_goes_to_the_page_and_its_words_stay_where_there_is_none() {
+        let ((tell, told), (answers, answer)) = (mpsc::channel(), mpsc::channel());
+        let page = Page { told: Mutex::new(tell), answers: Mutex::new(answer), opened: Mutex::default() };
+        let all = ["labels", "cat"].map(picture);
+        let seen = |page: Option<Arc<dyn DrawingPagePort>>| {
+            let web = Arc::new(Web::default());
+            web.answers("labels", Some(b"<svg width='40' height='30'><foreignObject/></svg>"));
+            web.answers("cat", Some(include_bytes!("../../codepuppy-preview/samples/pillow.png")));
+            let desk = DrawingDesk::new(page, Some(web));
+            let woken = woken(&desk);
+            desk.see(HERE, "a", &all, Sight::OnScreen);
+            (desk, woken)
+        };
+        let (desk, woken) = seen(Some(Arc::new(page)));
+        // Nobody asked for a formula, and there is a page all the same.
+        let next = || told.recv_timeout(SOON).unwrap();
+        let document = r#"<svg width="40" height="30" viewBox="0 0 40 30"><foreignObject/></svg>"#;
+        assert_eq!([next(), next()], [String::from("open 1"), format!("{document} in 1 within 10s")]);
+        assert_eq!(desk.find(&all[0]), DrawingState::Awaited);
+        while !is_drawn(&desk, &all[1]) {
+            woken.recv_timeout(SOON).unwrap();
+        }
+        let dot = Picture { width: 1, height: 1, rgba: Arc::new([9; 4]) };
+        let drawn = Drawn { width: 40.0, height: 30.0, ascent: 30.0, margin: 0.0, picture: Some(dot), film: None };
+        answers.send(Ok(drawn.clone())).unwrap();
+        while desk.find(&all[0]) == DrawingState::Awaited {
+            woken.recv_timeout(SOON).unwrap();
+        }
+        assert_eq!(desk.find(&all[0]), DrawingState::Drawn(drawn));
+        assert!(told.try_recv().is_err(), "the other one is decoded here");
+
+        let (desk, woken) = seen(None);
+        while all.iter().any(|one| desk.find(one) == DrawingState::Awaited) {
+            woken.recv_timeout(SOON).unwrap();
+        }
+        assert_eq!(desk.find(&all[0]), DrawingState::Refused("".into()));
+        assert!(is_drawn(&desk, &all[1]));
+    }
+
+    #[test]
+    fn a_picture_whose_reader_does_not_end_is_lost_and_the_reader_hears_that_nobody_waits() {
+        let (tell, told) = mpsc::channel();
+        let found = read_within(Duration::from_millis(20), move |cancel| {
+            while !cancel.is_cancelled() {
+                thread::yield_now();
+            }
+            tell.send(()).ok();
+            PictureFound::Shown(DrawingState::Awaited)
+        });
+        let lost = PictureFound::Shown(DrawingState::Lost);
+        assert_eq!(found, lost);
+        told.recv_timeout(SOON).unwrap();
+        let none = PictureFound::Shown(DrawingState::Refused("".into()));
+        assert_eq!(read_within(SOON, |_| PictureFound::Shown(DrawingState::Refused("".into()))), none);
+        assert_eq!(read_within(SOON, |_| panic!("one that is too much")), lost);
     }
 
     /// As many as are loaded at the same time end their threads, and the next one is there all the same.

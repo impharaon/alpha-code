@@ -80,8 +80,9 @@ pub(crate) enum SystemAsk {
     TaskFolder { task: TaskKey, title: Message },
     /// The user chooses the folder of an extension.
     ExtensionFolder,
-    /// The user chooses the folder in which the connector works from now on whose start this is.
-    ConnectorFolder(StartId),
+    /// The user chooses the folder in which the connector works from now on whose start this is, instead of the one it
+    /// says it works in.
+    ConnectorFolder(StartId, Option<String>),
     /// The user chooses a project and then files of it, which go with this task to the cloud.
     TaskFiles { task: TaskKey },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
@@ -1037,7 +1038,7 @@ impl WindowShell {
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::ExtensionFolder
-            | SystemAsk::ConnectorFolder(_)
+            | SystemAsk::ConnectorFolder(..)
             | SystemAsk::ChooseImport
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
@@ -1062,14 +1063,14 @@ impl WindowShell {
                     shell.host.extension_folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
                 });
             }
-            SystemAsk::ConnectorFolder(of) => {
+            SystemAsk::ConnectorFolder(of, from) => {
                 let title = I18nCatalog::new(locale).text(Message::CustomizationStartFolder).to_owned();
                 self.has_dialog = true;
                 let directory = Some(PathBuf::from(&of.folder));
                 let options = FileDialogOptions { title, directory, ..FileDialogOptions::default() };
                 tx.open_folder(options, move |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
-                    shell.host.connector_folder_chosen(shell.window, of, chosen.map_err(|error| error.kind()));
+                    shell.host.connector_folder_chosen(shell.window, (of, from), chosen.map_err(|error| error.kind()));
                 });
             }
             SystemAsk::ChooseImport => {

@@ -6,7 +6,6 @@ use codepuppy_extensions::start::{StartId, WayOn};
 
 use super::*;
 use crate::bindings::connector_start;
-use crate::windows::Opening;
 
 /// `path` as the engine is to be told of it.
 fn folder_at(path: impl Into<String>) -> Result<CanonicalDirectory, HostError> {
@@ -46,27 +45,31 @@ impl HostCore {
                 let start = self.extensions.start_again(window, of.connector.clone(), folder, Some(of.clone()));
                 self.submit(start)?;
             }
-            Some(WayOn::OtherFolder) => self.windows.ask_system(window, SystemAsk::ConnectorFolder(of.clone())),
+            Some(WayOn::OtherFolder) => {
+                let from = self.settings.written().entries().works_in(&of.connector).map(str::to_owned);
+                self.windows.ask_system(window, SystemAsk::ConnectorFolder(of.clone(), from));
+            }
             Some(WayOn::Assistant) => {
                 let words = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-                let (text, files) = connector_start::question(&of.connector, known, &words);
-                let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-                // While it is on its way there it is not asked once more.
-                if !state.opening.iter().any(|next| matches!(next, Opening::Question { .. })) {
-                    state.opening.push_back(Opening::Question { folder, text, files });
-                    self.open_waiting(window);
-                }
+                let words = connector_start::question(&of.connector, known, &words);
+                self.ask_about(window, folder, words)?;
             }
         }
         Ok(())
     }
 
-    /// Has the connector of the start `of` work in `folder` from now on, and starts it where the engine does not by that.
-    fn move_connector(&mut self, window: WindowId, of: StartId, folder: &Path) -> Result<(), HostError> {
+    /// Has the connector of the start `of`, which worked in `from`, work in `folder` from now on, and starts it where the
+    /// engine does not by that.
+    fn move_connector(
+        &mut self,
+        window: WindowId,
+        (of, from): (StartId, Option<String>),
+        folder: &Path,
+    ) -> Result<(), HostError> {
         let folder = folder_at(folder.to_string_lossy())?;
         let service = self.settings.capabilities().ok_or(CustomizationError::NotConnected("configuration"))?;
         let change = move || -> Settle<ExtensionsScope> {
-            let moved = service.move_connector(&of.connector, folder.as_str());
+            let moved = service.move_connector(&of.connector, from.as_deref(), folder.as_str());
             let found = service.read_document();
             Box::new(move |own, _, effects| {
                 effects.settle(SettingsEffect::CapabilityRead(found));
@@ -84,12 +87,12 @@ impl HostCore {
 }
 
 impl DesktopHost {
-    /// The dialog [`SystemAsk::ConnectorFolder`] opened in `window` about the start `of` was closed: with a folder,
-    /// without one, or it never came.
+    /// The dialog [`SystemAsk::ConnectorFolder`] opened in `window` about the start `of`, with where that connector worked
+    /// then, was closed: with a folder, without one, or it never came.
     pub(crate) fn connector_folder_chosen(
         &self,
         window: WindowId,
-        of: StartId,
+        of: (StartId, Option<String>),
         chosen: Result<Option<PathBuf>, SystemFailure>,
     ) {
         let mut core = self.core.borrow_mut();

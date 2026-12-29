@@ -17,7 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, CanonicalToolId, ElicitationRequestId, InboxItemId, MessageId, SessionId, ToolOrigin, WindowId,
+    AccountEpoch, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, InboxItemId, MessageId, SessionId,
+    ToolOrigin, WindowId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -410,6 +411,8 @@ pub struct SessionService {
     pub(crate) dropped_summaries: Vec<SessionId>,
     /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
     pub(crate) account_seen: AccountSeen,
+    /// The sign-in that was there as this run got to know of one: what was pressed before that is of it.
+    pub(crate) first_sign_in: Option<AccountEpoch>,
     pub(crate) attended: Attended,
 }
 

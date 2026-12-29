@@ -9,8 +9,7 @@ use super::{Composer, DraftId, KeptDraft, set};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned};
 use crate::on_its_way::Repeated;
 use crate::{
-    AttachmentRef, Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, SubmissionRecord,
-    unsent,
+    Draft, DraftKey, GoesOn, ModelPick, Question, ReviewComment, SessionService, Snapshot, SubmissionRecord, unsent,
 };
 
 /// A message that is set aside.
@@ -33,6 +32,10 @@ pub(crate) struct Lifted {
     pub(crate) goes_on: GoesOn,
     /// The chat that what goes out begins, which is not the one of this composer.
     pub(crate) begins: Option<SessionId>,
+    /// What that asks.
+    pub(crate) asks: Option<Question>,
+    /// The message made of it, where that is to come back.
+    pub(crate) comes_back: Option<MessageId>,
     /// The message, which is as it was if it does not go out after all. `None` for one nobody wrote.
     message: Option<(DraftId, KeptDraft)>,
     draft: Option<Draft>,
@@ -146,15 +149,15 @@ impl SessionService {
         self.snapshot.drafts.insert(key.clone(), says);
     }
 
-    /// The composer of the new chat `key` says `text` and has `files`, which the user pressed for and did not write. It
-    /// goes out as the first message of any new chat does, whatever is chosen there for the next, and begins `chat`; what
-    /// the user has there is given back with [`Self::lower`].
-    pub fn lift_to_ask(&mut self, key: &DraftKey, text: String, files: Vec<AttachmentRef>, chat: SessionId) {
+    /// The composer of the new chat `key` says what `question` does, which the user pressed for and did not write. It goes
+    /// out as the first message of any new chat does, whatever is chosen there for the next, on the model it was pressed
+    /// with, and begins `chat`; what the user has there is given back with [`Self::lower`].
+    pub fn lift_to_ask(&mut self, key: &DraftKey, question: Question, chat: SessionId) {
         self.put_by(key, None, None);
+        self.snapshot.drafts.insert(key.clone(), question.draft());
         if let Some(lifted) = &mut self.lifted {
-            lifted.begins = Some(chat);
+            (lifted.begins, lifted.asks) = (Some(chat), Some(question));
         }
-        self.snapshot.drafts.insert(key.clone(), Draft { text, attachments: files, ..Draft::default() });
     }
 
     /// What is in the composer of `key` is out of the way of `message`.
@@ -166,6 +169,8 @@ impl SessionService {
             key: key.clone(),
             goes_on,
             begins: None,
+            asks: None,
+            comes_back: None,
             message,
             draft: snapshot.drafts.remove(key),
             comments: snapshot.comments.remove(key),
@@ -198,10 +203,12 @@ impl SessionService {
 
     /// The composer is as the user left it. The message that was [lifted](Self::lift) is on its way from here, or set
     /// aside as before when it did not go out. What was [asked](Self::lift_to_ask) stays there then for the user to send,
-    /// unless they have something there. Returns the chat it begins otherwise.
+    /// unless they have something there. Returns the chat it begins otherwise, where it is in the composer if the sign-in
+    /// is over that it was pressed under.
     pub fn lower(&mut self) -> Option<SessionId> {
         let lifted = self.lifted.take()?;
         let Lifted { key, begins, message, draft, comments, tier, pick, before_edit, back, composer, .. } = lifted;
+        let comes_back = lifted.comes_back;
         let is_unasked = begins.is_some() && self.snapshot.drafts.contains_key(&key);
         let has_nothing = draft.as_ref().is_none_or(Draft::is_blank) && comments.is_none() && before_edit.is_none();
         let draft = if is_unasked && has_nothing { self.snapshot.drafts.remove(&key) } else { draft };
@@ -233,6 +240,7 @@ impl SessionService {
         self.typed.given(key.clone());
         self.keep_draft(&key);
         self.snapshot.sync_outgoing_to_unsent();
+        comes_back.into_iter().for_each(|id| self.was_of_another_sign_in(&id));
         begins.filter(|_| !is_unasked)
     }
 

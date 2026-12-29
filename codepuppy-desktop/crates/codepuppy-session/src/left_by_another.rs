@@ -458,6 +458,7 @@ impl SessionService {
             AccountSeen::NotYet | AccountSeen::Unread => None,
         };
         let account = here.account.clone();
+        self.first_sign_in.get_or_insert(here.epoch);
         self.account_seen = AccountSeen::Known(here);
         let is_new = |whose: &&mut Whose| **whose == Whose::Now;
         let whose = before.as_ref().unwrap_or(&account);

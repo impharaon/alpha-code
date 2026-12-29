@@ -289,7 +289,7 @@
       "ui": {"kind": "retired-in-native", "replacement": "settings"},
       "app": {"kind": "state", "writer": "app-lifecycle-state"},
       "layoutCleanup": {"kind": "state", "writer": "app-lifecycle-state"},
-      "backups": {"kind": "state", "writer": "release-distribution"},
+      "backups": {"kind": "directory"},
       "migrations": {"kind": "state", "writer": "app-lifecycle-state"},
       "chatArchiveCursor": {"kind": "relocated-to-state-cloud", "writer": "chat-archive-moderation"},
       "cache": {"kind": "rebuildable"},
@@ -322,8 +322,7 @@
       "fileCommits": {"kind": "state", "path": "state/file-commits.json", "writer": "workspace-files", "nativeOnly": true},
       "drafts": {"kind": "state", "path": "state/drafts.json", "writer": "message-projection", "nativeOnly": true},
       "unsavedFiles": {"kind": "state", "path": "state/unsaved-files.json", "writer": "workspace-files", "nativeOnly": true},
-      "signedOut": {"kind": "state", "path": "state/signed-out.json", "writer": "account-epoch", "nativeOnly": true},
-      "memory": {"kind": "state", "path": "state/memory", "writer": "memory-projection", "nativeOnly": true}
+      "signedOut": {"kind": "state", "path": "state/signed-out.json", "writer": "account-epoch", "nativeOnly": true}
     }
   },
   "authority": {

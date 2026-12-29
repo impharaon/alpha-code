@@ -87,48 +87,56 @@ impl Engine {
 
     /// The steps the application takes by itself until there is none left, with this engine running.
     fn goes_on(&mut self, sessions: &mut SessionService) {
-        let on = self.on;
         for _ in 0..40 {
-            let steps = steps(sessions, Some(on));
             // What stands on the disk as it is takes no step.
-            let Some(step) = steps.first() else { return };
-            sessions.begin_outgoing_step(step);
-            match step {
-                OutgoingStep::Withdraw { id, item, .. } => {
-                    if self.queue.remove(item.as_str()).is_some() {
-                        self.let_go.push(item.as_str().to_owned());
-                        self.says(sessions, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item.clone() }));
-                    }
-                    sessions.settle_outgoing_withdraw(id, on, Ok(()));
-                }
-                OutgoingStep::Ask { id, .. } => {
-                    let probe =
-                        match (self.queue.contains_key(id.as_str()), self.chat.iter().any(|at| at == id.as_str())) {
-                            (true, _) => QueuedProbe::StillQueued,
-                            (_, true) => QueuedProbe::Delivered,
-                            _ => QueuedProbe::Absent,
-                        };
-                    sessions.settle_outgoing_ask(id, on, probe, false, 0);
-                }
-                OutgoingStep::TakeOut { chat, engine } => {
-                    let gone: Vec<_> = sessions.snapshot().left_in(chat).messages.into_iter().collect();
-                    let had = gone.iter().filter(|id| self.queue.remove(id.as_str()).is_some());
-                    self.let_go.extend(had.map(ToString::to_string));
-                    let taken = TakenOut { gone, is_all: true, ..TakenOut::default() };
-                    let (chat, engine) = (chat.clone(), *engine);
-                    sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
-                }
-                OutgoingStep::Save { id, for_engine } => sessions.settle_outgoing_save(id, *for_engine, true, 0),
-                OutgoingStep::Send { id, .. } => {
-                    let sent = sessions.snapshot().outgoing[id].submission.clone();
-                    self.told.push((id.as_str().to_owned(), sent.text.clone()));
-                    sessions.end_outgoing_send(id, Some(on), PromptAdmission::Admitted.into(), true);
-                    self.takes_in(sessions, id.as_str(), &sent.text);
-                }
-                _ => {}
-            }
+            let Some(step) = self.is_asked(sessions) else { return };
+            self.answers(sessions, &step);
         }
         panic!("it does not come to an end");
+    }
+
+    /// The next step has begun, and this engine did not answer to it yet.
+    fn is_asked(&self, sessions: &mut SessionService) -> Option<OutgoingStep> {
+        let step = steps(sessions, Some(self.on)).into_iter().next()?;
+        sessions.begin_outgoing_step(&step);
+        Some(step)
+    }
+
+    fn answers(&mut self, sessions: &mut SessionService, step: &OutgoingStep) {
+        let on = self.on;
+        match step {
+            OutgoingStep::Withdraw { id, item, .. } => {
+                if self.queue.remove(item.as_str()).is_some() {
+                    self.let_go.push(item.as_str().to_owned());
+                    self.says(sessions, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item.clone() }));
+                }
+                sessions.settle_outgoing_withdraw(id, on, Ok(()));
+            }
+            OutgoingStep::Ask { id, .. } => {
+                let probe = match (self.queue.contains_key(id.as_str()), self.chat.iter().any(|at| at == id.as_str())) {
+                    (true, _) => QueuedProbe::StillQueued,
+                    (_, true) => QueuedProbe::Delivered,
+                    _ => QueuedProbe::Absent,
+                };
+                sessions.settle_outgoing_ask(id, on, probe, false, 0);
+            }
+            OutgoingStep::TakeOut { chat, engine } => {
+                let gone: Vec<_> = sessions.snapshot().left_in(chat).messages.into_iter().collect();
+                let had = gone.iter().filter(|id| self.queue.remove(id.as_str()).is_some());
+                self.let_go.extend(had.map(ToString::to_string));
+                let taken = TakenOut { gone, is_all: true, ..TakenOut::default() };
+                let (chat, engine) = (chat.clone(), *engine);
+                sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
+            }
+            OutgoingStep::Save { id, for_engine } => sessions.settle_outgoing_save(id, *for_engine, true, 0),
+            OutgoingStep::Send { id, .. } => {
+                let sent = sessions.snapshot().outgoing[id].submission.clone();
+                self.told.push((id.as_str().to_owned(), sent.text.clone()));
+                sessions.end_outgoing_send(id, Some(on), PromptAdmission::Admitted.into(), true);
+                self.takes_in(sessions, id.as_str(), &sent.text);
+            }
+            _ => {}
+        }
     }
 
     /// What is written in the composer of `chat` is sent and waits in the queue. Returns it with its text and its files.
@@ -543,14 +551,16 @@ fn another_press_on_it_counts_instead() {
         let item = engine.gets(&mut sessions, &ids, &chat);
         writes(&mut sessions, &chat, "since");
         sessions.take_back_waiting(&chat, &item, dir());
+        let now = || Command::SendNow { key: chat.clone(), directory: dir(), item: item.clone() };
         match press {
-            "now" | "now, and stop" => {
-                let now = Command::SendNow { key: chat.clone(), directory: dir(), item: item.clone() };
-                sessions.apply(now).unwrap();
-                if press == "now, and stop" {
-                    engine.goes_on(&mut sessions);
-                    sessions.stop_waiting_in(&chat);
-                }
+            "now" => _ = sessions.apply(now()).unwrap(),
+            "now, and stop" => {
+                // Both while the engine is asked for it.
+                let asked = engine.is_asked(&mut sessions).unwrap();
+                assert!(matches!(asked, OutgoingStep::Withdraw { .. }), "{asked:?}");
+                sessions.apply(now()).unwrap();
+                assert_eq!(sessions.stop_waiting_in(&chat).len(), 1);
+                engine.answers(&mut sessions, &asked);
             }
             "remove" => assert_eq!(sessions.delete_waiting(&chat, &item), Ok(None)),
             _ => _ = sessions.set_outgoing_wish(&MessageId::new(item.as_str()).unwrap(), OutgoingWish::BackToDraft),

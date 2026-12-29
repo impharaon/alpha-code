@@ -1267,6 +1267,38 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
     assert_eq!(engine.done(), Vec::<String>::new(), "to ask does nothing");
 }
 
+/// A connector of the user's own is started once more in the folder that is asked for, also in one the engine is only
+/// opening for that. An answer that does not come says nothing of the start, which goes on. No engine is started for it.
+#[test]
+fn a_connector_of_the_users_own_is_started_once_more_where_that_is_asked_for() {
+    let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+    let own = |path: &str| {
+        let entry = json!({ "type": "local", "command": ["my-tracker"] });
+        ((path.to_owned(), String::from("tracker")), (entry, "failed"))
+    };
+    let runs = Runs {
+        folders: vec!["/work/site", "/work/new"],
+        opening: BTreeMap::from([("/work/new", 2)]),
+        held: ["/work/site", "/work/new"].map(own).into(),
+        ..Runs::default()
+    };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("once-more", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    assert!(!launcher.start_again("tracker", &folder("/work/site")));
+    assert_eq!(engine.starts.load(Ordering::SeqCst), 0);
+
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    for path in ["/work/site", "/work/new"] {
+        assert!(launcher.start_again("tracker", &folder(path)), "{path}");
+        assert_eq!(engine.done(), [format!("connect tracker in {path}")]);
+    }
+    assert!(!launcher.start_again("notes", &folder("/work/site")), "it knows none of that name");
+    engine.said.lock().unwrap().runs.as_mut().unwrap().drop_connect_answer_as = Some(("pending", ""));
+    assert!(launcher.start_again("tracker", &folder("/work/site")));
+    assert_eq!(engine.done(), ["connect tracker in /work/site"]);
+}
+
 /// An engine that does not say what a folder has, or has not opened it in time, did not say that the name is free.
 #[test]
 fn a_connector_of_the_users_own_stays_in_a_folder_the_engine_cannot_say_it_has_opened() {

@@ -81,7 +81,7 @@ pub enum Works {
 impl Works {
     /// The order the user has to know of them in: what they have to do something about, then what is worst off. One
     /// nobody saw keeps the others from being called working.
-    const fn rank(&self) -> u8 {
+    pub(crate) const fn rank(&self) -> u8 {
         match self {
             Self::NeedsSignIn => 0,
             Self::NotLoaded => 1,

@@ -643,7 +643,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["SaveMemory"],
-    says: { gap: "记忆" },
+    says: { gap: "候选记忆" },
     published: /^memory-/,
   },
   "ipc.preview": {
@@ -703,7 +703,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.extensions": {
     action: "HostCodeSupervisor",
-    unserved: 12,
+    unserved: 9,
     proof: {
       says: [
         "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
@@ -712,7 +712,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));",
       ],
     },
-    seen: ["customization/", "PackagesDb", "ask(&engine, command)", "lease.nodes"],
+    seen: ["customization/", "PackagesDb", "ask(&engine, command)", "lease.nodes", "settings/storage-free"],
     absent: ["residuals_check", "list_generations"],
     says: { gap: "代次回滚", justification: "ext-factory-skill-ids" },
     published:
@@ -753,7 +753,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.connectors": {
     action: "ConnectionState",
-    unserved: 2,
     proof: {
       in: "a_connector_asks_the_user",
       says: [
@@ -774,6 +773,9 @@ export const IPC: Record<string, Binding> = {
       "customization/sign-in:",
       ":authorize",
       "ConnectorAccountChange",
+      "Obstacle",
+      "CustomizationFailureFolder",
+      "look_into",
     ],
     says: { gap: "OAuth", justification: "登录由宿主" },
     published:

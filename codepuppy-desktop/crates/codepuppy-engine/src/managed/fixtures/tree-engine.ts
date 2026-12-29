@@ -3,13 +3,14 @@
 // from source: the bootstrap gate, the credential table, the configuration built from the data root
 // and `@codepuppy/ext`, without which it does not report ready either. What its build has a request for
 // a folder outside of the project say is said here too: what it is for. Left out is what needs built
-// files or the desktop's own process: the fence, connector launchers, remote-skill consent and the
-// proxy environment.
+// files or the desktop's own process: the fence, remote-skill consent and the proxy environment. The
+// host of the connectors' starts is there for an installation that says it carries their launchers.
 import * as fs from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { projectDirectoryAccessSource, sources } from "../../../../../../packages/ext/engine/file-access-transform"
 import { injectCodePuppyConfig } from "../../../../../../packages/ext/host/main/codepuppy-config-injection"
+import { createConnectorLaunchSidecarHost } from "../../../../../../packages/ext/host/main/connector-launch-sidecar"
 import { withEngineAuthorization } from "../../../../../../packages/ext/host/main/engine-authorization"
 import { engineProjectTrust } from "../../../../../../packages/ext/host/main/engine-project-trust"
 import { buildEngineServerOptions } from "../../../../../../packages/ext/host/main/engine-server-options"
@@ -28,6 +29,7 @@ import { stopSidecarEngine, type StoppableEngine } from "../../../../../../packa
 import { readRuntimeSnapshot } from "../../../../../../packages/ext/host/shared/extension-runtime-snapshot-read"
 import { createPackageManagerEnvironmentRequester, installPackageManagerEnvironment } from "../../../../../../packages/ext/host/shared/package-manager-environment"
 import { bindRuntimePluginHost, createRuntimePluginHost } from "../../../../../../packages/plugin/src/codepuppy-runtime-plugins"
+import { publishConnectorLaunchHost } from "../../../../../../packages/util/src/codepuppy-connector-launch"
 import {
   installCodePuppyCredentialSource,
   installCodePuppyInlineConfigSource,
@@ -52,6 +54,7 @@ const post = (message: unknown) => port.postMessage(message)
 const credentials = createCredentialRequester(post)
 const connectors = serveMcpRuntime({ runtimes: mcpRuntimes, subscribe: onMcpRuntimeEvent, post })
 let packageManager: ReturnType<typeof createPackageManagerEnvironmentRequester> | undefined
+let launches: ReturnType<typeof createConnectorLaunchSidecarHost> | undefined
 let engine: StoppableEngine | undefined
 
 async function start(command: StartCommand) {
@@ -71,6 +74,15 @@ async function start(command: StartCommand) {
     )
     packageManager = createPackageManagerEnvironmentRequester(post, command.packageManagerEnvironment)
     installPackageManagerEnvironment(command.packageManagerEnvironment, () => packageManager!.pull())
+    if (bootstrap.launchers && bootstrap.sidecarGeneration !== undefined) {
+      launches = createConnectorLaunchSidecarHost({
+        sidecarGeneration: String(bootstrap.sidecarGeneration),
+        launchers: bootstrap.launchers,
+        post,
+        snapshot: () => readRuntimeSnapshot(paths.globalRoot),
+      })
+      publishConnectorLaunchHost(launches.host)
+    }
     // The engine reads these while it is imported.
     Object.assign(process.env, {
       XDG_DATA_HOME: paths.engineStorage.dataHome,
@@ -131,6 +143,7 @@ async function start(command: StartCommand) {
 async function stop() {
   credentials.close("sidecar stopping")
   packageManager?.close()
+  launches?.close()
   connectors.close()
   try {
     await stopSidecarEngine(engine)
@@ -140,7 +153,8 @@ async function stop() {
   }
 }
 
-port.on("message", (event: { data: unknown }) => {
+port.on("message", (event: { data: unknown; ports?: readonly unknown[] }) => {
+  if (launches?.receive(event.data, event.ports)) return
   if (packageManager?.receive(event.data)) return
   if (connectors.receive(event.data)) return
   const parsed = parseSidecarCommand(event.data)

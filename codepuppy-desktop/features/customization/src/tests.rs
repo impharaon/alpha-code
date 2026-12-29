@@ -2,9 +2,11 @@
 //! accessibility tree, and the page actions real presses produce.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, InlineNotice, KeyValueList, Segmented,
-    SettingRow, Status, Text, TextArea, TextField, clear_key, menu_item_key, open_key,
+    Button, CodeView, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, InlineNotice, KeyValueList,
+    Segmented, SettingRow, Status, Text, TextArea, TextField, clear_key, fold_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, render_node};
@@ -143,6 +145,7 @@ fn own_entries() -> Vec<WrittenView> {
         description: description.to_owned(),
         status,
         failed_at: None,
+        start: None,
     };
     vec![
         own(Written::Connector, "docs", "", RuntimeStatus::Ready),
@@ -154,6 +157,26 @@ fn own_entries() -> Vec<WrittenView> {
 
 fn with_own(props: ViewProps) -> ViewProps {
     ViewProps { written: own_entries(), ..props }
+}
+
+/// The start of the first of them, which is a connector.
+fn start_of() -> StartRef {
+    let [folder, connector, attempt] = ["/work", "docs", "one"].map(String::from);
+    StartRef { folder, connector, attempt }
+}
+
+/// What there is about a start that stopped and that `way_on` helps.
+fn told_of(way_on: Option<Message>) -> Option<StoppedView> {
+    Some(StoppedView { way_on, details: Arc::from("{\n  \"cwd\": \"/work\"\n}\n\nno such package") })
+}
+
+/// The first of them starts, and its row says `line` of that: more than there is to say of its status.
+fn starting(line: &str, status: RuntimeStatus, stopped: Option<StoppedView>) -> ViewProps {
+    let mut props = with_own(full());
+    props.written[0].status = status;
+    props.written[0].failed_at = Some(Message::CustomizationFailureStart);
+    props.written[0].start = Some(StartView { of: start_of(), line: line.to_owned(), stopped });
+    props
 }
 
 fn showing(shown: Shown) -> ViewProps {
@@ -350,6 +373,9 @@ fn every_state_validates_and_resolves_in_both_locales() {
     }
     for name in ["reviewer", "writer", "gone"] {
         cases.push(with_own(showing(Shown::Written(name.to_owned()))));
+    }
+    for stopped in [None, told_of(None), told_of(Some(Message::CustomizationStartInvestigate))] {
+        cases.push(starting("正在连接", RuntimeStatus::PendingReload, stopped));
     }
     for is_unknown in [true, false] {
         let written_unread = Some(UnreadView { why: String::from(NOT_LOADED), is_unknown });
@@ -709,6 +735,45 @@ fn what_the_user_wrote_themselves_stands_with_what_is_installed_and_is_switched_
     assert_eq!(press(&mut rt, &menu_item_key(&menu(&agent("reviewer")), 0)), opened());
     let gone = UiIntent::Choose { listbox: WRITTEN_REMOVE, index: 4 };
     assert_eq!(intent_action(&rt.state.props, gone), None);
+}
+
+/// How the start of a connector goes is said in its row alone. One that stopped is marked as well, has the button that
+/// helps, and what is written down of it folded below.
+#[test]
+fn the_start_of_a_connector_is_told_in_its_row_with_what_helps_once_it_stopped() {
+    let key = written_key(&Written::Connector(String::from("docs")));
+    // Its line, and whether that says what is wrong.
+    let line = |rt: &Runtime<Window>| {
+        let page = view(&rt.state.props);
+        let row = page.component::<DirectoryRow>(&key).unwrap();
+        (row.description.clone(), row.is_in_trouble)
+    };
+    let [mark, help, details, menu] = ["status", "help", "details", "menu"].map(|part| format!("{key}:{part}"));
+    let text = format!("{details}-text");
+
+    let rt = runtime(starting("正在连接", RuntimeStatus::PendingReload, None));
+    assert_eq!(line(&rt), (Some(String::from("正在连接").into()), false));
+    assert!([&mark, &help, &details].iter().all(|key| absent(&rt, key)), "there is nothing to do but wait");
+
+    let stopped = "下载没有完成，检查网络后重试";
+    let mut rt = runtime(starting(stopped, RuntimeStatus::Failed, told_of(Some(Message::CommonRetry))));
+    assert_eq!(line(&rt), (Some(stopped.to_owned().into()), true));
+    assert!(absent(&rt, &mark), "its line says more than a mark beside its name");
+    assert_eq!(says(&rt, &help), (A11yRole::Button, String::from("重试")));
+    assert_eq!(press(&mut rt, &help), Some(FeatureAction::HelpStart(start_of())));
+    assert_eq!(opened_menu(&mut rt, &menu), ["开启", "移除"], "it is switched and removed as before");
+
+    let rt = runtime(starting("需要填写密钥 · TOKEN", RuntimeStatus::Failed, told_of(None)));
+    assert!(absent(&rt, &help), "nothing here helps");
+    let pressed = UiIntent::Choose { listbox: start::HELP, index: 0 };
+    assert_eq!(intent_action(&rt.state.props, pressed), None);
+    assert!(rt.find(&fold_key(&details)).is_some());
+    assert_eq!(rt.find(&format!("{text}:line1")), None, "it is folded");
+    let page = view(&rt.state.props);
+    assert_eq!(
+        page.component::<CodeView>(&text).map(|text| Arc::clone(&text.code)),
+        told_of(None).map(|at| at.details)
+    );
 }
 
 /// The page of an agent the user wrote themselves is that of any other agent, with whom it works for.

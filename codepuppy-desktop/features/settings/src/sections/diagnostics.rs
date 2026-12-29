@@ -24,7 +24,7 @@ pub struct ProblemView {
     /// Names it as long as it is there.
     pub key: String,
     pub title: String,
-    pub detail: Option<Message>,
+    pub detail: Option<ChoiceLabel>,
     /// The word on its button.
     pub action: Message,
 }
@@ -52,7 +52,7 @@ fn unresolved(props: &ViewProps) -> SettingGroup {
         let key = format!("settings/problem/{}", problem.key);
         let solve = Button::new(key.clone(), problem.action).sm().press(UiIntent::Choose { listbox: SOLVE, index });
         let row = SettingRow::new(format!("{key}:row"), problem.title.clone());
-        row.description(problem.detail).control(nodes![solve]).into()
+        row.description(problem.detail.clone()).control(nodes![solve]).into()
     };
     let mut rows: Vec<Node> = props.problems.iter().enumerate().map(problem).collect();
     if rows.is_empty() {

@@ -28,6 +28,7 @@ mod prompt;
 mod said;
 pub mod sign_in;
 mod sources;
+mod start;
 mod tools;
 mod written;
 
@@ -49,6 +50,7 @@ pub use outside::{OutsideHit, OutsideView, SourceFailure, hit_key, source_failur
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
 pub use said::{Said, Told};
 pub use sources::{NotRunning, Origin, SOURCE_ADD_KEY, SOURCE_ADDRESS_KEY, SourceOffer, SourcesView, source_offer_key};
+pub use start::{StartRef, StartView, StoppedView};
 pub use tools::{ConnectorTools, RulesHeld, TOOL_SEARCH, ToolList, ToolRuleView, ToolView, ToolsPress, ToolsView};
 use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
 pub use written::{UNREAD_KEY, UnreadView, Written, WrittenView, written_key};
@@ -672,6 +674,8 @@ pub enum FeatureAction {
         enabled: bool,
     },
     RemoveWritten(Written),
+    /// Does what helps this start of a connector on, which stopped.
+    HelpStart(StartRef),
     /// Opens the configuration with the user's editor.
     OpenConfiguration,
     GrantProjectTrust(ProjectId),
@@ -764,7 +768,9 @@ impl FeatureAction {
             | Self::ConfirmInstall(_)
             | Self::AddFromAddress
             | Self::AddFromMarket(_)
-            | Self::AddFound(_) => &[DrawnFor::Account],
+            | Self::AddFound(_)
+            // The assistant that looks into it works for whoever is signed in.
+            | Self::HelpStart(_) => &[DrawnFor::Account],
             // The rules of the tools are those of an account, for every folder or for one.
             Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
@@ -846,6 +852,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     .or_else(|| outside::intent_action(props, intent))
     .or_else(|| foreign::intent_action(props, intent))
     .or_else(|| written::intent_action(props, intent))
+    .or_else(|| start::intent_action(props, intent))
     .or_else(|| builtin::intent_action(props, intent))
     .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }

@@ -35,7 +35,7 @@ pub use draft::CapabilityDraft;
 pub use merge::ClashingPlace;
 use merge::Merged;
 pub use written::{
-    KnownEntries, NoEffect, Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind,
+    KnownEntries, Moved, NoEffect, Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind,
     WrittenMode, WrittenRef, WrittenRule,
 };
 
@@ -375,6 +375,17 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         let next = written::changed(&loaded.text, of, change);
         let next = next.map_err(|error| refused(error, of.kind.key(), &loaded.revision))?;
         if next == loaded.text { Ok(()) } else { self.commit(next).map(|_| ()) }
+    }
+
+    /// Has the connector `name` work in `folder` from now on, where the document says at all where it works.
+    pub fn move_connector(&self, name: &str, folder: &str) -> Result<Moved, CapabilityEditError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let loaded = self.load()?;
+        view_of(&loaded)?;
+        let next = written::moved(&loaded.text, name, folder);
+        let next = next.map_err(|error| refused(error, CapabilityKey::Mcp, &loaded.revision))?;
+        let Some(next) = next else { return Ok(Moved::Anywhere) };
+        if next == loaded.text { Ok(Moved::Before) } else { self.commit(next).map(|_| Moved::Now) }
     }
 
     /// Writes `text` and reads it back; anything but exactly those bytes on disk is a failure.
@@ -776,6 +787,24 @@ mod tests {
         let refused = service.change_written(&docs, WrittenChange::Remove).unwrap_err();
         assert!(matches!(refused, CapabilityEditError::Malformed { .. }), "{refused:?}");
         assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(broken), 0));
+    }
+
+    #[test]
+    fn a_connector_is_moved_in_the_document_as_it_is_stored_by_then() {
+        let own = |place: &str| {
+            format!("{{ \"mcp\": {{ \"servers\": {{ \"notes\": {{ \"command\": [\"notes\"]{place} }} }} }} }}")
+        };
+        let service = CapabilityEditService::new(Memory::with(&own(", \"cwd\": \"/gone\"")));
+        assert_eq!(service.move_connector("notes", "/there").unwrap(), Moved::Now);
+        assert_eq!(service.ports.text().unwrap(), own(", \"cwd\": \"/there\""));
+        assert_eq!(service.move_connector("notes", "/there").unwrap(), Moved::Before);
+        assert_eq!(service.ports.commits(), 1, "it works there already");
+        let anywhere = CapabilityEditService::new(Memory::with(&own("")));
+        assert_eq!(anywhere.move_connector("notes", "/there").unwrap(), Moved::Anywhere);
+        assert_eq!((anywhere.ports.text(), anywhere.ports.commits()), (Some(own("")), 0));
+        *service.ports.fault.lock().unwrap() = Some("definite");
+        let failed = service.move_connector("notes", "/elsewhere").unwrap_err();
+        assert!(matches!(failed, CapabilityEditError::WriteFailed { .. }), "{failed:?}");
     }
 
     /// "None" and "nobody knows" are two answers, and what counted last is kept with either reason.

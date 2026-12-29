@@ -31,6 +31,7 @@ use codepuppy_extensions::rounds::Rounds;
 use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
 use codepuppy_extensions::sources::search::Query;
+use codepuppy_extensions::start::StartId;
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
 pub use codepuppy_platform::ForeignSourceEnv;
@@ -42,7 +43,7 @@ use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::system::PowerChange;
 use feature_customization::{
     BuiltinChange, CallsPress, CustomizationChannel, ItemRef, Opened, OptionRow, OwnConnectorField, PageDialog,
-    PageLook, PageTab, Reading, Said, Shown, SkillRef, Told, ToolsPress, Written,
+    PageLook, PageTab, Reading, Said, Shown, SkillRef, StartRef, Told, ToolsPress, Written,
 };
 
 use super::extensions_host::{
@@ -61,6 +62,7 @@ use crate::windows::PageTextField;
 mod project_trust;
 mod sign_in;
 mod sources;
+mod starts;
 
 use self::project_trust::ProjectAsked;
 pub(crate) use self::project_trust::{ProjectAnswer, ProjectQuestion};
@@ -1428,16 +1430,19 @@ impl HostCore {
         changed
     }
 
-    /// Another engine runs than the pages go by, or none does any more: what they say it confirmed is over. Returns
-    /// whether they show something else now.
+    /// Another engine runs than the pages go by, or none does any more: what they say it confirmed is over. Or it told of
+    /// a start since. Returns whether they show something else now.
     fn go_by_engine(&mut self) -> bool {
         // A busy ledger is asked again with the next turn.
         let Ok(mut host) = self.extensions.host.try_lock() else { return false };
-        let look = (host.present() != self.extensions.view.engine).then(|| host.look());
+        let look = host.is_past(&self.extensions.view).then(|| host.look());
         drop(host);
         let Some(look) = look else { return false };
+        let before = self.extensions.view.engine;
         self.extensions.show(look);
-        self.connectors_changed();
+        if self.extensions.view.engine != before {
+            self.connectors_changed();
+        }
         if self.extensions.view.engine.is_none() {
             // What waited for its end. A lane that is full leaves that to the next catalog.
             self.submit(self.extensions.update_own_job()).ok();
@@ -2067,6 +2072,9 @@ impl DesktopHost {
                 page.close_dialog();
                 page.presses.sources.close();
             }
+            CustomizationAction::HelpStart(StartRef { folder, connector, attempt }) => {
+                core.help_start(window, &StartId { folder, connector, attempt })?;
+            }
             CustomizationAction::ChooseFolder => core.windows.ask_system(window, SystemAsk::ExtensionFolder),
             CustomizationAction::AddFromAddress => core.ask_source(window, SourceDesk::ask_for_address)?,
             CustomizationAction::AddFromMarket(at) => core.ask_source(window, |desk| desk.take(at))?,
@@ -2404,6 +2412,7 @@ pub(super) mod tests {
     use codepuppy_extensions::reach::ConnectorService;
     use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
+    use codepuppy_extensions::start::{Start, StartState, Starts};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::credentials::{
@@ -2454,6 +2463,7 @@ pub(super) mod tests {
     mod plugin_code;
     mod search;
     mod sources;
+    mod starts;
 
     const NOW: i64 = 1_765_000_000_000;
     const DAY: i64 = 86_400_000;
@@ -2894,6 +2904,13 @@ pub(super) mod tests {
         meanwhile: Meanwhile,
         /// The credentials each start was given.
         given: Mutex<Vec<Vec<String>>>,
+        /// The starts it tells of.
+        starts: Mutex<Arc<Starts>>,
+        /// The connectors it was asked to start once more, each with the folder, and how often it was.
+        again: Mutex<Vec<(String, String)>>,
+        attempts: AtomicUsize,
+        /// It knows none of them by now.
+        forgot: AtomicBool,
     }
 
     type Meanwhile = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -2938,6 +2955,16 @@ pub(super) mod tests {
         fn told(&self, on: &[ConnectorLaunch]) {
             let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
             *self.on.lock().unwrap() = on.iter().map(|launch| (name(launch), given(launch))).collect();
+        }
+
+        /// Tells how far the start `attempt` of `connector` in `folder` is by now.
+        fn tells(&self, folder: &str, connector: &str, attempt: &str, state: StartState) -> StartId {
+            let [folder, connector, attempt] = [folder, connector, attempt].map(String::from);
+            let of = StartId { folder, connector, attempt };
+            let mut starts = self.starts.lock().unwrap();
+            let number = starts.news();
+            assert!(Arc::make_mut(&mut starts).hear(Start::new(of.clone(), state), number), "it is news");
+            of
         }
     }
 
@@ -3020,6 +3047,21 @@ pub(super) mod tests {
         fn prepare(&self, _: &CanonicalDirectory, on: &[ConnectorLaunch]) {
             happens(&self.meanwhile);
             self.told(on);
+        }
+
+        fn starts(&self) -> Arc<Starts> {
+            self.present().map(|_| Arc::clone(&self.starts.lock().unwrap())).unwrap_or_default()
+        }
+
+        /// As the engine does it: another start takes the place of the one before.
+        fn start_again(&self, connector: &str, folder: &CanonicalDirectory) -> bool {
+            if self.forgot.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.again.lock().unwrap().push((connector.to_owned(), folder.as_str().to_owned()));
+            let attempt = format!("again-{}", self.attempts.fetch_add(1, Ordering::SeqCst) + 1);
+            self.tells(folder.as_str(), connector, &attempt, StartState::Connecting);
+            true
         }
     }
 

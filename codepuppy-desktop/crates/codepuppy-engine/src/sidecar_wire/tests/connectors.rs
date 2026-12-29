@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use codepuppy_extensions::start::{Fetched, Obstacle, StartState};
 use codepuppy_platform::EgressOutcome;
 use codepuppy_platform::addon_runners::AddonRunners;
 
@@ -142,6 +143,14 @@ fn what_a_starting_connector_says_is_taken_and_nothing_of_another_engine() {
     assert_eq!(failure, ConnectorLaunchFailure::Egress { host: "registry.npmjs.org".into(), port: 443 });
     // Where the host looks for what the engine wrote down of that start.
     assert_eq!(identity().transcript(Path::new("/u/U/runtimes/connector-runtime")), Path::new(&diagnostic));
+    let start = |name: &str| match said(name).unwrap().message {
+        SidecarInbound::LaunchChanged(snapshot) => snapshot.start(),
+        other => panic!("{other:?}"),
+    };
+    let out = Obstacle::NotLetOut { host: "registry.npmjs.org".into(), port: 443 };
+    let states = [StartState::Preparing(Some(Fetched::Bytes(5, Some(10)))), StartState::Connected];
+    assert_eq!(["preparing", "connected"].map(|name| start(name).state), states);
+    assert_eq!((start("failed").of, start("failed").state), (identity().start(), StartState::Stopped(out)));
 
     for name in samples()["toHost"].as_object().unwrap().keys() {
         let mut other = sample("toHost", name);
@@ -154,6 +163,40 @@ fn what_a_starting_connector_says_is_taken_and_nothing_of_another_engine() {
     let mut nowhere = sample("toHost", "begin-egress");
     nowhere["request"]["identity"]["directory"] = json!("repo");
     assert!(said_as(nowhere).is_err(), "a folder that is no place");
+}
+
+/// The words are those of `packages/util/src/codepuppy-connector-launch.ts`.
+#[test]
+fn whatever_stops_a_connector_is_an_obstacle_of_its_own() {
+    let state = |state: Value| {
+        let mut changed = sample("toHost", "connected");
+        changed["snapshot"]["state"] = state;
+        match said_as(changed).unwrap().message {
+            SidecarInbound::LaunchChanged(snapshot) => snapshot.start().state,
+            other => panic!("{other:?}"),
+        }
+    };
+    for (failure, obstacle) in [
+        (json!({ "kind": "download", "detail": "HTTP 502" }), Obstacle::NotDownloaded("HTTP 502".into())),
+        (json!({ "kind": "secret", "fields": ["TOKEN"] }), Obstacle::KeysMissing(vec!["TOKEN".into()])),
+        (json!({ "kind": "auth", "service": "notes" }), Obstacle::SignIn("notes".into())),
+        (json!({ "kind": "workspace", "reason": "missing" }), Obstacle::FolderMissing),
+        (json!({ "kind": "workspace", "reason": "not-git" }), Obstacle::FolderNoRepository),
+        (json!({ "kind": "dependency", "program": "uvx" }), Obstacle::ProgramMissing("uvx".into())),
+        (json!({ "kind": "docker", "state": "not-installed" }), Obstacle::DockerMissing),
+        (json!({ "kind": "docker", "state": "not-running" }), Obstacle::DockerStopped),
+        (json!({ "kind": "unknown", "detail": "exit 3" }), Obstacle::Unknown("exit 3".into())),
+    ] {
+        let told = state(json!({ "phase": "failed", "failure": failure, "diagnostic": "one" }));
+        assert_eq!(told, StartState::Stopped(obstacle));
+    }
+    let preparing = |progress: Value| state(json!({ "phase": "preparing", "stage": "packages", "progress": progress }));
+    let packages = json!({ "unit": "packages", "completed": 3 });
+    assert_eq!(preparing(packages), StartState::Preparing(Some(Fetched::Packages(3, None))));
+    let words = json!({ "unit": "activity", "detail": "Resolving packages" });
+    assert_eq!(preparing(words), StartState::Preparing(None));
+    let others = [state(json!({ "phase": "connecting" })), state(json!({ "phase": "disabled" }))];
+    assert_eq!(others, [StartState::Connecting, StartState::Over]);
 }
 
 /// Admits what the engine says under `asked` and gives what it is handed as the answer.

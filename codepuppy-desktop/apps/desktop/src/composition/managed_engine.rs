@@ -64,6 +64,7 @@ use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::published::PublishedList;
+use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     KeptOffer, applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, packaged_byok_catalog,
@@ -1211,7 +1212,11 @@ impl SidecarHost for EngineDesk {
                     (EngineReload::Packages { .. }, ReloadOutcome::Waiting) | (EngineReload::Credentials { .. }, _) => {
                     }
                 },
-                (SidecarInbound::LaunchChanged(snapshot), Some(engine)) => engine.launches.changed(*snapshot),
+                (SidecarInbound::LaunchChanged(snapshot), Some(engine)) => {
+                    if engine.launches.changed(&snapshot) {
+                        aside(engine, move |engine| engine.launches.look_into(&snapshot.identity)).ok();
+                    }
+                }
                 (SidecarInbound::LaunchEnded { holding, identity }, Some(engine)) => {
                     engine.launches.ended(holding, &identity);
                 }
@@ -2816,6 +2821,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn contains(&self, instance: EngineInstanceId, folder: &str, connector: &str) -> bool {
         lock(&self.running).get(&instance).is_some_and(|engine| engine.known.launches.contains(folder, connector))
+    }
+
+    fn starts(&self, instance: EngineInstanceId) -> Arc<Starts> {
+        lock(&self.running).get(&instance).map(|engine| engine.known.launches.starts()).unwrap_or_default()
     }
 }
 

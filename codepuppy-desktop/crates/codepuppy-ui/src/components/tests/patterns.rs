@@ -277,6 +277,39 @@ fn of_five_thousand_things_to_pick_from_those_in_view_are_made() {
     assert!(shown(&rt, "test/2").is_none() && shown(&rt, "test/0").is_some());
 }
 
+/// Where the room is short the name ends before its badges, on its one line, as in the released client: whether it could be
+/// broken or not.
+#[test]
+fn the_name_of_a_row_gives_way_to_the_badges_after_it() {
+    let shown = |name: &str| {
+        let mark = StatusMark::new("test/wiki:status", Status::Error).label(text("连接失败"));
+        let row = DirectoryRow::new("test/wiki", text(name)).badge(nodes![mark]);
+        let rt = window(nodes![Stack::column("test/narrow").width(180).children(nodes![row])]);
+        let words = rt.elements().into_iter().find(|info| info.text.as_deref() == Some(name));
+        (words.expect("the name is drawn"), element(&rt, "test/wiki:status").rect, element(&rt, "test/wiki").rect)
+    };
+    let (short, ..) = shown("Wiki");
+    assert!(!short.text_cut);
+    for name in ["the-wiki-of-the-company-with-a-long-name", "TheWikiOfTheCompanyWithALongName"] {
+        let (long, [mark, _, wide, _], [left, _, width, _]) = shown(name);
+        let drawn = long.text_size.expect("it is a text")[0].max(long.rect[2]);
+        assert!(drawn > 0.0 && long.rect[0] + drawn <= mark, "{name}: {drawn} from {} on, {mark}", long.rect[0]);
+        assert_eq!((long.rect[3], long.text_cut), (short.rect[3], true), "{name}");
+        assert!(mark + wide <= left + width, "the badge is in the row");
+    }
+}
+
+#[test]
+fn a_row_that_says_what_is_wrong_stands_out() {
+    let ink = |is_in_trouble| {
+        let row = DirectoryRow::new("test/wiki", text("Wiki")).description(text("未能启动"));
+        let rt = window(nodes![row.in_trouble(is_in_trouble)]);
+        let line = rt.elements().into_iter().find(|info| info.text.as_deref() == Some("未能启动"));
+        line.and_then(|line| line.text_color)
+    };
+    assert_eq!([false, true].map(ink), [palette().text_muted, palette().text_secondary].map(|ink| Some(ink.color())));
+}
+
 #[test]
 fn names_and_values_stand_side_by_side() {
     let mut rt = window(nodes![

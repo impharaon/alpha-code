@@ -1603,9 +1603,6 @@
         "runtimes-changed"
       ],
       "unservedChannels": [
-        "extension-storage-snapshot",
-        "extension-storage-inspect",
-        "extension-storage-collect",
         "ext-check-runtime",
         "ext-native-sources",
         "ext-set-native-source-state",
@@ -1631,6 +1628,7 @@
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/plugin_code.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/storage.rs",
         "codepuppy-desktop/features/customization/src/lib.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/package_managers.rs"
       ],
@@ -1645,7 +1643,8 @@
         "HostCodeSupervisor",
         "PackageRuntimeState",
         "EnginePackageManagers",
-        "PackageLease"
+        "PackageLease",
+        "StorageReview"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
@@ -1654,14 +1653,16 @@
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::what_is_changed_about_the_extensions_counts_without_a_new_start",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_packages_ledger_admits_installs_enables_tombstones_and_recovers",
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::what_no_extension_needs_is_freed_where_the_page_says_how_much_is_kept",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/freed.rs::freeing_storage_takes_no_extension_from_an_engine_that_still_has_it",
         "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code",
         "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::the_installation_an_extension_declares_runs_on_the_programs_of_the_application"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。没有占用查看和诊断导出。文档转换组件和本地语音识别模型在设置的「运行环境」里，能看状态、下载和停止。代次回滚、残留清理和收回项目信任没有按钮，正式版的页面上也没有。",
-      "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。",
+      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。扩展占多少地方在设置的「存储与记忆」里看，没有扩展再用的能当场回收。没有诊断导出。文档转换组件和本地语音识别模型在设置的「运行环境」里，能看状态、下载和停止。代次回滚、残留清理和收回项目信任没有按钮，正式版的页面上也没有。",
+      "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。`ext-native-sources` 和 `ext-set-native-source-state` 不做：正式版从 v0.3.4（25e887e9fb，#1994、#1998）起只认 Code Puppy 自己的一份配置，项目里、`~/.claude`、`~/.agents` 和 `~/.config/opencode` 的文件不再读进来（`packages/core/src/config/discovery.ts:87`、`packages/ui-mac/src/main/engine-explicit-config.ts:215`），页面上那张自有文件表对谁都是空的。原生端改为把用户写进这份配置的连接器和助手列在定制中心，带状态，能开、关和移除。",
       "absentInNative": ["residuals_check", "list_generations"]
     },
     {
@@ -1711,7 +1712,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
+      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。随应用带来的扩展跟着目录自己更新，引擎在运行时等它结束。目录里没有的，助手能当场做一个，同样在卡片上同意一次才装。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接。有意和 0.3.10 不同的一处：它更新一个已装的目录连接器时可以改成“只在当前项目”，原生端更新时不问装到哪里。理由有两条：0.3.10 从目录安装时也不给这个选择，只在更新时才出现；只想装到一个项目，对助手说“只在这个项目”就行。"
     },
     {
@@ -1782,7 +1783,6 @@
         "mcp-tool-icons",
         "mcp-tool-view"
       ],
-      "unservedChannels": ["connector-launch-diagnostic", "connector-launch-workspace"],
       "inProcessChannels": [
         "extensions-track-oauth-attempt",
         "extensions-report-oauth-failure",
@@ -1799,6 +1799,8 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/container.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/local_app.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/own_connector.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/start.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/written.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connection/connectors.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connector_runtime.rs",
         "codepuppy-desktop/crates/codepuppy-preview/src/connector_icon.rs",
@@ -1806,9 +1808,11 @@
         "codepuppy-desktop/apps/desktop/src/composition/connector_apps.rs",
         "codepuppy-desktop/apps/desktop/src/composition/containers.rs",
         "codepuppy-desktop/apps/desktop/src/composition/local_reach.rs",
+        "codepuppy-desktop/apps/desktop/src/composition/launches.rs",
         "codepuppy-desktop/features/customization/src/lib.rs",
         "codepuppy-desktop/features/customization/src/sign_in.rs",
-        "codepuppy-desktop/features/customization/src/account.rs"
+        "codepuppy-desktop/features/customization/src/account.rs",
+        "codepuppy-desktop/features/customization/src/start.rs"
       ],
       "requiredSymbols": [
         "ConnectorTransport",
@@ -1827,6 +1831,8 @@
         "PinnedImage",
         "NeededApp",
         "OwnConnector",
+        "Diagnosis",
+        "StartView",
         "ConnectorTask",
         "ConnectorIcon"
       ],
@@ -1842,6 +1848,11 @@
         "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connection_test_is_what_the_engine_that_runs_the_connector_says",
         "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connector_works_only_when_the_application_it_works_in_can_be_reached",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_the_user_types_is_added_by_one_press_and_given_its_keys",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_connector_that_does_not_start_is_begun_again_and_looked_into_by_the_assistant",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/starts.rs::a_start_that_stopped_says_what_at_and_is_begun_again_once",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/starts.rs::another_folder_is_chosen_for_a_connector_and_kept_where_the_user_wrote_it",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/starts.rs::the_assistant_is_asked_what_a_start_stopped_at_in_a_chat_of_its_own",
+        "codepuppy-desktop/tests/unit/connector_launches.rs::what_is_written_down_of_a_start_is_read_once_that_stopped",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_credentials_of_packages_and_account_reach_the_engine_in_one_table_and_follow_every_change",
         "codepuppy-desktop/tests/scenarios/connector_protocol.rs::the_user_sees_how_far_a_task_is_and_ends_it",
         "codepuppy-desktop/tests/scenarios/connector_protocol.rs::a_task_goes_on_after_a_lost_engine_and_a_restart_and_is_started_once",
@@ -1852,8 +1863,8 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "登录、测试、凭据和跟随包的开关可用。登录时有等待画面：能取消、重新打开浏览器、粘贴浏览器停住的地址；没成会写明原因，服务不认这个应用时能重置登录配置再试。已登录的连接器能切换账户或退出登录：新账户登好之前一直用原来的，退出时服务收回钥匙。登录只连过测试服务，没有真实的 OAuth 服务。MCP 任务在对话里写明进度，能取消，引擎重启后接着跟；没有引擎在运行时按「取消」没有反应，页面上也看不到原因。工具的图标显示在它的步骤前面，只收内嵌的 PNG、JPEG 和 WebP；带页面的调用能从步骤打开它。没有启动诊断，启动失败时也不能换文件夹。自己的连接器在连接器页填名称、命令或地址和密钥就能加，移除和别的扩展一样。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动；用容器启动的和连接本机应用的在打包应用里用替身走过，没有用真实的 Docker 和真实应用走过。候选包上只走过本机进程连接器，没有走过登录、测试、停用和 MCP 任务。",
-      "justification": "登录由宿主自己发起并等待，没有页面要回报结果。"
+      "gap": "登录、测试、凭据和跟随包的开关可用。登录时有等待画面：能取消、重新打开浏览器、粘贴浏览器停住的地址；没成会写明原因，服务不认这个应用时能重置登录配置再试。已登录的连接器能切换账户或退出登录：新账户登好之前一直用原来的，退出时服务收回钥匙。登录只连过测试服务，没有真实的 OAuth 服务。MCP 任务在对话里写明进度，能取消，引擎重启后接着跟；没有引擎在运行时按「取消」没有反应，页面上也看不到原因。工具的图标显示在它的步骤前面，只收内嵌的 PNG、JPEG 和 WebP；带页面的调用能从步骤打开它。用户自己写进配置的连接器起不来时，它那一行和问题列表写明卡在哪一步，能重试、换工作文件夹，或让助手在新对话里排查，它说过的话收在「开发者详情」里；这种连接器要登录时还没有「登录」。自己的连接器在连接器页填名称、命令或地址和密钥就能加，移除和别的扩展一样。带连接器的扩展页列出每个工具和最近的调用，工具的许可当场就能改。界面是中文时，用 `npx` 和 `uvx` 启动的连接器从国内镜像下载，用户自己设过的地址优先；没有真的从镜像下载过。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动；用容器启动的和连接本机应用的在打包应用里用替身走过，没有用真实的 Docker 和真实应用走过。候选包上只走过本机进程连接器，没有走过登录、测试、停用和 MCP 任务。",
+      "justification": "登录由宿主自己发起并等待，没有页面要回报结果。有意和 0.3.10 不同的一处：远程连接器填好的设置和密钥随请求头发出，0.3.10 装好以后并不发，填了也不起作用。"
     },
     {
       "id": "ipc.lsp",

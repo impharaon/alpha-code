@@ -8,6 +8,7 @@ use std::path::Path;
 
 use codepuppy_contracts::entities::{EngineGeneration, IdError};
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_extensions::start::{Fetched, Obstacle, Start, StartId, StartState};
 use codepuppy_platform::EgressOutcome;
 use codepuppy_platform::proxy::proxy_variables;
 use serde::{Deserialize, Serialize, Serializer};
@@ -43,6 +44,12 @@ impl LaunchIdentity {
             }
         }
         runtime_root.join("diagnostics").join(name).join("transcript.json")
+    }
+
+    /// What the pages know this attempt by.
+    pub fn start(&self) -> StartId {
+        let [folder, connector, attempt] = [&self.directory, &self.server, &self.attempt].map(String::clone);
+        StartId { folder, connector, attempt }
     }
 }
 
@@ -361,6 +368,41 @@ pub struct LaunchSnapshot {
     sidecar_generation: String,
     pub sequence: u64,
     pub state: ConnectorLaunchState,
+}
+
+impl LaunchSnapshot {
+    /// What it says of the start, for the user.
+    pub fn start(&self) -> Start {
+        let state = match &self.state {
+            ConnectorLaunchState::Preparing { progress, .. } => StartState::Preparing(match *progress {
+                PreparationProgress::Bytes { completed, total } => Some(Fetched::Bytes(completed, total)),
+                PreparationProgress::Packages { completed, total } => Some(Fetched::Packages(completed, total)),
+                PreparationProgress::Activity { .. } => None,
+            }),
+            ConnectorLaunchState::Connecting => StartState::Connecting,
+            ConnectorLaunchState::Connected => StartState::Connected,
+            ConnectorLaunchState::Disabled => StartState::Over,
+            ConnectorLaunchState::Failed { failure, .. } => StartState::Stopped(failure.into()),
+        };
+        Start::new(self.identity.start(), state)
+    }
+}
+
+impl From<&ConnectorLaunchFailure> for Obstacle {
+    fn from(failure: &ConnectorLaunchFailure) -> Self {
+        match failure {
+            ConnectorLaunchFailure::Download { detail } => Self::NotDownloaded(detail.clone()),
+            ConnectorLaunchFailure::Egress { host, port } => Self::NotLetOut { host: host.clone(), port: *port },
+            ConnectorLaunchFailure::Secret { fields, .. } => Self::KeysMissing(fields.clone()),
+            ConnectorLaunchFailure::Auth { service } => Self::SignIn(service.clone()),
+            ConnectorLaunchFailure::Workspace { reason: WorkspaceFault::Missing } => Self::FolderMissing,
+            ConnectorLaunchFailure::Workspace { reason: WorkspaceFault::NotGit } => Self::FolderNoRepository,
+            ConnectorLaunchFailure::Dependency { program } => Self::ProgramMissing(program.clone()),
+            ConnectorLaunchFailure::Docker { state: DockerFault::NotInstalled } => Self::DockerMissing,
+            ConnectorLaunchFailure::Docker { state: DockerFault::NotRunning } => Self::DockerStopped,
+            ConnectorLaunchFailure::Unknown { detail } => Self::Unknown(detail.clone()),
+        }
+    }
 }
 
 /// `{ type, snapshot }`: the only message whose generation is inside.

@@ -105,11 +105,11 @@ impl UserFolders {
         self.recent = None;
     }
 
-    /// What makes the default folder when `path` leads to that one. Any other folder is nobody's to make.
-    pub(super) fn maker(&self, path: &str) -> impl FnOnce() -> Result<(), HostError> + use<> {
-        let (path, default) = (path.to_owned(), self.default_folder.clone());
-        move || {
-            let place = real_place(&path);
+    /// What makes the default folder when the path it gets leads to that one. Any other folder is nobody's to make.
+    pub(super) fn maker(&self) -> impl FnOnce(&str) -> Result<(), HostError> + use<> {
+        let default = self.default_folder.clone();
+        move |path| {
+            let place = real_place(path);
             let default = default.filter(|default| place.is_some() && real_place(default.as_str()) == place);
             default.map_or(Ok(()), |default| make_folder(Path::new(default.as_str())).map_err(|_| NOT_CREATED))
         }

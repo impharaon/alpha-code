@@ -860,7 +860,9 @@ impl SessionService {
             let sent = self.snapshot.latest_submission(key).filter(|sent| self.snapshot.came_back(sent))?;
             sent.submission.session_id.clone().filter(|_| sent.submission.directory == directory)
         };
-        let of_it = key.session.clone().or_else(|| again?.submission.session_id.clone());
+        let begins = self.lifted.as_ref().filter(|lifted| lifted.key == *key).and_then(|lifted| lifted.begins.clone());
+        let named = key.session.clone().or_else(|| begins.clone());
+        let of_it = named.or_else(|| again?.submission.session_id.clone());
         let session_id = of_it.or_else(|| self.snapshot.begins(key, &directory)).or_else(may_be_begun);
         let is_unclear = again.is_some_and(SubmissionRecord::is_unknown);
         let input = PromptInput {
@@ -878,7 +880,13 @@ impl SessionService {
         let submission = prepare_submission(input, ids)?;
         let pressed = self.snapshot.unsent.next_press();
         let (starts_chat, ends_edit) = (key.session.is_none(), self.snapshot.aside.contains_key(key));
-        let key = key.clone();
+        let key = if let Some(chat) = begins {
+            self.snapshot.drafts.remove(key);
+            self.snapshot.chat_used(chat.clone(), submission.directory.clone(), Some(submission.text.as_str()));
+            DraftKey { session: Some(chat), ..key.clone() }
+        } else {
+            key.clone()
+        };
         let (repeats, unclear) = self.repeats(&key, &submission.message_id);
         let commands = self.snapshot.commands_of(unclear.iter().map(|sent| &sent.submission.message_id));
         let prepared = PreparedPrompt {

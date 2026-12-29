@@ -41,6 +41,7 @@ use feature_customization::{
 };
 
 use super::automation::past_label;
+use super::connector_start;
 use super::package_tools::{self, KnownTools};
 use super::settings::not_loaded;
 use super::sources;
@@ -286,20 +287,24 @@ fn connector(held: &HeldConnector) -> ConnectorView {
 
 /// What the user wrote into the configuration themselves, by name. An agent that is called like one of the engine is a
 /// change of that, which is listed as such.
-fn written(known: &Known<'_>) -> Vec<WrittenView> {
-    let view = |entry, description: &str, is_on, works| WrittenView {
+fn written(known: &Known<'_>, say: &I18nCatalog) -> Vec<WrittenView> {
+    let view = |entry, description: &str, is_on, works, start| WrittenView {
         entry,
         description: first_line(description),
         status: status(Standing::of_written(is_on, works).state()),
         failed_at: works.failure().and_then(failure_words),
+        start,
     };
-    let own = known.written.entries();
+    let (own, folder) = (known.written.entries(), known.project.as_ref().map(|(_, folder)| folder.as_str()));
     let connectors = own.connectors.iter().map(|own| {
-        let works = known.view.written.get(&own.name).copied().unwrap_or(Works::Unseen);
-        view(Written::Connector(own.name.clone()), "", own.is_on, works)
+        let state = known.view.written.get(&own.name).map(|state| state.in_folder(folder));
+        let (works, start) = state.unwrap_or((Works::Unseen, None));
+        let start = start.and_then(|start| connector_start::view(start, say));
+        view(Written::Connector(own.name.clone()), "", own.is_on, works, start)
     });
     let agents = own.agents.iter().filter(|own| !is_agent(&own.name));
-    let agents = agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen));
+    let agents =
+        agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen, None));
     let mut entries: Vec<_> = connectors.chain(agents).collect();
     entries.sort_by_cached_key(|own| own.entry.name().to_lowercase());
     entries
@@ -555,7 +560,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         search: window.search().to_owned(),
         installed: packages.into_iter().map(|(package, _)| package).collect(),
         ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
-        written: written(known),
+        written: written(known, &say),
         written_unread: known
             .written
             .why_not()

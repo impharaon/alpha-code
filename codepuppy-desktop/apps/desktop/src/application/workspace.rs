@@ -215,7 +215,7 @@ impl WorkspacePart {
 }
 
 /// The folder a window was attached to, or why it was not.
-type FolderFound = Result<(WorkspaceId, CanonicalDirectory), HostError>;
+pub(super) type FolderFound = Result<(WorkspaceId, CanonicalDirectory), HostError>;
 
 /// What the workspaces and the previews do for others, and for their own receipts.
 pub(super) enum WorkspaceEffect {
@@ -443,6 +443,21 @@ impl WorkspaceScope {
     /// Where whoever is in no project is.
     pub(super) const fn default_folder(&self) -> Option<&CanonicalDirectory> {
         self.folders.default_folder()
+    }
+
+    /// What leads to the folder of `next` and looks at the disk for that. The assistant is asked where it happened when
+    /// that is in a project of the user, and else where whoever is in no project is.
+    fn way_to(
+        &self,
+        next: &Opening,
+    ) -> impl FnOnce(CanonicalDirectory) -> Result<CanonicalDirectory, HostError> + Send + use<> {
+        let projects = matches!(next, Opening::Question { .. }).then(|| self.projects.clone());
+        let (make, default) = (self.folders.maker(), self.default_folder().cloned());
+        move |folder| {
+            let is_in_none = projects.is_some_and(|projects| !projects.holds(&folder));
+            let folder = default.filter(|_| is_in_none).unwrap_or(folder);
+            make(folder.as_str()).map(|()| folder)
+        }
     }
 
     /// Where a new window starts, and whether the user named that.
@@ -832,8 +847,9 @@ impl HostCore {
         window: WindowId,
         by_user: bool,
     ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
-        let make = self.workspace.folders.maker(directory.as_str());
-        let attached = make().and_then(|()| attach_window(&self.workspace.service, directory.as_str(), window));
+        let make = self.workspace.folders.maker();
+        let attached = make(directory.as_str());
+        let attached = attached.and_then(|()| attach_window(&self.workspace.service, directory.as_str(), window));
         let attached = opened(attached, by_user.then_some(&self.workspace.projects));
         self.workspace.sync_roots();
         if let Ok((_, folder)) = &attached {
@@ -979,6 +995,7 @@ impl HostCore {
         {
             let Some(next) = state.opening.front() else { return };
             let projects = next.is_by_user().then(|| self.workspace.projects.clone());
+            let way = self.workspace.way_to(next);
             let Some(directory) = next.folder().filter(|_| staged) else {
                 match state.opening.pop_front() {
                     Some(Opening::Link { route, by_user }) => {
@@ -988,14 +1005,17 @@ impl HostCore {
                         let found = self.attach(&folder, window, true);
                         self.file_folder_found(window, path, found);
                     }
+                    Some(Opening::Question { folder, text, files }) => {
+                        let found = way(folder).and_then(|folder| self.attach(&folder, window, false));
+                        self.ask_assistant(window, (text, files), found);
+                    }
                     Some(Opening::Folder { .. }) | None => {}
                 }
                 continue;
             };
             let service = Arc::clone(&self.workspace.service);
-            let make = self.workspace.folders.maker(directory.as_str());
             let lookup = move || -> Settle<WorkspaceScope> {
-                let found = make().and_then(|()| attach_window(&service, directory.as_str(), window));
+                let found = way(directory).and_then(|folder| attach_window(&service, folder.as_str(), window));
                 let found = opened(found, projects.as_ref());
                 Box::new(move |_, _, effects| {
                     effects.look_again(WorkspaceEffect::FolderFound { window, found });
@@ -1038,6 +1058,7 @@ impl HostCore {
                 self.arrive(window, &route, Some(folder));
             }
             (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
+            (Some(Opening::Question { text, files, .. }), found) => self.ask_assistant(window, (text, files), found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link { .. }), Err(error)) => {
                 self.windows.tell(window, error);
@@ -1615,9 +1636,9 @@ impl HostCore {
         let (service, projects) = (Arc::clone(&self.workspace.service), self.workspace.projects.clone());
         let home = codepuppy_platform::user_home().ok();
         let path = typed_directory(&typed, home.as_deref()).map_err(DomainError::Identity)?;
-        let make = self.workspace.folders.maker(&path);
+        let make = self.workspace.folders.maker();
         let lookup = move || -> Settle<WorkspaceScope> {
-            let found = make().and_then(|()| attach_window(&service, &path, window));
+            let found = make(&path).and_then(|()| attach_window(&service, &path, window));
             let found = opened(found, Some(&projects));
             Box::new(move |_, _, effects| {
                 effects.look_again(WorkspaceEffect::DirectoryFound { window, found, then });
@@ -2166,13 +2187,16 @@ impl Opening {
         match self {
             Self::Folder { by_user, .. } | Self::Link { by_user, .. } => *by_user,
             Self::File { .. } => true,
+            Self::Question { .. } => false,
         }
     }
 
     /// The folder that has to be looked up before this can be opened.
     pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
         match self {
-            Self::Folder { directory, .. } | Self::File { folder: directory, .. } => Some(directory.clone()),
+            Self::Folder { directory: folder, .. } | Self::File { folder, .. } | Self::Question { folder, .. } => {
+                Some(folder.clone())
+            }
             Self::Link { route: DeepLinkRoute::OpenChat { directory, .. }, .. } => {
                 CanonicalDirectory::new(directory.as_deref()?).ok()
             }

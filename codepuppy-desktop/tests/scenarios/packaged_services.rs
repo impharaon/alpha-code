@@ -47,6 +47,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::ConnectorState;
 use codepuppy_permissions::egress_cua::ComputerUseClass;
 use codepuppy_permissions::fingerprint::ApprovalAction;
+use codepuppy_platform::ShellExports;
 use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
@@ -58,6 +59,7 @@ use codepuppy_ui::{I18nCatalog, Locale, Message};
 use docker::{Container, PlayedDocker, calendar};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use feature_customization::ADD_KEY;
 use local_app::LocalApps;
 use packages::{install, reseal};
 use production::CountingKeys;
@@ -255,20 +257,23 @@ fn npm_package(folder: &Path, manifest: &Value, files: &[(&str, &str)]) -> PathB
     archive
 }
 
-/// Publishes `name`@`version` on the registry of npm, as `files` and with `manifest` besides its name.
-fn publish_npm(bench: &Bench, name: &str, version: &str, mut manifest: Value, files: &[(&str, &str)]) {
+/// The registry of npm behind the tunnel of the application.
+const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+
+/// Publishes `name`@`version` on the `registry`, as `files` and with `manifest` besides its name.
+fn publish_npm(bench: &Bench, registry: &str, name: &str, version: &str, mut manifest: Value, files: &[(&str, &str)]) {
     let folder = bench.project().join("../published").join(name.replace('/', "-"));
     (manifest["name"], manifest["version"]) = (json!(name), json!(version));
     let archive = npm_package(&folder, &manifest, files);
     let digest = done(Command::new("/usr/bin/openssl").args(["dgst", "-sha512", "-binary"]).arg(&archive));
     let file = format!("{name}/-/{}-{version}.tgz", name.rsplit('/').next().unwrap());
     manifest["dist"] = json!({
-        "tarball": format!("https://{NPM}/{file}"), "integrity": format!("sha512-{}", encode_base64(&digest)),
+        "tarball": format!("{registry}/{file}"), "integrity": format!("sha512-{}", encode_base64(&digest)),
     });
     let listed = json!({ "name": name, "dist-tags": { "latest": version }, "versions": { version: manifest } });
-    let gateway = &bench.machine.gateway;
-    gateway.stocks(&format!("{NPM}/{}", name.replace('/', "%2f")), "application/json", listed.to_string().into());
-    gateway.stocks(&format!("{NPM}/{file}"), "application/octet-stream", std::fs::read(&archive).unwrap());
+    let (gateway, (_, host)) = (&bench.machine.gateway, registry.split_once("://").unwrap());
+    gateway.stocks(&format!("{host}/{}", name.replace('/', "%2f")), "application/json", listed.to_string().into());
+    gateway.stocks(&format!("{host}/{file}"), "application/octet-stream", std::fs::read(&archive).unwrap());
 }
 
 /// The same of the index of Python.
@@ -352,10 +357,11 @@ fn publish_python(bench: &Bench, of: [&str; 2], module: [&str; 2], needs: &[&str
 fn a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer() {
     let bench = Bench::new("launchers");
     let word = |of: &str| format!("module.exports = {{ word: {} }}\n", json!(of));
-    publish_npm(&bench, "left-word", "1.0.0", json!({ "main": "index.js" }), &[("index.js", &word("of npm"))]);
+    let main = json!({ "main": "index.js" });
+    publish_npm(&bench, NPM_REGISTRY, "left-word", "1.0.0", main, &[("index.js", &word("of npm"))]);
     let server = json!({ "bin": { "mcp-server-filesystem": "index.js" }, "dependencies": { "left-word": "^1.0.0" } });
     let name = "@modelcontextprotocol/server-filesystem";
-    publish_npm(&bench, name, "2026.1.14", server, &[("index.js", NPM_PROGRAM)]);
+    publish_npm(&bench, NPM_REGISTRY, name, "2026.1.14", server, &[("index.js", NPM_PROGRAM)]);
     publish_python(&bench, ["left-word", "1.0.0"], ["left_word", "WORD = 'of the index'\n"], &[], false);
     publish_python(&bench, ["mcp", "1.29.0"], ["mcp", ""], &[], false);
     let (needs, server) = (["left-word>=1", "mcp>=1"], ["mcp_server_fetch", PYTHON_PROGRAM]);
@@ -381,6 +387,65 @@ fn a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer() {
         assert!(told.contains(word), "{told}");
         assert!(told.contains(below.to_str().unwrap()), "it runs on the program of the application: {told}");
     }
+    run.quits();
+}
+
+/// The code of a plugin with a tool that says what two packages of npm say: the one it asks for, and what that needs.
+const KIT: &str = r#"import left from "left-word"
+export default {
+  id: "kit.word",
+  async setup(context) {
+    await context.tool.transform((tools) => tools.add({
+      name: "kit_word",
+      description: "Says the word.",
+      input: { type: "object", properties: {} },
+      options: { codemode: false },
+      execute: async () => ({ content: `the word is ${left.word}` }),
+    }))
+  },
+}
+"#;
+
+/// A plugin whose code asks for a package of npm runs on a computer without an npm: the user picks its folder and agrees
+/// to its code, the npm of the application fetches the package with what that needs, from the registry the user names in
+/// their own settings, and the engine loads the code with both.
+#[test]
+#[ignore = "needs a packaged application and the files it pins"]
+fn the_code_of_a_plugin_runs_with_the_packages_it_asks_npm_for() {
+    let bench = Bench::new("plugin-packages");
+    let (gateway, beside) = (&bench.machine.gateway, bench.project().join(".."));
+    let registry = format!("http://127.0.0.1:{}", gateway.port());
+    let below = json!({ "main": "index.js" });
+    publish_npm(&bench, &registry, "right-word", "1.0.0", below, &[("index.js", "exports.word = 'from below'\n")]);
+    let asked = json!({ "main": "index.js", "dependencies": { "right-word": "^1.0.0" } });
+    let says = "exports.word = `left and ${require('right-word').word}`\n";
+    publish_npm(&bench, &registry, "left-word", "2.1.0", asked, &[("index.js", says)]);
+    let kit = beside.join("other-tool/kit");
+    write(&kit.join(".opencode/plugins/kit.js"), KIT.as_bytes());
+    let manifest = json!({ "name": "kit", "type": "module", "dependencies": { "left-word": "^2.0.0" } });
+    write(&kit.join("package.json"), manifest.to_string().as_bytes());
+    // Whoever runs this has settings of their own for npm, which are none of this computer.
+    let settings = beside.join("npmrc");
+    write(&settings, format!("registry={registry}/\n").as_bytes());
+    let of_the_user: ShellExports = serde_json::from_value(json!({ "npm_config_userconfig": settings })).unwrap();
+
+    let mut run = Run::start(&bench.machine);
+    of_the_user.count();
+    run.sends("hi", "hello");
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-packages");
+    let before = cards(&run.rt, INSTALLED);
+    choose_only(&mut run.rt, ADD_KEY, Message::CustomizationAddFolder);
+    run.wait("the window of the system", |rt| rt.file_dialog().is_some());
+    run.rt.resolve_file_dialog(Some(kit.canonicalize().unwrap())).unwrap();
+    run.wait("the question about its code", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
+    run.wait("the install", |rt| cards(rt, INSTALLED).len() > before.len());
+    go(&mut run.rt, Surface::Conversation);
+    let told = run.uses("kit_word", &json!({}));
+    println!("the plugin: {told}");
+    assert!(told.contains("the word is left and from below"), "{told}");
+    ShellExports::default().count();
     run.quits();
 }
 

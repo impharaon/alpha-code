@@ -527,6 +527,7 @@ impl SessionService {
             let kept = texts.and_then(|texts| texts.left_in(chat));
             left.is_to_be_kept &= !kept.is_some_and(|kept| left.messages.is_subset(&kept.messages));
         }
+        self.snapshot.outgoing.values_mut().for_each(|rec| rec.is_unwritten = false);
         self.wake_outgoing_backoff();
     }
 

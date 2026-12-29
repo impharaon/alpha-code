@@ -1,12 +1,12 @@
 //! What begins a turn without a message of its own, among the presses of its chat.
 
-use codepuppy_contracts::entities::InboxItemId;
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::PromptDelivery;
 
 use super::*;
 use crate::outgoing::RetryWait;
-use crate::{Command, EngineControl, SendNow, SessionService};
+use crate::{Command, EngineControl, OutgoingStep, SendNow, SendWaits, SessionService};
 
 fn summary(chat: &str) -> EngineControl {
     EngineControl::Compact { session: session(chat), directory: dir(), tier: None }
@@ -54,6 +54,28 @@ fn what_begins_a_turn_keeps_its_place_in_its_chat_and_waits_for_no_other() {
     assert_eq!((going(&mut sessions), follows(&sessions)), (vec![(String::from("ses_1"), false)], [false, true]));
     sessions.turn_answered(&revert);
     assert_eq!((going(&mut sessions), follows(&sessions)), (Vec::new(), [false, false]));
+}
+
+/// An engine runs and the disk does not take the message, so it waits for the disk, however often that is tried, and says
+/// so until something is written there.
+#[test]
+fn a_message_the_disk_does_not_take_says_that_it_waits_for_that() {
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let id = message(&mut sessions, &ids, "ses_1");
+    let engine = Some(EngineGeneration::new(1));
+    let waits = |sessions: &SessionService| sessions.snapshot().waits_in(&key(1, Some("ses_1")), true);
+    let save = OutgoingStep::Save { id: id.clone(), for_engine: engine };
+    let mut seen = vec![waits(&sessions)];
+    for is_written in [false, false, true, false] {
+        sessions.begin_outgoing_step(&save);
+        seen.push(waits(&sessions));
+        sessions.settle_outgoing_save(&id, engine, is_written, 0);
+        seen.push(waits(&sessions));
+    }
+    sessions.unsent_is_kept(None);
+    seen.push(waits(&sessions));
+    let (engine, disk) = (Some(SendWaits::Engine), Some(SendWaits::Disk));
+    assert_eq!(seen, [engine, engine, disk, disk, disk, disk, engine, engine, disk, engine]);
 }
 
 #[test]

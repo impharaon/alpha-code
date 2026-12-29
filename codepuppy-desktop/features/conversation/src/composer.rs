@@ -223,6 +223,9 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
         SubmissionState::AwaitsAccount => ComposerNotice::new(HELD, Message::ModelsPurseUnread)
             .detail(Message::ConversationHeldUntilReady)
             .action(HELD_SIGN_IN, Message::AccountSignInShort, Command::AccountSignIn),
+        SubmissionState::AwaitsDisk => {
+            ComposerNotice::new(HELD, Message::CommonSaveFailed).detail(Message::ConversationHeldUntilReady)
+        }
         // Of one that rests the message itself says that it waits.
         SubmissionState::Idle | SubmissionState::Sending | SubmissionState::Rests => match props.execution {
             ExecutionView::Disconnected { pending_reconcile: true } => {

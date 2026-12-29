@@ -359,6 +359,7 @@ impl PersistedOutgoing {
             is_of_unread: false,
             saved_for: None,
             disk_dirty: false,
+            is_unwritten: false,
             active_step: None,
             failures: 0,
             retry_at_ms: None,

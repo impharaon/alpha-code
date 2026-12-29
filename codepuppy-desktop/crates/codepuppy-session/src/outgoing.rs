@@ -463,6 +463,8 @@ pub struct OutgoingRecord {
     pub(crate) is_of_unread: bool,
     pub(crate) saved_for: Option<EngineGeneration>,
     pub(crate) disk_dirty: bool,
+    /// The disk did not take it as that was last to have it, and nothing was written since.
+    pub(crate) is_unwritten: bool,
     pub(crate) active_step: Option<ActiveStep>,
     pub(crate) failures: u32,
     pub(crate) retry_at_ms: Option<RetryWait>,
@@ -500,6 +502,7 @@ impl OutgoingRecord {
             is_of_unread: false,
             saved_for: None,
             disk_dirty: true,
+            is_unwritten: false,
             active_step: None,
             failures: 0,
             retry_at_ms: None,
@@ -1479,7 +1482,7 @@ impl SessionService {
             // An earlier write, with that of the message as it goes out now still under way behind it.
             return;
         }
-        rec.active_step = None;
+        (rec.active_step, rec.is_unwritten) = (None, !saved);
         if asked != for_engine {
             // A write from before the message was sent once more.
             rec.is_not_saved();

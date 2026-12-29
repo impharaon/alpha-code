@@ -34,6 +34,7 @@ use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_session::{AttachmentRef, LastModel, ReconcileOutcome, UnsentTexts};
+use codepuppy_ui::components::ComposerNotice;
 use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
@@ -491,13 +492,18 @@ fn a_message_goes_out_only_once_it_is_on_the_disk_and_holds_no_engine_until_then
         run.host.poll_background();
     };
     (0..4).for_each(|_| passes());
-    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true), "it is written nowhere");
+    let says_why = || {
+        let page = run.host.page(run.window).unwrap();
+        let said = page.component::<ComposerNotice>(HELD).map(|notice| notice.words.clone());
+        said == Some(Message::CommonSaveFailed.into())
+    };
+    assert_eq!((outside.engine.prompts.submitted().len(), says_why()), (0, true), "it is written nowhere");
 
     let before = outside.engine.start_count();
     outside.engine.take_folder_back();
     (0..4).for_each(|_| passes());
     assert_eq!(outside.engine.start_count(), before + 1, "the engine made room for the next one meanwhile");
-    assert_eq!((outside.engine.prompts.submitted().len(), run.shows(HELD)), (0, true));
+    assert_eq!((outside.engine.prompts.submitted().len(), says_why()), (0, true));
 
     std::fs::remove_dir_all(&kept).unwrap();
     outside.clock.advance_millis(31_000);

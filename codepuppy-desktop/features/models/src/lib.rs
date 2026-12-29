@@ -56,6 +56,8 @@ pub enum SendNotice {
     Follows,
     /// It waits for the sign-in, which could not be read.
     AwaitsAccount,
+    /// It waits for the disk, which did not take it.
+    AwaitsDisk,
     /// The send was stopped before the transport: the models domain has no executable target.
     Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
@@ -162,6 +164,7 @@ fn notice_node(notice: SendNotice, misses_key: bool) -> Node {
         SendNotice::AwaitsAccount => {
             Node::Notice { key: "models/send-held", message: Message::ModelsPurseUnread.key() }
         }
+        SendNotice::AwaitsDisk => Node::Notice { key: "models/send-held", message: Message::CommonSaveFailed.key() },
         SendNotice::Blocked(reason) => {
             Node::Alert { key: "models/send-blocked", message: Message::send_block(reason, misses_key).key() }
         }

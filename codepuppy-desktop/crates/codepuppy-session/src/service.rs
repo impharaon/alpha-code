@@ -948,6 +948,7 @@ impl SessionService {
                 is_of_unread: false,
                 saved_for: Some(engine_gen),
                 disk_dirty: true,
+                is_unwritten: false,
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
                 failures: 0,
                 retry_at_ms: None,

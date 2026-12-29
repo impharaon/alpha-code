@@ -2188,6 +2188,7 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
         (SubmissionState::Held, "引擎正在启动，就绪后自动发送"),
         (SubmissionState::Follows, follows),
         (SubmissionState::AwaitsAccount, "账户信息读取失败"),
+        (SubmissionState::AwaitsDisk, "保存失败"),
     ] {
         let held = ViewProps { submission, ..typed("hi") };
         let mut rt = runtime(&held);

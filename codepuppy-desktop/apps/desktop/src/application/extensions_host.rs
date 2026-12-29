@@ -69,7 +69,7 @@ use codepuppy_extensions::archive::ArchiveRefusal;
 use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal};
 use codepuppy_extensions::catalog_files::NotPublished;
-use codepuppy_extensions::catalog_shelf::{CatalogShelf, Offer};
+use codepuppy_extensions::catalog_shelf::CatalogShelf;
 use codepuppy_extensions::catalog_trust::{
     BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
     SignatureVerifierPort, TrustRoot,
@@ -86,9 +86,7 @@ use codepuppy_extensions::connector_accounts::{
 };
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::{ConvertedLocal, FieldMatch, LocalFileRefusal};
-use codepuppy_extensions::conversion::{
-    ConversionNotice, ConversionRefusal, ConvertedPlugin, files_there, verify_files,
-};
+use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, PackageDefinition};
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
@@ -102,7 +100,7 @@ use codepuppy_extensions::governance::{
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::heard::{Heard, PartKey};
-use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
+use codepuppy_extensions::host_code::{CodeTools, HostCodeRefusal, LOAD_SHIM};
 use codepuppy_extensions::host_names::{Part, host_names};
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse};
 use codepuppy_extensions::install_desk::{self, InstallDesk};
@@ -131,7 +129,7 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
-use codepuppy_extensions::to_install::{Files, Here, Keys, PackageSource, PlaceRefusal, ToInstall};
+use codepuppy_extensions::to_install::{Fetched, Files, Here, PackageSource, PlaceRefusal, ToInstall};
 use codepuppy_extensions::written::{WrittenConnectors, WrittenState, WrittenWord};
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::plugin_sources::{OutsideTerms, SystemSources};
@@ -228,7 +226,7 @@ pub enum CustomizationError {
     #[error("the package archive was refused")]
     Archive(ArchiveRefusal),
     #[error("the converted plugin was refused")]
-    Import(ConversionRefusal),
+    Import(#[from] ConversionRefusal),
     #[error(transparent)]
     Place(#[from] PlaceRefusal),
     #[error("the file to import cannot be read")]
@@ -238,7 +236,7 @@ pub enum CustomizationError {
     #[error(transparent)]
     Setting(SettingRefusal),
     #[error("the package's code cannot be prepared on this computer")]
-    HostCode(HostCodeRefusal),
+    HostCode(#[from] HostCodeRefusal),
     #[error("the package files could not be written")]
     FilesUnwritten(MutationFailure<StorageFailure>),
     #[error("the connector needs a key the user has not entered yet")]
@@ -660,6 +658,8 @@ pub struct CustomizationServices {
     pub terms: Option<Arc<OutsideTerms>>,
     /// Where the connectors download from, which goes by the language of the app.
     pub mirrors: Option<&'static DownloadMirrors>,
+    /// What the code of a plugin is prepared with that needs packages of npm.
+    pub code_tools: Option<Arc<dyn CodeTools>>,
 }
 
 impl Default for CustomizationServices {
@@ -673,6 +673,7 @@ impl Default for CustomizationServices {
             preinstalled: None,
             terms: None,
             mirrors: None,
+            code_tools: None,
         }
     }
 }
@@ -849,7 +850,7 @@ struct InstallOrder {
 
 /// An install the user agreed to whose files are still to be fetched, checked and unpacked.
 pub struct PackageFetch {
-    http: Arc<dyn HttpExchangePort>,
+    services: CustomizationServices,
     definition: Arc<PackageDefinition>,
     source: PackageSource,
     /// Where the trees of the packages and of their code are kept.
@@ -861,68 +862,33 @@ pub struct PackageFetch {
 /// A package whose files are here, checked and unpacked, and which nothing of is installed yet.
 pub struct PackageFiles {
     definition: Arc<PackageDefinition>,
-    files: Files,
-    /// The tree its code runs from and what the consent to that code is bound to.
-    code: Option<(HostCodeRuntime, String)>,
-    /// The publication it was taken from; `None` for an import.
-    set: Option<Arc<CoherentCatalogSet>>,
-    keys: Keys,
+    fetched: Fetched,
     order: InstallOrder,
 }
 
 /// Reads the file at a path below `root`; one that cannot be read is not there.
-fn below(root: &Path) -> impl Fn(&str) -> Option<Vec<u8>> {
-    |path| match read_raw(&root.join(path)) {
+fn below(root: PathBuf) -> impl Fn(&str) -> Option<Vec<u8>> {
+    move |path| match read_raw(&root.join(path)) {
         Ok(RawReadOutcome::Bytes(content)) => Some(content),
         Ok(RawReadOutcome::Missing) | Err(_) => None,
     }
-}
-
-/// The files of `definition`, whose bytes come from `source`, and the tree its code runs from.
-type CheckedFiles = (Files, Option<(HostCodeRuntime, String)>);
-
-fn checked_files(
-    http: &dyn HttpExchangePort,
-    definition: &PackageDefinition,
-    source: PackageSource,
-    packages: &Path,
-) -> Result<CheckedFiles, CustomizationError> {
-    let files = match source {
-        PackageSource::Import(files, _) => files,
-        PackageSource::Catalog(Offer { package, .. }) => {
-            // What was unpacked before is not fetched again.
-            let here = files_there(definition, below(&packages.join(definition.content.digest().to_hex())));
-            here.map_or_else(|| package.files(&|url, within, most| download(http, url, within, most)), Ok)?
-        }
-    };
-    verify_files(definition, &files).map_err(CustomizationError::Import)?;
-    if !definition.host_code {
-        return Ok((files, None));
-    }
-    let value: Value = serde_json::from_str(&definition.json)
-        .map_err(|_| CustomizationError::Refused(InstallRefusal::Unreadable("definition")))?;
-    let source = host_code::source_key(&value).ok_or(HostCodeRefusal::SourceUnknown);
-    let runtime = source.and_then(|source| Ok((host_code::prepare_runtime(&value, &files)?, source)));
-    Ok((files, Some(runtime.map_err(CustomizationError::HostCode)?)))
 }
 
 impl PackageFetch {
     /// Runs off the frame and without the extensions host, however long it takes. Nothing it leaves behind is
     /// installed: the ledger names it once it is committed, and sweeps it away otherwise.
     pub fn run(self) -> Result<PackageFiles, CustomizationError> {
-        let Self { http, definition, source, packages, runtime, order } = self;
-        let (set, keys) = match &source {
-            PackageSource::Import(_, keys) => (None, keys.clone()),
-            PackageSource::Catalog(offer) => (Some(Arc::clone(&offer.set)), Keys::new()),
-        };
-        let (files, code) = match checked_files(http.as_ref(), &definition, source, &packages) {
-            Ok(checked) => checked,
+        let Self { services, definition, source, packages, runtime, order } = self;
+        let here = below(packages.join(definition.content.digest().to_hex()));
+        let get = |url: &str, within, most| download(services.http.as_ref(), url, within, most);
+        let fetched = match source.fetch(&definition, here, &get, (services.code_tools.as_deref(), services.mirrors)) {
+            Ok(fetched) => fetched,
             Err(error) => {
                 order.answer.failed(error.clone());
                 return Err(error);
             }
         };
-        let package = PackageFiles { definition, files, code, set, keys, order };
+        let package = PackageFiles { definition, fetched, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
         package
             .trees(&packages, &runtime)
@@ -938,10 +904,10 @@ impl PackageFiles {
     fn trees(&self, packages: &Path, runtime: &Path) -> Vec<PackageTree<'_>> {
         let own = PackageTree {
             root: packages.join(self.definition.content.digest().to_hex()),
-            files: &self.files,
+            files: &self.fetched.files,
             programs: self.definition.programs(),
         };
-        let code = self.code.iter().map(|(code, _)| PackageTree {
+        let code = self.fetched.code.iter().map(|code| &code.runtime).map(|code| PackageTree {
             root: runtime.join(code.digest.digest().to_hex()),
             files: &code.files,
             // The engine loads it; nothing of it is run.
@@ -2346,7 +2312,7 @@ impl ExtensionsHost {
         let removals = self.removals.stamp(&key);
         self.installs.begin(InstallSubject::of(&definition, scope.project_path()), account, &answer);
         Ok(InstallStep::Fetch(Box::new(PackageFetch {
-            http: Arc::clone(&self.services.http),
+            services: self.services.clone(),
             definition,
             source,
             packages: roots.packages.clone(),
@@ -2403,7 +2369,7 @@ impl ExtensionsHost {
     pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         self.observe(at);
         // One of the catalog that nobody pressed for waits for any engine that began while its files were on their way.
-        let is_unasked = package.set.is_some() && package.order.account.is_none();
+        let is_unasked = package.fetched.set.is_some() && package.order.account.is_none();
         let launcher = self.services.launcher.clone().filter(|_| is_unasked);
         let mut installed = Ok(false);
         let mut commits = || installed = self.commit_files(&package, at);
@@ -2430,7 +2396,7 @@ impl ExtensionsHost {
 
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
-        let PackageFiles { definition, code, set, keys, order, .. } = package;
+        let PackageFiles { definition, fetched: Fetched { set, keys, code, .. }, order } = package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
@@ -2465,7 +2431,7 @@ impl ExtensionsHost {
             held: held(&part.id),
         });
         let names = host_names(&definition.id, is_listed, &parts.collect::<Vec<_>>(), &others);
-        let (runtime, source_key) = code.as_ref().map(|(runtime, source)| (runtime, source.clone())).unzip();
+        let (runtime, source_key) = code.as_ref().map(|code| (&code.runtime, code.source.clone())).unzip();
         let grants = source_key.iter().filter(|_| *consent == InstallConsent::Definition).map(|source| GrantRecord {
             capability: HOST_CODE_CAPABILITY.to_owned(),
             source_key: Some(source.clone()),

@@ -2778,6 +2778,22 @@ messages! {
         zh: "这个版本装不了这个扩展，没有安装",
         en: "This version can’t install this extension. Nothing was installed."
     }
+    CustomizationCodeUnready = "customization.code-unready" {
+        zh: "这个扩展的代码需要的 npm 包没有下载成功，没有安装，请重试",
+        en: "The npm packages this extension’s code needs could not be downloaded. Nothing was installed. Try again."
+    }
+    CustomizationCodeUnsupported = "customization.code-unsupported" {
+        zh: "这个扩展的代码用了当前应用不能直接运行的 TypeScript 写法，没有安装",
+        en: "This extension’s code uses TypeScript that this app can’t run directly. Nothing was installed."
+    }
+    CustomizationCodeLeadsOut = "customization.code-leads-out" {
+        zh: "插件包含指向来源目录以外的文件，无法安装。",
+        en: "The plugin contains files that point outside its own folder. It cannot be installed."
+    }
+    CustomizationCodeMissing = "customization.code-missing" {
+        zh: "这个扩展没有带上它要运行的代码文件，没有安装",
+        en: "This extension does not contain the code file it wants to run. Nothing was installed."
+    }
     CustomizationCannotTest = "customization.cannot-test" {
         zh: "未取得本次测试结果，连接未确认",
         en: "No result from this test; the connection is unconfirmed"

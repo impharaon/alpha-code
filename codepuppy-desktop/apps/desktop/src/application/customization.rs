@@ -2488,6 +2488,7 @@ pub(super) mod tests {
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
+    mod code;
     mod found;
     mod freed;
     mod made;
@@ -3202,6 +3203,7 @@ pub(super) mod tests {
         launcher: Arc<Launcher>,
         replies: Arc<Replies>,
         keys: Arc<ToggleKeyStore>,
+        npm: Arc<code::Npm>,
     }
 
     impl Drop for Desk {
@@ -3230,6 +3232,7 @@ pub(super) mod tests {
                 launcher: Arc::default(),
                 replies: Arc::default(),
                 keys: Arc::default(),
+                npm: Arc::default(),
             }
         }
 
@@ -3341,6 +3344,7 @@ pub(super) mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIns>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
+                code_tools: Some(Arc::<code::Npm>::clone(&self.npm)),
                 ..CustomizationServices::default()
             }
         }

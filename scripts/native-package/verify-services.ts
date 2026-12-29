@@ -26,6 +26,7 @@ const SCENES = "packaged_services"
 /** The scenes, by the name of their test, and what each shows. */
 const SHOWN = {
   a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer: "npx and uvx each fetch a connector of the catalogue and start it with the Node of the application and the Python it brings",
+  the_code_of_a_plugin_runs_with_the_packages_it_asks_npm_for: "a plugin from a folder whose code needs a package of npm, and that one another, is installed on the page and its code runs in the engine",
   an_installation_an_extension_declares_runs_on_the_programs_of_the_application: "an installation that an extension declares with npx or uvx runs outside the fence, on the same Node and a Python of its own",
   a_connector_in_a_container_is_used_whenever_docker_is_there: "a connector that is an image is made in a container outside the fence, used, ended when it is switched off, and comes back by itself once Docker is there again",
   a_connector_of_an_application_reaches_it_wherever_it_listens: "a connector of an application of this computer is let to where that application listens now and to no other program, also after the application was opened again somewhere else",
@@ -85,7 +86,7 @@ async function main() {
       pinnedFiles: brought,
       scenes: played,
       notShown: [
-        "a registry of connectors itself: a server on this computer stands for npm and PyPI and hands out programs made for the run",
+        "a registry of connectors or of packages itself: a server on this computer stands for npm and PyPI and hands out what was made for the run",
         "a real Docker and an application of the user: a socket of the run plays Docker, and the application is a small one made for it",
         "that a pinned file is downloaded: it lies in the data root before the first use",
         "a press or a key of the driver of the computer: macOS has not allowed it to look or to press, and is not asked",

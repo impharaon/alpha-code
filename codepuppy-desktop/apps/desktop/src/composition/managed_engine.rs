@@ -36,6 +36,7 @@ use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::configuration::HandOver;
+use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
@@ -60,6 +61,7 @@ use codepuppy_engine::{
     prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::host_code::CodeTools;
 use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
@@ -80,6 +82,7 @@ use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
+use codepuppy_platform::plugin_code::SystemCodeTools;
 use codepuppy_platform::process::LetGo;
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
@@ -2802,6 +2805,18 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         let resources = self.config.install.entry.parent()?;
         Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
+    }
+
+    fn code_tools(&self) -> Option<Arc<dyn CodeTools>> {
+        let (install, files) = (self.config.install.clone(), Arc::clone(&self.files));
+        let (root, home) = (self.layout.root().to_path_buf(), self.home()?);
+        // The npm of the installation is read through before it runs.
+        let runners = move || {
+            let root = prepare_engine_directory(&root).ok()?;
+            Services::of(install.services()?, &files, &root, &home, PackageManagerEnvironment::default())?
+                .addon_runners()
+        };
+        Some(SystemCodeTools::new(runners, |content| parse_jsonc(content).ok()))
     }
 
     fn slide_kit(&self) -> Option<SlideKit> {

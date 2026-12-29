@@ -946,6 +946,7 @@ pub fn production_ports(
         terms: Some(outside_terms(composition.layout.clone(), Arc::clone(&egress))),
         // The host says it, which knows the language.
         mirrors: None,
+        code_tools: engine.as_ref().and_then(|engine| engine.code_tools()),
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);

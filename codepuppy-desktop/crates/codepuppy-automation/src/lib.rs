@@ -49,7 +49,7 @@ pub use runner::{
     TaskEdit, TaskOptions, TaskWishSnapshot, TickReport, UnattendedToldCache, ZONE_REFRESH_EVERY, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
-pub use stage::RunStage;
+pub use stage::{RunRead, RunSheet, RunStage};
 pub use summary::{
     AccountSummaries, Hindrance, OpenRun, PendingTaskWish, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary,
 };

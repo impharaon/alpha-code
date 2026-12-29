@@ -11,8 +11,8 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationService, InFlightCloudWishSet, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, SchedulePollStep,
-    StartFacts,
+    AutomationService, InFlightCloudWishSet, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, RunSheet,
+    SchedulePollStep, StartFacts,
 };
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{AutomationId, EnginePurpose, StagedPromptRef};
@@ -27,7 +27,6 @@ use self::changes::Changes;
 use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
-use self::run_sheet::RunSheet;
 use self::sidecar_answers::linked;
 use super::models::saved_default;
 use super::system::alerts::Alert;
@@ -40,7 +39,7 @@ mod in_cloud;
 mod login;
 mod model;
 pub(crate) mod page;
-pub(crate) mod run_sheet;
+mod run_sheet;
 
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);

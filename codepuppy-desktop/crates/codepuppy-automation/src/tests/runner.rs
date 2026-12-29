@@ -20,7 +20,7 @@ use crate::runner::{
     RunPhase, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 use crate::schedule::{CatchUpPolicy, DueSlot, ScheduleSpec};
-use crate::{AutomationService, Command, DomainError, RunStage, TurnOutcome};
+use crate::{AutomationService, Command, DomainError, RunRead, RunSheet, RunStage, TurnOutcome};
 
 const HOUR: u32 = 3_600_000;
 /// How long a run may work when its task says nothing.
@@ -2610,6 +2610,43 @@ fn a_question_is_given_up_after_a_silence_and_not_after_one_look() {
     assert_eq!(hears(1_000, QuestionAnswer::Unheard), given_up);
     assert_eq!(hears(1_000, QuestionAnswer::Pending), None, "it is counted anew");
     assert_eq!(hears(40_000, QuestionAnswer::Unheard), None);
+}
+
+/// What a run left is read once, when the run is over, and again when the user wants it. Another run that is asked for
+/// from there is told of once it has begun, and is not the one that is looked at.
+#[test]
+fn whoever_looks_at_a_run_reads_what_it_left_once_and_hears_of_the_next_one() {
+    let harness = Harness::at(START);
+    let ctx = harness.ctx();
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
+    let first = started(&service.begin(&slot("auto_brief", START), &ctx).unwrap()).0.clone();
+    let mut sheet = RunSheet::new(first.clone());
+    let is_due = |service: &AutomationService, sheet: &RunSheet, run: &AutomationRunId| {
+        sheet.to_read(service.run(run).unwrap()).is_some()
+    };
+    assert!(!is_due(&service, &sheet, &first), "it goes on");
+    let staged = service.run(&first).unwrap().staged.clone();
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &ctx);
+    assert!(is_due(&service, &sheet, &first));
+    sheet.reads();
+    assert!(!is_due(&service, &sheet, &first) && *sheet.left() == RunRead::Reading, "it is asked for once");
+    sheet.has_read(None);
+    assert!(!is_due(&service, &sheet, &first) && *sheet.left() == RunRead::Failed, "nobody tries by itself");
+    sheet.read_again();
+    assert!(is_due(&service, &sheet, &first));
+    let left = RunRead::Is { said: String::from("done"), files: None, unread: 0 };
+    sheet.has_read(Some(left.clone()));
+
+    let newest = |service: &AutomationService| service.newest_run(&automation("auto_brief")).cloned();
+    assert!(!sheet.has_another_begun(newest(&service).as_ref()));
+    sheet.asked_for_another(newest(&service));
+    assert!(!sheet.has_another_begun(newest(&service).as_ref()), "it is asked for, and has not begun");
+    let next = started(&service.begin(&slot("auto_brief", START + 1), &ctx).unwrap()).0.clone();
+    assert!(sheet.has_another_begun(newest(&service).as_ref()));
+    assert_eq!((sheet.run(), sheet.left()), (&first, &left));
+    sheet.read_again();
+    assert!(!is_due(&service, &sheet, &next), "it is another run");
 }
 
 /// Whoever looks at one run by itself is told how far it is, whether there is a reason to ask for it again, and where

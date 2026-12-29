@@ -219,6 +219,9 @@ fn the_address_under_the_pointer_has_a_line_under_it_and_nothing_else_has() {
     };
     assert_eq!(under(Vec::new()), [[], []]);
     assert_eq!(under(vec![TerminalRange { row: 1, from: 3, until: 14 }]), [vec![], vec![(3, 14)]]);
+    // A program may join two texts of one row, and give an address to any.
+    let parts = [(0, 0, 2), (0, 5, 16), (1, 3, 14)].map(|(row, from, until)| TerminalRange { row, from, until });
+    assert_eq!(under(parts.to_vec()), [vec![(0, 2), (5, 16)], vec![(3, 14)]]);
     assert_eq!(under(Vec::new()), [[], []], "it is gone with the pointer");
 }
 
@@ -230,7 +233,7 @@ fn the_column_left_before_a_wide_character_is_no_blank() {
         wraps,
     };
     let is_left = |wraps, columns| {
-        row_of(&line(wraps), columns, Marked::default(), TextStyle::new(14.0, 400.0)).has_wrap_spacer()
+        row_of(&line(wraps), columns, &Marked::default(), TextStyle::new(14.0, 400.0)).has_wrap_spacer()
     };
     assert_eq!([is_left(true, 3), is_left(true, 2), is_left(false, 3)], [true, false, false]);
 }

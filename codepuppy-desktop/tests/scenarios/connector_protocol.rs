@@ -30,7 +30,9 @@ use std::time::Instant;
 use asking::*;
 use candidate::{ENGINE_PATIENCE, Machine};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::Surface;
+use codepuppy_desktop::runtime::resource_registry::ResourceKind;
 use codepuppy_ui::Message;
 use entrypoints::*;
 use feature_conversation::{ELICITATION_SUBMIT, elicitation_input};
@@ -241,6 +243,36 @@ fn a_task_the_user_ends_as_its_engine_is_lost_is_ended() {
 
     machine.engine_crashes();
     press(&mut run.chat, END_TASK);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
+        !stand_in.heard("tasks/cancel").is_empty()
+    });
+    task_is(&stand_in, "cancelled", "12 of 42 pages");
+    it_is_over(&mut run, &["Cancelled"]);
+    assert_eq!((stand_in.heard("tasks/cancel").len(), stand_in.calls("count").len()), (1, 1));
+    run.quits();
+}
+
+/// The user ends a task while no engine runs, and the engine that is started for it is lost as well before it says whether
+/// it has the task. That is no answer: what they pressed stands, and the engine after that one has the connector told once.
+#[test]
+fn a_task_the_user_ends_is_ended_although_the_engine_that_takes_it_up_is_lost_too() {
+    let machine = machine("connector-task-end-lost-twice");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the engine", |_| machine.engine_processes().is_empty());
+    press(&mut run.chat, END_TASK);
+    let host = run.host.clone();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the engine that takes it up", |_| {
+        host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready]
+    });
+    machine.engine_crashes();
+    assert_eq!(stand_in.heard("tasks/cancel").len(), 0, "it was lost before that");
     until_within(&mut run.chat, ENGINE_PATIENCE, "the word to the connector", |_| {
         !stand_in.heard("tasks/cancel").is_empty()
     });

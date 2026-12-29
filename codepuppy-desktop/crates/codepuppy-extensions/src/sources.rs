@@ -566,6 +566,8 @@ impl Market {
                 found.tree
             }
             Place::Command { command, seconds } => {
+                // A later one of it is told by this from one that another command finds.
+                source["command"] = command.as_str().into();
                 let packed = ports.locate(command, Duration::from_secs(*seconds)).map_err(SourceRefusal::Said)?;
                 archive::read_tar(&packed).ok_or(SourceRefusal::Unreadable)?.tree
             }

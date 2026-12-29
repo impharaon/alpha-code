@@ -552,6 +552,10 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
             notes: asked.notices.iter().map(|notice| sources::note(&say, notice)).collect(),
         }
     });
+    let unseen = window.sources().asks().map(|(key, unseen)| {
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        ConsentPrompt::of_command(&say, item, package_name(view, &key.id, *locale), [&unseen.place, &unseen.command])
+    });
     let requested = view.requested.first().map(|asked| {
         let text = asked.definition.text(language);
         InstallPrompt {
@@ -613,7 +617,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),
         is_not_loaded: view.is_not_loaded,
         notice,
-        consent,
+        consent: unseen.or(consent),
         requested,
         skills: view.skills.iter().filter_map(prompt).collect(),
         cloud_tasks: Vec::new(),

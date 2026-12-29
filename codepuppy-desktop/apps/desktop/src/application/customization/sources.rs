@@ -12,14 +12,7 @@ use crate::bindings::sources::{lacks, notice};
 
 /// What is installed, as a check for something newer goes by it.
 pub(super) fn here(view: &ExtensionsView) -> impl Iterator<Item = Here<'_>> {
-    view.packages.iter().map(|PackageView { package, update, is_withdrawn, .. }| Here {
-        key: &package.key,
-        manifest: &package.manifest_digest,
-        facts: &package.facts,
-        is_from_catalog: package.is_from_catalog,
-        is_outdated: update.is_some(),
-        is_withdrawn: *is_withdrawn,
-    })
+    view.packages.iter().map(|row| row.package.beside(row.update.as_deref(), row.is_withdrawn))
 }
 
 impl Own<'_, ExtensionsScope> {
@@ -121,8 +114,7 @@ impl HostCore {
 
     /// Installs what there is that is newer than the installed `item`: what the catalogue has, or its own source.
     pub(super) fn update(&mut self, window: WindowId, item: ItemRef) -> Result<(), HostError> {
-        let row = self.extensions.view.package(&item.id, &item.scope);
-        if row.is_some_and(|row| row.update.is_some()) {
+        if self.extensions.view.package(&item.id, &item.scope).is_some_and(|row| row.update.is_some()) {
             let press = self.press_in(window)?;
             return self.install(press, item);
         }
@@ -133,11 +125,12 @@ impl HostCore {
     /// Goes on with what the windows want up to date.
     pub(super) fn go_on_updating(&mut self) {
         for window in self.windows.ids() {
-            let is_asked = self.extensions.view.consents.contains_key(&window);
-            let next = self.own::<ExtensionsScope>().window(window).and_then(|page| page.presses.next_update(is_asked));
-            if let Some(PackageKey { id, scope }) = next
-                && let Err(error) = self.update(window, ItemRef { id, scope })
-            {
+            let mut own = self.own::<ExtensionsScope>();
+            let next = own.both(window).and_then(|(scope, page)| {
+                page.presses.next_update(scope.view.consents.contains_key(&window), here(&scope.view))
+            });
+            let begun = next.map_or(Ok(()), |PackageKey { id, scope }| self.update(window, ItemRef { id, scope }));
+            if let Err(error) = begun {
                 self.windows.tell(window, error);
             }
         }

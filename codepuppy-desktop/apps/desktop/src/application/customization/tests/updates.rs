@@ -1,7 +1,7 @@
 //! What is newer than what is installed, found and brought by the presses of the page. The two states of the repository
 //! are two recorded ones of `packages/ext/test-fixtures/plugin-helper`: the first has skills, the second code of its own.
 
-use feature_customization::{InstalledPackage, SOURCE_ADD_KEY};
+use feature_customization::{InstalledPackage, SOURCE_ADD_KEY, source_offer_key};
 
 use super::sources::{answer, recorded, type_address};
 use super::*;
@@ -166,4 +166,109 @@ fn all_that_is_newer_is_brought_one_after_the_other() {
     let own: Vec<_> = all.iter().copied().filter(|from| *from != Message::NavCustomization).collect();
     assert_eq!((error(&rt), &asked), (None, &own), "each is asked about once, in the order of the page");
     assert_eq!(left(&rt), own[..1], "only the one the user did not want is still behind");
+}
+
+/// What one user wanted is nothing the next one asked for.
+#[test]
+fn what_waits_to_be_brought_up_to_date_ends_with_the_account_that_wanted_it() {
+    let (desk, mut rt) = desk("newer-account");
+    desk.web.put(REPOSITORY, recorded("opencode/superpowers/selection.tar.gz"));
+    write(&desk, "skills/notes/SKILL.md", "---\nname: notes\ndescription: two\n---\nDo it well.\n");
+    press(&mut rt, CHECK);
+    assert_eq!((failure(&rt), notice(&rt).as_deref()), (None, Some("发现 2 个可更新")));
+    // The first has code by now, which the user is asked about. The other one waits for that.
+    press_only(&mut rt, UPDATE_ALL);
+    until(&mut rt, "it does not ask", is_asked);
+    assert_eq!((kit(&rt).0.item, notes(&rt).0.is_busy), (props_of(&rt).consent.unwrap().item, true));
+
+    host(&rt).account_service().unwrap().sign_out();
+    host(&rt).account_changed();
+    settle(&mut rt);
+    settle(&mut rt);
+    assert!(!is_asked(&rt) && !notes(&rt).0.is_busy, "it goes on");
+    let is_behind = [kit(&rt), notes(&rt)].map(|(package, _)| package.update.is_some());
+    assert_eq!((is_behind, desk.installed_count()), ([true; 2], 2), "nothing was installed for whoever came after");
+    // They may want the same.
+    let (_, folder) = notes(&rt);
+    press(&mut rt, &format!("{folder}:update"));
+    assert_eq!(notes(&rt).0.update, None);
+}
+
+/// A member of a `tar`.
+fn member(kind: u8, path: &str, content: &[u8]) -> Vec<u8> {
+    let mut header = vec![0_u8; 512];
+    let mut write = |at: usize, text: &[u8]| header[at..at + text.len()].copy_from_slice(text);
+    write(0, path.as_bytes());
+    write(100, b"0000644");
+    write(124, format!("{:011o}", content.len()).as_bytes());
+    write(148, b"        ");
+    write(156, &[kind]);
+    write(257, b"ustar\x0000");
+    let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    header.extend(content);
+    header.resize(header.len().div_ceil(512) * 512, 0);
+    header
+}
+
+/// `content` as gzip wraps it, no smaller than it is.
+fn gzip(content: &[u8]) -> Vec<u8> {
+    let bit = |sum: u32| (sum >> 1) ^ (0xedb8_8320 & (sum & 1).wrapping_neg());
+    let sum = !content.iter().fold(u32::MAX, |sum, byte| (0..8).fold(sum ^ u32::from(*byte), |sum, _| bit(sum)));
+    let length = u16::try_from(content.len()).unwrap();
+    let begins = [&b"\x1f\x8b\x08\0\0\0\0\0\0\x03\x01"[..], &length.to_le_bytes(), &(!length).to_le_bytes()].concat();
+    [&begins, content, &sum.to_le_bytes(), &u32::from(length).to_le_bytes()].concat()
+}
+
+/// A repository in the state `digit` with a marketplace that has the plugin `kit` in `source`, as GitHub packs it.
+fn marketplace(digit: char, source: &Value) -> Vec<u8> {
+    let list = json!({ "plugins": [{ "name": "kit", "source": source }] }).to_string();
+    let commit = format!("52 comment={}\n", digit.to_string().repeat(40));
+    let members = [
+        member(b'g', "pax_global_header", commit.as_bytes()),
+        member(b'0', "kit-0/.claude-plugin/marketplace.json", list.as_bytes()),
+        member(b'0', "kit-0/kit/SKILL.md", b"---\nname: tidy\ndescription: one\n---\nDo it.\n"),
+    ];
+    gzip(&[members.concat(), vec![0; 1024]].concat())
+}
+
+/// Whoever has the marketplace now may be somebody else than who had it when the user chose from it.
+#[test]
+fn an_update_that_needs_a_command_names_it_on_the_card_and_runs_it_once_the_user_agreed() {
+    let desk = Desk::new("newer-command");
+    desk.web.put(REPOSITORY, marketplace('a', &json!("./kit")));
+    let mut rt = desk.start();
+    type_address(&mut rt, "https://github.com/me/kit");
+    press(&mut rt, SOURCE_ADD_KEY);
+    press(&mut rt, &format!("{}:add", source_offer_key(0)));
+    press(&mut rt, "customization/market:close");
+    assert_eq!((error(&rt), desk.installed_count()), (None, 1));
+    // It ends without a word, so nothing comes of it.
+    desk.web.put(REPOSITORY, marketplace('b', &json!({ "source": "command", "command": "exit 3" })));
+    press(&mut rt, CHECK);
+    assert_eq!(notice(&rt).as_deref(), Some("发现 1 个可更新"));
+
+    let before = desk.published();
+    let update = |rt: &Runtime<WindowShell>| {
+        let package = props_of(rt).installed.remove(0);
+        (format!("{}:update", feature_customization::installed_key(&package.item)), package.update)
+    };
+    let has_failed = |rt: &Runtime<WindowShell>| {
+        toast(&host(rt), rt.state.window()).is_some_and(|(look, _)| look == ToastLook::Error)
+    };
+    let (key, version) = update(&rt);
+    assert_eq!(version.as_deref(), Some("bbbbbbbbbbbb"));
+    for answer in ["deny", "allow"] {
+        press(&mut rt, &key);
+        assert!(is_asked(&rt), "nobody was shown the command");
+        assert_eq!(
+            props_of(&rt).consent.unwrap().notes,
+            ["来源：https://github.com/me/kit", "允许后，会在你的电脑上运行这条命令来找到新版本：exit 3"]
+        );
+        assert!(!has_failed(&rt), "it did not run");
+        press(&mut rt, &format!("customization/consent:{answer}"));
+        assert_eq!((is_asked(&rt), update(&rt).1), (false, version.clone()), "{answer}");
+    }
+    assert!(has_failed(&rt), "it ran and found nothing");
+    assert_eq!(desk.published(), before);
 }

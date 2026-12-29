@@ -48,7 +48,7 @@ use feature_customization::{
 
 use super::extensions_host::{
     AskedSkill, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, PackageView, ShownFile,
+    InstallStep, PackageFetch, ShownFile,
 };
 use super::local_import::read_import;
 use super::receipts::{nothing, told};
@@ -1272,6 +1272,7 @@ impl HostCore {
                     if let Some(page) = self.own::<ExtensionsScope>().window(window) {
                         page.told.clear();
                         page.sign_in.leave();
+                        page.presses.sources.call_off_updates();
                     }
                 }
                 self.extensions.follow_account(epoch, previous, current);
@@ -2010,7 +2011,7 @@ impl DesktopHost {
         let core = &mut *guard;
         core.kernel.redraw();
         let mut own = core.own::<ExtensionsScope>();
-        let page = own.window(window).ok_or(HostError::UnknownWindow)?;
+        let (scope, page) = own.both(window).ok_or(HostError::UnknownWindow)?;
         match action {
             CustomizationAction::SignIn => {
                 drop(guard);
@@ -2132,7 +2133,14 @@ impl DesktopHost {
             CustomizationAction::RefreshCatalog => core.check(window, None)?,
             CustomizationAction::Check(item) => core.check(window, Some(key(item)))?,
             CustomizationAction::Update(item) => core.update(window, item)?,
-            CustomizationAction::UpdateAll(items) => page.presses.sources.update_all(items.into_iter().map(key)),
+            CustomizationAction::UpdateAll(items) => {
+                page.presses.sources.update_all(items.into_iter().map(key), sources::here(&scope.view));
+            }
+            // What a command would find is asked about before anything else.
+            CustomizationAction::AllowConsent(item) if page.presses.sources.agree(&key(item.clone())) => {
+                core.update(window, item)?;
+            }
+            CustomizationAction::DismissConsent if page.presses.sources.decline() => {}
             CustomizationAction::ReadAgain => match core.extensions.reading() {
                 Reading::Failed => core.retry_extensions()?,
                 // An open ledger stays open: what it has under way goes on.

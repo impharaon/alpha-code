@@ -15,7 +15,7 @@ use crate::conversion::plugin::{self, Node, PluginOrigin, ReadJsonc, Tree};
 use crate::facts::PackageFacts;
 use crate::foreign_import::prepare_foreign_secrets;
 use crate::own_connector::OwnPackage;
-use crate::provenance::{InstalledAs, Provenance};
+use crate::provenance::InstalledAs;
 
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 /// Of a longer name a page shows this much.
@@ -76,12 +76,10 @@ impl Draft {
         read_jsonc: ReadJsonc<'_>,
     ) -> Result<Made, DraftRefusal> {
         let mut made = self.converted(read_jsonc)?;
+        let mut id = made.plugin.package_id().map_err(|_| DraftRefusal::Invalid)?;
+        let installed_as = InstalledAs::of_made(&made, shelf, others).map_err(|_| DraftRefusal::Invalid)?;
         let definition = &mut made.plugin.definition;
-        let mut facts = PackageFacts::of(definition);
-        facts.provenance = Provenance::of_made(definition);
-        let mut id =
-            PackageId::new(definition["id"].as_str().unwrap_or_default()).map_err(|_| DraftRefusal::Invalid)?;
-        match InstalledAs::of((&id, &facts), shelf, others) {
+        match installed_as {
             InstalledAs::Listed(id) => return Ok(Made::Listed(id)),
             InstalledAs::Instead(other) => {
                 definition["id"] = other.as_str().into();

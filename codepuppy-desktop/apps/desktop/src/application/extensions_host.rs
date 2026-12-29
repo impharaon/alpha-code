@@ -2311,9 +2311,8 @@ impl ExtensionsHost {
         mut made: ConvertedLocal,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        let (id, facts) = (made.plugin.package_id(), PackageFacts::of(&made.plugin.definition));
-        let found = (&id.map_err(CustomizationError::Import)?, &facts);
-        match InstalledAs::of(found, &self.shelf, self.committed.others()) {
+        let installed_as = InstalledAs::of(&made, &self.shelf, self.committed.others());
+        match installed_as.map_err(CustomizationError::Import)? {
             InstalledAs::Listed(id) => return self.request_install(by, open, &id, scope),
             InstalledAs::Instead(id) => made.plugin.definition["id"] = id.as_str().into(),
             InstalledAs::Itself => {}

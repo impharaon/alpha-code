@@ -29,9 +29,13 @@ pub(crate) fn subject(plan: &InstallPlan, catalog: &I18nCatalog) -> (IconName, S
     (icon, catalog.filled(named, &plan.name))
 }
 
-/// Whom it is from, what it brings along and needs, and what of this computer it goes to: a line each.
+/// Whom it is from, what it brings along, what of that runs by itself, what it needs, and what of this computer it goes
+/// to: a line each.
 pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
-    let counted = |(count, words): (usize, Message)| (count > 0).then(|| catalog.filled(words, &count.to_string()));
+    let counted = |parts: &[(usize, Message)]| {
+        let parts = parts.iter().filter(|(count, _)| *count > 0);
+        parts.map(|(count, words)| catalog.filled(*words, &count.to_string())).collect::<Vec<_>>().join(" · ")
+    };
     let brings = [
         (plan.connectors, Message::InstallConnectors),
         (plan.skills, Message::InstallSkills),
@@ -39,7 +43,11 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
         (plan.commands, Message::InstallCommands),
         (plan.tools, Message::InstallTools),
     ];
-    let brings: Vec<String> = brings.into_iter().filter_map(counted).collect();
+    let runs_itself = [
+        (plan.hooks, Message::InstallHooks),
+        (plan.monitors, Message::InstallMonitors),
+        (plan.language_servers, Message::InstallLanguageServers),
+    ];
     let sign_in = plan.needs_sign_in.then(|| catalog.filled(Message::InstallNeedsSignIn, &plan.name));
     let key = plan.needs_key.then(|| catalog.text(Message::InstallNeedsKey).to_owned());
     let needs: Vec<String> = sign_in.into_iter().chain(key).collect();
@@ -52,11 +60,13 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
     });
     let said = [
         (Message::InstallSource, source.to_owned()),
-        (Message::InstallContents, brings.join(" · ")),
+        (Message::InstallContents, counted(&brings)),
+        (Message::InstallRunsItself, counted(&runs_itself)),
         (Message::InstallNeeds, needs.join(" · ")),
     ];
     let said = said.into_iter().filter(|(_, what)| !what.is_empty()).map(|(words, what)| catalog.filled(words, &what));
-    said.chain(plan.reaches.iter().map(|reaches| goes_to(reaches, catalog))).collect()
+    let code = plan.runs_code.then(|| catalog.text(Message::CustomizationRunsCodeShort).to_owned());
+    said.chain(code).chain(plan.reaches.iter().map(|reaches| goes_to(reaches, catalog))).collect()
 }
 
 fn goes_to(reaches: &Reaches, catalog: &I18nCatalog) -> String {
@@ -272,8 +282,10 @@ mod tests {
             publisher: Some(Publisher::Community),
             connectors: 2,
             skills: 1,
-            agents: 0,
-            commands: 0,
+            hooks: 2,
+            monitors: 1,
+            language_servers: 3,
+            runs_code: true,
             tools: 12,
             needs_sign_in: true,
             needs_key: true,
@@ -282,6 +294,7 @@ mod tests {
                 Reaches::App { identifier: "com.figma.Desktop".into() },
                 Reaches::Container { image: format!("mcp/postgres:1.2@sha256:{}", "a".repeat(64)) },
             ],
+            ..InstallPlan::default()
         };
         let zh = I18nCatalog::new(Locale::ZhCn);
         assert_eq!(subject(&plan, &zh), (IconName::Package, "数据库 扩展包".into()));
@@ -290,22 +303,16 @@ mod tests {
             [
                 "来源：第三方社区",
                 "内容：2 个连接器 · 1 个技能 · 12 个工具",
+                "会自动运行：2 个 hooks · 1 个后台监视 · 3 个语言服务",
                 "需要：登录 数据库 账户 · 填写密钥",
+                "运行代码 · 无沙盒",
                 "它会连接本机的 Postgres（端口 5432、5433）",
                 "它会连接本机正在运行的 com.figma.Desktop",
                 "它会用 Docker 运行 mcp/postgres:1.2",
             ]
         );
-        let bare = InstallPlan {
-            kind: PackageKind::Skill,
-            publisher: None,
-            connectors: 0,
-            tools: 0,
-            needs_sign_in: false,
-            needs_key: false,
-            reaches: Vec::new(),
-            ..plan
-        };
+        let bare =
+            InstallPlan { kind: PackageKind::Skill, name: plan.name.clone(), skills: 1, ..InstallPlan::default() };
         let en = I18nCatalog::new(Locale::EnUs);
         assert_eq!(subject(&bare, &en).1, "the 数据库 skill");
         assert_eq!(lines(&bare, &en), ["Source: Customization center", "Contents: Skills: 1"]);

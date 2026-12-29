@@ -9,6 +9,8 @@ use super::search::{CONTEXT7, HOST, all_answer};
 use super::sources::recorded;
 use super::*;
 
+/// It is a command that runs whenever a chat begins, and nothing else.
+const STYLE: &str = "marketplace:claude:anthropics/claude-plugins-official#explanatory-output-style";
 const FIGMA_OF_CODEX: &str = "marketplace:codex:openai/plugins#figma";
 /// A server of the registry that Docker runs, and where its image says what it holds.
 const SPOTDB: &str = "mcp-registry:ai.aliengiraffe/spotdb@0.1.0";
@@ -39,7 +41,7 @@ fn subject(rt: &Runtime<WindowShell>, id: &str) -> Value {
 }
 
 /// What the card over the composer asks about, and what it says of that.
-fn card(rt: &Runtime<WindowShell>) -> (String, String) {
+pub(super) fn card(rt: &Runtime<WindowShell>) -> (String, String) {
     let page = page(rt);
     let target = page.component::<ApprovalTarget>("conversation/approval:target").unwrap();
     let says = page.component::<Text>("conversation/approval:scope").map(|text| told(&text.words));
@@ -111,6 +113,14 @@ fn what_the_assistant_finds_outside_is_installed_once_the_user_allowed_it_on_its
     // Asked for once more it is there, and nobody is asked again.
     let again = ask_in_chat(&rt, install_request(CONTEXT7, "all-projects", "/tmp/cp-hub-project"));
     ends(&mut rt, &again, "was there");
+
+    // What nobody calls and runs all the same is named before the user agrees to it.
+    host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+    settle(&mut rt);
+    let asked = installs(&mut rt, &engine, "per_2", STYLE, |rt| {
+        assert_eq!(card(rt).1, "来源：Claude 插件市场\n会自动运行：1 个 hooks");
+    });
+    ends(&mut rt, &asked, "committed");
 }
 
 /// The tool waits for its card only so long (`packages/ext/src/policy/index.ts`), and a card about nothing in particular

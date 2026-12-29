@@ -1,6 +1,8 @@
 //! What the sources answered when they were asked (`packages/ext/test-fixtures/plugin-helper`; its `provenance.json` files
 //! say from where and when), and the forms of an answer that these do not have.
 
+use codepuppy_contracts::entities::{AccountEpoch, SessionId};
+
 use super::super::archive::{Unpacked, unpack};
 use super::super::market::LISTS;
 use super::super::searched::{Installed, REMEMBERED, SearchedSources, Searches, SourceSaid, candidates};
@@ -9,7 +11,7 @@ use super::super::{Kept, LARGEST_FOLDER, Plugin};
 use super::*;
 use crate::catalog::CatalogPackage;
 use crate::catalog_shelf::CatalogShelf;
-use crate::chat_install::{AskedInstall, ChatInstallFailure};
+use crate::chat_install::{AskedInstall, ChatInstallFailure, InstallCard};
 use crate::conversion::plugin::Node;
 use crate::definition::PackageDefinition;
 use crate::own_plugin::Draft;
@@ -643,11 +645,11 @@ fn a_source_that_did_not_answer_is_not_one_that_has_nothing() {
     let mut searches = Searches::default();
     searches.keep(String::from("one"), SearchedSources::of(&search, Some(0)));
     searches.keep(String::from("two"), SearchedSources::of(&search, None));
-    let were_all = |name: &str| searches.of(name).map(SearchedSources::were_all_searched);
+    let were_all = |name: &str| searches.of(name).map(|searched| searched.were_all_searched());
     assert_eq!(["one", "two", "three"].map(were_all), [Some(true), Some(false), None]);
     // Only after such a one something the assistant made is looked at. What somebody has can be asked for at any time.
     let shelf = CatalogShelf::default();
-    let here = Here { shelf: &shelf, others: Vec::new(), parts: Box::new(|_| Vec::new()) };
+    let here = Here { shelf: &shelf, others: Vec::new(), parts: Box::new(|_| None) };
     let why_not = |searches: &Searches, asked: AskedInstall<'_>| {
         asked.install(&here, searches, &|_| None).err().unwrap().why.failure
     };
@@ -656,11 +658,22 @@ fn a_source_that_did_not_answer_is_not_one_that_has_nothing() {
     assert_eq!(["one", "two", "three"].map(|name| made(&searches, name)), [InvalidDraft, NotSearched, NotSearched]);
     let listed = AskedInstall::Listed { id: "mcp:kit", needs: serde_json::Map::new() };
     assert_eq!(why_not(&searches, listed), SourceUnreachable);
-    // What was looked for long ago is forgotten.
-    for at in 0..REMEMBERED {
-        searches.keep(at.to_string(), SearchedSources::of(&search, Some(0)));
-    }
-    assert_eq!(["one", "0"].map(|name| made(&searches, name)), [NotSearched, InvalidDraft]);
+    // What was looked for long ago is forgotten, but not while the user is asked about what it was looked for, nor while
+    // what they allowed is on its way.
+    let skill = (String::from("skills/kit/SKILL.md"), String::from("---\nname: kit\ndescription: x\n---\ny\n"));
+    let draft = Draft { name: String::from("kit"), files: vec![skill], ..Draft::default() };
+    let asked = AskedInstall::Made { search: "one", draft };
+    let card = InstallCard::of(asked.shown(&here, &searches, &|_| None, "en").unwrap(), None);
+    let others_look = |searches: &mut Searches| {
+        (0..REMEMBERED).for_each(|at| searches.keep(at.to_string(), SearchedSources::of(&search, Some(0))));
+        ["one", "two", "0"].map(|name| made(searches, name))
+    };
+    assert_eq!(others_look(&mut searches), [InvalidDraft, NotSearched, InvalidDraft]);
+    let allowed = card.allowed(SessionId::new("ses_1").unwrap(), AccountEpoch::new(1));
+    drop(card);
+    assert_eq!(others_look(&mut searches)[0], InvalidDraft);
+    drop(allowed);
+    assert_eq!(others_look(&mut searches), [NotSearched, NotSearched, InvalidDraft]);
 }
 
 // ── What is taken ───────────────────────────────────────────────────────────────────────────

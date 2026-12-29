@@ -21,8 +21,8 @@ impl ExtensionsHost {
     pub(super) fn here(&self, project: Option<&CanonicalDirectory>) -> Here<'_> {
         let project = project.cloned();
         let parts = move |id: &PackageId| {
-            let package = self.installed_as(id, project.as_ref()).and_then(|row| self.runtime_package(&row.key));
-            package.map(|package| package.entries.iter().map(|entry| entry.entry.clone()).collect()).unwrap_or_default()
+            let package = self.runtime_package(&self.installed_as(id, project.as_ref())?.key);
+            Some(package.into_iter().flat_map(|package| &package.entries).map(|entry| entry.entry.clone()).collect())
         };
         Here { shelf: &self.shelf, others: self.committed.others().collect(), parts: Box::new(parts) }
     }

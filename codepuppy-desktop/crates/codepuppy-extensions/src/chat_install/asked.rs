@@ -2,6 +2,7 @@
 //! assistant made. What the user is told of it, and whether that is what they agreed to (`installPlan` and `shownCovers`
 //! of `packages/ui-mac/src/main/plugin-sources.ts`).
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, InstallScope, PackageId};
@@ -66,12 +67,29 @@ impl From<Unread> for NoInstall {
     }
 }
 
+/// What an install rests on beside what is asked for: the search before it, or what was read of it at its source. That is
+/// remembered for as long as somebody has this.
+#[derive(Clone, Debug, Default)]
+pub struct RestsOn(Option<Arc<dyn Debug + Send + Sync>>);
+
+/// It is the very same.
+impl PartialEq for RestsOn {
+    fn eq(&self, other: &Self) -> bool {
+        let of = |one: &Self| one.0.as_ref().map(|one| Arc::as_ptr(one).cast::<()>());
+        of(self) == of(other)
+    }
+}
+
+impl Eq for RestsOn {}
+
 /// What the user is told of an install before they agree to it, and of which very thing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
     pub id: PackageId,
     pub digest: Sha256Digest,
     pub plan: InstallPlan,
+    /// What the install finds as it is told here, however long the user takes to answer.
+    pub rests_on: RestsOn,
 }
 
 /// An extension from outside as its source lists it, and what the assistant says that its connector needs.
@@ -86,8 +104,8 @@ impl Named {
     fn shown(&self) -> Shown {
         let found = &self.hit.found;
         let said = canonical_json(&json!([found.id, found.source, self.needs]));
-        let plan = InstallPlan::unread(found, &self.needs);
-        Shown { id: found.package.clone(), digest: Sha256Digest::hash_bytes(said.as_bytes()), plan }
+        let (digest, plan) = (Sha256Digest::hash_bytes(said.as_bytes()), InstallPlan::unread(found, &self.needs));
+        Shown { id: found.package.clone(), digest, plan, rests_on: RestsOn::default() }
     }
 }
 
@@ -164,8 +182,8 @@ impl ChatPackage {
     }
 
     fn shown(&self, language: &str) -> Shown {
-        let definition = &self.install.definition;
-        Shown { id: definition.id.clone(), digest: definition.digest, plan: self.plan(language) }
+        let (definition, plan) = (&self.install.definition, self.plan(language));
+        Shown { id: definition.id.clone(), digest: definition.digest, plan, rests_on: RestsOn::default() }
     }
 
     /// Where it goes, if the user of `account` agreed to it for the chat called `session`, as [`AllowedInstalls::agreed`]
@@ -277,7 +295,15 @@ impl AskedInstall<'_> {
         language: &str,
     ) -> Result<Shown, NoInstall> {
         let package = self.package(here, searches, read_jsonc);
-        package.map(|package| package.shown(language)).or_else(NoPackage::shown)
+        let shown = package.map(|package| package.shown(language)).or_else(NoPackage::shown)?;
+        Ok(Shown { rests_on: self.rests_on(searches), ..shown })
+    }
+
+    fn rests_on(&self, searches: &Searches) -> RestsOn {
+        RestsOn(match self {
+            Self::Made { search, .. } => searches.of(search).map(|searched| Arc::clone(searched) as _),
+            Self::Listed { .. } => self.outside().and_then(|id| Some(searches.kept.ahead.of(id)? as _)),
+        })
     }
 }
 
@@ -313,7 +339,7 @@ mod tests {
         }
 
         fn here(&self) -> Here<'_> {
-            Here { shelf: &self.shelf, others: Vec::new(), parts: Box::new(|_| Vec::new()) }
+            Here { shelf: &self.shelf, others: Vec::new(), parts: Box::new(|_| None) }
         }
 
         fn shown(&self, asked: &AskedInstall<'_>) -> Result<Shown, NoInstall> {
@@ -369,12 +395,12 @@ mod tests {
         assert_eq!(chat.goes(&wants("mcp:git"), false), Err(ChatInstallFailure::SourceUnreachable), "it is not there");
 
         hub.read(false, &chat.web);
-        let Shown { id, digest, plan } = chat.shown(&hub).unwrap();
+        let Shown { id, digest, plan, .. } = chat.shown(&hub).unwrap();
         let install = chat.package(&hub).ok().unwrap().install;
         assert_eq!((id, digest), (install.definition.id.clone(), install.definition.digest));
         assert_eq!((plan.name.as_str(), plan.from), ("opencode-skills-hub", SourceKind::Npm));
         assert_eq!(plan.kind, PackageKind::Package);
-        assert!(install.definition.host_code, "of its code the page asks");
+        assert!(install.definition.host_code && plan.runs_code, "its card says it, and the page asks about it");
 
         assert_eq!(chat.agreed(&hub, None), Ok(None), "nobody allowed it");
         let shown = chat.allow(&hub);
@@ -382,8 +408,34 @@ mod tests {
         assert_eq!(chat.agreed(&hub, Some(&shown)), Ok(None), "one card, one install");
         hub.went(&Goes::<()>::Nowhere(ChatInstallFailure::SourceChanged, String::new()), &chat.searches);
         assert!(chat.package(&hub).is_ok(), "the next card is about the same");
-        hub.went(&Goes::<()>::WasThere(chat.shown(&hub).unwrap().subject(None)), &chat.searches);
+        let has_it = Goes::<()>::WasThere(chat.shown(&hub).unwrap().subject(None));
+        hub.went(&has_it, &chat.searches);
         assert!(chat.package(&hub).is_err());
+
+        // The user allowed it in another chat too, and what they saw there is what that one gets.
+        hub.read(false, &chat.web);
+        let shown = chat.allow(&hub);
+        hub.went(&has_it, &chat.searches);
+        assert_eq!(chat.agreed(&hub, Some(&shown)), Ok(Some(InstallScope::Global)));
+        assert!(chat.package(&hub).is_err());
+    }
+
+    /// Nobody calls them, so the user hears of them here or not at all.
+    #[test]
+    fn a_card_names_each_part_that_runs_by_itself() {
+        let ends = json!([{ "hooks": [{ "type": "command", "command": "echo done" }] }]);
+        let watches = json!([{ "name": "log", "command": "tail -f week.log", "description": "Tells of errors" }]);
+        let reads = json!({ "notes": { "command": "notes-server", "extensionToLanguage": { ".note": "notes" } } });
+        let files = [
+            ("hooks/hooks.json", json!({ "hooks": { "SessionEnd": ends, "Stop": ends } })),
+            ("monitors/monitors.json", watches),
+            (".lsp.json", reads),
+        ];
+        let files = files.map(|(path, says)| (path.to_owned(), says.to_string())).into();
+        let draft = Draft { name: String::from("kit"), files, ..Draft::default() };
+        let Shown { plan, .. } = Chat::new().shown(&AskedInstall::Made { search: "one", draft }).unwrap();
+        assert_eq!((plan.hooks, plan.monitors, plan.language_servers, plan.runs_code), (2, 1, 1, false));
+        assert_eq!((plan.kind, plan.connectors, plan.skills), (PackageKind::Package, 0, 0));
     }
 
     /// BR-27 of `plugin-helper-and-hub`: the command of a marketplace runs once the user chose its plugin.

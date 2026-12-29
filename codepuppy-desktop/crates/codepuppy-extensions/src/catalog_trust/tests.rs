@@ -723,14 +723,15 @@ fn what_somebody_chose_is_the_one_of_the_catalogue_unless_it_is_there_or_brings_
     let mut found = ConvertedLocal { plugin, secrets: Vec::new() };
     let (listed, own) = (&shelf.packages()[1], PackageId::new("folder:fetch").unwrap());
     let there = |is_there: bool| is_there.then_some((&own, &listed.facts));
-    assert_eq!(InstalledAs::of(&found, &shelf, there(false)), Ok(InstalledAs::Listed(listed.definition.id.clone())));
-    assert_eq!(InstalledAs::of(&found, &shelf, there(true)), Ok(InstalledAs::Itself));
+    let of = |found: &ConvertedLocal, is_there| InstalledAs::of(found, &shelf, there(is_there), |_| false);
+    assert_eq!(of(&found, false), Ok(InstalledAs::Listed(listed.definition.id.clone())));
+    assert_eq!(of(&found, true), Ok(InstalledAs::Itself));
     let placed = beside_nothing(&shelf).place(found.clone(), &serde_json::Map::new()).unwrap();
     assert_eq!(placed.definition.digest, listed.definition.digest);
     assert!(matches!(placed.source, PackageSource::Catalog(_)), "its publication vouches for it");
     let value = SecretValue::new(Redacted::new(String::from("FAKE-in-the-folder")));
     found.secrets.push(ExtractedSecret { need_id: String::from("need_1"), label: String::from("Key"), value });
-    assert_eq!(InstalledAs::of(&found, &shelf, there(false)), Ok(InstalledAs::Itself));
+    assert_eq!(of(&found, false), Ok(InstalledAs::Itself));
 }
 
 /// One that is denied, or has a command by the name of the application's own, cannot be installed here. A computer that
@@ -776,7 +777,7 @@ fn a_chat_finds_and_is_offered_only_what_can_be_installed() {
 
 /// Where nothing is installed yet.
 fn beside_nothing(shelf: &CatalogShelf) -> Here<'_> {
-    Here { shelf, others: Vec::new(), parts: Box::new(|_| Vec::new()) }
+    Here { shelf, others: Vec::new(), parts: Box::new(|_| None) }
 }
 
 /// BR-08 of `plugin-helper-and-hub`: what the assistant made is the user's own, unless the catalogue has the same.
@@ -820,6 +821,21 @@ fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
     assert_eq!(of(&shelf, &listed("mcp:gone")), nothing(ChatInstallFailure::UnknownId));
 }
 
+/// What the assistant makes of a server that the catalogue starts too, under the same name. Its connector is `called` so,
+/// and gets the `arguments` and the `environment`.
+fn made_to_fetch(called: &str, arguments: &[&str], environment: &Value) -> Draft {
+    let server = json!({ "command": "uvx", "args": arguments, "env": environment });
+    Draft {
+        name: String::from("fetch"),
+        description: String::from("Reads the web"),
+        files: vec![(String::from(".mcp.json"), json!({ "mcpServers": { called: server } }).to_string())],
+        ..Draft::default()
+    }
+}
+
+/// How the catalogue starts it.
+const FETCHES: [&str; 2] = ["--with=mcp==1.29.0", "mcp-server-fetch@2026.6.4"];
+
 /// What the assistant calls a connector is nobody's choice. Everything else of it is what the user allowed: with another
 /// switch, version, variable or port it is not the one of the catalogue.
 #[test]
@@ -829,18 +845,12 @@ fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_mor
     let mut shelf = CatalogShelf::new(vec![w.a.root()]);
     refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
     let from = |called: &str, arguments: &[&str], environment: Value, needs: Value| {
-        let server = json!({ "command": "uvx", "args": arguments, "env": environment });
-        let servers = json!({ "mcpServers": { called: server } }).to_string();
-        let draft = Draft {
-            name: String::from("fetch"),
-            description: String::from("Reads the web"),
-            files: vec![(String::from(".mcp.json"), servers)],
-            needs: needs.as_object().unwrap().clone(),
-        };
+        let needs = needs.as_object().unwrap().clone();
+        let draft = Draft { needs, ..made_to_fetch(called, arguments, &environment) };
         let made = AskedInstall::Made { search: "search-1", draft };
         made.shown(&beside_nothing(&shelf), &Searches::default(), &|_| None, "en").unwrap().plan.from
     };
-    let (with, server, none) = ("--with=mcp==1.29.0", "mcp-server-fetch@2026.6.4", json!({}));
+    let ([with, server], none) = (FETCHES, json!({}));
     for called in ["fetch", "web"] {
         assert_eq!(from(called, &[with, server], none.clone(), none.clone()), SourceKind::Catalog, "{called}");
         for (arguments, environment, needs) in [
@@ -853,6 +863,37 @@ fn a_draft_that_starts_what_the_catalogue_starts_is_the_users_own_as_soon_as_mor
             assert_eq!(from(called, arguments, environment, needs), SourceKind::Own, "{told}");
         }
     }
+}
+
+/// A plugin the assistant made before may be called the same. In another project that says nothing of this one, and
+/// where it is, what the catalogue has is the catalogue's all the same.
+#[test]
+fn a_draft_is_compared_with_all_of_the_catalogue_whatever_else_is_called_so() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, usize::MAX);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let draft = |arguments: &[&str]| made_to_fetch("web", arguments, &json!({}));
+    let made = |arguments| draft(arguments).package(&beside_nothing(&shelf), &|_| None).unwrap().definition;
+    let facts = |json: &str| PackageFacts::of(&serde_json::from_str(json).unwrap());
+    let before = made(&["another-server@1.0.0"]);
+    let mut of_git: Value = serde_json::from_str(&made(&["my-server@1.0.0"]).json).unwrap();
+    of_git["source"] = json!({ "kind": "git", "locator": "https://git.example.com/fetch" });
+    let (git, of_before, of_git) =
+        (PackageId::new("git:fetch").unwrap(), facts(&before.json), facts(&of_git.to_string()));
+    let placed = |arguments: &[&str], is_here: bool| {
+        let others = vec![(&before.id, &of_before), (&git, &of_git)];
+        let here = Here { shelf: &shelf, others, parts: Box::new(move |_| is_here.then(Vec::new)) };
+        draft(arguments).package(&here, &|_| None).unwrap()
+    };
+    for is_here in [false, true] {
+        let same = placed(&FETCHES, is_here);
+        assert!(matches!(same.source, PackageSource::Catalog(_)), "installed where it goes: {is_here}");
+        assert_eq!(same.definition.id.as_str(), "mcp:fetch");
+    }
+    // What the catalogue does not have is the next one of the one before it, or of one from elsewhere that is the same.
+    let mine = |is_here| placed(&["my-server@1.0.0"], is_here).definition.id.clone();
+    assert_eq!((mine(true), mine(false)), (before.id.clone(), git.clone()));
 }
 
 /// What was taken back is not put to work again, as a whole or by one of its parts, while that stands and is about

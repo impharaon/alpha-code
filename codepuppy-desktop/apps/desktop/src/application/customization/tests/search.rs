@@ -58,6 +58,15 @@ pub(super) fn all_answer(desk: &Desk, words: &[&str]) {
             "description": "Figma design platform integration.",
             "source": { "source": "url", "url": "https://github.com/figma/mcp-server-guide.git" },
         },
+        {
+            "name": "explanatory-output-style",
+            "description": "Adds educational insights about implementation choices and codebase patterns (mimics the \
+                            deprecated Explanatory output style)",
+            "author": { "name": "Anthropic", "email": "support@anthropic.com" },
+            "source": "./plugins/explanatory-output-style",
+            "category": "learning",
+            "homepage": "https://github.com/anthropics/claude-plugins-public/tree/main/plugins/explanatory-output-style",
+        },
     ] });
     let codex = json!({ "name": "openai-curated", "plugins": [
         { "name": "figma", "source": { "source": "local", "path": "./plugins/figma" }, "category": "Creativity" },

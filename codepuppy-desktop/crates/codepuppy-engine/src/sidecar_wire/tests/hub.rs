@@ -9,7 +9,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_extensions::assistant::{Author, Found, InstallPlan, Reaches, search};
 use codepuppy_extensions::catalog::{CatalogPackage, PluginCatalog};
 use codepuppy_extensions::chat_install::{
-    ChatInstall, ChatInstallFailure, Goes, InstallFailure, InstallFault, NoInstall, Shown,
+    ChatInstall, ChatInstallFailure, Goes, InstallFailure, InstallFault, NoInstall, RestsOn, Shown,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::container::DockerState;
@@ -268,7 +268,7 @@ fn an_install_card_is_told_what_it_is_about_or_that_nobody_knows() {
 
     let of = |plan: InstallPlan, definition: &PackageDefinition| {
         let PackageDefinition { id, digest, .. } = definition.clone();
-        HubInstallSubjectReply::of(Ok(Shown { id, digest, plan }))
+        HubInstallSubjectReply::of(Ok(Shown { id, digest, plan, rests_on: RestsOn::default() }))
     };
     let shown = |id: &str| {
         let package = package(id);

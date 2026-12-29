@@ -121,34 +121,46 @@ impl SearchedSources {
     }
 }
 
-/// How many searches are remembered. The oldest is forgotten first.
+/// How many searches are remembered beside those a card rests on. The oldest is forgotten first.
 pub const REMEMBERED: usize = 256;
 
+/// Those of the assistant, by name, or what was read for it. The card of an install rests on one of them, and has it for
+/// as long as it waits for the user.
+pub(super) type Remembered<T> = VecDeque<(String, Arc<T>)>;
+
+/// Forgets the oldest of `all` that no card rests on, until there are fewer than `most` of these.
+pub(super) fn make_room<T>(all: &mut Remembered<T>, most: usize) {
+    let is_free = |(_, one): &(String, Arc<T>)| Arc::strong_count(one) == 1;
+    while all.iter().filter(|one| is_free(one)).count() >= most
+        && let Some(oldest) = all.iter().position(is_free)
+    {
+        all.remove(oldest);
+    }
+}
+
 /// What is kept of the sources for as long as the app runs.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Searches {
     pub kept: Kept,
-    of_assistant: VecDeque<(String, SearchedSources)>,
+    of_assistant: Remembered<SearchedSources>,
 }
 
 impl Searches {
     /// The assistant knows what it looked for as `search`.
     pub fn keep(&mut self, search: String, searched: SearchedSources) {
-        self.of_assistant.push_back((search, searched));
-        if self.of_assistant.len() > REMEMBERED {
-            self.of_assistant.pop_front();
-        }
+        make_room(&mut self.of_assistant, REMEMBERED);
+        self.of_assistant.push_back((search, Arc::new(searched)));
     }
 
     /// What came of the one that is called `search`. `None` where nobody looked for anything under that name.
-    pub fn of(&self, search: &str) -> Option<&SearchedSources> {
+    pub fn of(&self, search: &str) -> Option<&Arc<SearchedSources>> {
         self.of_assistant.iter().find(|(known, _)| known == search).map(|(_, searched)| searched)
     }
 
     /// Whether the assistant may make a plugin for the user after the one that is called `search`: what a source has that
     /// did not say so is not missing.
     pub fn check(&self, search: &str) -> Result<(), DraftRefusal> {
-        let were_all = self.of(search).is_some_and(SearchedSources::were_all_searched);
+        let were_all = self.of(search).is_some_and(|searched| searched.were_all_searched());
         if were_all { Ok(()) } else { Err(DraftRefusal::NotSearched) }
     }
 }

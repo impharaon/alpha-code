@@ -18,12 +18,13 @@ use crate::facts::{self, PackageFacts};
 use crate::provenance::SourceKind;
 
 /// What a package is to the user, by its parts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PackageKind {
     Connector,
     Skill,
     Agent,
     /// Several parts, or one of another kind.
+    #[default]
     Package,
 }
 
@@ -78,7 +79,7 @@ impl Reaches {
 }
 
 /// What an install of a package brings along.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallPlan {
     pub name: String,
     pub from: SourceKind,
@@ -89,6 +90,12 @@ pub struct InstallPlan {
     pub skills: usize,
     pub agents: usize,
     pub commands: usize,
+    /// Nobody calls these: each runs by itself at what it waits for.
+    pub hooks: usize,
+    pub monitors: usize,
+    pub language_servers: usize,
+    /// It has code of its own that the engine loads, which nothing holds back.
+    pub runs_code: bool,
     /// The tools its publisher lists.
     pub tools: usize,
     /// The user has to sign in with a service before all of it works.
@@ -251,20 +258,7 @@ impl InstallPlan {
         let mut connector = json!({ "kind": "mcp", "transport": "stdio" });
         needs.iter().for_each(|(member, value)| connector[member] = value.clone());
         let name = found.shown.name.clone();
-        Self {
-            from: found.from,
-            kind: found.kind,
-            publisher: None,
-            connectors: 0,
-            skills: 0,
-            agents: 0,
-            commands: 0,
-            tools: 0,
-            needs_sign_in: false,
-            needs_key: false,
-            reaches: reaches(&[connector], &name),
-            name,
-        }
+        Self { from: found.from, kind: found.kind, reaches: reaches(&[connector], &name), name, ..Self::default() }
     }
 
     fn of_parts(
@@ -282,6 +276,10 @@ impl InstallPlan {
             skills: count(LedgerEntryKind::Skill),
             agents: count(LedgerEntryKind::Agent),
             commands: count(LedgerEntryKind::Command),
+            hooks: count(LedgerEntryKind::Hook),
+            monitors: count(LedgerEntryKind::Monitor),
+            language_servers: count(LedgerEntryKind::Lsp),
+            runs_code: definition.host_code,
             tools: facts.tools.len(),
             needs_sign_in: needs_sign_in(written),
             needs_key: needs_key(written),

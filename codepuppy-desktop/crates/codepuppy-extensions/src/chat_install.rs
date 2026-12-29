@@ -21,7 +21,7 @@ use crate::own_plugin::DraftRefusal;
 
 mod asked;
 
-pub use asked::{AskedInstall, ChatPackage, NoInstall, NoPackage, Shown};
+pub use asked::{AskedInstall, ChatPackage, NoInstall, NoPackage, RestsOn, Shown};
 
 /// How many installs are remembered. The oldest is forgotten first.
 const REMEMBERED: usize = 256;
@@ -40,6 +40,8 @@ pub struct InstallCard {
     /// The project of `subject` by the name the packages have for it, or all of them.
     pub scope: InstallScope,
     pub plan: InstallPlan,
+    /// What is remembered for it while it waits.
+    rests_on: RestsOn,
 }
 
 impl InstallCard {
@@ -49,12 +51,13 @@ impl InstallCard {
             None => (InstallScope::Global, None),
             Some((project_id, folder)) => (InstallScope::Project { project_id }, Some(folder)),
         };
-        Self { subject: shown.subject(folder.as_ref()), scope, plan: shown.plan }
+        Self { subject: shown.subject(folder.as_ref()), scope, plan: shown.plan, rests_on: shown.rests_on }
     }
 
     /// What the user of `account` agrees to who allows this for the tool of the chat `session`.
     pub fn allowed(&self, session: SessionId, account: AccountEpoch) -> AllowedInstall {
-        AllowedInstall { session, account, subject: self.subject.clone(), scope: self.scope.clone() }
+        let (subject, scope, rests_on) = (self.subject.clone(), self.scope.clone(), self.rests_on.clone());
+        AllowedInstall { session, account, subject, scope, rests_on }
     }
 }
 
@@ -65,6 +68,8 @@ pub struct AllowedInstall {
     account: AccountEpoch,
     subject: InstallSubject,
     scope: InstallScope,
+    /// What is remembered for it until its tool asks for it.
+    rests_on: RestsOn,
 }
 
 /// What a tool asks to install is not what its card showed.
@@ -463,7 +468,6 @@ mod tests {
     use super::*;
     use crate::assistant::PackageKind;
     use crate::install_desk::InstallAnswer;
-    use crate::provenance::SourceKind;
 
     fn subject(id: &str, definition: &str, project: Option<&str>) -> InstallSubject {
         InstallSubject {
@@ -474,27 +478,14 @@ mod tests {
     }
 
     fn plan() -> InstallPlan {
-        InstallPlan {
-            name: String::from("Git"),
-            from: SourceKind::Catalog,
-            kind: PackageKind::Connector,
-            publisher: None,
-            connectors: 1,
-            skills: 0,
-            agents: 0,
-            commands: 0,
-            tools: 0,
-            needs_sign_in: false,
-            needs_key: false,
-            reaches: Vec::new(),
-        }
+        InstallPlan { name: String::from("Git"), kind: PackageKind::Connector, connectors: 1, ..InstallPlan::default() }
     }
 
     /// A card of `subject`, which goes to the project `shop` where it is for one.
     fn card(subject: InstallSubject) -> InstallCard {
         let shop = || InstallScope::Project { project_id: ProjectId::new("shop").unwrap() };
         let scope = subject.project.as_ref().map_or(InstallScope::Global, |_| shop());
-        InstallCard { subject, scope, plan: plan() }
+        InstallCard { subject, scope, plan: plan(), rests_on: RestsOn::default() }
     }
 
     #[test]
@@ -506,8 +497,9 @@ mod tests {
         {
             let subject =
                 InstallSubject { id: id.clone(), digest, project: project.as_ref().map(|(_, folder)| folder.clone()) };
-            let shown = Shown { id: id.clone(), digest, plan: plan() };
-            assert_eq!(InstallCard::of(shown, project), InstallCard { subject, scope, plan: plan() });
+            let shown = Shown { id: id.clone(), digest, plan: plan(), rests_on: RestsOn::default() };
+            let InstallCard { rests_on, .. } = card(subject.clone());
+            assert_eq!(InstallCard::of(shown, project), InstallCard { subject, scope, plan: plan(), rests_on });
         }
     }
 

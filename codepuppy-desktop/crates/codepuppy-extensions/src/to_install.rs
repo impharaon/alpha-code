@@ -78,14 +78,15 @@ pub enum PlaceRefusal {
     NotOneConnector,
 }
 
-/// The parts of the package that is installed as this one, as its definition has them.
-pub type Parts<'a> = dyn Fn(&PackageId) -> Vec<Value> + 'a;
+/// The parts of the package that is installed as this one where something goes, as its definition has them. `None` where
+/// there is none.
+pub type Parts<'a> = dyn Fn(&PackageId) -> Option<Vec<Value>> + 'a;
 
 /// What is there already where something is about to be installed.
 pub struct Here<'a> {
     /// What the catalogue has.
     pub shelf: &'a CatalogShelf,
-    /// The packages that are installed from elsewhere.
+    /// The packages that are installed from elsewhere, for whichever project.
     pub others: Vec<(&'a PackageId, &'a PackageFacts)>,
     pub parts: Box<Parts<'a>>,
 }
@@ -115,7 +116,8 @@ impl Here<'_> {
     ) -> Result<ToInstall, PlaceRefusal> {
         // What its connector may do here tells it from one that may do less.
         let is_said_of_one = declare(&mut one.plugin.definition, said, Vec::new());
-        let installed_as = InstalledAs::of(&one, self.shelf, self.others.iter().copied())?;
+        let is_here = |id: &PackageId| (self.parts)(id).is_some();
+        let installed_as = InstalledAs::of(&one, self.shelf, self.others.iter().copied(), is_here)?;
         if let InstalledAs::Listed(id) = &installed_as
             && let Some(offer) = self.shelf.offer(id.as_str())
         {
@@ -127,7 +129,7 @@ impl Here<'_> {
         if let InstalledAs::Instead(id) = installed_as {
             one.plugin.definition["id"] = id.as_str().into();
         }
-        let before = (self.parts)(&one.plugin.package_id()?);
+        let before = (self.parts)(&one.plugin.package_id()?).unwrap_or_default();
         declare(&mut one.plugin.definition, said, before);
         let keys = prepare_foreign_secrets(&one.secrets)?;
         Ok(ToInstall::accepted(accept(one.plugin)?, keys))
@@ -171,7 +173,7 @@ mod tests {
         let mut before = of_git["entries"].as_array().unwrap().clone();
         before[0]["loopbackPorts"] = json!([3000]);
         let (shelf, nothing) = (CatalogShelf::default(), Map::new());
-        let parts = |of: &PackageId| if of.as_str() == "git:kit" { before.clone() } else { Vec::new() };
+        let parts = |of: &PackageId| (of.as_str() == "git:kit").then(|| before.clone());
         let here = |others| Here { shelf: &shelf, others, parts: Box::new(parts) };
         let ports = |package: &ToInstall| said(package)["entries"][0]["loopbackPorts"].clone();
 
@@ -193,7 +195,7 @@ mod tests {
         let one =
             found(&json!({ "kit": { "command": "kit-server", "env": { "KIT_API_KEY": "FAKE-key-in-the-folder" } } }));
         let shelf = CatalogShelf::default();
-        let here = Here { shelf: &shelf, others: Vec::new(), parts: Box::new(|_| Vec::new()) };
+        let here = Here { shelf: &shelf, others: Vec::new(), parts: Box::new(|_| None) };
         let package = here.place(one, &Map::new()).unwrap();
         assert!(!package.definition.json.contains("FAKE-key"));
         let PackageSource::Import(files, keys) = &package.source else { panic!("it is of nobody") };

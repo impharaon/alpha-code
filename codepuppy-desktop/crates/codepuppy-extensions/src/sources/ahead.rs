@@ -2,14 +2,16 @@
 //! it, and what the user agrees to is what is installed (`captureCandidate`, `installPlan` and `release` of
 //! `packages/ui-mac/src/main/plugin-sources.ts`).
 
-use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use super::search::Hit;
+use super::searched::{Remembered, make_room};
 use super::{Found, SourcePorts, SourceRefusal};
 use crate::conversion::local::ConvertedLocal;
 
-/// How many are kept. The oldest is forgotten first, and is read again where it is installed all the same.
+/// How many are kept beside those a card rests on. The oldest is forgotten first, and is read again where it is installed
+/// all the same.
 const KEPT: usize = 16;
 
 /// Why what an install would be of is not there.
@@ -30,12 +32,14 @@ pub(crate) enum Unread {
 type Read = Result<Arc<ConvertedLocal>, Unread>;
 
 #[derive(Debug, Default)]
-struct One {
+pub(crate) struct One {
     /// Who reads it holds this until it is there. Everybody else who wants it waits for that.
     reads: Mutex<()>,
     /// As its source lists it, as soon as that is known.
     hit: Mutex<Option<Arc<Hit>>>,
     read: Mutex<Option<Read>>,
+    /// An install has it. From then on it is there only for the cards of others that rest on it.
+    is_had: AtomicBool,
 }
 
 /// What is known of one of them.
@@ -46,11 +50,9 @@ pub(crate) struct Known {
     pub read: Read,
 }
 
-type Wanted = VecDeque<(String, Arc<One>)>;
-
 /// Those that chats want, by the id that names each, the oldest first.
 #[derive(Clone, Debug, Default)]
-pub struct Ahead(Arc<Mutex<Wanted>>);
+pub struct Ahead(Arc<Mutex<Remembered<One>>>);
 
 fn held<T>(one: &Mutex<T>) -> MutexGuard<'_, T> {
     one.lock().unwrap_or_else(PoisonError::into_inner)
@@ -77,30 +79,40 @@ impl Ahead {
         }
     }
 
-    fn one(&self, id: &str) -> Arc<One> {
+    fn all(&self) -> MutexGuard<'_, Remembered<One>> {
         let mut all = held(&self.0);
+        all.retain(|(_, one)| !one.is_had.load(Ordering::Relaxed) || Arc::strong_count(one) > 1);
+        all
+    }
+
+    fn one(&self, id: &str) -> Arc<One> {
+        let mut all = self.all();
         if let Some((_, one)) = all.iter().find(|(own, _)| own == id) {
             return Arc::clone(one);
         }
         let one = Arc::<One>::default();
+        make_room(&mut all, KEPT);
         all.push_back((id.to_owned(), Arc::clone(&one)));
-        if all.len() > KEPT {
-            all.pop_front();
-        }
         one
+    }
+
+    /// What there is by now of the one that `id` names. It is not forgotten as long as somebody has it.
+    pub(crate) fn of(&self, id: &str) -> Option<Arc<One>> {
+        self.all().iter().find(|(own, _)| own == id).map(|(_, one)| Arc::clone(one))
     }
 
     /// What is known by now of the one that `id` names. It waits for nobody.
     pub(crate) fn known(&self, id: &str) -> Known {
-        let one = held(&self.0).iter().find(|(own, _)| own == id).map(|(_, one)| Arc::clone(one));
+        let one = self.of(id);
         let hit = one.as_ref().and_then(|one| held(&one.hit).clone());
         let read = one.as_ref().and_then(|one| held(&one.read).clone());
         Known { hit, read: read.unwrap_or(Err(Unread::NotRead)) }
     }
 
-    /// An install has it. Whoever wants it after that reads its source again.
+    /// An install has it. Whoever wants it after that reads its source again, but for a card that rests on it already.
     pub(crate) fn forget(&self, id: &str) {
-        held(&self.0).retain(|(own, _)| own != id);
+        let all = self.all();
+        all.iter().filter(|(own, _)| own == id).for_each(|(_, one)| one.is_had.store(true, Ordering::Relaxed));
     }
 }
 
@@ -172,6 +184,17 @@ mod tests {
             ahead.one(&at.to_string());
         }
         assert_eq!(ahead.known(HUB_ID).read.unwrap_err(), Unread::NotRead, "the oldest goes first");
+        // Not while a card rests on it, whatever is read or installed meanwhile: the user may take their time.
+        ahead.read(HUB_ID, false, &web);
+        let cards = [ahead.of(HUB_ID), ahead.of(HUB_ID)];
+        (0..KEPT * 2).for_each(|at| drop(ahead.one(&at.to_string())));
+        assert!(ahead.known(HUB_ID).read.is_ok() && held(&ahead.0).len() == KEPT + 1);
+        ahead.forget(HUB_ID);
+        let [first, second] = cards;
+        drop(first);
+        assert!(ahead.known(HUB_ID).read.is_ok(), "one of the two is installed, the other still waits");
+        drop(second);
+        assert_eq!(ahead.known(HUB_ID).read.unwrap_err(), Unread::NotRead);
     }
 
     #[test]

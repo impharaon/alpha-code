@@ -127,7 +127,7 @@ mod tests {
     /// What becomes of `draft` where `others` are installed from elsewhere.
     fn made_beside(draft: &Draft, others: &[(PackageId, PackageFacts)]) -> Result<ToInstall, DraftRefusal> {
         let others = others.iter().map(|(id, facts)| (id, facts)).collect();
-        let here = Here { shelf: &CatalogShelf::default(), others, parts: Box::new(|_| Vec::new()) };
+        let here = Here { shelf: &CatalogShelf::default(), others, parts: Box::new(|_| None) };
         draft.package(&here, &|_| None)
     }
 

@@ -4081,6 +4081,10 @@ messages! {
     InstallAgents = "install.contents.agents" { zh: "{} 个助手", en: "Assistants: {}" }
     InstallCommands = "install.contents.commands" { zh: "{} 个命令", en: "Commands: {}" }
     InstallTools = "install.contents.tools" { zh: "{} 个工具", en: "Tools: {}" }
+    InstallRunsItself = "install.runs-itself" { zh: "会自动运行：{}", en: "Runs by itself: {}" }
+    InstallHooks = "install.runs-itself.hooks" { zh: "{} 个 hooks", en: "Hooks: {}" }
+    InstallMonitors = "install.runs-itself.monitors" { zh: "{} 个后台监视", en: "Background monitors: {}" }
+    InstallLanguageServers = "install.runs-itself.language-servers" { zh: "{} 个语言服务", en: "Language servers: {}" }
     InstallNeeds = "install.needs" { zh: "需要：{}", en: "Needs: {}" }
     InstallNeedsSignIn = "install.needs.sign-in" { zh: "登录 {} 账户", en: "Sign in to your {} account" }
     InstallNeedsKey = "install.needs.key" { zh: "填写密钥", en: "An API key" }

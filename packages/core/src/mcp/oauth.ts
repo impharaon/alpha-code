@@ -771,6 +771,12 @@ export const authorize = (input: {
   readonly target: McpTarget.Remote
   readonly integrationID: Integration.ID
   readonly methodID: Integration.MethodID
+  /**
+   * codepuppy(alpha-work#366): registers with the service anew instead of going on as the client of the stored sign-in. A
+   * service that knows the client may let the same account in without a question, and one that refuses it lets nobody in.
+   * What is stored stays as it is until the new sign-in is complete.
+   */
+  readonly anew?: boolean
 }) =>
   Effect.gen(function* () {
     const fields = { server: input.name, methodID: input.methodID, oauthAttemptID: crypto.randomUUID() }
@@ -813,6 +819,18 @@ export const authorize = (input: {
               : OauthCallbackPage.error(displayText(error), { provider: input.name }),
           )
       }
+      // codepuppy(alpha-work#366) ── the next sign-in listens on the port of the one before, so a page left open from one the
+      // user cancelled comes back here. A redirect that names another sign-in is told so and ends nothing, like a wrong
+      // paste: this one goes on waiting for its own. One that names none ends it, as before.
+      const named = url.searchParams.get("state")
+      if (named !== null && named !== state && tryCodePuppyBootstrap()) {
+        runFork(Effect.logWarning("mcp oauth callback rejected", { ...fields, reason: "another_sign_in" }))
+        response
+          .writeHead(400, { "Content-Type": "text/html" })
+          .end(OauthCallbackPage.error("This URL belongs to a different sign-in", { provider: input.name }))
+        return
+      }
+      // codepuppy ── end
       const errorCode = url.searchParams.get("error") ?? undefined // codepuppy(#1994)
       const errorDescription = url.searchParams.get("error_description") ?? undefined
       if (errorCode || errorDescription) return fail(codedOAuthError(errorCode, errorDescription), "authorization_error")
@@ -902,7 +920,10 @@ export const authorize = (input: {
     const registered = oauth?.redirect_uri ? [oauth.redirect_uri] : [loopback("127.0.0.1"), loopback("localhost")]
     // Reuse the client registered by an earlier login while it lists this login's redirect URIs; the SDK discards it if
     // the issuer changed. Authorization servers match redirect URIs exactly, so a new port needs a new registration.
-    let reused = registeredClient && coversRedirects(registeredClient, registered) ? registeredClient : undefined
+    let reused =
+      !input.anew /* codepuppy(alpha-work#366) */ && registeredClient && coversRedirects(registeredClient, registered)
+        ? registeredClient
+        : undefined
     if (reused) yield* Effect.promise(() => store.saveClientInformation(reused!))
     let reached = "127.0.0.1"
     let authorizationUrl: URL | undefined

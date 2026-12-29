@@ -920,9 +920,11 @@ describe("I-01: a tool call refused for insufficient scope", () => {
             issuer: origin,
             authorization_endpoint: `${origin}/authorize`,
             token_endpoint: `${origin}/token`,
+            registration_endpoint: `${origin}/register`,
             response_types_supported: ["code"],
             code_challenge_methods_supported: ["S256"],
           })
+        if (url.pathname === "/register") return Response.json({ ...((await request.json()) as object), client_id: "registered-anew" })
         const body: any = request.method === "POST" ? await request.clone().json().catch(() => undefined) : undefined
         if (body?.method === "tools/call") {
           seen.calls += 1
@@ -950,7 +952,7 @@ describe("I-01: a tool call refused for insufficient scope", () => {
       metadata: { serverUrl: server.url, tokenType: "Bearer", scope: "files:read", client: { client_id: "registered" } },
     },
   })
-  const login: { authorize?: () => import("effect").Effect.Effect<{ url: string }, Error> } = {}
+  const login: { authorize?: (answer?: Record<string, boolean>) => import("effect").Effect.Effect<{ url: string }, Error> } = {}
   testEffect(
     mcpLayer({ guarded: new ConfigMCP.Remote({ type: "remote", url: server.url }) }, undefined, {
       credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), update: () => Effect.void, remove: () => Effect.void },
@@ -968,6 +970,9 @@ describe("I-01: a tool call refused for insufficient scope", () => {
       yield* until(statusOf("guarded").pipe(Effect.map((s: any) => (s?.status === "needs_auth" ? s : undefined))), "needs_auth")
       const started = yield* Effect.scoped(login.authorize!())
       expect(new URL(started.url).searchParams.get("scope")?.split(" ").sort()).toEqual(["files:read", "files:write"])
+      // alpha-work#366: what the host answers for another account reaches the login, which registers anew.
+      const clients = [started, yield* Effect.scoped(login.authorize!({ "codepuppy.anew": true }))]
+      expect(clients.map((it) => new URL(it.url).searchParams.get("client_id"))).toEqual(["registered", "registered-anew"])
     }).pipe(Effect.ensuring(Effect.sync(server.stop))),
   )
 

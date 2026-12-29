@@ -122,7 +122,7 @@ impl HostCore {
     pub(super) fn usage_due(&mut self, session: &SessionId) {
         let of = |window| self.chat_shown(window).filter(|(shown, _)| shown == session);
         let Some((session, directory)) = self.windows.ids().into_iter().find_map(of) else { return };
-        let Some(engine) = self.server.engine().cloned().filter(|_| self.engine_reachable()) else { return };
+        let Some(engine) = self.server.engine().cloned().filter(|_| self.server.is_reachable()) else { return };
         let generation = self.server.generation();
         if let Some(more) = self.conversation.usages.reading.get_mut(&session) {
             *more = true;

@@ -752,7 +752,7 @@ impl HostCore {
             rules: rules.filter(|(rule, _)| rule.is_everywhere || !is_everywhere).map(row).collect(),
             is_unread: listed == Some(None),
             failed: part.kept.clone(),
-            has_folder_taken_back: self.folder_taken_back(),
+            has_folder_taken_back: self.server.keeps_a_folder_taken_back(),
         }
     }
 

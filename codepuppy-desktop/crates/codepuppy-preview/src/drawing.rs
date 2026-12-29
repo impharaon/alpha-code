@@ -14,7 +14,8 @@ use std::time::Duration;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::{CancellationToken, Picture, PictureJob, PreviewRequestId, decode_picture};
+use crate::image::{pixels_of, png_of};
+use crate::{CancellationToken, Picture};
 
 /// How long the page may take for one drawing. After that its source is shown, and the page that did not answer is
 /// closed.
@@ -109,14 +110,7 @@ pub enum DrawingState {
 impl DrawingState {
     /// What is shown of `file`, which came as a picture: one that is as large as it has pixels. It takes its time.
     pub fn of_picture(file: &[u8]) -> Self {
-        let job = PictureJob {
-            // It is there for every window.
-            window: WindowId::new(0),
-            request: PreviewRequestId::new(0),
-            source_digest: Sha256Digest::hash_bytes(file),
-            cancel: CancellationToken::default(),
-        };
-        let Some(picture) = decode_picture(&job, file) else { return Self::Refused("".into()) };
+        let Some(picture) = pixels_of(file, &CancellationToken::default()) else { return Self::Refused("".into()) };
         let [width, height] = [picture.width, picture.height].map(|side| side as f32);
         Self::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture) })
     }
@@ -173,6 +167,43 @@ pub enum PictureWork {
     Decode(Arc<[u8]>),
 }
 
+/// The file of a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureFile {
+    pub bytes: Arc<[u8]>,
+    /// What tells it from every other that stood or will stand at its address.
+    digest: Sha256Digest,
+}
+
+impl PictureFile {
+    /// It takes its time.
+    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes = bytes.into();
+        Self { digest: Sha256Digest::hash_bytes(&bytes), bytes }
+    }
+}
+
+/// A picture as it is on the page at one moment, to be saved like that whatever becomes of the page and the address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenPicture {
+    pub address: Arc<str>,
+    /// The file it is from, if that is still here.
+    pub file: Option<Arc<[u8]>>,
+    digest: Option<Sha256Digest>,
+    /// `None` where only the words of it are shown.
+    pixels: Option<Picture>,
+}
+
+impl SeenPicture {
+    /// The file that is saved, now that `came` from its address: the one it is from, or else a PNG of what is shown. It
+    /// takes its time.
+    pub fn saved(self, came: Option<PictureFile>) -> Option<Arc<[u8]>> {
+        let is_it = |came: &PictureFile| self.pixels.is_none() || Some(came.digest) == self.digest;
+        let came = came.filter(is_it).map(|came| came.bytes);
+        self.file.or(came).or_else(|| Some(png_of(self.pixels.as_ref()?)?.into()))
+    }
+}
+
 /// How near somebody who shows a drawing is to seeing it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Sight {
@@ -189,8 +220,9 @@ type Viewer = (WindowId, String);
 struct Entry {
     drawing: Drawing,
     state: DrawingState,
-    /// The file of a picture, as long as it is kept.
+    /// The file of a picture, as long as it is kept, and which one came last: its pixels are of that.
     file: Option<Arc<[u8]>>,
+    came: Option<Sha256Digest>,
     /// Who shows it.
     viewers: BTreeMap<Viewer, Sight>,
     /// When it was asked for first since it was last away, and when somebody last saw it. Both count what
@@ -305,6 +337,7 @@ impl DrawingShelf {
                 drawing: drawing.clone(),
                 state,
                 file: None,
+                came: None,
                 viewers: BTreeMap::new(),
                 asked: now,
                 seen: now,
@@ -444,20 +477,24 @@ impl DrawingShelf {
         [self.current, self.decoding].contains(&Some(*digest)) || self.loading.contains(digest)
     }
 
-    /// The file of the picture at `address`, if it is still here.
-    pub fn file(&self, address: &str) -> Option<Arc<[u8]>> {
+    /// The picture at `address` as it is shown now.
+    pub fn seen(&self, address: &str) -> SeenPicture {
         let is_it = |entry: &&Entry| entry.is_picture() && *entry.drawing.source == *address;
-        self.entries.values().filter(is_it).find_map(|entry| entry.file.clone())
+        let entry = self.entries.values().filter(is_it).max_by_key(|entry| (entry.bytes() > 0, entry.file.is_some()));
+        let pixels = entry.and_then(|entry| match &entry.state {
+            DrawingState::Drawn(drawn) => drawn.picture.clone(),
+            _ => None,
+        });
+        let (file, digest) = entry.map(|entry| (entry.file.clone(), entry.came)).unwrap_or_default();
+        SeenPicture { address: address.into(), file, digest, pixels }
     }
 
     /// The file of the picture `digest` came, or none did.
-    pub fn loaded(&mut self, digest: Sha256Digest, file: Option<Arc<[u8]>>) {
-        if file.is_none() {
-            return self.done(digest, DrawingState::Unloaded);
-        }
+    pub fn loaded(&mut self, digest: Sha256Digest, file: Option<PictureFile>) {
+        let Some(file) = file else { return self.done(digest, DrawingState::Unloaded) };
         self.loading.remove(&digest);
         if let Some(entry) = self.entries.get_mut(&digest) {
-            entry.file = file;
+            (entry.file, entry.came) = (Some(file.bytes), Some(file.digest));
         }
         self.give_back();
     }
@@ -603,7 +640,7 @@ mod tests {
     }
 
     fn loaded(shelf: &mut DrawingShelf, address: &str, bytes: usize) {
-        shelf.loaded(picture(address).digest("test 1"), Some(vec![1; bytes].into()));
+        shelf.loaded(picture(address).digest("test 1"), Some(PictureFile::new(vec![1; bytes])));
     }
 
     fn done(shelf: &mut DrawingShelf, address: &str, state: DrawingState) {
@@ -902,7 +939,7 @@ mod tests {
             assert_eq!(work(&mut shelf).len(), 1);
             done(&mut shelf, address, DrawingState::Drawn(pixels(MAX_IDLE_BYTES)));
         }
-        let kept = |shelf: &DrawingShelf| all.map(|address| shelf.file(address).is_some());
+        let kept = |shelf: &DrawingShelf| all.map(|address| shelf.seen(address).file.is_some());
         assert_eq!(kept(&shelf), [false, true, true], "the one that came first was seen the longest ago");
         for address in all {
             see(&mut shelf, address, &picture(address), Sight::Away);
@@ -919,6 +956,37 @@ mod tests {
         all.iter().for_each(|address| shelf.leave(HERE, address));
         done(&mut shelf, "1", DrawingState::Drawn(pixels(4)));
         assert_eq!(kept(&shelf), [false; 3], "they are of an account that is gone");
+    }
+
+    /// Its file went, and what comes from its address by now may be another picture.
+    #[test]
+    fn a_picture_is_saved_as_it_was_seen_whatever_became_of_its_file_and_its_address() {
+        let mut shelf = DrawingShelf::new("test 1");
+        for address in ["cat", "dog"] {
+            see(&mut shelf, address, &picture(address), Sight::OnScreen);
+            assert_eq!(work(&mut shelf).len(), 1);
+            loaded(&mut shelf, address, MAX_FILE_BYTES);
+            assert_eq!(work(&mut shelf).len(), 1);
+            done(&mut shelf, address, DrawingState::Drawn(pixels(8)));
+        }
+        let [own, other] = [vec![1; MAX_FILE_BYTES], vec![1; 9]].map(PictureFile::new);
+        let [cat, dog] = ["cat", "dog"].map(|address| shelf.seen(address));
+        assert_eq!([cat.file.is_some(), dog.file.is_some()], [false, true]);
+        let shown = png_of(&Picture { width: 2, height: 1, rgba: vec![0; 8].into() }).unwrap_or_default();
+        // It is what it was when it was seen.
+        shelf.leave(HERE, "cat");
+        shelf.forget();
+        for (seen, came, saved) in [
+            (&cat, Some(&own), Some(&own.bytes[..])),
+            (&cat, Some(&other), Some(&shown[..])),
+            (&cat, None, Some(&shown[..])),
+            (&dog, Some(&other), Some(&own.bytes[..])),
+            // Of one that is not shown nobody has seen anything.
+            (&shelf.seen("cat"), Some(&other), Some(&other.bytes[..])),
+            (&shelf.seen("cat"), None, None),
+        ] {
+            assert!(seen.clone().saved(came.cloned()).as_deref() == saved, "{} {}", seen.address, came.is_some());
+        }
     }
 
     #[test]

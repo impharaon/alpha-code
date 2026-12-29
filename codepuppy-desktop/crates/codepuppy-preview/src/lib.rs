@@ -52,7 +52,8 @@ pub use content::{
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use drawing::{
-    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureWork, Sight,
+    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork,
+    SeenPicture, Sight,
 };
 pub use image::{
     DrawSvg, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,

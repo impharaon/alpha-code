@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_preview::{Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureWork, Sight};
+use codepuppy_preview::{
+    Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureWork, SeenPicture, Sight,
+};
 
 use crate::network::PictureFilePort;
 use crate::web_surface::{
@@ -213,18 +215,19 @@ impl DrawingDesk {
         self.go_on(&mut self.held().shelf);
     }
 
-    fn load(&self, address: &str) -> Option<Arc<[u8]>> {
-        self.pictures.as_ref()?.picture_file(address).map(Arc::from)
+    fn load(&self, address: &str) -> Option<PictureFile> {
+        self.pictures.as_ref()?.picture_file(address).map(PictureFile::new)
     }
 
-    /// The file of the picture at `address`, if it is still here.
-    pub fn kept(&self, address: &str) -> Option<Arc<[u8]>> {
-        self.held().shelf.file(address)
+    /// [`DrawingShelf::seen`]
+    pub fn seen(&self, address: &str) -> SeenPicture {
+        self.held().shelf.seen(address)
     }
 
-    /// The same, loaded if it is not. Not from the UI thread.
-    pub fn file(&self, address: &str) -> Option<Arc<[u8]>> {
-        self.kept(address).or_else(|| self.load(address))
+    /// [`SeenPicture::saved`], for one whose file is not here any more: its address is asked again. Not from the UI thread.
+    pub fn saved(&self, seen: SeenPicture) -> Option<Arc<[u8]>> {
+        let came = self.load(&seen.address);
+        seen.saved(came)
     }
 }
 
@@ -384,12 +387,11 @@ mod tests {
         until(&gone, |state| *state == DrawingState::Unloaded);
         web.answers("text", Some(b"<html>no picture</html>"));
         until(&text, |state| matches!(state, DrawingState::Refused(_)));
-        assert!(desk.find(&cat) == DrawingState::Awaited && desk.kept("cat").is_none());
+        assert!(desk.find(&cat) == DrawingState::Awaited && desk.seen("cat").file.is_none());
         let file = include_bytes!("../../codepuppy-preview/samples/pillow.png");
         web.answers("cat", Some(file));
         until(&cat, |state| matches!(state, DrawingState::Drawn(_)));
-        assert_eq!(desk.kept("cat").as_deref(), Some(&file[..]));
-        assert_eq!(desk.file("cat").as_deref(), Some(&file[..]), "nobody is asked again for one that is here");
+        assert_eq!(desk.seen("cat").file.as_deref(), Some(&file[..]));
         assert_eq!(web.asked(), ["cat", "gone", "text"]);
         // Where no page draws, the source of a formula stays.
         assert_eq!(desk.find(&formula("x")), DrawingState::Awaited);
@@ -405,7 +407,7 @@ mod tests {
         desk.forget();
         assert!(is_drawn(&desk, &cat));
         desk.leave(HERE, "a");
-        assert!(desk.kept("cat").is_none() && desk.find(&cat) == DrawingState::Awaited);
+        assert!(desk.seen("cat").file.is_none() && desk.find(&cat) == DrawingState::Awaited);
     }
 
     /// As many as are loaded at the same time end their threads, and the next one is there all the same.

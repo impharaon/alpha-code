@@ -30,13 +30,17 @@ const NAME: &str = concat!(
 const LONGEST: usize = 100;
 
 /// What the file of the picture at `address` is called, as in a browser: the last part of its path, with the ending of
-/// what is in `file` if it has none of a picture. One without a name, like one that is written into the text, is called
+/// what is in `file` whatever its address says. One without a name, like one that is written into the text, is called
 /// `otherwise`.
-pub fn picture_name(address: &str, file: Option<&[u8]>, otherwise: &str) -> String {
+pub fn picture_name(address: &str, file: &[u8], otherwise: &str) -> String {
     let name = own_name(address).unwrap_or_else(|| otherwise.to_owned());
-    match file.and_then(picture_ending) {
-        Some(ending) if kind_of_extension(&name) != Some(ContentKind::ImageMedia) => format!("{name}.{ending}"),
-        _ => name,
+    let Some(ending) = picture_ending(file) else { return name };
+    let own = name.rsplit_once('.').filter(|_| kind_of_extension(&name) == Some(ContentKind::ImageMedia));
+    let is_said = |own: &str| own.eq_ignore_ascii_case(ending) || (ending == "jpg" && own.eq_ignore_ascii_case("jpeg"));
+    match own {
+        Some((_, own)) if is_said(own) => name.clone(),
+        Some((stem, _)) => format!("{stem}.{ending}"),
+        None => format!("{name}.{ending}"),
     }
 }
 
@@ -237,23 +241,26 @@ mod tests {
     fn a_picture_is_saved_under_the_name_it_has_in_its_address() {
         let (png, jpeg) = (&b"\x89PNG\r\n\x1a\n"[..], &b"\xff\xd8\xff\xe0"[..]);
         for (address, file, name) in [
-            ("https://a.cn/b/cat.png?w=200#top", Some(png), "cat.png"),
-            // Its own ending stays, and one that says nothing of a picture gets another.
-            ("https://a.cn/cat.JPEG", Some(png), "cat.JPEG"),
-            ("https://a.cn/show.php?id=7", Some(jpeg), "show.php.jpg"),
-            ("https://a.cn/7f3e", Some(jpeg), "7f3e.jpg"),
-            ("https://a.cn/7f3e", None, "7f3e"),
-            ("https://a.cn/%E7%8C%AB%20%2F..%3A.png", Some(png), "\u{732b} _.._.png"),
-            ("https://a.cn/猫.png", Some(png), "猫.png"),
-            ("https://a.cn/%2E%2E", Some(png), "图片.png"),
-            ("https://a.cn/", Some(png), "图片.png"),
-            ("https://a.cn", None, "图片"),
-            ("data:image/png;base64,iVBORw==", Some(png), "图片.png"),
+            ("https://a.cn/b/cat.png?w=200#top", png, "cat.png"),
+            // The ending is that of the file, whatever the address says and the server chose; no other part is one.
+            ("https://a.cn/cat.JPEG", jpeg, "cat.JPEG"),
+            ("https://a.cn/cat.JPEG", png, "cat.png"),
+            ("https://a.cn/cat.v2.png", jpeg, "cat.v2.jpg"),
+            ("https://a.cn/show.php?id=7", jpeg, "show.php.jpg"),
+            ("https://a.cn/7f3e", jpeg, "7f3e.jpg"),
+            ("https://a.cn/7f3e", b"no picture", "7f3e"),
+            ("https://a.cn/cat.png", b"no picture", "cat.png"),
+            ("https://a.cn/%E7%8C%AB%20%2F..%3A.png", png, "\u{732b} _.._.png"),
+            ("https://a.cn/猫.png", png, "猫.png"),
+            ("https://a.cn/%2E%2E", png, "图片.png"),
+            ("https://a.cn/", png, "图片.png"),
+            ("https://a.cn", b"no picture", "图片"),
+            ("data:image/png;base64,iVBORw==", png, "图片.png"),
         ] {
             assert_eq!(picture_name(address, file, "图片"), name, "{address}");
         }
         let long = format!("https://a.cn/{}.png", "x".repeat(300));
-        assert_eq!(picture_name(&long, Some(png), "图片"), format!("{}.png", "x".repeat(LONGEST)));
+        assert_eq!(picture_name(&long, png, "图片"), format!("{}.png", "x".repeat(LONGEST)));
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub const LOAD_SHIM: &str = "server.mjs";
 const MANIFEST: &str = "package.json";
 /// Where npm writes down what it laid out: in the first where a package brings that itself.
 const LOCKS: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
+/// The same for itself, beside the packages.
+const KEPT_BY_NPM: &str = "node_modules/.package-lock.json";
 const MODULES: &str = "node_modules";
 const DEFAULT_PACKAGE_JSON: &[u8] = br#"{"private":true,"type":"module"}"#;
 /// What anything takes on the disk at least.
@@ -382,6 +384,8 @@ pub fn prepare_runtime(
     let (is_typed, asked) = (targets.iter().any(starts_typescript), asked_of_npm(&tree)?);
     let needs_npm = asked.is_some() || !of_npm.is_empty();
     let own_manifest = asked.and_then(|asked| tree.insert(MANIFEST.to_owned(), file(asked)));
+    let own_locks: Tree =
+        LOCKS.iter().filter_map(|lock| Some(((*lock).to_owned(), tree.get(*lock)?.clone()))).collect();
     let mut modules = BTreeMap::new();
     if is_typed || needs_npm {
         let tools = tools.ok_or_else(|| HostCodeRefusal::Unready(String::from("this application carries no npm")))?;
@@ -394,6 +398,8 @@ pub fn prepare_runtime(
             place.npm(&asked).map_err(HostCodeRefusal::Unready)?;
             tree = place.tree()?;
             check_lock(&tree, &targets)?;
+            // It says where the user has packages from, and no code reads it.
+            tree.retain(|path, _| !LOCKS.contains(&&**path) && path != KEPT_BY_NPM);
             tree = without_links(tree)?;
         }
         for (_, target) in &targets {
@@ -403,7 +409,7 @@ pub fn prepare_runtime(
             }
         }
     }
-    tree.extend(own_manifest.map(|own| (MANIFEST.to_owned(), own)));
+    tree.extend(own_manifest.map(|own| (MANIFEST.to_owned(), own)).into_iter().chain(own_locks));
     for (id, target) in targets {
         let (module, named) = match target {
             Target::File(path) => (path, path),

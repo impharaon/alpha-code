@@ -5,10 +5,11 @@
 //! A connector is told so in its variables, and only what nobody said yet: what the user gave it, and what they tell
 //! their package managers on this computer, in a variable or in a file of settings, counts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use codepuppy_contracts::primitives::Redacted;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -93,9 +94,57 @@ pub struct OwnSettings<'a> {
     pub file: &'a dyn Fn(&Path) -> Option<String>,
 }
 
+/// What the user's own settings of npm say with variables of this computer.
+pub struct NamedByUser {
+    /// Where those settings are.
+    pub file: PathBuf,
+    /// The settings that name one, with another name for it.
+    pub lines: String,
+    /// What the variables say, by these names.
+    pub variables: BTreeMap<String, Redacted<String>>,
+}
+
+/// `line` with the name `other` has for each variable it names (`env-replace.js` of npm); `None` where it names none.
+fn renamed(line: &str, mut other: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let (mut said, mut rest, mut names_one) = (String::new(), line, false);
+    while let Some((before, inner)) = rest.split_once("${") {
+        let Some((name, after)) = inner.split_once('}') else { break };
+        let (plain, or_nothing) = name.strip_suffix('?').map_or((name, ""), |plain| (plain, "?"));
+        let other = if before.ends_with('\\') { None } else { other(plain) };
+        names_one |= other.is_some();
+        said += &format!("{before}${{{}{or_nothing}}}", other.as_deref().unwrap_or(plain));
+        rest = after;
+    }
+    names_one.then(|| said + rest)
+}
+
 impl OwnSettings<'_> {
     fn first(&self, names: &[&str]) -> Option<String> {
         names.iter().find_map(|name| (self.variable)(name))
+    }
+
+    /// What the user's own settings of npm say with variables of this computer, each called `alias` with a number: other
+    /// settings npm reads, as those of a package from a repository, cannot name one then. `None` where they name none.
+    pub fn named_to_npm(&self, alias: &str) -> Option<NamedByUser> {
+        let [npm, ..] = &MANAGERS;
+        let in_home = || Some(PathBuf::from(self.first(&["HOME"])?).join(".npmrc"));
+        let file = self.first(npm.file_by).map(PathBuf::from).or_else(in_home)?;
+        let text = (self.file)(&file)?;
+        let mut variables = BTreeMap::new();
+        let mut other = |name: &str| {
+            let (says, other) = ((self.variable)(name)?, format!("{alias}-{}", variables.len()));
+            variables.insert(other.clone(), Redacted::new(says));
+            Some(other)
+        };
+        let settings = text.lines().filter(|line| !line.trim_start().starts_with(['#', ';']));
+        let settings: Vec<_> = settings.map(|line| (line, renamed(line, &mut other))).collect();
+        // One with several values is told as a whole.
+        let key = |line: &str| line.split_once('=').map(|(key, _)| key.trim().to_owned());
+        let named: BTreeSet<_> =
+            settings.iter().filter(|(_, other)| other.is_some()).map(|(line, _)| key(line)).collect();
+        let lines = settings.iter().filter(|(line, _)| named.contains(&key(line)));
+        let lines: Vec<_> = lines.map(|(line, other)| other.as_deref().unwrap_or(line)).collect();
+        (!lines.is_empty()).then(|| NamedByUser { file, lines: lines.join("\n"), variables })
     }
 
     /// The files `of` takes its settings from.

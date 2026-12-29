@@ -133,6 +133,7 @@ fn what_the_code_of_a_plugin_asks_npm_for_lies_beside_it() {
     let runtime = prepared(&starts("index.js"), &plugin, &npm).unwrap();
     assert_eq!(read(&runtime, "node_modules/left-pad/index.js"), "module.exports = pad");
     assert_eq!((loaded(&runtime).as_str(), read(&runtime, MANIFEST)), ("index.js", own));
+    assert!(!runtime.files.contains_key("package-lock.json"), "what npm writes down is for npm alone");
     assert!(npm.manifests()[0].get("devDependencies").is_none(), "{:?}", npm.manifests());
     let asked = npm.asked.lock().unwrap()[0].0.clone();
     assert!(asked.starts_with(&["install", "--ignore-scripts", "--omit=dev"].map(str::to_owned)), "{asked:?}");
@@ -143,8 +144,11 @@ fn what_the_code_of_a_plugin_asks_npm_for_lies_beside_it() {
     assert_eq!(prepared(&starts("index.js"), &plugin, &npm).unwrap(), runtime, "the same content is the same tree");
 
     // One that says itself which versions it was made with has npm write there.
-    let own = [plugin[0], plugin[1], ("npm-shrinkwrap.json", r#"{"lockfileVersion":3,"packages":{}}"#)];
-    assert!(prepared(&starts("index.js"), &own, &npm).unwrap().files.contains_key("node_modules/left-pad/index.js"));
+    let shrinkwrap = r#"{"lockfileVersion":3,"packages":{}}"#;
+    let own = [plugin[0], plugin[1], ("npm-shrinkwrap.json", shrinkwrap)];
+    let shrunk = prepared(&starts("index.js"), &own, &npm).unwrap();
+    assert!(shrunk.files.contains_key("node_modules/left-pad/index.js"));
+    assert_eq!(read(&shrunk, "npm-shrinkwrap.json"), shrinkwrap);
 
     // One that asks for nothing needs neither npm nor Node.
     let alone = [("index.js", "1"), (MANIFEST, r#"{"devDependencies":{"typescript":"^5"}}"#)];

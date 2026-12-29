@@ -61,7 +61,7 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 19] = [
+    const CASES: [Case; 20] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -77,6 +77,7 @@ mod macos {
         ("formulas_and_diagrams_are_drawn_as_the_released_client_draws_them", drawings),
         ("the_page_that_draws_reaches_nothing_and_one_that_hangs_is_left", drawing_page),
         ("an_answer_brings_no_script_to_where_it_is_drawn_and_nothing_it_names_is_loaded", untrusted),
+        ("a_drawing_the_system_draws_in_part_is_drawn_whole_and_brings_nothing_in", drawing_of_a_file),
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
         ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
         ("a_page_has_the_keyboard_again_after_it_was_covered", keyboard),
@@ -1577,6 +1578,72 @@ mod macos {
         }
         assert_eq!(draw(LINE, "x^2").unwrap(), before);
         assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+        host.carrier.close(page).unwrap();
+    }
+
+    fn drawing_of_a_file(desk: &Desk) {
+        let (site, own) = (Site::start(|_| String::new()), desk.home.join("own.svg"));
+        fs::write(&own, PICTURE).unwrap();
+        let host = Host::new(desk, "drawing-of-a-file", None);
+        host.carrier.backend().draw_with(drawing_libraries());
+        let page = host.carrier.open_drawing_page().unwrap();
+        let draw = |source: &str| host.carrier.draw(page, &drawing(DrawingKind::Picture, source), DRAWN_WITHIN);
+        // Three things the system leaves out, each in a colour of its own: a text that is written as a page, the head of
+        // an arrow and a text along a line. Beside them is a line half a point wide.
+        let paint = |[red, green, blue]: [u8; 3]| format!("rgb({red},{green},{blue})");
+        let [green, blue, orange] = [GREEN, BLUE, ORANGE].map(paint);
+        let document = |label: &str, beside: &str| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'>\
+                 <defs><marker id='head' markerWidth='4' markerHeight='4' refX='2' refY='2'>\
+                 <rect width='4' height='4' fill='{blue}'/></marker><path id='line' d='M50 70H110'/></defs>\
+                 <foreignObject width='40' height='80'><div xmlns='http://www.w3.org/1999/xhtml' \
+                 style='height:80px;background:{green}'>{label}</div></foreignObject>\
+                 <path d='M50 20H90' stroke='black' stroke-width='4' marker-end='url(#head)'/>\
+                 <text font-size='30' fill='{orange}'><textPath href='#line'>MMM</textPath></text>\
+                 <rect x='110.5' width='.5' height='10' fill='{blue}'/>{beside}</svg>"
+            )
+        };
+        let is_whole = |drawn: &Drawn| {
+            let picture = drawn.picture.as_ref().unwrap();
+            assert_eq!([drawn.width, drawn.height, drawn.ascent, drawn.margin], [120.0, 80.0, 80.0, 0.0]);
+            assert_eq!([picture.width, picture.height], [240, 160], "two pixels a point");
+            let pixels = picture.rgba.as_chunks::<4>().0;
+            let has = |x: usize, y: usize, colour: [u8; 3]| {
+                let [red, green, blue, alpha] = pixels[y * 240 + x];
+                alpha == 255 && is_about([red, green, blue], colour)
+            };
+            assert!(has(40, 140, GREEN), "the page in it: {:?}", pixels[140 * 240 + 40]);
+            assert!(has(180, 40, BLUE), "the head of the arrow: {:?}", pixels[40 * 240 + 180]);
+            assert!((90..150).any(|y| (100..220).any(|x| has(x, y, ORANGE))), "the text along the line");
+            assert!(has(221, 10, BLUE), "a line of one pixel: {:?}", pixels[10 * 240 + 221]);
+            assert_eq!([220, 222, 239].map(|x| pixels[10 * 240 + x][3]), [0; 3], "and nothing beside it");
+        };
+        let before = draw(&document("", "")).unwrap();
+        is_whole(&before);
+
+        for address in [site.url("/"), format!("file://{}", own.display())] {
+            let label = format!(
+                "<div style='height:0;overflow:hidden'><img src='{address}?label' onerror='{TAKEN}'/>\
+                 <iframe src='{address}?frame'></iframe><object data='{address}?object'></object></div>\
+                 <script>{TAKEN}</script>"
+            );
+            let beside = format!(
+                "<style>@import url('{address}?style');</style><script>document.documentElement.remove()</script>\
+                 <image href='{address}?picture' x='100' width='20' height='20' onerror='{TAKEN}'/>\
+                 <use href='{address}?use'/>"
+            );
+            is_whole(&draw(&document(&label, &beside)).unwrap());
+            settle();
+        }
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        // One that is broken takes nothing with it.
+        for broken in ["<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><g></svg>", "no drawing"] {
+            let came = draw(broken);
+            assert!(matches!(came, Ok(_) | Err(DrawingFailure::Refused(_))), "{broken}: {came:?}");
+        }
+        assert_eq!(draw(&document("", "")).unwrap(), before);
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
         host.carrier.close(page).unwrap();
     }

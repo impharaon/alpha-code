@@ -141,6 +141,13 @@ pub(crate) fn decode_shown(source: &[u8], draw: DrawMedia, cancel: &Cancellation
     Some(SmallPicture { picture, size })
 }
 
+/// The drawing (SVG) `source` as a page shows it in its own size, where the system would leave something of it out;
+/// `None` for any other image.
+pub(crate) fn for_page(source: &[u8]) -> Option<String> {
+    let summary = ImageSummary::of(source);
+    if summary.media() == Some(MediaFormat::Svg) { svg::for_page(source, summary.size) } else { None }
+}
+
 /// The pixels of any image that has some. AVIF is not decoded here: `draw` makes another of it that is.
 fn raster_of(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Option<Picture> {
     match ImageSummary::of(source).media() {

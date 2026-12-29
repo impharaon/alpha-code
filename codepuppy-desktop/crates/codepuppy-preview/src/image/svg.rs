@@ -25,14 +25,27 @@ pub(super) fn small(
     draw: DrawMedia,
 ) -> Option<SmallPicture> {
     let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
-    let is_left_out = |event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name));
-    if Xml::new(document).any(is_left_out) {
+    if is_left_out_of(document) {
         return None;
     }
     let drawn = draw(resized(document, size, drawn_size(size, rooms))?.as_bytes(), MediaFormat::Svg)?;
     let picture = pixels_of(&drawn, &CancellationToken::default())?;
     let is_seen = picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0);
     is_seen.then_some(SmallPicture { picture, size })
+}
+
+/// The document `source` for a page, which draws all of it in the `size` it says; `None` where the system does as well.
+pub(super) fn for_page(source: &[u8], size: Option<(u32, u32)>) -> Option<String> {
+    let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
+    if !is_left_out_of(document) {
+        return None;
+    }
+    resized(document, size, size)
+}
+
+/// Whether the system leaves something out of `document`.
+fn is_left_out_of(document: &str) -> bool {
+    Xml::new(document).any(|event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name)))
 }
 
 /// Width and height a drawing of this `size` is drawn in: as large as it is seen in any of the `rooms`.
@@ -123,6 +136,34 @@ mod tests {
             assert_eq!(resized(document, (40, 30), (80, 60)).as_deref(), Some(expected), "{what}");
         }
         assert_eq!(resized("no drawing", (40, 30), (80, 60)), None);
+    }
+
+    #[test]
+    fn a_drawing_the_system_leaves_something_out_of_is_for_a_page_in_the_size_it_says() {
+        for (what, document, expected) in [
+            (
+                "text that is written as a page",
+                "<svg width='40' height='30'><foreignObject><p>A</p></foreignObject></svg>",
+                Some(
+                    "<svg width=\"40\" height=\"30\" viewBox=\"0 0 40 30\"><foreignObject><p>A</p></foreignObject></svg>",
+                ),
+            ),
+            (
+                "the heads of arrows, in one that says only what it shows",
+                "<svg viewBox='0 0 16 8'><s:marker/></svg>",
+                Some(r#"<svg width="16" height="8" viewBox="0 0 16 8"><s:marker/></svg>"#),
+            ),
+            (
+                "text along a line, in one that says nothing",
+                "<svg><textPath/></svg>",
+                Some(r#"<svg width="300" height="150" viewBox="0 0 300 150"><textPath/></svg>"#),
+            ),
+            ("the system draws all of it", "<svg><!-- <marker/> --><text>marker</text></svg>", None),
+            ("it is none", "<html><marker/></html>", None),
+        ] {
+            assert_eq!(crate::image::for_page(document.as_bytes()).as_deref(), expected, "{what}");
+        }
+        assert_eq!(crate::image::for_page(b"<svg><marker/>\xd6\xd0</svg>"), None, "its letters are of another kind");
     }
 
     /// What `sips` of macOS 26.3.1 makes of a drawing without anything in it, one pixel large.

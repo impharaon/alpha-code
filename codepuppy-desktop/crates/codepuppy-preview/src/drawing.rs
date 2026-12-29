@@ -1,6 +1,7 @@
 //! Formulas, diagrams and pictures of an answer. A page of the application draws the first two with the libraries of
-//! the released client, one at a time; the file of a picture is loaded from where the answer says it is. What came
-//! out is kept here for as long as somebody looks at it.
+//! the released client, one at a time; the file of a picture is loaded from where the answer says it is, and the page
+//! draws it where the system would leave something of it out. What came out is kept here for as long as somebody looks
+//! at it.
 //!
 //! [`DrawingShelf`] decides what is done next, how long it may take and which pixels are given back. It does nothing
 //! of it and has no clock: who has the page does one [step](DrawingShelf::next_step) after the other, who loads does
@@ -14,7 +15,7 @@ use std::time::Duration;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::image::{SmallPicture, decode_shown, pictures_in, png_of};
+use crate::image::{SmallPicture, decode_shown, for_page, pictures_in, png_of};
 use crate::{CancellationToken, DrawMedia, Picture};
 
 /// How long the page may take for one drawing. After that its source is shown, and the page that did not answer is
@@ -25,13 +26,15 @@ const DRAWN_WITHIN: Duration = Duration::from_secs(10);
 const DECODED_WITHIN: Duration = Duration::from_secs(30);
 /// How long the page is kept while there is nothing to draw.
 const PAGE_KEPT: Duration = Duration::from_secs(30);
+/// How many pixels the page draws for a point of a picture, in hundredths: two, as the screen has.
+const PICTURE_SCALE: u16 = 200;
 
 /// How many bytes of pixels are kept of drawings nobody looks at.
 const MAX_IDLE_BYTES: usize = 64 * 1024 * 1024;
 /// How many drawings are remembered that nobody shows.
 const MAX_IDLE: usize = 512;
-/// How many pictures are loaded at the same time, with those that wait to be decoded: one whose server does not
-/// answer leaves the others theirs.
+/// How many pictures are loaded at the same time, with those that wait to be decoded or for the page: one whose server
+/// does not answer leaves the others theirs.
 const LOADED_AT_ONCE: usize = 12;
 /// How many bytes of files are kept of the pictures that were seen last, to show them again, copy and save them.
 const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -155,6 +158,25 @@ impl DrawingState {
     }
 }
 
+/// What was found in the file of a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PictureFound {
+    /// What is shown of it, or that nothing is.
+    Shown(DrawingState),
+    /// A drawing (SVG) the system would leave something out of. The page draws this document of it.
+    ForPage(Arc<str>),
+}
+
+impl PictureFound {
+    /// Looks into `file`, as [`DrawingState::of_picture`] does. Where nobody `has_page` nothing is for it.
+    pub fn of(file: &Arc<[u8]>, draw: DrawMedia, has_page: bool, cancel: &CancellationToken) -> Self {
+        match has_page.then(|| for_page(file)).flatten() {
+            Some(document) => Self::ForPage(document.into()),
+            None => Self::Shown(DrawingState::of_picture(file, draw, cancel)),
+        }
+    }
+}
+
 /// Why the page drew nothing.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DrawingFailure {
@@ -174,7 +196,8 @@ pub enum DrawingFailure {
 pub enum PageStep {
     /// Open a page, and say whether [there is one](DrawingShelf::opened).
     Open,
-    /// Have the page draw this and wait for it no longer, and say what [came](DrawingShelf::drawn).
+    /// Have the page draw this and wait for it no longer, and say what [came](DrawingShelf::drawn). The source of a
+    /// picture is no address here, but the document it is drawn from.
     Draw { drawing: Drawing, within: Duration },
     /// Close the page.
     Close,
@@ -202,8 +225,8 @@ enum Page {
 pub enum PictureWork {
     /// Load the file at this address, and say what [came](DrawingShelf::loaded).
     Load(Arc<str>),
-    /// Look [what is in this file](DrawingState::of_picture), wait for that no longer, and say what
-    /// [became](DrawingShelf::done) of it: it is [lost](DrawingState::Lost) when it took too long.
+    /// Look [what is in this file](PictureFound::of), wait for that no longer, and say what was
+    /// [found](DrawingShelf::decoded): it is [lost](DrawingState::Lost) when it took too long.
     Decode { file: Arc<[u8]>, within: Duration },
 }
 
@@ -263,6 +286,8 @@ struct Entry {
     /// The file of a picture, as long as it is kept, and which one came last: its pixels are of that.
     file: Option<Arc<[u8]>>,
     came: Option<Sha256Digest>,
+    /// What the page draws of a picture, until it is given that.
+    document: Option<Arc<str>>,
     /// Who shows it.
     viewers: BTreeMap<Viewer, Sight>,
     /// When it was asked for first since it was last away, and when somebody last saw it. Both count what
@@ -297,6 +322,19 @@ impl Entry {
     fn is_picture(&self) -> bool {
         self.drawing.kind == DrawingKind::Picture
     }
+
+    /// Whether the page is what draws it.
+    fn is_for_page(&self) -> bool {
+        !self.is_picture() || self.document.is_some()
+    }
+
+    /// What the page is given of it.
+    fn on_page(&mut self) -> Drawing {
+        match self.document.take() {
+            Some(source) => Drawing { source, scale: PICTURE_SCALE, ..self.drawing.clone() },
+            None => self.drawing.clone(),
+        }
+    }
 }
 
 /// The drawings of every window.
@@ -306,8 +344,8 @@ pub struct DrawingShelf {
     libraries: String,
     entries: BTreeMap<Sha256Digest, Entry>,
     page: Page,
-    /// The one that is drawn now, and whether a page went before it could draw it.
-    current: Option<Sha256Digest>,
+    /// The one that is drawn now, with what the page is given of it, and whether a page went before it could draw it.
+    current: Option<(Sha256Digest, Drawing)>,
     has_lost_page: bool,
     /// The pictures whose files are loaded now, and the one that is decoded: that may need much memory.
     loading: BTreeSet<Sha256Digest>,
@@ -378,6 +416,7 @@ impl DrawingShelf {
                 state,
                 file: None,
                 came: None,
+                document: None,
                 viewers: BTreeMap::new(),
                 asked: now,
                 seen: now,
@@ -391,7 +430,7 @@ impl DrawingShelf {
             }
             entry.viewers.insert(viewer.clone(), sight);
             entry.seen = now;
-            is_wanting |= !entry.is_picture() && entry.is_due();
+            is_wanting |= entry.is_for_page() && entry.is_due();
         }
         self.give_back();
         is_wanting
@@ -423,11 +462,12 @@ impl DrawingShelf {
             self.page = Page::None;
             return PageStep::Close;
         }
-        if self.current().is_none() {
-            self.current = self.due(false).first().map(|(digest, _)| **digest);
+        if self.current.is_none() {
+            let next = self.due(true).first().map(|(digest, _)| **digest);
+            self.current = next.and_then(|digest| Some((digest, self.entries.get_mut(&digest)?.on_page())));
             self.has_lost_page = false;
         }
-        let drawing = self.current().map(|entry| entry.drawing.clone());
+        let drawing = self.current.as_ref().map(|(_, drawing)| drawing.clone());
         match (self.page, drawing) {
             (Page::None, None) => PageStep::Rest,
             (Page::None, Some(_)) => PageStep::Open,
@@ -440,15 +480,16 @@ impl DrawingShelf {
         }
     }
 
-    fn current(&self) -> Option<&Entry> {
-        self.entries.get(self.current.as_ref()?)
+    /// Which one is drawn now.
+    fn current(&self) -> Option<Sha256Digest> {
+        self.current.as_ref().map(|(digest, _)| *digest)
     }
 
     /// A page was opened, or there is none.
     pub fn opened(&mut self, is_there: bool) {
         if is_there {
             self.page = Page::Open;
-        } else if let Some(current) = self.current {
+        } else if let Some(current) = self.current() {
             self.done(current, DrawingState::Unloaded);
         }
     }
@@ -474,7 +515,7 @@ impl DrawingShelf {
                 if failure == DrawingFailure::Lost { DrawingState::Lost } else { DrawingState::Unloaded }
             }
         };
-        if let Some(current) = self.current {
+        if let Some(current) = self.current() {
             self.done(current, state);
         }
     }
@@ -485,7 +526,7 @@ impl DrawingShelf {
         if self.entries.values().map(Entry::bytes).fold(0, usize::saturating_add) >= self.room {
             return None;
         }
-        let due = self.due(true);
+        let due = self.due(false);
         let come: Vec<_> = due.iter().filter_map(|(digest, entry)| Some((**digest, entry.file.clone()?))).collect();
         if self.decoding.is_none()
             && let Some((digest, file)) = come.first()
@@ -493,7 +534,8 @@ impl DrawingShelf {
             self.decoding = Some(*digest);
             return Some((*digest, PictureWork::Decode { file: Arc::clone(file), within: DECODED_WITHIN }));
         }
-        if self.loading.len() + come.len() >= LOADED_AT_ONCE {
+        let for_page = self.entries.values().filter(|entry| entry.document.is_some()).count();
+        if self.loading.len() + come.len() + for_page >= LOADED_AT_ONCE {
             return None;
         }
         let (digest, entry) = due.into_iter().find(|(_, entry)| entry.file.is_none())?;
@@ -502,10 +544,10 @@ impl DrawingShelf {
         Some((digest, PictureWork::Load(address)))
     }
 
-    /// What is next of the pictures, or of all others, and what comes after it.
-    fn due(&self, is_picture: bool) -> Vec<(&Sha256Digest, &Entry)> {
+    /// What is next of those the page draws, or of the others, and what comes after it.
+    fn due(&self, is_for_page: bool) -> Vec<(&Sha256Digest, &Entry)> {
         let is_due = |digest: &Sha256Digest, entry: &Entry| {
-            entry.is_picture() == is_picture && entry.is_due() && !self.is_taken(digest)
+            entry.is_for_page() == is_for_page && entry.is_due() && !self.is_taken(digest)
         };
         let mut due: Vec<_> = self.entries.iter().filter(|(digest, entry)| is_due(digest, entry)).collect();
         due.sort_by_key(|(_, entry)| (Reverse(entry.sight()), entry.asked));
@@ -514,7 +556,7 @@ impl DrawingShelf {
 
     /// Whether somebody has it in hand.
     fn is_taken(&self, digest: &Sha256Digest) -> bool {
-        [self.current, self.decoding].contains(&Some(*digest)) || self.loading.contains(digest)
+        [self.current(), self.decoding].contains(&Some(*digest)) || self.loading.contains(digest)
     }
 
     /// The picture at `address` as it is shown now.
@@ -542,9 +584,26 @@ impl DrawingShelf {
         self.give_back();
     }
 
+    /// What was found in the file of the picture `digest`. Returns whether the page has something to draw then.
+    pub fn decoded(&mut self, digest: Sha256Digest, found: PictureFound) -> bool {
+        let document = match found {
+            PictureFound::Shown(state) => {
+                self.done(digest, state);
+                return false;
+            }
+            PictureFound::ForPage(document) => document,
+        };
+        self.decoding.take_if(|decoding| *decoding == digest);
+        if let Some(entry) = self.entries.get_mut(&digest) {
+            entry.document = Some(document);
+        }
+        self.give_back();
+        self.entries.get(&digest).is_some_and(Entry::is_for_page)
+    }
+
     /// What became of the drawing `digest`, which was given out to be drawn, loaded or decoded.
     pub fn done(&mut self, digest: Sha256Digest, state: DrawingState) {
-        self.current.take_if(|current| *current == digest);
+        self.current.take_if(|(current, _)| *current == digest);
         self.decoding.take_if(|decoding| *decoding == digest);
         self.loading.remove(&digest);
         self.now += 1;
@@ -578,13 +637,19 @@ impl DrawingShelf {
     /// Gives pixels back that nobody looks at, those first that were seen the longest ago. Their place stays as
     /// large as it was, and they are drawn again when somebody comes near. Files go in the same order.
     fn give_back(&mut self) {
-        let mut files: Vec<_> = self.entries.values_mut().filter(|entry| entry.file.is_some()).collect();
+        let has_file = |entry: &&mut Entry| entry.file.is_some() || entry.document.is_some();
+        let mut files: Vec<_> = self.entries.values_mut().filter(has_file).collect();
         files.sort_by_key(|entry| Reverse((entry.is_due(), entry.sight(), entry.seen)));
         let mut kept = 0_usize;
         for entry in files {
             kept = kept.saturating_add(entry.file.as_ref().map_or(0, |file| file.len()));
             // One that waits to be decoded would only be loaded again.
-            if kept > MAX_FILE_BYTES && !entry.is_due() {
+            if entry.is_due() {
+                continue;
+            }
+            // What the page would draw is found in the file once more.
+            entry.document = None;
+            if kept > MAX_FILE_BYTES {
                 entry.file = None;
             }
         }
@@ -1002,6 +1067,84 @@ mod tests {
             see(&mut shelf, "a", &picture("stuck"), sight);
         }
         assert_eq!((work(&mut shelf), shelf.find(&picture("stuck"))), (Vec::new(), DrawingState::Lost));
+    }
+
+    /// What is found in `file` where the system draws nothing.
+    fn found(file: &str, has_page: bool) -> PictureFound {
+        let file = Arc::from(file.as_bytes());
+        PictureFound::of(&file, |_, _| None, has_page, &CancellationToken::default())
+    }
+
+    const LABELS: &str = "<svg width='40' height='30'><foreignObject/></svg>";
+
+    #[test]
+    fn a_drawing_the_system_draws_in_part_is_drawn_by_the_page_in_its_own_size_and_twice_as_sharp() {
+        let mut shelf = DrawingShelf::new("test 1");
+        let labels = Drawing { scale: 100, ..picture("labels") };
+        assert!(!see(&mut shelf, "a", &labels, Sight::OnScreen), "it has to be loaded first");
+        assert_eq!(work(&mut shelf), ["load labels"]);
+        shelf.loaded(labels.digest("test 1"), Some(PictureFile::new(LABELS.as_bytes())));
+        assert_eq!(work(&mut shelf), [format!("decode {}", LABELS.len())]);
+        assert!(shelf.decoded(labels.digest("test 1"), found(LABELS, true)), "now the page has something to draw");
+        assert_eq!((shelf.find(&labels), shelf.next_step()), (DrawingState::Awaited, PageStep::Open));
+        shelf.opened(true);
+        let document = r#"<svg width="40" height="30" viewBox="0 0 40 30"><foreignObject/></svg>"#;
+        let drawing = Drawing { source: document.into(), scale: 200, ..labels.clone() };
+        let asked = PageStep::Draw { drawing, within: Duration::from_secs(10) };
+        assert_eq!(shelf.next_step(), asked);
+        assert_eq!(work(&mut shelf), Vec::<String>::new(), "nobody else has it in hand");
+        // The next page has the same, although nobody is near to it any more.
+        see(&mut shelf, "a", &labels, Sight::Away);
+        shelf.drawn(Err(DrawingFailure::NoPage));
+        assert_eq!([shelf.next_step(), shelf.next_step()], [PageStep::Close, PageStep::Open]);
+        shelf.opened(true);
+        assert_eq!(shelf.next_step(), asked);
+        shelf.drawn(Ok(pixels(4)));
+        assert_eq!((shelf.find(&labels), next(&mut shelf)), (DrawingState::Drawn(pixels(4)), None));
+        assert_eq!(shelf.seen("labels").file.as_deref(), Some(LABELS.as_bytes()), "it is saved as it came");
+
+        // Without a page its words stand there, and what the system draws whole is for no page.
+        assert_eq!(found(LABELS, false), PictureFound::Shown(DrawingState::Refused("".into())));
+        let whole = "<svg width='40' height='30'><rect/></svg>";
+        assert!(matches!(found(whole, true), PictureFound::Shown(_)));
+    }
+
+    #[test]
+    fn those_that_wait_for_the_page_come_in_turn_and_are_found_in_their_files_again() {
+        let mut shelf = DrawingShelf::new("test 1");
+        let all: Vec<_> = (10..=10 + LOADED_AT_ONCE).map(|number| picture(&number.to_string())).collect();
+        for drawing in &all[..LOADED_AT_ONCE] {
+            see(&mut shelf, &drawing.source, drawing, Sight::Near);
+            assert_eq!(work(&mut shelf), [format!("load {}", drawing.source)]);
+            shelf.loaded(drawing.digest("test 1"), Some(PictureFile::new(LABELS.as_bytes())));
+            assert_eq!(work(&mut shelf).len(), 1, "it is decoded, whatever the page has to do");
+            assert!(shelf.decoded(drawing.digest("test 1"), found(LABELS, true)));
+        }
+        see(&mut shelf, "last", &all[LOADED_AT_ONCE], Sight::Near);
+        assert_eq!(work(&mut shelf), Vec::<String>::new(), "there are as many as may be");
+        // One on the screen is drawn before all of them.
+        see(&mut shelf, "b", &formula("x"), Sight::OnScreen);
+        assert_eq!(next(&mut shelf), Some(String::from("x")));
+        shelf.drawn(Ok(pixels(4)));
+        assert!(next(&mut shelf).is_some_and(|source| source.starts_with("<svg")));
+        shelf.drawn(Err(DrawingFailure::Refused(String::from("no"))));
+        assert_eq!(shelf.find(&all[0]), DrawingState::Refused("no".into()), "the one that was asked for first");
+        assert_eq!(work(&mut shelf), [format!("load {}", all[LOADED_AT_ONCE].source)]);
+
+        // What nobody is near to is not drawn, and takes nothing but its file.
+        for drawing in &all[1..LOADED_AT_ONCE] {
+            see(&mut shelf, &drawing.source, drawing, Sight::Away);
+        }
+        assert_eq!(next(&mut shelf), None);
+        assert!(shelf.entries.values().all(|entry| entry.document.is_none()));
+        assert!(!see(&mut shelf, &all[1].source, &all[1], Sight::OnScreen));
+        assert_eq!(work(&mut shelf), [format!("decode {}", LABELS.len())]);
+        assert!(shelf.decoded(all[1].digest("test 1"), found(LABELS, true)));
+        // One that is gone when it is found is for nobody.
+        see(&mut shelf, &all[2].source, &all[2], Sight::OnScreen);
+        assert_eq!(work(&mut shelf).len(), 1);
+        see(&mut shelf, &all[2].source, &all[2], Sight::Away);
+        assert!(!shelf.decoded(all[2].digest("test 1"), found(LABELS, true)));
     }
 
     #[test]

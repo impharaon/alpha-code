@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::admission::{self, InstallRefusal, LedgerEntryKind};
 use crate::local_app::NeededApp;
-use crate::package_validator::{ArchiveEntry, ArchiveNode};
+use crate::package_validator::{ArchiveEntry, ArchiveNode, package_content_digest};
 
 /// One component a definition declares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,16 +124,14 @@ impl PackageDefinition {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(unreadable("entries"))?;
-        let digest = string(value, "treeDigest")
-            .and_then(|digest| Sha256Digest::parse_prefixed(&digest).ok())
-            .ok_or(unreadable("treeDigest"))?;
+        let tree = admission::archive_tree(array(value, "tree"))?;
         Ok(Self {
             id,
             version: string(value, "version").unwrap_or_default(),
             digest: Sha256Digest::hash_bytes(json.as_bytes()),
             json,
-            content: ContentDigest::new(digest),
-            tree: admission::archive_tree(array(value, "tree"))?,
+            content: package_content_digest(&tree),
+            tree,
             entries,
             connectors: connector_definitions(array(value, "entries"), array(value, "secrets")),
             cloud: cloud_entries(array(value, "entries")).cloned().collect(),

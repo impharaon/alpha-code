@@ -13,7 +13,7 @@ const NO_SPACE: LocalIoFailure = LocalIoFailure::Write(DiskFailure::NoSpace);
 
 fn run(phase: RunPhase, delivery: Option<Delivery>) -> RunActivity {
     let folder = CanonicalDirectory::new("/work/alpha").unwrap();
-    RunActivity { delivery, order: Some(TaskOrder { kind: None, folder, session: None }), ..a_run(phase) }
+    RunActivity { delivery, order: Some(TaskOrder { kind: None, folder, session: None, run: None }), ..a_run(phase) }
 }
 
 /// The form of a task is free again once nothing of it is on its way, and says what the user can do where something is in

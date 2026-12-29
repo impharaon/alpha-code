@@ -436,7 +436,12 @@ fn ac06_scroll_anchors_are_kept_per_window_and_session_across_switches() {
 }
 
 fn queued(id: &str, value: &str) -> QueuedPrompt {
-    QueuedPrompt { id: InboxItemId::new(id).unwrap(), text: value.to_owned(), delivery: PromptDelivery::Queue }
+    QueuedPrompt {
+        id: InboxItemId::new(id).unwrap(),
+        text: value.to_owned(),
+        files: Vec::new(),
+        delivery: PromptDelivery::Queue,
+    }
 }
 
 #[test]

@@ -199,6 +199,7 @@ fn a_chat_is_copied_as_what_each_side_said_with_what_still_waits() {
         inbox: vec![QueuedPrompt {
             id: InboxItemId::new("inb_1").unwrap(),
             text: String::from("改成三段"),
+            files: Vec::new(),
             delivery: PromptDelivery::Queue,
         }],
         last_agent: None,

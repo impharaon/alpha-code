@@ -318,7 +318,12 @@ fn a_turn_says_what_it_is_at_until_it_is_over() {
     let now = |chat: &SessionTimeline| chat.phase().map(|(phase, since)| (phase.clone(), since.epoch_millis()));
     let inbox = TimelineEvent::Inbox;
     let item = |id: &str| InboxItemId::new(id).unwrap();
-    let waiting = |id: &str| QueuedPrompt { id: item(id), text: String::from("?"), delivery: PromptDelivery::Queue };
+    let waiting = |id: &str| QueuedPrompt {
+        id: item(id),
+        text: String::from("?"),
+        files: Vec::new(),
+        delivery: PromptDelivery::Queue,
+    };
     // Its turn began before anybody listened: the history says that it runs.
     let mut chat = timeline();
     hear(&mut chat, 1, phase(TurnPhase::Writes, 1));
@@ -372,7 +377,7 @@ fn a_chat_that_was_cut_off_says_what_its_next_message_is_at() {
     hear(&mut chat, 2, phase(TurnPhase::Writes, 1));
     hear(&mut chat, 3, TimelineEvent::ExecutionCutOff);
     assert_eq!(now(&chat), None, "nobody writes any more");
-    let item = QueuedPrompt { id: id(), text: String::from("?"), delivery: PromptDelivery::Queue };
+    let item = QueuedPrompt { id: id(), text: String::from("?"), files: Vec::new(), delivery: PromptDelivery::Queue };
     hear(&mut chat, 4, TimelineEvent::Inbox(InboxEvent::Enqueued { item }));
     hear(&mut chat, 5, phase(TurnPhase::Admitted, 10));
     assert_eq!(now(&chat), Some((TurnPhase::Admitted, 10)));

@@ -1,5 +1,7 @@
 //! Prompt submission preparation: what a press of send makes of a draft.
 
+use std::path::Path;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, IdError, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -54,6 +56,32 @@ pub struct PromptInput {
     pub tier: Option<PermissionTier>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
+}
+
+/// The `file://` address of an absolute path: `/work/图 1.png` is `file:///work/%E5%9B%BE%201.png`,
+/// `C:\work\a.png` is `file:///C:/work/a.png` and `\\server\share\a.png` is
+/// `file://server/share/a.png`.
+pub fn file_url(path: &str) -> String {
+    let plain = if path.starts_with('/') { path.to_owned() } else { path.replace('\\', "/") };
+    let lead = match plain.as_str() {
+        share if share.starts_with("//") => "file:",
+        rooted if rooted.starts_with('/') => "file://",
+        _ => "file:///",
+    };
+    let mut url = String::from(lead);
+    for byte in plain.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+/// The address of the file at `path` of `folder`.
+pub fn address_in(folder: &CanonicalDirectory, path: &str) -> String {
+    file_url(&Path::new(folder.as_str()).join(path).to_string_lossy())
 }
 
 /// What is known of a file as it was at one time: what the system said of it, and what was in it where that was read.

@@ -1091,6 +1091,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             item: QueuedPrompt {
                 id: item_a.clone(),
                 text: String::from("queued for a"),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             },
         }),
@@ -1103,6 +1104,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             item: QueuedPrompt {
                 id: item_ext.clone(),
                 text: String::from("from another client"),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             },
         }),
@@ -1115,6 +1117,7 @@ fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
             item: QueuedPrompt {
                 id: item_b.clone(),
                 text: String::from("queued for b"),
+                files: Vec::new(),
                 delivery: PromptDelivery::Queue,
             },
         }),
@@ -1344,6 +1347,7 @@ impl RetiringSetup {
                 item: QueuedPrompt {
                     id: item_a.clone(),
                     text: String::from("queued for a"),
+                    files: Vec::new(),
                     delivery: PromptDelivery::Queue,
                 },
             }),
@@ -1356,6 +1360,7 @@ impl RetiringSetup {
                 item: QueuedPrompt {
                     id: item_b.clone(),
                     text: String::from("queued for b"),
+                    files: Vec::new(),
                     delivery: PromptDelivery::Queue,
                 },
             }),

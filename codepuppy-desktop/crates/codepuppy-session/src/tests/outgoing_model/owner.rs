@@ -483,7 +483,7 @@ impl Owners {
         let text = self.pressed[item.press].text;
         let said = if self.is_command(text) { "# what it makes" } else { self.says[text] };
         let id = InboxItemId::new(item.id.as_str()).unwrap();
-        QueuedPrompt { id, text: said.to_owned(), delivery: PromptDelivery::Queue }
+        QueuedPrompt { id, text: said.to_owned(), files: Vec::new(), delivery: PromptDelivery::Queue }
     }
 
     fn written(&self) -> File {

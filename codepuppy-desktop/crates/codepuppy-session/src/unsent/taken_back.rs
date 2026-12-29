@@ -11,9 +11,11 @@ use codepuppy_contracts::session::PromptSubmissionSnapshot;
 
 use super::{DraftId, KeptDraft, PersistedOutgoing, Written};
 use crate::comments::said_with_lines;
+use crate::composer::mention_parts;
 use crate::left_by_another::left_by;
 use crate::on_its_way::Repeated;
 use crate::outgoing::{OutgoingPlace, OutgoingRecord, OutgoingWish};
+use crate::prompt::address_in;
 use crate::service::PreparedPrompt;
 use crate::{Draft, DraftKey, Press, QueuedPrompt, SessionService, Snapshot, SubmissionRecord};
 
@@ -100,18 +102,21 @@ impl SessionService {
         &mut self,
         key: &DraftKey,
         id: &MessageId,
-        QueuedPrompt { text, delivery, .. }: QueuedPrompt,
+        QueuedPrompt { text, files, delivery, .. }: QueuedPrompt,
         directory: CanonicalDirectory,
     ) -> OutgoingRecord {
         let (said, lines) = said_with_lines(&text, id);
         let comments = self.claims_again(lines);
+        let files: Vec<_> = files.iter().collect();
+        let confirmed = Draft::of_message(said.to_owned(), &files, |path| address_in(&directory, path));
+        let of_files = confirmed.parts().into_iter().chain(mention_parts(said, &confirmed.mentions));
         let submission = PromptSubmissionSnapshot {
             message_id: id.clone(),
             session_id: None,
             directory,
             delivery,
             text: said.to_owned(),
-            parts: comments.part().into_iter().collect(),
+            parts: of_files.chain(comments.part()).collect(),
             agent: None,
             tier: None,
             model: None,
@@ -122,7 +127,7 @@ impl SessionService {
             pressed: Press::default(),
             whose: self.whose_is_pressed_now(),
             submission,
-            confirmed: Draft { text: said.to_owned(), ..Draft::default() },
+            confirmed,
             starts_chat: false,
             commands: BTreeMap::new(),
             ends_edit: false,

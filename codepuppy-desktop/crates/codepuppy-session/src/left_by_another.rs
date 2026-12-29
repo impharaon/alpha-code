@@ -709,10 +709,12 @@ impl SessionService {
     }
 
     /// Of `rec`, which waits in `chat`, there is only what the engine says, since what was kept of it here could not be read.
-    /// Once that is, it brings the message no second time, but the files of it.
+    /// Once that is, it brings the message no second time, but the files of it where the engine named none.
     pub(crate) fn is_given_back(&mut self, chat: &SessionId, rec: &mut OutgoingRecord) {
         let id = rec.submission.message_id.clone();
-        rec.confirmed.awaits_files_of.insert(id.clone());
+        if rec.confirmed.attachments.is_empty() && rec.confirmed.mentions.is_empty() {
+            rec.confirmed.awaits_files_of.insert(id.clone());
+        }
         self.snapshot.unsent.given_back.insert(id, chat.clone());
     }
 

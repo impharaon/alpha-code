@@ -138,18 +138,30 @@ pub struct Draft {
     /// not another. Neither its words nor those of another draft say so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) made_of: Option<MessageId>,
-    /// The messages in it of which an engine said the words, while what was kept of them here could not be read. Once it can
-    /// be, their files come along ([`Self::files_come`]), whatever the user wrote since. One that was sent or emptied waits
+    /// The messages in it of which an engine said only the words, while what was kept of them here could not be read. Once it
+    /// can be, their files come along ([`Self::files_come`]), whatever the user wrote since. One that was sent or emptied waits
     /// for none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) awaits_files_of: BTreeSet<MessageId>,
 }
 
 impl Draft {
-    /// Whether the user sees nothing in it that they wrote or chose.
+    /// Whether there is nothing in it that the user wrote or chose.
     pub fn is_blank(&self) -> bool {
         let Self { text, attachments, agent, model, variant, .. } = self;
-        text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
+        let is_empty = text.is_empty() && attachments.is_empty() && !self.is_unseen();
+        is_empty && agent.is_none() && model.is_none() && variant.is_none()
+    }
+
+    /// Whether something is written in it or attached to it: a file alone is as much of a message as words are.
+    pub fn says_something(&self) -> bool {
+        !self.text.trim().is_empty() || !self.attachments.is_empty()
+    }
+
+    /// Whether it is a message that came back and of which nobody could say yet what is in it. The user sees nothing of it,
+    /// and it is there all the same.
+    pub(crate) fn is_unseen(&self) -> bool {
+        self.made_of.is_some() && !self.awaits_files_of.is_empty() && !self.says_something()
     }
 
     /// Whether it only says that the last turn is to go on, which the user pressed and did not write.

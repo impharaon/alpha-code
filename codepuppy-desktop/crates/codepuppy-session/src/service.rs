@@ -1420,15 +1420,7 @@ impl SessionService {
                 (Some(written), found) => (written, found.map(|(_, comments)| comments).unwrap_or_default()),
                 (None, found) => found?,
             };
-        let files = chat.sent_with(message);
-        let named = files.iter().filter_map(|file| Some((file.url.as_str(), file.filename.as_deref()?)));
-        let mentions = files_named_in(&text, named, &address);
-        let is_mentioned = |url: &str| {
-            mentions.iter().any(|mention| matches!(&mention.of, Mentioned::File { url: of, .. } if of == url))
-        };
-        let beside = files.into_iter().filter(|file| !is_mentioned(&file.url));
-        let attachments = beside.filter_map(|file| attached_again(file, &address)).collect();
-        let said = Draft { text, attachments, mentions, ..Draft::default() };
+        let said = Draft::of_message(text, &chat.sent_with(message), address);
         let edited = Some((said, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
         let before_comments = self.snapshot.comments_of(key).to_vec();
         self.snapshot.moving.insert(
@@ -2313,6 +2305,21 @@ impl SessionService {
             self.let_go(&DraftKey { session: Some(session.clone()), ..key.clone() });
         }
         self.let_go(key);
+    }
+}
+
+impl Draft {
+    /// What said `text` and had `files` as a message, to be sent once more: it goes on mentioning the files it did, and the
+    /// others are attached. `address` is the address of a file by its path in the folder of the chat.
+    pub(crate) fn of_message(text: String, files: &[&AttachmentPart], address: impl Fn(&str) -> String) -> Self {
+        let named = files.iter().filter_map(|file| Some((file.url.as_str(), file.filename.as_deref()?)));
+        let mentions = files_named_in(&text, named, &address);
+        let is_mentioned = |url: &str| {
+            mentions.iter().any(|mention| matches!(&mention.of, Mentioned::File { url: of, .. } if of == url))
+        };
+        let beside = files.iter().filter(|file| !is_mentioned(&file.url));
+        let attachments = beside.filter_map(|file| attached_again(file, &address)).collect();
+        Self { text, attachments, mentions, ..Self::default() }
     }
 }
 

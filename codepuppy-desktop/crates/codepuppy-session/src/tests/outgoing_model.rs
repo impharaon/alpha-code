@@ -75,7 +75,10 @@ impl Fixture {
         let messages = (0..MAX_IDS).map(|_| {
             let message = ids.mint_message_id().unwrap();
             let id = InboxItemId::new(message.as_str()).unwrap();
-            (message, QueuedPrompt { id, text: String::from(MSG_TEXT), delivery: PromptDelivery::Queue })
+            (
+                message,
+                QueuedPrompt { id, text: String::from(MSG_TEXT), files: Vec::new(), delivery: PromptDelivery::Queue },
+            )
         });
         let session_id = SessionId::new("ses_1").unwrap();
         let workspace_id = WorkspaceId::new("ws_1").unwrap();

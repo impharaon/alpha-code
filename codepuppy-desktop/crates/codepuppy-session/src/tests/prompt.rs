@@ -8,7 +8,7 @@ use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use super::{dir, session};
-use crate::prompt::{PromptInput, PromptOrigin, prepare_submission};
+use crate::prompt::{PromptInput, PromptOrigin, address_in, file_url, prepare_submission};
 
 fn input(session_id: Option<&str>) -> PromptInput {
     PromptInput {
@@ -114,4 +114,19 @@ impl IdMintPort for BrokenMint {
 #[test]
 fn mint_failure_is_reported_not_hidden() {
     assert_eq!(prepare_submission(input(Some("ses_a")), &BrokenMint), Err(IdError::Malformed));
+}
+
+#[test]
+fn a_path_becomes_the_file_url_the_engine_reads() {
+    for (path, url) in [
+        ("/work/图 1.png", "file:///work/%E5%9B%BE%201.png"),
+        ("/work/a%20b\\c?#.txt", "file:///work/a%2520b%5Cc%3F%23.txt"),
+        (r"C:\work\a b.mp4", "file:///C:/work/a%20b.mp4"),
+        (r"\\server\share\a.png", "file://server/share/a.png"),
+    ] {
+        assert_eq!(file_url(path), url, "{path}");
+    }
+    let of_folder = |path: &str| address_in(&dir(), path);
+    assert_eq!(of_folder("a b.md"), format!("{}/a%20b.md", file_url(dir().as_str())));
+    assert_eq!(of_folder("/elsewhere/a.md"), "file:///elsewhere/a.md");
 }

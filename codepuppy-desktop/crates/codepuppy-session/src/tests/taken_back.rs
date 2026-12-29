@@ -16,7 +16,7 @@ use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::media_prefetch::{PrefetchKey, TranscriptPrefetchState};
 use crate::outgoing::{LiveEngine, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, StepOutcome};
 use crate::service::{PromptReceipt, SessionService};
-use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
+use crate::timeline::{AttachmentPart, EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
 use crate::{AttachmentRef, Command, Draft, TakenOut, ToTakeOut, UnsentTexts, WaitsThere, plan_outgoing_steps};
 
 /// The first engine of the chat `ses_1`, and the one after it.
@@ -62,7 +62,7 @@ impl Engine {
     fn inbox(&self) -> Vec<QueuedPrompt> {
         let queued = |(id, text): (&String, &String)| {
             let id = InboxItemId::new(id.as_str()).unwrap();
-            QueuedPrompt { id, text: text.clone(), delivery: PromptDelivery::Queue }
+            QueuedPrompt { id, text: text.clone(), files: Vec::new(), delivery: PromptDelivery::Queue }
         };
         self.queue.iter().map(queued).collect()
     }
@@ -71,7 +71,12 @@ impl Engine {
     fn takes_in(&mut self, sessions: &mut SessionService, id: &str, text: &str) -> InboxItemId {
         let item = InboxItemId::new(id).unwrap();
         self.queue.insert(id.to_owned(), text.to_owned());
-        let queued = QueuedPrompt { id: item.clone(), text: text.to_owned(), delivery: PromptDelivery::Queue };
+        let queued = QueuedPrompt {
+            id: item.clone(),
+            text: text.to_owned(),
+            files: Vec::new(),
+            delivery: PromptDelivery::Queue,
+        };
         self.says(sessions, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued }));
         item
     }
@@ -128,6 +133,7 @@ impl Engine {
                 let said = |(id, text): (&String, &String)| QueuedPrompt {
                     id: InboxItemId::new(id.as_str()).unwrap(),
                     text: text.clone(),
+                    files: Vec::new(),
                     delivery: PromptDelivery::Queue,
                 };
                 let waits = self.queue.iter().filter(|_| looks).map(|of| WaitsThere::Said(said(of))).collect();
@@ -485,7 +491,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
     }
 }
 
-/// Somebody else put a message in the queue of the chat. Its words come back with the comments that went along.
+/// Somebody else put a message in the queue of the chat. Its words come back with the files and the comments that went along.
 #[test]
 fn what_nobody_here_sent_comes_back_as_the_engine_has_it() {
     let chat = key(1, Some("ses_1"));
@@ -500,10 +506,16 @@ fn what_nobody_here_sent_comes_back_as_the_engine_has_it() {
     let text = ["said"].into_iter().chain(texts).collect::<Vec<_>>().join("\n");
     let mut sessions = SessionService::new();
     let item = engine.takes_in(&mut sessions, "msg_of_another", &text);
+    // One is where it was, and of the other the message has a copy in the folder of the chat.
+    let file = |url: &str| AttachmentPart { url: url.to_owned(), ..AttachmentPart::default() };
+    let files = vec![file("file:///a.md"), file(".codepuppy/attachments/1/b c.docx")];
+    let queued = QueuedPrompt { id: item.clone(), text, files, delivery: PromptDelivery::Queue };
+    engine.says(&mut sessions, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued }));
     assert!(sessions.snapshot().outgoing.is_empty());
     sessions.take_back_waiting(&chat, &item, dir());
     engine.goes_on(&mut sessions);
-    assert_eq!((has(&sessions, &chat), engine.queue.len()), (of("said", &[], &["here"]), 0));
+    let files = ["file:///a.md", "file:///Users/a/project/.codepuppy/attachments/1/b%20c.docx"];
+    assert_eq!((has(&sessions, &chat), engine.queue.len()), (of("said", &files, &["here"]), 0));
 }
 
 /// An earlier run sent a message with a file, and what it kept cannot be read: only the engine has the message, in its words,

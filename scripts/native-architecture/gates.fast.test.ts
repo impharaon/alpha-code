@@ -732,7 +732,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: what has an o
   expect(() => checkNativeLayoutOwners(real, owned)).toThrow(/^G1 backups \(state\/backups, writer release-distribution\) expected 1 storage writer, found 3: /)
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: eight nativeOnly paths match layout.rs and each has one storage writer; drift or non-storage literal fails", () => {
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: the nativeOnly paths match layout.rs and each has one storage writer; drift or non-storage literal fails", () => {
   const real = readWorkspaceSources(realWorkspaceRoot)
   expect(() => checkNativeLayoutOwners(real, architecture)).not.toThrow()
   const missingDir = new Map(real).set("crates/codepuppy-storage/src/layout.rs", real.get("crates/codepuppy-storage/src/layout.rs")!.replace('"state/cloud"', '"state/other"'))

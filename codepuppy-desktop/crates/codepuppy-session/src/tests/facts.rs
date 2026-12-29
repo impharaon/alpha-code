@@ -213,7 +213,7 @@ fn a_thought_keeps_when_it_began() {
 
 /// A call of `origin` that says what it is for and why it failed.
 fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPayload {
-    PartPayload::ToolCall(ReportedToolCall {
+    PartPayload::ToolCall(Box::new(ReportedToolCall {
         canonical_id: CanonicalToolId::new("builtin::shell").unwrap(),
         origin,
         claimed_authority: ToolAuthority::NotAsserted,
@@ -223,7 +223,7 @@ fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPay
         title: String::from("shell"),
         summary: String::from("ls"),
         facts,
-    })
+    }))
 }
 
 fn install(name: &str) -> InstallCall {

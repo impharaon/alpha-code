@@ -435,7 +435,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let failed_connectors = Some(failed).filter(|failed| !failed.is_empty()).map(Box::new);
     let readings = Some(readings).filter(|readings| !readings.is_empty()).map(Box::new);
     let video = video::video_progress(metadata, status).map(Box::new);
-    Some(PartPayload::ToolCall(ReportedToolCall {
+    Some(PartPayload::ToolCall(Box::new(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
         claimed_authority: display.map_or(ToolAuthority::NotAsserted, |display| display.authority.clone()),
@@ -461,7 +461,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
             picture,
             video,
         },
-    }))
+    })))
 }
 
 /// The document a tool of ours answered with.

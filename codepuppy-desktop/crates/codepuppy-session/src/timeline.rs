@@ -139,7 +139,7 @@ pub struct StoppedPart {
 pub enum PartContent {
     Text(TextPart),
     Reasoning(ReasoningPart),
-    ToolCall(ToolCallPart),
+    ToolCall(Box<ToolCallPart>),
     Attachment(AttachmentPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
@@ -153,7 +153,7 @@ pub enum PartContent {
 pub enum PartPayload {
     Text(TextPart),
     Reasoning(ReasoningPart),
-    ToolCall(ReportedToolCall),
+    ToolCall(Box<ReportedToolCall>),
     Attachment(AttachmentPart),
     CompactionSummary(CompactionSummaryPart),
     TurnError(TurnErrorPart),
@@ -166,9 +166,9 @@ impl PartPayload {
         match self {
             Self::Text(part) => PartContent::Text(part),
             Self::Reasoning(part) => PartContent::Reasoning(part),
-            Self::ToolCall(report) => {
-                PartContent::ToolCall(ToolCallPart { display: ToolDisplaySnapshotV1::from_report(report, trusted) })
-            }
+            Self::ToolCall(report) => PartContent::ToolCall(Box::new(ToolCallPart {
+                display: ToolDisplaySnapshotV1::from_report(*report, trusted),
+            })),
             Self::Attachment(part) => PartContent::Attachment(part),
             Self::CompactionSummary(part) => PartContent::CompactionSummary(part),
             Self::TurnError(part) => PartContent::TurnError(part),

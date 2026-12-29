@@ -6026,7 +6026,7 @@ mod tests {
         let event = TimelineEvent::PartUpserted {
             message_id: MessageId::new("msg_1").unwrap(),
             part_id: PartId::new("tool:call_1").unwrap(),
-            part: PartPayload::ToolCall(tool),
+            part: PartPayload::ToolCall(Box::new(tool)),
         };
         let generation = host(rt).core.borrow().server.generation();
         let event = LiveEvent { generation, seq: EventSeq::new(seq), event };
@@ -6063,7 +6063,7 @@ mod tests {
         let event = TimelineEvent::PartUpserted {
             message_id: MessageId::new("msg_1").unwrap(),
             part_id: PartId::new("tool:call_1").unwrap(),
-            part: PartPayload::ToolCall(tool),
+            part: PartPayload::ToolCall(Box::new(tool)),
         };
         let generation = host(rt).core.borrow().server.generation();
         let event = LiveEvent { generation, seq: EventSeq::new(2), event };

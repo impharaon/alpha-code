@@ -5364,7 +5364,7 @@ mod tests {
             says(TimelineEvent::PartUpserted {
                 message_id: message_id.clone(),
                 part_id: PartId::new(format!("tool:{call}")).unwrap(),
-                part: PartPayload::ToolCall(ReportedToolCall {
+                part: PartPayload::ToolCall(Box::new(ReportedToolCall {
                     canonical_id: CanonicalToolId::new("mcp:standin:chart").unwrap(),
                     origin: ToolOrigin::Mcp,
                     claimed_authority: ToolAuthority::NotAsserted,
@@ -5374,7 +5374,7 @@ mod tests {
                     title: String::from("chart"),
                     summary: String::new(),
                     facts,
-                }),
+                })),
             });
         };
 

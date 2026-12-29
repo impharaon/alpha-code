@@ -4228,7 +4228,7 @@ mod tests {
         let event = TimelineEvent::PartUpserted {
             message_id: MessageId::new("msg_1").unwrap(),
             part_id: PartId::new(format!("tool:{call}")).unwrap(),
-            part: PartPayload::ToolCall(tool),
+            part: PartPayload::ToolCall(Box::new(tool)),
         };
         let generation = host.core.borrow().server.generation();
         host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(seq), event });
@@ -4931,7 +4931,7 @@ mod tests {
         let tool = |call: &str| TimelineEvent::PartUpserted {
             message_id: answer.clone(),
             part_id: PartId::new(format!("tool:{call}")).unwrap(),
-            part: PartPayload::ToolCall(reported(("builtin::shell", ToolOrigin::Builtin))),
+            part: PartPayload::ToolCall(Box::new(reported(("builtin::shell", ToolOrigin::Builtin)))),
         };
         let role = MessageRole::Assistant;
         let events = [
@@ -5822,7 +5822,7 @@ mod tests {
                     Look => {
                         let execution = HistoryExecution::Running { turn_id: None };
                         let mut read = HistorySnapshot { execution, ..history(seq) };
-                        let (id, payload) = (format!("tool:{command}"), PartPayload::ToolCall(call(now)));
+                        let (id, payload) = (format!("tool:{command}"), PartPayload::ToolCall(Box::new(call(now))));
                         read.messages[0].parts.push(HistoryPart { id: PartId::new(id).unwrap(), payload });
                         engine.histories.lock().unwrap().push_back(Ok(read));
                         engine.says.lock().unwrap().push_back(EngineLiveNotification::GapDetected { cursor: None });

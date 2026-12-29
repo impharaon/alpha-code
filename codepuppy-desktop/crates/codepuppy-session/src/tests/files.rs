@@ -27,7 +27,7 @@ fn chat(parts: Vec<(&str, PartPayload)>) -> SessionTimeline {
 }
 
 fn call(facts: CallFacts) -> PartPayload {
-    PartPayload::ToolCall(ReportedToolCall {
+    PartPayload::ToolCall(Box::new(ReportedToolCall {
         canonical_id: CanonicalToolId::new("read").unwrap(),
         origin: ToolOrigin::Builtin,
         claimed_authority: ToolAuthority::NotAsserted,
@@ -37,7 +37,7 @@ fn call(facts: CallFacts) -> PartPayload {
         title: String::from("read"),
         summary: String::new(),
         facts,
-    })
+    }))
 }
 
 #[test]

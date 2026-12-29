@@ -1833,7 +1833,7 @@ pub(super) mod tests {
                 says(TimelineEvent::PartUpserted {
                     message_id: message_id.clone(),
                     part_id: call,
-                    part: PartPayload::ToolCall(ReportedToolCall {
+                    part: PartPayload::ToolCall(Box::new(ReportedToolCall {
                         canonical_id: CanonicalToolId::new(tool).unwrap(),
                         origin: ToolOrigin::Builtin,
                         claimed_authority: ToolAuthority::NotAsserted,
@@ -1843,7 +1843,7 @@ pub(super) mod tests {
                         title: String::from("shell"),
                         summary: command.to_owned(),
                         facts: CallFacts::default(),
-                    }),
+                    })),
                 });
                 host.poll_background();
                 host.flush_background();

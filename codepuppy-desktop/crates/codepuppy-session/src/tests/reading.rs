@@ -61,7 +61,7 @@ impl Chat {
     /// The call `id` of the answer `of` that was to read `url`. Nobody vouches for its tool.
     fn calls(&mut self, of: &str, id: &str, status: ToolCallStatus, url: &str, outcome: ReadingOutcome) -> &mut Self {
         let readings = Some(Box::new(vec![FileReading { url: url.to_owned(), outcome }]));
-        let part = PartPayload::ToolCall(ReportedToolCall {
+        let part = PartPayload::ToolCall(Box::new(ReportedToolCall {
             canonical_id: CanonicalToolId::new("mcp:codepuppy-pdf:read_pdf").unwrap(),
             origin: ToolOrigin::Mcp,
             claimed_authority: ToolAuthority::NotAsserted,
@@ -71,7 +71,7 @@ impl Chat {
             title: String::from("读取 PDF 文档"),
             summary: String::new(),
             facts: CallFacts { readings, ..CallFacts::default() },
-        });
+        }));
         self.hear(TimelineEvent::PartUpserted { message_id: mid(of), part_id: pid(id), part })
     }
 

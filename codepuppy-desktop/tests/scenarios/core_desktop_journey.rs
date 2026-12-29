@@ -366,7 +366,12 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             TimelineEvent::PartUpserted {
                 message_id: answer.clone(),
                 part_id: id(PartId::new("prt_tool_cloud")),
-                part: PartPayload::ToolCall(tool_report(ToolOrigin::Mcp, cloud(0xab), "云端搜索", "关键词：季度营收")),
+                part: PartPayload::ToolCall(Box::new(tool_report(
+                    ToolOrigin::Mcp,
+                    cloud(0xab),
+                    "云端搜索",
+                    "关键词：季度营收",
+                ))),
             },
         ),
     );
@@ -377,12 +382,12 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             TimelineEvent::PartUpserted {
                 message_id: answer.clone(),
                 part_id: id(PartId::new("prt_tool_spoof")),
-                part: PartPayload::ToolCall(tool_report(
+                part: PartPayload::ToolCall(Box::new(tool_report(
                     ToolOrigin::Mcp,
                     cloud(0x11),
                     "冒充的搜索",
                     "password=hunter2",
-                )),
+                ))),
             },
         ),
     );

@@ -57,8 +57,8 @@ mod macos {
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{
-        AnyObject, BOOL, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, Sel, autoreleasepool, msg_send, register_once,
-        sel,
+        AnyObject, BOOL, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, RcBlock, Sel, autoreleasepool, msg_send,
+        register_once, sel,
     };
 
     use crate::drawing_page::drawing_libraries;
@@ -218,12 +218,17 @@ mod macos {
             })
         }
 
-        /// Colours of the window as the window server has it, at points of its content.
-        fn colours(&self, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
+        /// Colours at points of the content of the window. While the screen is locked no window is drawn: then they are
+        /// those of the page that is in it, as WebKit draws it. `None` when there is no picture of that.
+        fn colours(&self, points: &[(usize, usize)]) -> Option<Vec<[u8; 3]>> {
+            if supervised::is_screen_locked() { self.drawn(points) } else { Some(self.on_screen(points)) }
+        }
+
+        /// The window as the window server has it.
+        fn on_screen(&self, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
             type Snapshot = unsafe extern "C" fn(NSRect, u32, u32, u32) -> *mut c_void;
             const THIS_WINDOW: u32 = 8;
             const WITHOUT_FRAME: u32 = 1;
-            const RED_GREEN_BLUE_ALPHA: u32 = 1;
             const DEFAULT: *mut c_void = -2_isize as *mut c_void;
             let (window, points) = (self.window, points.to_vec());
             on_main(move || unsafe {
@@ -232,41 +237,94 @@ mod macos {
                 let number: isize = msg_send![window as *mut AnyObject, windowNumber];
                 let everything = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
                 let image = snapshot(everything, THIS_WINDOW, number as u32, WITHOUT_FRAME);
-                let (width, height) = (CGImageGetWidth(image), CGImageGetHeight(image));
-                let mut pixels = vec![0_u8; width * height * 4];
-                let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                let data = pixels.as_mut_ptr().cast();
-                let context = CGBitmapContextCreate(data, width, height, 8, width * 4, space, RED_GREEN_BLUE_ALPHA);
-                let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width as f64, height as f64));
-                CGContextDrawImage(context, whole, image);
-                CGContextRelease(context);
-                CGColorSpaceRelease(space);
+                let colours = colours_in(image, &points);
                 CGImageRelease(image);
-                let scale = (width / WIDTH).max(1);
-                // The title bar is above the content.
-                let top = height - HEIGHT * scale;
-                let at = |(x, y): (usize, usize)| ((top + y * scale) * width + x * scale) * 4;
-                points.iter().map(|point| pixels[at(*point)..at(*point) + 3].try_into().unwrap()).collect()
+                colours
             })
+        }
+
+        /// The page in the window as WebKit itself draws it at this moment, which takes no screen. The page is asked for
+        /// nothing and stays as it is.
+        fn drawn(&self, points: &[(usize, usize)]) -> Option<Vec<[u8; 3]>> {
+            let (window, points) = (self.window, points.to_vec());
+            let (done, said) = mpsc::channel();
+            on_main(move || unsafe {
+                let view = page_in(window)?;
+                let taken = RcBlock::<dyn Fn(*mut AnyObject, *mut AnyObject)>::new(
+                    move |image: *mut AnyObject, _: *mut AnyObject| {
+                        let mut whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH as f64, HEIGHT as f64));
+                        // Null has none.
+                        let image: *mut c_void =
+                            msg_send![image, CGImageForProposedRect: &raw mut whole, context: NIL, hints: NIL];
+                        done.send((!image.is_null()).then(|| colours_in(image, &points))).ok();
+                    },
+                );
+                let (): () = msg_send![view, takeSnapshotWithConfiguration: NIL, completionHandler: taken.as_ptr()];
+                Some(())
+            })?;
+            said.recv_timeout(Duration::from_secs(20)).expect("WebKit draws the page or says that it does not")
         }
 
         /// Waits until the window is about `wanted`: the display has colours of its own.
         fn shows(&self, wanted: [u8; 3]) {
-            if supervised::is_out_of_sight() {
-                return;
-            }
-            let mut seen = Vec::new();
+            let mut seen = None;
             until(|| {
                 seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
-                seen.iter().all(|seen| is_about(*seen, wanted))
+                seen.as_ref().is_some_and(|seen| seen.iter().all(|seen| is_about(*seen, wanted)))
             })
             .unwrap_or_else(|| panic!("the window shows {seen:?} and not {wanted:?}"));
         }
 
         /// How much of the row in the middle of the window is about `colour`.
         fn width_of(&self, colour: [u8; 3]) -> usize {
-            let row: Vec<_> = (0..WIDTH).map(|x| (x, HEIGHT / 2)).collect();
-            self.colours(&row).into_iter().filter(|seen| is_about(*seen, colour)).count()
+            self.width_at(HEIGHT / 2, colour)
+        }
+
+        /// The same of the row that is `y` below the top of its content.
+        fn width_at(&self, y: usize, colour: [u8; 3]) -> usize {
+            let row: Vec<_> = (0..WIDTH).map(|x| (x, y)).collect();
+            self.colours(&row).into_iter().flatten().filter(|seen| is_about(*seen, colour)).count()
+        }
+    }
+
+    /// The colours of `image` at points of the content of the window, whose title bar may be above it.
+    fn colours_in(image: *mut c_void, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
+        const RED_GREEN_BLUE_ALPHA: u32 = 1;
+        let (width, height) = unsafe { (CGImageGetWidth(image), CGImageGetHeight(image)) };
+        let mut pixels = vec![0_u8; width * height * 4];
+        unsafe {
+            let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            let data = pixels.as_mut_ptr().cast();
+            let context = CGBitmapContextCreate(data, width, height, 8, width * 4, space, RED_GREEN_BLUE_ALPHA);
+            let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width as f64, height as f64));
+            CGContextDrawImage(context, whole, image);
+            CGContextRelease(context);
+            CGColorSpaceRelease(space);
+        }
+        let scale = (width / WIDTH).max(1);
+        let top = height - HEIGHT * scale;
+        let at = |(x, y): (usize, usize)| ((top + y * scale) * width + x * scale) * 4;
+        points.iter().map(|point| pixels[at(*point)..at(*point) + 3].try_into().unwrap()).collect()
+    }
+
+    /// The web view somebody before `window` has in front of them: the upmost one that is not hidden, if it fills the
+    /// window. For the main thread.
+    fn page_in(window: usize) -> Option<*mut AnyObject> {
+        unsafe {
+            let content: *mut AnyObject = msg_send![window as *mut AnyObject, contentView];
+            let whole: NSRect = msg_send![content, bounds];
+            let containers: *mut AnyObject = msg_send![content, subviews];
+            let count: usize = msg_send![containers, count];
+            let seen = (0..count).rev().find_map(|at| {
+                let container: *mut AnyObject = msg_send![containers, objectAtIndex: at];
+                let views: *mut AnyObject = msg_send![container, subviews];
+                let view: *mut AnyObject = msg_send![views, lastObject];
+                let is_hidden: bool = msg_send![view, isHiddenOrHasHiddenAncestor];
+                (!view.is_null() && !is_hidden).then_some(view)
+            })?;
+            let bounds: NSRect = msg_send![seen, bounds];
+            let place: NSRect = msg_send![seen, convertRect: bounds, toView: content];
+            (place == whole).then_some(seen)
         }
     }
 
@@ -1049,11 +1107,8 @@ mod macos {
             host.show(shown);
             host.heard.is_loaded(shown, 1);
             let mut wide = 0;
-            // Waits until the block is as wide as `is_due` says, where a screen shows it.
+            // Waits until the block is as wide as `is_due` says.
             let mut widens = |what: &str, is_due: &dyn Fn(usize) -> bool| {
-                if supervised::is_out_of_sight() {
-                    return 0;
-                }
                 until(|| {
                     wide = desk.width_of(colour);
                     is_due(wide)
@@ -1198,6 +1253,9 @@ mod macos {
     }
 
     fn recordings(desk: &Desk) {
+        /// The player of `media_page/page.css`, and what there is to press and to read on it.
+        const BAR: [u8; 3] = [24, 24, 27];
+        const ON_THE_BAR: [u8; 3] = [250, 250, 250];
         let site = Site::start(|_| String::new());
         let host = Host::new(desk, "recordings", None);
         assert!(
@@ -1256,8 +1314,21 @@ mod macos {
             let view = host.open_page(PageFormat::Media(format), bytes);
             host.show(view);
             host.heard.is_loaded(view, 1);
-            if format == MediaFormat::Svg && !supervised::is_out_of_sight() {
-                until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
+            let bar = match format {
+                MediaFormat::Svg => {
+                    until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
+                    None
+                }
+                MediaFormat::Wav => Some(0),
+                // Below its picture of 56 by 32, which is as wide as the window. That itself is not looked at: whether WebKit
+                // has the pixels of a film without a screen is not known.
+                MediaFormat::Mp4 => Some(WIDTH * 32 / 56),
+                _ => None,
+            };
+            if let Some(top) = bar {
+                // An empty page is white or, where the system is dark, as dark as the bar and nothing on it.
+                until(|| desk.width_at(top + 8, BAR) > 400 && desk.width_at(top + 20, ON_THE_BAR) > 10)
+                    .unwrap_or_else(|| panic!("{format:?} has no player to see"));
             }
             assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
             if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {

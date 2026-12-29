@@ -141,10 +141,13 @@ fn the_line_under_a_terminal_stands_at_the_bottom_and_gets_short_where_it_is_nar
 #[test]
 fn the_pointer_says_which_cell_it_means_and_what_it_did_there() {
     let mut rt = page();
-    let acts = |rt: &mut Runtime<Page>| {
+    let taken = |rt: &mut Runtime<Page>, is_way: bool| {
         rt.frame(1.0 / 60.0);
-        std::mem::take(&mut rt.state.acts)
+        let mut acts = std::mem::take(&mut rt.state.acts);
+        acts.retain(|act| matches!(act, TerminalAct::Move { .. } | TerminalAct::Leave) == is_way);
+        acts
     };
+    let acts = |rt: &mut Runtime<Page>| taken(rt, false);
     acts(&mut rt);
     let none = HeldKeys::default();
 
@@ -183,16 +186,53 @@ fn the_pointer_says_which_cell_it_means_and_what_it_did_there() {
     rt.wheel_event(WheelEvent::new(0.0, height * -3.3).at(x, y));
     assert_eq!(acts(&mut rt), [TerminalAct::Wheel { at: place_of(1, 1), lines: -3, held: none }]);
 
-    // Only a program that wants to know hears of a pointer that just moves.
-    let (x, y) = cell(&rt, 9, 2);
-    rt.pointer_move(x, y);
-    assert_eq!(acts(&mut rt), []);
-    Arc::make_mut(&mut rt.state.view).hears_moves = true;
-    rt.invalidate();
-    rt.frame(0.0);
+    // A pointer that just moves is told too, and that it left.
     let (x, y) = cell(&rt, 10, 2);
     rt.pointer_move(x, y);
-    assert_eq!(acts(&mut rt), [TerminalAct::Move { at: place_of(10, 2) }]);
+    assert_eq!(taken(&mut rt, true), [TerminalAct::Move { at: place_of(10, 2) }]);
+    let [_, top, _, height] = rect(&rt, &stage_key(TERMINAL));
+    rt.pointer_move(x, top + height - 4.0);
+    assert_eq!(taken(&mut rt, true), [TerminalAct::Leave]);
+}
+
+/// The published terminal draws a blue line under it and shows the hand.
+#[test]
+fn the_address_under_the_pointer_has_a_line_under_it_and_nothing_else_has() {
+    let run = |text: &str, column, columns| TerminalRun {
+        text: text.to_owned(),
+        columns,
+        column,
+        look: TerminalLook::default(),
+    };
+    let address = Arc::new(TerminalLine { runs: vec![run("go http://a.b/", 0, 14), run("中", 14, 2)], wraps: true });
+    let under = |link: Vec<TerminalRange>| {
+        let view = TerminalView {
+            columns: 20,
+            rows: 2,
+            lines: vec![Arc::clone(&address); 2],
+            link,
+            ..TerminalView::default()
+        };
+        let decorated =
+            |row: &Rc<GridRow>| row.decorations().iter().map(|line| (line.start, line.end)).collect::<Vec<_>>();
+        drawn_rows(&view, TextStyle::new(14.0, 400.0)).iter().map(decorated).collect::<Vec<_>>()
+    };
+    assert_eq!(under(Vec::new()), [[], []]);
+    assert_eq!(under(vec![TerminalRange { row: 1, from: 3, until: 14 }]), [vec![], vec![(3, 14)]]);
+    assert_eq!(under(Vec::new()), [[], []], "it is gone with the pointer");
+}
+
+/// A line of wide characters is heard as one, wherever it is cut.
+#[test]
+fn the_column_left_before_a_wide_character_is_no_blank() {
+    let line = |wraps| TerminalLine {
+        runs: vec![TerminalRun { text: String::from("中"), columns: 2, column: 0, look: TerminalLook::default() }],
+        wraps,
+    };
+    let is_left = |wraps, columns| {
+        row_of(&line(wraps), columns, Marked::default(), TextStyle::new(14.0, 400.0)).has_wrap_spacer()
+    };
+    assert_eq!([is_left(true, 3), is_left(true, 2), is_left(false, 3)], [true, false, false]);
 }
 
 #[test]

@@ -519,6 +519,7 @@ impl HostCore {
                 TerminalPointerInput::SecondaryPress { column: at.point.column, row: at.row }
             }
             TerminalAct::Move { at } => TerminalPointerInput::Move { column: at.point.column, row: at.row },
+            TerminalAct::Leave => TerminalPointerInput::Leave,
             TerminalAct::Wheel { at, lines, held } => {
                 TerminalPointerInput::Wheel { column: at.point.column, row: at.row, lines, mods: mods_of(held) }
             }

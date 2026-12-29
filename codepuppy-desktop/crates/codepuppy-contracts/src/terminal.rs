@@ -107,8 +107,8 @@ pub struct TerminalView {
     pub above: usize,
     /// How many of those are scrolled down into sight.
     pub scrolled: usize,
-    /// The program wants to hear of a pointer that only moves.
-    pub hears_moves: bool,
+    /// The address under the pointer that a press can open.
+    pub link: Vec<TerminalRange>,
 }
 
 impl TerminalView {

@@ -76,6 +76,10 @@ impl Draft {
         read_jsonc: ReadJsonc<'_>,
     ) -> Result<Made, DraftRefusal> {
         let mut made = self.converted(read_jsonc)?;
+        // What its connector may do here tells it from one that may do less.
+        if let Some(entry) = made.plugin.definition["entries"].as_array_mut().and_then(|entries| programs(entries)) {
+            self.needs.iter().for_each(|(member, value)| entry[member] = value.clone());
+        }
         let mut id = made.plugin.package_id().map_err(|_| DraftRefusal::Invalid)?;
         let installed_as = InstalledAs::of_made(&made, shelf, others).map_err(|_| DraftRefusal::Invalid)?;
         let definition = &mut made.plugin.definition;

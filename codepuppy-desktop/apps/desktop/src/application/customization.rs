@@ -2351,7 +2351,7 @@ impl DesktopHost {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     //! The Customization Center (AC-14) as a user presses it: a headless window over a real data
     //! root, its ledger and its runtime snapshot. What lies outside this computer is scripted: the
     //! web that publishes the signed catalog, the connector's server, the user's sign-in and the
@@ -2464,6 +2464,8 @@ mod tests {
     /// `idle_reaper.rs`: how long a connection may stay unused.
     const IDLE_MS: u32 = 300_000;
     const PATIENCE: Duration = Duration::from_secs(30);
+    /// How long what a case waits for may take to come on a busy computer ([`until`]).
+    pub(in crate::application) const COMES_WITHIN: Duration = Duration::from_secs(15);
 
     fn repo(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(path)
@@ -5956,7 +5958,7 @@ mod tests {
         desk.web.stall(None);
         let waited = std::time::Instant::now();
         while rt.find(&format!("{INSTALL_CARD}/help")).is_none() {
-            assert!(waited.elapsed() < PATIENCE / 2, "the card says {:?}", install_card(&rt));
+            assert!(waited.elapsed() < COMES_WITHIN, "the card says {:?}", install_card(&rt));
             std::thread::sleep(Duration::from_millis(5));
             host(&rt).poll_background();
             rt.frame(0.0);
@@ -6133,7 +6135,7 @@ mod tests {
     fn until(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
         let waited = std::time::Instant::now();
         while !done(rt) {
-            assert!(waited.elapsed() < PATIENCE / 2, "{what}");
+            assert!(waited.elapsed() < COMES_WITHIN, "{what}");
             std::thread::sleep(Duration::from_millis(5));
             host(rt).poll_background();
             rt.invalidate();
@@ -6710,7 +6712,7 @@ mod tests {
         desk.web.stall(None);
         let waited = std::time::Instant::now();
         while !file.join("README.md").exists() {
-            assert!(waited.elapsed() < PATIENCE / 2, "nothing is unpacked while the host is held");
+            assert!(waited.elapsed() < COMES_WITHIN, "nothing is unpacked while the host is held");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!held.view().packages.iter().any(|row| row.package.key == offer.key()), "and nothing is installed");

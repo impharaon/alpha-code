@@ -98,8 +98,9 @@ pub struct Provenance {
     pub not_running: Vec<NotRunning>,
     /// What it runs, as far as that tells it from others. A connector the user typed is told from everything.
     runs: Option<String>,
-    /// All that each of its connectors is started with or reached by; `None` where what it says is not all there is to it.
-    starts: BTreeSet<Option<String>>,
+    /// What each of its connectors is called, with all that it is started with or reached by; `None` where what it says
+    /// is not all there is to it.
+    starts: BTreeSet<(String, Option<String>)>,
     /// The files of what of it is no connector.
     carries: BTreeSet<Sha256Digest>,
 }
@@ -127,7 +128,8 @@ impl InstalledAs {
         Self::known_by(&PackageFacts::of(&found.plugin.definition), found, shelf, installed)
     }
 
-    /// The same of what the assistant `made` for the user, which may turn out to be one that somebody else has.
+    /// The same of what the assistant `made` for the user, which may turn out to be one that somebody else has. What it
+    /// calls its connectors tells it from none: the assistant thought of that, and the user never chose it.
     pub(crate) fn of_made<'a>(
         made: &ConvertedLocal,
         shelf: &CatalogShelf,
@@ -185,7 +187,12 @@ impl Provenance {
             place: place.join(" · "),
             not_running: list(value, "diagnostics").iter().filter_map(NotRunning::of).collect(),
             runs: runs(value).filter(|_| kind != SourceKind::Own),
-            starts: entries(value, "mcp").map(|connector| starts(connector, value)).collect(),
+            starts: entries(value, "mcp")
+                .map(|connector| {
+                    let called = connector.get("sourceName").and_then(Value::as_str).unwrap_or_default();
+                    (called.to_owned(), starts(connector, value))
+                })
+                .collect(),
             carries: carries(value),
         }
     }
@@ -198,10 +205,22 @@ impl Provenance {
     /// Whether `other` is the same, starts and reaches it all in the same way and has every file that is read of this
     /// one.
     pub(crate) fn is_all_in(&self, other: &PackageFacts) -> bool {
+        let is_started_the_same = if self.kind == SourceKind::Own {
+            self.starts_unnamed() == other.provenance.starts_unnamed()
+        } else {
+            self.starts == other.provenance.starts
+        };
         self.is_same(&other.provenance)
-            && !self.starts.contains(&None)
-            && self.starts == other.provenance.starts
+            && is_started_the_same
+            && self.starts.iter().all(|(_, how)| how.is_some())
             && self.carries.iter().all(|file| other.files.contains(file))
+    }
+
+    /// How its connectors are started and reached, whatever each is called.
+    fn starts_unnamed(&self) -> Vec<&Option<String>> {
+        let mut starts: Vec<_> = self.starts.iter().map(|(_, how)| how).collect();
+        starts.sort_unstable();
+        starts
     }
 }
 
@@ -223,13 +242,13 @@ fn entries<'a>(value: &'a Value, kind: &'static str) -> impl Iterator<Item = &'a
     list(value, "entries").iter().filter(move |entry| entry.get("kind").and_then(Value::as_str) == Some(kind))
 }
 
-/// All that the connector `entry` of the definition `package` is called, started with and reached by. `None` for one that
-/// is given a file of its package: only the file says what that is.
+/// All that the connector `entry` of the definition `package` is started with and reached by. `None` for one that is
+/// given a file of its package: only the file says what that is.
 fn starts(entry: &Value, package: &Value) -> Option<String> {
     let mut entry = meant(entry, package)?;
     let said = entry.as_object_mut()?;
-    // Which it is in its package, where that says so, and what is told of it.
-    for told in ["id", "sourcePath", "display", "declaredTools"] {
+    // Which it is in its package, what it is called, where that says so, and what is told of it.
+    for told in ["id", "sourceName", "sourcePath", "display", "declaredTools"] {
         said.remove(told);
     }
     said.entry("defaultEnabled").or_insert(true.into());

@@ -1126,7 +1126,6 @@ fn an_engine_hears_how_much_of_a_clip_has_left_and_then_what_came_of_it() {
         // `VideoCloudRequest` as `cloud_video_understand` of `packages/ext/src/video-understanding.ts` sends it.
         let ask = |request_id: u64, action: Value| {
             let mut message = json!({
-                "v": 1, "generation": 1, "requestId": request_id, "kind": "codepuppy.video.understand",
                 "type": "codepuppy.video.understand", "id": request_id,
                 "call": { "directory": "/work", "sessionID": "ses_1", "agent": "build", "callID": "call_1", "messageID": "msg_1" },
             });
@@ -1135,12 +1134,20 @@ fn an_engine_hears_how_much_of_a_clip_has_left_and_then_what_came_of_it() {
                 generation: EngineGeneration::new(1),
                 request_id,
                 kind: String::from("codepuppy.video.understand"),
-                payload: message.to_string().into_bytes(),
+                payload: json!({
+                    "v": 1, "generation": 1, "requestId": request_id, "kind": "codepuppy.video.understand",
+                    "message": message,
+                })
+                .to_string()
+                .into_bytes(),
             };
             let asked = decode_inbound(&control).expect("the host serves this tool");
             match host.sidecar_answers().answer(&engine_of(host), &asked.message) {
                 Some(HostReply::VideoUnderstand(VideoUnderstandReply::Known { request_id, state, .. })) => {
                     (request_id, serde_json::from_str::<Value>(&state.to_json_text()).unwrap())
+                }
+                Some(HostReply::VideoUnderstand(VideoUnderstandReply::Failed { error, .. })) => {
+                    (String::new(), json!({ "error": error }))
                 }
                 other => panic!("{other:?}"),
             }

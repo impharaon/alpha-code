@@ -2,11 +2,11 @@
 //! by the calls that ask the same, and found again after a restart without paying twice.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
-use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use super::activity::Held;
 use super::{Harness, account, epoch, job};
@@ -15,7 +15,7 @@ use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, UploadConsentLedger};
 use crate::video_archive::{SourceRange, VideoAnswer, VideoAsk, VideoFailure, VideoState};
-use crate::{AccountEpochPort, AccountNow, CloudContext, CloudTransportPort, DomainError};
+use crate::{AccountEpochPort, AccountNow, CloudContext, CloudStoragePorts, CloudTransportPort, DomainError};
 
 const CLIP: &[u8] = b"clip.mp4";
 
@@ -93,6 +93,23 @@ impl Asked {
     fn sent(&self) -> [usize; 3] {
         [CloudRoute::VideoUnderstand, CloudRoute::JobStatus, CloudRoute::JobCancel]
             .map(|route| self.h.transport.sent_on(route))
+    }
+}
+
+/// The storage of a test where somebody looks at the runs each time they are written.
+struct Looks<'a> {
+    storage: &'a dyn CloudStoragePorts,
+    look: &'a (dyn Fn() + Sync),
+}
+
+impl CloudStoragePorts for Looks<'_> {
+    fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+        self.storage.read(file)
+    }
+
+    fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        (self.look)();
+        self.storage.write(file, bytes)
     }
 }
 
@@ -321,29 +338,47 @@ fn a_call_is_told_that_its_footage_goes_and_later_what_came_of_it() {
             asked.h.transport.answer(status("job_1", "running", "null"));
         }
         let jobs = asked.started();
+        // Everybody asks whenever something about one that came to nothing is written down, so between its last steps.
+        let known = Mutex::new(None);
+        let between = Mutex::new(Vec::new());
+        let looks = Looks {
+            storage: asked.h.storage.as_ref(),
+            look: &|| {
+                let known = known.lock().unwrap().clone();
+                let hears = |by, id| jobs.follow_video(caller(by), id, &asked.planner(), &asked.h.ctx());
+                between.lock().unwrap().extend(known.iter().flat_map(|id| ["a", "c"].map(|by| hears(by, id))));
+            },
+        };
         std::thread::scope(|scope| {
             // Gone with this thread, so that a failure here holds the other one up no longer.
             let release = release;
             let sending = scope.spawn(|| {
-                let ctx = CloudContext { transport: &held, ..asked.h.ctx() };
+                let ctx = CloudContext { transport: &held, storage: &looks, ..asked.h.ctx() };
                 jobs.start_video(caller("a"), &question(), CLIP, &asked.planner(), &ctx)
             });
             waits.recv().unwrap();
             assert_eq!(jobs.video_on_its_way(caller("b")), None);
+            asked.start(&jobs, "c").unwrap();
             let goes = jobs.video_on_its_way(caller("a")).unwrap();
             assert_eq!(goes.state, VideoState::Sending { clip: Sha256Digest::hash_bytes(CLIP) });
             assert_eq!(asked.follow(&jobs, "a", &goes), Ok(goes.state.clone()));
+            let is_accepted = matches!(came_to, VideoState::Running { .. });
+            *known.lock().unwrap() = (!is_accepted).then(|| goes.request_id.clone());
             release.send(()).unwrap();
             // One the cloud did not answer is looked up.
             release.send(()).ok();
             sending.join().unwrap().ok();
             assert_eq!(jobs.video_on_its_way(caller("a")), None);
+            let between = std::mem::take(&mut *between.lock().unwrap());
+            assert!(between.is_empty() == is_accepted && between.iter().all(Result::is_ok), "{between:?}");
             assert_eq!(asked.follow(&jobs, "a", &goes), Ok(came_to.clone()));
             assert_eq!(asked.follow(&jobs, "b", &goes), Err(DomainError::UnknownRequest));
             if came_to == failed("payment-required") {
                 assert_eq!(asked.cancel(&jobs, "a", &goes), Ok(VideoState::Cancelled));
                 assert_eq!(asked.follow(&jobs, "a", &goes), Err(DomainError::UnknownRequest));
             }
+            asked.h.transport.answer(status("job_1", "running", "null"));
+            assert_eq!(asked.follow(&jobs, "c", &goes), Ok(came_to.clone()), "who joined it hears the same");
             assert_eq!(asked.sent()[0], 1);
         });
     }

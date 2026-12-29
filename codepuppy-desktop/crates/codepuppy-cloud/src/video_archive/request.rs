@@ -15,7 +15,7 @@ use super::video::{SourceRange, VideoAnswer, VideoSource, VideoTranscript};
 use crate::DomainError;
 use crate::activity::JobPhase;
 use crate::jobs::{
-    CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument, PendingState,
+    CloudContext, CloudFailure, CloudJobService, DispatchOutcome, Ledger, PendingRun, PendingRunsDocument, PendingState,
 };
 use crate::tools::{CloudRequestPlanner, CloudToolCall};
 
@@ -297,6 +297,25 @@ pub(crate) fn failure_code(phase: JobPhase, result: Option<&[u8]>) -> String {
     failure.map_or_else(|| FAILED.to_owned(), |failure| failure.failure_code)
 }
 
+impl Ledger {
+    /// The question `run` leaves the record without an answer. Whoever waits for it may have been told that it goes, and
+    /// hears `why` by its id from the moment it is not found any more; without one, what was said before counts.
+    pub(crate) fn came_to_nothing(&mut self, run: &PendingRun, why: Option<VideoFailure>) {
+        if run.video.is_none() {
+            return;
+        }
+        for caller in run.asked_by.iter().filter(|ask| !ask.gave_up).filter_map(|ask| ask.caller) {
+            let heard = self.unheard.entry((run.request_id.clone(), caller));
+            let code = why.as_ref().unwrap_or(&VideoFailure::Unavailable).code().to_owned();
+            if why.is_some() {
+                heard.insert_entry(code);
+            } else {
+                heard.or_insert(code);
+            }
+        }
+    }
+}
+
 impl CloudJobService {
     /// Asks the question `call` about `clip` for `caller`, the way [`Self::ask_video`] does. A question
     /// that was asked before is joined, wherever it is by now. `caller` gets a request id only once it
@@ -323,15 +342,13 @@ impl CloudJobService {
             return self.cancel_video(caller, &request_id, planner, ctx);
         }
         match asked {
-            Ok(VideoAnswer::Open(DispatchOutcome::Refused { request_id, failure, .. })) => {
-                self.is_unheard(caller, request_id, &failure.clone().into());
+            Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
                 return Err(DomainError::Refused(failure));
             }
             Ok(VideoAnswer::Open(DispatchOutcome::NotReceived { request_id })) => {
                 if let Some(joined) = self.join(&question, Some(caller), ctx)? {
                     return self.video_standing(caller, &joined, ctx);
                 }
-                self.is_unheard(caller, request_id.clone(), &VideoFailure::Unavailable);
                 return Ok(VideoStanding { request_id, state: VideoState::NotReceived });
             }
             Ok(VideoAnswer::Open(DispatchOutcome::DiscardedStaleEpoch { .. })) => return Err(DomainError::StaleEpoch),
@@ -369,9 +386,13 @@ impl CloudJobService {
         has_left.then(|| run.request_id.clone())
     }
 
-    /// `request_id` came to nothing because of `why`, and is on no record any more.
-    fn is_unheard(&self, caller: Sha256Digest, request_id: RequestId, why: &VideoFailure) {
-        self.ledger().unheard.insert(request_id, (caller, why.code().to_owned()));
+    /// The cloud, or the way to it, said no to the request `request_id`, which is on record for now: `why`, or nobody was
+    /// there.
+    pub(crate) fn is_refused(&self, request_id: &RequestId, why: Option<&CloudFailure>) {
+        let mut ledger = self.ledger();
+        if let Some(run) = ledger.document.runs.iter().find(|run| run.request_id == *request_id).cloned() {
+            ledger.came_to_nothing(&run, why.cloned().map(VideoFailure::from));
+        }
     }
 
     /// How far the question `request_id` of `caller` is. The cloud is asked where that can have
@@ -412,7 +433,7 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<VideoStanding, DomainError> {
         self.video_standing(caller, request_id, ctx)?;
-        if self.ledger().unheard.remove(request_id).is_some() {
+        if self.ledger().unheard.remove(&(request_id.clone(), caller)).is_some() {
             return Ok(VideoStanding { request_id: request_id.clone(), state: VideoState::Cancelled });
         }
         if let Some(job) = self.give_up(caller, request_id, ctx) {
@@ -552,7 +573,7 @@ impl CloudJobService {
                     _ => VideoState::Unconfirmed,
                 });
             }
-            if let Some((_, code)) = ledger.unheard.get(request_id).filter(|(by, _)| *by == caller) {
+            if let Some(code) = ledger.unheard.get(&(request_id.clone(), caller)) {
                 return standing(VideoState::Failed { code: code.clone() });
             }
             let ended = ledger.document.ended.iter().find(|ended| ended.request_id == *request_id);

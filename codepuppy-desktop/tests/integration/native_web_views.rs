@@ -1449,7 +1449,12 @@ mod macos {
              onload = () => {{ location.href = '{near}' }};"
         );
         fs::write(project.join("draw.js"), script).unwrap();
-        let pages = PagesUnderWay::default();
+        let (pages, is_begun) = (PagesUnderWay::default(), AtomicBool::new(false));
+        // The files are asked for right before the page is opened.
+        let may_write = |path: &Path| {
+            is_begun.fetch_or(path.ends_with("chk_1/0/2"), Relaxed);
+            true
+        };
         let draw = |request: u64, is_for: PageUse, html: &str, viewport| -> Result<PageReceipt, NotDrawn> {
             let (name, id) = (format!("page-{request}.html"), request.to_string());
             fs::write(project.join(&name), html).unwrap();
@@ -1464,7 +1469,7 @@ mod macos {
                 viewport,
             };
             let folder = project.to_str().unwrap();
-            let files = PageRequestFiles::new(folder, &order, [".document-output", &id], &|_| true).unwrap();
+            let files = PageRequestFiles::new(folder, &order, [".document-output", &id], &may_write).unwrap();
             pages.draw(request, (&order, &id), &files, files.beside(), Some(&host.carrier))
         };
         let seen = |picture: &Picture, x: u32, y: u32| -> [u8; 3] {
@@ -1500,7 +1505,7 @@ mod macos {
         let (drawn, hung) = thread::scope(|scope| {
             pages.awaits(2);
             let hangs = scope.spawn(|| draw(2, PageUse::Html, "<!doctype html><p>a<script>for(;;){}</script>", None));
-            until(|| project.join(".document-output/chk_1/0/2").is_dir()).expect("it was begun");
+            until(|| is_begun.load(Relaxed)).expect("it was begun");
             let drawn = draw(3, PageUse::Html, long, Some(PageSize { width: 800, height: 900 }));
             pages.take_back(2);
             (drawn, hangs.join().unwrap())

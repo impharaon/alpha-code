@@ -112,8 +112,7 @@ impl PageFiles for PageRequestFiles<'_> {
     }
 
     fn prepare(&self) -> Result<(), String> {
-        let said = |error: io::Error| error.to_string();
-        let [work, names @ ..] = &self.job;
+        let [work, ..] = &self.job;
         if !(self.may_write)(&self.project.join(work)) {
             return Err(String::from("document work root is a protected location"));
         }
@@ -123,11 +122,27 @@ impl PageFiles for PageRequestFiles<'_> {
         if !(self.may_write)(&self.job.iter().fold(self.project.clone(), |folder, name| folder.join(name))) {
             return Err(String::from("document job directory is a protected location"));
         }
-        let work = own_files::own_folder(&self.project, work).map_err(said)?;
-        names.iter().try_fold(work, |folder, name| own_files::own_folder(&folder, name)).map(drop).map_err(said)
+        // Those that are there already. The others are made with the first picture.
+        let mut folder = self.project.clone();
+        for name in &self.job {
+            if fs::symlink_metadata(folder.join(name)).is_err() {
+                break;
+            }
+            folder = own_files::kept_folder(&folder, name).map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
-    fn put_design(&self, png: &[u8], if_wanted: &dyn Fn() -> bool) -> Result<Sha256Digest, String> {
+    fn lies_there(&self) -> Option<Sha256Digest> {
+        let (_, place) = self.place().ok()?;
+        fs::symlink_metadata(&place).ok()?;
+        let link = fs::read_link(&place).map(|to| to.into_os_string().into_encoded_bytes());
+        let file = |_| read(&self.project, place.strip_prefix(&self.project).unwrap_or(&place));
+        // What cannot be read is what it was for as long as that is so.
+        Some(Sha256Digest::hash_bytes(&link.or_else(file).unwrap_or_else(|why| why.as_bytes().to_vec())))
+    }
+
+    fn put_design(&self, png: &[u8], if_so: &dyn Fn() -> bool) -> Result<Sha256Digest, String> {
         let said = |error: io::Error| error.to_string();
         // Once more: the page took its time.
         let (folder, place) = self.place()?;
@@ -139,8 +154,8 @@ impl PageFiles for PageRequestFiles<'_> {
         let written = fs::File::options().write(true).create_new(true).open(&temporary);
         let written = written.and_then(|mut file| file.write_all(png)).map_err(said);
         let placed = written.and_then(|()| {
-            let given_up = || String::from("document capture timeout");
-            if if_wanted() { fs::rename(&temporary, &place).map_err(said) } else { Err(given_up()) }
+            let refused = || String::from("the design may not take its place any more");
+            if if_so() { fs::rename(&temporary, &place).map_err(said) } else { Err(refused()) }
         });
         if placed.is_err() {
             fs::remove_file(&temporary).ok();
@@ -152,8 +167,8 @@ impl PageFiles for PageRequestFiles<'_> {
 
     fn put(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
         let said = |error: io::Error| error.to_string();
-        let kept = |folder: PathBuf, name: &String| own_files::kept_folder(&folder, name);
-        let folder = self.job.iter().try_fold(self.project.clone(), kept).map_err(said)?;
+        let own = |folder: PathBuf, name: &String| own_files::own_folder(&folder, name);
+        let folder = self.job.iter().try_fold(self.project.clone(), own).map_err(said)?;
         own_files::put(&folder, name, bytes).map_err(said)?;
         let named = self.job.iter().fold(self.named.clone(), |folder, name| folder.join(name)).join(name);
         named.to_str().map(str::to_owned).ok_or_else(|| String::from("a document path is not Unicode"))

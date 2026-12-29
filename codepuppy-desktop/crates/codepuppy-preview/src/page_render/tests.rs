@@ -29,14 +29,17 @@ struct Disk {
     folder: Result<(), String>,
     target: Result<(), String>,
     written: RefCell<BTreeMap<String, Vec<u8>>>,
-    /// What the page is by the time its pictures are written.
+    /// What the page is by the time it is drawn.
     then: Option<Vec<u8>>,
+    /// What lies in the place of the picture, and by the time that is finished beside it.
+    there: RefCell<Option<Sha256Digest>>,
+    there_then: Option<Sha256Digest>,
 }
 
 impl Disk {
     fn new() -> Self {
-        let (source, written) = (RefCell::new(Ok(HTML.to_vec())), RefCell::default());
-        Self { source, folder: Ok(()), target: Ok(()), written, then: None }
+        let (source, written, there) = (RefCell::new(Ok(HTML.to_vec())), RefCell::default(), RefCell::default());
+        Self { source, folder: Ok(()), target: Ok(()), written, then: None, there, there_then: None }
     }
 
     fn names(&self) -> Vec<String> {
@@ -46,17 +49,28 @@ impl Disk {
 
 impl PageFiles for Disk {
     fn source(&self) -> Result<Vec<u8>, String> {
-        self.source.borrow().clone()
+        let now = self.source.borrow().clone();
+        if let Some(then) = &self.then {
+            *self.source.borrow_mut() = Ok(then.clone());
+        }
+        now
     }
 
     fn prepare(&self) -> Result<(), String> {
         self.folder.clone()
     }
 
-    fn put_design(&self, png: &[u8], if_wanted: &dyn Fn() -> bool) -> Result<Sha256Digest, String> {
+    fn lies_there(&self) -> Option<Sha256Digest> {
+        *self.there.borrow()
+    }
+
+    fn put_design(&self, png: &[u8], if_so: &dyn Fn() -> bool) -> Result<Sha256Digest, String> {
         self.target.clone()?;
-        if !if_wanted() {
-            return Err("it was given up".into());
+        if self.there_then.is_some() {
+            *self.there.borrow_mut() = self.there_then;
+        }
+        if !if_so() {
+            return Err("it was not to be".into());
         }
         self.written.borrow_mut().insert("poster.png".into(), png.to_vec());
         Ok(Sha256Digest::hash_bytes(png))
@@ -64,9 +78,6 @@ impl PageFiles for Disk {
 
     fn put(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
         self.written.borrow_mut().insert(name.into(), bytes.to_vec());
-        if let Some(then) = &self.then {
-            *self.source.borrow_mut() = Ok(then.clone());
-        }
         Ok(format!("/u/repo/.document-output/chk_1/0/job/{name}"))
     }
 }
@@ -292,11 +303,39 @@ fn a_page_that_changes_is_not_said_to_be_drawn() {
     assert_eq!(fault(&order(PageUse::Html), &earlier, &view), before);
     assert!(view.asked().is_empty());
 
-    let meanwhile = Disk { then: Some(b"<p>another".to_vec()), ..Disk::new() };
-    let refused = drawn(&order(PageUse::Html), &meanwhile, &view).unwrap_err();
+    let meanwhile = || Disk { then: Some(b"<p>another".to_vec()), ..Disk::new() };
+    let disk = meanwhile();
+    let refused = drawn(&order(PageUse::Html), &disk, &view).unwrap_err();
     assert_eq!((refused.fault, &*refused.detail), (PageFault::SourceChanged, "HTML source changed during capture"));
     assert_eq!(refused.artifact.unwrap().artifact_path, "/u/repo/poster.html");
-    assert_eq!(meanwhile.names(), ["1.png"], "nobody finds a receipt of it");
+    assert!(disk.names().is_empty(), "nobody finds a picture of it");
+
+    let view = View::showing(1440.0, 900.0, [Some(320.0), Some(200.0)]);
+    let disk = meanwhile();
+    let refused = drawn(&order(PageUse::Design), &disk, &view).unwrap_err();
+    let detail = "HTML source changed during capture".into();
+    assert_eq!(refused, NotDrawn { fault: PageFault::SourceChanged, detail, artifact: None });
+    assert!(disk.names().is_empty());
+}
+
+#[test]
+fn a_design_takes_the_place_of_what_lay_there_from_the_beginning_and_of_nothing_newer() {
+    let view = View::showing(1440.0, 900.0, [Some(320.0), Some(200.0)]);
+    let [earlier, newer] = ["earlier", "newer"].map(|png| Some(Sha256Digest::hash_bytes(png.as_bytes())));
+    let of = |lay: Option<_>, then| {
+        let disk = Disk { there: RefCell::new(lay), there_then: then, ..Disk::new() };
+        (drawn(&order(PageUse::Design), &disk, &view), disk.names())
+    };
+    let (first, written) = of(None, None);
+    assert_eq!(written, ["1.png", "poster.png", "receipt.json"]);
+    assert!(of(earlier, None).0.is_ok(), "it was to be replaced");
+    for lay in [None, earlier] {
+        let detail = "design PNG target changed during capture".into();
+        let refused = NotDrawn { fault: PageFault::SourceChanged, detail, artifact: None };
+        assert_eq!(of(lay, newer), (Err(refused), Vec::new()));
+    }
+    // The picture of another request for the same page, which is this one.
+    assert!(of(earlier, Some(first.unwrap().artifact.artifact_sha256)).0.is_ok());
 }
 
 #[test]

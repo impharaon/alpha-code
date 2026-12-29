@@ -2451,6 +2451,10 @@ impl ExtensionsHost {
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
         }
+        // An engine began to run while a version nobody pressed for was on its way: that waits for its end.
+        if account.is_none() && set.is_some() && self.present().is_some() {
+            return Ok(false);
+        }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let is_taken_back = |set: &Arc<CoherentCatalogSet>| {
             let source = self.services.catalog.as_ref();

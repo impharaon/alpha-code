@@ -2,6 +2,7 @@
 //! is newer than what is installed, and whether what an install was begun from still holds. The documents and their
 //! signatures are in [`crate::catalog_trust`], what a payload lists is in [`crate::catalog`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{ContentDigest, PackageId};
@@ -13,6 +14,7 @@ use crate::catalog_trust::{CatalogTrustState, CoherentCatalogSet, SignatureVerif
 use crate::chat_install::ChatInstallFailure;
 use crate::definition::PackageDefinition;
 use crate::kept_catalog::KeptCatalog;
+use crate::preinstalled;
 
 /// A package a verified catalog offers, with the publication that vouches for it.
 #[derive(Clone)]
@@ -154,6 +156,18 @@ impl CatalogShelf {
         let definition = &self.offer(id.as_str())?.package.definition;
         let is_newer = version_less(installed, &definition.version) && !self.is_denied(definition);
         is_newer.then(|| definition.version.clone())
+    }
+
+    /// What takes the place of the package `id`, which came with the app and is `installed` in this version, by itself:
+    /// a newer one that can be installed and [asks the user nothing](preinstalled::asks_nothing) beyond the keys they
+    /// have `given` it.
+    pub fn own_update(&self, id: &PackageId, installed: &str, given: &BTreeSet<&str>) -> Option<Offer> {
+        self.offer(id.as_str()).filter(|offer| {
+            let definition = &offer.package.definition;
+            version_less(installed, &definition.version)
+                && self.is_installable(definition)
+                && preinstalled::asks_nothing(definition, given)
+        })
     }
 
     /// Whether the package `id`, which came from the catalog, is offered no more, in any version. Before there is a

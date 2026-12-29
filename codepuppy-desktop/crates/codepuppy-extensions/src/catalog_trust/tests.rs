@@ -600,6 +600,38 @@ fn listing(version: &str, count: usize) -> Vec<u8> {
     payload.to_string().into_bytes()
 }
 
+/// A package of the app follows the catalog to a newer version, never back, and not to one that is denied.
+#[test]
+fn what_takes_the_place_of_a_package_of_the_app_is_newer_and_can_be_installed() {
+    let mut w = world();
+    w.first.payload = listing(&w.first.version, usize::MAX);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    let office = PackageId::new("package:office").unwrap();
+    let takes = |shelf: &CatalogShelf, installed: &str| {
+        let offer = shelf.own_update(&office, installed, &BTreeSet::new());
+        offer.map(|offer| offer.package.definition.version.clone())
+    };
+    assert_eq!(takes(&shelf, "1.0.0"), None, "nothing is offered yet");
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let newest = Some(String::from("1.0.1"));
+    assert_eq!(["1.0.0", "1.0.1", "1.1.0"].map(|installed| takes(&shelf, installed)), [newest, None, None]);
+
+    let content = shelf.offer(office.as_str()).unwrap().package.definition.content;
+    let mut advisory = pulled("adv-001", content.digest());
+    advisory["catalogId"] = json!(office.as_str());
+    let version = "2026-07-05.10";
+    let denying = Publication {
+        seq: 2,
+        adv_seq: 2,
+        version: version.to_owned(),
+        payload: listing(version, usize::MAX),
+        advisories: vec![advisory],
+        ..w.next(w.first.trust.clone(), 1, &w.a)
+    };
+    refresh(&mut shelf, &w, &denying.candidate(false)).unwrap();
+    assert_eq!(takes(&shelf, "1.0.0"), None);
+}
+
 /// Takes in `candidate` as a refresh does.
 fn refresh(shelf: &mut CatalogShelf, w: &World, candidate: &CatalogCandidate) -> Result<(), CatalogTrustError> {
     let mut trust = shelf.trust().unwrap().clone();

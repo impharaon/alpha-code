@@ -14,8 +14,8 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::session::{CommentId, CommentedLine, PromptDelivery};
 use codepuppy_contracts::settings::SettingsAuthority;
-use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
+use codepuppy_session::{AttachmentRef, DraftKey};
 use codepuppy_settings::DocumentState;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
@@ -196,6 +196,8 @@ pub(crate) enum Opening {
     Link { route: DeepLinkRoute, by_user: bool },
     /// The file at `path` of `folder`, which the user has the window go to work in.
     File { folder: CanonicalDirectory, path: String },
+    /// A chat in which the assistant is asked `text`, with `files`, about something that happened in `folder`.
+    Question { folder: CanonicalDirectory, text: String, files: Vec<AttachmentRef> },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.

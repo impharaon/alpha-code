@@ -2163,6 +2163,30 @@ mod tests {
         assert_eq!(core.conversation.snapshot().timeline(&session("ses_1")).unwrap().messages().len(), 1);
     }
 
+    /// A question the application asks for the user begins its chat in the engine with its first message, as any other. The
+    /// engine that did not start for it has none of that chat, and whoever goes back there finds what was to be asked.
+    #[test]
+    fn a_question_no_engine_started_for_is_in_its_chat_when_the_user_comes_back() {
+        let engine = Arc::<Engine>::default();
+        let host = application("question-back", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        engine.refuses.lock().unwrap().push_back(StartFailure::clean("engine-predecessor-running"));
+        let open = host.chat(window).unwrap();
+        let question = (String::from("why is that"), Vec::new());
+        host.core.borrow_mut().ask_assistant(window, question, Ok((open.workspace, open.directory)));
+        settle(&host);
+        let asked = host.chat(window).unwrap().session.expect("it has a chat of its own");
+        assert_eq!((engine.prompts.lock().unwrap().len(), host.draft(window).as_str()), (0, "why is that"));
+
+        host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        assert_eq!(host.draft(window), "");
+        engine.histories.lock().unwrap().push_back(Err(EngineReadError::SessionNotFound));
+        host.conversation_action(window, ConversationAction::OpenChat(asked)).unwrap();
+        settle(&host);
+        assert!(host.page(window).unwrap().find(crate::bindings::gone::GONE_KEY).is_none(), "it was not deleted");
+        assert_eq!(host.draft(window), "why is that");
+    }
+
     // ── the tier of a chat ──────────────────────────────────────────────────────────────────
 
     /// Presses `key` of the page `window` shows, if it can be pressed.

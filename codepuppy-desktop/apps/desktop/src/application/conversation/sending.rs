@@ -13,8 +13,8 @@ use codepuppy_session::outgoing::{
     OutgoingWish, OutgoingWorld, PrepareDecision, StepOutcome, an_engine_may_help, may_call, submission_words,
 };
 use codepuppy_session::{
-    HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat, SubmissionRecord, TakenOut,
-    plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
+    AttachmentRef, HeldBack, ModelPick, OutgoingRecord, OutgoingStep, Ports, QueuedProbe, StartedChat,
+    SubmissionRecord, TakenOut, plan_outgoing_steps, probe_outgoing, send_prepared, send_what_did_not_arrive, take_out,
 };
 
 use super::*;
@@ -22,6 +22,7 @@ use crate::application::begin::NotNow;
 use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
 use crate::application::receipts::nothing;
+use crate::application::workspace::FolderFound;
 use crate::composition::engine::{CONVERSATION_SEND, EngineAnswer, EnginePoll, HeldEngine, StartingEngine};
 use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
@@ -184,6 +185,7 @@ impl HostCore {
             Some(of) => session.lift(key, of, shown).ok_or(HostError::NoChatSession),
             None => Ok(()),
         })
+        .map(drop)
     }
 
     /// Has the last turn of the chat `key` go on, whatever is in the composer there.
@@ -197,24 +199,60 @@ impl HostCore {
             session.lift_to_go_on(key, &words, shown);
             Ok(())
         })
+        .map(drop)
     }
 
-    /// Sends what is in the composer of `key` after `lift`, which gets the model that is shown there.
+    /// Asks the assistant a question of the application for the user, `text` with `files`, in a chat of its own that
+    /// `window` shows from now on, in the folder that was `found` for it. When it cannot go out the window is in the new
+    /// chat there, which says why.
+    pub(in crate::application) fn ask_assistant(
+        &mut self,
+        window: WindowId,
+        (text, files): (String, Vec<AttachmentRef>),
+        found: FolderFound,
+    ) {
+        let asked = found.and_then(|(workspace, dir)| {
+            self.leave_started_chat(window, workspace.clone());
+            self.enter_chat(window, workspace.clone(), dir.clone(), None);
+            self.enter_page(window, Surface::Conversation);
+            let slot = DraftKey { window, workspace, session: None };
+            let chat = self.kernel.ids.mint_session_id().map_err(SessionError::from)?;
+            self.send_beside(slot, dir, PromptDelivery::Queue, |session, slot, _| {
+                session.lift_to_ask(slot, text, files, chat);
+                Ok(())
+            })
+        });
+        match asked {
+            Ok(Some(session)) => {
+                let slot = self.draft_key(window).map(|slot| DraftKey { session: Some(session.clone()), ..slot });
+                // The engine gets it with the question and has nothing of it to read before.
+                let started = slot.map(|slot| StartedChat { slot, session: session.clone() });
+                self.conversation.became.extend(started);
+                self.chat_is_in(window, &session);
+                self.chat_becomes(window, Some(session));
+            }
+            Ok(None) => {}
+            Err(error) => self.windows.tell(window, error),
+        }
+    }
+
+    /// Sends what is in the composer of `key` after `lift`, which gets the model that is shown there. Returns the chat it
+    /// began beside that of the composer.
     fn send_beside(
         &mut self,
         key: DraftKey,
         dir: CanonicalDirectory,
         how: PromptDelivery,
         lift: impl FnOnce(&mut SessionService, &DraftKey, Option<ModelPick>) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
+    ) -> Result<Option<SessionId>, HostError> {
         self.follow_waiting_sends();
         let shown = self.models.resolved_for(&self.chat_choice(&key, &self.settings.shared_snapshot()));
         let shown = shown.executable_target.map(|model| ModelPick { model, variant: shown.variant });
         lift(&mut self.conversation.session, &key, shown)?;
         let sent = self.send_composed(key, dir, how);
-        self.conversation.session.lower();
+        let begun = self.conversation.session.lower();
         self.follow_waiting_sends();
-        sent
+        sent.map(|()| begun)
     }
 
     fn send_composed(&mut self, key: DraftKey, dir: CanonicalDirectory, how: PromptDelivery) -> Result<(), HostError> {

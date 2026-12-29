@@ -258,6 +258,10 @@ pub struct FileCommitRequest<'a> {
     pub source: CommitSource<'a>,
 }
 
+/// The versions somebody else wrote while a file was saved, by the path of the file they belong to. Each lies beside it
+/// under its own path until the file holds the same or nobody has it any more.
+pub type KeptBeside = BTreeMap<String, Vec<String>>;
+
 /// Puts a file of an open folder in place as one step. One that is there already keeps its permissions,
 /// and one nobody may write is refused, as is one that changed.
 pub trait FileReplacePort: Send + Sync {
@@ -290,6 +294,11 @@ pub trait FileReplacePort: Send + Sync {
             Err(MutationFailure::Definite { error }) => CommitOutcome::Failed(error),
             Err(MutationFailure::Ambiguous { .. }) => CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed),
         }
+    }
+
+    /// What stays beside the files of `root` because somebody else wrote it while they were saved.
+    fn beside(&self, _root: &CanonicalDirectory) -> KeptBeside {
+        KeptBeside::new()
     }
 
     /// Recovers pending commit records from the data root only (never scans user folders).
@@ -550,6 +559,11 @@ impl FolderDisk {
     /// Recovers any pending commits recorded in the data root. Called once at application startup.
     pub fn recover_startup(&self, closes: Closes<'_>) -> Vec<RecoveryVerdict> {
         self.store.recover_pending(self.files.as_ref(), closes)
+    }
+
+    /// What somebody else wrote and lies beside the files of `root` it belongs to.
+    pub fn beside(&self, root: &CanonicalDirectory) -> KeptBeside {
+        self.store.beside(root)
     }
 
     /// The tree of `root` with the folders in `expanded` open.

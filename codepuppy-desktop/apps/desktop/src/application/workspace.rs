@@ -21,8 +21,8 @@ use codepuppy_platform::{
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FileDraft, FileError, FileSave, FileVersion, FolderChange,
-    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork, typed_directory,
-    ways_to,
+    FolderDisk, FolderNews, IdentityError, KeptBeside, ParkedPage, SaveOutcome, TreeFound, TreeLimits, WindowWork,
+    typed_directory, ways_to,
 };
 use feature_workspace::{
     ChangeAction, ChangesState, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, ProducedScope,
@@ -74,6 +74,8 @@ pub struct WorkspaceFacts {
     pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
     /// Lines omitted at the end of a cut diff for each changed path.
     pub hunks_omitted: std::collections::BTreeMap<String, usize>,
+    /// What another program wrote and lies beside the file it belongs to.
+    pub beside: KeptBeside,
 }
 
 /// The workspace scope (`LifecycleScope::Workspace`): the open workspaces, their canonical roots,
@@ -304,21 +306,28 @@ enum LookAt {
     },
 }
 
-/// What a look found; a part that could not be read leaves what the page already shows, but not that there is nothing.
-enum Found {
+/// What a look found, with what lies beside the files because another program wrote it.
+struct Found {
+    beside: KeptBeside,
+    part: FoundPart,
+}
+
+/// A part that could not be read leaves what the page already shows, but not that there is nothing.
+enum FoundPart {
     Tree(BTreeSet<String>, Result<TreeFound, DomainError>),
     Changes(Result<ChangesFound, DomainError>),
 }
 
 impl Look {
     fn run(self, root: &CanonicalDirectory) -> Found {
-        match self.at {
+        let part = match self.at {
             LookAt::Tree { folders, limits, protected } => {
                 let found = self.disk.tree(root, &folders, &limits, &closes(&protected));
-                Found::Tree(folders, found)
+                FoundPart::Tree(folders, found)
             }
-            LookAt::Changes { selected } => Found::Changes(self.disk.changes(root, &selected)),
-        }
+            LookAt::Changes { selected } => FoundPart::Changes(self.disk.changes(root, &selected)),
+        };
+        Found { beside: self.disk.beside(root), part }
     }
 }
 
@@ -643,15 +652,16 @@ impl Own<'_, WorkspaceScope> {
             return None;
         }
         let facts = self.facts.entry(workspace.clone()).or_default();
-        match found {
-            Found::Tree(asked, Ok(TreeFound { rows, protected })) => {
+        facts.beside = found.beside;
+        match found.part {
+            FoundPart::Tree(asked, Ok(TreeFound { rows, protected })) => {
                 let (files, folders) = workspace_binding::tree_items(rows, &protected, asked);
                 // Another look into those that are asked for only now is on its way.
                 facts.folders.retain(|folder, look| *look == FolderLook::Asked && !folders.contains_key(folder));
                 facts.folders.extend(folders);
                 facts.files = files;
             }
-            Found::Changes(Ok(ChangesFound { changes, shown })) => {
+            FoundPart::Changes(Ok(ChangesFound { changes, shown })) => {
                 facts.changes = workspace_binding::change_items(changes);
                 // A diff kept for a file that changed since would show what is no longer there.
                 facts.hunks.clear();
@@ -664,7 +674,7 @@ impl Own<'_, WorkspaceScope> {
                     }
                 }
             }
-            Found::Tree(asked, Err(error)) => {
+            FoundPart::Tree(asked, Err(error)) => {
                 for (folder, look) in &mut facts.folders {
                     if *look == FolderLook::Asked && asked.contains(folder) {
                         *look = FolderLook::Unreadable;
@@ -672,7 +682,7 @@ impl Own<'_, WorkspaceScope> {
                 }
                 return Some(error.into());
             }
-            Found::Changes(Err(error)) => {
+            FoundPart::Changes(Err(error)) => {
                 facts.changes.not_read(workspace_binding::error_message(&error));
                 return Some(error.into());
             }
@@ -3845,6 +3855,8 @@ mod tests {
         /// How the next write goes wrong.
         write: Mutex<Option<Fault>>,
         unreadable: AtomicBool,
+        /// What lies beside its files.
+        beside: Mutex<KeptBeside>,
     }
 
     #[derive(Clone, Copy)]
@@ -3859,10 +3871,10 @@ mod tests {
 
     impl Faulty {
         fn new() -> Arc<Self> {
-            let (writes, write, unreadable) = Default::default();
+            let (writes, write, unreadable, beside) = Default::default();
             let records = Folder::new("faulty-commits", &[]);
             let disk = crate::composition::test_system_disk(records.0.join("file-commits.json"));
-            Arc::new(Self { _records: records, disk, writes, write, unreadable })
+            Arc::new(Self { _records: records, disk, writes, write, unreadable, beside })
         }
 
         fn disk(self: &Arc<Self>) -> FolderDisk {
@@ -3899,6 +3911,10 @@ mod tests {
     }
 
     impl FileReplacePort for Faulty {
+        fn beside(&self, _: &CanonicalDirectory) -> KeptBeside {
+            self.beside.lock().unwrap().clone()
+        }
+
         fn replace(
             &self,
             root: &CanonicalDirectory,
@@ -4037,6 +4053,36 @@ mod tests {
         page.stays_for(changed, FAILED);
         page.press("workspace/file-discard");
         page.holds("b.txt", "theirs\n");
+    }
+
+    /// What another program wrote while a save was cut off or taken back lies beside the file. Its page says where from
+    /// the first look on, and that of another file does not.
+    #[test]
+    fn the_page_of_a_file_says_where_a_version_of_somebody_else_lies() {
+        let folder = Folder::new("beside", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        let faulty = Faulty::new();
+        let lie = |places: &[&str]| {
+            let places = places.iter().map(|place| (*place).to_owned()).collect();
+            *faulty.beside.lock().unwrap() = KeptBeside::from([(String::from("a.txt"), places)]);
+        };
+        lie(&[".codepuppy-stage-1"]);
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        page.open("a.txt");
+        assert_eq!(props(&page.host, page.window).beside, [".codepuppy-stage-1"]);
+        let mut other = Editing::beside(&page);
+        other.open("b.txt");
+        assert_eq!(props(&other.host, other.window).beside, [""; 0]);
+
+        // Others were first once more, and the save leaves another one.
+        page.press_entry(Message::WorkspaceFileEdit);
+        type_text(&mut page.rt, " mine");
+        faulty.next_write(Fault::Refused(FileFailure::Changed));
+        lie(&[".codepuppy-stage-1", ".codepuppy-stage-2"]);
+        page.press("workspace/file-save");
+        let shown = props(&page.host, page.window);
+        assert_eq!(shown.beside, [".codepuppy-stage-1", ".codepuppy-stage-2"]);
+        assert_eq!(shown.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileChangedOutside);
+        assert_eq!(said(&page.host, page.window), [""; 0], "it is said once, with the places");
     }
 
     /// Whoever saves over somebody else's version has seen all that goes with it, however far below what they typed.

@@ -871,6 +871,8 @@ pub struct ViewProps {
     /// The Finder shows the files of this computer.
     pub has_finder: bool,
     pub preview: PreviewPaneView,
+    /// Where what another program wrote lies, which did not go into the file the preview shows.
+    pub beside: Vec<String>,
     /// A text in Markdown is shown as it is written.
     pub shows_source: bool,
     pub edit: FileEdit,
@@ -907,6 +909,7 @@ impl ViewProps {
             folders: Vec::new(),
             has_finder: false,
             preview: PreviewPaneView::default(),
+            beside: Vec::new(),
             shows_source: false,
             edit: FileEdit::default(),
             draft: None,

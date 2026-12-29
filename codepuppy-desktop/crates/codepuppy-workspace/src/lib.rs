@@ -59,8 +59,8 @@ pub use deeplink::{
 pub use files::{
     ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
     FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, git_submodule_revision,
-    is_protected_path, uncomparable_git_revision, ways_to,
+    GitLineKind, KeptBeside, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
+    git_submodule_revision, is_protected_path, uncomparable_git_revision, ways_to,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,

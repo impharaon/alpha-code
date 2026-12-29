@@ -10,13 +10,13 @@ use codepuppy_contracts::primitives::{
 use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::components::{
-    CodeView, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status, all_files_key,
-    close_key, json_row_key, overlay_layer, popup_key, tree_row_key,
+    CodeView, InlineNotice, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status,
+    all_files_key, close_key, json_row_key, overlay_layer, popup_key, tree_row_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use codepuppy_ui::{
     Choice, ChoiceLabel, DesktopTheme, DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, I18nCatalog, Locale,
-    RenderContext, ThemeChoice, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
+    RenderContext, ThemeChoice, Tone, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
 };
 
 use super::*;
@@ -1248,6 +1248,39 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
         assert_eq!(intent_action(&props, UiIntent::Command(other)), None, "{step:?}");
         let saving = ViewProps { draft: Some(DraftView { saving: true, ..draft }), ..props };
         assert_eq!(intent_action(&saving, intent), None, "one at a time");
+    }
+}
+
+/// In the words of the conflict, once, and with the places: whether the file is read or edited.
+#[test]
+fn the_page_of_a_file_says_where_the_versions_lie_that_are_not_in_it() {
+    let words = ChoiceLabel::from(Message::WorkspaceFileChangedOutside);
+    let places = ["docs/.codepuppy-stage-1", "docs/.codepuppy-aside-2"].map(String::from).to_vec();
+    let file = Some(String::from("docs/plan.md"));
+    let preview = PreviewPaneView { file, state: PreviewPaneState::Gone, ..PreviewPaneView::default() };
+    let read = ViewProps { preview, beside: places.clone(), ..on(WorkspaceTab::Preview) };
+    let problem = DraftProblemView { message: Message::WorkspaceFileChangedOutside, step: DraftStep::Overwrite };
+    let draft = DraftView {
+        path: String::from("docs/plan.md"),
+        lines: vec![(0, String::new())],
+        line_count: 1,
+        problem: Some(problem),
+        ..DraftView::default()
+    };
+    let edited = ViewProps { draft: Some(draft), ..read.clone() };
+    for props in [read, edited] {
+        let tree = view(&props);
+        assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
+        let notice = <&InlineNotice>::try_from(tree.find("workspace/file-beside").unwrap()).unwrap();
+        assert_eq!((&notice.words, notice.tone), (&words, Tone::Warning));
+        assert!(tree.find("workspace/draft-problem").is_none());
+        let rt = runtime(tree, Locale::ZhCn);
+        let said: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+        assert!(places.iter().all(|place| said.contains(place)), "{said:?}");
+
+        let alone = view(&ViewProps { beside: Vec::new(), ..props.clone() });
+        assert!(alone.find("workspace/file-beside").is_none());
+        assert_eq!(alone.find("workspace/draft-problem").is_some(), props.draft.is_some());
     }
 }
 

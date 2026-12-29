@@ -5,19 +5,20 @@ use std::sync::Arc;
 
 use codepuppy_ui::components::{
     Button, CodeView, FileAction, InlineNotice, Item, JsonView, Mark, Markdown, MenuItem, Picture, PreviewCard,
-    PreviewFrame, PreviewLoading, PreviewPicture, Segmented, Skeleton, Stack, Status, StatusMark, TableView, file_menu,
+    PreviewFrame, PreviewLoading, PreviewPicture, Segmented, Skeleton, Stack, Status, StatusMark, TableView, Text,
+    TextSize, file_menu,
 };
 use codepuppy_ui::{BrandName, Choice, ChoiceLabel, CodeFace, IconName, Message, Node, Tone, UiIntent, nodes};
 
 use crate::review::rows;
 use crate::{
     AutoSaveStatus, CLOSE_PREVIEW_COMMAND, COPY_IMAGE_COMMAND, DISCARD_FILE_COMMAND, DRAFT_DIFF_KEY, DRAFT_KEY,
-    DRAFT_OPTION_KEY, DocumentPageView, DraftRow, DraftStep, DraftView, EDIT_FILE_COMMAND, FILE_MENU_KEY, FileEdit,
-    ImageView, IntegrityBadge, MARKDOWN_KEY, OPEN_WITH_COMMAND, OfficeKindView, PICTURE_KEY, PREVIEW_BACK_COMMAND,
-    PREVIEW_FORWARD_COMMAND, PREVIEW_RELOAD_COMMAND, PREVIEW_SURFACE_KEY, PictureView, PreviewBodyView, PreviewFormat,
-    PreviewPaneState, PreviewPaneView, QUICK_LOOK_COMMAND, READ_AS_KEY, REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND,
-    TABLES_KEY, TextLaid, VIEW_GOT_IT_COMMAND, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND,
-    ZOOM_OUT_COMMAND, typed_line,
+    DRAFT_OPTION_KEY, DocumentPageView, DraftProblemView, DraftRow, DraftStep, DraftView, EDIT_FILE_COMMAND,
+    FILE_MENU_KEY, FileEdit, ImageView, IntegrityBadge, MARKDOWN_KEY, OPEN_WITH_COMMAND, OfficeKindView, PICTURE_KEY,
+    PREVIEW_BACK_COMMAND, PREVIEW_FORWARD_COMMAND, PREVIEW_RELOAD_COMMAND, PREVIEW_SURFACE_KEY, PictureView,
+    PreviewBodyView, PreviewFormat, PreviewPaneState, PreviewPaneView, QUICK_LOOK_COMMAND, READ_AS_KEY,
+    REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND, TABLES_KEY, TextLaid, VIEW_GOT_IT_COMMAND, ViewProps, ZOOM_ACTUAL_COMMAND,
+    ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND, typed_line,
 };
 
 /// Its tab: the mark of its kind, its name and the button that closes it.
@@ -124,12 +125,25 @@ pub(crate) const fn scrolls(props: &ViewProps) -> bool {
 /// What is in the file, or the lines of it that are edited, under what is to be known of it.
 pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     let said = saved(props.auto_save).map(|said| Stack::row("workspace/preview-said").children(vec![said]).into());
+    let said = said.into_iter().chain(other_versions(props));
     let shown = match &props.draft {
         Some(draft) => vec![Stack::column("workspace/preview-draft").children(vec![editor(props, draft)]).into()],
         None => body(props),
     };
-    said.into_iter().chain(shown).collect()
+    said.chain(shown).collect()
 }
+
+/// The conflict of a save that was taken back or cut off, with where the versions lie that are not in the file.
+fn other_versions(props: &ViewProps) -> Option<Node> {
+    let places = props.beside.iter().map(|place| {
+        Text::new(format!("workspace/file-beside:{place}"), place.clone()).size(TextSize::Small).muted().into()
+    });
+    let places: Vec<Node> = places.collect();
+    let notice = InlineNotice::new(BESIDE_KEY, Tone::Warning, Message::WorkspaceFileChangedOutside);
+    (!places.is_empty()).then(|| notice.children(places).into())
+}
+
+const BESIDE_KEY: &str = "workspace/file-beside";
 
 /// How many lines stand for a document that is laid out, as in the released client.
 const LAID_OUT_LINES: usize = 6;
@@ -201,7 +215,11 @@ fn editor(props: &ViewProps, draft: &DraftView) -> Node {
         message: Message::WorkspaceFileEdit.key(),
         choices: draft.rows().iter().map(choice).collect(),
     });
-    if let Some(problem) = &draft.problem {
+    // The same words with the places stand over the edit.
+    let is_said = |problem: &&DraftProblemView| {
+        !props.beside.is_empty() && problem.message == Message::WorkspaceFileChangedOutside
+    };
+    if let Some(problem) = draft.problem.as_ref().filter(|problem| !is_said(problem)) {
         children.push(Node::Alert { key: "workspace/draft-problem", message: problem.message.key() });
     }
     if draft.incomparable {

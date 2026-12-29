@@ -20,9 +20,10 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure, Unread};
 use codepuppy_workspace::{
     COMMIT_ASIDE_PREFIX, COMMIT_PART_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_WINBAK_PREFIX, Closes, CommitJournal,
     CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, CommitSource, ExchangeResult, ExpectedTarget,
-    FileCommitRequest, FileFailure, FileReplacePort, FileVersion, FolderFilesPort, HardLinkResult, MoveAsideResult,
-    ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, TreeLimits, TreeRow,
-    UnknownCommit, commit_target, is_protected_path, recover_commit, remove_target,
+    FileCommitRequest, FileFailure, FileReplacePort, FileVersion, FolderFilesPort, HardLinkResult, KeptBeside,
+    MoveAsideResult, ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState,
+    TreeLimits, TreeRow, UnknownCommit, UnprovenWindow, commit_target, is_protected_path, recover_commit,
+    remove_target,
 };
 
 use crate::domain_stores::DocumentFile;
@@ -485,24 +486,30 @@ impl WorkspaceFileStore {
             .then(|| files.object_facts(&paths.staged).and_then(|facts| facts.identity))
             .flatten();
 
-        self.ended(commit_target(&ops, expected, &desired, staged_id), &paths, &record)
+        let outcome = commit_target(&ops, expected, &desired, staged_id);
+        self.ended(outcome, &paths, &CommitRecord { desired: Some(desired), ..record })
     }
 
-    /// What was recorded ended with `outcome`; while nobody knows how, the record stays, and this says where the file is.
+    /// What was recorded ended with `outcome`. While nobody knows how the record stays, and this says where the file is.
+    /// It stays with somebody else's version beside the file too, and this says where that is.
     fn ended(
         &self,
         outcome: CommitOutcome,
         paths: &CommitPaths,
         record: &CommitRecord,
     ) -> (CommitOutcome, Option<PathBuf>) {
-        let unknown_place = match outcome {
-            CommitOutcome::Unknown(unknown) => Some(resolve_unknown_location(paths, &record.staged_name, unknown)),
+        let place = match &outcome {
+            CommitOutcome::Unknown(unknown) => Some(resolve_unknown_location(paths, &record.staged_name, *unknown)),
+            CommitOutcome::Changed { unproven, .. } if unproven.contains(&UnprovenWindow::DisplacedVersionKept) => {
+                self.end_record(record.clone(), RecoveryVerdict::ConflictKept);
+                [&paths.staged, &paths.aside].into_iter().find(|copy| fs::symlink_metadata(copy).is_ok()).cloned()
+            }
             _ => {
                 self.remove_record(&record.id);
                 None
             }
         };
-        (outcome, unknown_place)
+        (outcome, place)
     }
 
     fn recover_one(&self, record: &CommitRecord, files: &dyn FolderFilesPort, closes: Closes<'_>) -> RecoverAttempt {
@@ -984,6 +991,20 @@ impl FileReplacePort for WorkspaceFileStore {
         self.commit_file_with_location(request, files).0
     }
 
+    fn beside(&self, root: &CanonicalDirectory) -> KeptBeside {
+        let mut beside = KeptBeside::new();
+        for record in self.recorded().records.into_iter().filter(|record| record.is_over && record.root == *root) {
+            for copy in [&record.staged_name, &record.aside_name] {
+                let copy = Path::new(&record.path).with_file_name(copy);
+                if fs::symlink_metadata(Path::new(root.as_str()).join(&copy)).is_ok() {
+                    let copies = beside.entry(record.path.clone()).or_default();
+                    copies.push(copy.to_string_lossy().into_owned());
+                }
+            }
+        }
+        beside
+    }
+
     fn recover_pending(&self, files: &dyn FolderFilesPort, closes: Closes<'_>) -> Vec<RecoveryVerdict> {
         self.recover_matching(None, files, closes, false)
     }
@@ -1131,11 +1152,19 @@ mod tests {
             outcome,
             CommitOutcome::Changed {
                 match_kind: TargetMatch::OtherContent,
-                unproven: vec![UnprovenWindow::DisplacedVersionSuperseded],
+                unproven: vec![UnprovenWindow::DisplacedVersionKept],
             }
         );
-        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs-2", "third writer must not be lost on rollback");
-        assert_eq!(fs::read_dir(&work).unwrap().count(), 1, "no temporary file left behind");
+        let kept = String::from("theirs-1");
+        assert_eq!(holds(&work), (String::from("theirs-2"), vec![kept]), "neither of the two is lost");
+        // Told of the file it belongs to, by every look from now on, and by one after the next start.
+        let next_start = store_in(&layout, Arc::new(SwapHardening), |_, _| Ok(()));
+        for store in [&store, &next_start] {
+            store.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
+            let beside = store.beside(&folder);
+            let [told] = beside["a.txt"].as_slice() else { panic!("{beside:?}") };
+            assert_eq!((beside.len(), fs::read_to_string(work.join(told)).unwrap()), (1, String::from("theirs-1")));
+        }
     }
 
     struct ThirdWriterAtRollbackExchange(std::sync::atomic::AtomicUsize);
@@ -1158,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn third_writer_racing_at_rollback_exchange_is_restored_over_older_theirs() {
+    fn third_writer_racing_at_rollback_exchange_has_the_file_and_the_older_theirs_lies_beside_it() {
         let (scratch, layout, _) = root("workspace-files-a2");
         let work = scratch.0.join("project");
         fs::create_dir_all(&work).unwrap();
@@ -1174,8 +1203,26 @@ mod tests {
             store.replace(&folder, "a.txt", Some(b"one"), b"two"),
             Err(MutationFailure::definite(FileFailure::Changed))
         );
-        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs-2");
-        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+        assert_eq!(holds(&work), (String::from("theirs-2"), vec![String::from("theirs-1")]));
+
+        // The user writes over it knowingly, and two others write in between once more: all of theirs are there.
+        let store = store_in(
+            &layout,
+            Arc::new(ThirdWriterAtRollbackExchange(std::sync::atomic::AtomicUsize::new(0))),
+            |_, _| Ok(()),
+        );
+        fs::write(&file, "two").unwrap();
+        store.replace(&folder, "a.txt", Some(b"two"), b"three").unwrap_err();
+        assert_eq!(holds(&work), (String::from("theirs-2"), vec![String::from("theirs-1"); 2]));
+        assert_eq!(store.beside(&folder)["a.txt"].len(), 2);
+        // One the user took into the file, and one they removed: neither is told of any more.
+        let last = store.beside(&folder)["a.txt"][1].clone();
+        fs::remove_file(work.join(last)).unwrap();
+        assert_eq!(store.beside(&folder)["a.txt"].len(), 1);
+        store.replace(&folder, "a.txt", Some(b"theirs-2"), b"theirs-1").unwrap();
+        store.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
+        assert_eq!(holds(&work), (String::from("theirs-1"), Vec::new()));
+        assert_eq!((store.beside(&folder).len(), store.has_records()), (0, false));
     }
 
     struct ExfatMount {
@@ -1970,7 +2017,7 @@ mod tests {
             out1,
             CommitOutcome::Changed {
                 match_kind: TargetMatch::OtherContent,
-                unproven: vec![UnprovenWindow::DisplacedVersionSuperseded],
+                unproven: vec![UnprovenWindow::DisplacedVersionKept],
             }
         );
         assert_eq!(fs::read_to_string(&ce1).unwrap(), "v2-lang-sidebar");

@@ -292,7 +292,7 @@ pub enum UnprovenWindow {
     /// instant between verifying our empty placeholder and renaming over it.
     NonExchangePlaceholderGap,
     /// A third writer replaced or deleted the target before rollback could restore an earlier displaced version.
-    DisplacedVersionSuperseded,
+    DisplacedVersionKept,
 }
 
 impl UnprovenWindow {
@@ -301,8 +301,8 @@ impl UnprovenWindow {
             Self::NonExchangePlaceholderGap => {
                 "filesystem lacks atomic exchange: brief absence after move-aside and instant between empty-placeholder check and rename"
             }
-            Self::DisplacedVersionSuperseded => {
-                "a third writer replaced or deleted the target before rollback could restore an earlier displaced version"
+            Self::DisplacedVersionKept => {
+                "a third writer replaced or deleted the target before an earlier displaced version could go back: it stays beside the target"
             }
         }
     }
@@ -602,26 +602,15 @@ pub fn commit_target(
                 ops.remove(CommitSlot::Staged);
                 return finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven });
             }
-            match rollback_swap(
-                ops,
-                Some(desired.clone()),
-                staged_id,
-                displaced.digest().cloned(),
-                displaced.identity(),
-            ) {
-                RollbackResult::Restored => {
-                    ops.remove(CommitSlot::Staged);
-                    finish_synced(ops, CommitOutcome::Changed { match_kind: m, unproven })
-                }
-                RollbackResult::Superseded => {
-                    unproven.push(UnprovenWindow::DisplacedVersionSuperseded);
-                    ops.remove(CommitSlot::Staged);
-                    CommitOutcome::Changed { match_kind: m, unproven }
-                }
-                RollbackResult::Uncertain(original_slot) => {
-                    CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot })
-                }
+            let end =
+                rollback_swap(ops, Some(desired.clone()), staged_id, displaced.digest().cloned(), displaced.identity());
+            if let RollbackResult::Uncertain(original_slot) = end {
+                return CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot });
             }
+            // What came out is ours only when nobody else wrote in between.
+            unproven.extend(leave_foreign(ops, expected, Some(desired), &[CommitSlot::Staged]));
+            let changed = CommitOutcome::Changed { match_kind: m, unproven };
+            if matches!(end, RollbackResult::Restored) { finish_synced(ops, changed) } else { changed }
         }
         ExchangeResult::TargetMissing => {
             ops.remove(CommitSlot::Staged);
@@ -636,7 +625,7 @@ pub fn commit_target(
         }
         ExchangeResult::Unsupported => {
             unproven.push(UnprovenWindow::NonExchangePlaceholderGap);
-            commit_without_exchange(ops, expected, staged_id, unproven)
+            commit_without_exchange(ops, expected, desired, staged_id, unproven)
         }
     }
 }
@@ -644,6 +633,7 @@ pub fn commit_target(
 fn commit_without_exchange(
     ops: &dyn CommitOps,
     expected: &ExpectedTarget,
+    desired: &RevisionToken,
     staged_id: Option<ObjectIdentity>,
     mut unproven: Vec<UnprovenWindow>,
 ) -> CommitOutcome {
@@ -668,10 +658,7 @@ fn commit_without_exchange(
         match place_over_placeholder(ops, CommitSlot::Aside, existing) {
             PlaceholderOutcome::Placed => finish_synced(ops, on_placed),
             PlaceholderOutcome::Occupied => {
-                if conflict_kind.is_some() {
-                    unproven.push(UnprovenWindow::DisplacedVersionSuperseded);
-                }
-                ops.remove(CommitSlot::Aside);
+                unproven.extend(leave_foreign(ops, expected, Some(desired), &[CommitSlot::Aside]));
                 CommitOutcome::Changed {
                     match_kind: conflict_kind.unwrap_or(TargetMatch::CreatedMeanwhile),
                     unproven: unproven.clone(),
@@ -695,8 +682,7 @@ fn commit_without_exchange(
                 finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven })
             }
             PlaceholderOutcome::Occupied => {
-                ops.remove(CommitSlot::Staged);
-                ops.remove(CommitSlot::Aside);
+                unproven.extend(leave_foreign(ops, expected, Some(desired), &[CommitSlot::Staged, CommitSlot::Aside]));
                 CommitOutcome::Changed { match_kind: TargetMatch::CreatedMeanwhile, unproven }
             }
             PlaceholderOutcome::Failed { err, existing_placeholder } => {
@@ -743,32 +729,44 @@ pub fn remove_target(ops: &dyn CommitOps, expected: &ExpectedTarget) -> CommitOu
     match (put_back(ops), kept) {
         (PlaceholderOutcome::Placed, kept) => finish_synced(ops, kept),
         (PlaceholderOutcome::Occupied, CommitOutcome::Changed { match_kind, .. }) => {
-            ops.remove(CommitSlot::Aside);
-            CommitOutcome::Changed { match_kind, unproven: vec![UnprovenWindow::DisplacedVersionSuperseded] }
+            let kept = leave_foreign(ops, expected, None, &[CommitSlot::Aside]);
+            CommitOutcome::Changed { match_kind, unproven: kept.into_iter().collect() }
         }
         // Nobody knows what was moved aside, or it cannot go back for now: the record stays, and so does the copy.
         _ => CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot: CommitSlot::Aside }),
     }
 }
 
-/// Ends `record` as `verdict` says without touching its target, and removes the copies nobody misses. Of one that holds
-/// neither what the commit replaced nor what it wrote, nor what the target holds, it is not known to be anywhere else:
-/// somebody else wrote it, and it stays.
-fn end_with(ops: &dyn CommitOps, record: &CommitRecord, verdict: RecoveryVerdict) -> RecoveryVerdict {
+/// Removes those of `slots` nobody misses. Of one that holds neither what was `expected` nor what was `desired`, nor what
+/// the target holds, it is not known to be anywhere else: somebody else wrote it, and it stays, which this says.
+fn leave_foreign(
+    ops: &dyn CommitOps,
+    expected: &ExpectedTarget,
+    desired: Option<&RevisionToken>,
+    slots: &[CommitSlot],
+) -> Option<UnprovenWindow> {
     let target = ops.inspect(CommitSlot::Target, true).ok();
-    let mut is_kept = false;
-    for slot in [CommitSlot::Staged, CommitSlot::Aside] {
-        let is_missed = ops.inspect(slot, true).map_or(true, |copy| {
+    let mut kept = None;
+    for slot in slots {
+        let is_missed = ops.inspect(*slot, true).map_or(true, |copy| {
             let is_in = |other: Option<&RevisionToken>| copy.digest().is_some() && copy.digest() == other;
-            let is_known = is_in(record.desired.as_ref()) || is_in(target.as_ref().and_then(TargetState::digest));
-            copy != TargetState::Absent && !is_known && compare_target(&record.expected, &copy).is_conflict()
+            let is_known = is_in(desired) || is_in(target.as_ref().and_then(TargetState::digest));
+            copy != TargetState::Absent && !is_known && compare_target(expected, &copy).is_conflict()
         });
-        if !is_missed {
-            ops.remove(slot);
+        if is_missed {
+            kept = Some(UnprovenWindow::DisplacedVersionKept);
+        } else {
+            ops.remove(*slot);
         }
-        is_kept |= is_missed;
     }
-    if is_kept { RecoveryVerdict::ConflictKept } else { verdict }
+    kept
+}
+
+/// Ends `record` as `verdict` says without touching its target, and removes the copies nobody misses.
+fn end_with(ops: &dyn CommitOps, record: &CommitRecord, verdict: RecoveryVerdict) -> RecoveryVerdict {
+    let slots = [CommitSlot::Staged, CommitSlot::Aside];
+    let kept = leave_foreign(ops, &record.expected, record.desired.as_ref(), &slots);
+    if kept.is_some() { RecoveryVerdict::ConflictKept } else { verdict }
 }
 
 /// THE single crash-recovery rule for one persisted [`CommitRecord`] from the data root.
@@ -869,12 +867,8 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
                 displaced.identity(),
             ) {
                 RollbackResult::Restored => {
-                    ops.remove(CommitSlot::Staged);
-                    if ops.sync_directory().is_ok() {
-                        RecoveryVerdict::ConflictRecovered
-                    } else {
-                        RecoveryVerdict::LeftUncertain
-                    }
+                    let verdict = end_with(ops, record, RecoveryVerdict::ConflictRecovered);
+                    if ops.sync_directory().is_ok() { verdict } else { RecoveryVerdict::LeftUncertain }
                 }
                 RollbackResult::Superseded => end_with(ops, record, RecoveryVerdict::ConflictRecovered),
                 RollbackResult::Uncertain(_) => RecoveryVerdict::LeftUncertain,
@@ -1099,6 +1093,50 @@ mod tests {
         assert_eq!(*ops.staged.borrow(), TargetState::Absent);
     }
 
+    /// However many write while a save is on its way, and however it is taken back: what another program wrote is in the
+    /// file or beside it, unless the next one wrote over it there. Only what the user saw or wrote goes.
+    #[test]
+    fn a_version_of_somebody_else_is_never_removed_by_a_save() {
+        let writes = |number, text: &'static str| -> ExchangeHook {
+            Box::new(move |ops: &MemOps| *ops.target.borrow_mut() = reg(number, text))
+        };
+        let seen = ExpectedTarget::present_digest(rev("one"), None);
+        let ends = |ops: &MemOps| {
+            let CommitOutcome::Changed { unproven, .. } = commit_target(ops, &seen, &rev("mine"), id(10)) else {
+                panic!("somebody else came first");
+            };
+            let says = |state: &RefCell<TargetState>| state.borrow().digest().cloned();
+            (unproven, [says(&ops.target), says(&ops.staged), says(&ops.aside)])
+        };
+        let (there, kept) = (|text: &str| Some(rev(text)), UnprovenWindow::DisplacedVersionKept);
+
+        // Before each of the three exchanges.
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.on_exchange.borrow_mut().extend([writes(2, "theirs"), writes(3, "later"), writes(4, "last")]);
+        assert_eq!(ends(&ops), (vec![kept], [there("last"), there("later"), None]));
+        // The second one says the same as the first, or removes the file.
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.on_exchange.borrow_mut().extend([writes(2, "theirs"), writes(3, "theirs")]);
+        assert_eq!(ends(&ops), (Vec::new(), [there("theirs"), None, None]));
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        let removes: ExchangeHook = Box::new(|ops| *ops.target.borrow_mut() = TargetState::Absent);
+        ops.on_exchange.borrow_mut().extend([writes(2, "theirs"), removes]);
+        assert_eq!(ends(&ops), (vec![kept], [None, there("theirs"), None]));
+
+        // Where nothing can be exchanged: before the file is moved aside, and right after it.
+        let gap = UnprovenWindow::NonExchangePlaceholderGap;
+        for (hooks, unproven, left) in [
+            ([Some(writes(2, "theirs")), Some(writes(3, "later"))], vec![gap, kept], ["later", "theirs"]),
+            ([Some(writes(2, "theirs")), Some(writes(3, "theirs"))], vec![gap], ["theirs", ""]),
+            ([None, Some(writes(3, "later"))], vec![gap], ["later", ""]),
+        ] {
+            let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+            (ops.unsupported_exchange, ops.around_the_move) = (true, RefCell::new(hooks));
+            let [target, aside] = left.map(|text| (!text.is_empty()).then(|| rev(text)));
+            assert_eq!(ends(&ops), (unproven, [target, None, aside]));
+        }
+    }
+
     #[test]
     fn non_exchange_placeholder_protocol_records_single_window_and_frees_staged_before_restore() {
         let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
@@ -1168,7 +1206,7 @@ mod tests {
         assert_eq!(*ops.aside.borrow(), TargetState::Absent);
     }
 
-    /// Another program writes at every moment of a removal: only what the user saw goes, and nothing stays beside it.
+    /// Another program writes at every moment of a removal: only what the user saw goes.
     #[test]
     fn a_removal_takes_only_what_was_seen_and_leaves_what_another_program_wrote() {
         let seen = ExpectedTarget::present_digest(rev("one"), None);
@@ -1180,16 +1218,17 @@ mod tests {
                 let mut ops = MemOps::new(reg(1, "one"), TargetState::Absent, TargetState::Absent);
                 (ops.unsupported_exchange, ops.around_the_move) = (is_plain, RefCell::new(hooks));
                 let out = remove_target(&ops, &seen);
-                assert_eq!(*ops.aside.borrow(), TargetState::Absent);
-                (out, ops.target.borrow().digest().cloned())
+                (out, [&ops.target, &ops.aside].map(|state| state.borrow().digest().cloned()))
             };
+            let left = |target: &str| [(!target.is_empty()).then(|| rev(target)), None];
             let gone = CommitOutcome::Saved { new_identity: None, unproven: Vec::new() };
             let changed = |unproven| CommitOutcome::Changed { match_kind: TargetMatch::OtherContent, unproven };
-            assert_eq!(removed([None, None]), (gone.clone(), None));
-            assert_eq!(removed([writes("theirs"), None]), (changed(Vec::new()), Some(rev("theirs"))));
-            assert_eq!(removed([None, writes("new")]), (gone, Some(rev("new"))), "one that is made anew stays");
-            let superseded = changed(vec![UnprovenWindow::DisplacedVersionSuperseded]);
-            assert_eq!(removed([writes("theirs"), writes("later")]), (superseded, Some(rev("later"))));
+            assert_eq!(removed([None, None]), (gone.clone(), left("")));
+            assert_eq!(removed([writes("theirs"), None]), (changed(Vec::new()), left("theirs")));
+            assert_eq!(removed([None, writes("new")]), (gone, left("new")), "one that is made anew stays");
+            let kept = changed(vec![UnprovenWindow::DisplacedVersionKept]);
+            let both = ["later", "theirs"].map(|text| Some(rev(text)));
+            assert_eq!(removed([writes("theirs"), writes("later")]), (kept, both), "and so does one before it");
         }
         let ops = MemOps::new(reg(2, "two"), TargetState::Absent, TargetState::Absent);
         assert!(matches!(remove_target(&ops, &seen), CommitOutcome::Changed { .. }));

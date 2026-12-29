@@ -1,5 +1,6 @@
 //! A whole small installation on disk, with a source of files that answers what each test tells it to.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::mpsc;
@@ -200,8 +201,12 @@ fn identity(attempt: &str) -> LaunchIdentity {
 }
 
 fn snapshot(attempt: &str, sequence: u64) -> LaunchSnapshot {
+    told(attempt, sequence, &json!({ "phase": "connected" }))
+}
+
+/// The engine says that the start `attempt` is in `state`, as the `sequence`th thing about it.
+fn told(attempt: &str, sequence: u64, state: &Value) -> LaunchSnapshot {
     let of = json!({ "directory": "/work", "server": "video", "attempt": attempt });
-    let state = json!({ "phase": "connected" });
     let snapshot = json!({ "identity": of, "sidecarGeneration": "1", "sequence": sequence, "state": state });
     serde_json::from_value(snapshot).unwrap()
 }
@@ -407,7 +412,7 @@ fn a_connector_of_the_installation_has_its_files_prepared_and_nobody_else() {
         let ended = launches.file(1, request, &|progress| lock(&heard).push(progress));
         (ended, heard.into_inner().unwrap())
     };
-    launches.changed(snapshot("two", 1));
+    launches.changed(&snapshot("two", 1));
     let (ended, heard) = ask(&bound("two", MODEL, &own, RECIPE_SHA256));
     let entry = bench.runtime().join("assets").join(MODEL).join(RECIPE_SHA256).join("tiny.onnx");
     let path = entry.to_str().unwrap().to_owned();
@@ -447,8 +452,52 @@ fn a_connector_of_the_installation_has_its_files_prepared_and_nobody_else() {
         };
         assert_eq!(fault.as_ref().map(|(error, _)| *error), Some(PinnedFileError::UnknownFile), "{what}");
     }
-    launches.changed(snapshot("three", 1));
+    launches.changed(&snapshot("three", 1));
     assert!(!launches.is_current(&identity("two")) && launches.is_current(&identity("three")));
+}
+
+/// The engine writes down what a connector said while it started, and says itself only what the start stopped at. The one
+/// is read once the other is known. Where nothing can be read of it, or something about another start, the user is told
+/// what the engine said.
+#[test]
+fn what_is_written_down_of_a_start_is_read_once_that_stopped() {
+    let bench = Bench::new("written-down", |_| Err(FileFetchFailure::Unreachable));
+    let launches = bench.launches(None);
+    let stopped = json!({ "phase": "failed", "failure": { "kind": "unknown", "detail": "exit 3" }, "diagnostic": "" });
+    let file = |attempt: &str| identity(attempt).transcript(&bench.runtime());
+    let writes = |to: &str, about: &str, said: &str| {
+        let identity = json!({ "directory": "/work", "server": "video", "attempt": about });
+        fs::create_dir_all(file(to).parent().unwrap()).unwrap();
+        fs::write(file(to), json!({ "identity": identity, "stderr": said }).to_string()).unwrap();
+    };
+    // What the user reads of the last start.
+    let known = || {
+        let starts = launches.starts();
+        starts.of("video").next().unwrap().stopped().map(|(_, known)| known.text().to_string())
+    };
+
+    assert!(!launches.changed(&told("one", 1, &json!({ "phase": "connecting" }))), "it goes on");
+    assert_eq!(known(), None);
+    assert!(launches.changed(&told("one", 2, &stopped)));
+    launches.look_into(&identity("one"));
+    assert!(known().unwrap().contains("exit 3"), "nothing is written down");
+    writes("one", "one", "no such package");
+    launches.look_into(&identity("one"));
+    assert!(known().unwrap().ends_with("no such package"), "{:?}", known());
+
+    // The engine numbers what it says of each start by itself.
+    assert!(!launches.changed(&told("two", 0, &json!({ "phase": "connecting" }))));
+    assert!(!launches.changed(&told("one", 3, &stopped)), "that one is over");
+    launches.look_into(&identity("one"));
+    assert!(launches.is_current(&identity("two")) && known().is_none());
+    assert!(launches.changed(&told("two", 1, &stopped)));
+    let much = "x".repeat(usize::try_from(MOST_WRITTEN_DOWN).unwrap());
+    for (about, said) in [("one", "of another start"), ("two", much.as_str())] {
+        writes("two", about, said);
+        launches.look_into(&identity("two"));
+        let known = known().unwrap();
+        assert!(known.contains("exit 3") && known.len() < 1024, "{about}");
+    }
 }
 
 #[test]

@@ -49,6 +49,7 @@ use codepuppy_engine::{
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_extensions::start::Starts;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
@@ -426,6 +427,10 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Whether a container is made or runs for `connector` in `folder`.
     fn contains(&self, _instance: EngineInstanceId, _folder: &str, _connector: &str) -> bool {
         false
+    }
+    /// The last start of each connector on this computer, as the engine tells of them.
+    fn starts(&self, _instance: EngineInstanceId) -> Arc<Starts> {
+        Arc::default()
     }
 }
 
@@ -1464,6 +1469,12 @@ impl LazyEngine {
     pub(crate) fn contains_in(&self, generation: EngineGeneration, folder: &str, connector: &str) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.is_some_and(|engine| self.activator.contains(engine, folder, connector))
+    }
+
+    /// The last start of each connector of the engine of `generation`.
+    pub(crate) fn starts_in(&self, generation: EngineGeneration) -> Arc<Starts> {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.map(|engine| self.activator.starts(engine)).unwrap_or_default()
     }
 
     /// Another list of models was kept: the engines that run have read the one before.

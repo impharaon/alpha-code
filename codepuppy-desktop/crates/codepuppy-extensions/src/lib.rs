@@ -59,6 +59,7 @@
 //! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
 //! * [`presses`]: what a window waits for, and where its page says so.
 //! * [`rounds`]: when what runs is looked at again without anybody pressing for it.
+//! * [`start`]: the start of a connector on this computer: how far it is, what it stopped at and what helps then.
 //! * [`written`]: the connectors the user wrote into the configuration themselves, and what engines say of them.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
@@ -123,6 +124,7 @@ pub mod sign_in;
 pub mod skill_consent;
 pub mod sources;
 pub mod standing;
+pub mod start;
 pub mod supervisor;
 pub mod wants;
 pub mod written;

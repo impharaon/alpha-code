@@ -3,7 +3,7 @@
 //! told apart from every other's, the pinned files, where the application of the user listens that a connector
 //! works in, and the container another one runs in. The engine does the rest itself, inside its fence.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,9 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::programs::brought_along;
+use codepuppy_extensions::start::{Diagnosis, Starts};
 use codepuppy_platform::addon_runners::AddonRunners;
+use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::process::EndState;
 use codepuppy_platform::programs::locate_program;
 use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
@@ -69,6 +71,10 @@ struct Leaving {
     is_contained: bool,
 }
 
+/// How much is read of what the engine wrote down of a start. Of one that said more than that the user is told what the
+/// engine named.
+const MOST_WRITTEN_DOWN: u64 = 16 * 1024 * 1024;
+
 /// The starts of the connectors of one engine, from before the engine runs until it is gone.
 pub(super) struct Launches {
     files: Arc<PinnedFiles>,
@@ -83,8 +89,8 @@ pub(super) struct Launches {
     reach: Arc<LocalReach>,
     /// The starts in a container.
     contained: Mutex<HashSet<LaunchIdentity>>,
-    /// Where the last start of each connector stands, by its folder and its name.
-    rows: Mutex<BTreeMap<(String, String), LaunchSnapshot>>,
+    /// Where the last start of each connector stands.
+    starts: Mutex<Arc<Starts>>,
     /// The starts whose connections are reported.
     leaving: Mutex<HashMap<LaunchIdentity, Leaving>>,
     /// The requests for files that are not answered, each while its flag stands.
@@ -109,7 +115,7 @@ impl Launches {
             drives: Mutex::default(),
             reach,
             contained: Mutex::default(),
-            rows: Mutex::default(),
+            starts: Mutex::default(),
             leaving: Mutex::default(),
             wanted: Mutex::default(),
         }
@@ -130,22 +136,31 @@ impl Launches {
         self.services.as_ref().map(|services| services.app_places(connector)).unwrap_or_default()
     }
 
-    /// Notes where a start stands. What arrives late says nothing.
-    pub fn changed(&self, snapshot: LaunchSnapshot) {
-        let mut rows = lock(&self.rows);
-        let of = (snapshot.identity.directory.clone(), snapshot.identity.server.clone());
-        let is_late = |known: &LaunchSnapshot| {
-            known.identity.attempt == snapshot.identity.attempt && known.sequence >= snapshot.sequence
-        };
-        if !rows.get(&of).is_some_and(is_late) {
-            rows.insert(of, snapshot);
+    /// Notes where a start stands. Whether it stopped there: something may be written down of it then.
+    pub fn changed(&self, snapshot: &LaunchSnapshot) -> bool {
+        let start = snapshot.start();
+        let has_stopped = start.obstacle().is_some();
+        Arc::make_mut(&mut lock(&self.starts)).hear(start, snapshot.sequence) && has_stopped
+    }
+
+    /// Reads what the engine wrote down of the start `identity`, which stopped.
+    pub fn look_into(&self, identity: &LaunchIdentity) {
+        let Some(root) = self.launchers().map(LauncherEnvironment::runtime_root) else { return };
+        let (file, of) = (identity.transcript(root), identity.start());
+        let written = read_named_file(&file, MOST_WRITTEN_DOWN).ok();
+        if let Some(diagnosis) = written.and_then(|(_, written)| Diagnosis::read(&written, file, &of)) {
+            Arc::make_mut(&mut lock(&self.starts)).learn(&of, diagnosis);
         }
+    }
+
+    /// The last start of each connector.
+    pub fn starts(&self) -> Arc<Starts> {
+        Arc::clone(&lock(&self.starts))
     }
 
     /// Whether `identity` is the last start of its connector.
     fn is_current(&self, identity: &LaunchIdentity) -> bool {
-        let of = (identity.directory.clone(), identity.server.clone());
-        lock(&self.rows).get(&of).is_some_and(|row| row.identity == *identity)
+        lock(&self.starts).is_last(&identity.start())
     }
 
     /// A start gave back what it had. A connector that runs goes on leaving the way it was started with, and

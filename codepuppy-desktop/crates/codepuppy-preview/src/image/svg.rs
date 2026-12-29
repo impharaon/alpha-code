@@ -17,12 +17,13 @@ const LARGEST_SCALE: f64 = 2.0;
 const LEFT_OUT: [&str; 3] = ["foreignObject", "marker", "textPath"];
 
 /// The document `source`, which says it is `size` large, as `draw` draws it for the `rooms`. `None` when nothing of it is
-/// to be seen, or not all of it.
+/// to be seen, or not all of it, or when nobody waits for it any more.
 pub(super) fn small(
     source: &[u8],
     size: Option<(u32, u32)>,
     rooms: &[PictureRoom],
     draw: DrawMedia,
+    cancel: &CancellationToken,
 ) -> Option<SmallPicture> {
     let (document, size) = (std::str::from_utf8(source).ok()?, size.unwrap_or(UNSAID));
     let is_left_out = |event| matches!(event, Event::Open(tag) if LEFT_OUT.contains(&tag.name));
@@ -30,7 +31,7 @@ pub(super) fn small(
         return None;
     }
     let drawn = draw(resized(document, size, drawn_size(size, rooms))?.as_bytes(), MediaFormat::Svg)?;
-    let picture = pixels_of(&drawn, &CancellationToken::default())?;
+    let picture = pixels_of(&drawn, cancel)?;
     let is_seen = picture.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0);
     is_seen.then_some(SmallPicture { picture, size })
 }

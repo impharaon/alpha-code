@@ -110,11 +110,10 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
 /// The pixels of `source` with no more of them than the `rooms` need that it is seen in; `None` where
 /// [`decode_picture`] has none, but for a drawing (SVG) and AVIF: those are drawn by `draw`.
 pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawMedia) -> Option<SmallPicture> {
-    let summary = ImageSummary::of(source);
+    let (summary, cancel) = (ImageSummary::of(source), CancellationToken::default());
     if summary.media() == Some(MediaFormat::Svg) {
-        return svg::small(source, summary.size, rooms, draw);
+        return svg::small(source, summary.size, rooms, draw, &cancel);
     }
-    let cancel = CancellationToken::default();
     let picture = raster_of(source, draw, &cancel)?;
     // A large AVIF is made of parts, and may say the size of one of them first.
     let size = summary.size.filter(|_| summary.is_decoded()).unwrap_or((picture.width, picture.height));
@@ -130,11 +129,11 @@ pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawMedia) -> Op
 }
 
 /// `source` as a page shows it in its own size, which has a point for each pixel. Of a drawing (SVG) that is the size it
-/// says, with two pixels for a point.
+/// says, with two pixels for a point. `None`, too, once `cancel` says that nobody waits for it.
 pub(crate) fn decode_shown(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Option<SmallPicture> {
     let summary = ImageSummary::of(source);
     if summary.media() == Some(MediaFormat::Svg) {
-        return svg::small(source, summary.size, &[PictureRoom::Whole(u32::MAX, u32::MAX)], draw);
+        return svg::small(source, summary.size, &[PictureRoom::Whole(u32::MAX, u32::MAX)], draw, cancel);
     }
     let picture = raster_of(source, draw, cancel)?;
     let size = (picture.width, picture.height);

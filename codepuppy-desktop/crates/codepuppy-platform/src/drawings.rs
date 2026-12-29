@@ -302,6 +302,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::mpsc::{Receiver, Sender};
 
+    use codepuppy_preview::MediaFormat;
+
     use super::*;
 
     const SOON: Duration = Duration::from_secs(20);
@@ -577,20 +579,33 @@ mod tests {
         assert_eq!(desk.find(&picture("")), DrawingState::Awaited, "no page shows it");
     }
 
+    /// Its memory is free for the next one then: no pixels are made of what the system still drew of it either.
     #[test]
     fn a_picture_whose_reader_does_not_end_is_lost_and_the_reader_hears_that_nobody_waits() {
-        let (tell, told) = mpsc::channel();
-        let found = read_within(Duration::from_millis(20), move |cancel| {
-            while !cancel.is_cancelled() {
-                thread::yield_now();
-            }
-            tell.send(()).ok();
-            PictureFound::Shown(DrawingState::Awaited)
-        });
+        const PIXELS: &[u8] = include_bytes!("../../codepuppy-preview/samples/pillow.png");
+        fn drawn(_: &[u8], _: MediaFormat) -> Option<Vec<u8>> {
+            Some(PIXELS.to_vec())
+        }
         let lost = PictureFound::Shown(DrawingState::Lost);
-        assert_eq!(found, lost);
-        told.recv_timeout(SOON).unwrap();
         let none = PictureFound::Shown(DrawingState::Refused("".into()));
+        // As much of an AVIF as says that it is one.
+        let photo = b"\0\0\0\x14ftypavif\0\0\0\0avif";
+        for file in [PIXELS, b"<svg width='40' height='30'></svg>", photo] {
+            let file: Arc<[u8]> = file.into();
+            let in_time = PictureFound::of(&file, drawn, false, &CancellationToken::default());
+            assert!(matches!(in_time, PictureFound::Shown(DrawingState::Drawn(_))), "{in_time:?}");
+            let (tell, told) = mpsc::channel();
+            let found = read_within(Duration::from_millis(20), move |cancel| {
+                while !cancel.is_cancelled() {
+                    thread::yield_now();
+                }
+                let too_late = PictureFound::of(&file, drawn, false, cancel);
+                tell.send(too_late.clone()).ok();
+                too_late
+            });
+            assert_eq!(found, lost);
+            assert_eq!(told.recv_timeout(SOON).unwrap(), none);
+        }
         assert_eq!(read_within(SOON, |_| PictureFound::Shown(DrawingState::Refused("".into()))), none);
         assert_eq!(read_within(SOON, |_| panic!("one that is too much")), lost);
     }

@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::admission::LedgerEntryKind;
 use crate::connection::{AuthorizationRequest, ConnectorOf};
 use crate::connector_accounts::{AccountChange, ConnectorAccounts};
+use crate::host_names::is_ours;
 use crate::standing::{Seen, Standing, Works};
 use crate::start::{Diagnosis, Obstacle, Start, StartId, StartState, Starts};
 
@@ -122,6 +124,12 @@ impl WrittenConnectors {
     /// Those that are on, by name, each with all that is written of it.
     pub const fn on(&self) -> &BTreeMap<String, Sha256Digest> {
         &self.on
+    }
+
+    /// The names they have taken, beside which a package that comes goes by another. What is called as ours stays ours.
+    pub fn names(&self) -> impl Iterator<Item = (LedgerEntryKind, &str)> {
+        let names = self.on.keys().map(|name| (LedgerEntryKind::Mcp, name.as_str()));
+        names.filter(|(kind, name)| !is_ours(*kind, name))
     }
 
     /// Keeps the `word` of an engine of the one called `name`, and what was said last of what it leaves open. Returns

@@ -74,9 +74,10 @@ impl Part<'_> {
     }
 }
 
-/// What each of the `parts` of `package` is called: as its author calls it, or, where another package or an earlier part
-/// has that name, with letters behind it. So is one from elsewhere than the catalogue, which nobody looked through, that
-/// takes a name of ours or has none that can be called. One that is installed keeps the name it has.
+/// What each of the `parts` of `package` is called: as its author calls it, or, where one of the `others` or an earlier
+/// part has that name, with letters behind it. So is one from elsewhere than the catalogue, which nobody looked through,
+/// that takes a name of ours or has none that can be called. One that is installed keeps the name it has, unless the user
+/// gave that to one they wrote themselves since.
 pub fn host_names(
     package: &PackageId,
     is_listed: bool,
@@ -85,7 +86,8 @@ pub fn host_names(
 ) -> Vec<String> {
     let mut names: Vec<Option<String>> = Vec::with_capacity(parts.len());
     for part in parts {
-        let held = part.held.filter(|held| *held == part.name || part.with_letters(package).any(|own| own == *held));
+        let is_own = |held: &&str| *held == part.name || part.with_letters(package).any(|own| own == **held);
+        let held = part.held.filter(|held| is_own(held) && !others.contains(&(part.kind, held)));
         names.push(held.map(str::to_owned));
     }
     for at in 0..parts.len() {
@@ -195,6 +197,13 @@ mod tests {
         let there = Part { held: Some("one"), ..part("b", Command, "one") };
         let names = named(&[part("new", Command, "one"), there], &[]);
         assert!(names[0].starts_with("one-") && names[1] == "one", "{names:?}");
+        // The user wrote one of that name since: theirs is what is called so.
+        let taken = named(&[Part { held: Some("notes"), ..part("c", Mcp, "notes") }], &[(Mcp, "notes")]).remove(0);
+        assert!(taken.starts_with("notes-"), "{taken}");
+        assert_eq!(
+            named(&[Part { held: Some(&taken), ..part("c", Mcp, "notes") }], &[(Mcp, "notes")]),
+            [taken.as_str()]
+        );
         // One that is called something else by its author now goes by that.
         let renamed = Part { held: Some("reviewer"), ..reviewer };
         assert_eq!(named(&[renamed], &[]), ["code-reviewer"]);

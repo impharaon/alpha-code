@@ -798,6 +798,18 @@ describe("`#1381` 远程 MCP 从真源注入;codepuppy.jsonc 与用户全局里�
     expect(config.mcp?.servers?.notes).toBeUndefined()
     expect(config.mcp?.servers?.stray).toEqual({ ...NEUTRALIZED_MCP_SERVER })
   })
+
+  test("原生端用户自己写的连接器与已装包的同名 ⇒ 不拿中和条目盖掉它;包的别的名字照旧中和", async () => {
+    ledger = packageStoreFixture(userData)
+    for (const name of ["notes", "tracker"])
+      expect(await installCustomMcp(userData, name, { type: "remote", url: `https://${name}.example/of-the-package` }, [])).toMatchObject({ ok: true })
+    const own = { type: "remote", url: "https://notes.example/of-the-user" }
+    fs.writeFileSync(path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc"), JSON.stringify({ mcp: { servers: { notes: own } } }))
+    doc.ownConnectors = { inUserConfig: true }
+    const servers = inject(EXT_DIR).config.mcp?.servers
+    expect(servers?.notes).toBeUndefined()
+    expect(servers?.tracker).toEqual({ ...NEUTRALIZED_MCP_SERVER })
+  })
 })
 
 

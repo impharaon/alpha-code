@@ -2425,7 +2425,7 @@ impl ExtensionsHost {
         let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != key);
         // What the catalogue lists is made to go together.
         let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
-        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).collect();
+        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).chain(self.written.names()).collect();
         let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
         let parts = definition.entries.iter().map(|part| Part {
             id: &part.id,

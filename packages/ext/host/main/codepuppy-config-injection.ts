@@ -28,7 +28,7 @@ import { applyWebSearchDenies } from "./cloud-web-search"
 import { codepuppyCredential } from "@opencode/util/codepuppy-credentials"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 
-import { injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER, usersMcpNames } from "./mcp-default-deny"
 
 
 
@@ -460,8 +460,10 @@ export function injectCodePuppyConfig(
     applyWebSearchDenies(config, { killSwitch })
 
     // 包 MCP 名在 fork 时内联中和(热层同样只写中和形态,§4.5);连接只由托管收敛开关。包 agent 启停只由热层表达,不在这里冻结(R10)。
+    // 原生端用户自己写的连接器与包的同名时以用户写的为准:包启用不启用都不拿中和条目盖掉它。
+    const usersOwn = usersMcpNames(bootstrap.ownConnectors?.inUserConfig ? codepuppyJsoncPath() : undefined)
     for (const pkg of readRuntimeSnapshot(codepuppyGlobalRoot())?.packages ?? []) for (const item of pkg.entries) {
-      if (!item.hostName || item.entry.kind !== "mcp") continue
+      if (!item.hostName || item.entry.kind !== "mcp" || usersOwn.has(item.hostName)) continue
       injectedMcpNames.add(item.hostName)
       config.mcp = { ...config.mcp, servers: { ...config.mcp?.servers, [item.hostName]: { ...NEUTRALIZED_MCP_SERVER } } }
     }

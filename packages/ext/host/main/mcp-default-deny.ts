@@ -101,6 +101,14 @@ export function readCodePuppyMcpServers(file: string | undefined): Record<string
   return engineMcpServers(readConfig(file, "alpha", (target) => readFileSync(target, "utf8"), (message) => console.error(message)))
 }
 
+/**
+ * 原生端里归用户自己的连接器名:写在他那份配置 `file` 里的(没有这份真源就没有)。同名的包让着它们,启用停用都不碰。
+ * `codepuppy` 开头的是本应用自己的名字(`codepuppy-extensions` 的 `is_ours`),写了也占不走。
+ */
+export function usersMcpNames(file: string | undefined): ReadonlySet<string> {
+  return new Set(Object.keys(readCodePuppyMcpServers(file)).filter((name) => !/^codepuppy/i.test(name)))
+}
+
 function readConfig(
   file: string,
   role: "alpha" | "user-global",

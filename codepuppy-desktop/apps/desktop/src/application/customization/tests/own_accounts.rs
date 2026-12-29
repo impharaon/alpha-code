@@ -291,9 +291,11 @@ fn a_connector_of_an_extension_gives_its_name_to_one_the_user_writes_and_both_sa
     }
     assert_eq!((error(&rt), configured(&desk).as_str()), (None, CONFIGURATION));
 
+    // A start tells nobody of what is on: an engine hears of it as it opens a folder, and then by the same name.
     drop(rt);
     desk.launcher.on.lock().unwrap().clear();
-    let mut rt = desk.start();
-    until(&mut rt, "nobody is told of the extension's", |_| !on().is_empty());
+    let rt = desk.start();
+    let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
+    ExtensionsHost::run_in(&extensions, &[CanonicalDirectory::new("/work").unwrap()]);
     assert_eq!(on(), [own]);
 }

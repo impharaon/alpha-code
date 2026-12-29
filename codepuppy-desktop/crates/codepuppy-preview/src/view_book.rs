@@ -360,6 +360,11 @@ mod tests {
         assert!(book.view(&view("a")).unwrap().was_blocked());
         book.is_known_to_be_blocked(&view("a"));
         assert!(!book.view(&view("a")).unwrap().was_blocked());
+        book.is_drawn(&view("a"), None, true);
+        assert!(!book.view(&view("a")).unwrap().was_blocked(), "it is the same page, and the user knows");
+        assert_eq!((book.shows(&[]).1.len(), book.shows(&on(&["a"])).0.len()), (1, 1), "it is closed and opened");
+        book.is_drawn(&view("a"), None, true);
+        assert!(book.view(&view("a")).unwrap().was_blocked(), "this one nobody was told of");
         assert!(book.is_drawn(&view("a"), Some(ViewFailure::NotDrawn), false));
         assert_eq!(book.place(&view("a"), room), None);
     }

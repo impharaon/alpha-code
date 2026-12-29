@@ -14,8 +14,8 @@
 //!   exit and on every tree check. On macOS `PROC_PIDUNIQIDENTIFIERINFO` excludes any process
 //!   forked directly by `launchd` (`p_puniqueid == 1`, such as apps opened via `open --env`), while
 //!   children left behind by an exited launcher (`ppid == 1`, `p_puniqueid != 1`) stay ours. macOS also keeps
-//!   on record who started a process (`p_orig_ppidversion`), so one that was started right before its parent
-//!   died is found although nobody had looked. What can still escape on Unix without a subreaper/cgroup is
+//!   on record who started a process (`p_puniqueid`, `p_orig_ppidversion`), so one that was started right before
+//!   its parent died is found although nobody had looked. What can still escape on Unix without a subreaper/cgroup is
 //!   what an intermediate native launcher started that strips its environment (`env -i` — or on macOS spawns
 //!   an Apple SIP platform binary whose `KERN_PROCARGS2` environment XNU redacts), creates a new process
 //!   group, and exits before any observation: nothing ties such a process to the tree, and it is never guessed.
@@ -322,9 +322,9 @@ struct UnixDescent {
     members: BTreeMap<u32, unix_sys::UnixProcess>,
     /// Process groups created by a proven member (`pgid == member.pid`), with the creator's stamp.
     groups: BTreeMap<u32, ProcessStamp>,
-    /// The versions of everything that was ever proven to belong to this tree. What one of them started names it for good,
-    /// so it is found even if nobody looked while that one was there.
-    versions: BTreeMap<u32, ProcessStamp>,
+    /// The names of everything that was ever proven to belong to this tree. What one of them started names it, so it is
+    /// found even if nobody looked while that one was there.
+    names: BTreeMap<unix_sys::Name, ProcessStamp>,
 }
 
 #[cfg(unix)]
@@ -338,7 +338,7 @@ impl UnixDescent {
             mark_entry,
             members: BTreeMap::new(),
             groups: BTreeMap::new(),
-            versions: BTreeMap::new(),
+            names: BTreeMap::new(),
         };
         if let Some(info) = unix_sys::process_of(leader_pid) {
             descent.is_led_by(info);
@@ -355,7 +355,7 @@ impl UnixDescent {
     /// `row` belongs to the tree, with its group if it leads one and that `may_be_ours`.
     fn has(&mut self, row: unix_sys::UnixProcess, may_be_ours: bool) {
         self.members.insert(row.pid, row);
-        self.versions.extend(row.version.map(|version| (version, row.stamp)));
+        self.names.extend(row.names.into_iter().flatten().map(|name| (name, row.stamp)));
         if row.pgid == row.pid && may_be_ours {
             self.groups.insert(row.pgid, row.stamp);
         }
@@ -366,7 +366,7 @@ impl UnixDescent {
         let is_after = |origin: &ProcessStamp| row.stamp.not_before(*origin);
         self.members.get(&row.ppid).is_some_and(|parent| is_after(&parent.stamp))
             || (may_be_ours && self.groups.get(&row.pgid).is_some_and(is_after))
-            || row.started_by.and_then(|by| self.versions.get(&by)).is_some_and(is_after)
+            || row.started_by.iter().flatten().filter_map(|by| self.names.get(by)).any(is_after)
     }
 
     fn from_recorded(leader_pid: u32, stamp: ProcessStamp) -> Self {
@@ -381,7 +381,7 @@ impl UnixDescent {
             mark_entry: None,
             members: BTreeMap::new(),
             groups,
-            versions: BTreeMap::new(),
+            names: BTreeMap::new(),
         }
     }
 
@@ -442,9 +442,10 @@ impl UnixDescent {
         {
             self.has(live_leader, !forbidden_pgid(live_leader.pgid));
         }
-        // One that has begun another program since is still the same one, with another version.
-        let begun = rows.iter().filter(|row| self.members.contains_key(&row.pid));
-        self.versions.extend(begun.filter_map(|row| Some((row.version?, row.stamp))));
+        // One that has begun another program since is still the same one, with another name.
+        for row in rows.iter().filter(|row| self.members.contains_key(&row.pid)) {
+            self.names.extend(row.names.into_iter().flatten().map(|name| (name, row.stamp)));
+        }
 
         let mut marked = Vec::new();
         if let Some(mark_entry) = &self.mark_entry {
@@ -558,8 +559,8 @@ impl ProcessGroupTracker {
             stamp,
             started_key: start_us / 1_000_000,
             is_born_of_system: false,
-            version: None,
-            started_by: None,
+            names: [None; 2],
+            started_by: [None; 2],
         };
         descent.members.insert(pid, synthetic);
         descent.groups.insert(pid, stamp);

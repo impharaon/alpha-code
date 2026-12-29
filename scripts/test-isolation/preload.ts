@@ -17,7 +17,7 @@ import { afterAll } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import os from "node:os"
 import { join } from "node:path"
-import { ISOLATED_KEYS, REAL_HOME_KEY, REAL_XDG_KEY, REMOVED_KEYS, TEST_ROOT_KEY, isInside } from "./env"
+import { ISOLATED_KEYS, NATIVE_STORE_KEY, REAL_HOME_KEY, REAL_XDG_KEY, REMOVED_KEYS, TEST_ROOT_KEY, isInside } from "./env"
 import { homeVariables } from "./home"
 
 if (!process.env[TEST_ROOT_KEY] && process.env.OPENCODE_TEST_HOME) {
@@ -58,3 +58,5 @@ if (!process.env[TEST_ROOT_KEY] && process.env.OPENCODE_TEST_HOME) {
   // 预载里注册的 afterAll 在整次运行结束时跑一次(实测);只有建根的进程删它,沿用它的子进程不删。
   afterAll(() => rmSync(root, { recursive: true, force: true }))
 }
+
+if (process.env[REAL_HOME_KEY]) process.env[NATIVE_STORE_KEY] ??= join(process.env[REAL_HOME_KEY], ".cache/codepuppy-native/node")

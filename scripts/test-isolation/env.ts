@@ -29,6 +29,11 @@ export const TEST_ROOT_KEY = "CODEPUPPY_TEST_ROOT"
 /** 预载第一次求值时记下的 HOME 与 XDG_*,只给守卫「不隔离会落在哪」那条已知的坏臂用;子进程继承,不覆盖。 */
 export const REAL_HOME_KEY = "CODEPUPPY_TEST_REAL_HOME"
 export const REAL_XDG_KEY = "CODEPUPPY_TEST_REAL_XDG"
+/**
+ * 真 HOME 下 Node 压缩包的存放处(`scripts/native-package/node-runtime.ts` 读它)。测试里起的引擎构建在临时 HOME 下跑,不告诉它就每次重下
+ * 53 MB。里面的东西每次使用都重新核对摘要,所以可以共用。
+ */
+export const NATIVE_STORE_KEY = "CODEPUPPY_NATIVE_STORE"
 
 export function testRoot(): string {
   const root = process.env[TEST_ROOT_KEY]

@@ -30,13 +30,21 @@ export const NODE_ARCHIVES = {
 } as const
 export type NodePlatform = keyof typeof NODE_ARCHIVES
 
-/** Archives stay here between builds. Nothing in it is believed: every use reads the digest again. */
-const CACHE = join(homedir(), ".cache/codepuppy-native/node")
+/**
+ * Archives stay here between builds. Nothing in it is believed: every use reads the digest again. A build that runs below another home,
+ * as those of the tests do, is told where the store is (`scripts/test-isolation/preload.ts`).
+ */
+const CACHE = process.env.CODEPUPPY_NATIVE_STORE ?? join(homedir(), ".cache/codepuppy-native/node")
 
-const download = async (url: string) => {
-  const answer = await fetch(url)
-  if (!answer.ok) throw new Error(`${url} answered ${answer.status}`)
-  return Buffer.from(await answer.arrayBuffer())
+/** What `url` answers with. A connection that breaks is tried once more; an answer that refuses is an answer. */
+export const download = async (url: string) => {
+  const load = async () => {
+    const answer = await fetch(url)
+    return { status: answer.status, bytes: answer.ok ? Buffer.from(await answer.arrayBuffer()) : undefined }
+  }
+  const { status, bytes } = await load().catch(load)
+  if (!bytes) throw new Error(`${url} answered ${status}`)
+  return bytes
 }
 
 /** The bytes of the archive, from the cache or from its publisher. Bytes with another digest are neither kept nor returned. */

@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use crate::admission::{LedgerEntryKind, canonical_json};
 use crate::conversion::ConvertedPlugin;
 use crate::conversion::local::package_name;
-use crate::definition::is_builtin_command;
 use crate::foreign::{
     EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, FileContent, ForeignEntry, ForeignIdentity,
     ForeignKind, ForeignScope, ForeignTool, NameConflict, PlaceId, PlaceLayout, PlaceRoot, ScanInput, ScanReport,
@@ -29,6 +28,7 @@ use crate::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, McpSkillConsentState, RemovalStamp, RemovalTracker,
     decide_install,
 };
+use crate::host_names::is_ours;
 use crate::key::PackageKey;
 use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView, SecretState};
 use crate::settings::SettingRefusal;
@@ -97,7 +97,7 @@ pub const fn can_import_entry(entry: &ForeignEntry) -> bool {
 fn is_valid_install_name(kind: ForeignKind, name: &str, taken: &BTreeSet<(ForeignKind, String)>) -> bool {
     !name.trim().is_empty()
         && !name.chars().any(char::is_control)
-        && !(kind == ForeignKind::Command && is_builtin_command(name))
+        && !is_ours(kind.part(), name)
         && !taken.contains(&(kind, name.to_owned()))
 }
 
@@ -334,7 +334,7 @@ pub fn settle_batch(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
                     .push(NameConflict::AlreadyInstalled { scope: known.scope, package_id: known.package_id.clone() });
             }
         }
-        if entry.kind == ForeignKind::Command && is_builtin_command(&entry.name) {
+        if is_ours(entry.kind.part(), &entry.name) {
             entry.conflicts.push(NameConflict::BuiltinCommand);
         }
         for (other_idx, (kind, name, tool, scope, place, source_file, identity)) in peers.iter().enumerate() {

@@ -18,7 +18,7 @@ use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Number, Value, json};
 
-use crate::admission::canonical_json;
+use crate::admission::{LedgerEntryKind, canonical_json};
 use crate::conversion::frontmatter::frontmatter;
 use crate::conversion::local::{
     CommandSyntax, ConvertedLocal, LocalFile, ServerRefusal, convert_server_with_secrets, convert_with_secrets,
@@ -234,6 +234,17 @@ pub enum ForeignKind {
     McpServer,
     Agent,
     Command,
+}
+
+impl ForeignKind {
+    /// The kind of part it becomes.
+    pub const fn part(self) -> LedgerEntryKind {
+        match self {
+            Self::McpServer => LedgerEntryKind::Mcp,
+            Self::Agent => LedgerEntryKind::Agent,
+            Self::Command => LedgerEntryKind::Command,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -285,7 +285,7 @@ fn dynamic_codes(bits: &mut BitReader<'_>) -> Option<(PrefixCode, PrefixCode)> {
 }
 
 /// Decompresses one DEFLATE stream; `None` when it is malformed or longer than `limit` bytes.
-fn inflate(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn inflate(input: &[u8], limit: usize) -> Option<Vec<u8>> {
     let mut bits = BitReader { input, at: 0 };
     let mut out: Vec<u8> = Vec::new();
     loop {

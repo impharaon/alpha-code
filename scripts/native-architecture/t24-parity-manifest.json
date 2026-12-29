@@ -167,7 +167,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "定制中心是一个页面，四个频道都在。缺来源搜索、运行时安装和回滚，逐项见 `ipc.extensions` 等条目。"
+      "gap": "定制中心是一个页面，四个频道都在，也能从外面的来源搜索、安装和检查更新。候选包上没有从外面的来源装过。还缺的逐项写在 `ipc.extensions`、`ipc.hub-install` 和 `ipc.local-import` 里。"
     },
     {
       "id": "overlay.automations",
@@ -1691,7 +1691,9 @@
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/chat_installs.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/hub.rs",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/sources/newer.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization/sources.rs"
       ],
       "requiredSymbols": [
         "accept_catalog",
@@ -1700,19 +1702,26 @@
         "confirm_request",
         "hub_view",
         "CatalogTrustV1",
-        "PackageAdmissionInput"
+        "PackageAdmissionInput",
+        "Checked",
+        "go_on_updating",
+        "read_for_chat"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_goes_from_the_catalog_to_its_tombstone_by_presses_and_a_cold_start_agrees",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_assistant_finds_a_package_and_installs_it_once_the_user_allowed_it_on_its_card",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_install_no_card_was_allowed_for_is_on_record_only_after_the_user_confirmed_it_on_the_page",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_catalog_that_cannot_be_fetched_or_verified_is_named_and_the_last_good_one_stays"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_catalog_that_cannot_be_fetched_or_verified_is_named_and_the_last_good_one_stays",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/updates.rs::what_is_newer_where_an_extension_came_from_is_found_with_one_press_and_installed_with_another",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/updates.rs::one_is_looked_for_alone_from_its_menu_and_says_so_until_its_place_answered",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/updates.rs::all_that_is_newer_is_brought_one_after_the_other",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/found.rs::what_the_assistant_finds_outside_is_installed_once_the_user_allowed_it_on_its_card"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。随应用带来的扩展跟着目录自己更新，引擎在运行时等它结束。目录里没有的，助手能当场做一个，同样在卡片上同意一次才装。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
+      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。随应用带来的扩展跟着目录自己更新，引擎在运行时等它结束。从外面的来源装的，检查更新时到它来的地方再看一次，内容真有不同才提示，点了才装；「全部更新」一个接一个。目录里没有的，助手能当场做一个，也能从外面的来源找到并安装，同样在卡片上同意一次才装。不显示包的来源证明和组成清单。对话里发起的安装在卡片上同意一次就装好，结果回给模型；候选包上走过的是改动之前的做法，这一版和从目录页安装都还没有在候选包上走过。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接。有意和 0.3.10 不同的一处：它更新一个已装的目录连接器时可以改成“只在当前项目”，原生端更新时不问装到哪里。理由有两条：0.3.10 从目录安装时也不给这个选择，只在更新时才出现；只想装到一个项目，对助手说“只在这个项目”就行。"
     },
     {
@@ -1729,21 +1738,33 @@
         "ext-sources-search",
         "ext-sources-search-progress"
       ],
-      "unservedChannels": [
-        "ext-prepare-plugin-source",
-        "ext-preflight-package-source",
-        "ext-sources-search",
-        "ext-sources-search-progress"
-      ],
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs",
         "codepuppy-desktop/features/customization/src/import.rs",
         "codepuppy-desktop/apps/desktop/src/application/local_import.rs",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/sources.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/sources/search.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/sources/desk.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/plugin_sources.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization/sources.rs"
       ],
-      "requiredSymbols": ["read_import", "import_file", "import_chosen", "convert_with_fields", "FieldLine", "LocalFile"],
+      "requiredSymbols": [
+        "read_import",
+        "import_file",
+        "import_chosen",
+        "convert_with_fields",
+        "FieldLine",
+        "LocalFile",
+        "Found",
+        "Outside",
+        "SourceDesk",
+        "SystemSources",
+        "ask_source",
+        "look_outside"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model",
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
@@ -1751,13 +1772,17 @@
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_file_chosen_in_the_window_of_the_system_is_imported_once_the_user_read_what_it_becomes",
-        "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs::each_field_is_what_the_package_has_of_it_or_is_left_behind"
+        "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs::each_field_is_what_the_package_has_of_it_or_is_left_behind",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/sources.rs::several_of_a_marketplace_are_added_from_its_address_and_stay_what_they_are_after_a_start",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/sources.rs::an_extension_with_code_is_asked_about_once_its_address_was_right",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/sources.rs::a_plugin_folder_is_chosen_in_the_window_of_the_system",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/search.rs::what_is_found_outside_is_added_where_it_stands_and_is_known_again_after_a_start",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/search.rs::a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装。不能搜索来源，也不能直接填 npm 包名。候选包上只走过连接器配置。",
-      "absentInNative": ["sources_search", "preflight_package_source"]
+      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装；在搜索框里打字，会同时到 Claude 和 Codex 的插件市场、npm 和官方 MCP 去找，找到的当场添加，缺本机程序会提醒，哪个来源没有回答会写明，能再试。运行前要用 npm 装依赖的、npm 上带代码的和用 TypeScript 写的扩展还装不了，会说明这个版本装不了。候选包上只走过连接器配置。"
     },
     {
       "id": "ipc.connectors",

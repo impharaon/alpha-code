@@ -780,6 +780,11 @@ export const authorize = (input: {
    * What is stored stays as it is until the new sign-in is complete.
    */
   readonly anew?: boolean
+  /**
+   * codepuppy(alpha-work#366): told by a login that is complete whether the service confirmed that it took back what this
+   * one replaces, which is so where there was nothing.
+   */
+  readonly tookBack?: (confirmed: boolean) => void
 }) =>
   Effect.gen(function* () {
     const fields = { server: input.name, methodID: input.methodID, oauthAttemptID: crypto.randomUUID() }
@@ -973,14 +978,16 @@ export const authorize = (input: {
       // codepuppy(I-01): the credential a completed login replaces is revoked. A cancelled/failed login never reaches here.
       // Some servers return the same token on reauthorization.
       const latest = stored ? (yield* credentials.get(stored.id))?.value : undefined
+      let confirmed = true
       if (stored && latest?.type === "oauth") {
-        yield* revoke({ name: input.name, target: input.target, credential: {
+        confirmed = yield* revoke({ name: input.name, target: input.target, credential: {
           ...latest,
           access: latest.access === credential.access ? "" : latest.access,
           refresh: latest.refresh === credential.refresh ? "" : latest.refresh,
         } })
         yield* credentials.remove(stored.id)
       }
+      input.tookBack?.(confirmed)
       return credential
     })
 

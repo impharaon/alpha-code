@@ -55,7 +55,7 @@ pub struct WrittenView {
     pub wants_sign_in: bool,
     /// They are signed in there.
     pub is_signed_in: bool,
-    /// They signed out last, and its service did not confirm that.
+    /// They signed out last or changed the account, and its service did not confirm that it took the old one back.
     pub is_unconfirmed: bool,
 }
 
@@ -94,14 +94,16 @@ pub(crate) fn words(props: &ViewProps, at: usize) -> Option<String> {
     props.written.get(at).map(|own| [own.entry.name(), own.description.as_str()].join(" "))
 }
 
-/// How a connector is, where the mark beside its name does not say it.
-fn state(own: &WrittenView) -> Option<Message> {
-    match own.status {
+/// What is wrong with a connector, or how it is where the mark beside its name does not say it.
+fn state(own: &WrittenView, say: &I18nCatalog) -> Option<ChoiceLabel> {
+    let failed_at = own.failed_at.filter(|_| own.status == RuntimeStatus::Failed);
+    let works = match own.status {
         RuntimeStatus::Ready => Some(Message::CustomizationWrittenReady),
         RuntimeStatus::Enabled => Some(Message::CustomizationStatusEnabled),
-        RuntimeStatus::Failed => own.failed_at,
-        _ => own.is_unconfirmed.then_some(Message::ConnectorAccountUnconfirmed),
-    }
+        _ => None,
+    };
+    let trouble = account::trouble(say, failed_at.map(ChoiceLabel::from), own.is_unconfirmed);
+    trouble.or(works.map(ChoiceLabel::from))
 }
 
 pub(crate) fn card(props: &ViewProps, at: usize) -> Option<Node> {
@@ -126,7 +128,7 @@ pub(crate) fn card(props: &ViewProps, at: usize) -> Option<Node> {
             let is_said = status == Status::Success || start.is_some();
             let badge = (!is_said).then(|| mark(status, word)).into_iter().collect();
             let has_stopped = start.is_some_and(|start| start.stopped.is_some());
-            let line = start.map(|start| start.line.clone().into()).or_else(|| state(own).map(ChoiceLabel::from));
+            let line = start.map(|start| start.line.clone().into()).or_else(|| state(own, &props.catalog_of()));
             let help = start.and_then(|start| start.button(&key, at));
             let sign_in = Button::new(format!("{key}:authorize"), Message::CustomizationAuthorize).sm();
             let sign_in = own.wants_sign_in.then(|| sign_in.press((AUTHORIZE, at)).into());

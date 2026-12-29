@@ -1842,8 +1842,8 @@ messages! {
     ConnectorAccount = "connector.account" { zh: "{}账户操作", en: "Account actions for {}" }
     ConnectorAccountChange = "connector.account.change" { zh: "切换账户", en: "Switch account" }
     ConnectorAccountUnconfirmed = "connector.account.unconfirmed" {
-        zh: "已在本机退出登录，但服务没有确认收回授权，可到该服务的账户里撤销",
-        en: "Signed out on this computer. The service didn’t confirm it; you can end the access in your account there."
+        zh: "原来的账户已在本机退出登录，但服务没有确认收回授权，可到该服务的账户里撤销",
+        en: "Signed out of the previous account on this computer. The service didn’t confirm it; you can end the access in that account there."
     }
     ConnectorAccountNotLeft = "connector.account.not-left" {
         zh: "未能更新登录状态，请重试",

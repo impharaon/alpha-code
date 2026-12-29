@@ -201,6 +201,29 @@ impl fmt::Debug for ConnectorWayOut {
     }
 }
 
+/// How the engine reaches one connector on this computer, which its fence keeps it from otherwise (`McpProxyBinding` of
+/// `packages/util/src/codepuppy-plugin-mcp.ts`): that one address, by a pass which only the requests to it show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorWay {
+    pub package_id: String,
+    pub entry_id: String,
+    pub generation: String,
+    pub definition_digest: String,
+    /// As the engine has it from the configuration: it goes this way for no other.
+    pub server_url: Redacted<String>,
+    pub proxy_url: String,
+    pub proxy_authorization: Redacted<String>,
+}
+
+/// Each by the name the engine has for the connector.
+pub type ConnectorWays = BTreeMap<String, [ConnectorWay; 1]>;
+
+/// What the engine shows on `ways`, for keeping it out of what is retained or shown.
+pub(crate) fn passes(ways: &ConnectorWays) -> impl Iterator<Item = &Redacted<String>> {
+    ways.values().flatten().map(|way| &way.proxy_authorization)
+}
+
 /// A container that runs, and the stream its messages travel on (`ContainerStartedV1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ContainerStarted {

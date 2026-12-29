@@ -498,8 +498,62 @@ fn a_user_signs_in_to_a_connector_they_wrote_themselves_and_leaves_it() {
     lists_it(&mut run);
     signs_in(&mut run);
 
+    // Nor does it as they change the account: the connector works with the new one, and the row says that the key from
+    // before may still count there until they see to the account again.
+    let changes = |run: &mut Run<'_>| {
+        let page = page_after(run, |rt| choose_only(rt, &menu, Message::ConnectorAccountChange));
+        assert_eq!(goes_to(&agreed(&page)), Some(200));
+        until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the sign-in", |rt| !is_open(rt));
+    };
+    changes(&mut run);
+    comes_to_say(&mut run, Message::ConnectorAccountUnconfirmed);
+    assert!(adds(&mut run, "changed").contains("it is noted"));
+    lists_it(&mut run);
+    assert_eq!(says(&run.chat).as_deref(), Some(Message::ConnectorAccountUnconfirmed.key()));
+    notes.did().keeps = false;
+    changes(&mut run);
+    comes_to_say(&mut run, Message::CustomizationWrittenReady);
+
     assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "what they wrote is theirs");
     keeps_the_keys(&run);
+    run.quits();
+}
+
+/// A program on this computer that the user wrote into their configuration, as a design tool has one. The fence keeps the
+/// engine from its port, and yet the assistant uses it: as the application starts, and after they turned it off and on.
+#[test]
+fn a_connector_the_user_wrote_on_this_computer_is_reached_from_behind_the_fence() {
+    let machine = machine("own-connector-here");
+    let program = Arc::<Mutex<Service>>::default();
+    let answers = Arc::clone(&program);
+    let origin = serve(move |asked| answers.lock().unwrap().speaks(asked, ""));
+    let server = json!({ "type": "remote", "url": format!("{origin}/{NAME}/mcp"), "headers": { "X-Team": "atelier" } });
+    let written = json!({ "mcp": { "servers": { NAME: server } } }).to_string();
+    let file = machine.world.root.compose().layout.path(LayoutKey::Config).to_path_buf();
+    write(&file, written.as_bytes());
+    let mut run = Run::start(&machine);
+    let row = written_key(&Written::Connector(NAME.to_owned()));
+    let is_ready = |rt: &Runtime<WindowShell>| {
+        let row = node(rt, &row).and_then(|row| <&DirectoryRow>::try_from(&row).ok()?.description.clone());
+        row.is_some_and(|says| words_of(&says) == Message::CustomizationWrittenReady.key())
+    };
+    let works = |run: &mut Run<'_>| {
+        go(&mut run.chat, Surface::Customization);
+        press(&mut run.chat, "app/customize-connectors");
+        until_within(&mut run.chat, ENGINE_PATIENCE, "that it works", is_ready);
+    };
+    works(&mut run);
+    assert!(adds(&mut run, "first").contains("it is noted"));
+    works(&mut run);
+    let menu = format!("{row}:menu");
+    choose_in(&mut run.chat, &menu, Message::CustomizationTurnOn);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "that it is off", |rt| !is_ready(rt));
+    choose_in(&mut run.chat, &menu, Message::CustomizationTurnOn);
+    works(&mut run);
+    assert!(adds(&mut run, "again").contains("it is noted"));
+    let program = program.lock().unwrap();
+    assert_eq!((program.calls.len(), program.teams.as_slice()), (2, &["atelier".to_owned(), "atelier".to_owned()][..]));
+    drop(program);
     run.quits();
 }
 

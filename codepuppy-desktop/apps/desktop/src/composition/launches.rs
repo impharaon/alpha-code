@@ -3,16 +3,17 @@
 //! told apart from every other's, the pinned files, where the application of the user listens that a connector
 //! works in, and the container another one runs in. The engine does the rest itself, inside its fence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::{LeaseId, Redacted};
 use codepuppy_engine::sidecar_wire::{
-    AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWayOut, EgressEvidence, LaunchHolding,
-    LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest,
-    PinnedFileSource, PreparationPhase, RuntimeDependencies,
+    AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWay, ConnectorWayOut, ConnectorWays,
+    EgressEvidence, LaunchHolding, LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery,
+    PinnedFileProgress, PinnedFileRequest, PinnedFileSource, PreparationPhase, RuntimeDependencies,
 };
 use codepuppy_extensions::container::DockerState;
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
@@ -23,7 +24,8 @@ use codepuppy_platform::addon_runners::AddonRunners;
 use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::process::EndState;
 use codepuppy_platform::programs::locate_program;
-use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
+use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, LoopbackEndpoint, PluginMcpConnector, ProxyFence};
+use codepuppy_settings::WrittenAddress;
 
 use super::computer::ComputerDriver;
 use super::containers::{ContainerSurroundings, LinePipe};
@@ -41,6 +43,9 @@ pub(super) struct ConnectorPrograms {
     /// It runs in a container.
     pub is_contained: bool,
 }
+
+/// In place of the package of a connector the user wrote themselves. A package has its source in its name (`acme:notes`).
+const OF_THE_USER: &str = "written";
 
 /// The proxy the connectors of an engine leave through.
 pub(super) struct Proxied {
@@ -94,6 +99,8 @@ pub(super) struct Launches {
     starts: Mutex<Arc<Starts>>,
     /// The starts whose connections are reported.
     leaving: Mutex<HashMap<LaunchIdentity, Leaving>>,
+    /// The ways to connectors on this computer the engine was told of last, and how often it was.
+    ways: Mutex<(u64, ConnectorWays)>,
     /// The requests for files that are not answered, each while its flag stands.
     wanted: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
@@ -118,6 +125,7 @@ impl Launches {
             contained: Mutex::default(),
             starts: Mutex::default(),
             leaving: Mutex::default(),
+            ways: Mutex::default(),
             wanted: Mutex::default(),
         }
     }
@@ -194,6 +202,52 @@ impl Launches {
         if let Some(Proxied { proxy, .. }) = self.proxied.as_ref().filter(|_| leaving.is_contained) {
             proxy.revoke_lease(leaving.lease);
         }
+    }
+
+    /// Gives the engine a way to those of the user's connectors that `read` finds on this computer, which its fence
+    /// keeps it from: to that one address and port each, by a pass no other program is shown. One that is not among
+    /// them any more leads nowhere from here on. `tell` is not called when the engine knows them all. The user agreed
+    /// to each by writing it. Read, bound and told one after another, so no older configuration comes last.
+    pub fn ways_to(
+        &self,
+        read: impl FnOnce() -> Option<BTreeMap<String, WrittenAddress>>,
+        tell: impl FnOnce(u64, ConnectorWays),
+    ) {
+        let (Some(Proxied { proxy, port, fence }), Ok(package)) = (&self.proxied, PackageId::new(OF_THE_USER)) else {
+            return;
+        };
+        let mut told = lock(&self.ways);
+        // The passes of an engine end with the start of the next one, which has its own by the same names.
+        let Some(addresses) = read().filter(|_| proxy.current_fence() == *fence) else { return };
+        let way = |(name, address): (&String, &WrittenAddress)| {
+            // The engine opens no tunnel to one (`plugin-mcp-sender.ts`), so none by `https`.
+            let url = Some(address.url.expose_secret()).filter(|url| url.starts_with("http:"))?;
+            let endpoint = LoopbackEndpoint::parse(url).ok()?;
+            let endpoint = LoopbackEndpoint { is_event_stream: address.is_event_stream, ..endpoint };
+            let connector = PluginMcpConnector { package: package.clone(), entry: name.clone() };
+            let bound = proxy.bind_plugin_mcp(*fence, connector, endpoint, address.revision).ok()?;
+            let way = ConnectorWay {
+                package_id: package.as_str().to_owned(),
+                entry_id: name.clone(),
+                generation: fence.engine_generation.get().to_string(),
+                definition_digest: format!("sha256:{}", address.revision.to_hex()),
+                server_url: address.url.clone(),
+                proxy_url: format!("http://127.0.0.1:{port}"),
+                proxy_authorization: bound.minted.proxy_authorization(),
+            };
+            Some((name.clone(), [way]))
+        };
+        let ways: ConnectorWays = addresses.iter().filter_map(way).collect();
+        let (revision, known) = &mut *told;
+        if *known == ways {
+            return;
+        }
+        for gone in known.keys().filter(|name| !ways.contains_key(*name)) {
+            proxy.revoke_connector(&package, Some(gone));
+        }
+        *revision = revision.saturating_add(1);
+        known.clone_from(&ways);
+        tell(*revision, ways);
     }
 
     /// The engine waits for the container of `identity` from here on, and may give it back.

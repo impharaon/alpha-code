@@ -66,6 +66,14 @@ pub struct AuthorizedAccount {
     pub expires_at: Option<UtcTimestamp>,
 }
 
+/// What a sign-in of the user came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    pub account: AuthorizedAccount,
+    /// The service confirmed that it took back what they were signed in with before, or that was nothing.
+    pub is_confirmed: bool,
+}
+
 /// A connector the user can have an account with the service of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ConnectorOf {
@@ -133,7 +141,7 @@ pub trait ConnectorAuthorizerPort: Send + Sync {
         turn: u64,
         request: &AuthorizationRequest,
         course: &SignInCourse,
-    ) -> Result<AuthorizedAccount, AuthorizationFailure>;
+    ) -> Result<SignedIn, AuthorizationFailure>;
 
     /// Takes back what the user signed in with to the connector of `request`: its service is told, and nothing of it is
     /// kept. The connector asks for a sign-in after that. An error when something of it is still there, or nobody knows.

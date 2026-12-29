@@ -976,9 +976,15 @@ impl ToUpstream {
 }
 
 impl EgressDialer for ToUpstream {
-    fn dial(&self, target: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
-        self.dialled.lock().unwrap().push(target.authority());
-        TcpStream::connect(self.address).map_err(|_| DialFailure::Unreachable)
+    fn dial(&self, target: &EgressTarget, scope: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+        // What is on this computer is there, and nothing outside of it.
+        let address = if scope == DialScope::OwnLoopback {
+            SocketAddr::from(([127, 0, 0, 1], target.port))
+        } else {
+            self.dialled.lock().unwrap().push(target.authority());
+            self.address
+        };
+        TcpStream::connect(address).map_err(|_| DialFailure::Unreachable)
     }
 }
 

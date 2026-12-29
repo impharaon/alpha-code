@@ -418,10 +418,10 @@ impl Found {
     }
 
     /// The plugin `name` that another tool keeps in `folder`, as the package `id`. The list of plugins that may lie beside
-    /// it is that of its marketplace.
+    /// it is that of its marketplace. That it is all of the folder tells it from what a file there says.
     pub fn kept_in(folder: &str, id: &str, name: &str, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
         let (folder, tree) = ports.read_folder(folder).map_err(SourceRefusal::Said)?;
-        let source = json!({ "kind": "folder", "locator": folder, "entryName": name });
+        let source = json!({ "kind": "folder", "locator": folder, "pluginPath": "", "entryName": name });
         Captured { tree, source }.converted(id.to_owned(), None, ports).map(|made| Self::plugin(made, ports))
     }
 
@@ -519,8 +519,21 @@ impl Market {
         Ok(Found::plugin(made, ports))
     }
 
+    fn text(&self, field: &str) -> &str {
+        self.captured.source.get(field).and_then(Value::as_str).unwrap_or_default()
+    }
+
+    /// Where its list is, by which it is found again. That of a folder of a repository is not at the root of that.
+    fn locator(&self) -> String {
+        match Address::recorded(self.text("locator"), self.text("pluginPath")) {
+            Some(Address::GitHub(place)) if !place.folder.is_empty() => place.folder_page(),
+            _ => self.text("locator").to_owned(),
+        }
+    }
+
     /// The `source` of what `entry` has at `place`, as far as it is known before that is fetched. Its `locator` is where
-    /// the list is, by which the entry is found again; its `repository` is what it is of.
+    /// the list is, by which the entry is found again; its `repository` is what it is of, and its `pluginPath` where it
+    /// lies in that.
     fn source_of(&self, entry: &Entry, place: &Place) -> Value {
         let own = &self.captured.source;
         let mut source = match place {
@@ -528,9 +541,10 @@ impl Market {
             Place::Git(place) => on_github(place),
             Place::Npm { package, .. } => json!({ "repository": format!("{NPM}/{package}") }),
         };
-        source["locator"] = own["locator"].clone();
+        source["locator"] = self.locator().into();
         if let Place::Folder(folder) = place {
-            source["pluginPath"] = folder.as_str().into();
+            let path = [self.text("pluginPath"), folder].into_iter().filter(|part| !part.is_empty());
+            source["pluginPath"] = path.collect::<Vec<_>>().join("/").into();
         }
         let is_here = own["kind"] == "folder" && matches!(place, Place::Folder(_) | Place::Command { .. });
         source["kind"] = if is_here { "folder" } else { "marketplace" }.into();

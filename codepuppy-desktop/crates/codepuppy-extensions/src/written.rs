@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::admission::LedgerEntryKind;
 use crate::connection::{AuthorizationRequest, ConnectorOf};
 use crate::connector_accounts::{AccountChange, ConnectorAccounts};
+use crate::host_names::is_ours;
 use crate::standing::{Seen, Standing, Works};
 use crate::start::{Diagnosis, Obstacle, Start, StartId, StartState, Starts};
 
@@ -25,8 +27,30 @@ pub struct WrittenConnectors {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrittenWord {
     pub seen: Seen,
-    /// The user is signed in with its service. The engine alone keeps that, and the next one goes on with it.
-    pub is_signed_in: bool,
+    /// Whether the user is signed in with its service. The engine alone keeps that, and the next one goes on with it.
+    /// `None` where the question failed, which is no answer.
+    pub is_signed_in: Option<bool>,
+}
+
+impl WrittenWord {
+    /// Whether the engine is to be asked again in a while: it may say more by then.
+    pub fn is_open(&self) -> bool {
+        self.seen.works == Works::Loading || self.is_signed_in.is_none()
+    }
+}
+
+/// Whether the user is signed in to one of them, by what one engine `said` of that in its folders: it is so in all of
+/// them. `None` where one of the questions failed and none was answered with yes.
+pub fn signed_in_by(said: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut is_known = true;
+    for said in said {
+        match said {
+            Some(true) => return said,
+            Some(false) => {}
+            None => is_known = false,
+        }
+    }
+    is_known.then_some(false)
 }
 
 /// What the user has to know of one of them wherever they are, and can do something about.
@@ -46,7 +70,7 @@ pub struct WrittenState {
     /// Its start in each folder it was started in. A service elsewhere has none.
     starts: Vec<Start>,
     pub is_signed_in: bool,
-    /// The user signed out last, and its service did not confirm that.
+    /// The user signed out last or changed the account, and its service did not confirm that it took the old one back.
     pub is_unconfirmed: bool,
 }
 
@@ -102,8 +126,17 @@ impl WrittenConnectors {
         &self.on
     }
 
-    /// Keeps the `word` of an engine of the one called `name`. Returns whether that is news.
+    /// The names they have taken, beside which a package that comes goes by another. What is called as ours stays ours.
+    pub fn names(&self) -> impl Iterator<Item = (LedgerEntryKind, &str)> {
+        let names = self.on.keys().map(|name| (LedgerEntryKind::Mcp, name.as_str()));
+        names.filter(|(kind, name)| !is_ours(*kind, name))
+    }
+
+    /// Keeps the `word` of an engine of the one called `name`, and what was said last of what it leaves open. Returns
+    /// whether that is news.
     pub fn hear(&mut self, name: &str, word: WrittenWord, present: Option<EngineGeneration>) -> bool {
+        let known = self.seen.get(name).and_then(|before| before.is_signed_in);
+        let word = WrittenWord { is_signed_in: word.is_signed_in.or(known), ..word };
         self.on.get(name) == Some(&word.seen.revision)
             && word.seen.takes_over(self.seen.get(name).map(|before| &before.seen), present)
             && self.seen.insert(name.to_owned(), word) != Some(word)
@@ -123,7 +156,7 @@ impl WrittenConnectors {
         {
             let works = if change.is_out { Works::NeedsSignIn } else { Works::Unseen };
             let seen = Seen { by, revision: *written, works };
-            self.seen.insert(name.clone(), WrittenWord { seen, is_signed_in: !change.is_out });
+            self.seen.insert(name.clone(), WrittenWord { seen, is_signed_in: Some(!change.is_out) });
         }
     }
 
@@ -144,7 +177,7 @@ impl WrittenConnectors {
             let counts = |start: &&Start| start.state != StartState::Over && !is_outdated(start);
             let starts = starts.of(name).filter(counts).cloned().collect();
             let listed = said.filter(|said| *said != Works::Unseen).unwrap_or(read);
-            let is_signed_in = word.is_some_and(|word| word.is_signed_in);
+            let is_signed_in = word.is_some_and(|word| word.is_signed_in == Some(true));
             let of = ConnectorOf::Written { name: name.clone(), written: *revision };
             let is_unconfirmed = accounts.is_unconfirmed(&of);
             (name.clone(), WrittenState { listed, starts, is_signed_in, is_unconfirmed })
@@ -175,7 +208,7 @@ mod tests {
 
     /// What an engine says of one nobody is signed in to, as it is written in `text`.
     fn said(by: Option<EngineGeneration>, text: &str, works: Works) -> WrittenWord {
-        WrittenWord { seen: Seen { by, revision: written(text), works }, is_signed_in: false }
+        WrittenWord { seen: Seen { by, revision: written(text), works }, is_signed_in: Some(false) }
     }
 
     fn of(works: &[(&str, Works)]) -> BTreeMap<String, Works> {
@@ -216,6 +249,46 @@ mod tests {
         assert!(!own.hear("search", seen("one", Works::Yes), engine));
         assert!(own.now_on(on(&[("docs", "two"), ("search", "one")]), &none));
         assert_eq!(own.works(engine, read), of(&[("docs", read), ("search", read)]), "it begins anew as well");
+    }
+
+    /// A question that failed is no answer: what was said last holds, and the engine is asked again.
+    #[test]
+    fn who_is_signed_in_stays_known_while_the_engine_does_not_say() {
+        for (said, is_signed_in) in [
+            (vec![], Some(false)),
+            (vec![Some(false), Some(false)], Some(false)),
+            (vec![Some(false), None], None),
+            (vec![None], None),
+            (vec![None, Some(true), None], Some(true)),
+        ] {
+            assert_eq!(signed_in_by(said.clone()), is_signed_in, "{said:?}");
+        }
+
+        let engine = Some(EngineGeneration::new(1));
+        let (none, mut own) = (Starts::default(), WrittenConnectors::default());
+        own.now_on(on(&[("docs", "one")]), &none);
+        let word = |works, is_signed_in| WrittenWord { is_signed_in, ..said(engine, "one", works) };
+        let is_in = |own: &WrittenConnectors| {
+            own.states(engine, Works::Unseen, &none, &ConnectorAccounts::default())["docs"].is_signed_in
+        };
+        own.hear("docs", word(Works::Yes, None), engine);
+        assert!(!is_in(&own), "nobody ever said so");
+        for (said, is_signed_in, is_open) in [
+            (word(Works::Yes, Some(true)), true, false),
+            (word(Works::Yes, None), true, true),
+            (word(Works::Failed(None), None), true, true),
+            (word(Works::Loading, Some(true)), true, true),
+            (word(Works::NeedsSignIn, Some(false)), false, false),
+            (word(Works::Yes, None), false, true),
+        ] {
+            own.hear("docs", said, engine);
+            assert_eq!((is_in(&own), said.is_open()), (is_signed_in, is_open), "{said:?}");
+        }
+        // Whoever has another connector there by now is not known to be signed in to it.
+        own.hear("docs", word(Works::Yes, Some(true)), engine);
+        own.now_on(on(&[("docs", "two")]), &none);
+        own.hear("docs", WrittenWord { is_signed_in: None, ..said(engine, "two", Works::Yes) }, engine);
+        assert!(!is_in(&own));
     }
 
     #[test]

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
-import { engineMcpServers, injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
+import { engineMcpServers, injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER, usersMcpNames } from "../../../ext/host/main/mcp-default-deny"
 
 // `#1667`:OpenCode 2 形状 —— 注入写在 `mcp.servers` 下;关掉一个 server 写完整的中和条目(2.x 按名字整条替换,
 // v1 的 lone `{enabled:false}` 叶子会被上游丢弃并出诊断)。
@@ -308,4 +308,11 @@ describe("injectMcpDefaultDeny — `#1381` codepuppy.jsonc 的 type:\"remote\" �
     expect(config.mcp).toEqual({ servers: { "my-mcp": { type: "remote", url: "https://mcp.example.com/mcp" } } })
     expect(logs).toEqual([])
   })
+})
+
+test("usersMcpNames:用户那份配置里两种写法的名字都是他自己的,本应用自己的名字占不走;没有这份真源就没有名字", () => {
+  const own = { type: "local", command: ["x"] }
+  writeFileSync(codepuppyConfigPath, JSON.stringify({ mcp: { notes: own, servers: { tracker: own, "codepuppy-word": own, CodePuppy: own } } }))
+  expect([...usersMcpNames(codepuppyConfigPath)].sort()).toEqual(["notes", "tracker"])
+  expect(usersMcpNames(undefined).size).toBe(0)
 })

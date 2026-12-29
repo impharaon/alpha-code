@@ -1737,6 +1737,35 @@ it.live("scope · an isolated package's previously enabled MCP is stopped; a val
   }),
 )
 
+// #366: in the native client the user's own connectors are in their configuration. Red before: the package that is off, or
+// isolated, switched off whatever the user had written under the name of its connector.
+it.live("scope · a connector the user wrote stays theirs beside a package's of the same name that is off or isolated", () =>
+  Effect.gen(function* () {
+    env({}, { ownConnectors: { inUserConfig: true } })
+    const { globalRoot, userConfig } = codepuppyBootstrap().paths
+    const own = (name: string, more: object = {}) => ({ type: "remote", url: `https://example.test/${name}`, ...more })
+    const servers = { notes: own("notes"), tracker: own("tracker"), unused: own("unused", { disabled: true }), borrowed: own("borrowed", { disabled: true }) }
+    publishRuntimeMembership(globalRoot, { v: 3, keys: [], scoped: [], mcp: [...Object.keys(servers), "of-a-package"].map((name) => ({ name, enabled: name === "unused" })) })
+    writeFileSync(userConfig, JSON.stringify({ mcp: { servers } }))
+    const mcp = recordingMcp({
+      ...servers,
+      // The package had taken the name while the user's was off, and its host has it point nowhere since it is off as well.
+      borrowed: { type: "remote", url: "http://127.0.0.1:1/codepuppy-mcp-disabled" },
+      "of-a-package": own("of-a-package"),
+    })
+    const isOff = () => Object.fromEntries([...mcp.servers].map(([name, config]) => [name, (config as { disabled?: boolean }).disabled === true]))
+    yield* activate(CodePuppyExt, { mcp })
+    expect(isOff()).toEqual({ notes: false, tracker: false, unused: true, borrowed: true, "of-a-package": true })
+    const projection = join(globalRoot, "runtime-snapshot.json")
+    const snapshot = JSON.parse(readFileSync(projection, "utf8")) as { revision: number; packages: { name: string; manifestDigest: unknown }[] }
+    snapshot.revision++
+    for (const pkg of snapshot.packages) if (pkg.name === "tracker" || pkg.name === "of-a-package") pkg.manifestDigest = 7
+    writeFileAtomicSync(projection, JSON.stringify(snapshot))
+    mcp.rerun()
+    expect(isOff()).toEqual({ notes: false, tracker: false, unused: true, borrowed: true, "of-a-package": true })
+  }),
+)
+
 // S11 §4.5: an unavailable snapshot withholds package state and project consent.
 for (const [label, content] of [
   ["missing", undefined],

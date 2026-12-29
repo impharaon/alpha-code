@@ -182,7 +182,8 @@ type ServerEntry = {
   reconnect?: Fiber.Fiber<void>
   // codepuppy(I-01): the scope a 403 insufficient_scope asked for; the next login requests it (codepuppy-step-up.ts).
   stepUpScope?: string
-  // codepuppy(I-01): whether the service confirmed that it took back what the last explicit disconnect logged out of.
+  // codepuppy(I-01): whether the service confirmed that it took back what the last explicit disconnect logged out of, or
+  // what the last login replaced (alpha-work#366).
   takenBack?: boolean
   // codepuppy(#2000 F9): a local process that waits for its first use (codepuppy-first-use.ts); `demanded` once a use asked for it.
   firstUse?: boolean
@@ -793,6 +794,7 @@ export const layer = (options?: Options) =>
                           integrationID,
                           methodID,
                           anew: answer["codepuppy.anew"] === true, // codepuppy(alpha-work#366): see `McpOAuth.authorize`
+                          tookBack: (confirmed) => void ((entries.get(name) ?? entry).takenBack = confirmed),
                         }).pipe(
                           Effect.provideService(Credential.Service, credentials),
                           Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, target.config.url, fetch)),

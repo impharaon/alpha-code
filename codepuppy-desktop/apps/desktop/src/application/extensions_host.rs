@@ -503,9 +503,12 @@ pub enum ConnectorWord {
 }
 
 impl ConnectorWord {
-    pub fn is_starting(&self) -> bool {
-        let (Self::OfPackage { seen, .. } | Self::Written(_, WrittenWord { seen, .. })) = self;
-        seen.works == Works::Loading
+    /// Whether the engine may say more in a while.
+    pub fn is_open(&self) -> bool {
+        match self {
+            Self::OfPackage { seen, .. } => seen.works == Works::Loading,
+            Self::Written(_, word) => word.is_open(),
+        }
     }
 }
 
@@ -513,8 +516,8 @@ impl ConnectorWord {
 pub struct ListedConnectors {
     pub by: EngineGeneration,
     pub of_packages: Vec<Works>,
-    /// Those the user wrote, each with whether it keeps a sign-in of theirs there.
-    pub written: Vec<(Works, bool)>,
+    /// Those the user wrote, each with whether it keeps a sign-in of theirs there; `None` where it did not say.
+    pub written: Vec<(Works, Option<bool>)>,
 }
 
 /// A file of a project that a window shows, as it was read.
@@ -2422,7 +2425,7 @@ impl ExtensionsHost {
         let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != key);
         // What the catalogue lists is made to go together.
         let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
-        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).collect();
+        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).chain(self.written.names()).collect();
         let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
         let parts = definition.entries.iter().map(|part| Part {
             id: &part.id,

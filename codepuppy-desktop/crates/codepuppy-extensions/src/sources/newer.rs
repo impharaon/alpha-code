@@ -10,6 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
@@ -63,6 +64,12 @@ struct Own {
 enum Place {
     Address(Address),
     Folder(String),
+    /// The plugin `name` that another tool has in `folder`, which is the package `id` here.
+    Kept {
+        folder: String,
+        id: String,
+        name: String,
+    },
     /// The package of this name.
     Npm(String),
     /// The server of this name.
@@ -163,15 +170,22 @@ impl From<SourceRefusal> for Stand {
 }
 
 impl Place {
-    /// Where what the `source` of a definition names is found again. `None` for what is from nowhere: the user typed it, or
-    /// it was taken over from a file that holds more than that.
-    fn of(source: &Value) -> Option<Self> {
+    /// Where what the `source` of the definition of the package `id` names is found again. `None` for what is from nowhere:
+    /// the user typed it, or it was taken over from a file that holds more than that.
+    fn of(source: &Value, id: &PackageId) -> Option<Self> {
         let locator = text(source, "locator")?;
         let folder = || Self::Folder(locator.to_owned());
         match text(source, "kind")? {
             "git" => Address::recorded(locator, text(source, "pluginPath").unwrap_or_default()).map(Self::Address),
             "marketplace" => Some(Address::recorded(locator, "").map_or_else(folder, Self::Address)),
-            "folder" => (text(source, "entryName").is_none() || text(source, "ecosystem").is_some()).then(folder),
+            "folder" => match text(source, "entryName").filter(|_| text(source, "ecosystem").is_none()) {
+                None => Some(folder()),
+                Some(name) => text(source, "pluginPath").map(|_| Self::Kept {
+                    folder: locator.to_owned(),
+                    id: id.as_str().to_owned(),
+                    name: name.to_owned(),
+                }),
+            },
             "npm" => Some(Self::Npm(locator.to_owned())),
             "mcp-registry" => text(source, "serverName").map(|name| Self::Registry(name.to_owned())),
             _ => None,
@@ -234,8 +248,7 @@ impl Own {
             market::Place::Command { command, .. } => Ok(match text(&market.captured.source, "commit") {
                 Some(commit) if !self.is_of(commit) => {
                     let is_known = text(&self.source, "command") == Some(command);
-                    let place = text(&market.captured.source, "locator").unwrap_or_default().to_owned();
-                    let unseen = (!is_known).then(|| Unseen { command: command.clone(), place });
+                    let unseen = (!is_known).then(|| Unseen { command: command.clone(), place: market.locator() });
                     let wanted = Wanted::Listed(Arc::clone(market), at);
                     Stand::Newer(Newer { unseen, ..self.newer(beginning(commit), wanted) })
                 }
@@ -250,7 +263,8 @@ impl Ask {
     pub fn answer(self, ports: &dyn SourcePorts) -> Answered {
         let now = self.read(ports);
         let Self { check, place, of } = self;
-        let is_listed = matches!(place, Place::Listed(..));
+        // It is the one itself: chosen from its list, or by what the other tool calls it.
+        let is_itself = matches!(place, Place::Listed(..) | Place::Kept { .. });
         let (mut stands, mut more) = (Vec::new(), Vec::new());
         for own in of {
             let stand = match &now {
@@ -262,7 +276,7 @@ impl Ask {
                     }
                 },
                 // There is no list any more.
-                Ok(Now::Plugin(_)) if !is_listed && own.entry().is_some() => Stand::Gone,
+                Ok(Now::Plugin(_)) if !is_itself && own.entry().is_some() => Stand::Gone,
                 Ok(Now::Plugin(made)) => own.beside(made),
                 Ok(Now::Market(market)) => match own.in_market(market) {
                     Ok(stand) => stand,
@@ -297,6 +311,7 @@ impl Ask {
                 return release(Hit::of_registry(&reader.read_json(&page_of(name, "latest"))?), name);
             }
             Place::Folder(folder) => Found::in_folder(folder, ports)?,
+            Place::Kept { folder, id, name } => Found::kept_in(folder, id, name, ports)?,
             Place::Listed(market, at) => market.take(*at, ports)?,
             Place::Address(address) => match official(address) {
                 Some(ecosystem) => {
@@ -315,11 +330,11 @@ impl Ask {
 }
 
 /// The ecosystem whose official marketplace is at `address`. Of most plugins its list alone says which state they are in,
-/// and all of it is tens of megabytes.
+/// and all of it is tens of megabytes. A folder of it that somebody named is looked at like any other.
 fn official(address: &Address) -> Option<Ecosystem> {
     let Address::GitHub(place) = address else { return None };
     let of = OFFICIAL.into_iter().find(|(_, repository)| *repository == place.repository);
-    of.filter(|_| place.reference == "HEAD").map(|(ecosystem, _)| ecosystem)
+    of.filter(|_| place.reference == "HEAD" && place.folder.is_empty()).map(|(ecosystem, _)| ecosystem)
 }
 
 impl Market {
@@ -375,7 +390,7 @@ impl Updates {
         let mut asks = Vec::<Ask>::new();
         for Here { key, manifest, facts, .. } in here.iter().filter(|one| !one.is_from_catalog) {
             let source = &facts.provenance.source;
-            let Some(place) = Place::of(source) else { continue };
+            let Some(place) = Place::of(source, &key.id) else { continue };
             let own = Own { key: (*key).clone(), manifest: **manifest, source: source.clone() };
             match asks.iter_mut().find(|ask| ask.place == place) {
                 Some(ask) => ask.of.push(own),

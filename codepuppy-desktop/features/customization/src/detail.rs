@@ -111,8 +111,7 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
             // What a test failed at is what the user goes by now.
             let failed_at = failed_at.filter(|_| is_on);
             let because = |at| say.filled(Message::CustomizationTestFailedBecause, say.text(at)).into();
-            let failed_at = failed_at.map(because);
-            told_first = failed_at.or_else(|| is_unconfirmed.then(|| Message::ConnectorAccountUnconfirmed.into()));
+            told_first = account::trouble(&say, failed_at.map(because), is_unconfirmed);
         }
         let (word, status) = standing(package, part);
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());

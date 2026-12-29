@@ -505,6 +505,8 @@ pub struct LoopbackEndpoint {
     pub host: LoopbackHost,
     pub port: u16,
     pub path: String,
+    /// It speaks in an event stream, whose first event names the path it is written to, on the same port.
+    pub is_event_stream: bool,
 }
 
 impl LoopbackEndpoint {
@@ -535,12 +537,13 @@ impl LoopbackEndpoint {
             .find(|candidate| candidate.matches(&target.host))
             .ok_or(ProxyBindError::NotLoopback)?;
         let path = if path.is_empty() { String::from("/") } else { path.to_owned() };
-        Ok(Self { secure, host, port: target.port, path })
+        Ok(Self { secure, host, port: target.port, path, is_event_stream: false })
     }
 
-    fn admits_forward(&self, target: &EgressTarget, path_and_query: &str) -> bool {
+    fn admits_forward(&self, target: &EgressTarget, method: &str, path_and_query: &str) -> bool {
         let path = path_and_query.split('?').next().unwrap_or_default();
-        !self.secure && self.host.matches(&target.host) && self.port == target.port && self.path == path
+        let is_meant = self.path == path || self.is_event_stream && method == "POST";
+        !self.secure && self.host.matches(&target.host) && self.port == target.port && is_meant
     }
 
     fn admits_tunnel(&self, target: &EgressTarget) -> bool {
@@ -1046,8 +1049,8 @@ impl EgressProxyHost {
         };
         let target = head.target.clone();
         match (&record.scope, &head.form) {
-            (LeaseScope::PluginMcp { endpoint, .. }, ProxyRequestForm::AbsoluteHttp { path_and_query, .. }) => {
-                if endpoint.admits_forward(&target, path_and_query) {
+            (LeaseScope::PluginMcp { endpoint, .. }, ProxyRequestForm::AbsoluteHttp { method, path_and_query }) => {
+                if endpoint.admits_forward(&target, method, path_and_query) {
                     GateVerdict::ForwardPluginMcp { lease, target }
                 } else {
                     GateVerdict::Refuse(GateRefusal::OutsideBinding)
@@ -2652,6 +2655,23 @@ mod tests {
             "the superseded bearer is dead"
         );
 
+        // One that speaks in an event stream is written to where the stream says, on its port and nowhere else.
+        let stream = PluginMcpConnector { package: PackageId::new("pkg").unwrap(), entry: String::from("stream") };
+        let speaks = LoopbackEndpoint::parse("http://localhost:8125/sse").unwrap();
+        let speaks = LoopbackEndpoint { is_event_stream: true, ..speaks };
+        let bound = proxy.bind_plugin_mcp(fence(1, 1), stream, speaks, digest).unwrap();
+        let token = bound.minted.token.expose_secret().clone();
+        for (asked, is_let) in [
+            ("GET http://localhost:8125/sse", true),
+            ("POST http://localhost:8125/messages?session=1", true),
+            ("GET http://localhost:8125/messages", false),
+            ("POST http://localhost:8126/messages", false),
+        ] {
+            let head = format!("{asked} HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\n\r\n");
+            let verdict = proxy.admit(head.as_bytes(), &Unreachable);
+            assert_eq!(matches!(verdict, GateVerdict::ForwardPluginMcp { .. }), is_let, "{asked}: {verdict:?}");
+        }
+
         let secure = LoopbackEndpoint::parse("https://[::1]:9443/mcp").unwrap();
         let other = PluginMcpConnector { package: PackageId::new("pkg").unwrap(), entry: String::from("other") };
         let tls = proxy.bind_plugin_mcp(fence(1, 1), other, secure, digest).unwrap();
@@ -2689,7 +2709,13 @@ mod tests {
         let endpoint = LoopbackEndpoint::parse("http://127.0.0.1/mcp?x#y").unwrap();
         assert_eq!(
             endpoint,
-            LoopbackEndpoint { secure: false, host: LoopbackHost::Ipv4, port: 80, path: String::from("/mcp") }
+            LoopbackEndpoint {
+                secure: false,
+                host: LoopbackHost::Ipv4,
+                port: 80,
+                path: String::from("/mcp"),
+                is_event_stream: false,
+            }
         );
         let proxy = host();
         let connector = PluginMcpConnector { package: PackageId::new("pkg").unwrap(), entry: String::from("srv") };

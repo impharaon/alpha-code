@@ -36,7 +36,7 @@ use codepuppy_extensions::change::{
     ListedConnector, PrepareAction, PutNext, SendOutcome,
 };
 use codepuppy_extensions::connection::{
-    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf,
+    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort, ConnectorOf, SignedIn,
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH};
@@ -49,6 +49,7 @@ use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
 use codepuppy_extensions::sign_in::{AddressRefusal, SignInCourse, SignInFailure, SignInFault, SignInWish};
 use codepuppy_extensions::standing::Works;
 use codepuppy_extensions::start::Starts;
+use codepuppy_extensions::written::signed_in_by;
 use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 
@@ -641,8 +642,12 @@ impl EngineConnectors {
     /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in, and of each connector
     /// that is there under a name of `written` and came with no package, by the folders it has open.
     fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch], written: &[String]) -> ListedConnectors {
-        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![(Vec::new(), false); written.len()]);
-        for folder in self.folders(engine).unwrap_or_default() {
+        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![(Vec::new(), Vec::new()); written.len()]);
+        let folders = self.folders(engine);
+        if folders.is_err() {
+            own.iter_mut().for_each(|(_, accounts)| accounts.push(None));
+        }
+        for folder in folders.unwrap_or_default() {
             let is_owned = |launch: &ConnectorLaunch| {
                 let Some(name) = name_of(launch) else { return false };
                 let setup = launch.turned_on().map(|turn| turn.setup);
@@ -658,7 +663,10 @@ impl EngineConnectors {
             if here.peek().is_none() && written.is_empty() {
                 continue;
             }
-            let Ok(listed) = engine.connectors(&folder) else { continue };
+            let Ok(listed) = engine.connectors(&folder) else {
+                own.iter_mut().for_each(|(_, accounts)| accounts.push(None));
+                continue;
+            };
             for (launch, said) in here {
                 let Some(name) = name_of(launch) else { continue };
                 let found = listed.get(name);
@@ -670,18 +678,19 @@ impl EngineConnectors {
                     said.push(self.works(engine.generation(), launch, found));
                 }
             }
-            for (name, (said, is_signed_in)) in written.iter().zip(&mut own) {
+            for (name, (said, accounts)) in written.iter().zip(&mut own) {
                 let is_the_users = |found: &&EngineConnector| {
                     self.registrations().is_the_users(&place_of(engine, name, &folder), listed_of(Some(found)))
                 };
                 let Some(found) = listed.get(name).filter(is_the_users) else { continue };
                 said.push(said_by(found));
                 // No ledger has that, and it is so in every folder.
-                let has_account = found.signs_in() && found.state != ConnectorState::NeedsAuth;
-                *is_signed_in = *is_signed_in || has_account && engine.is_signed_in(found) == Ok(true);
+                if found.signs_in() && found.state != ConnectorState::NeedsAuth {
+                    accounts.push(engine.is_signed_in(found).ok());
+                }
             }
         }
-        let own = own.into_iter().map(|(said, is_signed_in)| (Works::of_folders(said), is_signed_in));
+        let own = own.into_iter().map(|(said, accounts)| (Works::of_folders(said), signed_in_by(accounts)));
         ListedConnectors {
             by: engine.generation(),
             of_packages: said.into_iter().map(Works::of_folders).collect(),
@@ -992,11 +1001,11 @@ impl ConnectorAuthorizerPort for EngineConnectors {
         turn: u64,
         request: &AuthorizationRequest,
         course: &SignInCourse,
-    ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+    ) -> Result<SignedIn, AuthorizationFailure> {
         if !self.is_turn(turn) {
             return Err(AuthorizationFailure::Cancelled);
         }
-        self.on_engine(|engine| {
+        let ended = self.on_engine(|engine| {
             let (connector, was_off_at) = self.to_sign_in(engine, request).map_err(unanswered)?;
             let sign_in = engine.start_sign_in(&connector, course.now().is_anew()).map_err(|refused| match refused {
                 SignInRefusal::Read(error) => unanswered(error),
@@ -1005,26 +1014,28 @@ impl ConnectorAuthorizerPort for EngineConnectors {
             let ended = sign_in.and_then(|sign_in| {
                 // It may have ended by itself, and the engine lets one expire that this cannot reach. What the user had
                 // finished by then the engine keeps, and so it counts.
-                let ended = self
-                    .wait_for_user(engine, &sign_in, turn, course)
-                    .or_else(|why| if engine.give_up_sign_in(&sign_in) == Ok(true) { Ok(()) } else { Err(why) });
-                ended.and_then(|()| self.takes_effect(engine, &connector, turn, course))
+                self.wait_for_user(engine, &sign_in, turn, course)
+                    .or_else(|why| if engine.give_up_sign_in(&sign_in) == Ok(true) { Ok(()) } else { Err(why) })?;
+                let is_confirmed = engine.took_back_before(&connector, &sign_in);
+                self.takes_effect(engine, &connector, turn, course)?;
+                Ok(is_confirmed)
             });
             if let Some(place) = was_off_at {
                 // A sign-in switches nothing on for good: its package does that once it may run.
                 self.turn_off(engine, &place, Some(&connector)).ok();
             }
             ended
-        })
-        .unwrap_or_else(|| Err(SignInFault::OutOfReach.into()))?;
-        Ok(AuthorizedAccount {
+        });
+        let is_confirmed = ended.unwrap_or_else(|| Err(SignInFault::OutOfReach.into()))?;
+        let account = AuthorizedAccount {
             handler_id: HANDLER.to_owned(),
             service_id: request.service_id().to_owned(),
             // The engine does not learn who signed in, and keeps one sign-in for each connector.
             account_label: request.connector.clone(),
             reuse_key: request.service_id().to_owned(),
             expires_at: None,
-        })
+        };
+        Ok(SignedIn { account, is_confirmed })
     }
 }
 

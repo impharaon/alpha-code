@@ -275,6 +275,13 @@ impl Reach {
 /// How a request begins that has a package manager run outside of the fence.
 const PACKAGE_MANAGER: &[u8] = b"POST /codepuppy/package-manager/process ";
 
+/// Whether a request that begins like this is one for the proxy: a tunnel, a package manager, or a request with the
+/// whole address of a connector on this computer.
+fn is_for_the_proxy(head: &[u8]) -> bool {
+    let asked = head.split(|byte| *byte == b' ').nth(1);
+    head.starts_with(b"CONNECT") || head == PACKAGE_MANAGER || asked.is_some_and(|asked| asked.starts_with(b"http://"))
+}
+
 /// The port an engine reaches in its fence.
 pub struct Gateway {
     port: u16,
@@ -301,7 +308,7 @@ impl Serving {
         // The application's helper writes the head of its request at once, as every client here does.
         let mut head = [0; PACKAGE_MANAGER.len()];
         let known = stream.peek(&mut head)?;
-        if !head[..known].starts_with(b"CONNECT") && head[..known] != *PACKAGE_MANAGER {
+        if !is_for_the_proxy(&head[..known]) {
             return exchange(stream, &|asked| self.answer(asked));
         }
         self.tunnels.fetch_add(1, Ordering::SeqCst);

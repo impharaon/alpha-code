@@ -138,6 +138,46 @@ fn a_skill_and_a_plugin_are_brought_over_with_one_press_and_the_other_tools_keep
     );
 }
 
+/// The other tool brings its plugin up to date in place while the list is open. The user hears of the hook it has now
+/// before that is installed, and what they chose beside it is there after the first press.
+#[test]
+fn a_plugin_that_changed_since_it_was_listed_is_shown_as_it_is_now_before_it_is_brought_over() {
+    let (fx, desk) = (ForeignFixture::new("takeover-changed"), Desk::new("takeover-changed"));
+    let kit = fx.home.join(".claude/plugins/cache/official/feature-dev/1.0.0");
+    let installs = json!({ "version": 2, "plugins": {
+        "feature-dev@official": [{ "scope": "user", "installPath": kit, "version": "1.0.0" }],
+    } });
+    fx.put(&fx.home.join(".claude/plugins/installed_plugins.json"), installs.to_string().as_bytes());
+    fx.put(&kit.join(".claude-plugin/plugin.json"), br#"{ "name": "feature-dev", "version": "1.0.0" }"#);
+    fx.put(&kit.join("commands/feature-dev.md"), b"---\ndescription: Feature\n---\nBuild $ARGUMENTS.\n");
+    fx.put(&fx.home.join(".claude/skills/notes/SKILL.md"), skill("notes", "Note it.").as_bytes());
+
+    let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+    press(&mut rt, "app/customize-packages");
+    open_foreign_import(&mut rt);
+    let row = |rt: &Runtime<WindowShell>| props_of(rt).foreign.rows[at(rt, "feature-dev")].clone();
+    let says = |row: &ForeignRowView| row.notes.iter().map(told).collect::<Vec<_>>();
+    assert_eq!((says(&row(&rt)), row(&rt).selected), (Vec::new(), true));
+
+    let hook = json!({ "hooks": [{ "type": "command", "command": "echo on" }] });
+    let hooks = json!({ "hooks": { "SessionStart": [hook] } });
+    fx.put(&kit.join("hooks/hooks.json"), hooks.to_string().as_bytes());
+    press(&mut rt, FOREIGN_IMPORT_KEY);
+    assert_eq!((error(&rt), desk.installed_count()), (None, 1), "nothing of the plugin is there");
+    assert_eq!((given(&desk, "skill"), given(&desk, "command")), (vec!["notes".into()], Vec::new()));
+    let now = row(&rt);
+    let changed = Message::CustomizationForeignFailChanged.into();
+    assert_eq!((now.failure.as_ref(), &now.status, now.selected), (Some(&changed), &ForeignRowStatus::New, true));
+    assert_eq!(says(&now), ["会自动运行：1 个 hooks"]);
+    assert_eq!(status(&rt, "notes"), ForeignRowStatus::Imported);
+
+    press(&mut rt, FOREIGN_IMPORT_KEY);
+    assert_eq!((error(&rt), desk.installed_count(), props_of(&rt).dialog), (None, 2, None));
+    assert_eq!(given(&desk, "command"), ["feature-dev"]);
+    open_foreign_import(&mut rt);
+    assert_eq!(status(&rt, "feature-dev"), ForeignRowStatus::Imported);
+}
+
 /// A plugin that brings code has a press of its own, which leads to the question a plugin from a folder has: what it is
 /// and that its code runs. Until the user allows that there is nothing of it, and to say no leaves the list as it was.
 #[test]

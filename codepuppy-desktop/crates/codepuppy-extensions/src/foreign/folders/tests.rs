@@ -6,6 +6,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope};
 use codepuppy_contracts::ports::MonotonicInstant;
 
 use super::*;
+use crate::assistant::RunsItself;
 use crate::conversion::plugin::{Node, Tree};
 use crate::foreign_import::{
     CommittedForeignPackage, ForeignBatchItem, ForeignFailure, ForeignImportSession, ForeignRowState,
@@ -439,5 +440,45 @@ fn a_plugin_with_code_is_asked_about_by_itself_and_never_goes_with_the_others() 
     disk.files.retain(|path, _| !path.starts_with(&harmless));
     disk.put(&format!("{harmless}/package.json"), r#"{ "name": "harmless", "main": "./index.js" }"#);
     disk.put(&format!("{harmless}/index.js"), "export default async () => ({})\n");
-    assert_eq!(chosen(&disk, &before)[1].plugin, Err(ForeignFailure::InvalidDefinition));
+    assert_eq!(chosen(&disk, &before)[1].plugin, Err(ForeignFailure::Changed));
+}
+
+/// The other tool brings its plugin up to date in the folder it has, between the list and the press.
+#[test]
+fn a_plugin_is_brought_over_as_it_was_listed_or_not_at_all() {
+    let mut disk = Disk::default();
+    disk.skill("/me/.claude/skills/notes", "notes");
+    plugin_in(&mut disk, FEATURE_DEV, "feature-dev");
+    claude_with(&mut disk, json!([{ "scope": "user", "installPath": FEATURE_DEV }]));
+    let runs = |session: &ForeignImportSession| match &session.rows()[1].entry.outcome {
+        EntryOutcome::Importable(item) => item.runs_itself,
+        why => panic!("{why:?}"),
+    };
+    let before = session(&disk, Vec::new());
+    assert_eq!(runs(&before), RunsItself::default());
+    assert!(chosen(&disk, &before)[1].plugin.is_ok(), "it is what was listed");
+
+    let hooks = json!({ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "echo on" }] }] } });
+    let command = "---\ndescription: Feature\n---\nBuild something else.\n";
+    let changes = [
+        ("a hook", "hooks/hooks.json", Some(hooks.to_string())),
+        ("another text", "commands/feature-dev.md", Some(command.to_owned())),
+        ("it is gone", "", None),
+    ];
+    for (what, path, now) in changes {
+        let mut disk = disk.clone();
+        match now {
+            Some(text) => disk.put(&format!("{FEATURE_DEV}/{path}"), &text),
+            None => disk.files.retain(|path, _| !path.starts_with(FEATURE_DEV)),
+        }
+        let items = chosen(&disk, &before);
+        assert!(items[0].plugin.is_ok(), "{what}: the skill goes on");
+        assert_eq!(items[1].plugin, Err(ForeignFailure::Changed), "{what}");
+    }
+
+    // The list that follows names the hook, and the next press brings over what that one says.
+    disk.put(&format!("{FEATURE_DEV}/hooks/hooks.json"), &hooks.to_string());
+    let after = session(&disk, Vec::new());
+    assert_eq!(runs(&after), RunsItself { hooks: 1, ..RunsItself::default() });
+    assert!(chosen(&disk, &after)[1].plugin.is_ok());
 }

@@ -189,7 +189,7 @@ fn plugin(
     let Found::Plugin(found) = found else { return Err(UnimportableReason::Source(SourceRefusal::Nothing)) };
     let ConvertedLocal { plugin, secrets } = found.made;
     let definition = plugin.definition.clone();
-    plugin.accept().map_err(UnimportableReason::RejectedPackage)?;
+    let accepted = plugin.accept().map_err(UnimportableReason::RejectedPackage)?;
     let item = ImportableItem {
         env_references: collect_env_references(&definition["entries"]),
         content_fingerprint: plugin_fingerprint(&definition),
@@ -199,6 +199,7 @@ fn plugin(
         disabled_in_source: false,
         tool_filter: SourceToolFilter::default(),
         resolved_agent: None,
+        runs_itself: RunsItself::of(&accepted.definition),
         folder: Some(folder),
     };
     Ok((name, item))

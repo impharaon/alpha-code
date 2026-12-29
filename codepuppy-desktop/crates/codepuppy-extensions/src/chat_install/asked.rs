@@ -313,7 +313,7 @@ mod tests {
     use codepuppy_contracts::entities::{ApprovalRequestId, SessionId};
 
     use super::*;
-    use crate::assistant::{PackageKind, Reaches};
+    use crate::assistant::{PackageKind, Reaches, RunsItself};
     use crate::catalog_shelf::CatalogShelf;
     use crate::chat_install::InstallCard;
     use crate::provenance::SourceKind;
@@ -434,7 +434,8 @@ mod tests {
         let files = files.map(|(path, says)| (path.to_owned(), says.to_string())).into();
         let draft = Draft { name: String::from("kit"), files, ..Draft::default() };
         let Shown { plan, .. } = Chat::new().shown(&AskedInstall::Made { search: "one", draft }).unwrap();
-        assert_eq!((plan.hooks, plan.monitors, plan.language_servers, plan.runs_code), (2, 1, 1, false));
+        assert_eq!(plan.runs_itself, RunsItself { hooks: 2, monitors: 1, language_servers: 1 });
+        assert!(!plan.runs_code);
         assert_eq!((plan.kind, plan.connectors, plan.skills), (PackageKind::Package, 0, 0));
     }
 

@@ -564,6 +564,8 @@ pub enum ForeignFailure {
     ProjectClosed,
     WriteFailed,
     InvalidDefinition,
+    /// It is not what the list said any more.
+    Changed,
     Removed,
 }
 
@@ -676,15 +678,17 @@ impl ForeignBatchItem {
         self.folder.is_some()
     }
 
-    /// The same with the files of a plugin as they are now. What brings code of its own since it was listed is not taken
-    /// over: the user was not asked about that.
+    /// The same with the files of a plugin, as long as they are those it was listed with. Nothing is taken over of one that
+    /// is another by now, or cannot be read any more: the user chose what the list said.
     pub fn read(mut self, ports: &dyn SourcePorts) -> Self {
         if let Some(folder) = &self.folder {
             match Found::kept_in(folder, self.identity.package_id_str(), &self.install_name, ports) {
-                Ok(Found::Plugin(plugin)) if plugin.made.plugin.definition["risk"]["hostCode"] == false => {
+                Ok(Found::Plugin(plugin))
+                    if plugin_fingerprint(&plugin.made.plugin.definition) == self.content_fingerprint =>
+                {
                     (self.plugin, self.extracted) = (Ok(plugin.made.plugin), plugin.made.secrets);
                 }
-                _ => self.plugin = Err(ForeignFailure::InvalidDefinition),
+                _ => self.plugin = Err(ForeignFailure::Changed),
             }
         }
         self

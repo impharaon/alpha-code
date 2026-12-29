@@ -78,6 +78,25 @@ impl Reaches {
     }
 }
 
+/// The parts of a package that nobody calls: each runs by itself at what it waits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunsItself {
+    pub hooks: usize,
+    pub monitors: usize,
+    pub language_servers: usize,
+}
+
+impl RunsItself {
+    pub(crate) fn of(definition: &PackageDefinition) -> Self {
+        let count = |kind| definition.entries.iter().filter(|entry| entry.kind == kind).count();
+        Self {
+            hooks: count(LedgerEntryKind::Hook),
+            monitors: count(LedgerEntryKind::Monitor),
+            language_servers: count(LedgerEntryKind::Lsp),
+        }
+    }
+}
+
 /// What an install of a package brings along.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallPlan {
@@ -90,10 +109,7 @@ pub struct InstallPlan {
     pub skills: usize,
     pub agents: usize,
     pub commands: usize,
-    /// Nobody calls these: each runs by itself at what it waits for.
-    pub hooks: usize,
-    pub monitors: usize,
-    pub language_servers: usize,
+    pub runs_itself: RunsItself,
     /// It has code of its own that the engine loads, which nothing holds back.
     pub runs_code: bool,
     /// The tools its publisher lists.
@@ -276,9 +292,7 @@ impl InstallPlan {
             skills: count(LedgerEntryKind::Skill),
             agents: count(LedgerEntryKind::Agent),
             commands: count(LedgerEntryKind::Command),
-            hooks: count(LedgerEntryKind::Hook),
-            monitors: count(LedgerEntryKind::Monitor),
-            language_servers: count(LedgerEntryKind::Lsp),
+            runs_itself: RunsItself::of(definition),
             runs_code: definition.host_code,
             tools: facts.tools.len(),
             needs_sign_in: needs_sign_in(written),

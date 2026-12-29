@@ -1437,8 +1437,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 return card.connector_calls.get(number)?.view.clone().map(FeatureAction::OpenPreview);
             }
             let task = card.tasks.get(number)?;
-            (!task.state.is_over() && task.state != TaskStateView::Cancelling)
-                .then(|| FeatureAction::CancelTask(task.id.clone()))
+            (!task.state.is_over() && !task.is_ending).then(|| FeatureAction::CancelTask(task.id.clone()))
         }
         UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES | TIMES), index } => {
             let (row, number) = props.pressed(index)?;

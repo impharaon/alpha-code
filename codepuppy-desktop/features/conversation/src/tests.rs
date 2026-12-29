@@ -982,6 +982,9 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     let (mut rt, props) = shown(waits);
     assert_eq!(label(&rt, "conversation/item-step:task-0:words"), "draw-c1 · 正在重新连接…", "that is why it waits");
     assert_eq!((label(&rt, cancel).as_str(), does(&mut rt, &props, cancel)), ("正在取消…", None));
+    // A press that was on its way as the button changed asks for nothing more.
+    let late = choose(CONNECTOR_TASKS, turns::mark(&PartId::new("step").unwrap()));
+    assert_eq!(intent_action(&props, late), None);
 
     // It is over: what came of it is there, and nothing is left to end.
     let made = vec![text("图.svg")];

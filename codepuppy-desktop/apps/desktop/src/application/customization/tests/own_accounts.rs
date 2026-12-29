@@ -2,6 +2,7 @@
 //! title bar and in a chat. Whoever signs in is the [`SignIns`] of these cases, and what the engine keeps of it says the
 //! [`Launcher`].
 
+use codepuppy_extensions::start::Obstacle;
 use feature_customization::sign_in::SIGN_IN;
 
 use super::*;
@@ -230,4 +231,69 @@ fn the_title_bar_and_a_step_of_a_chat_lead_to_the_sign_in_of_a_connector_of_the_
     assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["given up"; 2]));
     assert_eq!(desk.user.last.lock().unwrap().as_ref().unwrap().0, "docs");
     assert!(card_says(&rt, &row()).is_some(), "where they see to it further");
+}
+
+/// An extension brought a connector, and the user writes one of the same name while an engine runs it. Theirs has the name
+/// from then on, and the extension's goes by the one an installation would give it, now and after the next start. So each
+/// says how its own is, whichever of them does not work.
+#[test]
+fn a_connector_of_an_extension_gives_its_name_to_one_the_user_writes_and_both_say_how_they_are() {
+    let desk = Desk::new("gives-its-name");
+    let mut rt = desk.start();
+    press(&mut rt, "app/customize-connectors");
+    let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example/mcp" } } });
+    let plugin = convert("/home/me/one.json", LocalFile::Servers(servers)).unwrap();
+    let id = PackageId::new(plugin.definition["id"].as_str().unwrap()).unwrap();
+    let key = PackageKey { id, scope: InstallScope::Global };
+    install_for(&rt, LedgerScope::Global, plugin);
+    desk.launcher.is_replaced();
+    is_by_now(&desk, Works::Yes, false);
+    let on = || -> Vec<String> { desk.launcher.on.lock().unwrap().iter().map(|(name, _)| name.clone()).collect() };
+    let (works, fails) = (Some(PackageRuntimeState::Works), Some(PackageRuntimeState::Failed));
+    until(&mut rt, "the extension's does not work", |rt| state(rt, &key) == works);
+    assert_eq!(on(), ["docs"]);
+
+    // It did not come up once, which stays the last start under that name: theirs is not started here.
+    let stopped = StartState::Stopped(Obstacle::NotDownloaded(String::from("connect ETIMEDOUT")));
+    desk.launcher.tells("/work", "docs", "of the extension's", stopped);
+    desk.launcher.turned.lock().unwrap().clear();
+    configures(&desk, CONFIGURATION);
+    rt.window_focus(false);
+    rt.window_focus(true);
+    settle(&mut rt);
+    settle(&mut rt);
+    // What the engine says of the name from here on it says of theirs.
+    is_by_now(&desk, Works::Failed(None), false);
+    host(&rt).core.borrow_mut().connectors_changed();
+    let ready = Some((says(Message::CustomizationWrittenReady), None));
+    let failed = Some((None, says(Message::CustomizationConnectorFailed)));
+    settle(&mut rt);
+    settle(&mut rt);
+    assert_eq!((card_says(&rt, &row()), state(&rt, &key)), (failed.clone(), works), "that is about theirs alone");
+    let [name] = &on()[..] else { panic!("one of an extension is on: {:?}", on()) };
+    let letters = name.strip_prefix("docs-").expect("it has letters behind its name");
+    assert!(letters.len() == 10 && letters.chars().all(|letter| letter.is_ascii_hexdigit()), "{name}");
+    let mut turned = desk.launcher.turned.lock().unwrap().clone();
+    turned.sort();
+    assert_eq!(turned, [(String::from("docs"), false), (name.clone(), true)]);
+
+    let own: &'static str = name.clone().leak();
+    for (theirs, extensions, expected) in [
+        (Works::Yes, Works::Failed(None), (ready.clone(), fails)),
+        (Works::Failed(None), Works::Yes, (failed, works)),
+        (Works::Yes, Works::Yes, (ready, works)),
+    ] {
+        desk.launcher.lists.lock().unwrap().extend([("docs", theirs), (own, extensions)]);
+        host(&rt).core.borrow_mut().connectors_changed();
+        settle(&mut rt);
+        settle(&mut rt);
+        assert_eq!((card_says(&rt, &row()), state(&rt, &key)), expected, "{theirs:?} {extensions:?}");
+    }
+    assert_eq!((error(&rt), configured(&desk).as_str()), (None, CONFIGURATION));
+
+    drop(rt);
+    desk.launcher.on.lock().unwrap().clear();
+    let mut rt = desk.start();
+    until(&mut rt, "nobody is told of the extension's", |_| !on().is_empty());
+    assert_eq!(on(), [own]);
 }

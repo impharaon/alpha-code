@@ -262,6 +262,19 @@ impl EngineConnectionHandle {
         self.done(&at(request, folder.as_deref()))
     }
 
+    /// Has the engine run nothing in `directory` for what it was told of `name`, for which `nowhere` stands from now on.
+    /// What its configuration has under that name it runs as before.
+    pub fn leave_connector(
+        &self,
+        name: &str,
+        nowhere: &str,
+        directory: &CanonicalDirectory,
+    ) -> Result<(), EngineReadError> {
+        let folder = self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+        let config = json!({ "config": { "type": "remote", "url": nowhere, "disabled": true } });
+        self.done(&at(EngineRequest::put(&["api", "experimental", "mcp", name], &config), Some(&folder)))
+    }
+
     /// Has the engine reach the remote `connector` at `url` from now on.
     pub fn point_connector(&self, connector: &EngineConnector, url: &str) -> Result<(), EngineReadError> {
         let config = json!({ "config": { "type": "remote", "url": url } });

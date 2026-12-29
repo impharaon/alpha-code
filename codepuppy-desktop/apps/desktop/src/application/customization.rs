@@ -1258,7 +1258,8 @@ impl HostCore {
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
             ExtensionsEffect::ReadCalls => self.follow_calls(),
             ExtensionsEffect::FollowConfiguration(written) => {
-                let follow = move |host: &mut ExtensionsHost| host.follow_configuration(written);
+                let clock = Arc::clone(&self.extensions.clock);
+                let follow = move |host: &mut ExtensionsHost| host.follow_configuration(written, clock.now_utc());
                 // A lane that is full is asked again when the document is read again.
                 self.submit(self.extensions.view_job(follow, |own, are_others| {
                     if are_others {

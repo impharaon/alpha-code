@@ -1423,6 +1423,26 @@ impl PackagesDb {
         })
     }
 
+    /// Has the components of a package go by other names from now on: each by its entry, with the name it gets.
+    pub fn rename_components_tx(
+        &self,
+        package: &PackageKey,
+        names: &[(String, String)],
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
+            let (pkg, _) = package_row(transaction, package)?.ok_or(PackagesDbError::NotInstalled)?;
+            for (entry, name) in names {
+                let set = "UPDATE components SET name = ?3 WHERE pkg = ?1 AND entry_id = ?2";
+                if transaction.execute(set, params![pkg, entry, name])? == 0 {
+                    return Err(PackagesDbError::NotInstalled);
+                }
+            }
+            transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
+            Ok(())
+        })
+    }
+
     /// Removes a package with its components, grants, options, secret references and attempts. A
     /// preinstalled package leaves a tombstone so a later seed or upgrade does not install it again.
     pub fn uninstall_package_tx(&self, package: &PackageKey, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {

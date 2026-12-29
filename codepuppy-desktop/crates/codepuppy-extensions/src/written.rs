@@ -121,12 +121,17 @@ impl WrittenConnectors {
         std::mem::replace(&mut self.on, on) != self.on
     }
 
+    /// The `attempts` to start one called `name` were a package's, which had that name until now: they say nothing of theirs.
+    pub fn outdate(&mut self, name: &str, attempts: impl IntoIterator<Item = String>) {
+        self.outdated.entry(name.to_owned()).or_default().extend(attempts);
+    }
+
     /// Those that are on, by name, each with all that is written of it.
     pub const fn on(&self) -> &BTreeMap<String, Sha256Digest> {
         &self.on
     }
 
-    /// The names they have taken, beside which a package that comes goes by another. What is called as ours stays ours.
+    /// The names they have taken, beside which what a package brings goes by another. What is called as ours stays ours.
     pub fn names(&self) -> impl Iterator<Item = (LedgerEntryKind, &str)> {
         let names = self.on.keys().map(|name| (LedgerEntryKind::Mcp, name.as_str()));
         names.filter(|(kind, name)| !is_ours(*kind, name))

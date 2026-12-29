@@ -130,7 +130,8 @@ pub struct TurnErrorPart {
 /// The answer was stopped before it was whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoppedPart {
-    /// Whether by the user, as far as this process knows: the engine stores only that it was.
+    /// Whether by the user, as its engine said when that happened: it stores only that it was. What was said to an earlier
+    /// run is known to [`crate::Snapshot::is_stopped_by_user`].
     pub by_user: bool,
 }
 

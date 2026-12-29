@@ -14,13 +14,16 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, n
 use crate::{
     ADD, ADD_ROWS, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER, ExecutionView, FOLDER,
     FOLDERS, HELD, HELD_SIGN_IN, HistoryView, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH,
-    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING,
-    REJECTED, RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND,
-    TIERS, ViewProps, attachments, comments, models, record,
+    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, QueuedPromptView, READ_AGAIN, READ_AGAIN_COMMAND,
+    RECONCILING, REJECTED, RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON,
+    TIER_COMMAND, TIERS, ViewProps, attachments, comments, models, record,
 };
 
 /// Says that the chat goes on by itself as soon as the engine answers.
 const SYNCING: &str = "conversation/syncing";
+/// Says that there is no list of the platform, with what asks for it again.
+const NO_PLATFORM: &str = "conversation/no-platform";
+const NO_PLATFORM_AGAIN: &str = "conversation/no-platform-again";
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
 const ALL_ALLOWED: usize = PermissionTier::ALL.len() - 1;
 
@@ -240,10 +243,17 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
                 waits_for_engine(props, SYNCING, Message::ConversationReading, None)
             }
             ExecutionView::CutOff | ExecutionView::Idle | ExecutionView::Running | ExecutionView::Stopping => {
-                return None;
+                return props.models.without_platform.map(without_platform);
             }
         },
     })
+}
+
+/// The line under all the others: there is no list of the platform, because of `why`. Whatever is written goes out all
+/// the same, with the models there are.
+fn without_platform(why: Message) -> ComposerNotice {
+    let notice = ComposerNotice::new(NO_PLATFORM, Message::ProvidersPlatformFailed).detail(why);
+    notice.action(NO_PLATFORM_AGAIN, Message::CommonRetry, models::READ_LISTS_COMMAND)
 }
 
 /// The round button: it sends, and while an answer is written it ends that. While only subagents work it ends them, and
@@ -260,6 +270,19 @@ fn send(props: &ViewProps) -> SendButton {
             let send = SendButton::new(SEND, Command::ConversationSend.label(), state);
             send.press(Command::ConversationSend)
         }
+    }
+}
+
+/// What the row of a message that waits says: its words, and of one without any what it takes along.
+fn queued_words(queued: &QueuedPromptView, catalog: &I18nCatalog) -> String {
+    let name = |name: &String| match name.trim() {
+        "" => catalog.text(Message::ConversationAttachment).to_owned(),
+        name => name.to_owned(),
+    };
+    match (queued.text.trim(), queued.comments) {
+        ("", 0) => queued.files.iter().map(name).collect::<Vec<_>>().join(catalog.text(Message::CommonListSeparator)),
+        ("", comments) => catalog.filled(Message::ConversationComments, &comments.to_string()),
+        _ => queued.text.clone(),
     }
 }
 
@@ -283,12 +306,8 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if queued.stays_in_old_engine {
             notes.push(catalog.text(Message::ConversationQueuedStays).to_owned());
         }
-        let text = if queued.text.trim().is_empty() && queued.comments > 0 {
-            catalog.filled(Message::ConversationComments, &queued.comments.to_string())
-        } else {
-            queued.text.clone()
-        };
-        let mut row = QueuedInput::new(text).steering(queued.delivery == PromptDelivery::Steer);
+        let mut row =
+            QueuedInput::new(queued_words(queued, catalog)).steering(queued.delivery == PromptDelivery::Steer);
         if !notes.is_empty() {
             row = row.note(notes.join(" · "));
         }

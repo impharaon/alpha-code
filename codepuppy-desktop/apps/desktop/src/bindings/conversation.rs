@@ -466,6 +466,7 @@ fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
         tool: tool.to_owned(),
         state: match (task.status, task.connection) {
             (TaskStatus::Completed, _) => TaskStateView::Done,
+            (TaskStatus::Failed, _) if task.is_lost => TaskStateView::Lost,
             (TaskStatus::Failed, _) => TaskStateView::Failed,
             (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
             _ if task.cancel_requested => TaskStateView::Cancelling,
@@ -612,7 +613,12 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
         let called = Some(row.message).filter(|message| message.role == MessageRole::User);
         let called = called.and_then(|message| session.called(message));
-        timeline_row(row, called, &viewport.session, calls, is_writing)
+        let message = row.message;
+        let mut shown = timeline_row(row, called, &viewport.session, calls, is_writing);
+        if let TimelineItemView::Stopped { by_user } = &mut shown.item {
+            *by_user = session.is_stopped_by_user(message);
+        }
+        shown
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -667,10 +673,11 @@ fn turn_file(TurnFile { path, name, much, is_there }: TurnFile) -> TurnFileView 
     TurnFileView { path, name, much, opens: is_there }
 }
 
-/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is, and
-/// `files` which files the turn left that a message began, and whose calls say that they made some.
+/// What there is to say of the turns `page` has of the chat `timeline`, but for their rows. `hour` is the time of day
+/// where the user is, and `files` which files the turn left that a message began, and whose calls say that they made some.
 pub fn turns(
     page: &ViewProps,
+    session: &SessionSnapshot,
     timeline: &SessionTimeline,
     models: &ModelsSnapshot,
     hour: impl Fn(UtcTimestamp) -> String,
@@ -688,6 +695,7 @@ pub fn turns(
             tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
+            is_stopped_by_user: timeline.message(&row.message).is_some_and(|begun| session.is_stopped_by_user(begun)),
             files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)
@@ -961,6 +969,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                         text: said.to_owned(),
                         delivery: item.delivery,
                         comments: comments.len().max(item.comments),
+                        files: names(item.said.attachments.iter().map(|file| &file.filename)),
                         tier: item.tier.or(runs_in).filter(|runs| Some(*runs) != props.tier),
                         is_on_its_way: true,
                         is_unsent: false,
@@ -999,6 +1008,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                     text: said.to_owned(),
                     delivery: queued.delivery,
                     comments: comments.len(),
+                    files: names(queued.files.iter().map(|file| &file.filename)),
                     tier: queued_tier,
                     is_on_its_way: false,
                     is_unsent: false,
@@ -1071,17 +1081,20 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
     session.helpers_at_work(chat).map(view).collect()
 }
 
-/// The row of a message that was not sent, which says what it takes along when it says nothing else.
+/// What the files of a message that waits are called.
+fn names<'a>(files: impl Iterator<Item = &'a Option<String>>) -> Vec<String> {
+    files.map(|name| name.clone().unwrap_or_default()).collect()
+}
+
+/// The row of a message that was not sent.
 fn set_aside(aside: SetAside<'_>, chosen: Option<PermissionTier>) -> Option<QueuedPromptView> {
     let (text, _) = codepuppy_session::said(&aside.said.text);
-    let name = |file: &AttachmentRef| file.filename.clone().unwrap_or_else(|| file.url.clone());
-    let names = || aside.said.attachments.iter().map(name).collect::<Vec<_>>();
-    let says_nothing = text.trim().is_empty() && aside.comments == 0;
     Some(QueuedPromptView {
         id: InboxItemId::new(aside.message.as_str()).ok()?,
-        text: if says_nothing { names().join(", ") } else { text.to_owned() },
+        text: text.to_owned(),
         delivery: PromptDelivery::Queue,
         comments: aside.comments,
+        files: names(aside.said.attachments.iter().map(|file| &file.filename)),
         tier: aside.tier.filter(|tier| Some(*tier) != chosen),
         is_on_its_way: false,
         is_unsent: true,
@@ -1303,8 +1316,13 @@ pub fn models_list(facts: ModelListFacts<'_>, query: &str, catalog: &I18nCatalog
     }
 }
 
-/// The model of the chat, with the `list` of them while it is open.
-pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> ModelsView {
+/// The model of the chat, with why the platform has no list of its own (`without_catalog`) and the `list` of them all
+/// while it is open.
+pub fn models_view(
+    models: &ModelsSnapshot,
+    without_catalog: Option<ListFailure>,
+    list: Option<ModelListView>,
+) -> ModelsView {
     let chosen = models.chat_model().map(|key| {
         let known = models.choices.iter().find(|choice| &choice.key == key).map(model_view);
         known.unwrap_or_else(|| ModelView {
@@ -1322,6 +1340,7 @@ pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> Mode
         is_loading: models_binding::readiness(models) == feature_models::Readiness::Loading,
         efforts: models.variant_choices.clone(),
         effort: models.variant.clone(),
+        without_platform: without_catalog.map(providers_binding::why_unlisted),
         list,
     }
 }
@@ -1401,17 +1420,20 @@ pub fn figures_view(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId};
+    use codepuppy_contracts::entities::{
+        AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId, TurnId, WindowId, WorkspaceId,
+    };
     use codepuppy_contracts::models::{ModelId, ModelKey, ProviderId};
+    use codepuppy_contracts::ports::SequentialIdMint;
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
     use codepuppy_session::timeline::{
-        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
-        PartPayload, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
+        AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent,
+        LiveOutcome, MessageFacts, PartPayload, StoppedPart, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
     };
     use codepuppy_session::tool_display::TrustedBindingSet;
-    use codepuppy_session::{InboxEvent, QueuedPrompt};
+    use codepuppy_session::{InboxEvent, QueuedPrompt, SessionService, UnsentTexts};
     use codepuppy_ui::{ChoiceLabel, Locale};
     use feature_account::{PlanView, QuotaView};
     use serde_json::{Value, json};
@@ -1548,7 +1570,8 @@ mod tests {
                 };
                 if opened == &message(1) { much.map(file).into() } else { Vec::new() }
             };
-            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()), left)
+            let hour = |at: UtcTimestamp| format!("hour of {}", at.epoch_millis());
+            turns(&page, &SessionSnapshot::default(), &chat, &models, hour, left)
         };
         let file = |much, opens| {
             let (path, name) = (String::from("docs/a.md"), String::from("a.md"));
@@ -1563,6 +1586,7 @@ mod tests {
             tokens: Some(1_234),
             kept: Some(75),
             is_whole: true,
+            is_stopped_by_user: false,
             files: vec![file(FileMuch::Bytes(9), true), file(FileMuch::Lines { added: 0, removed: 2 }, false)],
         };
         let second = TurnView {
@@ -1575,6 +1599,7 @@ mod tests {
             tokens: None,
             kept: None,
             is_whole: false,
+            is_stopped_by_user: false,
             files: Vec::new(),
         };
         let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
@@ -1582,6 +1607,117 @@ mod tests {
         // A page that begins within a turn says who wrote it, and not when it was asked.
         let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), files: Vec::new(), ..first };
         assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
+    }
+
+    /// The engine stores of a turn that it was stopped, and not by whom. What an earlier run kept of the press says that,
+    /// for the end of the turn and for one that has none as its engine was gone.
+    #[test]
+    fn a_turn_the_user_stopped_in_an_earlier_run_is_shown_as_theirs() {
+        let chat = SessionId::new("ses_1").unwrap();
+        let turn = |number| Some(TurnId::new(message(number).as_str()).unwrap());
+        let mut earlier = SessionService::new();
+        for (seq, event) in (1..).zip([
+            TimelineEvent::MessageStarted { message_id: message(1), role: MessageRole::User, turn_id: turn(1) },
+            TimelineEvent::ExecutionStarted { turn_id: turn(1) },
+        ]) {
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+            assert_eq!(earlier.apply_live_event(chat.clone(), event), LiveOutcome::Applied);
+        }
+        earlier.apply(codepuppy_session::Command::RequestStop { session: chat.clone() }).unwrap();
+        let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+
+        let stored = |number, of, role, payload| HistoryMessage {
+            id: message(number),
+            role,
+            turn_id: turn(of),
+            facts: MessageFacts::default(),
+            parts: vec![HistoryPart { id: PartId::new(format!("prt_{number}")).unwrap(), payload }],
+        };
+        let asks = |number| {
+            let text = String::from("写一篇");
+            stored(number, number, MessageRole::User, PartPayload::Text(TextPart { text }))
+        };
+        let ends = |number, of| {
+            stored(number, of, MessageRole::Assistant, PartPayload::Stopped(StoppedPart { by_user: false }))
+        };
+        let history = HistorySnapshot {
+            generation: EngineGeneration::new(1),
+            seq: EventSeq::new(1),
+            messages: vec![asks(1), ends(2, 1), asks(3), ends(4, 3)],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: None,
+            last_model: None,
+        };
+        let mut sessions = SessionService::new();
+        sessions.apply_history(chat.clone(), history).unwrap();
+        sessions.apply(codepuppy_session::Command::UnsentRead { texts }).unwrap();
+        let (snapshot, models) = (sessions.snapshot(), ModelsSnapshot::initial(AccountEpoch::new(1)));
+        let calls = Calls {
+            opened: &BTreeSet::new(),
+            asked: &BTreeSet::new(),
+            models: &models,
+            child_waits: &|_| false,
+            installs: &|_| panic!("nothing was called"),
+            picture: &|_| panic!("nothing was called"),
+            sign_in: &|_| panic!("nothing was called"),
+        };
+        let mut page = ViewProps::new(Some(chat.clone()));
+        let viewport = ViewportKey { window: WindowId::new(1), session: chat.clone() };
+        show_rows(&mut page, snapshot, &viewport, calls);
+        let ends = page.timeline.iter().filter_map(|row| match row.item {
+            TimelineItemView::Stopped { by_user } => Some(by_user),
+            _ => None,
+        });
+        assert_eq!(ends.collect::<Vec<_>>(), [true, false], "nobody knows of the other one");
+        let timeline = snapshot.timeline(&chat).unwrap();
+        let told = turns(&page, snapshot, timeline, &models, |_| String::new(), |_, _| Vec::new());
+        assert_eq!([1, 3].map(|number| told[&message(number)].is_stopped_by_user), [true, false]);
+    }
+
+    /// What its files are called comes along with a message that waits: in the queue of the engine, on its way there, and
+    /// set aside here.
+    #[test]
+    fn a_message_that_waits_brings_the_names_of_its_files() {
+        let chat = SessionId::new("ses_1").unwrap();
+        let workspace = WorkspaceId::new("ws_1").unwrap();
+        let key = DraftKey { window: WindowId::new(1), workspace, session: Some(chat.clone()) };
+        let file = |name: Option<&str>| AttachmentPart {
+            mime: String::from("text/csv"),
+            url: String::from("data:text/csv;base64,YQ=="),
+            filename: name.map(str::to_owned),
+            size: None,
+            reader: None,
+        };
+        let item = QueuedPrompt {
+            id: InboxItemId::new("msg_queued").unwrap(),
+            text: String::new(),
+            files: vec![file(Some("访谈.mp3")), file(None)],
+            delivery: PromptDelivery::Queue,
+        };
+        let mut sessions = SessionService::new();
+        for (seq, event) in (1..).zip([
+            TimelineEvent::ExecutionStarted { turn_id: None },
+            TimelineEvent::Inbox(InboxEvent::Enqueued { item }),
+        ]) {
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+            assert_eq!(sessions.apply_live_event(chat.clone(), event), LiveOutcome::Applied);
+        }
+        let attachment = file_attachment(Path::new("/work/数据.csv"));
+        let attach = codepuppy_session::Command::AttachToDraft { key: key.clone(), attachment, content: None };
+        sessions.apply(attach).unwrap();
+        let said = sessions.snapshot().drafts[&key].clone();
+        let (directory, ids) = (CanonicalDirectory::new("/work").unwrap(), SequentialIdMint::default());
+        let how = PromptDelivery::Queue;
+        sessions.prepare_outgoing_submission(&key, (None, None, true), directory, how, &ids, &[]).unwrap();
+
+        let page = props(sessions.snapshot(), Some(&key), None);
+        let rows = page.queued.iter().map(|row| (row.text.as_str(), row.files.join("|"), row.is_on_its_way));
+        let (in_queue, on_its_way) = (String::from("访谈.mp3|"), String::from("数据.csv"));
+        assert_eq!(rows.collect::<Vec<_>>(), [("", in_queue, false), ("", on_its_way, true)]);
+        let aside = SetAside { message: &message(2), said: &said, tier: None, comments: 0 };
+        assert_eq!(set_aside(aside, None).unwrap().files, ["数据.csv"]);
     }
 
     #[test]
@@ -1891,6 +2027,8 @@ mod tests {
         let failed = shown(json!({ "status": "failed", "statusMessage": "纸用完了" }));
         assert_eq!((failed.state, failed.detail.as_deref()), (TaskStateView::Failed, Some("纸用完了")));
         assert_eq!((failed.result, failed.made.len()), (None, 0));
+        let lost = shown(json!({ "status": "failed", "statusMessage": "no such task", "lost": true }));
+        assert_eq!((lost.state, lost.detail.as_deref()), (TaskStateView::Lost, Some("no such task")));
         assert_eq!(state(json!({ "status": "cancelled" })), TaskStateView::Cancelled);
     }
 

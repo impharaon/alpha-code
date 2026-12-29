@@ -216,6 +216,7 @@ fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
         text: text(words),
         delivery,
         comments: 0,
+        files: Vec::new(),
         tier: None,
         is_on_its_way: false,
         is_unsent: false,
@@ -495,6 +496,10 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
     };
     let sent = ViewProps { sending: vec![next], submission: SubmissionState::Sending, ..page };
     assert!(find(&runtime(&sent), CUT_OFF).is_none(), "the next one is not cut off");
+    let mut theirs = state(ExecutionView::CutOff);
+    theirs.turns.get_mut(&message("msg_1")).unwrap().is_stopped_by_user = true;
+    let rt = runtime(&theirs);
+    assert!(shows(&rt, "已由你停止") && !shows(&rt, "这一轮已中断"), "its engine was gone right after the press");
 
     // While another one is still tried there is nothing to press.
     let rt = runtime(&state(ExecutionView::Disconnected { pending_reconcile: true }));
@@ -651,6 +656,7 @@ fn timed() -> ViewProps {
         tokens: Some(24_000),
         kept: Some(72),
         is_whole: true,
+        is_stopped_by_user: false,
         files: Vec::new(),
     };
     let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };
@@ -1038,6 +1044,8 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     assert!(find(&rt, cancel).is_none());
     let (rt, _) = shown(TaskView { detail: Some(text("纸用完了")), ..task("k/t", TaskStateView::Failed) });
     assert!(shows(&rt, "未能完成 · 纸用完了") && find(&rt, cancel).is_none());
+    let (rt, _) = shown(task("k/t", TaskStateView::Lost));
+    assert!(shows(&rt, "已结束，没有拿到结果") && find(&rt, cancel).is_none(), "nobody could end it");
     let (rt, _) = shown(task("k/t", TaskStateView::Cancelled));
     assert!(shows(&rt, "已取消") && find(&rt, cancel).is_none());
 }
@@ -2175,6 +2183,24 @@ fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
     assert_eq!(intent_action(&idle, choose(QUEUE, 3 * idle.queued.len())), None);
 }
 
+/// A message that says nothing waits under the names of its files, as they are drawn and as a reader hears them. What it
+/// says, and what it says of the changes, comes before that.
+#[test]
+fn a_message_of_files_only_waits_under_their_names() {
+    let row = |words: &str, comments, files: &[&str]| {
+        let files = files.iter().copied().map(text).collect();
+        let waits = QueuedPromptView { comments, files, ..queued("in_1", words, PromptDelivery::Queue) };
+        let rt = runtime(&ViewProps { queued: vec![waits], ..chat(Vec::new()) });
+        let heard = label(&rt, &format!("{QUEUE}#0"));
+        assert!(!heard.is_empty() && shows(&rt, &heard), "{heard}");
+        heard
+    };
+    assert_eq!(row("", 0, &["访谈.mp3", "数据.csv"]), "访谈.mp3、数据.csv");
+    assert_eq!(row(" ", 0, &["", "数据.csv"]), "附件、数据.csv", "nobody named the first");
+    assert_eq!(row("看一下", 0, &["数据.csv"]), "看一下");
+    assert_eq!(row("", 2, &["数据.csv"]), "2 条审查评论");
+}
+
 #[test]
 fn a_chat_that_was_taken_back_says_what_is_discarded_and_goes_forward_again() {
     let checkpoint =
@@ -2290,6 +2316,39 @@ fn an_engine_that_is_late_is_named_with_how_long_and_then_with_a_way_to_another(
     for page in [&read, &ViewProps { late: read.late, ..typed("hi") }] {
         let rt = runtime(page);
         assert!(!shows(&rt, "引擎正在重启") && find(&rt, RESTART_ENGINE).is_none());
+    }
+}
+
+/// The platform has no list of its models here. That stands in the quiet look under the text, with why and with what
+/// asks for one again. It holds no message back, and gives way to every line about the message or the engine.
+#[test]
+fn a_platform_without_a_list_is_told_under_the_text_and_after_everything_else() {
+    const LINE: &str = "conversation/no-platform";
+    let models = ModelsView { without_platform: Some(Message::ProvidersReasonNetwork), ..ModelsView::default() };
+    let missed = |page: ViewProps| ViewProps { models: models.clone(), ..page };
+    let at = |execution, page: ViewProps| ViewProps { execution, ..page };
+    for page in [ViewProps::new(None), typed("hi"), at(ExecutionView::Running, chat(answered()))] {
+        assert!(find(&runtime(&page), LINE).is_none(), "there is one");
+        let page = missed(page);
+        let mut rt = runtime(&page);
+        assert_eq!(element(&rt, LINE).role, "status");
+        assert!(shows(&rt, "平台模型清单暂时取不到") && shows(&rt, "网络连接失败"));
+        let again = press(&mut rt, "conversation/no-platform-again").unwrap();
+        assert_eq!(page_action(&page, again), Some(PageAction::ReadLists));
+    }
+    let page = missed(typed("hi"));
+    assert_eq!(does(&mut runtime(&page), &page, SEND), Some(FeatureAction::Send));
+
+    let of_message = |submission| ViewProps { submission, ..typed("hi") };
+    let lost = |pending_reconcile| at(ExecutionView::Disconnected { pending_reconcile }, chat(answered()));
+    for (page, line) in [
+        (of_message(SubmissionState::Held), HELD),
+        (of_message(SubmissionState::Refused), REJECTED),
+        (lost(true), "conversation/syncing"),
+        (lost(false), OUT_OF_REACH),
+    ] {
+        let rt = runtime(&missed(page));
+        assert!(find(&rt, line).is_some() && find(&rt, LINE).is_none(), "{line}");
     }
 }
 

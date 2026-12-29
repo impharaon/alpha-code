@@ -354,7 +354,7 @@ impl ConversationScope {
             // Hearing back cannot fail.
             self.session.apply(answered).ok();
         }
-        self.session.turn_answered(&control);
+        self.session.turn_answered(&control, result);
         self.controls.push((control, result));
     }
 

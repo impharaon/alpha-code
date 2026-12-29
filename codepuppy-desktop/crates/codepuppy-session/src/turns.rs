@@ -8,7 +8,7 @@ use codepuppy_contracts::entities::WindowId;
 
 use crate::outgoing::{ChatWas, may_call};
 use crate::timeline::{ExecutionStatus, SessionTimeline};
-use crate::{DraftKey, EngineControl, OutgoingRecord, Press, SessionService, Snapshot};
+use crate::{ControlFailure, DraftKey, EngineControl, OutgoingRecord, Press, SessionService, Snapshot};
 
 /// What a message that waits here waits for, as the page says it and as [`crate::plan_outgoing_steps`] has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +134,14 @@ impl SessionService {
         Some((next.window, next.control.clone()))
     }
 
-    /// The engine has answered `control`, or never will.
-    pub fn turn_answered(&mut self, control: &EngineControl) {
+    /// The engine has answered `control` with `result`, or never will.
+    pub fn turn_answered(&mut self, control: &EngineControl, result: Result<(), ControlFailure>) {
         let turns = &mut self.snapshot.turns;
         if let Some(at) = turns.iter().position(|asked| asked.is_out && &asked.control == control) {
             turns.remove(at);
+        }
+        if let (EngineControl::Interrupt { session, turn: Some(turn) }, Err(_)) = (control, result) {
+            self.snapshot.stop_was_not_taken(session, turn);
         }
     }
 }

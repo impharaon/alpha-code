@@ -3707,6 +3707,7 @@ messages! {
     ConnectorTaskDone = "connector.task.done" { zh: "已完成", en: "Done" }
     ConnectorTaskFailed = "connector.task.failed" { zh: "未能完成", en: "Couldn’t finish" }
     ConnectorTaskCancelled = "connector.task.cancelled" { zh: "已取消", en: "Cancelled" }
+    ConnectorTaskLost = "connector.task.lost" { zh: "已结束，没有拿到结果", en: "Ended without a result" }
     ConnectorViewOpen = "connector.view.open" { zh: "打开交互视图", en: "Open interactive view" }
     ConnectorViewFailed = "connector.view.failed" { zh: "无法打开应用", en: "This app can’t be opened" }
     ConnectorViewInvalid = "connector.view.invalid" { zh: "这个应用的资源无效", en: "What the app sent can’t be shown." }
@@ -3908,6 +3909,7 @@ messages! {
         zh: "没能读取「{}」，请再试一次",
         en: "“{}” couldn’t be read. Try again."
     }
+    ConversationAttachment = "conversation.attachment" { zh: "附件", en: "Attachment" }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
     ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationComments = "conversation.comments" { zh: "{} 条审查评论", en: "{} review comments" }

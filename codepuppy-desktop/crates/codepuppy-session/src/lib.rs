@@ -26,6 +26,7 @@ pub mod readers;
 pub mod record;
 pub mod recovery;
 pub mod service;
+mod stopped;
 pub mod timeline;
 pub mod tool_display;
 pub mod tool_result;

@@ -33,6 +33,7 @@ use crate::left_by_another::{AccountSeen, Left, Whose};
 use crate::on_its_way::{Repeated, Unclear, there_in, without};
 use crate::outgoing::{ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
 use crate::service::PreparedPrompt;
+use crate::stopped::{self, StoppedTurn};
 use crate::{
     AttachmentRef, CommandSent, Draft, DraftKey, GoesOn, LastModel, LastPress, ModelPick, Press, SessionService,
     Snapshot, SubmissionRecord, SubmissionState,
@@ -546,6 +547,8 @@ pub struct UnsentTexts {
     pub(crate) given_back: BTreeMap<MessageId, SessionId>,
     /// What was called by its name in the messages that commands made, the oldest first.
     pub(crate) called: Vec<KeptCall>,
+    /// The turns the user stopped, the oldest first.
+    pub(crate) stopped: Vec<StoppedTurn>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -577,6 +580,8 @@ struct Document {
     given_back: BTreeMap<MessageId, SessionId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     called: Vec<KeptCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stopped: Vec<StoppedTurn>,
 }
 
 #[cfg(test)]
@@ -596,6 +601,7 @@ impl UnsentTexts {
             summaries,
             given_back,
             called,
+            stopped,
             deleted: _,
         } = self;
         let mut has = BTreeMap::from([
@@ -610,6 +616,7 @@ impl UnsentTexts {
             ("summaries", !summaries.is_empty()),
             ("given back", !given_back.is_empty()),
             ("called", !called.is_empty()),
+            ("stopped", !stopped.is_empty()),
         ]);
         for KeptDraft { after, waits, is_left, is_beneath, written, .. } in drafts.values() {
             let Written { draft, comments, tier, pick, back, unclear, before_edit } = written;
@@ -673,6 +680,7 @@ impl UnsentTexts {
             models: document.models,
             left: document.left,
             called: document.called,
+            stopped: document.stopped,
             summaries: document.summaries,
             given_back: document.given_back,
             deleted: BTreeSet::new(),
@@ -695,6 +703,7 @@ impl UnsentTexts {
         left.retain(|chat, _| !self.deleted.contains(chat));
         summaries.retain(|chat, _| !self.deleted.contains(chat));
         let called = self.called.iter().filter(|call| !self.deleted.contains(&call.chat)).cloned().collect();
+        let stopped = self.stopped.iter().filter(|turn| !self.deleted.contains(&turn.chat)).cloned().collect();
         let document = Document {
             v: VERSION,
             pressed,
@@ -707,6 +716,7 @@ impl UnsentTexts {
             models,
             left,
             called,
+            stopped,
             summaries,
             given_back,
         };
@@ -1542,9 +1552,21 @@ impl SessionService {
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
         let UnsentTexts {
-            pressed, drafts, writing, outgoing, mut commands, goes_on, last, models, left, called, ..
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            mut commands,
+            goes_on,
+            last,
+            models,
+            left,
+            called,
+            stopped,
+            ..
         } = texts;
         called::go_on_with(called, &mut self.snapshot.unsent.called);
+        stopped::go_on_with(stopped, &mut self.snapshot.unsent.stopped);
         for (chat, whose) in texts.summaries {
             let of_chat = self.snapshot.unsent.summaries.entry(chat).or_insert_with(|| whose.clone());
             if *of_chat != whose {

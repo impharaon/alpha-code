@@ -14,10 +14,8 @@ impl HostCore {
         let here = state.chat.as_ref().and_then(|chat| open.into_iter().find(|open| open.id == chat.workspace));
         let project = here.map(|open| (open.project, open.directory));
         let language = customization::language(state.summary.locale);
-        // Whoever is signed in alone has models of the platform.
-        let models = self.without_catalog().filter(|_| self.account.signed_in().is_some());
         let view = self.extensions.view();
-        problems_binding::problems(&view.packages, &view.written, project.as_ref(), language, models)
+        problems_binding::problems(&view.packages, &view.written, project.as_ref(), language, self.without_catalog())
     }
 
     /// The same in the words of the window.

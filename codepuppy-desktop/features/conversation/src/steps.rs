@@ -369,6 +369,7 @@ fn task_card(key: &str, task: &TaskView, cancel: (&'static str, usize), catalog:
                 TaskStateView::Done => Message::ConnectorTaskDone,
                 TaskStateView::Failed => Message::ConnectorTaskFailed,
                 TaskStateView::Cancelled => Message::ConnectorTaskCancelled,
+                TaskStateView::Lost => Message::ConnectorTaskLost,
             })
             .to_owned(),
     };

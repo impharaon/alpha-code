@@ -163,6 +163,7 @@ fn of_every_kind() -> UnsentTexts {
     document["called"] = json!([{
         "chat": "ses_command", "message": "msg_made", "sent": deploy, "of": "command", "name": "deploy", "said": "now",
     }]);
+    document["stopped"] = json!([{ "chat": "ses_command", "turn": "msg_made" }]);
     document["given_back"] = json!({ "msg_nobodys": "ses_waits" });
     let mut drafts = document["drafts"].as_object_mut().unwrap().values_mut();
     drafts.find(|draft| draft.get("madeOf").is_some()).unwrap()["awaitsFilesOf"] = json!(["msg_nobodys"]);

@@ -351,11 +351,13 @@ pub enum TaskStateView {
     Done,
     Failed,
     Cancelled,
+    /// Nobody has it any more, so what became of it is not known.
+    Lost,
 }
 
 impl TaskStateView {
     const fn is_over(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled | Self::Lost)
     }
 }
 
@@ -542,6 +544,8 @@ pub struct TurnView {
     pub kept: Option<u64>,
     /// Whether the last answer is whole.
     pub is_whole: bool,
+    /// Whether the user stopped it, also where its engine was gone before it said so.
+    pub is_stopped_by_user: bool,
     /// The files it left.
     pub files: Vec<TurnFileView>,
 }
@@ -591,6 +595,8 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
     /// How many review comments go along with this queued message.
     pub comments: usize,
+    /// What the files are called that go along with it. One nobody named has an empty name.
+    pub files: Vec<String>,
     /// The tier this message will run in when different from the chat's current tier.
     pub tier: Option<PermissionTier>,
     /// Still on its way to the engine (not yet taken into the engine's inbox).

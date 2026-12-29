@@ -49,7 +49,7 @@ pub use commit::{
     CommitJournal, CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget,
     FileVersion, HardLinkResult, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
     PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target,
-    compare_target, is_own_aside_name, is_own_stage_name, recover_commit,
+    compare_target, is_own_aside_name, is_own_stage_name, recover_commit, remove_target,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
@@ -73,7 +73,7 @@ pub use memory::{
     MemoryDoneRecord, MemoryDraft, MemoryEnd, MemoryError, MemoryField, MemoryFile, MemoryFilter, MemoryId,
     MemoryInput, MemoryItem, MemoryJobRecord, MemoryListing, MemoryMark, MemoryPage, MemoryPorts, MemoryPress,
     MemoryRequest, MemoryScope, MemoryService, MemoryState, MemorySyncRecord, MemoryUnread, MemoryWorkerState,
-    NumberedRefresh, ReadContext, SettledMemoryItem, carried_into, memory_project,
+    NumberedRefresh, ReadContext, SeenMemory, SettledMemoryItem, carried_into, memory_project,
 };
 pub use produced::{ChatOutput, ChatWrites, FinishedFile, ToolWrite, WriteKind, is_work_file};
 pub use project_output::{

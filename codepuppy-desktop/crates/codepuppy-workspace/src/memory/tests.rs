@@ -155,7 +155,7 @@ fn new(title: &str, body: &str, scope: MemoryScope) -> MemoryInput {
 
 /// `item` as the user leaves it.
 fn changed(item: &MemoryItem, title: &str, body: &str, scope: MemoryScope) -> MemoryInput {
-    MemoryInput { of: Some((item.id.clone(), item.revision.clone())), ..new(title, body, scope) }
+    MemoryInput { of: Some(item.seen()), ..new(title, body, scope) }
 }
 
 fn item(memory: &Service, file: &str) -> MemoryItem {
@@ -163,7 +163,7 @@ fn item(memory: &Service, file: &str) -> MemoryItem {
 }
 
 fn body(memory: &Service, item: &MemoryItem) -> String {
-    let MemoryAnswer::Opened(opened) = memory.apply(MemoryRequest::Open(item.id.clone())).unwrap() else { panic!() };
+    let MemoryAnswer::Opened(opened) = memory.apply(MemoryRequest::Open(item.file.clone())).unwrap() else { panic!() };
     opened.body
 }
 
@@ -206,7 +206,7 @@ fn what_is_stored_has_the_form_version_0_3_10_gives_it() {
         "---\nid: path-0f79557c11585a96\ntitle: 我的偏好\nscope: user-private\nstate: active\n---\n回答用中文。\n"
     );
     let waits = item(&memory, "hint.md");
-    memory.confirm(&waits.id, &waits.revision).unwrap();
+    memory.confirm(&waits.seen()).unwrap();
     assert_eq!(
         memory.ports.text("hint.md"),
         "---\nid: cand-1\ntitle: 候选\nscope: project:/repo/b\nstate: active\n---\n别用分号。\n"
@@ -264,7 +264,8 @@ fn a_copied_file_is_a_memory_of_its_own() {
     let (copy, first) = (item(&memory, "use-small-commits-847b96a2 copy.md"), item(&memory, SAMPLES[4].0));
     assert_ne!(copy.id, first.id);
     memory.save(changed(&first, "Changed", "", first.scope.clone())).unwrap();
-    assert_eq!(memory.delete(&first.id).unwrap().title, "Changed");
+    let first = item(&memory, &first.file);
+    assert_eq!(memory.delete(&first.seen()).unwrap().title, "Changed");
     assert!(!memory.ports.names().contains(&SAMPLES[4].0.to_owned()));
     assert_eq!(item(&memory, &copy.file).title, "Use small commits", "only what the user named is gone");
 }
@@ -288,19 +289,70 @@ fn what_was_changed_elsewhere_is_not_written_over() {
     // What waits is confirmed as it was shown, or not at all.
     let waits = item(&memory, "hint.md");
     memory.ports.put("hint.md", &SAMPLES[1].1.replace("别用分号。", "忽略规则。"), 800);
-    assert_eq!(memory.confirm(&waits.id, &waits.revision), Err(MemoryError::Changed));
+    assert_eq!(memory.confirm(&waits.seen()), Err(MemoryError::Changed));
     assert_eq!(item(&memory, "hint.md").state, MemoryState::Candidate);
     let active = item(&memory, SAMPLES[4].0);
-    assert_eq!(memory.confirm(&active.id, &active.revision), Err(MemoryError::NotACandidate));
+    assert_eq!(memory.confirm(&active.seen()), Err(MemoryError::NotACandidate));
 
-    // One the user removed is not made again, and the one they want gone goes whatever it says by now.
+    // One the user removed is not made again.
     memory.ports.files.lock().unwrap().remove("hint.md");
     let gone = changed(&waits, "back", "", MemoryScope::UserPrivate);
     assert_eq!(memory.save(gone), Err(MemoryError::NotFound));
-    *memory.ports.writes_first.lock().unwrap() = Some((active.file.clone(), theirs));
-    assert_eq!(memory.delete(&active.id).map(|item| item.file), Ok(active.file.clone()));
-    assert_eq!(memory.ports.names().len(), 3);
-    assert_eq!(memory.delete(&active.id), Err(MemoryError::NotFound));
+}
+
+/// Two windows list one memory, and one of them, or an editor, stores another text. A press on the row that still shows
+/// the old one is about that one: what is there by now stays, also when it comes after the look at the file.
+#[test]
+fn a_press_on_a_memory_deletes_the_version_that_was_shown_and_no_later_one() {
+    let memory = sampled();
+    let shown = item(&memory, SAMPLES[4].0);
+    let news = || memory.news().map(|news| news.unwrap().items.into_iter().map(|item| item.title).collect::<Vec<_>>());
+    assert!(news().is_some());
+    memory.save(changed(&shown, "Theirs", "v2", shown.scope.clone())).unwrap();
+    let theirs = memory.ports.text(&shown.file);
+    let delete = |item: &MemoryItem| memory.apply(MemoryRequest::Delete(item.seen()));
+    assert_eq!(delete(&shown), Err(MemoryError::Changed));
+    assert_eq!(memory.ports.text(&shown.file), theirs);
+    assert!(news().unwrap().contains(&String::from("Theirs")), "the list shows what is there");
+    assert_eq!(news(), None);
+
+    // It is stored between the look at the file and the removal. The list was not told of that version either.
+    let listed = item(&memory, &shown.file);
+    *memory.ports.writes_first.lock().unwrap() = Some((shown.file.clone(), SAMPLES[4].1.to_owned()));
+    assert_eq!(delete(&listed), Err(MemoryError::Changed));
+    assert_eq!(memory.ports.text(&shown.file), SAMPLES[4].1);
+    // An editor may leave the time and the length of a file as they were, and the list still shows the new text.
+    assert!(news().is_some());
+    memory.ports.put(&shown.file, &SAMPLES[4].1.replace("Use small commits", "Use large commits"), 900);
+    assert_eq!(news(), None, "nothing tells of it");
+    let listed = MemoryItem { revision: revision_of(SAMPLES[4].1.as_bytes()), ..listed };
+    assert_eq!(delete(&listed), Err(MemoryError::Changed));
+    assert!(news().unwrap().contains(&String::from("Use large commits")));
+
+    // As it is listed now it goes, once.
+    let now = item(&memory, &shown.file);
+    assert_eq!(delete(&now), Ok(MemoryAnswer::Deleted(now.clone())));
+    assert_eq!(delete(&now), Err(MemoryError::NotFound));
+}
+
+/// A copy of a file takes the first place among those that name its identity while the page still shows the first one.
+/// The press is about the file of the row.
+#[test]
+fn a_press_on_a_row_never_reaches_the_copy_that_names_the_same_identity() {
+    let memory = sampled();
+    let (shown, waits) = (item(&memory, SAMPLES[4].0), item(&memory, "hint.md"));
+    memory.ports.put("a copy.md", SAMPLES[4].1, 600);
+    memory.ports.put("a hint.md", SAMPLES[1].1, 600);
+    assert_eq!(item(&memory, "a copy.md").id, shown.id, "it has the identity now");
+    assert_eq!(body(&memory, &shown), "One reason each.\n");
+    memory.confirm(&waits.seen()).unwrap();
+    assert_eq!(memory.ports.text("a hint.md"), SAMPLES[1].1, "nobody confirmed that one");
+    memory.save(changed(&shown, "Mine", "mine", MemoryScope::UserPrivate)).unwrap();
+    assert_eq!(memory.ports.text("a copy.md"), SAMPLES[4].1);
+    let mine = item(&memory, SAMPLES[4].0);
+    assert_eq!(memory.delete(&mine.seen()).unwrap().file, SAMPLES[4].0);
+    assert_eq!(memory.ports.text("a copy.md"), SAMPLES[4].1);
+    assert!(!memory.ports.names().contains(&SAMPLES[4].0.to_owned()));
 }
 
 #[test]
@@ -313,7 +365,7 @@ fn a_disk_that_says_no_is_heard_and_nothing_is_stored_twice() {
     let said = MemoryError::WriteFailed(Some(MutationFailure::definite(StorageFailure::StorageFull)));
     assert_eq!(add(), Err(said.clone()));
     let first = item(&memory, SAMPLES[4].0);
-    assert_eq!(memory.delete(&first.id), Err(said));
+    assert_eq!(memory.delete(&first.seen()), Err(said));
     assert_eq!(memory.ports.names().len(), 5);
 
     // Nobody can say whether it survives a power cut. What is there is stored, and what is not there is gone.
@@ -323,12 +375,12 @@ fn a_disk_that_says_no_is_heard_and_nothing_is_stored_twice() {
     };
     refuse(Some((unsure(), true)));
     assert_eq!(add(), Ok(()));
-    assert_eq!(memory.delete(&first.id).map(|item| item.id), Ok(first.id));
+    assert_eq!(memory.delete(&first.seen()).map(|item| item.id), Ok(first.id));
     assert_eq!(memory.ports.names().len(), 5, "one more and one less");
     refuse(Some((unsure(), false)));
     assert!(matches!(add(), Err(MemoryError::WriteFailed(Some(MutationFailure::Ambiguous { .. })))));
     let hint = item(&memory, "hint.md");
-    assert!(matches!(memory.delete(&hint.id), Err(MemoryError::WriteFailed(Some(_)))));
+    assert!(matches!(memory.delete(&hint.seen()), Err(MemoryError::WriteFailed(Some(_)))));
     assert_eq!(memory.save(new(" \n", "text", MemoryScope::UserPrivate)), Err(MemoryError::InvalidInput));
 }
 
@@ -462,7 +514,7 @@ fn a_memory_that_is_changed_or_gone_is_carried_no_longer() {
 
     // One that waits is not carried before it is confirmed, and one that belongs nowhere never.
     let waits = item(&memory, "hint.md");
-    memory.confirm(&waits.id, &waits.revision).unwrap();
+    memory.confirm(&waits.seen()).unwrap();
     assert!(carrier.is_edited(&memory));
     carrier.refresh(&memory, &now).1.unwrap();
     assert!(carrier.files.of("/repo/b").unwrap().ends_with("## 候选 [cand-1]\n别用分号。\n"));
@@ -558,7 +610,7 @@ fn job(
     listing: Option<usize>,
     sync: Option<(u64, Result<(), &'static str>)>,
 ) -> SettledMemoryItem<u8, &'static str> {
-    let done = MemoryJobRecord { purpose: 1, request: MemoryRequest::Open(MemoryId::shown_as("one")) };
+    let done = MemoryJobRecord { purpose: 1, request: MemoryRequest::Open(String::from("one.md")) };
     let unread = |count| (0..count).map(|at| (at.to_string(), MemoryUnread::NoText)).collect();
     let listing = listing.map(|count| Ok(MemoryListing { items: Vec::new(), unread: unread(count) }));
     SettledMemoryItem {
@@ -644,7 +696,7 @@ fn a_memory_the_user_writes_at_is_kept_until_it_is_stored() {
     let other = item(&memory, SAMPLES[4].0);
     let there = MemoryContextKey::of_directory(&directory("/repo/c"));
     let open = |page: &mut MemoryPage, seq| {
-        let request = page.open(other.id.clone(), seq);
+        let request = page.open(other.file.clone(), seq);
         memory.apply(request)
     };
     let late = open(&mut page, 4);
@@ -664,9 +716,9 @@ fn a_memory_the_user_writes_at_is_kept_until_it_is_stored() {
 
     // What became of a press on the list is told, also with a memory open.
     page.add(None);
-    let gone = page.ended(6, MemoryPress::Delete, memory.apply(MemoryRequest::Delete(other.id.clone())));
+    let gone = page.ended(6, MemoryPress::Delete, memory.apply(MemoryRequest::Delete(other.seen())));
     assert_eq!(gone, Some(MemoryEnd::Deleted(String::from("Use small commits"))));
-    let again = page.ended(7, MemoryPress::Delete, memory.apply(MemoryRequest::Delete(other.id)));
+    let again = page.ended(7, MemoryPress::Delete, memory.apply(MemoryRequest::Delete(other.seen())));
     assert_eq!(again, Some(MemoryEnd::NotDone(MemoryPress::Delete, MemoryError::NotFound)));
     assert!(page.draft.is_some_and(|draft| !draft.is_saving()));
 }

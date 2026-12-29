@@ -377,7 +377,7 @@ pub fn memory_view(
         let offset = i16::try_from(item.utc_offset / 60).unwrap_or_default();
         let WallTime { month, day, .. } = WallTime::at(item.updated_at, offset);
         MemoryRowView {
-            id: item.id.as_str().to_owned(),
+            file: item.file.clone(),
             revision: item.revision.clone(),
             title: item.title.clone(),
             scope: memory_scope(&item.scope, project),

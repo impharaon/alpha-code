@@ -65,17 +65,17 @@ fn editor(id: &str, name: &str) -> EditorChoice {
     EditorChoice { id: id.to_owned(), name: name.to_owned(), icon: None }
 }
 
-fn memory(id: &str, title: &str, scope: MemoryScopeView) -> MemoryRowView {
-    let (id, title, day) = (id.to_owned(), title.to_owned(), String::from("12-28"));
-    MemoryRowView { revision: RevisionToken::of_bytes(id.as_bytes()), id, title, scope, day, waits: false }
+fn memory(file: &str, title: &str, scope: MemoryScopeView) -> MemoryRowView {
+    let (file, title, day) = (file.to_owned(), title.to_owned(), String::from("12-28"));
+    MemoryRowView { revision: RevisionToken::of_bytes(file.as_bytes()), file, title, scope, day, waits: false }
 }
 
 /// One that waits and two of the user, in a window with a project.
 fn memories() -> MemoryListView {
     let rows = vec![
-        MemoryRowView { waits: true, ..memory("mem_a", "提交前先跑测试", MemoryScopeView::Here) },
-        memory("mem_b", "用两个空格缩进", MemoryScopeView::Project(String::from("report"))),
-        memory("mem_c", "回答用中文", MemoryScopeView::Everywhere),
+        MemoryRowView { waits: true, ..memory("a.md", "提交前先跑测试", MemoryScopeView::Here) },
+        memory("b.md", "用两个空格缩进", MemoryScopeView::Project(String::from("report"))),
+        memory("c.md", "回答用中文", MemoryScopeView::Everywhere),
     ];
     let counts = Some(MemoryCounts { all: 3, of_project: 2 });
     MemoryListView { rows, unread: Vec::new(), waiting: 1, counts, is_of_project: false }
@@ -202,7 +202,7 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::SaveMemory
         | A::CloseMemory
         | A::ConfirmMemory { .. }
-        | A::DeleteMemory(_)
+        | A::DeleteMemory { .. }
         | A::SaveCapability(_)
         | A::OpenCapabilityFile
         | A::RevokeRule(_)
@@ -630,14 +630,16 @@ fn every_memory_is_listed_with_where_it_belongs_and_its_own_buttons() {
         assert_eq!((row.title, row.description), (named(title), Some(named(where_and_when))));
         assert_eq!(read(&format!("settings/memory-edit:{index}")), format!("编辑 {title}"));
         assert_eq!(read(&format!("settings/memory-delete:{index}")), format!("删除 {title}"));
-        let id = ["mem_a", "mem_b", "mem_c"][index].to_owned();
-        assert_eq!(choose(&props, "settings/memory-edit", index), Some(FeatureAction::EditMemory(id.clone())));
-        assert_eq!(choose(&props, "settings/memory-delete", index), Some(FeatureAction::DeleteMemory(id)));
+        let file = ["a.md", "b.md", "c.md"][index].to_owned();
+        let shown = RevisionToken::of_bytes(file.as_bytes());
+        assert_eq!(choose(&props, "settings/memory-edit", index), Some(FeatureAction::EditMemory(file.clone())));
+        let delete = Some(FeatureAction::DeleteMemory { file, shown });
+        assert_eq!(choose(&props, "settings/memory-delete", index), delete, "the version the row shows");
     }
     // Only the one that waits can be confirmed, as it is shown; the notice above the list leads to it.
     let confirm = |props: &ViewProps, index| choose(props, "settings/memory-confirm", index);
-    let shown = RevisionToken::of_bytes(b"mem_a");
-    assert_eq!(confirm(&props, 0), Some(FeatureAction::ConfirmMemory { id: String::from("mem_a"), shown }));
+    let shown = RevisionToken::of_bytes(b"a.md");
+    assert_eq!(confirm(&props, 0), Some(FeatureAction::ConfirmMemory { file: String::from("a.md"), shown }));
     assert_eq!(confirm(&props, 1), None);
     let drawn = |key: &str| rt.elements().iter().any(|info| info.key.as_deref() == Some(key));
     assert!(drawn("settings/memory-confirm:0") && !drawn("settings/memory-confirm:1"));

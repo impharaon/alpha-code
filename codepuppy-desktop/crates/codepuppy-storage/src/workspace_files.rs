@@ -1,4 +1,4 @@
-//! THE single executor for workspace file commits (plain save, explicit overwrite, and Git restore)
+//! THE single executor for workspace file commits (plain save, explicit overwrite, Git restore, and removal)
 //! and crash recovery (I-45, ADR-060).
 //!
 //! All decision rules live in `codepuppy_workspace::commit`. Pending commit records live ONLY in
@@ -22,7 +22,7 @@ use codepuppy_workspace::{
     CommitKind, CommitOps, CommitOutcome, CommitRecord, CommitSlot, CommitSource, ExchangeResult, ExpectedTarget,
     FileCommitRequest, FileFailure, FileReplacePort, FileVersion, FolderFilesPort, HardLinkResult, MoveAsideResult,
     ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, TreeLimits, TreeRow,
-    UnknownCommit, commit_target, is_protected_path, recover_commit,
+    UnknownCommit, commit_target, is_protected_path, recover_commit, remove_target,
 };
 
 use crate::domain_stores::DocumentFile;
@@ -68,7 +68,8 @@ fn shared_record_book(record_file: &Path) -> SharedRecordBook {
         .clone()
 }
 
-/// Sole executor for [`commit_target`] and [`recover_commit`]. Clones share the single data-root journal lock.
+/// Sole executor for [`commit_target`], [`remove_target`] and [`recover_commit`]. Clones share the single data-root
+/// journal lock.
 #[derive(Clone)]
 pub struct WorkspaceFileStore {
     journal: WholeDocument,
@@ -340,7 +341,32 @@ impl WorkspaceFileStore {
         request: &mut FileCommitRequest<'_>,
         files: &dyn FolderFilesPort,
     ) -> (CommitOutcome, Option<PathBuf>) {
-        let (target, resolved_rel) = match resolve_commit_target(request.root, request.place, request.kind) {
+        let FileCommitRequest { root, place, kind, expected, source } = request;
+        self.change_file(root, place, *kind, expected, Some(source), files)
+    }
+
+    /// Removes the file `place` of `root` itself, never what a link of that name leads to, through [`remove_target`].
+    pub(crate) fn remove_file_with_location(
+        &self,
+        root: &CanonicalDirectory,
+        place: &str,
+        expected: &ExpectedTarget,
+        files: &dyn FolderFilesPort,
+    ) -> (CommitOutcome, Option<PathBuf>) {
+        self.change_file(root, place, CommitKind::GitRestore, expected, None, files)
+    }
+
+    /// Gives the file what `source` says; without one it is to go.
+    fn change_file(
+        &self,
+        root: &CanonicalDirectory,
+        place: &str,
+        kind: CommitKind,
+        expected: &ExpectedTarget,
+        source: Option<&mut CommitSource<'_>>,
+        files: &dyn FolderFilesPort,
+    ) -> (CommitOutcome, Option<PathBuf>) {
+        let (target, resolved_rel) = match resolve_commit_target(root, place, kind) {
             Ok(resolved) => resolved,
             Err(failure) => return (CommitOutcome::Failed(failure), None),
         };
@@ -350,7 +376,7 @@ impl WorkspaceFileStore {
 
         // Serialize per-file commits and recovery: a save to the same file waits for in-flight recovery,
         // while pending records for unrelated or unreachable folders never block this file.
-        let Some(mut target_guard) = self.acquire_target(request.root, &resolved_rel, None, true) else {
+        let Some(mut target_guard) = self.acquire_target(root, &resolved_rel, None, true) else {
             return (
                 CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot: CommitSlot::Target }),
                 Some(target),
@@ -361,7 +387,7 @@ impl WorkspaceFileStore {
             .recorded()
             .records
             .into_iter()
-            .filter(|rec| rec.root == *request.root && (rec.path == request.place || rec.path == resolved_rel))
+            .filter(|rec| rec.root == *root && (rec.path == place || rec.path == resolved_rel))
             .collect();
         for rec in pending_for_file {
             match self.recover_one(&rec, files, &|_| false) {
@@ -378,7 +404,7 @@ impl WorkspaceFileStore {
         }
 
         if !parent.exists() {
-            if !matches!(request.expected, ExpectedTarget::Absent) {
+            if !matches!(expected, ExpectedTarget::Absent) {
                 return (CommitOutcome::Changed { match_kind: TargetMatch::Absent, unproven: Vec::new() }, None);
             }
             if let Err(error) = fs::create_dir_all(&parent) {
@@ -386,18 +412,18 @@ impl WorkspaceFileStore {
             }
         }
 
-        let initial_desired = match &request.source {
-            CommitSource::Bytes { bytes, .. } => Some(RevisionToken::of_bytes(bytes)),
-            CommitSource::WriteToPath(_) => None,
+        let initial_desired = match &source {
+            Some(CommitSource::Bytes { bytes, .. }) => Some(RevisionToken::of_bytes(bytes)),
+            Some(CommitSource::WriteToPath(_)) | None => None,
         };
         // Durable record in data root BEFORE any temporary file appears in the user's folder (B).
         let record = match self.begin_record(
             &mut target_guard,
             &parent,
-            request.root,
+            root,
             &resolved_rel,
-            request.kind,
-            &request.expected,
+            kind,
+            expected,
             initial_desired.clone(),
             files,
         ) {
@@ -406,6 +432,10 @@ impl WorkspaceFileStore {
         };
 
         let paths = CommitPaths::of(&record, &parent, target.clone());
+        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind, files };
+        let Some(source) = source else {
+            return self.ended(remove_target(&ops, expected), &paths, &record);
+        };
 
         // Create and fill the exclusive staged file. It has its name once it is whole.
         let stage_res: Result<RevisionToken, FileFailure> = (|| {
@@ -414,9 +444,9 @@ impl WorkspaceFileStore {
                 .create_new(true)
                 .open(&paths.part)
                 .map_err(|err| FileFailure::from(classify(&err)))?;
-            let desired = match &mut request.source {
+            let desired = match source {
                 CommitSource::Bytes { bytes, .. } => {
-                    if request.kind == CommitKind::Save && fs::symlink_metadata(&paths.target).is_ok() {
+                    if kind == CommitKind::Save && fs::symlink_metadata(&paths.target).is_ok() {
                         (self.keep_permissions)(&paths.target, &paths.part)
                             .map_err(|err| FileFailure::from(classify(&err)))?;
                         files.copy_attributes(&paths.target, &paths.part);
@@ -455,10 +485,18 @@ impl WorkspaceFileStore {
             .then(|| files.object_facts(&paths.staged).and_then(|facts| facts.identity))
             .flatten();
 
-        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind: request.kind, files };
-        let outcome = commit_target(&ops, &request.expected, &desired, staged_id);
+        self.ended(commit_target(&ops, expected, &desired, staged_id), &paths, &record)
+    }
+
+    /// What was recorded ended with `outcome`; while nobody knows how, the record stays, and this says where the file is.
+    fn ended(
+        &self,
+        outcome: CommitOutcome,
+        paths: &CommitPaths,
+        record: &CommitRecord,
+    ) -> (CommitOutcome, Option<PathBuf>) {
         let unknown_place = match outcome {
-            CommitOutcome::Unknown(unknown) => Some(resolve_unknown_location(&paths, &record.staged_name, unknown)),
+            CommitOutcome::Unknown(unknown) => Some(resolve_unknown_location(paths, &record.staged_name, unknown)),
             _ => {
                 self.remove_record(&record.id);
                 None
@@ -549,6 +587,17 @@ impl WorkspaceFileStore {
     }
 }
 
+/// Why a file could not be changed, as the stores say it of their own files.
+pub(crate) const fn stored_failure(failure: FileFailure) -> StorageFailure {
+    match failure {
+        FileFailure::NoPermission => StorageFailure::PermissionDenied,
+        FileFailure::NotAFile => StorageFailure::NotAFile,
+        FileFailure::Outside => StorageFailure::OutsideDataRoot,
+        FileFailure::Full => StorageFailure::StorageFull,
+        FileFailure::Missing | FileFailure::Device | FileFailure::Changed => StorageFailure::Other,
+    }
+}
+
 fn failure_of(failure: MutationFailure<StorageFailure>) -> FileFailure {
     match failure {
         MutationFailure::Definite { error } => FileFailure::from(error),
@@ -624,7 +673,10 @@ impl CommitOps for SlotIo<'_> {
         move_target_to_aside(&self.paths.target, &self.paths.aside)
     }
     fn hard_link_staged(&self) -> HardLinkResult {
-        hard_link_staged(&self.paths.staged, &self.paths.target)
+        hard_link(&self.paths.staged, &self.paths.target)
+    }
+    fn hard_link_aside(&self) -> HardLinkResult {
+        hard_link(&self.paths.aside, &self.paths.target)
     }
     fn create_empty_placeholder(&self) -> PlaceholderResult {
         create_empty_placeholder(&self.paths.target, self.files)
@@ -673,15 +725,20 @@ fn move_target_to_aside(target: &Path, aside: &Path) -> MoveAsideResult {
     if fs::symlink_metadata(aside).is_ok() {
         return MoveAsideResult::Failed(FileFailure::Device);
     }
-    match fs::rename(target, aside) {
+    #[cfg(test)]
+    crate::test_support::around_the_move(target, false);
+    let moved = fs::rename(target, aside);
+    #[cfg(test)]
+    crate::test_support::around_the_move(target, true);
+    match moved {
         Ok(()) => MoveAsideResult::Moved,
         Err(error) if error.kind() == ErrorKind::NotFound => MoveAsideResult::TargetMissing,
         Err(error) => MoveAsideResult::Failed(FileFailure::from(classify(&error))),
     }
 }
 
-fn hard_link_staged(staged: &Path, target: &Path) -> HardLinkResult {
-    match fs::hard_link(staged, target) {
+fn hard_link(file: &Path, target: &Path) -> HardLinkResult {
+    match fs::hard_link(file, target) {
         Ok(()) => HardLinkResult::Linked,
         Err(err) if err.kind() == ErrorKind::AlreadyExists => HardLinkResult::AlreadyExists,
         Err(err)

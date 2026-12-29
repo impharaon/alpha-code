@@ -204,7 +204,7 @@ mod tests {
     use codepuppy_platform::SystemClock;
     use codepuppy_settings::SettingsService;
     use codepuppy_workspace::{
-        MemoryCommitError, MemoryFile, MemoryId, MemoryInput, MemoryMark, MemoryPorts, MemoryRequest, MemoryScope,
+        MemoryCommitError, MemoryFile, MemoryInput, MemoryMark, MemoryPorts, MemoryRequest, MemoryScope,
     };
 
     use super::*;
@@ -335,10 +335,10 @@ mod tests {
         let mut world = World::new("full", &files);
 
         // Hold job #1 on the worker thread, then fill the bounded queue to capacity.
-        world.ask(MemoryRequest::Open(MemoryId::shown_as("none")));
+        world.ask(MemoryRequest::Open(String::from("none.md")));
         is_in.recv_timeout(Duration::from_secs(30)).expect("worker entered first job");
         for _ in 0..QUEUE_CAPACITY {
-            world.ask(MemoryRequest::Open(MemoryId::shown_as("none")));
+            world.ask(MemoryRequest::Open(String::from("none.md")));
         }
         assert!(world.context.is_due());
         world.worker.follow();
@@ -357,7 +357,7 @@ mod tests {
         let mut world = World::new("unread", &Noting::default());
         // Fill capacity with jobs and wait until the worker finishes running all of them without draining.
         for _ in 0..QUEUE_CAPACITY {
-            world.ask(MemoryRequest::Open(MemoryId::shown_as("none")));
+            world.ask(MemoryRequest::Open(String::from("none.md")));
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         while world.worker.gauge().load().unread < QUEUE_CAPACITY {

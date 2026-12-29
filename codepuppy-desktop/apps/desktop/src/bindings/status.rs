@@ -272,16 +272,18 @@ pub fn memory_ended(end: &MemoryEnd<HostError>, catalog: &I18nCatalog) -> Toast 
         }
         MemoryEnd::NotDone(press, error) => (press, error),
     };
+    let is_changed = *error == HostError::Memory(MemoryError::Changed);
     let not_done = match press {
-        _ if *error == HostError::Memory(MemoryError::Changed) => {
-            return Toast::new(TOAST_KEY, ToastLook::Error, Message::SettingsMemoryChanged);
-        }
+        MemoryPress::Save if is_changed => Message::SettingsMemoryChanged,
+        MemoryPress::Confirm if is_changed => Message::SettingsMemoryChangedWaits,
+        MemoryPress::Delete if is_changed => Message::SettingsMemoryChangedKept,
         MemoryPress::Open => Message::SettingsMemoryNotOpened,
         MemoryPress::Save => Message::SettingsMemoryNotSaved,
         MemoryPress::Confirm => Message::SettingsMemoryNotConfirmed,
         MemoryPress::Delete => Message::SettingsMemoryNotDeleted,
     };
-    Toast::new(TOAST_KEY, ToastLook::Error, not_done).detail(window_error(error))
+    let toast = Toast::new(TOAST_KEY, ToastLook::Error, not_done);
+    if is_changed { toast } else { toast.detail(window_error(error)) }
 }
 
 const fn preview_error(error: &PreviewError) -> Message {
@@ -815,6 +817,23 @@ mod tests {
                 failures.iter().map(|failure| window_error(failure).key()).collect();
             assert_eq!(words.len(), failures.len(), "{failures:?}: {words:?}");
             assert!(!words.contains(Message::AutomationRunFailed.key()), "{failures:?}");
+        }
+    }
+
+    /// A memory that was changed since the user saw it: one sentence says so, and what was not done.
+    #[test]
+    fn a_press_on_a_memory_that_was_changed_meanwhile_says_what_stayed() {
+        use codepuppy_workspace::MemoryError;
+        let ended = |press| {
+            let end = MemoryEnd::NotDone(press, HostError::Memory(MemoryError::Changed));
+            memory_ended(&end, &I18nCatalog::new(codepuppy_ui::Locale::ZhCn))
+        };
+        for (press, words) in [
+            (MemoryPress::Save, Message::SettingsMemoryChanged),
+            (MemoryPress::Confirm, Message::SettingsMemoryChangedWaits),
+            (MemoryPress::Delete, Message::SettingsMemoryChangedKept),
+        ] {
+            assert_eq!(ended(press), Toast::new(TOAST_KEY, ToastLook::Error, words), "{press:?}");
         }
     }
 

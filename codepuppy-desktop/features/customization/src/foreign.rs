@@ -5,7 +5,7 @@
 use codepuppy_ui::Tone;
 use codepuppy_ui::components::{
     Align, Badge, BadgeLook, Button, Checkbox, Dialog, DialogSize, Divider, Ink, SaveStatus, SettingGroup, SettingRow,
-    Skeleton, Status, StatusMark, Text, TextField, TextSize,
+    Skeleton, Status, StatusMark, Text, TextSize,
 };
 
 use super::*;
@@ -205,7 +205,7 @@ pub(crate) fn dialog(props: &ViewProps) -> Node {
     let show_rows = matches!(foreign.phase, ForeignPhase::Ready | ForeignPhase::Importing) && has_rows;
     let selected = foreign.selected_count();
     let has_path = !props.import_path.trim().is_empty();
-    let field = TextField::new(IMPORT_INPUT_KEY, Message::CustomizationImportPath, &props.import_path).submit(IMPORT);
+    let field = import::by_path(props);
 
     let mut body: Vec<Node> = Vec::new();
     match foreign.phase {

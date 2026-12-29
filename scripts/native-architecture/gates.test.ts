@@ -220,6 +220,9 @@ const boundaries: Array<{ name: string; file: string; change: (text: string) => 
   { name: "a kept file has a second writer", file: "crates/codepuppy-storage/src/again.rs",
     change: adds("use codepuppy_contracts::layout::LayoutKey;", "pub fn keep(layout: &ResolvedDataLayout) {", '    write_durable(&layout.path(LayoutKey::State).join("drafts.json"));', "}"),
     says: "G1 nativeOnly drafts (state/drafts.json, writer message-projection) expected 1 storage writer, found 2: crates/codepuppy-storage/src/again.rs, crates/codepuppy-storage/src/kept.rs" },
+  { name: "the preferences have a second writer beside their store", file: "crates/codepuppy-storage/src/again.rs",
+    change: adds("use codepuppy_contracts::layout::LayoutKey;", "pub fn keep(layout: &ResolvedDataLayout) {", "    write_durable(layout.path(LayoutKey::Settings));", "}"),
+    says: "G1 settings (settings.json, writer settings-merge) expected 1 storage writer, found 2: crates/codepuppy-storage/src/again.rs, crates/codepuppy-storage/src/settings_store.rs" },
 ]
 
 test.if(hasRealWorkspace)("G1–G5: each boundary that is broken in the desktop on disk is refused with its place and its owner, and once it is put back the same check passes", () => {

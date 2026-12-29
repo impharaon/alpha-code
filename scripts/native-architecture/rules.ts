@@ -433,7 +433,21 @@ export function checkManifests(
   if (files.has("crates/codepuppy-storage/src/layout.rs")) checkNativeLayoutOwners(files, rules.policy)
 }
 
-/** Verifies every `nativeOnly` layout entry in `architecture.json` against `layout.rs` and its single writer store. */
+/** What makes or changes a file. */
+const WRITES = new Map([
+  ["DocumentFile", ["new"]],
+  ["WholeDocument", ["new"]],
+  ["OpenOptions", ["new"]],
+  ["File", ["create", "create_new", "options"]],
+  ["fs", ["write", "rename", "copy"]],
+  ["Connection", ["open", "open_with_flags"]],
+])
+
+/**
+ * Verifies every `nativeOnly` layout entry in `architecture.json` against `layout.rs` and its single writer store, and
+ * that no other entry with an owner has a second one: its owner is one, also inside the storage crate. A store that is
+ * handed its path from outside is not seen here.
+ */
 export function checkNativeLayoutOwners(files: Map<string, string>, policy: Policy) {
   const layoutOwners = policy.configuration.layoutOwners as Record<string, { kind: string; writer?: string; path?: string; nativeOnly?: boolean }>
   const nativeEntries = Object.entries(layoutOwners).filter(([, spec]) => spec.nativeOnly)
@@ -463,14 +477,19 @@ export function checkNativeLayoutOwners(files: Map<string, string>, policy: Poli
     }
   }
   const writersByPath = new Map<string, Set<string>>()
+  const writersByKey = new Map<string, Set<string>>()
   for (const [file, raw] of files) {
     if (!file.startsWith("crates/codepuppy-storage/src/") || !file.endsWith(".rs") || /(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(file)) continue
     const toks = stripCfgTestTokens(lexRust(raw, file), file)
     const consts = strConsts(toks)
-    const hasWrite = toks.some((t, i) => t.value === "write_durable" || (["DocumentFile", "WholeDocument"].includes(t.value) && toks[i + 1]?.value === "::" && toks[i + 2]?.value === "new"))
+    const hasWrite = toks.some((t, i) => t.value === "write_durable" || (toks[i + 1]?.value === "::" && WRITES.get(t.value)?.includes(toks[i + 2]?.value ?? "")))
     if (!hasWrite) continue
     const record = (p: string | undefined) => { if (p) writersByPath.set(p, (writersByPath.get(p) ?? new Set()).add(file)) }
     for (let i = 0; i < toks.length - 4; i += 1) {
+      if (toks[i]!.value === "LayoutKey" && toks[i + 1]!.value === "::" && toks[i + 2]!.kind === "ident") {
+        const key = toks[i + 2]!.value
+        writersByKey.set(key, (writersByKey.get(key) ?? new Set()).add(file))
+      }
       if (toks[i]!.value === "cloud_state_path" && toks[i + 1]!.value === "(") {
         let specific: string | undefined
         for (let j = i + 2; j < Math.min(toks.length - 2, i + 12); j += 1) {
@@ -497,6 +516,12 @@ export function checkNativeLayoutOwners(files: Map<string, string>, policy: Poli
     assert(layoutDirs.has(parent), `G1 nativeOnly ${key} (${p}) parent ${parent} missing from ${layoutFile}`)
     const stores = [...(writersByPath.get(p) ?? [])].sort()
     assert.equal(stores.length, 1, `G1 nativeOnly ${key} (${p}, writer ${spec.writer}) expected 1 storage writer, found ${stores.length}: ${stores.join(", ") || "none"}`)
+  }
+  for (const [key, spec] of Object.entries(layoutOwners)) {
+    if (spec.nativeOnly || !spec.writer) continue
+    const variant = key[0]!.toUpperCase() + key.slice(1)
+    const stores = [...(writersByKey.get(variant) ?? [])].sort()
+    assert(stores.length < 2, `G1 ${key} (${layoutKeyRel.get(variant)}, writer ${spec.writer}) expected 1 storage writer, found ${stores.length}: ${stores.join(", ")}`)
   }
 }
 

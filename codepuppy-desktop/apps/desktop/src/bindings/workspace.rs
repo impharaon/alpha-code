@@ -9,11 +9,11 @@ use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_preview::{ConnectorView, ViewFailure, ViewStage};
 use codepuppy_session::tool_display::sanitize;
-use codepuppy_ui::Message;
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use codepuppy_workspace::{
     ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, FileVersion, GitChange,
-    GitChangeKind, GitError, GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind,
-    TypedLine, WindowWork, missing_unsaved_entries,
+    GitChangeKind, GitError, GitHunk, GitLineKind, IdentityError, KeptAs, KeptVersion, LineChange, SaveState, TreeRow,
+    TreeRowKind, TypedLine, WindowWork, missing_unsaved_entries,
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, ChangesState, DiffLineKind, DiffLineView, DraftProblemView, DraftStep,
@@ -351,6 +351,7 @@ pub struct WorkspaceSources<'a> {
     pub facts: Option<&'a WorkspaceFacts>,
     /// The terminals the window may use.
     pub terminals: Vec<feature_workspace::TerminalTabView>,
+    pub locale: Locale,
 }
 
 /// The one of `terminals` that `window` shows: the one it chose while that is there, and otherwise the
@@ -372,7 +373,7 @@ pub fn page_props(
     sources: WorkspaceSources<'_>,
     pane: Option<&codepuppy_preview::PaneSnapshot>,
 ) -> feature_workspace::ViewProps {
-    let WorkspaceSources { facts, terminals } = sources;
+    let WorkspaceSources { facts, terminals, locale } = sources;
     let mut props = feature_workspace::ViewProps::for_directory(directory.cloned());
     props.tab = window.tab;
     props.files_shown = window.files_shown;
@@ -391,7 +392,15 @@ pub fn page_props(
     props.terminals = terminals;
     props.preview = preview_pane(pane);
     let of_file = |facts: &WorkspaceFacts| facts.beside.get(props.preview.file.as_deref()?).cloned();
-    props.beside = facts.and_then(of_file).unwrap_or_default();
+    let kept = facts.and_then(of_file).unwrap_or_default();
+    for KeptVersion { place, as_what } in kept {
+        match as_what {
+            KeptAs::Conflict => props.beside.push(place),
+            KeptAs::StillOpen => {
+                props.still_open.push(I18nCatalog::new(locale).filled(Message::WorkspaceFileStillOpen, &place));
+            }
+        }
+    }
     let shown = pane.and_then(|pane| pane.current()).map(|shown| &shown.resource);
     props.shows_source = shown.is_some() && window.source_of.as_ref() == shown;
     props

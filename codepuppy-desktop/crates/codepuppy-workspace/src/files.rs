@@ -14,8 +14,8 @@ use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::commit::{
-    CommitKind, CommitOutcome, ExpectedTarget, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch, TargetState,
-    UnknownCommit, UnprovenWindow, compare_target,
+    CommitKind, CommitOutcome, ExpectedTarget, KeptAs, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch,
+    TargetState, UnknownCommit, UnprovenWindow, compare_target,
 };
 use crate::{DomainError, DraftKey, FileDraft, ReviewFile, SavedRun, TurnPatches, TurnReview};
 
@@ -227,6 +227,11 @@ pub trait FolderFilesPort: Send + Sync {
     fn identity_moves_with_object(&self) -> bool {
         false
     }
+    /// Whether a program of this user has the file at `path` open and can write into it, whatever its name was when it
+    /// was opened. `false` also where the system does not say.
+    fn is_open_to_write(&self, _path: &Path) -> bool {
+        false
+    }
     /// Copies platform extended attributes and resource forks from `from` to `to` when supported.
     fn copy_attributes(&self, _from: &Path, _to: &Path) {}
     /// Creates an empty regular file exclusively at `path` (`O_CREAT | O_EXCL`) and returns its identity.
@@ -258,9 +263,18 @@ pub struct FileCommitRequest<'a> {
     pub source: CommitSource<'a>,
 }
 
-/// The versions somebody else wrote while a file was saved, by the path of the file they belong to. Each lies beside it
-/// under its own path until the file holds the same or nobody has it any more.
-pub type KeptBeside = BTreeMap<String, Vec<String>>;
+/// What came out of the place of a file while it was saved and may hold what another program wrote, by the path of the
+/// file. Each lies beside it under its own path until it is gone, which the next look sees to once nobody can write into
+/// it any more and nothing is lost with it.
+pub type KeptBeside = BTreeMap<String, Vec<KeptVersion>>;
+
+/// One version that lies beside its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptVersion {
+    /// Its path below the folder.
+    pub place: String,
+    pub as_what: KeptAs,
+}
 
 /// Puts a file of an open folder in place as one step. One that is there already keeps its permissions,
 /// and one nobody may write is refused, as is one that changed.
@@ -296,7 +310,7 @@ pub trait FileReplacePort: Send + Sync {
         }
     }
 
-    /// What stays beside the files of `root` because somebody else wrote it while they were saved.
+    /// What stays beside the files of `root` since they were saved: what somebody else wrote, or can still write into.
     fn beside(&self, _root: &CanonicalDirectory) -> KeptBeside {
         KeptBeside::new()
     }
@@ -561,7 +575,7 @@ impl FolderDisk {
         self.store.recover_pending(self.files.as_ref(), closes)
     }
 
-    /// What somebody else wrote and lies beside the files of `root` it belongs to.
+    /// What lies beside the files of `root` since they were saved: what somebody else wrote, or can still write into.
     pub fn beside(&self, root: &CanonicalDirectory) -> KeptBeside {
         self.store.beside(root)
     }

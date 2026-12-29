@@ -1263,7 +1263,8 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
     }
 }
 
-/// In the words of the conflict, once, and with the places: whether the file is read or edited.
+/// In the words of the conflict, once, and with the places: whether the file is read or edited. Of a version that a save
+/// took the place of it says that it was saved, and nothing of a conflict.
 #[test]
 fn the_page_of_a_file_says_where_the_versions_lie_that_are_not_in_it() {
     let words = ChoiceLabel::from(Message::WorkspaceFileChangedOutside);
@@ -1293,6 +1294,15 @@ fn the_page_of_a_file_says_where_the_versions_lie_that_are_not_in_it() {
         let alone = view(&ViewProps { beside: Vec::new(), ..props.clone() });
         assert!(alone.find("workspace/file-beside").is_none());
         assert_eq!(alone.find("workspace/draft-problem").is_some(), props.draft.is_some());
+
+        let still_open = I18nCatalog::new(Locale::ZhCn).filled(Message::WorkspaceFileStillOpen, &places[0]);
+        let saved = view(&ViewProps { beside: Vec::new(), still_open: vec![still_open], ..props.clone() });
+        assert_eq!((saved.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&saved)), (Ok(()), Vec::new()));
+        let notice = <&InlineNotice>::try_from(saved.find("workspace/file-still-open:0").unwrap()).unwrap();
+        let words = "已保存。另一个程序还开着原来的文件，它的内容留在：docs/.codepuppy-stage-1";
+        assert_eq!((&notice.words, notice.tone), (&ChoiceLabel::Text(words.to_owned()), Tone::Info));
+        assert!(saved.find("workspace/file-beside").is_none());
+        assert_eq!(saved.find("workspace/draft-problem").is_some(), props.draft.is_some(), "a conflict is one still");
     }
 }
 

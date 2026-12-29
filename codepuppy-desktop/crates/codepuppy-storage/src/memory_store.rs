@@ -460,18 +460,22 @@ mod tests {
                 let next =
                     MemoryFileStore::new(Some(&root.0), &layout, Arc::new(Shared { swaps, ..Shared::default() }));
                 let found = listed(&next);
-                assert_eq!(all_in(&folder), found, "nothing is left beside it");
-                found
+                let is_beside = |entry: &(String, String)| !found.contains(entry);
+                let beside = all_in(&folder).into_iter().filter(is_beside).map(|(_, text)| text).collect::<Vec<_>>();
+                (found, beside)
             };
+        let alone = |text: &str| (only(text), Vec::new());
         let replace = |store: &MemoryFileStore| drop(store.commit("one.md", Some(&at(b"one")), b"two"));
         let delete = |store: &MemoryFileStore| drop(store.remove("one.md", &at(b"one")));
-        assert_eq!(ends(true, Some(At::Filling), None, &replace), only("one"));
-        assert_eq!(ends(true, Some(At::Exchange), None, &replace), only("one"));
-        assert_eq!(ends(true, Some(At::Exchanged), None, &replace), only("two"));
+        assert_eq!(ends(true, Some(At::Filling), None, &replace), alone("one"));
+        assert_eq!(ends(true, Some(At::Exchange), None, &replace), alone("one"));
+        assert_eq!(ends(true, Some(At::Exchanged), None, &replace), alone("two"));
         // Without the swap the file is away for a moment, and so it is while it is deleted.
-        assert_eq!(ends(false, None, None, &replace), only("one"));
-        assert_eq!(ends(false, None, Some("by hand"), &replace), only("by hand"));
-        assert_eq!(ends(true, None, None, &delete), only("one"));
-        assert_eq!(ends(true, None, Some("by hand"), &delete), only("by hand"));
+        assert_eq!(ends(false, None, None, &replace), alone("one"));
+        // Somebody may have the one that was moved aside open and write into it later: it stays, and is no memory.
+        let both = (only("by hand"), vec![String::from("one")]);
+        assert_eq!(ends(false, None, Some("by hand"), &replace), both);
+        assert_eq!(ends(true, None, None, &delete), alone("one"));
+        assert_eq!(ends(true, None, Some("by hand"), &delete), alone("by hand"));
     }
 }

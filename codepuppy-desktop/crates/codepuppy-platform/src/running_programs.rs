@@ -7,6 +7,7 @@
 use std::io;
 
 use codepuppy_extensions::local_app::RunningProgram;
+use codepuppy_workspace::ObjectIdentity;
 
 /// What runs now, as one look finds it. Where a program listens is asked of those only that `matters` picks by
 /// their file; the others are listed without. A program that ends meanwhile is left out, and one the system does not say
@@ -18,6 +19,17 @@ pub fn running_programs(matters: impl Fn(&str) -> bool) -> io::Result<Vec<Runnin
     {
         let _ = matters;
         Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Whether a program of this user has `file` open and can write into it. `false` also where the system does not say.
+pub(crate) fn is_open_to_write(file: ObjectIdentity) -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::is_open_to_write(file);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        false
     }
 }
 
@@ -47,6 +59,7 @@ mod macos {
     use std::{fs, io};
 
     use codepuppy_extensions::local_app::RunningProgram;
+    use codepuppy_workspace::ObjectIdentity;
 
     use super::libproc::{self, Record};
     use crate::fence::unsafe_character;
@@ -61,7 +74,14 @@ mod macos {
     const BORN_AT: usize = 80;
     /// `struct proc_fdinfo`: eight bytes for each.
     const OPEN_FILE_BYTES: usize = 8;
+    const IS_FILE: u32 = 1;
     const IS_SOCKET: u32 = 2;
+    /// `struct vnode_fdinfo`: how it is open, the volume of the file and its number there.
+    const OPEN_FOR: usize = 0;
+    const VOLUME: usize = 24;
+    const NUMBER: usize = 32;
+    /// `FWRITE`.
+    const WRITING: u32 = 2;
     /// `struct socket_fdinfo`.
     const SOCKET_OPTIONS: usize = 188;
     const SOCKET_KIND: usize = 256;
@@ -157,6 +177,24 @@ mod macos {
             if matters(&program.executable) { own.look_at(id, program) } else { Some(program) }
         });
         Ok(running.collect())
+    }
+
+    pub(super) fn is_open_to_write(file: ObjectIdentity) -> bool {
+        let is_it = |open: &[u8]| {
+            // The volume is a signed number of four bytes there.
+            let volume = i64::from(u32_at(open, VOLUME)?.cast_signed()).cast_unsigned();
+            let is_it = volume == file.volume && u64_at(open, NUMBER)? == file.object;
+            Some(is_it && u32_at(open, OPEN_FOR)? & WRITING != 0)
+        };
+        let has_it = |id: i32| {
+            let open = libproc::open_files(id).unwrap_or_default();
+            open.as_chunks::<OPEN_FILE_BYTES>().0.iter().any(|entry| {
+                let (Some(number), Some(IS_FILE)) = (u32_at(entry, 0), u32_at(entry, 4)) else { return false };
+                let open = i32::try_from(number).ok().and_then(|number| libproc::file(id, number));
+                open.and_then(|open| is_it(&open)) == Some(true)
+            })
+        };
+        libproc::processes().is_ok_and(|all| all.into_iter().any(|id| id > 0 && has_it(id)))
     }
 
     /// Notes in `program` where the process `id` listens. `false` when the system does not say.

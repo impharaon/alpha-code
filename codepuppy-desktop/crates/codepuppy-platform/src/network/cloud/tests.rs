@@ -558,7 +558,11 @@ fn files_the_user_agreed_to_leave_with_a_permit_for_their_list_and_not_without()
         let (task, _) = bare
             .with_files(vec![file], ProjectId::new("prj_a").unwrap(), &folder, "2026-12-28T10:00:00.000Z", &limits)
             .unwrap();
-        plan(1, "req_files", &task.authorize(&now, folder.clone()).unwrap().1)
+        // The user chose the folder of the project, which is their agreement for it, as the form has it.
+        let consents = UploadConsentLedger::new().agree(&task);
+        let call = task.authorize(&now, folder.clone()).unwrap().1;
+        let planner = CloudRequestPlanner::new(&limits, &consents);
+        planner.plan_tool_call(now.epoch, RequestId::new("req_files").unwrap(), &call).unwrap()
     };
     let taken = || Reply::json(202, r#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#);
     let server = TestServer::start(vec![

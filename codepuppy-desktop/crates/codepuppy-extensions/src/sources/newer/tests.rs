@@ -511,8 +511,9 @@ fn an_update_that_a_command_finds_waits_until_the_user_was_shown_it() {
     assert_eq!((desk.asks(), ran()), (Some((&kit.key, &unseen("xcrun where"))), vec![]));
     desk.update_all([kit.key.clone()], [kit.here()].into_iter());
     assert_eq!(desk.next_update(false, [kit.here()].into_iter()), None, "nothing else is asked beside it");
-    // They do not want that, and the next press asks again.
+    // They do not want that: what waits goes on, and the next press asks again.
     assert!(desk.decline() && desk.asks().is_none() && !desk.decline());
+    assert_eq!(desk.next_update(false, [kit.here()].into_iter()), Some(kit.key.clone()));
     assert_eq!((desk.update(&kit.key), newer(&desk, &kit)), (None, Some(&*short("0b"))));
     // What they agree to is what they were shown, whatever a check finds meanwhile.
     says("0c", by("xcrun elsewhere"));

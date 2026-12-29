@@ -10,6 +10,7 @@ mod composer;
 mod dock;
 mod elicitation;
 mod facts;
+mod files;
 mod helpers;
 mod identity;
 mod left_by_another;

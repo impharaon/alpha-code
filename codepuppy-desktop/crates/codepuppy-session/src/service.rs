@@ -2290,10 +2290,12 @@ impl SessionService {
 /// The attachment that sends the file `sent` once more. `address` is the address of a file by its path in the folder of
 /// the chat. `None` when nobody knows where it is.
 pub(crate) fn attached_again(sent: &AttachmentPart, address: impl Fn(&str) -> String) -> Option<AttachmentRef> {
+    if !sent.may_go_again() {
+        return None;
+    }
     let AttachmentPart { mime, url, filename, .. } = sent.clone();
     // What went along as it was is in the address itself. Any other file is read again, which finds out what it is.
     let (mime, url) = match url.as_str() {
-        "" => return None,
         whole if whole.starts_with("data:") => (mime, url),
         file if file.starts_with("file:") => (String::new(), url),
         path => (String::new(), address(path)),

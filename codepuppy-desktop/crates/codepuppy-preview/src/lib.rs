@@ -40,7 +40,7 @@ mod shown;
 mod slides;
 mod view_book;
 
-pub use answer::{answer_block, answer_language, picture_ending};
+pub use answer::{AnswerBlocks, answer_block, answer_language, picture_ending};
 pub use connector_icon::{ConnectorIcon, GivenIcons, IconBook};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
@@ -75,9 +75,9 @@ pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPa
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
 pub use shelf::{MAX_SHELF_BYTES, OnShelf, PictureShelf, ShelfPicture};
-pub use shown::{FileLook, LargePicture, ShownFile, ShownFiles};
+pub use shown::{DueLook, FileLook, LargePicture, ShownFile, ShownFiles};
 pub use slides::{DrawnSlides, SlidesJob, SlidesPort, is_slides_folder};
-pub use view_book::{EndedView, Opening, ShownView, Speaker, ViewBook, ViewSource};
+pub use view_book::{EndedView, Opening, ShownView, Speaker, ViewBook, ViewSource, is_open_in};
 
 use std::sync::Arc;
 

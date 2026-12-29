@@ -123,6 +123,11 @@ impl ViewProps {
         self.attachments.iter().chain(self.sending.iter().flat_map(|sending| &sending.attachments)).chain(arrived)
     }
 
+    /// The file it calls `id`.
+    pub fn file(&self, id: &str) -> Option<&AttachmentChipView> {
+        self.files().find(|file| file.id() == id)
+    }
+
     /// Whether a file of a message waits for its reader, or was not read.
     pub fn has_unread_files(&self) -> bool {
         self.files().filter_map(|file| file.note.as_ref()).any(|note| note.tone != Some(Tone::Success))

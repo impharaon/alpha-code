@@ -29,7 +29,6 @@ use feature_workspace::{
     RailState, ReviewShown, TextLaid, WorkspaceTab,
 };
 
-use super::connector_apps::{ConnectorAppsPort, has_view};
 use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
@@ -39,12 +38,15 @@ use crate::runtime::LeaseBook;
 mod answers;
 mod chat_reads;
 mod comments;
+mod connector_apps;
 mod pictures;
 mod produced;
 mod review;
 mod terminals;
 mod unsaved;
 mod user_files;
+pub use connector_apps::ConnectorAppsPort;
+use connector_apps::has_view;
 pub use user_files::UserFiles;
 
 use crate::shell::{DropInbox, DropTarget, DroppedPaths};
@@ -98,7 +100,7 @@ pub(super) struct WorkspaceScope {
     folders: user_files::UserFolders,
     previews: PreviewScope,
     /// The blocks of answers that are open in them.
-    answers: answers::AnswerBlocks,
+    answers: codepuppy_preview::AnswerBlocks,
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
     turn_files: codepuppy_workspace::TurnFiles,
@@ -326,6 +328,19 @@ impl WorkspaceScope {
         self.previews.apps.as_ref()
     }
 
+    /// The view of a connector the preview of `window` is on, and the room it has there.
+    pub(super) fn connector_view_in(
+        &self,
+        window: WindowId,
+    ) -> Option<(McpAppViewId, Option<codepuppy_preview::NativeBounds>)> {
+        let pane = self.previews.service.pane(window)?;
+        let is_there = matches!(pane.status, codepuppy_preview::PreviewStatus::Ready(_));
+        let PreviewResourceRef::McpAppView { view_id } = &pane.current().filter(|_| is_there)?.resource else {
+            return None;
+        };
+        Some((view_id.clone(), pane.native.placement.map(|placed| placed.bounds)))
+    }
+
     /// What hands files to other applications, if anything here can.
     pub(super) fn system_files(&self) -> Option<Arc<dyn codepuppy_platform::system::files::SystemFilesPort>> {
         self.folders.system()
@@ -402,7 +417,7 @@ impl WorkspaceScope {
                 drawings,
                 had_views: false,
             },
-            answers: answers::AnswerBlocks::default(),
+            answers: codepuppy_preview::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
             turn_files: codepuppy_workspace::TurnFiles::default(),
@@ -1285,7 +1300,7 @@ impl HostCore {
         {
             *laid = TextLaid::Page(page.clone());
         }
-        if let Some(view) = self.connector_view(window) {
+        if let Some(view) = self.workspace.connector_view(window) {
             workspace_binding::show_connector_view(&mut props.preview, &view);
         }
         let shown = pane.as_ref().and_then(codepuppy_preview::PaneSnapshot::current);
@@ -1398,28 +1413,6 @@ impl HostCore {
     pub(super) fn is_edited_beside(&self, window: WindowId) -> bool {
         let is_there = self.rail_page(window) == Some(WorkspaceTab::Preview);
         self.file_shown_in(window).filter(|_| is_there).is_some_and(|file| self.is_edited(window, &file))
-    }
-
-    /// The views of connectors that open by themselves in `window`.
-    pub(super) fn with_new_views<T>(
-        &mut self,
-        window: WindowId,
-        act: impl FnOnce(&mut codepuppy_preview::NewViews) -> T,
-    ) -> Option<T> {
-        self.own::<WorkspaceScope>().window(window).map(|part| act(&mut part.new_views))
-    }
-
-    /// The view of a connector the preview of `window` is on, and the room it has there.
-    pub(super) fn connector_view_in(
-        &self,
-        window: WindowId,
-    ) -> Option<(McpAppViewId, Option<codepuppy_preview::NativeBounds>)> {
-        let pane = self.workspace.previews.service.pane(window)?;
-        let is_there = matches!(pane.status, codepuppy_preview::PreviewStatus::Ready(_));
-        let PreviewResourceRef::McpAppView { view_id } = &pane.current().filter(|_| is_there)?.resource else {
-            return None;
-        };
-        Some((view_id.clone(), pane.native.placement.map(|placed| placed.bounds)))
     }
 
     /// Brings the native view of every window to what its preview pane says now. A view that could not be
@@ -1874,7 +1867,7 @@ impl HostCore {
 
     /// Opens `resource` on the page of the rail that shows it, wherever the window is now.
     pub(super) fn show_preview(&mut self, window: WindowId, resource: PreviewResourceRef) -> Result<(), HostError> {
-        let resource = self.own_view(window, resource);
+        let resource = self.own::<WorkspaceScope>().own_view(window, resource);
         self.preview(codepuppy_preview::Command::Open { window, resource })?;
         self.show_preview_page(window)
     }
@@ -2094,7 +2087,7 @@ struct MessageTexts<'a> {
     granted: &'a dyn codepuppy_preview::Ports,
     session: &'a codepuppy_session::Snapshot,
     reports: &'a AutomationScope,
-    answers: &'a answers::AnswerBlocks,
+    answers: &'a codepuppy_preview::AnswerBlocks,
 }
 
 impl codepuppy_preview::Ports for MessageTexts<'_> {
@@ -2341,11 +2334,11 @@ impl DesktopHost {
                 view.selected_terminal = Some(lease);
             }
             WorkspaceAction::NewTerminal => core.new_terminal(window)?,
-            WorkspaceAction::CloseTerminal { lease } => core.close_terminal(window, &lease)?,
+            WorkspaceAction::CloseTerminal { lease } => core.own::<WorkspaceScope>().close_terminal(window, &lease)?,
             // Its lane shows what became of it.
             WorkspaceAction::ActOnTerminal { lease, act } => return core.act_on_terminal(window, &lease, act),
             WorkspaceAction::ClosePreview => core.close_preview(window)?,
-            WorkspaceAction::KnowViewBlocked => core.know_view_blocked(window),
+            WorkspaceAction::KnowViewBlocked => core.workspace.know_view_blocked(window),
             WorkspaceAction::PreviewBack => {
                 core.preview(codepuppy_preview::Command::Back { window })?;
             }

@@ -1,9 +1,10 @@
 //! A whole chat as the engine keeps it, and how full the context of its model is.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, PartId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_session::record::{ChatRecord, ContextReading, ContextShare, RecordEntry, RecordPart};
+use codepuppy_session::timeline::StoredFile;
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
@@ -77,34 +78,27 @@ impl EngineConnectionHandle {
         })
     }
 
-    /// What was in the file `part` of `message` as it went out in `session`. `None` when the engine has it no more, and
-    /// for a file of more than `limit` bytes.
-    pub fn sent_file(
+    /// What is in `file` of `message` in `session`. `None` when the engine has it no more, and for one of more than `limit`
+    /// bytes.
+    pub fn stored_file(
         &self,
         session: &SessionId,
         message: &MessageId,
-        part: &PartId,
+        file: &StoredFile,
         limit: u64,
     ) -> Result<Option<Vec<u8>>, EngineReadError> {
         let stored = self.stored_message(session, message)?;
-        let data = file_of(&stored, part).and_then(|file| text(file, "data"));
-        Ok(data.and_then(|data| attachment_bytes(&format!("data:;base64,{data}"), limit)))
-    }
-
-    /// What is in the file that stands at `index` in the answer of `call`, which belongs to `message` of `session`.
-    /// `None` when the engine has it no more, and for a file of more than `limit` bytes.
-    pub fn given_file(
-        &self,
-        session: &SessionId,
-        message: &MessageId,
-        (call, index): (&PartId, usize),
-        limit: u64,
-    ) -> Result<Option<Vec<u8>>, EngineReadError> {
-        let stored = self.stored_message(session, message)?;
-        let address = given_of(&stored, call, index).and_then(|file| text(file, "uri"));
+        let address = match file {
+            StoredFile::Sent(part) => {
+                file_of(&stored, part).and_then(|file| Some(format!("data:;base64,{}", text(file, "data")?)))
+            }
+            StoredFile::Given { call, index } => {
+                given_of(&stored, call, *index).and_then(|file| text(file, "uri")).map(str::to_owned)
+            }
+        };
         // It carries what is in it. What lies at an address by now may be another file.
         let address = address.filter(|address| address.starts_with("data:"));
-        Ok(address.and_then(|address| attachment_bytes(address, limit)))
+        Ok(address.and_then(|address| attachment_bytes(&address, limit)))
     }
 
     fn stored_message(&self, session: &SessionId, message: &MessageId) -> Result<Value, EngineReadError> {

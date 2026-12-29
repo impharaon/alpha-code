@@ -55,23 +55,41 @@ pub struct NewViews {
 }
 
 impl NewViews {
+    /// The view that opens now, in a window that is on `chat` at `now`: that of the call which ended last of those that
+    /// `ended`, if it did so before the eyes of the user. While there `is_no_place` for it, it waits.
+    pub fn next<'a>(
+        &mut self,
+        chat: Option<&SessionId>,
+        now: UtcTimestamp,
+        is_no_place: bool,
+        ended: impl IntoIterator<Item = (&'a str, UtcTimestamp)>,
+    ) -> Option<McpAppViewId> {
+        self.is_on(chat, now);
+        let chat = chat.filter(|_| !is_no_place)?;
+        connector_view_of(chat, self.due(ended)?)
+    }
+
+    /// The user opens the view `of` a call in `window`. Returns the one that window has of it.
+    pub fn opens(&mut self, window: WindowId, of: &McpAppViewId) -> Option<McpAppViewId> {
+        let view = view_in(window, of)?;
+        if let Some((_, call)) = call_of_view(&view) {
+            self.opened.insert(call.to_owned());
+        }
+        Some(view)
+    }
+
     /// The window is on `chat` at `now`, or on none.
-    pub fn is_on(&mut self, chat: Option<&SessionId>, now: UtcTimestamp) {
+    fn is_on(&mut self, chat: Option<&SessionId>, now: UtcTimestamp) {
         if self.chat.as_ref().map(|(on, _)| on) != chat {
             *self = Self { chat: chat.map(|chat| (chat.clone(), now)), opened: BTreeSet::new() };
         }
     }
 
     /// The call among those of the chat that `ended` whose view opens now: of several the last.
-    pub fn due<'a>(&mut self, ended: impl IntoIterator<Item = (&'a str, UtcTimestamp)>) -> Option<&'a str> {
+    fn due<'a>(&mut self, ended: impl IntoIterator<Item = (&'a str, UtcTimestamp)>) -> Option<&'a str> {
         let (_, since) = self.chat.as_ref()?;
         let new = ended.into_iter().filter(|(_, at)| at >= since);
         new.filter(|(call, _)| self.opened.insert((*call).to_owned())).last().map(|(call, _)| call)
-    }
-
-    /// The user opened the view of `call` themselves.
-    pub fn is_opened(&mut self, call: &str) {
-        self.opened.insert(call.to_owned());
     }
 }
 
@@ -259,24 +277,22 @@ mod tests {
     fn a_view_opens_by_itself_once_and_only_of_a_call_that_ended_before_the_eyes_of_the_user() {
         let at = UtcTimestamp::from_epoch_millis;
         let [first, other] = ["ses_1", "ses_2"].map(|chat| SessionId::new(chat).unwrap());
+        let of = |call: &str| connector_view_of(&first, call);
         let mut new = NewViews::default();
-        assert_eq!(new.due([("old", at(5))]), None, "it is on no chat");
-        new.is_on(Some(&first), at(10));
-        assert_eq!(new.due([("old", at(9))]), None);
-        assert_eq!(
-            new.due([("old", at(9)), ("a", at(11)), ("b", at(12))]),
-            Some("b"),
-            "one place, and the last is newest"
-        );
-        new.is_on(Some(&first), at(20));
-        assert_eq!(new.due([("old", at(9)), ("a", at(11)), ("b", at(12))]), None, "the user may have closed it");
-        new.is_opened("c");
-        assert_eq!(new.due([("c", at(21))]), None);
-        new.is_on(Some(&other), at(30));
-        new.is_on(Some(&first), at(31));
-        assert_eq!(new.due([("a", at(11)), ("d", at(32))]), Some("d"));
-        new.is_on(None, at(40));
-        assert_eq!(new.due([("e", at(41))]), None);
+        assert_eq!(new.next(None, at(4), false, [("old", at(5))]), None, "it is on no chat");
+        assert_eq!(new.next(Some(&first), at(10), false, [("old", at(9))]), None);
+        let ended = [("old", at(9)), ("a", at(11)), ("b", at(12))];
+        assert_eq!(new.next(Some(&first), at(13), true, ended), None, "there is no place for it");
+        assert_eq!(new.next(Some(&first), at(14), false, ended), of("b"), "one place, and the last is newest");
+        assert_eq!(new.next(Some(&first), at(20), false, ended), None, "the user may have closed it");
+        let window = WindowId::new(3);
+        let opened = of("c").unwrap();
+        assert_eq!(new.opens(window, &opened), view_in(window, &opened));
+        assert_eq!(new.next(Some(&first), at(22), false, [("c", at(21))]), None, "the user opened it themselves");
+        assert_eq!(new.next(Some(&other), at(30), false, []), None);
+        assert_eq!(new.next(Some(&first), at(31), false, []), None);
+        assert_eq!(new.next(Some(&first), at(33), false, [("a", at(11)), ("d", at(32))]), of("d"));
+        assert_eq!(new.next(None, at(40), false, [("e", at(41))]), None);
     }
 
     #[test]

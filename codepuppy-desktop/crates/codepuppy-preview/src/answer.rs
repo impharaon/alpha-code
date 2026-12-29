@@ -1,6 +1,11 @@
-//! A block of an answer by itself: what it is shown as.
+//! A block of an answer by itself: what it is shown as, and its text for as long as something leads to it.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::PreviewResourceRef;
+use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::content::{ContentFacts, ContentKind, kind_of_extension};
 use crate::image::ImageSummary;
@@ -33,6 +38,37 @@ pub fn answer_block<'a>(info: &str, source: &'a str) -> (ContentFacts, Cow<'a, s
             || language == "svg";
     // A text is all there is of it, whatever its fence says.
     (facts((!is_told_by_name).then_some("text/plain")), source.into())
+}
+
+/// The texts of the blocks that are open by themselves. The history of a pane only names them, and what it leads back to
+/// is there whatever became of the chat it is from.
+#[derive(Debug, Default)]
+pub struct AnswerBlocks(BTreeMap<Sha256Digest, Arc<str>>);
+
+impl AnswerBlocks {
+    /// Keeps the block `source` with the words `info` after its fence. Returns what names it.
+    pub fn keep(&mut self, info: String, source: &str) -> PreviewResourceRef {
+        let digest = Sha256Digest::hash_bytes(source.as_bytes());
+        self.0.insert(digest, source.into());
+        PreviewResourceRef::AnswerBlock { info, digest }
+    }
+
+    /// What tells the kind of the block `resource` names, and the text that is shown of it.
+    pub fn text_of(&self, resource: &PreviewResourceRef) -> Option<(ContentFacts, String)> {
+        let PreviewResourceRef::AnswerBlock { info, digest } = resource else { return None };
+        let (facts, text) = answer_block(info, self.0.get(digest)?);
+        Some((facts, text.into_owned()))
+    }
+
+    /// Those that none of `resources`, which the histories of all panes lead to, names any more go.
+    pub fn only_of<'a>(&mut self, resources: impl Iterator<Item = &'a PreviewResourceRef>) {
+        let named = resources.filter_map(|resource| match resource {
+            PreviewResourceRef::AnswerBlock { digest, .. } => Some(*digest),
+            _ => None,
+        });
+        let named: BTreeSet<Sha256Digest> = named.collect();
+        self.0.retain(|digest, _| named.contains(digest));
+    }
 }
 
 /// What the name of a file ends with that holds the picture `file`; `None` when that is none.
@@ -69,6 +105,23 @@ mod tests {
         }
         let form = |info: &str| TextForm::of(&answer_block(info, "a").0);
         assert_eq!([form("csv"), form("json"), form("rust")], [TextForm::Table(None), TextForm::Json, TextForm::Lines]);
+    }
+
+    #[test]
+    fn a_block_has_its_text_for_as_long_as_a_history_leads_to_it() {
+        let mut blocks = AnswerBlocks::default();
+        let kept = ["one", "two"].map(|source| blocks.keep(String::from("rust"), source));
+        let as_text = blocks.keep(String::from("md"), "two");
+        assert_ne!(as_text, kept[1], "it is shown in another way");
+        let texts = |blocks: &AnswerBlocks| [&kept[0], &kept[1], &as_text].map(|of| Some(blocks.text_of(of)?.1));
+        let [one, two] = ["one", "two"].map(|text| Some(text.to_owned()));
+        assert_eq!(texts(&blocks), [one, two.clone(), two.clone()]);
+        assert_eq!(blocks.text_of(&as_text).and_then(|(facts, _)| classify(&facts)), Some(ContentKind::MarkdownDoc));
+        // One name of a text is enough.
+        blocks.only_of([&as_text].into_iter());
+        assert_eq!(texts(&blocks), [None, two.clone(), two]);
+        blocks.only_of([].into_iter());
+        assert_eq!(texts(&blocks), [None, None, None]);
     }
 
     #[test]

@@ -42,9 +42,9 @@ use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer};
-use super::connector_apps::ConnectorAppsPort;
 use super::customization::ExtensionsRestore;
 use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
+use super::workspace::ConnectorAppsPort;
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::local::protected_for_user;

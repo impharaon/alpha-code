@@ -30,7 +30,7 @@ use codepuppy_preview::{
 };
 
 use super::engine::{EngineDemand, LazyEngine};
-use crate::application::connector_apps::ConnectorAppsPort;
+use crate::application::ConnectorAppsPort;
 use crate::runtime::lock;
 
 /// What a connector is asked for when it only has to run. It has nothing by this name, and says so.
@@ -451,6 +451,7 @@ impl ConnectorAppsPort for SharedApps {
 
     fn end_task(&self, id: &str) {
         if lock(&self.0.state).tasks.end(id) {
+            self.0.is_news();
             self.0.ends(id);
         }
     }

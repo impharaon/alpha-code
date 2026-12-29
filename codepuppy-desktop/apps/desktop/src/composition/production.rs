@@ -64,8 +64,8 @@ use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
     WalletPagePort, boot_id_mint, compose_with_sealer,
 };
+use crate::application::ConnectorAppsPort;
 use crate::application::approval_desk::EgressDesk;
-use crate::application::connector_apps::ConnectorAppsPort;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};

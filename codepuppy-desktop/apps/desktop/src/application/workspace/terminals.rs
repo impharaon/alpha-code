@@ -354,7 +354,7 @@ impl Own<'_, WorkspaceScope> {
         }
     }
 
-    fn close_terminal(&mut self, window: WindowId, lease: &ResourceLease) -> Result<(), HostError> {
+    pub(super) fn close_terminal(&mut self, window: WindowId, lease: &ResourceLease) -> Result<(), HostError> {
         let workspace = self.chat(window).ok_or(HostError::NoWorkspace)?.workspace.clone();
         let (scope, part) = self.both(window).ok_or(HostError::UnknownWindow)?;
         let usable = scope.terminals_of(window, &workspace);
@@ -433,10 +433,6 @@ impl HostCore {
                 self.windows.redraw(window);
             }
         }
-    }
-
-    pub(super) fn close_terminal(&mut self, window: WindowId, lease: &ResourceLease) -> Result<(), HostError> {
-        self.own::<WorkspaceScope>().close_terminal(window, lease)
     }
 
     pub(in crate::application) fn typed_terminal(

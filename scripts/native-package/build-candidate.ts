@@ -10,7 +10,7 @@
 // another. Nothing is published here, and the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -37,6 +37,7 @@ import {
   forbiddenContents,
   identityProblems,
   missingContents,
+  noticeProblems,
   processorProblems,
   releaseFile,
   tellingProblems,
@@ -44,6 +45,7 @@ import {
   type Channel,
 } from "./candidate"
 import { buildEngineRuntime, repository } from "./engine-runtime"
+import { desktopNotices } from "./notices"
 import { exchange, holding, strangers } from "./place"
 import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
 import { billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
@@ -238,6 +240,8 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
   // The bill and the manifest of one commit say one time, whenever they are made.
   const timestamp = new Date(git("show", "-s", "--format=%cI", "HEAD")).toISOString()
   const modified = changedFiles(run("git", ["status", "--porcelain", "--untracked-files=all"], repository))
+  // First of all: a crate that may not be carried like this ends the build before it takes its time.
+  const notices = desktopNotices()
 
   const staging = join(dirname(out), `.staging-${process.pid}`)
   /** Becomes the folder of the candidate as it is. */
@@ -256,7 +260,9 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       }),
     ])
     assembleApplication(bundle, desktop, channel, version)
-    renameSync(join(engineDirectory(bundle), NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
+    const notice = join(bundle, "Contents/Resources", NOTICE_FILE)
+    renameSync(join(engineDirectory(bundle), NOTICE_FILE), notice)
+    appendFileSync(notice, notices)
 
     const source = (path: string) => readFileSync(join(repository, path), "utf8")
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion, repaired: facts.repaired }, source)
@@ -275,7 +281,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...manifestProblems(runtime), ...versions]
+    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...noticeProblems(readFileSync(notice, "utf8")), ...manifestProblems(runtime), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(made, "release")

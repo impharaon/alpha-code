@@ -42,7 +42,9 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
+use codepuppy_extensions::chat_install::AskedInstall;
 use codepuppy_extensions::language_service::LanguageReport;
+use codepuppy_extensions::own_plugin::Draft;
 use codepuppy_models::suggestion_counts;
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_platform::HostTarget;
@@ -82,10 +84,10 @@ pub use execution::{
 };
 pub use hub::{
     AuthorizationItem, Candidate, DiagnosticsReport, HubDiagnosticsReply, HubDiagnosticsRequest,
-    HubInstallSubjectReply, HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectShown, InstalledPart,
-    MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis, PackagePlace, PartDiagnosis,
-    PlaceAsked, PlaceFault, Readiness, SearchResult, SourcesSearchReply, SourcesSearchRequest, UnmaskedSecret,
-    WantedBy,
+    HubInstallSubjectReply, HubRequestQuery, HubRequestRecord, HubRequestReply, InstallSubjectShown, InstalledNow,
+    InstalledPart, MissingKey, PackageAuthorizationReply, PackageAuthorizationRequest, PackageDiagnosis, PackagePlace,
+    PartDiagnosis, PartNotRunning, PlaceAsked, PlaceFault, Readiness, SearchResult, SourcesSearchReply,
+    SourcesSearchRequest, UnmaskedSecret, WantedBy,
 };
 pub use launch::{
     BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, DocumentBootstrap,
@@ -1237,6 +1239,44 @@ pub struct HubInstallSubjectRequest {
     /// What the assistant says of its connector. The catalog knows that of its packages itself.
     #[serde(default)]
     pub connector: Option<ConnectorDeclaration>,
+}
+
+/// What the assistant made as `draft` says, whose connector needs what `connector` says.
+fn made<'a>(draft: &'a CreatedPluginDraft, connector: Option<&ConnectorDeclaration>) -> AskedInstall<'a> {
+    let files = draft.files.iter().map(|file| (file.path.clone(), file.text.clone()));
+    let made = Draft {
+        name: draft.name.clone(),
+        description: draft.description.clone(),
+        files: files.collect(),
+        needs: connector.map(ConnectorDeclaration::members).unwrap_or_default(),
+    };
+    AskedInstall::Made { search: &draft.search_id, draft: made }
+}
+
+impl HubInstallSubjectRequest {
+    /// What a call with `input` is about, of the tool that installs or of the one that makes a plugin.
+    pub(crate) fn of_call(input: &Value) -> Option<Self> {
+        let text = |field: &str| input.get(field).and_then(Value::as_str);
+        let subject = if let Some(id) = text("id") {
+            InstallSubjectRef::Reference(id.to_owned())
+        } else {
+            let draft = CreatedPluginDraft::deserialize(input).ok()?;
+            InstallSubjectRef::Created(CreatedDraftRef::Created { draft })
+        };
+        let scope = match text("scope") {
+            Some("this-project") => InstallSubjectScope::ThisProject,
+            _ => InstallSubjectScope::AllProjects,
+        };
+        let connector = ConnectorDeclaration::of_call(input);
+        Some(Self { subject, scope: Some(scope), directory: None, connector })
+    }
+
+    pub fn asked(&self) -> AskedInstall<'_> {
+        match &self.subject {
+            InstallSubjectRef::Reference(id) => AskedInstall::Listed(id),
+            InstallSubjectRef::Created(CreatedDraftRef::Created { draft }) => made(draft, self.connector.as_ref()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

@@ -1712,7 +1712,7 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
 /// AC-17 of `SPEC-plugin-helper-and-hub` (BR-10): the model looks for an extension and installs it. The user is asked
 /// once, on a card in the chat which names it. Then it works, and the model hears in the same turn that it is there
 /// instead of waiting for an answer nobody gives; how the extension stands it can ask for later. The page of the
-/// extensions was never open.
+/// extensions was never open. What no place has the model makes itself, and works with it once the user allowed that.
 #[test]
 fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowed_it() {
     let machine = machine("chat-finds-an-extension").with_the_own_tools_listed();
@@ -1720,15 +1720,16 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     assert!(machine.catalog.set(publisher.catalog()).is_ok());
     publisher.publishes(&machine.world.platform, &[&filing()]);
     let words = I18nCatalog::new(Locale::EnUs);
-    // What the chat has under the answer of the extension that was installed.
+    // What the chat has under the last answer of the extension that was installed.
     let shown = |rt: &Runtime<WindowShell>| {
         let drawn = rt.elements();
         let label = |part: &str| {
             let is_it = |info: &&ElementInfo| info.key.as_deref().is_some_and(|key| key.ends_with(part));
-            drawn.iter().find(is_it)?.label.clone()
+            drawn.iter().rfind(is_it)?.label.clone()
         };
         [":extension", ":extension/outcome"].map(label)
     };
+    let done = Some(words.text(Message::InstallCardDone).to_owned());
 
     let mut run = Run::start(&machine);
     run.begins();
@@ -1745,9 +1746,9 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     run.ends_with("it is there");
     let heard = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
     assert!(heard.starts_with("installed"), "{heard}");
-    let [card, outcome] = shown(&run.rt);
-    assert!(card.as_deref().is_some_and(|card| card.contains("Filing")), "{card:?}");
-    assert_eq!(outcome, Some(words.text(Message::InstallCardDone).to_owned()));
+    let [said, outcome] = shown(&run.rt);
+    assert!(said.as_deref().is_some_and(|said| said.contains("Filing")), "{said:?}");
+    assert_eq!(outcome, done);
 
     let heard = run.calls(&[("skill", json!({ "id": "skill--filing" })), ("codepuppy_hub_status", json!({}))]);
     assert!(heard[0].contains("Say filing."), "{heard:?}");
@@ -1758,6 +1759,31 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     let report: Value = serde_json::from_str(&told).unwrap();
     let extension = report["extensions"].as_array().unwrap().iter().find(|it| it["packageId"] == "package:filing");
     assert_eq!(extension.map(|it| &it["enabled"]), Some(&json!(false)), "{told}");
+
+    let found = run.calls(&[("codepuppy_hub_search", json!({ "query": "weekly report" }))]).pop().unwrap();
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["candidates"], json!([]), "{found}");
+    let skill = "---\nname: weekly\ndescription: Write the weekly report\n---\nSay weekly.\n";
+    let made = json!({
+        "searchId": found["searchId"], "name": "My week", "description": "Writes the weekly report",
+        "files": [{ "path": "skills/weekly/SKILL.md", "text": skill }, { "path": "last.md", "text": "week ".repeat(20_000) }],
+    });
+    machine.gateway.calls_next("call_make", "codepuppy_hub_create", &made);
+    machine.gateway.says_next("it is made");
+    run.send("make one", SEND);
+    run.wait("the card of what it made", |rt| element(rt, &card("allow-once")).is_some());
+    let asked = node(&run.rt, &card("target")).unwrap();
+    let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
+    assert_eq!(asked.target, Some(words.filled(Message::InstallOfSkill, "My week")));
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("it is made");
+    let heard = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+    assert!(heard.starts_with("installed"), "{heard}");
+    let [said, outcome] = shown(&run.rt);
+    assert!(said.as_deref().is_some_and(|said| said.contains("My week")), "{said:?}");
+    assert_eq!(outcome, done);
+    let heard = run.calls(&[("skill", json!({ "id": "skill--weekly" }))]);
+    assert!(heard[0].contains("Say weekly."), "{heard:?}");
     run.quits();
 }
 

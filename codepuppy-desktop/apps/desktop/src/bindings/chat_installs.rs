@@ -3,7 +3,7 @@
 
 use codepuppy_contracts::entities::{InstallScope, ProjectId};
 use codepuppy_contracts::session::InstallCall;
-use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches};
+use codepuppy_extensions::assistant::{InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
 use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat};
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_ui::components::{Mark, Status};
@@ -46,7 +46,10 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
         Some(Publisher::CodePuppy) => Message::InstallFromCodePuppy,
         Some(Publisher::Official) => Message::InstallFromOfficial,
         Some(Publisher::Community) => Message::InstallFromCommunity,
-        None => Message::InstallFromHub,
+        None => match plan.origin {
+            Origin::At(Place::Catalog) => Message::InstallFromHub,
+            Origin::Own => Message::CustomizationSourceOwn,
+        },
     });
     let said = [
         (Message::InstallSource, source.to_owned()),
@@ -124,6 +127,11 @@ const fn failed(why: Option<ChatInstallFailure>) -> (Message, Option<(Message, I
             (Message::InstallCardAllowCode, Some((Message::InstallCardShow, InstallHelp::OpenPage)))
         }
         Some(ChatInstallFailure::InvalidConnector) => (Message::InstallCardIncomplete, None),
+        Some(ChatInstallFailure::NotSearched) => {
+            (Message::InstallCardNotSearched, Some((Message::InstallCardFind, InstallHelp::OpenPage)))
+        }
+        Some(ChatInstallFailure::InvalidDraft) => (Message::CustomizationSourceContent, None),
+        Some(ChatInstallFailure::NothingRunnable) => (Message::CustomizationSourceNothing, None),
         Some(ChatInstallFailure::TransactionFailed) | None => (Message::InstallCardTryAgain, None),
     }
 }
@@ -159,8 +167,12 @@ pub(crate) fn card(call: &InstallCall, known: &Known<'_>, catalog: &I18nCatalog)
     let row = if let Now::There(row) = now { Some(row) } else { None };
     let name = row.map_or_else(|| call.name.clone(), |row| name_of(&row.package, language(catalog.locale())));
     let brand = BrandName::of(&name).map(Mark::from);
-    let of_hub = call.source.as_deref() == Some("catalog");
-    let from = of_hub.then(|| (IconName::CircleHelp, catalog.text(Message::InstallFromHub).to_owned()));
+    let from = match call.source.as_deref() {
+        Some("catalog") => Some(Message::InstallFromHub),
+        Some("created") => Some(Message::CustomizationSourceOwn),
+        _ => None,
+    };
+    let from = from.map(|from| (IconName::CircleHelp, catalog.text(from).to_owned()));
     let titled = |words| Some(catalog.filled(words, &name));
     let nothing = InstallView {
         is_search: false,
@@ -248,6 +260,7 @@ mod tests {
     fn the_card_of_an_install_says_whom_it_is_from_what_it_brings_and_what_it_goes_to() {
         let plan = InstallPlan {
             name: "数据库".into(),
+            origin: Origin::At(Place::Catalog),
             kind: PackageKind::Package,
             publisher: Some(Publisher::Community),
             connectors: 2,
@@ -289,6 +302,8 @@ mod tests {
         let en = I18nCatalog::new(Locale::EnUs);
         assert_eq!(subject(&bare, &en).1, "the 数据库 skill");
         assert_eq!(lines(&bare, &en), ["Source: Customization center", "Contents: Skills: 1"]);
+        let own = InstallPlan { origin: Origin::Own, ..bare };
+        assert_eq!(lines(&own, &zh), ["来源：我的插件", "内容：1 个技能"]);
     }
 
     /// What a card of `call` shows where `installed` is, as far as `ledger` was read: what it says of the extension and
@@ -330,11 +345,16 @@ mod tests {
             ("transaction-failed", "未能安装，请重试。", ""),
             ("invalid-connector", "工具配置不完整，暂时无法连接", ""),
             ("consent-required", "请前往定制中心允许此插件运行代码", "在定制中心查看"),
+            ("not-searched", "请先搜索插件，再安装所选条目。", "在定制中心查找"),
+            ("invalid-draft", "未能读取插件内容，请检查后重试。", ""),
+            ("nothing-runnable", "此包没有可启用的技能或 MCP。", ""),
             ("no-such-code", "未能安装，请重试。", ""),
         ] {
             let failed = says(InstallStage::Failed(Some(code.to_owned())));
             assert_eq!(failed, ["Git", why, "", "", "未能安装", help], "{code}");
         }
+        let own = InstallCall { source: Some("created".into()), ..call(InstallStage::Asks) };
+        assert_eq!(shown(&own, Vec::new(), Reading::Known)[2], "我的插件");
         let unnamed = InstallCall { source: Some("npm".into()), ..call(InstallStage::Asks) };
         assert_eq!(shown(&unnamed, Vec::new(), Reading::Known)[2], "", "nobody knows where it is from");
     }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
+use codepuppy_engine::sidecar_wire::{InstallSubjectScope, PackageLanguageOpen};
 use codepuppy_engine::{ConnectorCalls, EngineApproval, EngineConnectionHandle};
 use codepuppy_extensions::call_log::{CallLog, CallTurn, CallsOf};
 use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, CatalogSummary};
@@ -631,13 +631,14 @@ impl ExtensionsScope {
     ) -> impl Fn(&EngineApproval, Option<&ApprovalOrigin>) -> Option<InstallCard> + Send + 'static {
         let (host, restore) = (Arc::clone(&self.host), Arc::clone(&self.restore));
         move |asked, origin| {
-            let (id, is_for_project) = asked.asked_package()?;
+            let request = asked.asked_install()?;
             // One for the project of a chat nobody can name is for none.
             let project = origin.map(|origin| (origin.project.clone(), origin.directory.clone()));
+            let is_for_project = request.scope == Some(InstallSubjectScope::ThisProject);
             let project = if is_for_project { Some(project?) } else { None };
             restore.run(&host);
             let host = host.lock().unwrap_or_else(PoisonError::into_inner);
-            host.install_card(id, project, language(locale))
+            host.install_card(&request, project, language(locale))
         }
     }
 
@@ -2662,6 +2663,7 @@ mod tests {
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
+    mod made;
     mod plugin_code;
     mod sources;
 
@@ -5721,7 +5723,7 @@ mod tests {
         let runs = host.core.borrow().server.engine().cloned().unwrap();
         let demand = crate::composition::engine::EngineDemand::user("test");
         runs.give_back(runs.request_blocking(LeaseOwner::Application, demand).unwrap());
-        let of_the_extension = [String::from("codepuppy_hub_install")].into();
+        let of_the_extension = ["codepuppy_hub_install", "codepuppy_hub_create"].map(String::from).into();
         host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_extension, ..OwnTools::default() }));
         host.set_surface(window, Surface::Conversation);
         host.open_chat_session(window, Some(SessionId::new("ses_1").unwrap())).unwrap();
@@ -5732,7 +5734,9 @@ mod tests {
     /// The engine of `rt` asks the user whether `args` may be installed, as the gate of the extension does it for the
     /// tool (`confirm` of `packages/ext/src/policy/gate.ts` for `askInstall` of `packages/ext/src/hub-tools.ts`).
     fn asks_on_a_card(rt: &mut Runtime<WindowShell>, engine: &CountingIdleEngine, request: &str, args: Value) {
-        let (folder, canonical) = ("/tmp/cp-hub-project", "plugin::codepuppy_hub_install");
+        let is_listed = args["id"].is_string();
+        let canonical = if is_listed { "plugin::codepuppy_hub_install" } else { "plugin::codepuppy_hub_create" };
+        let folder = "/tmp/cp-hub-project";
         let policy = json!({ "directory": folder, "canonical": canonical, "askedBy": "install" });
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
@@ -5754,7 +5758,6 @@ mod tests {
     /// The call of the tool that installs, in the chat of `rt`: how far it came, and the name the install goes by, as
     /// `codepuppy_engine` reads it off what the tool notes.
     fn notes(rt: &mut Runtime<WindowShell>, seq: u64, stage: InstallStage, request: Option<&str>) {
-        let is_over = matches!(stage, InstallStage::Committed | InstallStage::Declined | InstallStage::Failed(_));
         let install = InstallCall {
             name: String::from("音视频理解"),
             source: Some(String::from("catalog")),
@@ -5763,9 +5766,15 @@ mod tests {
             is_for_project: true,
             stage,
         };
+        notes_of(rt, seq, "codepuppy_hub_install", install);
+    }
+
+    fn notes_of(rt: &mut Runtime<WindowShell>, seq: u64, tool: &str, install: InstallCall) {
+        let is_over =
+            matches!(install.stage, InstallStage::Committed | InstallStage::Declined | InstallStage::Failed(_));
         let evidence_digest = Sha256Digest::from_bytes([7; 32]);
         let tool = ReportedToolCall {
-            canonical_id: CanonicalToolId::new("plugin:%2Fserver.js:codepuppy_hub_install").unwrap(),
+            canonical_id: CanonicalToolId::new(format!("plugin:%2Fserver.js:{tool}")).unwrap(),
             origin: ToolOrigin::Plugin,
             claimed_authority: ToolAuthority::CodepuppyBundled {
                 binding_id: String::from("plugin:codepuppy-ext"),
@@ -5774,7 +5783,7 @@ mod tests {
             location: ToolLocation::Local,
             risk: RiskClassification::Mid,
             status: if is_over { ToolCallStatus::Completed } else { ToolCallStatus::Running },
-            title: String::from("codepuppy:hub_install"),
+            title: tool.replacen('_', ":", 1),
             summary: String::new(),
             facts: CallFacts { install: Some(Box::new(install)), ..CallFacts::default() },
         };

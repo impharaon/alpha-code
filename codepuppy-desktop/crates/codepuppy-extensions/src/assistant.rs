@@ -45,6 +45,40 @@ impl PackageKind {
     }
 }
 
+/// The places this application looks for packages in when the assistant searches. One that is added here is asked, and
+/// a plugin of the user's own is made only once it has answered as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Catalog,
+}
+
+impl Place {
+    pub const ALL: [Self; 1] = [Self::Catalog];
+}
+
+/// What one of them has of what is looked for, the best first. `None` where it did not answer, which is not that it has
+/// nothing.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub place: Place,
+    pub found: Option<Vec<Found>>,
+}
+
+impl Asked {
+    /// All of them, with what `ask` hears from each.
+    pub fn everywhere(ask: impl Fn(Place) -> Option<Vec<Found>>) -> Vec<Self> {
+        Place::ALL.into_iter().map(|place| Self { place, found: ask(place) }).collect()
+    }
+}
+
+/// Whose a package is that is about to be installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    At(Place),
+    /// The assistant made it for the user.
+    Own,
+}
+
 /// Who wrote a package, as its publisher says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publisher {
@@ -69,6 +103,7 @@ pub enum Reaches {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPlan {
     pub name: String,
+    pub origin: Origin,
     pub kind: PackageKind,
     pub publisher: Option<Publisher>,
     pub connectors: usize,
@@ -176,24 +211,35 @@ fn reaches(entries: &[Value], name: &str) -> Vec<Reaches> {
 impl InstallPlan {
     /// That of `package`, in `language`.
     pub fn of(package: &CatalogPackage, language: &str) -> Self {
-        let definition = &package.definition;
+        let publisher = match package.facts.author.as_str() {
+            "codepuppy" => Some(Publisher::CodePuppy),
+            "official" => Some(Publisher::Official),
+            "community" => Some(Publisher::Community),
+            _ => None,
+        };
+        let origin = Origin::At(Place::Catalog);
+        Self { publisher, ..Self::of_parts(&package.definition, &package.facts, origin, language) }
+    }
+
+    /// That of a plugin of the user's own. Nobody else publishes it, whatever it says.
+    pub fn of_own(definition: &PackageDefinition, language: &str) -> Self {
+        Self::of_parts(definition, &PackageFacts::of(&written(definition)), Origin::Own, language)
+    }
+
+    fn of_parts(definition: &PackageDefinition, facts: &PackageFacts, origin: Origin, language: &str) -> Self {
         let count = |kind| definition.entries.iter().filter(|entry| entry.kind == kind).count();
         let name = definition.text(language).name.clone();
         Self {
+            origin,
             kind: kind(definition),
-            publisher: match package.facts.author.as_str() {
-                "codepuppy" => Some(Publisher::CodePuppy),
-                "official" => Some(Publisher::Official),
-                "community" => Some(Publisher::Community),
-                _ => None,
-            },
+            publisher: None,
             connectors: count(LedgerEntryKind::Mcp),
             skills: count(LedgerEntryKind::Skill),
             agents: count(LedgerEntryKind::Agent),
             commands: count(LedgerEntryKind::Command),
-            tools: package.facts.tools.len(),
+            tools: facts.tools.len(),
             needs_sign_in: needs_sign_in(definition),
-            needs_key: !package.facts.keys.is_empty(),
+            needs_key: !facts.keys.is_empty(),
             reaches: reaches(entries(&written(definition)), &name),
             name,
         }
@@ -355,6 +401,12 @@ mod tests {
         let kit = plan("package:dev-kit", "zh");
         assert_eq!((kit.kind, kit.publisher), (PackageKind::Package, Some(Publisher::CodePuppy)));
         assert_eq!((kit.skills, kit.agents), (2, 1));
+        // The same as the user's own brings the same, and is published by nobody.
+        let packages = published();
+        let package = packages.iter().find(|package| package.definition.id.as_str() == "package:dev-kit").unwrap();
+        let own = InstallPlan::of_own(&package.definition, "zh");
+        assert_eq!((own.origin, kit.origin), (Origin::Own, Origin::At(Place::Catalog)));
+        assert_eq!(own, InstallPlan { origin: Origin::Own, publisher: None, ..kit });
         let is_installed = |id: &str| {
             let packages = published();
             PackageKind::of(&packages.iter().find(|package| package.definition.id.as_str() == id).unwrap().facts)

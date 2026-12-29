@@ -14,11 +14,13 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::assistant::{Asked, Origin, Place};
 use crate::catalog_shelf::CatalogShelf;
-use crate::chat_install::ChatInstallFailure;
+use crate::chat_install::{AskedInstall, ChatInstallFailure, NoInstall};
 use crate::encoding::format_iso_utc;
 use crate::facts::PackageFacts;
 use crate::kept_catalog::KeptCatalog;
+use crate::own_plugin::{Draft, DraftRefusal, Searches};
 use crate::tests::Ledger;
 use crate::{Command, DomainError, InstalledPackage, Snapshot, apply_command};
 
@@ -740,6 +742,53 @@ fn a_chat_finds_and_is_offered_only_what_can_be_installed() {
     };
     refresh(&mut shelf, &w, &next.candidate(false)).unwrap();
     assert_eq!(of(&shelf), (found(&["mcp:fetch"]), [unknown, is_offered, unknown, unknown]));
+}
+
+/// BR-08 of `plugin-helper-and-hub`: what the assistant made is the user's own, unless the catalogue has the same. It is
+/// made after a search; what is listed can be asked for at any time.
+#[test]
+fn what_a_chat_wants_is_the_package_of_the_catalogue_or_the_users_own() {
+    let mut w = world();
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    let servers = json!({ "mcpServers": { "kit": { "command": "my-server" } } }).to_string();
+    let draft = Draft {
+        name: String::from("kit"),
+        description: String::from("Mine"),
+        files: vec![(String::from(".mcp.json"), servers)],
+        ..Draft::default()
+    };
+    let made = AskedInstall::Made { search: "search-1", draft };
+    let of = |shelf: &CatalogShelf, asked: &AskedInstall<'_>| {
+        let found = asked.package(shelf, [], |_| Vec::new(), &|_| None);
+        found.map(|package| (package.definition.id.as_str().to_owned(), package.plan("en").origin))
+    };
+    let nothing = |failure| Err(NoInstall { failure, detail: String::from("the catalog does not offer this package") });
+    let own = made.package(&shelf, [], |_| Vec::new(), &|_| None).unwrap();
+    assert_eq!(of(&shelf, &made), Ok((own.definition.id.as_str().to_owned(), Origin::Own)));
+    assert_eq!(of(&shelf, &AskedInstall::Listed("mcp:kit")), nothing(ChatInstallFailure::SourceUnreachable));
+
+    let mut listed: Value = serde_json::from_str(&own.definition.json).unwrap();
+    listed["id"] = json!("mcp:kit");
+    listed["source"] = json!({ "kind": "listing", "locator": "mcp:kit" });
+    let mut payload: Value = serde_json::from_slice(&listing(&w.first.version, 1)).unwrap();
+    let listed = json!({ "id": "mcp:kit", "minKernelRevision": 9, "manifest": listed });
+    payload["packages"].as_array_mut().unwrap().push(listed);
+    w.first.payload = payload.to_string().into_bytes();
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let from_catalogue = Ok((String::from("mcp:kit"), Origin::At(Place::Catalog)));
+    assert_eq!(
+        [&made, &AskedInstall::Listed("mcp:kit")].map(|asked| of(&shelf, asked)),
+        [from_catalogue.clone(), from_catalogue]
+    );
+    assert_eq!(of(&shelf, &AskedInstall::Listed("mcp:gone")), nothing(ChatInstallFailure::UnknownId));
+
+    let mut searches = Searches::default();
+    let is_due = |searches: &Searches| [&made, &AskedInstall::Listed("mcp:kit")].map(|asked| asked.is_due(searches));
+    let too_early = NoInstall::from(DraftRefusal::NotSearched);
+    assert_eq!(too_early.failure, ChatInstallFailure::NotSearched);
+    assert_eq!(is_due(&searches), [Err(too_early), Ok(())]);
+    searches.went_to("search-1", &[Asked { place: Place::Catalog, found: Some(Vec::new()) }]);
+    assert_eq!(is_due(&searches), [Ok(()), Ok(())]);
 }
 
 /// What was taken back is not put to work again, as a whole or by one of its parts, while that stands and is about

@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::admission::LedgerEntryKind;
-use codepuppy_extensions::assistant::{Found, InstallPlan, PackageKind, Publisher, Reaches};
+use codepuppy_extensions::assistant::{Asked, Found, InstallPlan, Origin, PackageKind, Place, Publisher, Reaches};
 use codepuppy_extensions::chat_install::{ChatInstall, ChatInstallFailure, InstallFailure, Told};
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::governance::InstallSubject;
+use codepuppy_extensions::provenance::{NotRunning, NotRunningReason, Provenance, SourceKind};
 use codepuppy_extensions::settings::SettingKind;
 use codepuppy_extensions::standing::{ConnectorWait, Held, Standing, Works};
 use codepuppy_extensions::wants::{Want, Wanted};
@@ -39,7 +40,7 @@ pub struct SourcesSearchRequest {
     pub query: String,
 }
 
-/// A place there are packages.
+/// Where a package is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackagePlace {
@@ -48,15 +49,26 @@ pub enum PackagePlace {
     CodexMarketplace,
     OpencodeNpm,
     McpRegistry,
+    /// The assistant made it for the user. No search finds it.
+    Created,
 }
 
-/// Those besides the catalog. This application looks in none of them.
-const ELSEWHERE: [PackagePlace; 4] = [
-    PackagePlace::ClaudeMarketplace,
-    PackagePlace::CodexMarketplace,
-    PackagePlace::OpencodeNpm,
-    PackagePlace::McpRegistry,
-];
+impl From<Place> for PackagePlace {
+    fn from(place: Place) -> Self {
+        match place {
+            Place::Catalog => Self::Catalog,
+        }
+    }
+}
+
+impl From<Origin> for PackagePlace {
+    fn from(origin: Origin) -> Self {
+        match origin {
+            Origin::At(place) => place.into(),
+            Origin::Own => Self::Created,
+        }
+    }
+}
 
 /// Why one of them says nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -125,13 +137,13 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// `found` in the catalog; `installed` says whether it is on, where it is installed.
-    pub fn of(found: Found, installed: Option<bool>) -> Self {
+    /// `found` at `place`; `installed` says whether it is on, where it is installed.
+    pub fn of(place: Place, found: Found, installed: Option<bool>) -> Self {
         let id = found.id.as_str().to_owned();
         Self {
             installed: installed.map(|enabled| InstalledAs { package_id: id.clone(), enabled }),
             id,
-            source: PackagePlace::Catalog,
+            source: place.into(),
             name: found.name,
             display_name: found.shown.name,
             description: found.shown.description,
@@ -158,31 +170,31 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
-    /// What the search `search_id` for `query` `found` in the catalog; `None` where there is none to look in. `is_on`
-    /// says of a package whether it is on, where it is installed. That nobody looked anywhere else is said as well, so
-    /// that what is only there is not taken for missing.
-    pub fn of_catalog(
+    /// What came of `asked`, the places the search `search_id` for `query` went to. `is_on` says of a package whether it
+    /// is on, where it is installed. A place that is not asked is not told of: it did not fail.
+    pub fn of(
         search_id: String,
         query: String,
-        found: Option<Vec<Found>>,
+        asked: impl IntoIterator<Item = Asked>,
         is_on: impl Fn(&PackageId) -> Option<bool>,
     ) -> Self {
-        let failed = |source, reason, detail: &str| PlaceAsked::Failed { source, reason, detail: detail.to_owned() };
-        let catalog = found.as_ref().map_or_else(
-            || failed(PackagePlace::Catalog, PlaceFault::Format, "Customization catalog is unavailable"),
-            |found| PlaceAsked::Ok { source: PackagePlace::Catalog, matched: found.len(), skipped: 0 },
-        );
-        let elsewhere = ELSEWHERE.map(|place| failed(place, PlaceFault::Network, "This app does not search there"));
-        let candidates = found.into_iter().flatten().map(|found| {
-            let installed = is_on(&found.id);
-            Candidate::of(found, installed)
-        });
-        Self {
-            search_id,
-            query,
-            candidates: candidates.collect(),
-            sources: [catalog].into_iter().chain(elsewhere).collect(),
+        let (mut sources, mut candidates) = (Vec::new(), Vec::new());
+        for Asked { place, found } in asked {
+            let source = place.into();
+            sources.push(match &found {
+                Some(found) => PlaceAsked::Ok { source, matched: found.len(), skipped: 0 },
+                None => PlaceAsked::Failed {
+                    source,
+                    reason: PlaceFault::Format,
+                    detail: String::from("Customization catalog is unavailable"),
+                },
+            });
+            candidates.extend(found.into_iter().flatten().map(|found| {
+                let installed = is_on(&found.id);
+                Candidate::of(place, found, installed)
+            }));
         }
+        Self { search_id, query, sources, candidates }
     }
 }
 
@@ -250,7 +262,7 @@ impl From<InstallPlan> for InstallSubjectShown {
         });
         Self {
             name: plan.name,
-            source: PackagePlace::Catalog,
+            source: plan.origin.into(),
             kind: kind_word(plan.kind),
             contents: (connectors + skills + agents + commands + tools > 0).then_some(contents),
             needs: needs.into_iter().flatten().collect(),
@@ -327,6 +339,47 @@ struct PackageOrigin {
     kind: PackagePlace,
 }
 
+/// Something of a package that does not run here (`PackageNotRunningV1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartNotRunning {
+    kind: &'static str,
+    source_name: String,
+    reason: &'static str,
+}
+
+impl From<&NotRunning> for PartNotRunning {
+    fn from(part: &NotRunning) -> Self {
+        let (kind, reason) = match part.reason {
+            NotRunningReason::ForeignCode => ("plugin", "native-js-plugin"),
+            NotRunningReason::AppId => ("app", "unresolved-app-id"),
+            NotRunningReason::Definition => ("definition", "invalid-definition"),
+            NotRunningReason::Missing => ("definition", "missing-entry"),
+            NotRunningReason::Trigger => ("definition", "unavailable-trigger"),
+            NotRunningReason::Protocol => ("definition", "unsupported-host-capability"),
+            NotRunningReason::Setting => ("definition", "unsupported-setting"),
+        };
+        Self { kind, source_name: part.name.clone(), reason }
+    }
+}
+
+/// What is there of a package a chat asked for, once it is installed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstalledNow {
+    /// The assistant made it for the user.
+    pub is_own: bool,
+    pub parts: Vec<InstalledPart>,
+    pub not_running: Vec<PartNotRunning>,
+}
+
+impl InstalledNow {
+    /// Of a package that is from there, with its `parts`.
+    pub fn of(from: &Provenance, parts: Vec<InstalledPart>) -> Self {
+        let not_running = from.not_running.iter().map(Into::into).collect();
+        Self { is_own: from.kind == SourceKind::Own, parts, not_running }
+    }
+}
+
 /// How an install ended (`InstallOutcomeV1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
@@ -337,7 +390,7 @@ enum InstallOutcome {
         display_name: String,
         source: PackageOrigin,
         installed: Vec<InstalledPart>,
-        not_running: [&'static str; 0],
+        not_running: Vec<PartNotRunning>,
         #[serde(skip_serializing_if = "Option::is_none")]
         already_installed: Option<bool>,
     },
@@ -345,6 +398,8 @@ enum InstallOutcome {
         ok: bool,
         code: &'static str,
         detail: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        not_running: Option<Vec<PartNotRunning>>,
     },
 }
 
@@ -362,16 +417,18 @@ pub struct HubRequestRecord {
 }
 
 impl HubRequestRecord {
-    /// How the install goes that a tool asked for as `request`. `parts` are those of what is installed.
+    /// How the install goes that a tool asked for as `request`. `now` says what is there of it once it is installed.
     pub fn of<Q, E: InstallFailure + Clone>(
         request: String,
         install: &ChatInstall<Q, E>,
-        parts: impl FnOnce(&InstallSubject) -> Vec<InstalledPart>,
+        now: impl FnOnce(&InstallSubject) -> Option<InstalledNow>,
     ) -> Self {
         let record = Self::submitted(request, install.name.clone());
         match install.goes.told() {
             Told::OnItsWay => record,
-            Told::Installed { subject, was_there } => record.installed(&subject.id, parts(subject), was_there),
+            Told::Installed { subject, was_there } => {
+                record.installed(&subject.id, now(subject).unwrap_or_default(), was_there)
+            }
             Told::Failed(failure, detail) => record.failed(failure, detail),
         }
     }
@@ -381,16 +438,17 @@ impl HubRequestRecord {
         Self { request_id: request, stage: "submitted", display_name: name, package_id: None, outcome: None }
     }
 
-    /// It is there with its `parts`; `was_there` says that it was before anybody asked for it.
-    pub fn installed(self, package: &PackageId, parts: Vec<InstalledPart>, was_there: bool) -> Self {
+    /// It is there as `now` says; `was_there` says that it was before anybody asked for it.
+    pub fn installed(self, package: &PackageId, now: InstalledNow, was_there: bool) -> Self {
         let id = package.as_str().to_owned();
+        let kind = if now.is_own { PackagePlace::Created } else { PackagePlace::Catalog };
         let outcome = InstallOutcome::Installed {
             ok: true,
             package_id: id.clone(),
             display_name: self.display_name.clone(),
-            source: PackageOrigin { kind: PackagePlace::Catalog },
-            installed: parts,
-            not_running: [],
+            source: PackageOrigin { kind },
+            installed: now.parts,
+            not_running: now.not_running,
             already_installed: was_there.then_some(true),
         };
         Self { stage: "committed", package_id: Some(id), outcome: Some(outcome), ..self }
@@ -398,7 +456,9 @@ impl HubRequestRecord {
 
     /// Nothing was installed.
     pub fn failed(self, failure: ChatInstallFailure, detail: String) -> Self {
-        let outcome = InstallOutcome::Failed { ok: false, code: failure.code(), detail };
+        // Its tool takes the one failure only with a list of what does not run, and reads nothing in it.
+        let not_running = (failure == ChatInstallFailure::NothingRunnable).then(Vec::new);
+        let outcome = InstallOutcome::Failed { ok: false, code: failure.code(), detail, not_running };
         Self { stage: "failed", outcome: Some(outcome), ..self }
     }
 }

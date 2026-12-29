@@ -15,9 +15,14 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::session::InstallStage;
 
 use crate::assistant::InstallPlan;
-use crate::catalog::CatalogPackage;
+use crate::definition::PackageDefinition;
 use crate::governance::InstallSubject;
 use crate::install_desk::{AwaitedInstall, InstallEnd};
+use crate::own_plugin::DraftRefusal;
+
+mod asked;
+
+pub use asked::{AskedInstall, ChatPackage, NoInstall, PackageSource};
 
 /// How many installs are remembered. The oldest is forgotten first.
 const REMEMBERED: usize = 256;
@@ -39,14 +44,18 @@ pub struct InstallCard {
 }
 
 impl InstallCard {
-    /// That of an install of `package` in `language`, for `project`, by its name and its folder, or for all of them.
-    pub fn of(package: &CatalogPackage, project: Option<(ProjectId, CanonicalDirectory)>, language: &str) -> Self {
+    /// That of an install of `definition`, of which `plan` tells, for `project`, by its name and its folder, or for all
+    /// of them.
+    pub fn of(
+        definition: &PackageDefinition,
+        plan: InstallPlan,
+        project: Option<(ProjectId, CanonicalDirectory)>,
+    ) -> Self {
         let (scope, folder) = match project {
             None => (InstallScope::Global, None),
             Some((project_id, folder)) => (InstallScope::Project { project_id }, Some(folder)),
         };
-        let subject = InstallSubject::of(&package.definition, folder.as_ref());
-        Self { subject, scope, plan: InstallPlan::of(package, language) }
+        Self { subject: InstallSubject::of(definition, folder.as_ref()), scope, plan }
     }
 
     /// What the user of `account` agrees to who allows this for the tool of the chat `session`.
@@ -115,16 +124,25 @@ pub enum ChatInstallFailure {
     ConsentRequired,
     /// The assistant told of a connector what none has. Its tool finds that out itself.
     InvalidConnector,
+    /// It made a plugin before every place was asked for one.
+    NotSearched,
+    /// What it made cannot be read as a plugin.
+    InvalidDraft,
+    /// Nothing in what it made runs here.
+    NothingRunnable,
 }
 
 impl ChatInstallFailure {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::UnknownId,
         Self::SourceUnreachable,
         Self::SourceChanged,
         Self::TransactionFailed,
         Self::ConsentRequired,
         Self::InvalidConnector,
+        Self::NotSearched,
+        Self::InvalidDraft,
+        Self::NothingRunnable,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -135,6 +153,9 @@ impl ChatInstallFailure {
             Self::TransactionFailed => "transaction-failed",
             Self::ConsentRequired => "consent-required",
             Self::InvalidConnector => "invalid-connector",
+            Self::NotSearched => "not-searched",
+            Self::InvalidDraft => "invalid-draft",
+            Self::NothingRunnable => "nothing-runnable",
         }
     }
 
@@ -164,6 +185,16 @@ pub enum InstallFault {
 /// What whoever carries installs out says of one that failed, in the words of the log.
 pub trait InstallFailure: fmt::Display {
     fn fault(&self) -> InstallFault;
+}
+
+impl From<DraftRefusal> for ChatInstallFailure {
+    fn from(refusal: DraftRefusal) -> Self {
+        match refusal {
+            DraftRefusal::NotSearched => Self::NotSearched,
+            DraftRefusal::Invalid | DraftRefusal::NotOneConnector => Self::InvalidDraft,
+            DraftRefusal::Nothing => Self::NothingRunnable,
+        }
+    }
 }
 
 impl From<InstallFault> for ChatInstallFailure {
@@ -382,8 +413,8 @@ mod tests {
     use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
-    use crate::assistant::PackageKind;
-    use crate::definition::PackageDefinition;
+    use crate::assistant::{Origin, PackageKind, Place};
+    use crate::catalog::CatalogPackage;
     use crate::facts::PackageFacts;
     use crate::install_desk::InstallAnswer;
 
@@ -401,6 +432,7 @@ mod tests {
         let scope = subject.project.as_ref().map_or(InstallScope::Global, |_| shop());
         let plan = InstallPlan {
             name: String::from("Git"),
+            origin: Origin::At(Place::Catalog),
             kind: PackageKind::Connector,
             publisher: None,
             connectors: 1,
@@ -427,8 +459,9 @@ mod tests {
         {
             let subject =
                 InstallSubject { id: id.clone(), digest, project: project.as_ref().map(|(_, folder)| folder.clone()) };
-            let card = InstallCard { subject, scope, plan: InstallPlan::of(&package, "en") };
-            assert_eq!(InstallCard::of(&package, project, "en"), card);
+            let plan = InstallPlan::of(&package, "en");
+            let card = InstallCard { subject, scope, plan: plan.clone() };
+            assert_eq!(InstallCard::of(&package.definition, plan, project), card);
         }
     }
 

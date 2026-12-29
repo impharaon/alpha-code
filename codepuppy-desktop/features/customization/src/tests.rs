@@ -11,6 +11,8 @@ use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, rend
 
 use super::*;
 
+mod sources;
+
 fn item(id: &str) -> ItemRef {
     ItemRef { id: PackageId::new(id).unwrap(), scope: InstallScope::Global }
 }
@@ -71,6 +73,8 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         has_options: false,
         update: None,
         is_from_catalog: true,
+        origin: Origin { kind: Message::NavCustomization, place: String::new() },
+        not_running: Vec::new(),
         is_withdrawn: false,
         runs_code: false,
         place: None,
@@ -922,13 +926,6 @@ fn the_options_beyond_the_fields_of_the_form_are_named() {
 
 #[test]
 fn a_file_is_imported_once_its_path_was_typed() {
-    for channel in [CustomizationChannel::Skills, CustomizationChannel::Agents, CustomizationChannel::Packages] {
-        let mut rt = runtime(on(channel));
-        assert_eq!(opened_menu(&mut rt, ADD_KEY), ["导入外部配置"], "{channel:?}");
-        let import = press(&mut rt, &menu_item_key(ADD_KEY, 0));
-        assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
-    }
-
     let typed = |path: &str| ViewProps { import_path: path.to_owned(), dialog: Some(PageDialog::Import), ..full() };
     let mut rt = runtime(typed("/home/me/.mcp.json"));
     assert_eq!(a11y(&rt, IMPORT_INPUT_KEY).value(), Some("/home/me/.mcp.json"));
@@ -942,14 +939,6 @@ fn a_file_is_imported_once_its_path_was_typed() {
 #[test]
 fn a_connector_of_the_users_own_is_typed_in_a_form() {
     use OwnConnectorField::{Address, Command, Name, Secrets, Settings};
-    let mut rt = runtime(on(CustomizationChannel::Connectors));
-    assert_eq!(opened_menu(&mut rt, ADD_KEY), ["自定义连接器", "导入外部配置"]);
-    let open = press(&mut rt, &menu_item_key(ADD_KEY, 0));
-    assert_eq!(open, Some(FeatureAction::Open(PageDialog::OwnConnector)));
-    opened_menu(&mut rt, ADD_KEY);
-    let import = press(&mut rt, &menu_item_key(ADD_KEY, 1));
-    assert_eq!(import, Some(FeatureAction::Open(PageDialog::Import)));
-
     let form = OwnConnectorView {
         name: String::from("notes"),
         command: String::from("npx -y notes"),

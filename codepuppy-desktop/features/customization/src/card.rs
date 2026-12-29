@@ -79,7 +79,7 @@ pub(crate) fn part_logo(key: &str, part: &PartView, name: &str, size: LogoSize) 
     Glyph::new(format!("{key}:logo"), mark).framed(size).quiet()
 }
 
-fn described(words: &ChoiceLabel) -> Option<ChoiceLabel> {
+pub(crate) fn described(words: &ChoiceLabel) -> Option<ChoiceLabel> {
     let is_empty = matches!(words, ChoiceLabel::Text(text) if text.trim().is_empty());
     (!is_empty).then(|| words.clone())
 }
@@ -161,8 +161,7 @@ pub(crate) fn installed(props: &ViewProps, at: usize) -> Option<Node> {
     let actions = update_button(props, package, &key, at).into_iter().chain(way_on(package, &key, at));
     let actions = actions.chain([package_menu(props, package, &key, at)]).collect();
     let row = DirectoryRow::new(key.clone(), package.about.name.clone());
-    let told = package.services.as_ref().unwrap_or(&package.about.description);
-    let row = row.description(described(&told.clone().into()));
+    let row = row.description(described(&sources::told(props, package).into()));
     let logo = logo(&key, package.item.id.as_str(), &package.about.name, LogoSize::Medium);
     let row = row.lead(nodes![logo]).badge(badges).actions(actions);
     Some(row.open((INSTALLED_OPEN, at)).into())
@@ -204,7 +203,7 @@ fn open_part(part: &PartView, package_at: usize, index: usize) -> UiIntent {
 }
 
 /// The button at the end of a card of the catalog.
-fn add(key: String, name: String, is_busy: bool, press: UiIntent) -> Node {
+pub(crate) fn add(key: String, name: String, is_busy: bool, press: UiIntent) -> Node {
     if is_busy {
         return StatusMark::new(key, Status::Running).label(Message::CustomizationInstalling).into();
     }

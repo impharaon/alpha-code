@@ -1689,6 +1689,10 @@ messages! {
     CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
     CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
     CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationOwnUnread = "customization.own-unread" {
+        zh: "读不到你自己添加的连接器和助手",
+        en: "The connectors and agents you added yourself could not be read"
+    }
     CustomizationNotLoaded = "customization.not-loaded" {
         zh: "引擎没能重新载入，还在用原来的内容。发下一条消息时会换一个新的引擎。",
         en: "The engine could not reload and still uses what was there before. Your next message starts a new one."
@@ -3019,6 +3023,10 @@ messages! {
     ConfigurationNotInEffect = "configuration.not-in-effect" {
         zh: "全局配置未生效",
         en: "Global configuration is not active"
+    }
+    ConfigurationBroken = "configuration.broken" {
+        zh: "全局配置格式有误，没有生效，请打开改好后保存",
+        en: "The global configuration has an invalid format and isn’t in effect. Open it, correct it and save it."
     }
     ConfigurationOpen = "configuration.open" { zh: "打开配置", en: "Open configuration" }
 

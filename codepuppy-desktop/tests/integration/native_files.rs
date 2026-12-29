@@ -178,8 +178,8 @@ fn label(choice: &codepuppy_ui::Choice) -> String {
     codepuppy_ui::render::choice_text(choice, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs))
 }
 
-/// The user broke the configuration by hand: home says that it has no effect, and opens it there and in the
-/// settings with their editor. Mended, home is quiet again.
+/// The user broke the configuration by hand: home says that it has no effect, and so does the page that lists what
+/// they have in it. It opens there and in the settings with their editor. Mended, both are quiet again.
 #[test]
 fn a_configuration_without_effect_is_named_on_home_and_opened() {
     use feature_conversation::CONFIGURATION;
@@ -206,10 +206,17 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
     opened(&mut rt, "settings/capability-open", &["the default one"]);
+    let is_told = |rt: &Runtime<WindowShell>| element(rt, feature_customization::UNREAD_KEY).is_some();
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "the line on the page of the extensions", is_told);
+    opened(&mut rt, "customization/configuration-open", &["the default one"]);
 
-    fs::write(&path, r#"{"mcp":{}}"#).unwrap();
+    fs::write(&path, r#"{"mcp":{"servers":{"docs":{"type":"local","command":["docs"],"disabled":true}}}}"#).unwrap();
     go(&mut rt, Surface::Conversation);
     until(&mut rt, "a quiet home", |rt| !is_named(rt));
+    go(&mut rt, Surface::Customization);
+    let docs = feature_customization::written_key(&feature_customization::Written::Connector(String::from("docs")));
+    until(&mut rt, "their own connector", |rt| element(rt, &docs).is_some() && !is_told(rt));
 }
 
 /// The key that opens a project asks the system for the folder, a new chat begins in the one that was

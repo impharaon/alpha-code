@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, KeyValueList, Segmented, SettingRow,
-    Status, Text, TextArea, TextField, clear_key, menu_item_key, open_key,
+    Button, CollapsibleGroup, ConsentDialog, DataTable, Dialog, DirectoryRow, InlineNotice, KeyValueList, Segmented,
+    SettingRow, Status, Text, TextArea, TextField, clear_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, list_item_key, render_node};
@@ -342,6 +342,10 @@ fn every_state_validates_and_resolves_in_both_locales() {
     }
     for name in ["reviewer", "writer", "gone"] {
         cases.push(with_own(showing(Shown::Written(name.to_owned()))));
+    }
+    for is_unknown in [true, false] {
+        let written_unread = Some(UnreadView { why: Message::ConfigurationBroken, is_unknown });
+        cases.push(ViewProps { written_unread, ..with_own(full()) });
     }
     let long = PartText {
         instruction: String::from("# 做法\n\n先看，再改。"),
@@ -734,6 +738,41 @@ fn the_page_of_an_agent_of_the_users_own_tells_what_it_says_of_itself() {
     assert_eq!(says(&rt, "customization/part-empty").1, "这个助手没有写角色设定");
     // One that is there no more leaves the list in its place.
     assert!(!absent(&runtime(shown("gone")), SEARCH_KEY));
+}
+
+/// The channels that list what the user wrote say why it does not count, with what lets them mend it. That there is
+/// nothing of it is said only where that is known.
+#[test]
+fn a_configuration_that_does_not_count_is_told_where_the_user_looks_for_what_is_in_it() {
+    let shown = |channel, is_unknown| {
+        let written_unread = Some(UnreadView { why: Message::ConfigurationBroken, is_unknown });
+        ViewProps { channel, ledger: Reading::Known, written_unread, ..ViewProps::default() }
+    };
+    let title = |props: &ViewProps| {
+        let page = view(props);
+        page.component::<InlineNotice>(UNREAD_KEY).map(|notice| (notice.title.clone(), notice.words.clone()))
+    };
+    let unknown = Some(ChoiceLabel::from(Message::CustomizationOwnUnread));
+    let why = || ChoiceLabel::from(Message::ConfigurationBroken);
+    for (channel, is_told) in [
+        (CustomizationChannel::Connectors, true),
+        (CustomizationChannel::Agents, true),
+        (CustomizationChannel::Skills, false),
+        (CustomizationChannel::Packages, false),
+    ] {
+        assert_eq!(title(&shown(channel, true)), is_told.then(|| (unknown.clone(), why())), "{channel:?}");
+        assert_eq!(title(&shown(channel, false)), is_told.then(|| (None, why())), "{channel:?}");
+        assert_eq!(title(&ViewProps { written_unread: None, ..shown(channel, true) }), None);
+    }
+    let says_none =
+        |is_unknown| !absent(&runtime(shown(CustomizationChannel::Connectors, is_unknown)), "customization/empty");
+    assert_eq!([true, false].map(says_none), [false, true]);
+
+    // A search for what cannot be read finds nothing: the page says so there too.
+    let mut rt = runtime(ViewProps { search: String::from("docs"), ..shown(CustomizationChannel::Connectors, true) });
+    assert_eq!(press(&mut rt, "customization/configuration-open"), Some(FeatureAction::OpenConfiguration));
+    let late = UiIntent::Command(written::CONFIGURATION_OPEN);
+    assert_eq!(intent_action(&full(), late), None, "it is mended by now");
 }
 
 #[test]

@@ -25,7 +25,7 @@ use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityDraft, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
-    Written,
+    KnownEntries,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
@@ -155,8 +155,8 @@ pub struct CapabilityDesk {
     service: Option<Arc<DesktopCapabilities>>,
     /// The document as last read; `None` until a window asked for it.
     stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
-    /// The connectors and agents of the last one that had an effect, by which the engines go on.
-    written: Written,
+    /// The connectors and agents the user has in it.
+    written: KnownEntries,
     /// The texts on their way to the disk.
     saving: Vec<(WindowId, String)>,
 }
@@ -178,24 +178,13 @@ impl CapabilityDesk {
         self.stored.as_ref().map(|stored| capability_view(stored, draft, saving, file, in_effect))
     }
 
-    /// Whether what was last read has no effect: the engine goes on with the last one it could use.
-    pub fn is_broken(&self) -> bool {
-        match &self.stored {
-            None => false,
-            Some(Ok(stored)) => !stored.is_usable,
-            Some(Err(_)) => true,
-        }
-    }
-
     /// The document was read again.
     pub fn read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>) {
-        if let Some(usable) = found.as_ref().ok().filter(|document| document.is_usable) {
-            self.written.clone_from(&usable.written);
-        }
+        self.written.read(&found);
         self.stored = Some(found);
     }
 
-    pub const fn written(&self) -> &Written {
+    pub const fn written(&self) -> &KnownEntries {
         &self.written
     }
 

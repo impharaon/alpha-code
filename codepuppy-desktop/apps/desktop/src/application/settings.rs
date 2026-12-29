@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
-use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, Written};
+use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, KnownEntries};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
@@ -284,11 +284,11 @@ impl SettingsScope {
 
     /// Whether what is stored as the capability document, as last read, has no effect.
     pub(super) fn is_configuration_broken(&self) -> bool {
-        self.writer.capability.is_broken()
+        self.written().why_not().is_some()
     }
 
-    /// The connectors and agents the user has in the capability document, as the engines go by it.
-    pub(super) const fn written(&self) -> &Written {
+    /// The connectors and agents the user has in the capability document.
+    pub(super) const fn written(&self) -> &KnownEntries {
         self.writer.capability.written()
     }
 

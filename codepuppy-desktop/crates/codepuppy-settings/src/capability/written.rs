@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value};
 
-use super::CapabilityKey;
+use super::{CapabilityDocument, CapabilityEditError, CapabilityKey};
 use crate::jsonc::{EditError, JsoncError, parse_object, write_at};
 
 /// What is `true` in an entry that is switched off (`packages/schema/src/{mcp,config/agent}.ts`).
@@ -130,6 +130,55 @@ impl Written {
             WrittenKind::Connector => self.connectors.iter().find(|own| own.name == of.name).map(|own| own.is_on),
             WrittenKind::Agent => self.agents.iter().find(|own| own.name == of.name).map(|own| own.is_on),
         }
+    }
+}
+
+/// Why the document that is stored has no effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoEffect {
+    /// Its text is no capability document.
+    Broken,
+    /// Nobody could read a text of it.
+    Unread(CapabilityEditError),
+}
+
+/// What is known of the entries of the document that is stored. While that has no effect the engines go on with the
+/// last one that had one, and so does every page. Before there was one nobody knows what the user has, which is
+/// another answer than that they have nothing.
+#[derive(Debug, Default)]
+pub struct KnownEntries {
+    last: Written,
+    is_known: bool,
+    why_not: Option<NoEffect>,
+}
+
+impl KnownEntries {
+    /// The document was read again.
+    pub fn read(&mut self, found: &Result<CapabilityDocument, CapabilityEditError>) {
+        self.why_not = match found {
+            Ok(document) if document.is_usable => {
+                self.last.clone_from(&document.written);
+                self.is_known = true;
+                None
+            }
+            Ok(_) => Some(NoEffect::Broken),
+            Err(error) => Some(NoEffect::Unread(error.clone())),
+        };
+    }
+
+    /// Those of the last document that had an effect.
+    pub const fn entries(&self) -> &Written {
+        &self.last
+    }
+
+    /// Whether there was one: without it [`Self::entries`] has none because nobody knows them.
+    pub const fn is_known(&self) -> bool {
+        self.is_known
+    }
+
+    /// Why what is stored now has no effect, as far as it was read.
+    pub const fn why_not(&self) -> Option<&NoEffect> {
+        self.why_not.as_ref()
     }
 }
 

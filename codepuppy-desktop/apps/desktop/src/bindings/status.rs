@@ -22,7 +22,7 @@ use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
 use codepuppy_session::FileRefusal;
-use codepuppy_settings::CapabilityEditError;
+use codepuppy_settings::{CapabilityEditError, NoEffect};
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
@@ -237,6 +237,14 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         CapabilityEditError::Clash(_) => Message::SettingsCapabilityClash,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
+    }
+}
+
+/// Why the capability document has no effect, away from the page that has its text.
+pub(super) const fn no_effect(why: &NoEffect) -> Message {
+    match why {
+        NoEffect::Broken => Message::ConfigurationBroken,
+        NoEffect::Unread(error) => capability_error(error),
     }
 }
 

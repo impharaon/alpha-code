@@ -659,7 +659,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.office": {
     action: "OfficeRendition",
-    unserved: 1,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [

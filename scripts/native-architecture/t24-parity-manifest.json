@@ -1280,7 +1280,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/native_files.rs::the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "设置页列出已装的编辑器，用例里的清单来自宿主替身，本机查找只验过规则（③）。一轮留下的文件在回答下面写明大小，已经不在的写增删行数。快速查看用系统自带的 `qlmanage`，没有在屏幕上看过。保存时别的程序写的版本都留着，文件页写明位置。编辑和保存只在宿主替身上验过（③）。",
+      "gap": "设置页列出已装的编辑器，用例里的清单来自宿主替身，本机查找只验过规则（③）。一轮留下的文件在回答下面写明大小，已经不在的写增删行数。快速查看用系统自带的 `qlmanage`，没有在屏幕上看过。保存时别的程序写的版本都留着，文件页写明位置。项目里的链接指向项目内的文件时能直接打开，正式版不打开这种链接；指向项目外的两端都不打开。编辑和保存只在宿主替身上验过（③）。",
       "absentInNative": ["resolve_app_path"]
     },
     {
@@ -1457,7 +1457,6 @@
       "id": "ipc.office",
       "family": "preview/office/raster/web-surface",
       "channels": ["rail-preview-plan", "rail-preview-open-high-fidelity", "ext-office-runtime"],
-      "unservedChannels": ["ext-office-runtime"],
       "nativeOwnerCrate": "codepuppy-preview",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-preview/src/office.rs",
@@ -1495,7 +1494,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。装了文档组件时，PPT 预览由 LibreOffice 画出，和用它打开的一样，没有装时按原来的版式画；这一步只用替身走过（③）。Office 扩展的页面不写明它的运行环境在不在。还原版式的页面已列入候选包的文件，还没有用带着它的候选包走过。Office 连接器和文档运行时已经随带：对话里能读写 Word 和 Excel，用 LibreOffice 画出页面来检查、重算表格。网页和 HTML 设计稿也能画成 PNG：设计稿按画布导出一张存进项目，网页一屏一屏画给助手检查，缺的图和被拦下的外部引用写进回执；由系统自带的 WebKit 画，还没有在候选包上走过。"
+      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。装了文档组件时，PPT 预览由 LibreOffice 画出，和用它打开的一样，没有装时按原来的版式画；这一步只用替身走过（③）。Office 扩展的页面写明自带的文档运行环境在不在，缺了提示重新安装；没有在候选包上看过。还原版式的页面已列入候选包的文件，还没有用带着它的候选包走过。Office 连接器和文档运行时已经随带：对话里能读写 Word 和 Excel，用 LibreOffice 画出页面来检查、重算表格。网页和 HTML 设计稿也能画成 PNG：设计稿按画布导出一张存进项目，网页一屏一屏画给助手检查，缺的图和被拦下的外部引用写进回执；由系统自带的 WebKit 画，还没有在候选包上走过。"
     },
     {
       "id": "ipc.raster",
@@ -1531,7 +1530,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "PNG、JPEG 和 WebP 按像素画出，能复制和另存。转成 PNG 后超过 32 MB 的 JPEG 和 WebP 剪贴板放不下，只能另存。GIF、SVG 和 AVIF 由系统网页视图显示，能另存，预览的菜单里没有「复制图片」；没有网页视图时，GIF 显示第一张，SVG 写出大小和其中的文字，AVIF 写明不能预览。候选包上只走过 PNG 的显示。"
+      "gap": "PNG、JPEG 和 WebP 按像素画出，能复制和另存。GIF、SVG 和 AVIF 由系统网页视图显示，能另存，也能从预览的菜单里复制：会动的复制第一张，SVG 每点两个像素。除 PNG 外，转成 PNG 后超过 32 MB 的图剪贴板放不下，只能另存。没有网页视图时，GIF 显示第一张，SVG 写出大小和其中的文字，AVIF 写明不能预览。候选包上只走过 PNG 的显示。"
     },
     {
       "id": "ipc.web-surface",

@@ -15,7 +15,7 @@ pub(super) fn recorded(path: &str) -> Vec<u8> {
 }
 
 /// Types `address` into the dialog the menu of the page opens.
-fn type_address(rt: &mut Runtime<WindowShell>, address: &str) {
+pub(super) fn type_address(rt: &mut Runtime<WindowShell>, address: &str) {
     press(rt, "app/customize-packages");
     choose_in(rt, ADD_KEY, Message::CustomizationAddGit);
     type_text(rt, SOURCE_ADDRESS_KEY, address);
@@ -193,7 +193,7 @@ fn an_address_that_was_called_off_adds_nothing() {
 }
 
 /// Answers the system's window for a folder. The page hears of it with the next frame.
-fn answer(rt: &mut Runtime<WindowShell>, folder: Option<&Path>) {
+pub(super) fn answer(rt: &mut Runtime<WindowShell>, folder: Option<&Path>) {
     rt.resolve_file_dialog(folder.map(Path::to_owned)).unwrap();
     settle(rt);
     settle(rt);

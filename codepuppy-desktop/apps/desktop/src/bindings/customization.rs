@@ -10,7 +10,6 @@ use codepuppy_contracts::session::NetLayer;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS, is_agent};
 use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
-use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
@@ -23,6 +22,7 @@ use codepuppy_extensions::foreign_import::{
 use codepuppy_extensions::language_service::LanguageState;
 use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
+use codepuppy_extensions::sources::newer::Checked;
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Standing, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
 use codepuppy_settings::{
@@ -85,14 +85,15 @@ pub fn verdict_notice(verdict: Verdict) -> Said {
     }
 }
 
-/// Toast translation for a manual catalog refresh [`CatalogSummary`].
-pub fn catalog_summary_notice(summary: CatalogSummary) -> Said {
-    let (message, count) = match summary {
-        CatalogSummary::UpToDate => return Said::new(ToastLook::Success, Message::CustomizationUpToDate),
-        CatalogSummary::NotListed(gone) => (Message::CustomizationNotListed, gone),
-        CatalogSummary::UpdatesFound(newer) => (Message::CustomizationUpdatesFound, newer),
+/// What a check for something newer came to.
+pub fn checked_notice(checked: Checked) -> Said {
+    let (look, message, count) = match checked {
+        Checked::Newer(newer) => (ToastLook::Info, Message::CustomizationUpdatesFound, newer),
+        Checked::Unreached(away) => (ToastLook::Error, Message::CustomizationUnreached, away),
+        Checked::Gone(gone) => (ToastLook::Info, Message::CustomizationNotListed, gone),
+        Checked::Current => return Said::new(ToastLook::Success, Message::CustomizationUpToDate),
     };
-    Said::new(ToastLook::Info, message).about(count.to_string())
+    Said::new(look, message).about(count.to_string())
 }
 
 /// Toast translation for a settled [`ForeignBatchOutcome`].
@@ -393,20 +394,22 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         part.connector = row.connectors.iter().find(|held| held.entry_id == part.id).map(connector);
     }
     let mut shelf = known.view.shelf.iter().flatten();
+    let newer = window.sources().newer(&package.key, &package.manifest_digest);
     InstalledPackage {
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
         status: status(row.standing.state()),
         services: services(&I18nCatalog::new(known.locale), &row.services),
         has_options: !row.options.is_empty(),
-        update: row.update.clone(),
+        update: row.update.as_deref().or(newer).map(str::to_owned),
+        is_checking: window.sources().checks(&package.key),
         is_from_catalog: package.is_from_catalog,
         origin: sources::origin(&package.facts.provenance),
         not_running: package.facts.provenance.not_running.iter().map(sources::not_running).collect(),
         is_withdrawn: row.is_withdrawn,
         runs_code: package.runs_code(),
         place: shelf.position(|id| *id == package.key.id),
-        is_busy: window.waits_for(&package.key.id),
+        is_busy: window.is_busy_with(&package.key),
     }
 }
 

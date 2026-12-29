@@ -15,7 +15,7 @@ use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::{HubInstallRequest, InstallSubjectScope, PackageLanguageOpen};
 use codepuppy_engine::{ConnectorCalls, EngineApproval, EngineConnectionHandle};
 use codepuppy_extensions::call_log::{CallLog, CallTurn, CallsOf};
-use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState, CatalogSummary};
+use codepuppy_extensions::catalog::{CatalogFreshness, CatalogReadingState};
 use codepuppy_extensions::change::{WaitingCall, denied};
 use codepuppy_extensions::chat_install::{AllowedInstalls, InstallCard, UnreadInstall};
 use codepuppy_extensions::conversion::ConvertedPlugin;
@@ -29,8 +29,8 @@ use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorForm, OwnCon
 use codepuppy_extensions::presses::{Awaited, Presses};
 use codepuppy_extensions::rounds::Rounds;
 use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
-use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
-use codepuppy_extensions::sources::search::{Query, Refer};
+use codepuppy_extensions::sources::desk::{Asked, Inquiry, SourceDesk};
+use codepuppy_extensions::sources::search::Refer;
 use codepuppy_extensions::start::StartId;
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
@@ -285,6 +285,11 @@ impl CustomizationWindow {
         self.installs(id.as_str())
     }
 
+    /// Whether the installed package `key` is being brought up to date, or an install of it is on its way.
+    pub fn is_busy_with(&self, key: &PackageKey) -> bool {
+        self.presses.is_busy_with(key)
+    }
+
     /// [`Self::waits_for`] of a package that is only known by the words of a source.
     pub fn installs(&self, id: &str) -> bool {
         self.presses.installs(id)
@@ -295,7 +300,13 @@ impl CustomizationWindow {
         self.sign_in.end(number);
         if self.presses.answer(number).is_some() {
             self.told.tell(said);
+            self.tell_checked();
         }
+    }
+
+    /// Says what a check of the window came to, once it is over.
+    fn tell_checked(&mut self) {
+        self.told.tell(self.presses.sources.checked().map(customization_binding::checked_notice));
     }
 }
 
@@ -314,8 +325,8 @@ pub(super) enum ExtensionsEffect {
     LookAgain,
     /// Engines may not have heard that these plugins were switched off.
     TellAgain(Vec<ConnectorTurn>),
-    /// Ask the sources for the rest of what a window looks for.
-    LookOutside(WindowId, Vec<Query>),
+    /// Ask the sources for the rest of what a window wants to know.
+    LookOutside(WindowId, Vec<Inquiry>),
     /// Ask a source for what a chat wants to install.
     ReadForChat(Box<UnreadInstall<HubInstallRequest>>),
     /// Something ended that other presses may wait for.
@@ -813,7 +824,7 @@ impl ExtensionsScope {
     }
 
     /// Fetches the published catalog and offers what it lists once verified.
-    fn refresh_catalog(&self, press: Press, project: Option<ProjectId>) -> Job<Self> {
+    fn refresh_catalog(&self, press: Press) -> Job<Self> {
         let ask = |host: &mut ExtensionsHost, _: &dyn ClockPort| host.catalog_fetch();
         self.step(press, ask, move |own, fetch, effects| {
             let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
@@ -826,7 +837,10 @@ impl ExtensionsScope {
                     effects.go_on(own.step(press, accept, move |own, (), effects| {
                         own.catalog_asked(true);
                         effects.go_on(own.update_own_job());
-                        Step::Ends(Some(found_new(&own.view, project.as_ref())))
+                        if let Some((scope, page)) = own.both(press.window) {
+                            page.presses.sources.catalog_answered(sources::here(&scope.view));
+                        }
+                        Step::Ends(None)
                     }));
                     Step::GoesOn
                 },
@@ -1216,11 +1230,12 @@ impl Own<'_, ExtensionsScope> {
                 Step::Ends(said) => (said, None),
             },
             Err(error) => {
-                let awaited = self.window(press.window).and_then(|page| page.presses.of(press.number));
-                if awaited == Some(&Awaited::Catalog) {
+                let failed = self.window(press.window).and_then(|page| page.presses.catalog_failed(press.number));
+                if failed.is_some() {
                     self.catalog_asked(false);
                 }
-                (None, Some(error.into()))
+                // What a check came to is said for all that it asked.
+                (None, failed.unwrap_or(true).then(|| error.into()))
             }
         };
         self.answer(press, said);
@@ -1519,6 +1534,7 @@ impl HostCore {
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
         self.ask_engine();
+        self.go_on_updating();
         let settled = self.forget_told() | self.own::<ExtensionsScope>().follow_sign_ins() | settled;
         if !self.extensions.rounds.sweeps(self.kernel.clock.monotonic()) {
             return settled;
@@ -1889,7 +1905,8 @@ impl HostCore {
             asked: self.extensions.view.consents.get(&window),
             tools: self.package_tools(state),
             is_signed_in: self.account.signed_in().is_some(),
-            is_checking: self.extensions.is_checking_catalog(&self.windows),
+            is_checking: self.extensions.is_checking_catalog(&self.windows)
+                || state.parts.extensions().sources().is_checking(),
             clock: (self.kernel.clock.now_utc(), self.shell.zone()),
             locale: self.kernel.locale,
         };
@@ -1936,15 +1953,6 @@ fn ledger_scope(
 ) -> Result<LedgerScope, HostError> {
     let open = open.map(|(project, _, folder)| (project, folder));
     LedgerScope::open_at(scope, open).ok_or(HostError::NoWorkspace)
-}
-
-/// What the catalog has that is new for the packages installed for every project and for `project`.
-fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
-    let is_here = |row: &&PackageView| row.package.key.counts_with(project);
-    let count =
-        |is_one: fn(&PackageView) -> bool| view.packages.iter().filter(is_here).filter(|row| is_one(row)).count();
-    let summary = CatalogSummary::of(count(|row| row.update.is_some()), count(|row| row.is_withdrawn));
-    customization_binding::catalog_summary_notice(summary)
 }
 
 /// The install of a converted plugin in `scope`, which is called what its author calls it.
@@ -2091,9 +2099,15 @@ impl DesktopHost {
                 core.help_start(window, &StartId { folder, connector, attempt })?;
             }
             CustomizationAction::ChooseFolder => core.windows.ask_system(window, SystemAsk::ExtensionFolder),
-            CustomizationAction::AddFromAddress => core.ask_source(window, SourceDesk::ask_for_address)?,
-            CustomizationAction::AddFromMarket(at) => core.ask_source(window, |desk| desk.take(at))?,
-            CustomizationAction::AddFound(id) => core.ask_source(window, |desk| desk.take_hit(&id))?,
+            CustomizationAction::AddFromAddress => {
+                core.ask_source(window, LedgerScope::Global, SourceDesk::ask_for_address)?;
+            }
+            CustomizationAction::AddFromMarket(at) => {
+                core.ask_source(window, LedgerScope::Global, |desk| desk.take(at))?;
+            }
+            CustomizationAction::AddFound(id) => {
+                core.ask_source(window, LedgerScope::Global, |desk| desk.take_hit(&id))?;
+            }
             CustomizationAction::SearchAgain => {
                 let missing = page.presses.sources.search_again();
                 core.look_outside(window, missing);
@@ -2103,6 +2117,10 @@ impl DesktopHost {
                 page.presses.sources.copied(source);
                 core.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
             }
+            CustomizationAction::RefreshCatalog => core.check(window, None)?,
+            CustomizationAction::Check(item) => core.check(window, Some(key(item)))?,
+            CustomizationAction::Update(item) => core.update(window, item)?,
+            CustomizationAction::UpdateAll(items) => page.presses.sources.update_all(items.into_iter().map(key)),
             CustomizationAction::ReadAgain => match core.extensions.reading() {
                 Reading::Failed => core.retry_extensions()?,
                 // An open ledger stays open: what it has under way goes on.
@@ -2167,25 +2185,9 @@ impl DesktopHost {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&key))?;
             }
-            CustomizationAction::RefreshCatalog => {
-                let project = core.chat_project(window).map(|(project, ..)| project);
-                let press = core.press_in(window)?;
-                let refresh = core.extensions.refresh_catalog(press, project);
-                core.begin_press(press, Awaited::Catalog, refresh)?;
-            }
             CustomizationAction::Install(item) => {
                 let press = core.press_in(window)?;
                 core.install(press, item)?;
-            }
-            CustomizationAction::UpdateAll => {
-                let project = core.chat_project(window).map(|(project, ..)| project);
-                let newer = core.extensions.view.packages.iter().filter(|row| row.update.is_some());
-                let here = newer.map(|row| &row.package.key).filter(|key| key.counts_with(project.as_ref()));
-                let items = here.map(|key| ItemRef { id: key.id.clone(), scope: key.scope.clone() });
-                for item in items.collect::<Vec<_>>() {
-                    let press = core.press_in(window)?;
-                    core.install(press, item)?;
-                }
             }
             CustomizationAction::AllowConsent(item) => {
                 // What the window shows is what is agreed to, and nothing that took its place since.
@@ -2479,6 +2481,7 @@ pub(super) mod tests {
     mod search;
     mod sources;
     mod starts;
+    mod updates;
 
     const NOW: i64 = 1_765_000_000_000;
     const DAY: i64 = 86_400_000;

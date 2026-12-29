@@ -158,7 +158,7 @@ impl Hit {
     }
 
     /// The package npm says this of.
-    fn of_npm(said: &Value) -> Option<Self> {
+    pub(super) fn of_npm(said: &Value) -> Option<Self> {
         let (package, version) = (text(said, "name")?.to_owned(), text(said, "version")?.to_owned());
         let source = json!({ "kind": "npm", "locator": package, "version": version });
         let description = text(said, "description").unwrap_or_default().to_owned();
@@ -171,7 +171,7 @@ impl Hit {
     }
 
     /// The server the registry says this of. Its record says all of it: there is nothing more to fetch.
-    fn of_registry(said: &Value) -> Option<Self> {
+    pub(super) fn of_registry(said: &Value) -> Option<Self> {
         let record = said.get("server")?;
         let (name, version) = (text(record, "name")?, text(record, "version").filter(|version| !version.is_empty())?);
         let origin = origin(record)?;
@@ -257,7 +257,7 @@ impl Hit {
 }
 
 /// Where the registry has `version` of the server `name`.
-fn page_of(name: &str, version: &str) -> String {
+pub(super) fn page_of(name: &str, version: &str) -> String {
     format!("{REGISTRY}/{}/versions/{}", encoded(name), encoded(version))
 }
 

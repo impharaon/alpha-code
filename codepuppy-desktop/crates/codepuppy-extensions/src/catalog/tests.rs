@@ -274,11 +274,3 @@ fn the_catalog_is_asked_for_nobody_until_it_answered_and_a_page_is_come_to_once(
     assert!(!freshness.is_asked());
     assert_eq!(freshness.reading(false), CatalogReadingState::Failed, "that is what it came to");
 }
-
-#[test]
-fn catalog_summary_prefers_updates_over_withdrawn_and_reports_up_to_date_when_both_zero() {
-    assert_eq!(CatalogSummary::of(0, 0), CatalogSummary::UpToDate);
-    assert_eq!(CatalogSummary::of(0, 2), CatalogSummary::NotListed(2));
-    assert_eq!(CatalogSummary::of(3, 0), CatalogSummary::UpdatesFound(3));
-    assert_eq!(CatalogSummary::of(2, 5), CatalogSummary::UpdatesFound(2));
-}

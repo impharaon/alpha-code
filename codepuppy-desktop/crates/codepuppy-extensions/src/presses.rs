@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::PackageId;
 
+use crate::key::PackageKey;
 use crate::sources::desk::{Asked, SourceDesk};
 
 /// What a press waits for, as far as the page shows it at its place.
@@ -38,13 +39,21 @@ impl Presses {
     }
 
     /// The press `number` is answered. What it waited for, unless it was answered before; a source is not waited for any
-    /// more either, whatever was to come of it.
+    /// more either, whatever was to come of it, and nor does a check wait for the catalog.
     pub fn answer(&mut self, number: u64) -> Option<Awaited> {
         let awaited = self.waits.remove(&number)?;
-        if let Awaited::Source(asked) = awaited {
-            self.sources.give_up(asked);
+        match awaited {
+            Awaited::Source(asked) => self.sources.give_up(asked),
+            Awaited::Catalog => self.sources.catalog_asked(),
+            Awaited::Package(_) | Awaited::OwnConnector | Awaited::SignIn | Awaited::Other => {}
         }
         Some(awaited)
+    }
+
+    /// The press `number` came to nothing. If it asked the catalog: whether the page says so for that alone. What a check
+    /// came to that asks others as well is said for all of them together.
+    pub fn catalog_failed(&self, number: u64) -> Option<bool> {
+        (self.of(number) == Some(&Awaited::Catalog)).then(|| !self.sources.checks_others())
     }
 
     /// What the press `number` waits for.
@@ -76,6 +85,18 @@ impl Presses {
         self.any(|awaited| matches!(awaited, Awaited::Package(package) if package.as_str() == id))
     }
 
+    /// Whether the installed package `key` is brought up to date or waits for that, or an install of it is on its way.
+    pub fn is_busy_with(&self, key: &PackageKey) -> bool {
+        self.installs(key.id.as_str()) || self.sources.updates(key)
+    }
+
+    /// The next package to bring up to date of all the user wants to be. It has its turn once nothing else of the window is
+    /// on its way and the user `is_asked` nothing: each may ask them something, and shows it at the same place.
+    pub fn next_update(&mut self, is_asked: bool) -> Option<PackageKey> {
+        let is_busy = is_asked || !self.waits.is_empty();
+        self.sources.next_update(is_busy)
+    }
+
     /// The window waits for what it was asked before as well. What it was looking for and adding is there again where the
     /// page `is_the_same`, unless it looks for or adds something else by now.
     pub fn take_back(&mut self, left: Self, is_the_same: bool) {
@@ -89,10 +110,20 @@ impl Presses {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::InstallScope;
+    use codepuppy_contracts::primitives::Sha256Digest;
+    use serde_json::json;
+
     use super::*;
+    use crate::facts::PackageFacts;
+    use crate::sources::newer::Here;
 
     fn package(id: &str) -> Awaited {
         Awaited::Package(PackageId::new(id).unwrap())
+    }
+
+    fn key(id: &str) -> PackageKey {
+        PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global }
     }
 
     /// What of the page says that something is on its way: the page itself, the catalog, the form, and `package:one`.
@@ -145,6 +176,41 @@ mod tests {
         assert_eq!(says(&presses), [false; 4]);
         presses.answer(1);
         assert!(presses.sources.ask_for_address().is_some(), "the address can be asked for again");
+    }
+
+    #[test]
+    fn what_kept_the_catalog_from_answering_is_said_by_itself_unless_a_check_asks_others_too() {
+        let (key, manifest) = (key("package:one"), Sha256Digest::hash_bytes(b""));
+        let folder = json!({ "materialization": "copy", "source": { "kind": "folder", "locator": "/kit" } });
+        for (definition, is_from_catalog) in [(json!({}), true), (folder, false)] {
+            let facts = PackageFacts::of(&definition);
+            let (key, manifest, facts) = (&key, &manifest, &facts);
+            let one = Here { key, manifest, facts, is_from_catalog, is_outdated: false, is_withdrawn: false };
+            let mut presses = Presses::default();
+            presses.begin(1, Awaited::Other);
+            let (asks_catalog, others) = presses.sources.check([one].into_iter(), None, None).unwrap();
+            assert_eq!((asks_catalog, others.is_empty()), (true, is_from_catalog));
+            presses.begin(2, Awaited::Catalog);
+            assert_eq!([presses.catalog_failed(1), presses.catalog_failed(2)], [None, Some(is_from_catalog)]);
+            // The check goes on where there is somebody left to answer it.
+            presses.answer(2);
+            assert_eq!((presses.sources.is_checking(), presses.sources.checked()), (!is_from_catalog, None));
+        }
+    }
+
+    #[test]
+    fn what_is_to_be_brought_up_to_date_has_its_turn_once_nothing_else_is_on_its_way() {
+        let [one, two] = ["package:one", "package:two"].map(key);
+        let busy = |presses: &Presses| [&one, &two].map(|key| presses.is_busy_with(key));
+        let mut presses = Presses::default();
+        presses.sources.update_all([one.clone(), two.clone()]);
+        assert_eq!((busy(&presses), presses.next_update(true)), ([true; 2], None), "the user is asked something");
+        assert_eq!(presses.next_update(false).as_ref(), Some(&one));
+        presses.begin(1, package("package:one"));
+        assert_eq!((busy(&presses), presses.next_update(false)), ([true; 2], None), "the first is on its way");
+        presses.answer(1);
+        assert_eq!((busy(&presses), presses.next_update(false).as_ref()), ([false, true], Some(&two)));
+        assert_eq!((busy(&presses), presses.next_update(false)), ([false; 2], None));
     }
 
     #[test]

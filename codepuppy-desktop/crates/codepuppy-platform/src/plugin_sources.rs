@@ -179,7 +179,7 @@ impl SourcePorts for SystemSources {
         Ok((path, tree))
     }
 
-    fn locate(&self, command: &str, time: Duration) -> Result<(String, Vec<u8>), String> {
+    fn locate(&self, command: &str, time: Duration) -> Result<Vec<u8>, String> {
         let terms = self.terms.as_ref().ok_or("there is no fence to run its command in")?;
         located(command, time, terms.as_ref())
     }
@@ -258,11 +258,11 @@ fn cloned(url: &str, scheme: &str) -> Result<(Tree, String), String> {
     Ok((tree, commit))
 }
 
-/// The folder `command` prints, by which a marketplace has a plugin found (`locateCommandSource` of
-/// `packages/ui-mac/src/main/plugin-command-source.ts`), and all of it in one archive. The command runs in a fence or not
-/// at all, and gets nothing of the user's variables but where the programs are. What it names is read in that fence too:
-/// a folder with something in it that the fence keeps from the command comes to nothing.
-fn located(command: &str, time: Duration, terms: &OutsideTerms) -> Result<(String, Vec<u8>), String> {
+/// All of the folder `command` prints, by which a marketplace has a plugin found (`locateCommandSource` of
+/// `packages/ui-mac/src/main/plugin-command-source.ts`), in one archive. The command runs in a fence or not at all, and
+/// gets nothing of the user's variables but where the programs are. What it names is read in that fence too: a folder with
+/// something in it that the fence keeps from the command comes to nothing.
+fn located(command: &str, time: Duration, terms: &OutsideTerms) -> Result<Vec<u8>, String> {
     let place = OwnFolder::create().map_err(|error| error.to_string())?;
     let given = terms(&place.0).map_err(|error| error.to_string())?;
     let fence = given.fence.ok_or("there is no fence to run its command in")?;
@@ -281,8 +281,7 @@ fn located(command: &str, time: Duration, terms: &OutsideTerms) -> Result<(Strin
     if folder.contains('\n') || !Path::new(folder).is_absolute() {
         return Err(format!("{command}: it does not print one folder"));
     }
-    let packed = run(&[&PACK[..], &["-C", folder, "."]].concat(), LARGEST_FOLDER)?;
-    Ok((folder.to_owned(), packed))
+    run(&[&PACK[..], &["-C", folder, "."]].concat(), LARGEST_FOLDER)
 }
 
 const fn null_device() -> &'static str {
@@ -649,7 +648,8 @@ mod tests {
         for command in
             [format!("echo '{there}'"), format!("printf %s '{there}'"), format!("{is_alone} && echo '{there}'")]
         {
-            assert_eq!(ask(&command).map(|(folder, _)| folder), Ok(there.clone()), "{command}");
+            let packed = ask(&command).unwrap();
+            assert!(String::from_utf8_lossy(&packed).contains("Do it."), "{command}");
         }
         for (command, says) in [
             (format!("echo '{there}'; echo '{there}'"), "it does not print one folder"),
@@ -662,7 +662,7 @@ mod tests {
             (format!("echo '{}'", folder.display()), "Operation not permitted"),
             (format!("echo '{there}/none'"), "could not chdir"),
         ] {
-            let said = ask(&command).map(|(folder, _)| folder).unwrap_err();
+            let said = ask(&command).unwrap_err();
             assert!(said.contains(says), "{command}: {said}");
         }
         let said = located("sleep 60", Duration::from_millis(200), &given).unwrap_err();
@@ -685,7 +685,8 @@ mod tests {
         let files: Vec<_> = found.made.plugin.files.keys().map(String::as_str).collect();
         assert_eq!(files, [".claude-plugin/plugin.json", "skills/示例/SKILL.md"]);
         assert_eq!(found.made.plugin.definition["entries"][0]["sourceName"], "one");
-        assert_eq!(found.made.plugin.definition["source"]["locator"], there.as_str());
+        // It is found again by the list that names the command.
+        assert_eq!(found.made.plugin.definition["source"]["locator"], list.to_string_lossy().as_ref());
         found.made.plugin.accept().unwrap();
     }
 }

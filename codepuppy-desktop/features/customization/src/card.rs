@@ -118,8 +118,8 @@ pub(crate) fn package_menu(props: &ViewProps, package: &InstalledPackage, key: &
         let turn_on = MenuItem::new(Message::CustomizationTurnOn).on(package.status.switched_on());
         menu = menu.item(turn_on.enabled(!package.is_busy).press((INSTALLED_SWITCH, at)));
     }
-    let check = MenuItem::new(Message::CustomizationCheck).enabled(!props.is_checking);
-    menu = menu.item(check.press(Command::CustomizationRefresh));
+    let check = MenuItem::new(Message::CustomizationCheck).enabled(!props.is_checking && !package.is_busy);
+    menu = menu.item(check.press((INSTALLED_CHECK, at)));
     if props.shown == Shown::List {
         menu = menu.item(MenuItem::new(Message::CustomizationManage).press((INSTALLED_OPEN, at)));
     }
@@ -151,7 +151,10 @@ pub(crate) fn installed(props: &ViewProps, at: usize) -> Option<Node> {
         badges.push(runs_code(&key));
     }
     // One that works says nothing about it.
-    let (word, status) = package.status.word();
+    let (word, status) = match package.is_checking {
+        true => (Message::CustomizationCheckingOne, Status::Running),
+        false => package.status.word(),
+    };
     if status != Status::Success {
         badges.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
     }

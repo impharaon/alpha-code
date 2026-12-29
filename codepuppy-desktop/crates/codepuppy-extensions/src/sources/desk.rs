@@ -7,7 +7,7 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::PackageId;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
-use super::search::{Answered, Hit, Outside, Query, Search};
+use super::search::{Answered, Hit, Outside, Query, Refer, Search};
 use super::{Found, Market, Offer, Plugin, SourcePorts, SourceRefusal};
 use crate::facts::PackageFacts;
 
@@ -212,13 +212,13 @@ impl SourceDesk {
 
     /// What came of a query by `at`. Returns what there is to ask next.
     #[must_use = "the rest is not looked for before somebody asks"]
-    pub fn looked(&mut self, answered: Answered, at: UtcTimestamp) -> Vec<Query> {
-        self.search.take_in(answered, at)
+    pub fn looked(&mut self, answered: Answered, at: UtcTimestamp, refer: &Refer<'_>) -> Vec<Query> {
+        self.search.take_in(answered, at, refer)
     }
 
     /// Nobody could ask for `query`, or came to say what was answered.
-    pub fn lost(&mut self, query: Query, at: UtcTimestamp) {
-        self.search.take_in(query.lost(), at);
+    pub fn lost(&mut self, query: Query, at: UtcTimestamp, refer: &Refer<'_>) {
+        self.search.take_in(query.lost(), at, refer);
     }
 
     /// The user wants what did not come to be asked for once more.
@@ -481,7 +481,8 @@ mod tests {
         assert!(desk.search_for("kit ").is_none(), "the same words");
         while !queries.is_empty() {
             let answered: Vec<Answered> = queries.into_iter().map(|query| query.answer(&web)).collect();
-            queries = answered.into_iter().flat_map(|answered| desk.looked(answered, at)).collect();
+            let mut looked = |answered| desk.looked(answered, at, &|_| String::new());
+            queries = answered.into_iter().flat_map(&mut looked).collect();
         }
         let looks = |desk: &SourceDesk| -> Vec<(String, bool, bool)> {
             let looks = desk.looks(&[], &[]).hits.into_iter();

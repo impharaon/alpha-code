@@ -64,12 +64,17 @@ fn sources(words: &str) -> Web {
     web
 }
 
+/// What is asked next, now that this came at [`AT`]. What a source failed at is written down by its own words.
+fn take_in(search: &mut Search, answered: Answered) -> Vec<Query> {
+    search.take_in(answered, AT, &|what| format!("[{what}]"))
+}
+
 /// Asks for all of `queries` and for what comes after them.
 fn run(search: &mut Search, queries: impl IntoIterator<Item = Query>, web: &Web) {
     let mut queries: Vec<Query> = queries.into_iter().collect();
     while !queries.is_empty() {
         let answered: Vec<Answered> = queries.into_iter().map(|query| query.answer(web)).collect();
-        queries = answered.into_iter().flat_map(|answered| search.take_in(answered, AT)).collect();
+        queries = answered.into_iter().flat_map(|answered| take_in(search, answered)).collect();
     }
 }
 
@@ -111,7 +116,7 @@ fn every_source_is_asked_for_the_words_alone_once_they_stay_the_same() {
     assert!(search.is_asking() && !search.is_whole());
     let answered = query.unwrap().answer(&web);
     assert_eq!((web.urls(), web.went_by()), (Vec::new(), Duration::from_millis(250)));
-    let queries = search.take_in(answered, AT);
+    let queries = take_in(&mut search, answered);
     assert_eq!(queries.len(), 4);
     run(&mut search, queries, &web);
     // Our own host is asked for each, and then where it is at home.
@@ -147,23 +152,23 @@ fn what_nobody_looks_for_any_more_is_not_asked() {
     // The page before the last sign was typed lets go at once.
     let first = first.unwrap().answer(&web);
     assert_eq!(web.went_by(), Duration::ZERO);
-    assert_eq!(search.take_in(first, AT).len(), 0);
+    assert_eq!(take_in(&mut search, first).len(), 0);
     assert!(search.is_asking(), "the words that were typed since are looked for");
     // A blank more or less changes nothing.
     assert!(search.turn_to("figma ").is_none());
     assert_eq!((search.typed(), search.words()), ("figma ", "figma"));
-    let queries = search.take_in(second.answer(&web), AT);
+    let queries = take_in(&mut search, second.answer(&web));
     assert_eq!(queries.len(), 4);
     let late = queries.first().cloned().unwrap().answer(&sources("figma"));
     assert_eq!(search.turn_to("").map(|query| query.words), None);
     assert!(!search.is_asking());
     for query in queries {
         let answered = query.answer(&web);
-        assert_eq!(search.take_in(answered, AT).len(), 0);
+        assert_eq!(take_in(&mut search, answered).len(), 0);
     }
     assert_eq!(web.urls(), Vec::<String>::new());
     // One that was asked for in time and comes too late.
-    search.take_in(late, AT);
+    take_in(&mut search, late);
     assert_eq!((ids(&search), failed(&search)), (Vec::new(), Vec::new()));
 }
 
@@ -356,9 +361,9 @@ fn what_npm_has_comes_in_four_rows_beside_each_other_and_stands_in_its_own_order
     };
     (0..1800).step_by(250).for_each(|from| put(&web, &npm("kit", from), &page(from)));
     let (mut search, query) = Search::of("kit");
-    let queries = search.take_in(query.unwrap().answer(&web), AT);
+    let queries = take_in(&mut search, query.unwrap().answer(&web));
     let of_npm: Vec<_> = queries.into_iter().filter(|query| query.ask.from() == Some(Outside::Npm)).collect();
-    let next = search.take_in(of_npm.into_iter().next().unwrap().answer(&web), AT);
+    let next = take_in(&mut search, of_npm.into_iter().next().unwrap().answer(&web));
     assert_eq!(next.iter().map(|query| query.ask.clone()).collect::<Vec<_>>(), [250, 500, 750, 1000].map(Ask::Npm));
     assert_eq!(search.hits().count(), 2, "what has come shows while the rest is on its way");
     web.urls();
@@ -393,7 +398,7 @@ fn words_that_every_name_begins_with_are_looked_for_where_a_word_of_it_begins() 
     {
         let (mut search, query) = Search::of(words);
         let web = Web::default();
-        let queries = search.take_in(query.unwrap().answer(&web), AT);
+        let queries = take_in(&mut search, query.unwrap().answer(&web));
         let asked = queries.iter().filter_map(|query| match &query.ask {
             Ask::Registry { words, after: None } => Some(words.clone()),
             _ => None,
@@ -465,6 +470,7 @@ fn a_source_that_does_not_answer_says_so_for_itself_and_is_asked_again_alone() {
     assert_eq!(ids(&search).len(), 2, "what the others have shows");
     let (_, why) = search.failed().next().unwrap();
     assert_eq!((why.why.detail().unwrap().as_str(), why.at, why.is_open), ("HTTP 503", AT, false));
+    assert_eq!(why.reference, "[extension source Registry: Status: HTTP 503]", "and nothing of the words");
     assert!(!search.is_whole() && !search.is_again());
     search.turn(Outside::Registry);
     search.copied(Outside::Registry);
@@ -499,9 +505,28 @@ fn a_source_that_does_not_answer_says_so_for_itself_and_is_asked_again_alone() {
     assert_eq!(found("figma", &web).failed().map(|(_, why)| why.stage()).collect::<Vec<_>>(), [Stage::Content]);
     put(&web, &servers("figma"), &recorded);
 
+    // Several pages of one are one failure, which is written down once.
+    let many = sources("many");
+    put(&many, &npm("many", 0), &json!({ "objects": [], "total": 1000, "time": "" }));
+    let (mut search, queries) = Search::at_once("many");
+    let written = Cell::new(0);
+    let note = |_: &str| {
+        written.set(written.get() + 1);
+        written.get().to_string()
+    };
+    for query in queries.into_iter().filter(|query| query.ask == Ask::Npm(0)) {
+        for lost in [query.clone(), query] {
+            search.take_in(lost.lost(), AT, &note);
+        }
+    }
+    assert_eq!(
+        search.failed().map(|(from, why)| (from, why.reference.as_str())).collect::<Vec<_>>(),
+        [(Outside::Npm, "1")]
+    );
+
     // Where nobody could take up the asking, every source is asked as soon as somebody can.
     let (mut search, query) = Search::of("figma");
-    assert_eq!(search.take_in(query.unwrap().lost(), AT).len(), 0);
+    assert_eq!(take_in(&mut search, query.unwrap().lost()).len(), 0);
     assert_eq!((search.failed().count(), search.is_asking()), (4, false));
     let queries = search.again();
     run(&mut search, queries, &web);

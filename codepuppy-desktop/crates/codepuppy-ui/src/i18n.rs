@@ -2361,8 +2361,8 @@ messages! {
     CustomizationDiagnose = "customization.source.diagnose" { zh: "诊断", en: "Diagnose" }
     CustomizationDiagnoseHide = "customization.source.diagnose.hide" { zh: "收起诊断", en: "Hide diagnosis" }
     CustomizationDiagnosis = "customization.source.diagnosis" {
-        zh: "来源 {}，阶段 {}，原因 {}，记录时刻 {}",
-        en: "Source {}, stage {}, reason {}, recorded {}"
+        zh: "来源 {}，阶段 {}，原因 {}，记录时刻 {}，参考号 {}",
+        en: "Source {}, stage {}, reason {}, recorded {}, reference {}"
     }
     CustomizationDiagnosisCopy = "customization.source.diagnosis.copy" {
         zh: "复制脱敏诊断",

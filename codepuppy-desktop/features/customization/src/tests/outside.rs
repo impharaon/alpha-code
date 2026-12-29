@@ -41,6 +41,7 @@ fn failure(is_open: bool, is_copied: bool) -> SourceFailure {
         why: Message::CustomizationSourceNetwork,
         detail: String::from("the source cannot be reached"),
         at: String::from("2026-12-28T00:00:00.000Z"),
+        reference: String::from("req_7"),
         is_open,
         is_copied,
     }
@@ -165,8 +166,8 @@ fn a_source_that_did_not_answer_says_so_and_is_asked_again_with_the_same_words()
     assert_eq!(press(&mut rt, &part("again")), Some(FeatureAction::SearchAgain));
 
     // What is known of it is taken along as it is read.
-    let diagnosis =
-        "来源 官方 MCP，阶段 连接来源，原因 the source cannot be reached，记录时刻 2026-12-28T00:00:00.000Z";
+    let diagnosis = "来源 官方 MCP，阶段 连接来源，原因 the source cannot be reached，记录时刻 \
+                     2026-12-28T00:00:00.000Z，参考号 req_7";
     let props = failed(failure(true, false), false);
     let mut rt = runtime(props.clone());
     assert_eq!(written(&props, &part("diagnosis")), diagnosis);

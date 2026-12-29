@@ -140,8 +140,9 @@ pub(super) fn outside(
     };
     let failed = search.failed().map(|(from, failed)| {
         let ((stage, why), detail, at) = (stage(failed), failed.detail(), format_iso_utc(failed.at));
-        let (is_open, is_copied) = (failed.is_open, failed.is_copied);
-        SourceFailure { source: from.place(), from: source(from.kind()), stage, why, detail, at, is_open, is_copied }
+        let (reference, is_open, is_copied) = (failed.reference.clone(), failed.is_open, failed.is_copied);
+        let (place, from) = (from.place(), source(from.kind()));
+        SourceFailure { source: place, from, stage, why, detail, at, reference, is_open, is_copied }
     });
     OutsideView {
         is_asking: search.is_asking(),

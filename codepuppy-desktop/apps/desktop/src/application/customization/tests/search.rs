@@ -2,12 +2,14 @@
 //! `packages/ext/test-fixtures/plugin-helper` are from is in the `provenance.json` beside each. Of the lists of the two
 //! marketplaces only the plugins the words are for stand here, as they do in the recorded ones.
 
+use codepuppy_platform::system::log_files::{LogFiles, LogPort};
 use codepuppy_ui::components::{InlineNotice, Text, clear_key};
 use codepuppy_ui::i18n::I18nCatalog;
 use feature_customization::{SEARCH_KEY, hit_key, source_failure_key};
 
 use super::sources::recorded;
 use super::*;
+use crate::application::input::tests::run_tool;
 
 /// Our own host has every source.
 const HOST: &str = "https://github-hk.codepuppy.cn";
@@ -173,6 +175,10 @@ fn a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again() {
     let desk = desk("search-again", &["figma"]);
     let answer = desk.web.files.lock().unwrap().remove(&servers("figma")).unwrap();
     let mut rt = desk.start();
+    let logs = desk.compose().layout.path(LayoutKey::Logs).to_path_buf();
+    let log = Arc::new(LogFiles::start(&logs, desk.clock.clone()).unwrap());
+    host(&rt).runtime_diagnostics().write_to(log.clone());
+    log.begin();
     press(&mut rt, "app/customize-skills");
     type_text(&mut rt, SEARCH_KEY, "figma");
     assert_eq!(from(&rt), [Message::CustomizationSourceClaude, Message::CustomizationSourceCodex]);
@@ -189,13 +195,27 @@ fn a_source_that_did_not_answer_says_so_is_looked_into_and_asked_again() {
     press(&mut rt, &format!("{key}:diagnose"));
     let known = line(&rt, &format!("{key}:diagnosis")).unwrap();
     let at = format_iso_utc(UtcTimestamp::from_epoch_millis(NOW));
-    assert!(known.starts_with("来源 官方 MCP，阶段 连接来源，原因 ") && known.ends_with(&at), "{known}");
+    let reference = |known: &str| known.rsplit_once("，参考号 ").map(|(_, reference)| reference.to_owned()).unwrap();
+    let first = reference(&known);
+    let end = format!("，记录时刻 {at}，参考号 {first}");
+    assert!(known.starts_with("来源 官方 MCP，阶段 连接来源，原因 ") && known.ends_with(&end), "{known}");
+    // Whoever is told that number finds it in the log of the app, which has nothing of what was looked for.
+    log.settle(Duration::from_secs(20));
+    let written = run_tool("/bin/sh", &["-c", "cat \"$1\"/*/main.log", "sh", logs.to_str().unwrap()], &desk.root);
+    let noted = written.lines().find(|line| line.contains(&first)).unwrap_or_else(|| panic!("{written}"));
+    assert!(noted.contains("extension source Registry: Connection: ") && !written.contains("figma"), "{written}");
     press(&mut rt, &format!("{key}:copy"));
     assert_eq!(rt.take_copy_request().expect("what is known of it").content().text(), known);
     settle(&mut rt);
     assert!(props_of(&rt).outside.failed[0].is_copied);
     press(&mut rt, &format!("{key}:diagnose"));
     assert_eq!(line(&rt, &format!("{key}:diagnosis")), None);
+
+    // That it fails once more is another failure.
+    press(&mut rt, &format!("{key}:again"));
+    press(&mut rt, &format!("{key}:diagnose"));
+    let second = reference(&line(&rt, &format!("{key}:diagnosis")).unwrap());
+    assert!(!second.is_empty() && second != first, "{first} {second}");
 
     // It is asked for the same words once more, and nobody else is.
     desk.web.put(&servers("figma"), answer);

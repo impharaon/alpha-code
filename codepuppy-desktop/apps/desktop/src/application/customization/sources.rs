@@ -20,15 +20,16 @@ impl Own<'_, ExtensionsScope> {
     /// What a source was asked for `window` came to this: the page shows it, and the rest is asked for.
     fn looked(&mut self, window: WindowId, answered: Answered, effects: &mut Effects) {
         let at = self.clock.now_utc();
-        let rest = self.window(window).map(|page| page.presses.sources.looked(answered, at)).unwrap_or_default();
+        let own = self.both(window);
+        let rest = own.map(|(own, page)| page.presses.sources.looked(answered, at, &own.refers)).unwrap_or_default();
         effects.raise(ExtensionsEffect::LookOutside(window, rest));
     }
 
     /// Nobody could ask for `query`, of what `window` looks for.
     fn not_looked(&mut self, window: WindowId, query: Query) {
         let at = self.clock.now_utc();
-        if let Some(page) = self.window(window) {
-            page.presses.sources.lost(query, at);
+        if let Some((own, page)) = self.both(window) {
+            page.presses.sources.lost(query, at, &own.refers);
         }
     }
 

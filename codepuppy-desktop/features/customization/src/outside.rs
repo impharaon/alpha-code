@@ -68,6 +68,8 @@ pub struct SourceFailure {
     /// What else is known of it, and of when that is.
     pub detail: String,
     pub at: String,
+    /// The number by which whoever they tell of it finds it.
+    pub reference: String,
     /// The user looks into it.
     pub is_open: bool,
     pub is_copied: bool,
@@ -76,7 +78,8 @@ pub struct SourceFailure {
 impl SourceFailure {
     /// All that is known of it, for whoever looks into it.
     pub fn diagnosis(&self, say: &I18nCatalog) -> String {
-        let mut known = [say.text(self.from), say.text(self.stage), &self.detail, &self.at].into_iter();
+        let known = [say.text(self.from), say.text(self.stage), &self.detail, &self.at, &self.reference];
+        let mut known = known.into_iter();
         let words = say.text(Message::CustomizationDiagnosis).split("{}");
         words.flat_map(|words| [words, known.next().unwrap_or_default()]).collect()
     }

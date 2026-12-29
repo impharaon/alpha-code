@@ -30,7 +30,7 @@ use codepuppy_extensions::presses::{Awaited, Presses};
 use codepuppy_extensions::rounds::Rounds;
 use codepuppy_extensions::sign_in::{SignIn, SignInDialog};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
-use codepuppy_extensions::sources::search::Query;
+use codepuppy_extensions::sources::search::{Query, Refer};
 use codepuppy_extensions::start::StartId;
 use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_models::{BaseUrlRejection, classify_base_url};
@@ -86,6 +86,8 @@ pub(super) struct ExtensionsScope {
     source: PackagesLedgerSource,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
     clock: Arc<dyn ClockPort>,
+    /// Writes down what failed, and says under which number.
+    refers: Box<Refer<'static>>,
     /// When what runs is looked at again.
     rounds: Rounds,
     /// The folders of the windows as the connectors were last told of them.
@@ -412,6 +414,7 @@ impl ExtensionsScope {
         runtime_snapshot: ExtensionRuntimeSnapshotStore,
         generation: EngineGeneration,
         clock: Arc<dyn ClockPort>,
+        refers: Box<Refer<'static>>,
         is_staged: bool,
     ) -> Self {
         let host = ExtensionsHost::open(packages, runtime_snapshot.clone(), generation, clock.as_ref());
@@ -433,6 +436,7 @@ impl ExtensionsScope {
             source,
             runtime_snapshot,
             clock,
+            refers,
             rounds: Rounds::default(),
             shown: BTreeSet::new(),
             leaves_open: false,

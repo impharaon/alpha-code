@@ -110,7 +110,8 @@ impl SystemSources {
                 beside.take().into_iter().for_each(|beside| beside());
                 // None of them takes longer than its source may.
                 let Ok(answered) = told.recv_timeout(TIME + CLONE) else { break };
-                due = search.take_in(answered, self.clock.now_utc());
+                // Whoever is told of it here knows the search by its own name.
+                due = search.take_in(answered, self.clock.now_utc(), &|_| String::new());
             }
         });
         search

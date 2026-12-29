@@ -468,11 +468,16 @@ impl Query {
 
 // ── What somebody looks for ─────────────────────────────────────────────────────────────────
 
+/// Writes down what a source failed at, and says under which number that is found again.
+pub type Refer<'a> = dyn Fn(&str) -> String + 'a;
+
 /// Why a source did not say everything it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
     pub why: SourceRefusal,
     pub at: UtcTimestamp,
+    /// The number it was written down under.
+    pub reference: String,
     /// Whether what is known of it is shown, and was copied.
     pub is_open: bool,
     pub is_copied: bool,
@@ -641,7 +646,7 @@ impl Search {
     }
 
     /// Takes in what came of a query by `at`, and says what is asked next. What somebody else looked for is nothing to it.
-    pub fn take_in(&mut self, answered: Answered, at: UtcTimestamp) -> Vec<Query> {
+    pub fn take_in(&mut self, answered: Answered, at: UtcTimestamp, refer: &Refer<'_>) -> Vec<Query> {
         let Answered { query, said, more } = answered;
         if !query.waiter.is(&self.waits) {
             return Vec::new();
@@ -655,7 +660,7 @@ impl Search {
                 more
             }
             (Err(why), Some(from)) => {
-                self.said.entry(from).or_default().fail(query.ask, why, at);
+                self.said.entry(from).or_default().fail(from, query.ask, why, at, refer);
                 Vec::new()
             }
             // The words stayed the same.
@@ -663,8 +668,9 @@ impl Search {
             // Nobody took up the asking.
             (Err(why), None) => {
                 for Query { ask, .. } in first {
-                    let own = ask.from().map(|from| self.said.entry(from).or_default());
-                    own.into_iter().for_each(|own| own.fail(ask.clone(), why.clone(), at));
+                    if let Some(from) = ask.from() {
+                        self.said.entry(from).or_default().fail(from, ask, why.clone(), at, refer);
+                    }
                 }
                 Vec::new()
             }
@@ -711,10 +717,14 @@ impl Said {
         self.hits.sort_by(by_rank);
     }
 
-    fn fail(&mut self, ask: Ask, why: SourceRefusal, at: UtcTimestamp) {
+    fn fail(&mut self, from: Outside, ask: Ask, why: SourceRefusal, at: UtcTimestamp, refer: &Refer<'_>) {
         self.waits = self.waits.saturating_sub(1);
         self.missing.push(ask);
-        self.failed.get_or_insert(Failed { why, at, is_open: false, is_copied: false });
+        self.failed.get_or_insert_with(|| {
+            let mut failed = Failed { why, at, reference: String::new(), is_open: false, is_copied: false };
+            failed.reference = refer(&format!("extension source {from:?}: {:?}: {}", failed.stage(), failed.detail()));
+            failed
+        });
     }
 }
 

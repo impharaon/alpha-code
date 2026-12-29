@@ -122,7 +122,10 @@ fn a_search_is_answered_with_what_was_found_and_with_every_place_that_said_nothi
     candidates[of_registry].found.image = Some(String::from("docker.io/a/b:1"));
     candidates[of_npm].found.is_hosted = None;
 
-    let failed = |why| Failed { why, at: UtcTimestamp::from_epoch_millis(0), is_open: false, is_copied: false };
+    let failed = |why| {
+        let at = UtcTimestamp::from_epoch_millis(0);
+        Failed { why, at, reference: String::from("ref_1"), is_open: false, is_copied: false }
+    };
     let failures = [
         failed(SourceRefusal::Fetch(FetchFault::Slow)),
         failed(SourceRefusal::Fetch(FetchFault::Http(503))),

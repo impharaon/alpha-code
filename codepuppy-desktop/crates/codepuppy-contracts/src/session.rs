@@ -24,8 +24,8 @@ pub use elicitation::{
 pub use failure::{FailureCause, KeptIn, NetLayer};
 pub use installs::{InstallCall, InstallStage};
 pub use results::{
-    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, LineChange, PlannedTask, StepFile,
-    StepResult, TaskState,
+    AnsweredQuestion, ChangedRow, Excerpt, FileFate, FoundLine, FoundPage, GivenFile, GivenFrom, LineChange,
+    PlannedTask, StepFile, StepResult, TaskState,
 };
 
 /// How a prompt joins the session queue. Ordinary sends are always `Queue`.

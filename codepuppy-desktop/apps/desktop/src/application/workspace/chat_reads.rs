@@ -117,7 +117,8 @@ impl HostCore {
                 state.shows(Surface::Conversation) && !timeline.is_some_and(|chat| chat.is_at_work())
             };
             let is_seen = page.is_some() || has_comments() || chat.session.as_ref().is_some_and(is_over);
-            if is_of_made {
+            let shown = state.presented.as_ref().and_then(|drawn| drawn.page.as_ref()?.conversation());
+            if is_of_made || shown.is_some_and(feature_conversation::ViewProps::has_files_of_tasks) {
                 self.read_project(&chat.directory);
             }
             let Some(session) = chat.session.filter(|_| is_seen) else { continue };

@@ -4,10 +4,13 @@
 
 use codepuppy_contracts::session::{ChangedRow, FileFate, FoundLine, LineChange, StepResult, TaskState};
 use codepuppy_session::tool_result;
-use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewBody, ReviewFile, ReviewSegment, TurnPatch};
+use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewBody, ReviewFile, ReviewSegment, TurnPatch, is_work_file};
 use serde_json::Value;
 
 use super::text;
+
+/// The longest answer about a task that is read for its files (`ARTIFACT_OUTPUT_PARSE_MAX` of the released client).
+const MAX_JOB_BYTES: usize = 100_000;
 
 /// What `tool` gave: `content` is what it told the model, `metadata` what it keeps for the page.
 pub(super) fn result_of(
@@ -51,10 +54,13 @@ pub(super) fn result_of(
             let paths = answer.lines().filter(|line| is_place(line) && *line != "No files found");
             Some(tool_result::files_found(paths, is_short(metadata)))
         }
-        // A file is not shown again, only what is in a folder.
+        // A text is not shown again, only what is in a folder, and a picture or another file that came with the answer.
         "read" | "list" => {
             let answer = told(content);
-            let entries = answer.strip_prefix("Read directory ")?.lines().skip(1);
+            let Some(listed) = answer.strip_prefix("Read directory ") else {
+                return files_beside(content).filter(|_| !is_looked_over(input, metadata, content));
+            };
+            let entries = listed.lines().skip(1);
             let is_short = answer.contains("\n[Output truncated. ");
             let entries = entries.filter(|entry| is_place(entry) && !entry.starts_with("[Output truncated. "));
             Some(tool_result::files_found(entries, is_short))
@@ -96,8 +102,39 @@ pub(super) fn result_of(
             });
             Some(tool_result::answered(asked))
         }
+        "read_mcp_resource" => files_beside(content),
+        _ if tool.starts_with("cloud_") => files_of_task(content),
         _ => None,
     }
+}
+
+/// The files among `content` (`ToolFileContent`, `packages/schema/src/tool.ts`).
+fn files_beside(content: &[Value]) -> Option<StepResult> {
+    let files = content.iter().enumerate().filter(|(_, item)| text(item, "type") == Some("file"));
+    tool_result::files_given(
+        files.map(|(index, item)| (index, text(item, "mime").unwrap_or_default(), text(item, "name"))),
+    )
+}
+
+/// Whether the assistant only looked its own document over: it says so, or what it read lies where that is done.
+fn is_looked_over(input: &Value, metadata: &Value, content: &[Value]) -> bool {
+    let asked = ["path", "filePath"].iter().filter_map(|field| text(input, field));
+    let mut paths = asked.chain(content.iter().filter_map(|item| text(item, "name")));
+    text(metadata, "codepuppyDocumentStage") == Some("inspect") || paths.any(is_work_file)
+}
+
+/// The files of a task the cloud says is done (`CloudJobStatusV1` of the platform).
+fn files_of_task(content: &[Value]) -> Option<StepResult> {
+    let said = content.iter().find_map(|item| text(item, "text")).filter(|said| said.len() <= MAX_JOB_BYTES)?;
+    let said: Value = serde_json::from_str(said).ok()?;
+    let made = items(said.get("artifacts")).iter();
+    // A list of names is one as well.
+    let made = made.filter_map(|file| match file.as_str() {
+        Some(name) => Some((None, name)),
+        None => Some((text(file, "id"), text(file, "name")?)),
+    });
+    let run = text(&said, "job_id").filter(|_| text(&said, "status") == Some("completed"))?;
+    tool_result::files_of_task(run, made)
 }
 
 /// Whether the tool says that it left some out.

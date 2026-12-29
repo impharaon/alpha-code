@@ -1083,20 +1083,24 @@ impl ExtensionsScope {
             return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
         }
         let read = move || {
-            let plugin = read_import(&path)?;
-            Ok((imported(&plugin, InstallScope::Global)?, plugin))
+            let (plugin, fields) = read_import(&path)?;
+            Ok((imported(&plugin, InstallScope::Global)?, plugin, fields))
         };
-        Ok(press.outside(self.outside_lane(LaneName::Folder), read, move |own, (installing, plugin), effects| {
-            let open = own.windows().into_iter().collect();
-            effects.go_on(own.install_job(press, installing, move |host| {
-                host.request_import((press.window, press.account), &open, plugin, LedgerScope::Global)
-            }));
-            if let Some(page) = own.window(press.window).filter(|page| page.import_input == typed) {
-                page.import_input.clear();
-                page.close(dialog);
-            }
-            Step::GoesOn
-        }))
+        Ok(press.outside(
+            self.outside_lane(LaneName::Folder),
+            read,
+            move |own, (installing, plugin, fields), effects| {
+                let open = own.windows().into_iter().collect();
+                effects.go_on(own.install_job(press, installing, move |host| {
+                    host.request_import((press.window, press.account), &open, plugin, fields, LedgerScope::Global)
+                }));
+                if let Some(page) = own.window(press.window).filter(|page| page.import_input == typed) {
+                    page.import_input.clear();
+                    page.close(dialog);
+                }
+                Step::GoesOn
+            },
+        ))
     }
 
     /// Adds the connector `typed`, which became `package`, for all the projects of the user.
@@ -2295,6 +2299,9 @@ impl DesktopHost {
                 let save = core.extensions.save_options(press, item, dialog, typed);
                 core.begin_press(press, Awaited::Other, save)?;
             }
+            CustomizationAction::ChooseImport => {
+                core.windows.ask_system(window, crate::shell::SystemAsk::ChooseImport);
+            }
             CustomizationAction::Import => {
                 let (dialog, typed) = (page.open_one(), page.import_input.clone());
                 let folder = core
@@ -2468,7 +2475,9 @@ impl DesktopHost {
         let scope = core.ledger_scope(window, scope)?;
         let installing = imported(&plugin, scope.install_scope())?;
         let press = core.press_in(window)?;
-        let begin = move |host: &mut ExtensionsHost| host.request_import((window, press.account), &open, plugin, scope);
+        let begin = move |host: &mut ExtensionsHost| {
+            host.request_import((window, press.account), &open, plugin, Vec::new(), scope)
+        };
         core.begin_install(press, installing, begin)
     }
 
@@ -4190,7 +4199,7 @@ mod tests {
     fn agreed(rt: &Runtime<WindowShell>, scope: LedgerScope, plugin: ConvertedPlugin) -> PackageFiles {
         let window = rt.state.window();
         host(rt).core.borrow_mut().extensions_inline(|host, _| {
-            host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
+            host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, Vec::new(), scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
             let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
                 panic!("it is new")
@@ -7745,6 +7754,52 @@ mod tests {
             assert_eq!(held(&rt), Vec::<String>::new(), "{second}");
             assert_eq!(asks(&mut rt), "", "there is none for this one yet");
         }
+    }
+
+    /// The user chooses the file in the window of the system. What its fields are here is asked about at once, and nothing
+    /// is there before they agree. A window that is closed without a file changes nothing.
+    #[test]
+    fn a_file_chosen_in_the_window_of_the_system_is_imported_once_the_user_read_what_it_becomes() {
+        const AGENT: &str = "---\nname: reviewer\ndescription: Reads what changed\ntools: Read, Grep\nmodel: inherit\n\
+            color: red\nhooks:\n  Stop: run\n---\n\nRead it.\n";
+        let desk = Desk::new("import-chosen");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-agents");
+        let path = desk.root.join("other-tool/agents/reviewer.md");
+        write_durable(&path, AGENT.as_bytes(), Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        choose_in(&mut rt, ADD_KEY, Message::CustomizationImport);
+        for chosen in [None, Some(vec![path])] {
+            press(&mut rt, feature_customization::IMPORT_CHOOSE_KEY);
+            settle(&mut rt);
+            assert!(rt.file_dialog().is_some(), "the system asks for a file");
+            assert_eq!(field(&rt, IMPORT_INPUT_KEY).as_deref(), Some(""));
+            rt.resolve_file_dialog_files(chosen).unwrap();
+            // The answer comes with the first of them.
+            settle(&mut rt);
+            settle(&mut rt);
+        }
+        let page_now = page(&rt);
+        let asked = page_now.component::<ConsentDialog>(CONSENT_KEY).unwrap_or_else(|| panic!("{:?}", error(&rt)));
+        let text = |label: &ChoiceLabel| match label {
+            ChoiceLabel::Text(text) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        let said: Vec<String> = asked.items.iter().map(|item| text(&item.label)).collect();
+        assert_eq!(
+            said,
+            [
+                "name → 名称：reviewer",
+                "description → 用途说明",
+                "model → 模型：跟随当前对话",
+                "tools → 可用工具：Read, Grep",
+                "未导入不支持的设置：color",
+                "未导入不支持的能力：hooks",
+            ]
+        );
+        assert_eq!((imported(&desk), field(&rt, IMPORT_INPUT_KEY)), (vec![], None), "nothing is there yet");
+        press(&mut rt, "customization/consent:allow");
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
     }
 
     /// The recorded skill and agent of `testdata/local-imports.json`.

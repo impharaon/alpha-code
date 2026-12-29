@@ -15,9 +15,10 @@ fn runs_code() -> ConsentItem {
     ConsentItem::new(Message::CustomizationRunsCode).icon(IconName::SquareTerminal)
 }
 
-fn consent(prompt: &ConsentPrompt) -> Node {
+fn consent(props: &ViewProps, prompt: &ConsentPrompt) -> Node {
     let notes = prompt.notes.iter().map(|note| ConsentItem::new(note.clone()).icon(IconName::Info));
-    let items = prompt.runs_code.then(runs_code).into_iter().chain(notes).collect();
+    let fields = import::matched(props, &prompt.fields);
+    let items = prompt.runs_code.then(runs_code).into_iter().chain(fields).chain(notes).collect();
     ConsentDialog::new(CONSENT_KEY, Message::CustomizationInstallConfirm, items)
         .description(named(&prompt.name, &prompt.description))
         .allow_label(Message::CustomizationConsentAllow)
@@ -45,7 +46,8 @@ fn requested(prompt: &InstallPrompt) -> Node {
 
 /// The one dialog that is open. What somebody waits for an answer to comes first.
 pub(crate) fn dialog(props: &ViewProps) -> Option<Node> {
-    let asked = props.consent.as_ref().map(consent).or_else(|| props.requested.as_ref().map(requested));
+    let asked =
+        props.consent.as_ref().map(|prompt| consent(props, prompt)).or_else(|| props.requested.as_ref().map(requested));
     asked.or_else(|| match props.dialog? {
         PageDialog::Options => options::dialog(&props.package()?.1.about.name, &props.options),
         PageDialog::Import => Some(foreign::dialog(props)),

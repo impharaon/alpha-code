@@ -179,6 +179,12 @@ pub(crate) fn file_of<'a>(message: &'a Value, part: &PartId) -> Option<&'a Value
     files.iter().enumerate().find(|(index, _)| file_part_id(id, *index) == part.as_str()).map(|(_, file)| file)
 }
 
+/// What stands at `index` in the answer of `call` in `message`, as the engine stores it.
+pub(crate) fn given_of<'a>(message: &'a Value, call: &PartId, index: usize) -> Option<&'a Value> {
+    let is_it = |item: &&Value| text(item, "id").is_some_and(|id| tool_part_id(id) == call.as_str());
+    message.get("content")?.as_array()?.iter().find(is_it)?.pointer("/state/content")?.get(index)
+}
+
 fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
     let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let attachment = |(index, file): (usize, &Value)| {

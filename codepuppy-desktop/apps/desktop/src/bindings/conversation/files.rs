@@ -1,16 +1,20 @@
 //! The files that go with messages, as the page of a chat shows them: over the text of the composer, in a message on its
 //! way and in the ones that arrived. What each looks like and where its reader stands is known beside the chat.
 
-use codepuppy_contracts::entities::{MessageId, PartId};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, PartId};
+use codepuppy_contracts::session::{GivenFrom, StepResult};
 use codepuppy_engine::{file_part, reader_of};
 use codepuppy_models::ImageRoute;
 use codepuppy_preview::{LargePicture, ShownFiles};
-use codepuppy_session::timeline::{AttachmentPart, FileState, ReadingFault, SessionTimeline};
-use codepuppy_session::{AttachmentClass, AttachmentRef, Draft, ReaderStates, classify_attachment};
+use codepuppy_session::timeline::{AttachmentPart, FileState, ReadingFault, SessionTimeline, given_part};
+use codepuppy_session::{
+    AttachmentClass, AttachmentRef, Draft, ReaderStates, ToolDisplaySnapshotV1, classify_attachment,
+};
 use codepuppy_ui::components::{Picture, PictureRoute};
 use codepuppy_ui::{Message, Tone};
 use feature_conversation::{
-    AttachmentChipView, ChipStatus, FileNote, LargePictureView, PictureView, TimelineItemView, ViewProps,
+    AttachmentChipView, ChipStatus, FileNote, GivenFileView, GivenPlace, LargePictureView, PictureView,
+    TimelineItemView, ViewProps,
 };
 
 /// What is known of the files the pages show.
@@ -25,8 +29,7 @@ pub struct KnownFiles<'a> {
 /// reads it.
 fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&str) -> bool) -> AttachmentChipView {
     let name = name.unwrap_or(url);
-    let class = classify_attachment(name, mime);
-    let is_picture = matches!(class, AttachmentClass::Image | AttachmentClass::Drawing);
+    let is_picture = is_picture(name, mime);
     let way = || {
         if is_read_here(name) { Message::ConversationAttachmentLocal } else { Message::ConversationAttachmentInline }
     };
@@ -34,7 +37,7 @@ fn file(url: &str, name: Option<&str>, mime: &str, is_read_here: impl FnOnce(&st
         url: url.to_owned(),
         name: name.to_owned(),
         // The line under the text tells how the pictures get to the model.
-        way: (class != AttachmentClass::Image).then(way),
+        way: (classify_attachment(name, mime) != AttachmentClass::Image).then(way),
         picture: is_picture.then_some(PictureView::Loading),
         ..AttachmentChipView::default()
     }
@@ -60,6 +63,52 @@ pub(super) fn on_their_way(said: &Draft, message: &MessageId) -> Vec<AttachmentC
 pub(super) fn arrived(sent: &AttachmentPart, part: &PartId) -> AttachmentChipView {
     let file = file(&sent.url, sent.filename.as_deref(), &sent.mime, |_| sent.reader.is_some());
     AttachmentChipView { url: String::new(), part: Some(part.clone()), size: sent.size, ..file }
+}
+
+/// The files the call `call` gave, as `tool` has them.
+pub(super) fn given(call: &PartId, tool: &ToolDisplaySnapshotV1) -> Vec<GivenFileView> {
+    let Some(StepResult::Given(files)) = tool.facts.result.as_deref() else { return Vec::new() };
+    let view = |file: &codepuppy_contracts::session::GivenFile| {
+        let (mime, place) = match &file.from {
+            GivenFrom::Call { mime } => (Some(mime.clone()), GivenPlace::Call),
+            GivenFrom::Task { run, id } => (None, GivenPlace::Task { run: run.clone(), id: id.clone(), path: None }),
+        };
+        // What is not here yet cannot be seen.
+        let is_picture = mime.as_deref().is_some_and(|mime| is_picture(&file.name, mime));
+        let chip = AttachmentChipView {
+            part: given_part(call, file.index),
+            name: file.name.clone(),
+            picture: is_picture.then_some(PictureView::Loading),
+            ..AttachmentChipView::default()
+        };
+        GivenFileView { file: chip, mime, place }
+    };
+    files.iter().map(view).collect()
+}
+
+/// Whether there is something to see of it. A drawing is a picture to whoever looks at it.
+fn is_picture(name: &str, mime: &str) -> bool {
+    matches!(classify_attachment(name, mime), AttachmentClass::Image | AttachmentClass::Drawing)
+}
+
+/// Says of the files of tasks on `page` where they are in `folder`: `path_of` a run, the id and the name of a file there.
+pub fn find_task_files(
+    page: &mut ViewProps,
+    folder: &CanonicalDirectory,
+    path_of: impl Fn(&str, Option<&str>, &str) -> Option<String>,
+) {
+    let cards = page.timeline.iter_mut().filter_map(|row| match &mut row.item {
+        TimelineItemView::ToolCard(card) => Some(card),
+        _ => None,
+    });
+    for given in cards.flat_map(|card| &mut card.given) {
+        let GivenPlace::Task { run, id, path } = &mut given.place else { continue };
+        *path = path_of(run, id.as_deref(), &given.file.name);
+        if let Some(path) = path {
+            given.file.url = super::address_in(folder, path);
+            given.file.picture = is_picture(&given.file.name, "").then_some(PictureView::Loading);
+        }
+    }
 }
 
 /// What the page says of `state`. `is_there` says that somebody knows where the file is, so it can go out again.

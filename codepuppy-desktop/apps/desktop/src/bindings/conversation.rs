@@ -65,7 +65,7 @@ use crate::bindings::{chat_installs, models as models_binding, providers as prov
 
 mod files;
 
-pub use files::{KnownFiles, large_picture, picture_route, show_files};
+pub use files::{KnownFiles, find_task_files, large_picture, picture_route, show_files};
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
 /// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
@@ -419,7 +419,7 @@ fn tool_card(
         purpose: tool.facts.purpose.as_deref().map(str::to_owned),
         error: tool.facts.error.clone(),
         cause: tool.facts.cause.as_deref().cloned(),
-        result: tool.facts.result.as_deref().cloned(),
+        result: tool.facts.result.clone(),
         work_model,
         chat: subagent.and_then(|facts| facts.child_session.clone()).map(Box::new),
         install: tool.facts.install.as_deref().map(|call| Box::new((calls.installs)(call))),
@@ -442,6 +442,7 @@ fn tool_card(
         expanded: folds(tool).then(|| calls.opened.contains(id)),
         connector_calls: Vec::new(),
         tasks: Vec::new(),
+        given: files::given(id, tool),
     }
 }
 

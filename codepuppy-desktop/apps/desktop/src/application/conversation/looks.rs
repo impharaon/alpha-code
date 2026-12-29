@@ -19,7 +19,7 @@ const SMALL: [PictureRoom; 2] = [PictureRoom::Covered(112, 112), PictureRoom::Wh
 const LARGE: [PictureRoom; 1] = [PictureRoom::Whole(1196, 2400)];
 
 /// What is in a file, read off the frame.
-type Content = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
+pub(in crate::application) type Content = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 impl ConversationScope {
     pub(in crate::application) fn connectors_changed(&mut self) {
@@ -112,13 +112,28 @@ impl HostCore {
         if let Some(url) = self.address_of(page, file).map(str::to_owned) {
             return Some(Box::new(move || attachment_bytes(&url, MAX_ATTACHMENT_BYTES)));
         }
-        let (session, part) = (page.session.clone()?, file.part.clone()?);
-        let message = page.timeline.iter().find(|row| row.part == part)?.message.clone();
+        let part = file.part.as_ref()?;
+        self.stored_file(page.session.as_ref()?, page.message_of(part)?, part)
+    }
+
+    /// What asks the engine for the file `part` of `message` in `session`: one that went out with it, or that a call of it
+    /// gave.
+    pub(in crate::application) fn stored_file(
+        &self,
+        session: &SessionId,
+        message: &MessageId,
+        part: &PartId,
+    ) -> Option<Content> {
+        let given = self.conversation.snapshot().timeline(session).and_then(|chat| chat.given(message, part));
+        let given = given.map(|(call, file)| (call.clone(), file.index));
+        let (session, message, part) = (session.clone(), message.clone(), part.clone());
         let (engine, generation) = (self.server.engine().cloned()?, self.server.generation());
         Some(Box::new(move || {
-            let sent = engine
-                .glance(generation, |connection| connection.sent_file(&session, &message, &part, MAX_ATTACHMENT_BYTES));
-            sent?.ok().flatten()
+            let file = engine.glance(generation, |connection| match &given {
+                Some((call, index)) => connection.given_file(&session, &message, (call, *index), MAX_ATTACHMENT_BYTES),
+                None => connection.sent_file(&session, &message, &part, MAX_ATTACHMENT_BYTES),
+            });
+            file?.ok().flatten()
         }))
     }
 

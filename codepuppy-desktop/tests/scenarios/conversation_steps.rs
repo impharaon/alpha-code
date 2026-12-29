@@ -18,7 +18,11 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use candidate::*;
+use codepuppy_cloud::{CloudToolCall, FirstPartyCloudTool, TaskOrder};
 use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
@@ -28,9 +32,10 @@ use codepuppy_desktop::composition::managed_engine::EngineInstall;
 use codepuppy_desktop::{DesktopHost, HostSeams, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::tool_display::TrustedAuthorityKind;
-use codepuppy_ui::components::{StepDetail, TurnStep, TurnStepState};
+use codepuppy_ui::components::{PreviewPicture, ProducedFile, StepDetail, TurnStep, TurnStepState};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::system::png_of;
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{ELICITATION_SUBMIT, SEND, elicitation_options};
@@ -192,6 +197,81 @@ fn a_tool_of_the_application_is_shown_as_its_own() {
     assert_eq!(object.as_deref(), Some("weekly report"));
     let asked = StepDetail::Output("weekly report".to_owned());
     assert_eq!(detail, [asked, from(Message::StepFromCloud, Message::StepRanInCloud)]);
+    chat.quits();
+}
+
+/// A line under the answer of a file the assistant handed over: its key, the name, the kind and the size of the small
+/// picture.
+type Handed = (String, String, String, Option<(u32, u32)>);
+
+fn handed(rt: &Runtime<WindowShell>) -> Vec<Handed> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let keys = rt.elements().into_iter().filter_map(|info| info.key).filter(|key| key.contains(":given-"));
+    let line = |key: String| {
+        let line = page.component::<ProducedFile>(&key)?;
+        let (kind, picture) = line.handed.clone()?;
+        let size = picture.map(|picture| (picture.width, picture.height));
+        Some((key, line.name.clone(), kind, size))
+    };
+    keys.filter_map(line).collect()
+}
+
+/// The picture the assistant took up and the files of a task of the cloud it asked about have a line each under the
+/// answer. A press shows the picture beside the chat, as the call gave it although the file is gone, and what the task
+/// made from where it was saved in the folder it was started for.
+#[test]
+fn what_the_assistant_hands_over_is_seen_under_its_answer_and_opens_beside_it() {
+    const REPORT: &[u8] = b"three things are new";
+    let machine = Machine::new("steps-handed").with_the_own_tools_listed();
+    let folder = PathBuf::from(machine.world.directory().as_str());
+    let chart = png_of(120, 60, &[200, 40, 60, 255].repeat(120 * 60)).unwrap();
+    std::fs::write(folder.join("chart.png"), chart).unwrap();
+    let mut chat = Chat::begin(&machine, PermissionTier::Auto);
+    machine.gateway.calls_next("call_1", "read", &json!({ "path": "chart.png" }));
+    machine.gateway.says_next("this is the chart");
+    chat.sends("show me the chart");
+    chat.ends_with("this is the chart");
+    let is_chart = |rt: &Runtime<WindowShell>| matches!(&handed(rt)[..], [(_, name, kind, Some((120, 60)))] if name == "chart.png" && kind == "PNG");
+    chat.wait("the small picture", is_chart);
+    std::fs::remove_file(folder.join("chart.png")).unwrap();
+    let line = handed(&chat.rt).remove(0).0;
+    press(&mut chat.rt, &line);
+    let at_the_right = |rt: &Runtime<WindowShell>| {
+        let shown = node(rt, feature_workspace::PICTURE_KEY)?;
+        let picture = &<&PreviewPicture>::try_from(&shown).ok()?.picture;
+        Some((picture.width, picture.height))
+    };
+    chat.wait("the picture beside the chat", |rt| at_the_right(rt) == Some((120, 60)));
+
+    let folder = machine.world.directory();
+    let body = json!({ "autonomy": "pipeline", "kind": "code-review", "input": { "code": "fn main() {}" } });
+    let order = Some(TaskOrder { kind: Some("code-review".to_owned()), folder, session: None });
+    let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, body.to_string());
+    chat.host.cloud_dispatch(&CloudToolCall { order, ..task }).unwrap();
+    let job = "job_acct_a_1";
+    {
+        let mut state = machine.world.platform.state();
+        // What the sample of the service says of a task that is done names this file.
+        state.schedules.files.insert(job.into(), vec![("art_job_fixture1_0_deadbeef", "review.md", REPORT)]);
+        state.jobs.insert(job.into(), json!("completed"));
+    }
+    machine.gateway.calls_next("call_3", "cloud_status", &json!({ "job_id": job }));
+    machine.gateway.says_next("it is done");
+    chat.sends("what became of it");
+    chat.ends_with("it is done");
+    let of_the_task = |rt: &Runtime<WindowShell>| {
+        handed(rt).into_iter().find(|(_, name, kind, size)| name == "review.md" && kind == "MD" && size.is_none())
+    };
+    let line = of_the_task(&chat.rt).expect("what the task made is named").0;
+    let clock = Arc::clone(&machine.world.clock);
+    chat.wait("the file", |rt| {
+        clock.advance_millis(1_000);
+        element(rt, &line).is_some_and(|line| line.role == "button")
+    });
+    press(&mut chat.rt, &line);
+    chat.wait("what the task made", |rt| {
+        rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains("three things are new")))
+    });
     chat.quits();
 }
 

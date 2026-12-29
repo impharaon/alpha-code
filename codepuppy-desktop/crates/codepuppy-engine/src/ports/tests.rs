@@ -2470,6 +2470,33 @@ fn a_file_that_went_out_is_given_back_as_it_was_sent() {
     assert_eq!(sent("ses_2", "msg_1", "msg_1:file:0", 100), Err(EngineReadError::SessionNotFound));
 }
 
+/// The shapes are those of `ToolFileContent` in `packages/schema/src/tool.ts`, which `read.ts` answers a picture with.
+#[test]
+fn a_file_a_call_gave_is_there_as_the_call_gave_it() {
+    let content = json!([
+        { "type": "text", "text": "Image read successfully: b.png [image/png]" },
+        { "type": "file", "uri": "data:image/png;base64,cGljdHVyZQ==", "mime": "image/png", "name": "b.png" },
+        { "type": "file", "uri": "file:///work/c.png", "mime": "image/png" },
+    ]);
+    let call = json!({ "type": "tool", "id": "call_1", "name": "read", "state": { "content": content } });
+    let stored = json!({ "id": "msg_1", "type": "assistant", "content": [{ "type": "text", "text": "a" }, call] });
+    let server = LoopbackServer::start(move |request| match request.target.as_str() {
+        "/api/session/ses_1/message/msg_1" => ok(stored.clone()),
+        _ => error(404, "SessionNotFoundError"),
+    });
+    let engine = external(&server);
+    let given = |session: &str, call: &str, index, limit| {
+        let (session, message) = (SessionId::new(session).unwrap(), MessageId::new("msg_1").unwrap());
+        engine.given_file(&session, &message, (&PartId::new(call).unwrap(), index), limit)
+    };
+    assert_eq!(given("ses_1", "tool:call_1", 1, 7), Ok(Some(b"picture".to_vec())));
+    assert_eq!(given("ses_1", "tool:call_1", 1, 6), Ok(None), "it is larger");
+    for (call, index) in [("tool:call_1", 0), ("tool:call_1", 2), ("tool:call_1", 3), ("tool:call_2", 1)] {
+        assert_eq!(given("ses_1", call, index, 100), Ok(None), "{call} {index}");
+    }
+    assert_eq!(given("ses_2", "tool:call_1", 1, 100), Err(EngineReadError::SessionNotFound));
+}
+
 /// Whoever attached a document is told when nobody can read it here.
 #[test]
 fn an_engine_says_where_the_readers_of_files_stand() {

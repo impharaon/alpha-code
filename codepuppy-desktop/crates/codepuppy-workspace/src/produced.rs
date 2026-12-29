@@ -10,7 +10,12 @@ use crate::files::FolderDisk;
 use crate::project_output::SavedRun;
 
 /// The folder document tools work in. What lies there is not finished.
-pub(crate) const WORK_FOLDER: &str = ".document-output";
+const WORK_FOLDER: &str = ".document-output";
+
+/// Whether the file at `path` lies where the assistant looks its documents over: it is no result of its work.
+pub fn is_work_file(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == WORK_FOLDER)
+}
 
 /// A file a tool call wrote, as the record of the call has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +145,7 @@ fn produced_files(
             }
         };
         let is_latest = found.get(&path).is_none_or(|known| known.at < at);
-        if is_latest && !path.split('/').any(|part| part == WORK_FOLDER) {
+        if is_latest && !is_work_file(&path) {
             found.insert(path.clone(), ProducedFile { path, at, passed });
         }
     }

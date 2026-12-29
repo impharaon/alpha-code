@@ -98,6 +98,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         expanded: None,
         connector_calls: Vec::new(),
         tasks: Vec::new(),
+        given: Vec::new(),
     }
 }
 
@@ -688,7 +689,7 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
 
 /// `card` with what it gave.
 fn gave(result: StepResult, card: ToolCardView) -> ToolCardView {
-    ToolCardView { result: Some(result), ..card }
+    ToolCardView { result: Some(Box::new(result)), ..card }
 }
 
 /// The words of what is open on the page.
@@ -1685,6 +1686,65 @@ fn a_turn_that_is_over_lists_the_files_it_left() {
     let many = (0..30).map(|at| left(&format!("{at}.md"), None, true)).collect();
     let rt = runtime(&left_behind(chat(answered()), many));
     assert!(find(&rt, &key(23)).is_some() && find(&rt, &key(24)).is_none() && shows(&rt, "另有 6 个文件"));
+}
+
+/// `TimelineMediaRow` and `TimelineArtifactRows` of the released client. What a task made is shown once however often the
+/// assistant asks about the task, and has no press before it is saved.
+#[test]
+fn the_files_the_assistant_hands_over_stand_under_the_answer_and_open_beside_the_chat() {
+    let given = |part: &str, name: &str, mime: Option<&str>, place: GivenPlace| {
+        let file = sent_as(part, AttachmentChipView { url: String::new(), ..file("", name) });
+        GivenFileView { file, mime: mime.map(text), place }
+    };
+    let task =
+        |path: Option<&str>| GivenPlace::Task { run: text("job_1"), id: Some(text("art_1")), path: path.map(text) };
+    let mut chart = given("tool:read:file:1", "chart.png", Some("image/png"), GivenPlace::Call);
+    chart.file = pictured((640, 480), chart.file);
+    let page = |files: [Option<&str>; 2]| {
+        let step = |part: &str, name: &str, given: Vec<GivenFileView>| {
+            row(
+                part,
+                TimelineItemView::ToolCard(ToolCardView {
+                    given,
+                    ..card(name, ToolSourceView::Builtin, None, ToolStatusView::Done)
+                }),
+            )
+        };
+        let [first, again] = files.map(|path| given("tool:status:file:0", "report.md", None, task(path)));
+        chat(vec![
+            asked("msg_1", "画一张图"),
+            step(
+                "tool:read",
+                "read",
+                vec![chart.clone(), given("tool:read:file:2", "a.pdf", Some("application/pdf"), GivenPlace::Call)],
+            ),
+            step("tool:status", "cloud_status", vec![first]),
+            step("tool:again", "cloud_status", vec![again]),
+            said("answer", "好了。"),
+        ])
+    };
+    let keys =
+        ["tool:read:given-0", "tool:read:given-1", "tool:status:given-0"].map(|key| format!("conversation/item-{key}"));
+    let saved = page([Some(".codepuppy/runs/job_1/artifacts/report.md"); 2]);
+    let mut rt = runtime(&saved);
+    assert!(["chart.png", "PNG", "a.pdf", "PDF", "report.md", "MD"].into_iter().all(|words| shows(&rt, words)));
+    let (answer, first) = (element(&rt, "conversation/item-answer:body"), element(&rt, &keys[0]));
+    assert!(answer.rect[1] < first.rect[1], "under the answer");
+    assert!(find(&rt, "conversation/item-tool:again:given-0").is_none(), "it is the same file");
+    assert_eq!(label(&rt, &keys[0]), "打开 chart.png");
+    let opens = |part: &str| {
+        let (message_id, part_id) = (message("msg_answer"), PartId::new(part).unwrap());
+        Some(FeatureAction::OpenPreview(PreviewResourceRef::RichBlock { message_id, part_id }))
+    };
+    assert_eq!(does(&mut rt, &saved, &keys[0]), opens("tool:read:file:1"));
+    assert_eq!(does(&mut rt, &saved, &keys[1]), opens("tool:read:file:2"));
+    let link = FeatureAction::OpenLink(text("./.codepuppy/runs/job_1/artifacts/report.md"));
+    assert_eq!(does(&mut rt, &saved, &keys[2]), Some(link));
+
+    let rt = runtime(&page([None; 2]));
+    assert!(shows(&rt, "report.md") && element(&rt, &keys[2]).role != "button", "it is not here yet");
+    assert_eq!(saved.message_of(&PartId::new("tool:read:file:1").unwrap()), Some(&message("msg_answer")));
+    assert_eq!(saved.message_of(&PartId::new("tool:read:file:9").unwrap()), None);
 }
 
 /// A press only carries a number, and other rows may stand there by the time it arrives.

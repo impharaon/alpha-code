@@ -129,6 +129,10 @@ impl HostCore {
             let is_due = self.server.is_history_due(session);
             props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
         }
+        if let Some(folder) = props.folder.clone().filter(|_| props.has_files_of_tasks()) {
+            let path_of = |run: &str, id: Option<&str>, name: &str| self.saved_file(&folder, run, id, name);
+            conversation_binding::find_task_files(&mut props, &folder, path_of);
+        }
         self.show_files(&mut props, state, models);
         props
     }

@@ -6,7 +6,9 @@ use codepuppy_cloud::{Delivery, RunActivity};
 use codepuppy_contracts::entities::RequestId;
 use codepuppy_preview::is_document;
 use codepuppy_ui::I18nCatalog;
-use codepuppy_workspace::{ChatFound, ChatOutput, ChatReads, ProjectReads, SavedRun, ToolWrite, TurnFile};
+use codepuppy_workspace::{
+    ChatFound, ChatOutput, ChatReads, ProjectFound, ProjectReads, SavedRun, ToolWrite, TurnFile,
+};
 use feature_workspace::{ProducedState, TasksView};
 
 use super::chat_reads::ChatReader;
@@ -59,6 +61,18 @@ impl HostCore {
         let clock = Clock { now: self.kernel.clock.now_utc(), offset: &|at| self.shell.offset_at(at) };
         let scope = state.parts.workspace().view.produced_scope;
         Some(binding::produced(scope, &found, &clock, &I18nCatalog::new(state.summary.locale)))
+    }
+
+    /// Where the file `name` of the task `run`, which the cloud calls `id`, is saved in `project`, as far as somebody looked.
+    pub(in crate::application) fn saved_file(
+        &self,
+        project: &CanonicalDirectory,
+        run: &str,
+        id: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        let ProjectFound::Is(output) = self.workspace.produced.projects.of(project) else { return None };
+        output.saved(run, id, name).map(|file| file.path.clone())
     }
 
     /// The files of the turn of `session` that `opened` began, whose calls say that they `made` some in `folder`.

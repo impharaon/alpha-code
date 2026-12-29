@@ -54,6 +54,8 @@ pub enum ConversionRefusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConversionNotice {
     pub path: String,
+    /// The field it is about, when it is about one.
+    pub field: Option<String>,
     pub code: String,
     pub message: String,
     /// What of the original does not run here, where that is what it says.
@@ -135,8 +137,10 @@ impl ConvertedPlugin {
             .flatten()
             .map(|notice| {
                 let text = |field: &str| notice.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
+                let field = notice.get("field").and_then(Value::as_str).map(str::to_owned);
                 let not_running = NotRunning::of(notice);
-                ConversionNotice { path: text("path"), code: text("code"), message: text("message"), not_running }
+                let (path, code, message) = (text("path"), text("code"), text("message"));
+                ConversionNotice { path, field, code, message, not_running }
             })
             .collect();
         Ok(AcceptedConversion { definition, notices, files })

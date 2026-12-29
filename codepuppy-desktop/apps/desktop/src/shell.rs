@@ -71,6 +71,8 @@ pub(crate) enum SystemAsk {
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
+    /// The user chooses the file of a skill, an agent or connectors to take over.
+    ChooseImport,
     /// The user chooses the folder for what this task in the cloud makes.
     TaskFolder { task: TaskKey, title: Message },
     /// The user chooses the folder of an extension.
@@ -998,6 +1000,7 @@ impl WindowShell {
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::ExtensionFolder
+            | SystemAsk::ChooseImport
             | SystemAsk::SaveCopy { .. }
             | SystemAsk::SaveText { .. }
             | SystemAsk::SavePicture { .. }
@@ -1019,6 +1022,14 @@ impl WindowShell {
                 tx.open_folder(options, |shell: &mut Self, chosen, _| {
                     shell.has_dialog = false;
                     shell.host.extension_folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::ChooseImport => {
+                let title = I18nCatalog::new(locale).text(Message::CustomizationImportTitle).to_owned();
+                self.has_dialog = true;
+                choose_files(tx, title, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.import_chosen(shell.window, chosen);
                 });
             }
             SystemAsk::SaveCopy { file, name } => {

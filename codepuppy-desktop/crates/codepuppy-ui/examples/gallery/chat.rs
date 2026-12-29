@@ -407,6 +407,8 @@ pub fn over(chosen: usize) -> Node {
             .took(say("1 分 12 秒"))
             .steps(steps(false)),
         Markdown::new("gallery/answered", answer),
+        ProducedFile::new("gallery/handed", "状态胶囊.png").handed("PNG", Some(striped(320, 200))).press(GO),
+        ProducedFile::new("gallery/handed-file", "验收记录.pdf").handed("PDF", None).press(GO),
         ProducedFile::new("gallery/produced", "计划表对比.pdf").size("48 KB").press(GO),
         ProducedFile::new("gallery/produced-gone", "旧计划.md").lines((0, 12)),
         extension("gallery/installed", "GitHub", "需要登录", Status::Warning)

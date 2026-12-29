@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::GivenFrom;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::picture_name;
 use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
@@ -29,7 +30,32 @@ impl AnswerBlocks {
     }
 }
 
+/// The file a call gave that `resource` names: the chat it is in, and what tells its kind.
+pub(super) fn given_in<'a>(
+    session: &'a codepuppy_session::Snapshot,
+    resource: &PreviewResourceRef,
+) -> Option<(&'a SessionId, codepuppy_preview::ContentFacts)> {
+    let PreviewResourceRef::RichBlock { message_id, part_id } = resource else { return None };
+    let (chat, _, file) = session.given(message_id, part_id)?;
+    // What a task made is a file of the folder.
+    let GivenFrom::Call { mime } = &file.from else { return None };
+    let (name, claimed_media_type) = (file.name.clone(), Some(mime.clone()));
+    Some((chat, codepuppy_preview::ContentFacts { name, claimed_media_type, ..Default::default() }))
+}
+
 impl HostCore {
+    /// What reads the file of a call that `resource` names.
+    pub(super) fn given_source(&self, resource: &PreviewResourceRef) -> Option<PreviewSource> {
+        let PreviewResourceRef::RichBlock { message_id, part_id } = resource else { return None };
+        let (chat, _) = given_in(self.conversation.snapshot(), resource)?;
+        let content = self.stored_file(chat, message_id, part_id)?;
+        Some(Box::new(move |_, cancel| {
+            let content = content().ok_or(codepuppy_preview::PreviewReadError::NotFound)?;
+            let part = codepuppy_preview::ReadPart { chunks: vec![content], more: false, ..Default::default() };
+            Ok((!cancel.is_cancelled()).then_some(part))
+        }))
+    }
+
     /// Has the system ask where the numbers of a table or a chart go: the one in the answer `text` whose button sent
     /// `number`.
     pub(in crate::application) fn save_answer_table(

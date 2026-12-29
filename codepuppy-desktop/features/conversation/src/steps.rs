@@ -257,7 +257,7 @@ fn work_model_words(work: &SubagentModelView, catalog: &I18nCatalog) -> String {
 /// What `card`, which `does` what there are words for, was about and what it gave.
 fn gave((row, card): Call<'_>, does: Message) -> Option<StepDetail> {
     let about = card.summary.clone().filter(|about| !about.is_empty());
-    match (&card.result, does) {
+    match (card.result.as_deref(), does) {
         (Some(StepResult::Wrote { text, .. }), _) => {
             Some(StepDetail::Command { line: about.unwrap_or_default(), wrote: text.clone() })
         }
@@ -449,12 +449,12 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
     };
     let looks_for = known(card).is_some_and(|(_, does)| matches!(does, Message::StepGlob | Message::StepGrep));
     let is_nothing = looks_for
-        && match &card.result {
+        && match card.result.as_deref() {
             Some(StepResult::Files(files)) => files.all.is_empty(),
             Some(StepResult::Lines(lines)) => lines.all.is_empty(),
             _ => false,
         };
-    let (words, changed, gave) = match &card.result {
+    let (words, changed, gave) = match card.result.as_deref() {
         _ if is_nothing => (words, None, Some(Message::StepNotFound.into())),
         Some(StepResult::Written { text, lines, .. }) if !text.is_cut => {
             (words, u32::try_from(*lines).ok().map(|lines| (lines, 0)), None)

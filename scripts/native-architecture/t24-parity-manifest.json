@@ -271,6 +271,7 @@
         "codepuppy-desktop/features/conversation/src/steps.rs",
         "codepuppy-desktop/features/conversation/src/files.rs",
         "codepuppy-desktop/features/conversation/src/pictures.rs",
+        "codepuppy-desktop/features/conversation/src/given.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/turn_files.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/timeline.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/called.rs"
@@ -282,6 +283,7 @@
         "TurnSteps",
         "TurnFiles",
         "ProducedFile",
+        "GivenFileView",
         "finds_what_was_called",
         "markdown_link",
         "StepProgress"
@@ -305,6 +307,8 @@
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_that_is_over_lists_the_files_it_changed_and_opens_them",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_turn_in_a_folder_without_version_control_lists_the_documents_it_made",
         "codepuppy-desktop/tests/scenarios/conversation_steps.rs::a_question_the_user_answered_can_be_read_again_in_its_step",
+        "codepuppy-desktop/tests/scenarios/conversation_steps.rs::what_the_assistant_hands_over_is_seen_under_its_answer_and_opens_beside_it",
+        "codepuppy-desktop/features/conversation/src/tests.rs::the_files_the_assistant_hands_over_stand_under_the_answer_and_open_beside_the_chat",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_step_that_changed_files_opens_to_what_it_changed",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_search_opens_to_what_it_found_and_a_page_opens_from_there",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_turn_that_failed_says_what_is_wrong_and_offers_what_helps",
@@ -316,8 +320,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、流程图、图表和提示框都画出来：流程图和图表能放大、复制、在预览里单独打开，图表和数据表能存成文件；写错的留着原文并说明错在哪。网页图片直接显示，能复制和另存。云端生成的图片显示在对话里，能放大、另存和打开，没存下来的能重新获取。视频工具运行时写出正在上传还是正在理解。预览里开着录音时，按一下回答里的时间点就从那里放。还没有的：助手交回的图片在回答里只有名字，没有缩略图，也点不开（云端生成的图片除外），图片以外的云端产物没有自己的一行；云端图片写明了保存路径、后来才存下来的，重启后不再显示；AVIF、SVG 图片只显示说明文字，GIF 只显示第一张、不会动；Windows 上公式和流程图显示原文。用斜杠命令、技能和连接器提示词发出的消息写明叫了什么、说了什么，点开才看展开后的提示词；每个对话记最近 16 条，更早的、在别的电脑上发的和分叉出来的按原文显示，交给子任务做的命令没有自己的消息。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项；编辑一条命令时，放回输入框的是当初写的命令，不是展开后的提示词。",
-      "absentInNative": ["TimelineMediaRow"]
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。步骤展开后能看到命令的输出、改动的行、搜到的内容、任务清单，以及助手问过什么、用户选了什么，也能打开写成的文件和子任务的对话。回答失败、被停下或没有内容时写明原因，能重试或继续。一轮结束后列出这一轮改动和写成的文件，点开就在右栏。助手的任务清单停在输入框上方。公式、流程图、图表和提示框都画出来：流程图和图表能放大、复制、在预览里单独打开，图表和数据表能存成文件；写错的留着原文并说明错在哪。网页图片直接显示，能复制和另存。云端生成的图片显示在对话里，能放大、另存和打开，没存下来的能重新获取。视频工具运行时写出正在上传还是正在理解。预览里开着录音时，按一下回答里的时间点就从那里放。助手读到或连接器给的图片和 PDF、云端任务做出的文件在回答下各有一行，图片带缩略图，点开就在右栏；云端产物存进文件夹之前只写名字。还没有的：云端图片写明了保存路径、后来才存下来的，重启后不再显示；AVIF、SVG 图片只显示说明文字，GIF 只显示第一张、不会动；Windows 上公式和流程图显示原文。用斜杠命令、技能和连接器提示词发出的消息写明叫了什么、说了什么，点开才看展开后的提示词；每个对话记最近 16 条，更早的、在别的电脑上发的和分叉出来的按原文显示，交给子任务做的命令没有自己的消息。有意和正式版不同的地方：搜索结果按完整网址打开，页面上不显示查询参数，参数里带密钥的打开时也去掉参数；步骤里的密钥写成 [REDACTED]；没有改动的行标新行号，和打开后的文件一致；输出太长时可以点「显示更多」，不再截断；用户自己的密钥出错时不提示充值或重新登录，因为那样解决不了；「继续生成」只出现在停着的对话的最后一轮，没有继续成会写明并再次给出按钮，不往输入框里写字；网络、限流、中断和没等到批准的失败也能重试；任务清单和文件按钮要等那一步做完才出现；助手反复查询同一个云端任务时，它的文件只列一次；一轮的文件只列一次，不再分成「交付」和「本轮产出」两处，已经不在的文件只写名称；问过的问题列出全部选项；编辑一条命令时，放回输入框的是当初写的命令，不是展开后的提示词。"
     },
     {
       "id": "overlay.settings",
@@ -1724,21 +1727,25 @@
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs",
+        "codepuppy-desktop/features/customization/src/import.rs",
         "codepuppy-desktop/apps/desktop/src/application/local_import.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
-      "requiredSymbols": ["read_import", "import_file", "LocalFile"],
+      "requiredSymbols": ["read_import", "import_file", "import_chosen", "convert_with_fields", "FieldLine", "LocalFile"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model",
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_file_chosen_in_the_window_of_the_system_is_imported_once_the_user_read_what_it_becomes",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs::each_field_is_what_the_package_has_of_it_or_is_left_behind"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能按路径导入一个连接器配置、技能文件夹或代理文件，也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。不能搜索来源，也不能从 Git、npm 或市场安装。候选包上只走过连接器配置。",
+      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装。不能搜索来源，也不能直接填 npm 包名。候选包上只走过连接器配置。",
       "absentInNative": ["sources_search", "preflight_package_source"]
     },
     {

@@ -1,11 +1,11 @@
 //! What stands in a chat besides the answers themselves: the questions, the line under an answer, how a turn
 //! ended when it did not end well, what a shortened history keeps, and the files that were made.
 
-use rune::{El, Icon, ScrollSpec, TxHandler, col, el, row};
+use rune::{El, Icon, ScrollSpec, SurfaceFit, TxHandler, col, el, row};
 
 use super::super::changes::counts;
 use super::super::code::copy_button;
-use super::super::draw::{Draw, around, dot, outlined, ringed, wrapping_row};
+use super::super::draw::{Draw, Picture, around, dot, outlined, ringed, wrapping_row};
 use super::super::layout::{TextSize, Weight};
 use super::super::markdown::Markdown;
 use super::super::{
@@ -16,6 +16,7 @@ use super::composer::TierLook;
 use super::steps::{arrow, fold, step_ring};
 use crate::i18n::Message;
 use crate::icons::{IconName, stroked};
+use crate::render::raster_pixels;
 use crate::tokens::{focus, leading, radius};
 
 /// How much of the chat a question takes at most.
@@ -649,8 +650,11 @@ static PRODUCED: Icon = stroked!(
 
 /// The widest a file under an answer gets.
 const PRODUCED_WIDEST: f32 = 280.0;
+/// The place its picture has where it was handed over, and the widest it gets there.
+const HANDED_PICTURE: (f32, f32) = (76.0, 52.0);
+const HANDED_WIDEST: f32 = 360.0;
 
-/// A file that was made or changed in a turn, under its answer. A press opens it beside the chat.
+/// A file that was made or changed in a turn, or handed over, under its answer. A press opens it beside the chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProducedFile {
@@ -662,12 +666,15 @@ pub struct ProducedFile {
     pub size: Option<String>,
     /// How many lines came and went.
     pub lines: Option<(u32, u32)>,
+    /// What kind of file was handed over, in a word, and what it looks like small, as far as there is something to see.
+    pub handed: Option<(String, Option<Picture>)>,
     pub press: Option<UiIntent>,
 }
 
 impl ProducedFile {
     pub fn new(key: impl Into<NodeKey>, name: impl Into<String>) -> ProducedFile {
-        ProducedFile { key: key.into(), name: name.into(), label: None, size: None, lines: None, press: None }
+        let (label, size, lines) = (None, None, None);
+        ProducedFile { key: key.into(), name: name.into(), label, size, lines, handed: None, press: None }
     }
 
     with! {
@@ -676,6 +683,32 @@ impl ProducedFile {
         fn lines(lines: (u32, u32)) => lines = Some(lines);
         /// What a press sends. Without one the file only is named.
         fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
+    }
+
+    /// The assistant handed it over: it stands larger, with its `picture` or a sign before its name, and what `kind` of
+    /// file it is.
+    #[must_use]
+    pub fn handed(mut self, kind: impl Into<String>, picture: Option<Picture>) -> ProducedFile {
+        self.handed = Some((kind.into(), picture));
+        self
+    }
+
+    /// What stands in it where it was handed over: its picture, its name and its `kind`.
+    fn handed_over(&self, file: El, draw: &Draw<'_>, (kind, picture): &(String, Option<Picture>)) -> El {
+        let palette = draw.palette();
+        let place = row().size(HANDED_PICTURE.0, HANDED_PICTURE.1).shrink_by(0.0).center().radius(radius::MD);
+        let place = place.border(1.0, palette.border.color()).fill(palette.accent_subtle.color()).a11y_hidden();
+        let place = match picture {
+            Some(Picture { width, height, rgba }) => {
+                place.pixels_fit(&raster_pixels(*width, *height, rgba), SurfaceFit::Fill)
+            }
+            None => place.child(rune::icon(&PRODUCED, 17.0).color(palette.accent.color())),
+        };
+        let name = draw.line(self.name.clone(), TextSize::Small, Weight::Medium, palette.text_primary);
+        let kind = draw.line(kind.clone(), TextSize::Micro, Weight::Regular, palette.text_muted);
+        // The 7 and 12 of the style sheet, and its border: what is drawn here counts that as part of the inside.
+        let file = file.max_w(HANDED_WIDEST).items_center().gap(11.0).py(8.0).pl(8.0).pr(13.0).radius(radius::LG);
+        file.child(place).child(col().shrink().min_w(0.0).child(name).child(kind))
     }
 }
 
@@ -699,18 +732,22 @@ impl Part for ProducedFile {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
         let ink = if self.press.is_some() { palette.text_primary } else { palette.text_secondary };
-        let file = row().key(&*self.key).max_w(PRODUCED_WIDEST).h(36.0).items_center().gap(8.0).pr(10.0).pl(8.0);
-        let file = file.radius(radius::MD).border(1.0, palette.border.color()).fill(palette.panel_background.color());
+        let file = row().key(&*self.key).fill(palette.panel_background.color());
         let file = file.label(self.label.clone().unwrap_or_else(|| self.name.clone()));
-        let sign = rune::icon(&PRODUCED, 16.0).color(palette.text_muted.color());
-        let file = file.child(sign.shrink_by(0.0).a11y_hidden());
-        let file = file.child(draw.line(self.name.clone(), TextSize::Small, Weight::Regular, ink));
-        let size = self.size.as_ref().map(|size| {
-            let words = draw.label(size.clone(), TextSize::Caption, Weight::Regular, palette.text_muted);
-            words.nowrap().shrink_by(0.0).font_features([(*b"tnum", 1)])
-        });
-        let lines = self.lines.map(|(came, went)| counts(draw, TextSize::Caption, came, went));
-        let file = file.children(size).children(lines);
+        let file = if let Some(handed) = &self.handed {
+            outlined(self.handed_over(file, draw, handed), palette.border_faint)
+        } else {
+            let file = outlined(file, palette.border).max_w(PRODUCED_WIDEST).h(36.0).items_center().gap(8.0);
+            let sign = rune::icon(&PRODUCED, 16.0).color(palette.text_muted.color());
+            let file = file.pr(10.0).pl(8.0).radius(radius::MD).child(sign.shrink_by(0.0).a11y_hidden());
+            let file = file.child(draw.line(self.name.clone(), TextSize::Small, Weight::Regular, ink));
+            let size = self.size.as_ref().map(|size| {
+                let words = draw.label(size.clone(), TextSize::Caption, Weight::Regular, palette.text_muted);
+                words.nowrap().shrink_by(0.0).font_features([(*b"tnum", 1)])
+            });
+            let lines = self.lines.map(|(came, went)| counts(draw, TextSize::Caption, came, went));
+            file.children(size).children(lines)
+        };
         let Some(press) = self.press else { return file.role("none") };
         let file = file.role(Role::Button.aria()).focusable(true).hover_fill(palette.muted_background.color());
         step_ring(file, palette).press_on_return().on_press(draw.press(press))

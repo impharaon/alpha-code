@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::EngineConnectionHandle;
 use super::history::{EngineReadError, at, read, read_list};
 use crate::client::EngineRequest;
-use crate::session_shapes::{file_of, text};
+use crate::session_shapes::{file_of, given_of, text};
 
 /// Reads pictures and videos for the application itself: to the user it is no connector.
 const VIDEO_SERVER: &str = "codepuppy-video";
@@ -86,11 +86,31 @@ impl EngineConnectionHandle {
         part: &PartId,
         limit: u64,
     ) -> Result<Option<Vec<u8>>, EngineReadError> {
-        let path = ["api", "session", session.as_str(), "message", message.as_str()];
-        let answer = read(self, &EngineRequest::get(&path))?;
-        let stored = answer.get("data").ok_or(EngineReadError::Malformed)?;
-        let data = file_of(stored, part).and_then(|file| text(file, "data"));
+        let stored = self.stored_message(session, message)?;
+        let data = file_of(&stored, part).and_then(|file| text(file, "data"));
         Ok(data.and_then(|data| attachment_bytes(&format!("data:;base64,{data}"), limit)))
+    }
+
+    /// What is in the file that stands at `index` in the answer of `call`, which belongs to `message` of `session`.
+    /// `None` when the engine has it no more, and for a file of more than `limit` bytes.
+    pub fn given_file(
+        &self,
+        session: &SessionId,
+        message: &MessageId,
+        (call, index): (&PartId, usize),
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, EngineReadError> {
+        let stored = self.stored_message(session, message)?;
+        let address = given_of(&stored, call, index).and_then(|file| text(file, "uri"));
+        // It carries what is in it. What lies at an address by now may be another file.
+        let address = address.filter(|address| address.starts_with("data:"));
+        Ok(address.and_then(|address| attachment_bytes(address, limit)))
+    }
+
+    fn stored_message(&self, session: &SessionId, message: &MessageId) -> Result<Value, EngineReadError> {
+        let path = ["api", "session", session.as_str(), "message", message.as_str()];
+        let mut answer = read(self, &EngineRequest::get(&path))?;
+        answer.get_mut("data").map(Value::take).ok_or(EngineReadError::Malformed)
     }
 
     /// The whole of `session`, to look at and as the document the engine gives out of it.

@@ -366,6 +366,30 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// How much an agent thinks.
+pub fn effort_words(say: &I18nCatalog, effort: &str) -> ChoiceLabel {
+    let word = match effort {
+        "minimal" => Some(Message::CustomizationEffortMinimal),
+        "low" => Some(Message::CustomizationEffortLow),
+        "medium" => Some(Message::CustomizationEffortMedium),
+        "high" => Some(Message::CustomizationEffortHigh),
+        "xhigh" => Some(Message::CustomizationEffortXhigh),
+        "max" => Some(Message::CustomizationEffortMax),
+        _ => None,
+    };
+    say.filled(Message::CustomizationEffort, word.map_or(effort, |word| say.text(word))).into()
+}
+
+/// Where an agent keeps what it remembers.
+pub fn memory_words(memory: &str) -> Option<ChoiceLabel> {
+    match memory {
+        "user" => Some(Message::CustomizationMemoryUser.into()),
+        "project" => Some(Message::CustomizationMemoryProject.into()),
+        "local" => Some(Message::CustomizationMemoryLocal.into()),
+        _ => None,
+    }
+}
+
 /// How the agent `text` is about runs, one line for each thing it says.
 fn agent_facts(say: &I18nCatalog, text: &PartText) -> Vec<Node> {
     let of = |message, words: &str| say.filled(message, words);
@@ -373,24 +397,8 @@ fn agent_facts(say: &I18nCatalog, text: &PartText) -> Vec<Node> {
         || ChoiceLabel::from(Message::CustomizationModelOfChat),
         |model| of(Message::CustomizationModel, model).into(),
     );
-    let effort = text.effort.as_ref().map(|effort| {
-        let word = match effort.as_str() {
-            "minimal" => Some(Message::CustomizationEffortMinimal),
-            "low" => Some(Message::CustomizationEffortLow),
-            "medium" => Some(Message::CustomizationEffortMedium),
-            "high" => Some(Message::CustomizationEffortHigh),
-            "xhigh" => Some(Message::CustomizationEffortXhigh),
-            "max" => Some(Message::CustomizationEffortMax),
-            _ => None,
-        };
-        ChoiceLabel::from(of(Message::CustomizationEffort, word.map_or(effort.as_str(), |word| say.text(word))))
-    });
-    let memory = text.memory.as_deref().and_then(|memory| match memory {
-        "user" => Some(ChoiceLabel::from(Message::CustomizationMemoryUser)),
-        "project" => Some(Message::CustomizationMemoryProject.into()),
-        "local" => Some(Message::CustomizationMemoryLocal.into()),
-        _ => None,
-    });
+    let effort = text.effort.as_ref().map(|effort| effort_words(say, effort));
+    let memory = text.memory.as_deref().and_then(memory_words);
     let turns = text.turns.map(|turns| of(Message::CustomizationTurns, &turns.to_string()).into());
     let mode = text.mode.map(ChoiceLabel::from);
     let facts = [("mode", mode), ("model", Some(model)), ("effort", effort), ("memory", memory), ("turns", turns)];

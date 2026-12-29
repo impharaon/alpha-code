@@ -47,6 +47,8 @@ use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConne
 use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
 
+mod fields;
+
 /// Translated toast payload `(look, message, optional fill value)` for the Customization Center.
 pub type ToastNotice = (ToastLook, Message, Option<ChoiceLabel>);
 
@@ -523,6 +525,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
             name: text.name.clone(),
             description: text.description.clone(),
             runs_code: asked.definition.host_code,
+            fields: asked.fields.iter().map(|own| fields::line(&say, own)).collect(),
             notes: asked.notices.iter().map(|notice| sources::note(&say, notice)).collect(),
         }
     });

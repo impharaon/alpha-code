@@ -1409,6 +1409,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       { file: "codepuppy-desktop/Cargo.toml", contains: ["https://github.com/anomalyco/rune"] },
       { file: "codepuppy-desktop/crates/codepuppy-ui/Cargo.toml", contains: ["rune = { workspace = true }"] },
       {
+        file: "codepuppy-desktop/crates/codepuppy-ui/src/render.rs",
+        contains: ["render_with(node, &context, parts, &Rc::new(dispatch))"],
+      },
+      {
         file: "codepuppy-desktop/apps/desktop/src/shell.rs",
         contains: ['open_window(WindowSpec::from_app(format!("window-{}", window.get())'],
       },
@@ -1609,7 +1613,10 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     consumers: [
       { file: "packages/core/src/config.ts", contains: ["@opencode/Config"] },
       { file: "packages/ext/host/main/codepuppy-config-injection.ts", contains: ["CodePuppyConfigInjectionFailure"] },
-      { file: "packages/ext/host/main/engine-server-options.ts", contains: ["content: input.config.content"] },
+      {
+        file: "packages/ext/host/main/engine-server-options.ts",
+        contains: ["...(input.config.file ? { file: input.config.file } : {}),", "content: input.config.content"],
+      },
     ],
     probes: /\/config-injection-throat\.test\.ts$/,
     facts: new RegExp(of267("runtimeProbe/observed/injectionLine")),
@@ -1644,7 +1651,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "ModelStreamError::MissingCredential { route: RouteKind::Byok }",
       ],
     },
-    seen: ["MissingCredential"],
+    seen: ["MissingCredential", "Call::open"],
     says: { hold: "ADR-037#switch", gap: "没有进入生产" },
     component: "Rust AI SDK",
     consumers: [

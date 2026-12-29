@@ -2073,14 +2073,13 @@ fn the_page_of_a_package_has_the_tools_of_its_connector_and_what_is_chosen_there
 
 // ── what the product takes from the engine ───────────────────────────────────────────────────
 
-/// Whether the inventory of what is taken from upstream has `place` in `file` as what uses the parts of `group`.
-fn is_named(group: &str, file: &str, place: &str) -> bool {
+/// What the inventory of what is taken from upstream says of the parts of `group`: the test that misses them, and the
+/// place it takes out for that.
+fn missed_by(group: &str) -> Value {
     let inventory = repo().join("scripts/native-architecture/t24-parity-manifest.json");
     let inventory: Value = serde_json::from_slice(&std::fs::read(inventory).unwrap()).unwrap();
-    let all = |list: &Value| list.as_array().unwrap().clone();
-    let group = all(&inventory["upstreamGroups"]).into_iter().find(|listed| listed["id"] == group).unwrap();
-    let place = json!(place);
-    all(&group["consumers"]).iter().any(|used| used["file"] == file && all(&used["contains"]).contains(&place))
+    let groups = inventory["upstreamGroups"].as_array().unwrap();
+    groups.iter().find(|listed| listed["id"] == group).unwrap()["missedBy"].clone()
 }
 
 /// A connector the user wrote into their configuration does not start, and its row says what it stopped at. Its folder is
@@ -2175,7 +2174,9 @@ fn a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up() {
     let as_it_is = std::fs::read(&machine.install.entry).unwrap();
     let takes_out = |group: &str, file: &str, place: &str, instead: &str| {
         let file = format!("packages/{file}");
-        assert!(is_named(group, &file, place), "{group} is said to be used elsewhere than at {place}");
+        let test = "a_part_of_the_engine_is_gone_with_the_place_that_takes_it_up";
+        let test = format!("codepuppy-desktop/tests/scenarios/conversation_engine.rs::{test}");
+        assert_eq!(missed_by(group), json!({ "test": test, "file": file, "place": place }), "{group}");
         machine.changes_engine(&file, place, instead);
     };
     let file = Path::new(machine.world.directory().as_str()).join("notes.txt");

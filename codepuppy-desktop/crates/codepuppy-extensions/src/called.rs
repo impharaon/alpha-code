@@ -6,21 +6,20 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use crate::key::{PackageKey, counts_in};
 use crate::standing::{ConnectorWait, Standing};
 
-/// A connector of an installed package.
+/// A connector of an installed package, or one the user wrote into the configuration themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KnownConnector<'a> {
-    pub package: &'a PackageKey,
+    /// Its package, and its id in the definition of that. The user's own has neither.
+    pub of: Option<(&'a PackageKey, &'a str)>,
     /// The project its package is installed for; `None` for one that is for everybody.
     pub project: Option<&'a CanonicalDirectory>,
-    /// Its id in the definition of the package.
-    pub entry: &'a str,
     /// What the engine calls it.
     pub name: &'a str,
     pub standing: Standing,
 }
 
 /// The first connector a step in `folder` calls by one of `names` that waits for the user to sign in to it, of all that are
-/// `known`. Of two of one name the folder has its own, whatever the other waits for.
+/// `known`. Of two of one name the user's own stands there, or else that of the folder, whatever the other waits for.
 pub fn waits_for_sign_in<'a>(
     names: &[String],
     folder: &CanonicalDirectory,
@@ -30,7 +29,7 @@ pub fn waits_for_sign_in<'a>(
         let is_meant = |known: &&KnownConnector<'_>| {
             known.standing.may_run() && counts_in(known.project, folder) && in_a_script(known.name) == in_a_script(name)
         };
-        let meant = known.iter().filter(is_meant).max_by_key(|known| known.project.is_some())?;
+        let meant = known.iter().filter(is_meant).max_by_key(|known| (known.of.is_none(), known.project.is_some()))?;
         (meant.standing.needs() == Some(ConnectorWait::SignIn)).then_some(*meant)
     })
 }
@@ -60,17 +59,16 @@ mod tests {
         let of_all = PackageKey { id: PackageId::new("acme:notes").unwrap(), scope: InstallScope::Global };
         let project_id = ProjectId::new("shop").unwrap();
         let of_shop = PackageKey { scope: InstallScope::Project { project_id }, ..of_all.clone() };
-        let everywhere = |standing| KnownConnector {
-            package: &of_all,
-            project: None,
-            entry: "mcp:notes",
-            name: "acme:notes",
-            standing,
+        let everywhere =
+            |standing| KnownConnector { of: Some((&of_all, "mcp:notes")), project: None, name: "acme:notes", standing };
+        let in_shop = |standing| KnownConnector {
+            of: Some((&of_shop, "mcp:notes")),
+            project: Some(&own),
+            ..everywhere(standing)
         };
-        let in_shop = |standing| KnownConnector { package: &of_shop, project: Some(&own), ..everywhere(standing) };
         let asked = |names: &[&str], at: &CanonicalDirectory, known: &[KnownConnector<'_>]| {
             let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
-            waits_for_sign_in(&names, at, known).map(|meant| meant.package.clone())
+            waits_for_sign_in(&names, at, known).map(|meant| meant.of.unwrap().0.clone())
         };
 
         // A call of the model names it as it is called, one of its scripts in the signs a script can have.
@@ -93,6 +91,15 @@ mod tests {
             Some(of_all.clone()),
             "the engine has the other then"
         );
+
+        // The one the user wrote is the one the engine has.
+        let written = |works| KnownConnector { of: None, ..everywhere(Standing::of_written(true, works)) };
+        let known = |works| [in_shop(WAITS), everywhere(WAITS), written(works)];
+        let meant = |works| {
+            let names = [String::from("acme_notes")];
+            waits_for_sign_in(&names, &own, &known(works)).map(|meant| meant.of.is_none())
+        };
+        assert_eq!([Works::NeedsSignIn, Works::Yes].map(meant), [Some(true), None]);
 
         // It says so itself, or its service did as it was asked.
         assert!(asked(&["acme_notes"], &own, &[everywhere(Standing { works: Works::NeedsSignIn, ..OK })]).is_some());

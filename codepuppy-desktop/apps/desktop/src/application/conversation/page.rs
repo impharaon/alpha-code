@@ -223,8 +223,13 @@ impl DesktopHost {
             PageAction::SolvePackage { package: id, scope } => {
                 self.solve_problem(window, &package_key(&ItemRef { id, scope }), true)
             }
-            PageAction::SignInConnector(StepSignIn { package: id, scope, part }) => {
-                let of = AccountOf::Package { item: ItemRef { id, scope }, part: Some(part) };
+            PageAction::SignInConnector(connector) => {
+                let of = match connector {
+                    StepSignIn::Package { package: id, scope, part } => {
+                        AccountOf::Package { item: ItemRef { id, scope }, part: Some(part) }
+                    }
+                    StepSignIn::Written(name) => AccountOf::Written(name),
+                };
                 self.customization_action(window, CustomizationAction::AuthorizeConnector(of))
             }
             PageAction::ClearQueue => {

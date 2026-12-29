@@ -4,6 +4,7 @@
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_extensions::called::{KnownConnector, waits_for_sign_in};
 use codepuppy_extensions::sign_in::{AddressRefusal, ShownSignIn, SignInFault, SignInStage, SignInTo};
+use codepuppy_extensions::standing::Standing;
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use feature_conversation::StepSignIn;
 use feature_customization::sign_in::{self, SignInStep, SignInView};
@@ -71,14 +72,23 @@ pub(crate) fn of_step(failed: &[String], folder: &CanonicalDirectory, known: &Ex
     let connectors = known.packages.iter().flat_map(|row| {
         row.connectors.iter().filter_map(|connector| {
             Some(KnownConnector {
-                package: &row.package.key,
+                of: Some((&row.package.key, &connector.entry_id)),
                 project: row.package.project_path.as_ref(),
-                entry: &connector.entry_id,
                 name: connector.host_name.as_deref()?,
                 standing: connector.standing,
             })
         })
     });
-    let KnownConnector { package, entry, .. } = waits_for_sign_in(failed, folder, &connectors.collect::<Vec<_>>())?;
-    Some(StepSignIn { package: package.id.clone(), scope: package.scope.clone(), part: entry.to_owned() })
+    let own = known.written.iter().map(|(name, state)| {
+        let standing = Standing::of_written(true, state.in_folder(Some(folder.as_str())).0);
+        KnownConnector { of: None, project: None, name, standing }
+    });
+    let meant = waits_for_sign_in(failed, folder, &connectors.chain(own).collect::<Vec<_>>())?;
+    Some(match meant.of {
+        Some((package, part)) => {
+            let (package, scope) = (package.id.clone(), package.scope.clone());
+            StepSignIn::Package { package, scope, part: part.to_owned() }
+        }
+        None => StepSignIn::Written(meant.name.to_owned()),
+    })
 }

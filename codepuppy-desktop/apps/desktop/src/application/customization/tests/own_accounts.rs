@@ -149,3 +149,33 @@ fn a_sign_in_to_a_connector_of_the_users_own_ends_once_that_is_written_otherwise
     settle(&mut rt);
     assert_eq!((error(&rt), desk.user.heard()), (None, vec!["over"]));
 }
+
+/// Wherever they are, the title bar and the step of a chat that could not use the connector lead to its sign-in.
+#[test]
+fn the_title_bar_and_a_step_of_a_chat_lead_to_the_sign_in_of_a_connector_of_the_users_own() {
+    let (desk, engine) = (Desk::new("own-account-from"), CountingIdleEngine::default());
+    desk.has_a_folder();
+    configures(&desk, CONFIGURATION);
+    let mut rt = chat_of(&desk, &engine);
+    asks_for_it(&desk, &mut rt);
+    a_script_failed_at(&mut rt, &["another", "docs"]);
+    desk.user.stays.store(true, Ordering::SeqCst);
+
+    let steps = ending(&rt, ":steps").expect("the line of the steps");
+    press(&mut rt, &steps);
+    press(&mut rt, "conversation/item-tool:call_1");
+    let of_the_step = ending(&rt, ":act").expect("the button that signs in");
+    press_only(&mut rt, &of_the_step);
+    waits_for_the_browser(&mut rt);
+    press(&mut rt, CANCEL);
+    assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["given up"]));
+    assert!(rt.find("conversation/item-tool:call_1").is_some(), "the chat is still there");
+
+    press(&mut rt, PROBLEMS_KEY);
+    press_only(&mut rt, "app/problems-list/app/connector/docs-solve");
+    waits_for_the_browser(&mut rt);
+    press(&mut rt, CANCEL);
+    assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["given up"; 2]));
+    assert_eq!(desk.user.last.lock().unwrap().as_ref().unwrap().0, "docs");
+    assert!(card_says(&rt, &row()).is_some(), "where they see to it further");
+}

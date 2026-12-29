@@ -775,6 +775,8 @@ fn whoever_added_a_connector_themselves_signs_in_to_it_in_its_row_and_sees_to_th
     assert_eq!(says(&rt, &authorize), (A11yRole::Button, String::from("登录")));
     assert_eq!(press(&mut rt, &authorize), Some(FeatureAction::AuthorizeConnector(of())));
     assert_eq!(opened_menu(&mut rt, &menu), ["开启", "移除"]);
+    // Which menu is open is remembered beyond the page that is drawn here.
+    tap(&mut rt, &menu);
 
     let mut rt = shown(RuntimeStatus::Ready, false, true, false);
     assert!(absent(&rt, &authorize), "nobody asks for it");

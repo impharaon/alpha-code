@@ -173,13 +173,17 @@ export function eyes(outside: string): Eyes {
     watch(hand, gone) {
       const program = spawn(outside, ["watch", hand], { stdio: ["ignore", "pipe", "ignore"] })
       let [text, over] = ["", false]
+      const ends = (why: string) => {
+        if (!over) gone(why)
+        over = true
+      }
       program.stdout.on("data", (part) => {
         text += part
         const why = text.split("\n").find((line) => line in GONE)
-        if (why && !over) gone(GONE[why]!)
+        if (why) ends(GONE[why]!)
       })
-      // Nobody watches any more: that is no moment for a window.
-      program.on("exit", () => !over && gone("nothing tells any more whether somebody is there"))
+      // Nobody watches any more: that is no moment for a window. It ends by itself too, once it has told why.
+      program.on("exit", () => ends("nothing tells any more whether somebody is there"))
       return { end: () => ((over = true), program.kill("SIGKILL"), undefined) }
     },
   }

@@ -376,12 +376,15 @@ impl Slice {
         });
         screen.ask("mark", json!({ "window": second.number, "text": "ling yi ge" }));
         screen.ask("write", json!({ "window": second.number, "text": OTHER }));
-        self.window.until("the draft of the other window", |_| says(&self.in_the_other(&second), OTHER));
-        let drafts = self.window.ask(|shell, _| {
-            let drafts = shell.host().open_windows().into_iter().map(|own| shell.host().draft(own.window()));
-            drafts.collect::<Vec<_>>()
-        });
-        assert_eq!(drafts, [STAYS, OTHER]);
+        // The other window is laid out again only once nothing is being composed there: the letters would count as left.
+        let drafts = || {
+            self.window.ask(|shell, _| {
+                let drafts = shell.host().open_windows().into_iter().map(|own| shell.host().draft(own.window()));
+                drafts.collect::<Vec<_>>()
+            })
+        };
+        self.window.until("the draft of the other window", |_| !drafts()[1].is_empty());
+        assert_eq!(drafts(), [STAYS, OTHER]);
         let mut picture = Picture::at_rest(&screen, &second);
         picture.elements = self.in_the_other(&second);
         self.judge(&picture, "12-second-window", ColorMode::Dark);

@@ -2095,6 +2095,67 @@ fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
     run.quits();
 }
 
+/// What the engine of this repository runs before anything of its own: while the file `holds` is there, it hears whoever
+/// asks what a chat holds and says nothing to that. It does whatever else it is asked. The file `asked` has the process
+/// of every engine that was asked that, a line for each time.
+const HOLDS_HISTORIES: &str = r#"
+import { appendFileSync, existsSync } from "node:fs"
+import { Server } from "node:http"
+
+const emit = Server.prototype.emit
+Server.prototype.emit = function (event, ...rest) {
+  const [request] = rest
+  if (event !== "request" || request.method !== "GET" || !/^\/api\/session\/[^/]+\/message(\?|$)/.test(request.url))
+    return emit.call(this, event, ...rest)
+  appendFileSync(asked, `${process.pid}\n`)
+  return existsSync(holds) || emit.call(this, event, ...rest)
+}
+"#;
+
+/// `engineRestart`: the engine is gone before it said what the chat holds that was just opened, and the next one takes too
+/// long to say it. What the user sends there meanwhile goes out all the same, once, and the chat is whole after it.
+#[test]
+fn a_message_goes_out_although_the_next_engine_does_not_say_in_time_what_the_chat_holds() {
+    let machine = machine("chat-unread");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("the plan", "first");
+    let session = run.session();
+    run.quits();
+
+    let entry = &machine.install.entry;
+    let [holds, asked, program] = ["holds", "asked.txt", "holds-histories.ts"].map(|name| entry.with_file_name(name));
+    let begin = format!("const [holds, asked] = {}\n", json!([holds, asked]));
+    write(&program, format!("{HOLDS_HISTORIES}\n{begin}").as_bytes());
+    let engine = std::fs::read_to_string(entry).unwrap();
+    write(entry, format!("import {}\n{engine}", json!(program)).as_bytes());
+    write(&holds, b"");
+    let asks = || -> Vec<u32> {
+        let asked = std::fs::read_to_string(&asked).unwrap_or_default();
+        asked.lines().map(|process| process.parse().unwrap()).collect()
+    };
+
+    let mut run = Run::start(&machine);
+    run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
+    run.wait("the chat is asked for", |_| !asks().is_empty());
+    let gone = run.kills_its_engine();
+    run.send("go on", SEND);
+    machine.gateway.says_next("second");
+    let (clock, began, passed) = (Arc::clone(&machine.world.clock), Instant::now(), std::cell::Cell::new(0));
+    run.wait("it goes out", |_| {
+        let now = u32::try_from(began.elapsed().as_millis()).unwrap();
+        clock.advance_millis(now - passed.replace(now));
+        told(&machine).len() == 2
+    });
+    assert!(asks().iter().any(|process| *process != gone), "the next one was asked: {:?}", asks());
+    std::fs::remove_file(&holds).unwrap();
+    run.ends_with("second");
+    assert_eq!(rows(&run.rt), ["the plan", "first", "go on", "second"]);
+    assert_eq!(told(&machine), [vec!["the plan"], vec!["the plan", "go on"]]);
+    assert_eq!(waiting(&run.rt), Vec::<String>::new());
+    run.quits();
+}
+
 /// The same of an automation: its run is over once the engine is, says so, and is not started a second time.
 #[test]
 fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {

@@ -624,8 +624,13 @@ impl HostCore {
     fn engine_reported(&mut self, generation: EngineGeneration, report: EngineLiveNotification) {
         match report {
             EngineLiveNotification::SessionEvent { session, event, .. } => {
+                use TimelineEvent::{ExecutionCutOff, ExecutionIdle, ExecutionInterrupted};
+
                 self.place(&session);
-                let waits = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
+                let is_over = matches!(event.event, ExecutionIdle | ExecutionInterrupted | ExecutionCutOff);
+                let is_buffered = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
+                // After a turn the page shows that alone where it could not be read what was said before.
+                let waits = is_buffered || is_over && self.server.is_awaited(&session);
                 if waits && !self.server.news.histories.is_on_its_way(&session) {
                     self.server.news.histories.want(session);
                 }
@@ -1036,7 +1041,7 @@ impl HostCore {
     }
 
     /// The history of `session` could not be read. A window that opened it and has nothing of it to
-    /// show says so once; it can be opened again there.
+    /// show says so once; it can be opened again there, and it is asked for again after the next turn.
     fn history_unread(&mut self, session: &SessionId, failure: HostError) {
         let shown = self.conversation.snapshot().timeline(session).is_some_and(|held| !held.messages().is_empty());
         let Some(opened) = self.server.news.opened.get_mut(session) else { return };
@@ -1979,6 +1984,44 @@ mod tests {
 
     /// How a window comes to show a chat.
     type Open = fn(&DesktopHost, WindowId, &str);
+
+    /// What a chat holds could not be read as it was opened. The user goes on there, and after the turn the page shows
+    /// that and what was said before.
+    #[test]
+    fn a_chat_that_could_not_be_read_is_whole_after_the_next_turn() {
+        let engine = Arc::<Engine>::default();
+        let too_late = EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout));
+        engine.histories.lock().unwrap().push_back(Err(too_late));
+        let host = application("unread-before", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+        settle(&host);
+        let holds = |id: &str| {
+            let core = host.core.borrow();
+            let timeline = core.conversation.snapshot().timeline(&session("ses_1"));
+            timeline.is_some_and(|timeline| timeline.messages().iter().any(|message| message.id.as_str() == id))
+        };
+        send(&host, &engine, window, "go on");
+        let sent = engine.prompts.lock().unwrap()[0].message_id.clone();
+        let says = |seq, event| {
+            let event = LiveEvent { generation: host.core.borrow().server.generation, seq: EventSeq::new(seq), event };
+            let directory = Ok(host.chat(window).unwrap().directory);
+            let said = EngineLiveNotification::SessionEvent { session: session("ses_1"), directory, event };
+            engine.says.lock().unwrap().push_back(said);
+            settle(&host);
+        };
+        says(2, TimelineEvent::MessageStarted { message_id: sent.clone(), role: MessageRole::User, turn_id: None });
+        says(3, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert_eq!([holds("msg_1"), holds(sent.as_str())], [false, true]);
+        let mut whole = history(4);
+        whole.messages.push(HistoryMessage { id: sent.clone(), ..whole.messages[0].clone() });
+        engine.histories.lock().unwrap().push_back(Ok(whole));
+        says(4, TimelineEvent::ExecutionIdle);
+        assert_eq!([holds("msg_1"), holds(sent.as_str())], [true, true]);
+        says(5, TimelineEvent::ExecutionStarted { turn_id: None });
+        says(6, TimelineEvent::ExecutionIdle);
+        assert_eq!(host.job_error(window), None, "it is there, and nobody asks again");
+    }
 
     #[test]
     fn a_chat_whose_history_cannot_be_read_says_so_where_it_was_opened_and_can_be_opened_again() {

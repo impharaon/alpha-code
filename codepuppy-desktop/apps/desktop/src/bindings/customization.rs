@@ -26,7 +26,7 @@ use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Standing, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
 use codepuppy_settings::{
-    Written as WrittenEntries, WrittenAgent, WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule,
+    KnownEntries, WrittenAgent, WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule,
 };
 use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::{Status, ToastLook};
@@ -37,11 +37,12 @@ use feature_customization::{
     ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
     InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
     PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
-    ToolRule, ToolsView, ViewProps, Written, WrittenView,
+    ToolRule, ToolsView, UnreadView, ViewProps, Written, WrittenView,
 };
 
 use super::automation::past_label;
 use super::package_tools::{self, KnownTools};
+use super::settings::not_loaded;
 use super::sources;
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, ForeignFailure, language};
@@ -163,7 +164,7 @@ pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
 pub struct Known<'a> {
     pub view: &'a ExtensionsView,
     /// What the user wrote into the configuration themselves.
-    pub written: &'a WrittenEntries,
+    pub written: &'a KnownEntries,
     /// How far the installed packages were read.
     pub ledger: Reading,
     pub catalog: Reading,
@@ -293,11 +294,12 @@ fn written(known: &Known<'_>) -> Vec<WrittenView> {
         status: status(Standing::of_written(is_on, works).state()),
         failed_at: failed_at(works),
     };
-    let connectors = known.written.connectors.iter().map(|own| {
+    let own = known.written.entries();
+    let connectors = own.connectors.iter().map(|own| {
         let works = known.view.written.get(&own.name).copied().unwrap_or(Works::Unseen);
         view(Written::Connector(own.name.clone()), "", own.is_on, works)
     });
-    let agents = known.written.agents.iter().filter(|own| !is_agent(&own.name));
+    let agents = own.agents.iter().filter(|own| !is_agent(&own.name));
     let agents = agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen));
     let mut entries: Vec<_> = connectors.chain(agents).collect();
     entries.sort_by_cached_key(|own| own.entry.name().to_lowercase());
@@ -484,7 +486,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let part = match (shown, window.shown()) {
         (Some(row), Shown::Part { part, .. }) => part_text(&row.package, part),
         (_, Shown::Written(name)) => {
-            known.written.agents.iter().find(|own| own.name == *name).map(written_text).unwrap_or_default()
+            let mut agents = known.written.entries().agents.iter();
+            agents.find(|own| own.name == *name).map(written_text).unwrap_or_default()
         }
         _ => PartText::default(),
     };
@@ -557,6 +560,10 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         installed: packages,
         ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
         written: written(known),
+        written_unread: known
+            .written
+            .why_not()
+            .map(|why| UnreadView { why: not_loaded(why, &say), is_unknown: !known.written.is_known() }),
         builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
         builtin_text: window.builtin_text().to_owned(),
         offers: offers.collect(),

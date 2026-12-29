@@ -35,8 +35,8 @@ pub use draft::CapabilityDraft;
 pub use merge::ClashingPlace;
 use merge::Merged;
 pub use written::{
-    Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind, WrittenMode, WrittenRef,
-    WrittenRule,
+    KnownEntries, NoEffect, Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind,
+    WrittenMode, WrittenRef, WrittenRule,
 };
 
 /// The top-level capability members an edit may touch, spelled as OpenCode 2 reads them. The
@@ -773,10 +773,38 @@ mod tests {
         assert!(matches!(failed, CapabilityEditError::WriteFailed { .. }), "{failed:?}");
         let broken = "{ \"mcp\": { \"servers\": { \"docs\": {} }";
         let service = CapabilityEditService::new(Memory::with(broken));
-        assert_eq!(service.read_document().unwrap().written, Written::default());
         let refused = service.change_written(&docs, WrittenChange::Remove).unwrap_err();
         assert!(matches!(refused, CapabilityEditError::Malformed { .. }), "{refused:?}");
         assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(broken), 0));
+    }
+
+    /// "None" and "nobody knows" are two answers, and what counted last is kept with either reason.
+    #[test]
+    fn what_the_user_has_is_known_from_the_last_document_that_had_an_effect() {
+        let service = CapabilityEditService::new(Memory::with("{ \"agents\": "));
+        let has = |text: &str| *service.ports.file.lock().unwrap() = Some(text.as_bytes().to_vec());
+        let mut known = KnownEntries::default();
+        let told = |known: &KnownEntries| {
+            let names: Vec<String> = known.entries().connectors.iter().map(|own| own.name.clone()).collect();
+            (names, known.is_known(), known.why_not().cloned())
+        };
+        assert_eq!(told(&known), (Vec::new(), false, None), "nobody looked yet");
+        known.read(&service.read_document());
+        assert_eq!(told(&known), (Vec::new(), false, Some(NoEffect::Broken)));
+        has(USER_DOC);
+        known.read(&service.read_document());
+        assert_eq!(told(&known), (vec![String::from("docs")], true, None));
+        for broken in ["[]", "{ \"mcp\": "] {
+            has(broken);
+            known.read(&service.read_document());
+            assert_eq!(told(&known), (vec![String::from("docs")], true, Some(NoEffect::Broken)), "{broken}");
+        }
+        let unread = CapabilityEditError::ReadFailed(StorageFailure::PermissionDenied);
+        known.read(&Err(unread.clone()));
+        assert_eq!(told(&known), (vec![String::from("docs")], true, Some(NoEffect::Unread(unread))));
+        has("{}");
+        known.read(&service.read_document());
+        assert_eq!(told(&known), (Vec::new(), true, None), "they took all of it out");
     }
 
     #[test]

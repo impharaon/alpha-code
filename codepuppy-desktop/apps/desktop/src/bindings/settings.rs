@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::ConfigDiagnostic;
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
@@ -14,7 +15,7 @@ use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::storage::{StorageFound, StorageKind, StorageReview, StorageStep};
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError,
+    CapabilityDocument, CapabilityDraft, CapabilityEditError, DocumentState, DomainError as SettingsError, NoEffect,
     SettingsService, ShownTo, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
@@ -150,29 +151,29 @@ pub fn capability_view(
     CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
 }
 
-/// What home says of the capability document as it is `stored`, when it has no effect or not all of it: `ignored` are the
-/// parts the engine is not given, each with what it reads instead.
-pub fn configuration_fault(
-    stored: &Result<CapabilityDocument, CapabilityEditError>,
-    ignored: &[ConfigDiagnostic],
-    catalog: &I18nCatalog,
-) -> Option<String> {
-    let why = match stored {
-        Err(CapabilityEditError::NotText { .. }) => Message::ConfigurationNoText,
-        Err(_) => Message::ConfigurationUnread,
-        Ok(stored) if !stored.is_usable => Message::ConfigurationMalformed,
-        Ok(_) => {
-            let parts = ignored.iter().map(|part| format!("{} → {}", part.legacy, part.replacement));
-            let parts: Vec<String> = parts.collect();
-            let and = match catalog.locale() {
-                Locale::ZhCn => "，",
-                Locale::EnUs => ", ",
-            };
-            let is_whole = parts.is_empty();
-            return (!is_whole).then(|| catalog.filled(Message::ConfigurationPartsIgnored, &parts.join(and)));
+/// Why the engine does not go by the capability document: one sentence, wherever that is told.
+pub fn not_loaded(why: &NoEffect, catalog: &I18nCatalog) -> String {
+    let why = match why {
+        NoEffect::Broken => Message::ConfigurationMalformed,
+        NoEffect::Unread(CapabilityEditError::NotText { .. }) => Message::ConfigurationNoText,
+        NoEffect::Unread(CapabilityEditError::ReadFailed(StorageFailure::PermissionDenied)) => {
+            Message::ConfigurationNoPermission
         }
+        NoEffect::Unread(_) => Message::ConfigurationUnread,
     };
-    Some(catalog.filled(Message::ConfigurationNotLoaded, catalog.text(why)))
+    catalog.filled(Message::ConfigurationNotLoaded, catalog.text(why))
+}
+
+/// What home says of a capability document that has an effect but for the parts that are `ignored`, each with what the
+/// engine reads instead.
+pub fn parts_ignored(ignored: &[ConfigDiagnostic], catalog: &I18nCatalog) -> Option<String> {
+    let parts: Vec<String> = ignored.iter().map(|part| format!("{} → {}", part.legacy, part.replacement)).collect();
+    let and = match catalog.locale() {
+        Locale::ZhCn => "，",
+        Locale::EnUs => ", ",
+    };
+    let is_whole = parts.is_empty();
+    (!is_whole).then(|| catalog.filled(Message::ConfigurationPartsIgnored, &parts.join(and)))
 }
 
 /// What the page says of the export of the logs; `downloads` is the folder the words have a name for.
@@ -392,5 +393,19 @@ mod tests {
             assert_eq!(last_error(&damaged, state), Message::SettingsErrorNeedsRepair, "{state:?}");
         }
         assert_eq!(last_error(&damaged, DocumentState::Valid), Message::SettingsErrorRevisionConflict);
+    }
+
+    /// Home and the page of the extensions both say this.
+    #[test]
+    fn why_the_configuration_has_no_effect_is_told_with_what_helps() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let unread = |failure| NoEffect::Unread(CapabilityEditError::ReadFailed(failure));
+        for (why, reason) in [
+            (NoEffect::Broken, "格式有误"),
+            (unread(StorageFailure::PermissionDenied), "没有读取权限"),
+            (unread(StorageFailure::Other), "文件读不出来"),
+        ] {
+            assert_eq!(not_loaded(&why, &catalog), format!("引擎无法加载此配置（{reason}）"));
+        }
     }
 }

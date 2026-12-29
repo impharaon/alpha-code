@@ -2,14 +2,19 @@
 //! beside those of the packages and are switched and removed like them. A connector tells how it is, an agent has a
 //! page with what it says of itself.
 
-use codepuppy_ui::IconName;
-use codepuppy_ui::components::{DirectoryRow, Glyph, IconButton, LogoSize, Menu, MenuItem, Status, StatusMark};
+use codepuppy_ui::components::{
+    Button, DirectoryRow, Glyph, IconButton, InlineNotice, LogoSize, Menu, MenuItem, Status, StatusMark,
+};
+use codepuppy_ui::{IconName, Tone};
 
 use super::*;
 
 const OPEN: &str = "customization/written-open";
 pub(crate) const SWITCH: &str = "customization/written-switch";
 pub(crate) const REMOVE: &str = "customization/written-remove";
+/// That the configuration does not count, on the channels that list what the user wrote into it.
+pub const UNREAD_KEY: &str = "customization/written-unread";
+pub(crate) const CONFIGURATION_OPEN: &str = "customization.configuration.open";
 
 /// One of them by its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +46,28 @@ pub struct WrittenView {
     pub status: RuntimeStatus,
     /// What a connector failed at, where that is known.
     pub failed_at: Option<Message>,
+}
+
+/// Why what the configuration says now does not count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadView {
+    /// The sentence home says too.
+    pub why: String,
+    /// Nobody knows what the user has in it: what they miss in the list may well be there. Otherwise the list has
+    /// what counted last and still does.
+    pub is_unknown: bool,
+}
+
+/// That what the user wrote into the configuration could not be read, and why, with what lets them mend it.
+pub(crate) fn unread(props: &ViewProps) -> Option<Node> {
+    let unread = props.written_unread.as_ref()?;
+    if !matches!(props.channel, CustomizationChannel::Connectors | CustomizationChannel::Agents) {
+        return None;
+    }
+    let missing = unread.is_unknown.then_some(ChoiceLabel::from(Message::CustomizationOwnUnread));
+    let open = Button::new("customization/configuration-open", Message::ConfigurationOpen).sm();
+    let notice = InlineNotice::new(UNREAD_KEY, Tone::Warning, unread.why.clone()).title(missing);
+    Some(notice.actions(nodes![open.press(CONFIGURATION_OPEN)]).into())
 }
 
 /// The key of the card of one of them; the button of its menu has it with `:menu` after it.

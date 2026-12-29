@@ -256,6 +256,7 @@ fn unread(key: &'static str, why: Message, retry: impl Into<UiIntent>, is_busy: 
 pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     let mut children = nodes![head(props), Divider::new("customization/head-line")];
     children.extend(props.is_not_loaded.then(prompt::not_loaded));
+    children.extend(written::unread(props));
     children.extend(props.project_trust.as_ref().map(prompt::project_trust));
     children.extend(prompt::skills(&props.skills));
     let groups = groups(props);
@@ -271,7 +272,10 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     }
     // The channel of the packages says it only when it has nothing else to show, those of their parts never.
     let says_none = match props.channel {
-        CustomizationChannel::Connectors => written(props, props.channel).next().is_none(),
+        CustomizationChannel::Connectors => {
+            let is_unknown = props.written_unread.as_ref().is_some_and(|unread| unread.is_unknown);
+            !is_unknown && written(props, props.channel).next().is_none()
+        }
         CustomizationChannel::Packages => cards.is_empty(),
         CustomizationChannel::Skills | CustomizationChannel::Agents => false,
     };

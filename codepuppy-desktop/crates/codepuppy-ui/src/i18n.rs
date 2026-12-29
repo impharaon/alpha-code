@@ -1870,6 +1870,10 @@ messages! {
     CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
     CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
     CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationOwnUnread = "customization.own-unread" {
+        zh: "读不到你自己添加的连接器和助手",
+        en: "The connectors and agents you added yourself could not be read"
+    }
     CustomizationNotLoaded = "customization.not-loaded" {
         zh: "引擎没能重新载入，还在用原来的内容。发下一条消息时会换一个新的引擎。",
         en: "The engine could not reload and still uses what was there before. Your next message starts a new one."
@@ -3791,6 +3795,7 @@ messages! {
     }
     ConfigurationMalformed = "configuration.malformed" { zh: "格式有误", en: "invalid format" }
     ConfigurationNoText = "configuration.no-text" { zh: "不是文本", en: "not text" }
+    ConfigurationNoPermission = "configuration.no-permission" { zh: "没有读取权限", en: "no permission to read it" }
     ConfigurationUnread = "configuration.unread" { zh: "文件读不出来", en: "the file can’t be read" }
     ConfigurationPartsIgnored = "configuration.parts-ignored" {
         zh: "引擎忽略了部分配置项（{}）",

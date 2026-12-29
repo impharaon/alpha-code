@@ -43,7 +43,7 @@ pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField
 pub use sources::{NotRunning, Origin, SOURCE_ADD_KEY, SOURCE_ADDRESS_KEY, SourceOffer, SourcesView, source_offer_key};
 pub use tools::{ConnectorTools, RulesHeld, TOOL_SEARCH, ToolList, ToolRuleView, ToolView, ToolsPress, ToolsView};
 use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
-pub use written::{Written, WrittenView, written_key};
+pub use written::{UNREAD_KEY, UnreadView, Written, WrittenView, written_key};
 
 /// The search of the list. What is typed closes the page of a package.
 pub const SEARCH_KEY: &str = "customization/search";
@@ -553,6 +553,8 @@ pub struct ViewProps {
     pub ledger: Reading,
     /// What the user wrote into the configuration themselves, by name.
     pub written: Vec<WrittenView>,
+    /// Set while the configuration as it is now does not count.
+    pub written_unread: Option<UnreadView>,
     /// The abilities the engine brings itself, once it is known what the user changed about them.
     pub builtin: Vec<BuiltinView>,
     /// What stands in the field of [`PageDialog::Rewrite`].
@@ -658,6 +660,8 @@ pub enum FeatureAction {
         enabled: bool,
     },
     RemoveWritten(Written),
+    /// Opens the configuration with the user's editor.
+    OpenConfiguration,
     GrantProjectTrust(ProjectId),
     /// Signs in with the service of this connector, or without one of the first that waits for it.
     AuthorizeConnector {
@@ -746,6 +750,7 @@ impl FeatureAction {
             | Self::Uninstall(_)
             | Self::ToggleWritten { .. }
             | Self::RemoveWritten(_)
+            | Self::OpenConfiguration
             | Self::AuthorizeConnector { .. }
             | Self::ResetQuarantine(_)
             | Self::RefreshCatalog
@@ -883,6 +888,7 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         BACK_TO_PACKAGE => FeatureAction::Show(Shown::Package(props.package()?.1.item.clone())),
         CLOSE_DIALOG => FeatureAction::CloseDialog,
         IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
+        written::CONFIGURATION_OPEN => props.written_unread.as_ref().map(|_| FeatureAction::OpenConfiguration)?,
         own_connector::OPEN => FeatureAction::Open(PageDialog::OwnConnector),
         sources::FOLDER => FeatureAction::ChooseFolder,
         sources::ADDRESS => FeatureAction::Open(PageDialog::Source),

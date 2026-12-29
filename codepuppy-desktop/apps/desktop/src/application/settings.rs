@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_settings::storage::StorageStep;
-use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, Written};
+use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, KnownEntries};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
@@ -288,8 +288,8 @@ impl SettingsScope {
         self.writer.capability.fault(catalog)
     }
 
-    /// The connectors and agents the user has in the capability document, as the engines go by it.
-    pub(super) const fn written(&self) -> &Written {
+    /// The connectors and agents the user has in the capability document.
+    pub(super) const fn written(&self) -> &KnownEntries {
         self.writer.capability.written()
     }
 

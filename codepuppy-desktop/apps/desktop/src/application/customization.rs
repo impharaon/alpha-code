@@ -2365,6 +2365,7 @@ impl DesktopHost {
             CustomizationAction::RemoveWritten(entry) => {
                 core.change_written(window, entry, WrittenChange::Remove)?;
             }
+            CustomizationAction::OpenConfiguration => core.open_configuration(window)?,
             CustomizationAction::GrantProjectTrust(_) => {
                 core.answer_project_question(window, ProjectAnswer::Load(true))?;
             }
@@ -2639,15 +2640,15 @@ mod tests {
     use codepuppy_storage::{CredentialSealer, PackagesDb, PackagesDbError, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ApprovalTarget, Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, Tabs, TextArea,
-        TextField, Toasts, menu_item_key, open_key,
+        ApprovalTarget, Button, ConsentDialog, DirectoryRow, InlineNotice, Menu, MenuEntry, SettingRow, StatusMark,
+        Tabs, Text, TextArea, TextField, Toasts, menu_item_key, open_key,
     };
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_ui::list_item_key;
     use feature_customization::{
         ADD_KEY, BUILTIN_SAVE_KEY, CALLS_AGAIN, CONSENT_KEY, CallsView, FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY,
         ForeignPhase, ForeignRowStatus, IMPORT_KEY, OPTIONS_SAVE, OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, TABS_KEY,
-        ToolList, installed_key, option_input, option_switch, written_key,
+        ToolList, UNREAD_KEY, installed_key, option_input, option_switch, written_key,
     };
     use serde_json::{Value, json};
 
@@ -7788,6 +7789,12 @@ mod tests {
         desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |rt| card_says(rt, &search) == ready);
     }
 
+    /// What the page says of a configuration that does not count: what is missing in the list for it, and why.
+    fn unread(rt: &Runtime<WindowShell>) -> Option<(Option<String>, String)> {
+        let page = page(rt);
+        page.component::<InlineNotice>(UNREAD_KEY).map(|it| (it.title.as_ref().map(told), told(&it.words)))
+    }
+
     /// A configuration the user broke by hand has the engine go on with what it was, and so does the page. A press then
     /// changes nothing and says why; once it is mended it counts again. A clear of the data leaves nothing of it.
     #[test]
@@ -7807,10 +7814,13 @@ mod tests {
         let docs = format!("{}:menu", written_key(&Written::Connector(String::from("docs"))));
         assert_eq!(own(&rt), ["docs", "search"]);
 
+        assert_eq!(unread(&rt), None);
+
         let broken = CONFIGURATION.replace("\"agents\": {", "\"agents\": ");
         configures(&desk, &broken);
         back(&mut rt);
         assert_eq!(own(&rt), ["docs", "search"], "the engines go on with them");
+        assert_eq!(unread(&rt), Some((None, String::from("引擎无法加载此配置（格式有误）"))));
         for message in [Message::CustomizationTurnOn, Message::CustomizationRemove] {
             choose_in(&mut rt, &docs, message);
             assert_eq!(failure(&rt), Some(Message::SettingsCapabilityInvalid.key()), "{message:?}");
@@ -7819,12 +7829,39 @@ mod tests {
 
         configures(&desk, &CONFIGURATION.replace("\"search\"", "\"find\""));
         back(&mut rt);
-        assert_eq!(own(&rt), ["docs", "find"]);
+        assert_eq!((own(&rt), unread(&rt)), (vec![String::from("docs"), String::from("find")], None));
         host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
         settle(&mut rt);
         press(&mut rt, "app/customize-connectors");
         assert_eq!(own(&rt), Vec::<String>::new());
+    }
+
+    /// Broken since before the start nobody knows what the user has in it. The page then says that and why, and not that
+    /// there is nothing; once it is mended the user's own stand there.
+    #[test]
+    fn what_the_user_has_in_a_configuration_nobody_could_read_yet_is_not_told_as_nothing() {
+        let desk = Desk::new("written-never-read");
+        configures(&desk, "{ \"mcp\": ");
+        let mut rt = desk.start();
+        let listed = |rt: &mut Runtime<WindowShell>, channel: &str| -> (usize, bool) {
+            press(rt, channel);
+            let says_none = page(rt).component::<Text>("customization/empty").is_some();
+            (cards(rt, "customization/written/").len(), says_none)
+        };
+        let missing = (says(Message::CustomizationOwnUnread), String::from("引擎无法加载此配置（格式有误）"));
+        for channel in ["app/customize-connectors", "app/customize-agents"] {
+            assert_eq!(listed(&mut rt, channel), (0, false), "{channel}");
+            assert_eq!(unread(&rt), Some(missing.clone()), "{channel}");
+        }
+
+        for (text, expected) in [(CONFIGURATION, (2, false)), ("{}", (0, true))] {
+            configures(&desk, text);
+            rt.window_focus(false);
+            rt.window_focus(true);
+            settle(&mut rt);
+            assert_eq!((listed(&mut rt, "app/customize-connectors"), unread(&rt)), (expected, None), "{text}");
+        }
     }
 
     /// A press on the form is not lost with what the user goes on to type, and one that fails leaves all of it there.

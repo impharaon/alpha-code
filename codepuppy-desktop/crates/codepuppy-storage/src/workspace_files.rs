@@ -433,7 +433,9 @@ impl WorkspaceFileStore {
         };
 
         let paths = CommitPaths::of(&record, &parent, target.clone());
-        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind, files };
+        // What Git brings back replaces what the user no longer wants, often in hundreds of files at once.
+        let asks_who_writes = kind == CommitKind::Save;
+        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind, files, asks_who_writes };
         let Some(source) = source else {
             return self.ended(remove_target(&ops, expected), &paths, &record);
         };
@@ -491,18 +493,28 @@ impl WorkspaceFileStore {
     }
 
     /// What was recorded ended with `outcome`. While nobody knows how the record stays, and this says where the file is.
-    /// It stays with somebody else's version beside the file too, and this says where that is.
+    /// It stays with a version beside the file that is not this program's too, and this says where that is.
     fn ended(
         &self,
         outcome: CommitOutcome,
         paths: &CommitPaths,
         record: &CommitRecord,
     ) -> (CommitOutcome, Option<PathBuf>) {
+        let copy =
+            || [&paths.staged, &paths.aside].into_iter().find(|copy| fs::symlink_metadata(copy).is_ok()).cloned();
         let place = match &outcome {
-            CommitOutcome::Unknown(unknown) => Some(resolve_unknown_location(paths, &record.staged_name, *unknown)),
-            CommitOutcome::Changed { unproven, .. } if unproven.contains(&UnprovenWindow::DisplacedVersionKept) => {
+            CommitOutcome::Unknown(unknown) => {
+                if *unknown == UnknownCommit::DurabilityUnconfirmed && copy().is_some() {
+                    // The file is as it was to be. What lies beside it is no reason to take that back later.
+                    self.end_record(record.clone(), RecoveryVerdict::ConflictKept);
+                }
+                Some(resolve_unknown_location(paths, &record.staged_name, *unknown))
+            }
+            CommitOutcome::Changed { unproven, .. } | CommitOutcome::Saved { unproven, .. }
+                if unproven.contains(&UnprovenWindow::DisplacedVersionKept) =>
+            {
                 self.end_record(record.clone(), RecoveryVerdict::ConflictKept);
-                [&paths.staged, &paths.aside].into_iter().find(|copy| fs::symlink_metadata(copy).is_ok()).cloned()
+                copy()
             }
             _ => {
                 self.remove_record(&record.id);
@@ -551,7 +563,8 @@ impl WorkspaceFileStore {
                 return RecoverAttempt::Unreachable;
             }
         }
-        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind: record.kind, files };
+        let (hardening, kind) = (self.hardening.as_ref(), record.kind);
+        let ops = SlotIo { hardening, paths: &paths, kind, files, asks_who_writes: true };
         let Some(verdict) = recover_commit(&ops, record) else {
             return RecoverAttempt::Invalid;
         };
@@ -667,6 +680,7 @@ struct SlotIo<'a> {
     paths: &'a CommitPaths,
     kind: CommitKind,
     files: &'a dyn FolderFilesPort,
+    asks_who_writes: bool,
 }
 
 impl CommitOps for SlotIo<'_> {
@@ -693,6 +707,9 @@ impl CommitOps for SlotIo<'_> {
     }
     fn remove(&self, slot: CommitSlot) {
         let _ = fs::remove_file(self.paths.slot(slot));
+    }
+    fn is_open_to_write(&self, slot: CommitSlot) -> bool {
+        self.asks_who_writes && self.files.is_open_to_write(self.paths.slot(slot))
     }
     fn sync_directory(&self) -> Result<(), FileFailure> {
         self.hardening.sync_directory(&self.paths.parent).map_err(|err| FileFailure::from(classify(&err)))
@@ -1029,7 +1046,7 @@ mod tests {
     use codepuppy_workspace::UnprovenWindow;
 
     use super::*;
-    use crate::test_support::{Counting, Root, out_of_reach, root, unlisted};
+    use crate::test_support::{Counting, Root, at_the_next_move, out_of_reach, root, unlisted};
 
     fn open_all(_: &CanonicalDirectory) -> bool {
         false
@@ -2244,6 +2261,116 @@ mod tests {
         follow();
         assert_eq!(holds(&work), (String::from("theirs"), Vec::new()));
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+
+    /// `a.txt` with `one` in it, which another program has open to write into.
+    fn open_elsewhere(name: &str) -> (Root, ResolvedDataLayout, PathBuf, CanonicalDirectory, fs::File) {
+        let (scratch, layout, _) = root(name);
+        let work = scratch.0.join("project");
+        fs::create_dir_all(&work).unwrap();
+        let folder = CanonicalDirectory::new(work.to_str().unwrap()).unwrap();
+        fs::write(work.join("a.txt"), "one").unwrap();
+        let other = fs::OpenOptions::new().append(true).open(work.join("a.txt")).unwrap();
+        (scratch, layout, work, folder, other)
+    }
+
+    /// Every start and every look from now on finds `file` in `a.txt`, and beside it `one and more`, which it tells of.
+    fn stays_beside(layout: &ResolvedDataLayout, work: &Path, folder: &CanonicalDirectory, file: &str) {
+        for _ in 0..2 {
+            let store = store_in(layout, Arc::new(Counting::default()), |_, _| Ok(()));
+            store.recover_pending_for(folder, &NoPlatformFacts, &open_all);
+            assert_eq!(holds(work), (file.to_owned(), vec![String::from("one and more")]));
+            let beside = store.beside(folder);
+            let [told] = beside["a.txt"].as_slice() else { panic!("{beside:?}") };
+            assert_eq!(fs::read_to_string(work.join(told)).unwrap(), "one and more");
+        }
+    }
+
+    /// Where no two names can change places a save moves the file aside. Another program has it open, and a third one
+    /// makes a new file at its place right then. What the first writes when all that is over lies beside the file: after
+    /// the save that was refused, and after the next start when the application ended in the middle of it.
+    #[test]
+    fn what_a_program_writes_later_into_a_file_that_was_moved_aside_is_not_lost() {
+        for ends in [false, true] {
+            let (_scratch, layout, work, folder, mut other) = open_elsewhere("workspace-files-moved-while-open");
+            at_the_next_move(true, move |file| {
+                fs::write(file, "theirs").unwrap();
+                assert!(!ends, "the application ends");
+            });
+            let store = store_in(&layout, Arc::new(Counting::default()), |_, _| Ok(()));
+            let save = || store.replace(&folder, "a.txt", Some(b"one"), b"mine");
+            let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(save));
+            assert_eq!(saved.ok(), (!ends).then(|| Err(MutationFailure::definite(FileFailure::Changed))));
+            // Whatever is tidied away is gone by now.
+            store.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
+            io::Write::write_all(&mut other, b" and more").unwrap();
+            stays_beside(&layout, &work, &folder, "theirs");
+        }
+    }
+
+    /// The system says of every file that a program can write into it.
+    struct StillOpen;
+    impl FolderFilesPort for StillOpen {
+        fn list(
+            &self,
+            root: &CanonicalDirectory,
+            expanded: &BTreeSet<String>,
+            limits: &TreeLimits,
+        ) -> Result<Vec<TreeRow>, FileFailure> {
+            NoPlatformFacts.list(root, expanded, limits)
+        }
+        fn place(&self, root: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
+            NoPlatformFacts.place(root, path)
+        }
+        fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+            NoPlatformFacts.real(root, path)
+        }
+        fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
+            NoPlatformFacts.read(root, path)
+        }
+        fn is_open_to_write(&self, _: &Path) -> bool {
+            true
+        }
+    }
+
+    /// The same when nothing comes in between and the save goes through, with either way to put the new version in place.
+    /// What Git brings back leaves nothing: the user does not want what was there.
+    #[test]
+    fn what_a_program_writes_later_into_a_file_that_was_replaced_is_not_lost() {
+        let ways: [Arc<dyn WriteHardening>; 2] = [Arc::new(SwapHardening), Arc::new(Counting::default())];
+        for (way, kind) in ways
+            .into_iter()
+            .flat_map(|way| [CommitKind::Save, CommitKind::GitRestore].map(|kind| (Arc::clone(&way), kind)))
+        {
+            let (_scratch, layout, work, folder, mut other) = open_elsewhere("workspace-files-replaced-while-open");
+            let store = store_in(&layout, way, |_, _| Ok(()));
+            let mut request = FileCommitRequest {
+                root: &folder,
+                place: "a.txt",
+                kind,
+                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one"), None),
+                source: CommitSource::Bytes { bytes: b"mine", expected_bytes: Some(b"one") },
+            };
+            let saved = store.commit_file(&mut request, &StillOpen);
+            assert!(matches!(saved, CommitOutcome::Saved { .. }), "{saved:?}");
+            io::Write::write_all(&mut other, b" and more").unwrap();
+            if kind == CommitKind::GitRestore {
+                assert_eq!((holds(&work), store.has_records()), ((String::from("mine"), Vec::new()), false));
+                continue;
+            }
+            stays_beside(&layout, &work, &folder, "mine");
+
+            // The user takes it over. It goes when nobody can write into it any more, and not before.
+            store.replace(&folder, "a.txt", Some(b"mine"), b"one and more").unwrap();
+            store.recover_pending_for(&folder, &StillOpen, &open_all);
+            stays_while_open(&store, &folder, &work);
+            store.recover_pending_for(&folder, &NoPlatformFacts, &open_all);
+            assert_eq!((holds(&work).1.len(), store.has_records()), (0, false));
+        }
+    }
+
+    fn stays_while_open(store: &WorkspaceFileStore, folder: &CanonicalDirectory, work: &Path) {
+        assert_eq!((holds(work).1.len(), store.beside(folder)["a.txt"].len()), (1, 1));
     }
 
     /// Windows moves a file away before the new one takes its place. It was cut off in between.

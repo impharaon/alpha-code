@@ -172,6 +172,11 @@ impl FolderFilesPort for PlatformWorkspaceFs {
         cfg!(unix)
     }
 
+    fn is_open_to_write(&self, path: &Path) -> bool {
+        let file = std::fs::symlink_metadata(path).ok().and_then(|meta| commit_identity_of(&meta));
+        file.is_some_and(crate::running_programs::is_open_to_write)
+    }
+
     fn copy_attributes(&self, from: &Path, to: &Path) {
         copy_extended_attributes(from, to);
     }

@@ -46,7 +46,7 @@ import { Integration } from "../integration.js"
 import { KV } from "../kv.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Location } from "../location.js"
-import { InActivation } from "../plugin/codepuppy-activation.js"
+import { activationIn, InActivation } from "../plugin/codepuppy-activation.js"
 import { Hash } from "@opencode/util/hash"
 import { isRecord } from "@opencode/util/record"
 import { waitForAbort } from "@opencode/util/process"
@@ -573,6 +573,7 @@ export const layer = (options?: Options) =>
       const pool = yield* McpPool.Service
       // codepuppy(#1886): present wherever `node` builds this layer (Permission.node is a dep); without it App calls are refused.
       const permission = Option.getOrUndefined(yield* Effect.serviceOption(Permission.Service))
+      const activated = yield* activationIn(location) // codepuppy(#366)
       const kv = yield* KV.Service
       const root = yield* Effect.scope
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
@@ -2657,21 +2658,28 @@ export const layer = (options?: Options) =>
             ),
           // §4.5: an App call is bound to its view's server and goes through the same permission path as the model's call
           // of that tool, in the view's session; a denial never reaches the server.
+          // codepuppy(#366): and it waits for the plugins of the folder, as the model's does. Judged before they are active, the
+          // chat's assistant may be missing, which refuses the call, or a rule that asks, which lets it run: the user is asked
+          // in neither case. The server is looked up after that, since the activation may replace it.
           callTool: (owner, name, args, signal) => {
             // codepuppy(#1775) ── DESIGN-v033-plugins-preview-office §4.8: the App call carries its view's session and a trusted
             // preparation of its own; there is no Tool.Context to report progress to, and cancellation is the bridge's signal.
             const appCallID = ToolSchema.CallID.make("mcp-app:" + owner.toolCallID + ":" + randomUUID())
             return runPromise(
-              keyed(owner.serverKey, (server) =>
-                authorizeApp({
-                  sessionID: owner.sessionID as Session.ID,
-                  action: effectiveName({ name, options: { namespace: normalizedName({ name: server }) } }),
-                  resources: ["*"],
-                  save: ["*"],
-                  metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
-                }).pipe(
-                  Effect.andThen(
-                    service.callTool({ server, name, args, sessionID: owner.sessionID as Session.ID }, undefined, { callID: appCallID, report: async () => {} }),
+              activated.pipe(
+                Effect.andThen(
+                  keyed(owner.serverKey, (server) =>
+                    authorizeApp({
+                      sessionID: owner.sessionID as Session.ID,
+                      action: effectiveName({ name, options: { namespace: normalizedName({ name: server }) } }),
+                      resources: ["*"],
+                      save: ["*"],
+                      metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
+                    }).pipe(
+                      Effect.andThen(
+                        service.callTool({ server, name, args, sessionID: owner.sessionID as Session.ID }, undefined, { callID: appCallID, report: async () => {} }),
+                      ),
+                    ),
                   ),
                 ),
               ),

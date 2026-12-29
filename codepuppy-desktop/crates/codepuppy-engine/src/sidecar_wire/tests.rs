@@ -311,10 +311,17 @@ fn the_ways_to_the_connectors_on_this_computer_are_as_the_engine_takes_them() {
     assert!(!format!("{start:?}").contains(PASS) && !format!("{start:?}").contains("key=mine"));
     assert!(start.secrets().any(|secret| secret.expose_secret() == PASS));
 
-    let notice = |revision, ways| HostNotice::ConnectorWays { revision, ways };
-    let told = ts_body(&notice(2, connector_ways()).encode(&mut mux).unwrap());
+    // A message that does not say what it is the pipe calls by the kind of its frame (`assets/pipe-parent-port.mjs`).
+    let mut notice = |revision, ways| {
+        let frame = HostNotice::ConnectorWays { revision, ways }.encode(&mut mux).unwrap();
+        let mut told = ts_body(&frame);
+        assert_eq!(told.get("type"), None);
+        told["type"] = body(&frame)["kind"].clone();
+        told
+    };
+    let told = notice(2, connector_ways());
     assert_eq!(told, json!({ "type": "plugin-mcp-proxies", "revision": 2, "bindings": { "design": [way] } }));
-    let gone = ts_body(&notice(3, ConnectorWays::new()).encode(&mut mux).unwrap());
+    let gone = notice(3, ConnectorWays::new());
     let parsed = parsed_by_the_sidecar(&json!([told, gone]));
     assert_eq!(parsed, [&told, &gone].map(|sent| json!({ "kind": "command", "command": sent })));
 

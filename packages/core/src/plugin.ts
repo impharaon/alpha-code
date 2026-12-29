@@ -10,9 +10,10 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import type { PersistentPty } from "./persistent-pty.js"
 import { Cause, Context, Effect, Exit, Latch, Layer, Logger, Queue, References, Scope, Semaphore, Tracer } from "effect"
 import { Bus } from "./bus.js"
+import { Location } from "./location.js"
 import { PluginHost } from "./plugin/host.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
-import { activationCaller, InActivation } from "./plugin/codepuppy-activation.js"
+import { activatesIn, activationCaller, InActivation } from "./plugin/codepuppy-activation.js"
 import { State } from "./state.js"
 
 export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
@@ -21,6 +22,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const location = yield* Location.Service // codepuppy(#366)
     const scope = yield* Scope.make()
     // One slot per requested definition in activation order, including ones whose setup failed, so
     // the prefix diff below stays index-aligned and a failed revision is not retried until it changes.
@@ -32,9 +34,27 @@ const layer = Layer.effect(
     // codepuppy(#1963): DESIGN-v033 §4.9.3 —— 首次激活开始的时刻(就绪闩第一次被扣住:supervisor 接下激活工作或
     // 首次 activate),作为等闩诊断的零点。等闩只可能发生在它之后,所以等闩记录里它恒有值。
     let activationStartedAt: number | undefined
+    // codepuppy(#1963): DESIGN-v033 §4.9.3 第四点 —— 准入前(prompt)与运行器(runner)等就绪闩多久;没等就不记。
+    const awaitActivation = Effect.gen(function* () {
+      const started = Date.now()
+      yield* ready.await
+      const waitedMs = Date.now() - started
+      if (waitedMs === 0) return
+      yield* Effect.logInfo("plugin.awaitActivation", {
+        caller: yield* activationCaller,
+        waitedMs,
+        sinceActivationStartMs: started - (activationStartedAt ?? started),
+      })
+    })
+    // codepuppy(#366): closing opens the latch too. What waited is not judged then, it ends with the folder.
+    const activated = awaitActivation.pipe(
+      Effect.andThen(Effect.suspend(() => (closed ? Effect.interrupt : Effect.void))),
+    )
+
     const holdUnsafe = () => {
       if (closed) return Effect.void
       activationStartedAt ??= Date.now()
+      activatesIn(location, activated) // codepuppy(#366): only from the first hold on does the latch speak of this folder
       const token = {}
       pending.add(token)
       ready.closeUnsafe()
@@ -281,6 +301,7 @@ const layer = Layer.effect(
       lock.withPermit(
         Effect.gen(function* () {
           closed = true
+          activatesIn(location, activated) // codepuppy(#366): also for who waits for an activation that never began
           pending.clear()
           ready.openUnsafe()
           active.clear()
@@ -292,18 +313,7 @@ const layer = Layer.effect(
     return Service.of({
       activate,
       close,
-      // codepuppy(#1963): DESIGN-v033 §4.9.3 第四点 —— 准入前(prompt)与运行器(runner)等就绪闩多久;没等就不记。
-      awaitActivation: Effect.gen(function* () {
-        const started = Date.now()
-        yield* ready.await
-        const waitedMs = Date.now() - started
-        if (waitedMs === 0) return
-        yield* Effect.logInfo("plugin.awaitActivation", {
-          caller: yield* activationCaller,
-          waitedMs,
-          sinceActivationStartMs: started - (activationStartedAt ?? started),
-        })
-      }),
+      awaitActivation,
       hold,
       list,
       gui,

@@ -21,6 +21,7 @@ pub use codepuppy_extensions::foreign_import::ForeignFailure;
 use codepuppy_extensions::foreign_import::{
     ForeignBatchItem, ForeignBatchProgress, ForeignBatchRunner, ForeignImportSession, ForeignScanToken,
 };
+use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::{OwnConnector, OwnConnectorRefusal, OwnPackage};
 use codepuppy_extensions::sources::desk::{Asked, SourceDesk};
 use codepuppy_extensions::supervisor::SupervisorEvent;
@@ -810,9 +811,9 @@ impl ExtensionsScope {
         look.within(&[])
     }
 
-    /// Fetches the files of a package an engine asked for in a chat and the user allowed there, and commits the install.
-    /// The engine asks what became of it by its name; a page that waits for the same hears of it as well.
-    fn chat_install_job(&mut self, fetch: PackageFetch) -> Job<Self> {
+    /// Fetches the files of a package that no page waits for, and commits the install. Whoever asked for it in a chat
+    /// asks what became of it by its name; a page that waits for the same hears of it as well.
+    fn quiet_install_job(&mut self, fetch: PackageFetch) -> Job<Self> {
         self.fetching += 1;
         let fetch = Job::on(LaneName::ExtensionIo, move || {
             let files = fetch.run();
@@ -836,6 +837,20 @@ impl ExtensionsScope {
             own.fetching -= 1;
             effects.settle(ExtensionsEffect::AnswerJoined);
         })
+    }
+
+    /// Brings the packages this app came with to the newer versions the catalog has for them. Nobody pressed for it or
+    /// hears of it: one that fails is fetched again with the next catalog.
+    fn update_own_job(&self) -> Job<Self> {
+        self.view_step(
+            |host| host.own_updates(),
+            |own, updates, effects| {
+                for fetch in updates {
+                    effects.go_on(own.quiet_install_job(fetch));
+                }
+                None
+            },
+        )
     }
 
     /// One step of `press` on the host lane: `act` reads or changes the extensions host, the page shows what
@@ -938,8 +953,9 @@ impl ExtensionsScope {
                 move |own, candidate, effects| {
                     let accept =
                         move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.accept_catalog(&candidate, clock);
-                    effects.go_on(own.step(press, accept, move |own, (), _| {
+                    effects.go_on(own.step(press, accept, move |own, (), effects| {
                         own.catalog_asked(true);
+                        effects.go_on(own.update_own_job());
                         Step::Ends(Some(found_new(&own.view, project.as_ref())))
                     }));
                     Step::GoesOn
@@ -968,8 +984,11 @@ impl ExtensionsScope {
                             return None;
                         };
                         let accept = move |host: &mut ExtensionsHost| host.accept_catalog(&found, clock.as_ref());
-                        let accept = own.view_job(accept, |own, accepted| {
+                        let accept = own.view_step(accept, |own, accepted, effects| {
                             own.catalog_read(accepted.is_ok());
+                            if accepted.is_ok() {
+                                effects.go_on(own.update_own_job());
+                            }
                             None
                         });
                         effects.go_on(accept.if_lost(|own, _, _| own.catalog_read(false)));
@@ -1496,7 +1515,7 @@ impl HostCore {
         };
         self.submit(self.extensions.view_step(read, |own, agreed, effects| {
             for fetch in agreed {
-                effects.go_on(own.chat_install_job(fetch));
+                effects.go_on(own.quiet_install_job(fetch));
             }
             None
         }))
@@ -1620,6 +1639,10 @@ impl HostCore {
         let Some(look) = look else { return false };
         self.extensions.show(look);
         self.connectors_changed();
+        if self.extensions.view.engine.is_none() {
+            // What waited for its end. A lane that is full leaves that to the next catalog.
+            self.submit(self.extensions.update_own_job()).ok();
+        }
         true
     }
 
@@ -2438,6 +2461,9 @@ impl DesktopHost {
     /// Asks nothing of them.
     pub fn connect_customization(&self, services: CustomizationServices) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
+        // By the language of the start: a connector that runs is not told anew because another is picked.
+        let mirrors = DownloadMirrors::of(language(core.kernel.locale));
+        let services = CustomizationServices { mirrors, ..services };
         let runtime = services.launcher.clone().map(|launcher| {
             let (clock, ids) = (Arc::clone(&core.kernel.clock), Arc::clone(&core.kernel.ids));
             ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.kernel.diagnostics))
@@ -2737,6 +2763,12 @@ mod tests {
             definition["entries"].as_array_mut().unwrap().insert(0, connector);
             let zip = repo(&format!("{SEED}/{}", other["zipRelPath"].as_str().unwrap()));
             Offer { definition, zip: read(&zip) }
+        }
+
+        /// The same from somebody else: a newer version of it waits for the user.
+        fn of_others(mut self) -> Offer {
+            self.definition["ownership"]["supportTier"] = json!("curated");
+            self
         }
 
         /// A published package that runs code of its own, which the user has to agree to: the files of
@@ -3389,8 +3421,7 @@ mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
-                preinstalled: None,
-                terms: None,
+                ..CustomizationServices::default()
             }
         }
 
@@ -4431,11 +4462,11 @@ mod tests {
     /// any more.
     #[test]
     fn a_sign_in_that_waits_ends_once_nothing_can_come_of_it() {
-        let mut elsewhere = Offer::next();
+        let mut elsewhere = Offer::next().of_others();
         elsewhere.definition["entries"][0]["oauth"]["serviceId"] = json!("elsewhere");
         for is_held in [true, false] {
             let desk = Desk::new(if is_held { "sign-in-ends-unpublished" } else { "sign-in-elsewhere" });
-            let offer = Offer::connector(false);
+            let offer = Offer::connector(false).of_others();
             desk.web.publish(1, std::slice::from_ref(&offer));
             let mut rt = desk.start();
             install_connector(&mut rt);
@@ -5524,9 +5555,18 @@ mod tests {
         convert("/home/me/docs.json", LocalFile::Servers(servers)).unwrap()
     }
 
+    /// Where connectors download from in an application that speaks Chinese.
+    const IN_CHINA: [&str; 4] = [
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "https://registry.npmmirror.com",
+        "https://cdn.npmmirror.com",
+    ];
+
     /// `SPEC-tool-network-egress` AC-02: which services are reached without a question follows what is on, whoever
     /// changed that. A clear of all data leaves none, and a start has those the ledger says, whether it opens that
-    /// before or after it is connected.
+    /// before or after it is connected. What downloads its packages goes where the application told it to, by the
+    /// language that started in.
     #[test]
     fn what_is_reached_without_a_question_is_what_is_on_after_a_clear_and_after_a_start() {
         let desk = Desk::new("reached");
@@ -5544,7 +5584,19 @@ mod tests {
 
         let mut rt = desk.start();
         install_for(&rt, LedgerScope::Global, notes_plugin());
-        assert_eq!(serves(), docs);
+        let there = [&["https://docs.example/mcp"], &IN_CHINA[..]].concat();
+        let with_notes: Vec<String> = there.into_iter().map(str::to_owned).collect();
+        let are_told = |rt: &Runtime<WindowShell>| {
+            let launches = host(rt).core.borrow().extensions.lock().launches();
+            launches.iter().any(|launch| launch.mirrors.is_some())
+        };
+        assert_eq!((serves(), are_told(&rt)), (with_notes.clone(), true));
+        host(&rt).settings_action(rt.state.window(), SettingsAction::SetLanguage(Locale::EnUs)).unwrap();
+        settle(&mut rt);
+        assert_eq!(serves(), with_notes, "a connector that runs goes on as it is");
+        drop(rt);
+        let mut rt = desk.start();
+        assert_eq!((serves(), are_told(&rt)), (docs.clone(), false), "the next start is in English");
         host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
         assert_eq!((started, serves()), ([docs.clone(), docs], Vec::new()));
@@ -6414,8 +6466,7 @@ mod tests {
             catalog: CatalogSource::published(ORIGIN, verifier),
             authorizer: Some(Arc::<SignIn>::clone(&desk.user)),
             launcher: Some(Arc::<Launcher>::clone(&desk.launcher)),
-            preinstalled: None,
-            terms: None,
+            ..CustomizationServices::default()
         };
         rt.state.host().connect_customization(services).unwrap();
         settle(&mut rt);
@@ -6570,7 +6621,7 @@ mod tests {
     #[test]
     fn a_package_the_user_removed_while_its_next_version_was_on_its_way_stays_removed() {
         let desk = Desk::new("removed-on-the-way");
-        let (offer, next) = (Offer::connector(false), Offer::next());
+        let (offer, next) = (Offer::connector(false).of_others(), Offer::next().of_others());
         let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
         let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
         install_first(&mut rt);
@@ -6738,6 +6789,106 @@ mod tests {
         assert_eq!((asked(), is_gone(&rt), error(&rt)), (2, Some(true), None), "nobody is reached");
         looks(&mut rt);
         assert_eq!((asked(), notice(&rt), error(&rt)), (3, None, None));
+    }
+
+    /// `reconcileRemoteFirstPartyUpdates` of the released client: what the app came with follows the catalog, whatever
+    /// page is open, and nobody presses for it or hears of it. What the user switched off stays off, what they chose
+    /// themself waits for them, and an engine that runs keeps what it began with.
+    #[test]
+    fn the_packages_of_the_app_follow_the_catalog_by_themselves_while_no_engine_runs() {
+        let desk = Desk::new("by-themselves");
+        let ours = |version: u32| {
+            // Each has other files than the one before.
+            let mut offer = if version.is_multiple_of(2) { Offer::connector(false) } else { Offer::next() };
+            offer.definition["version"] = json!(format!("1.0.{version}"));
+            offer
+        };
+        // As much our own, and the user chose it.
+        let chosen = |version: u32| {
+            let mut offer = Offer::connector(false);
+            let version = format!("1.0.{version}");
+            for (field, value) in [("id", "package:design"), ("name", "design"), ("version", &version)] {
+                offer.definition[field] = json!(value);
+            }
+            for (field, value) in [("id", "mcp:design"), ("sourceName", "design")] {
+                offer.definition["entries"][0][field] = json!(value);
+            }
+            offer
+        };
+        let publish = |sequence: u32, versions: [u32; 2]| {
+            desk.web.publish(sequence, &[ours(versions[0]), chosen(versions[1])]);
+        };
+        // The version of each with the one it could be brought to, and the parts of it that are off.
+        let sees = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let of = |offer: Offer| {
+                let key = offer.key();
+                let row = core.extensions.view.package(&key.id, &key.scope)?;
+                let off = row.package.components.iter().filter(|part| !part.enabled).map(|part| part.entry_id.clone());
+                Some((row.package.facts.version.clone(), row.update.clone(), off.collect::<Vec<_>>()))
+            };
+            [of(ours(0)), of(chosen(0))]
+        };
+        let connector = ours(0).definition["entries"][0]["id"].as_str().unwrap().to_owned();
+        let is = |version: &str, update: Option<&str>, off: &[&String]| {
+            let off = off.iter().map(|part| (*part).clone()).collect::<Vec<_>>();
+            Some((version.to_owned(), update.map(str::to_owned), off))
+        };
+
+        let mut rt = start_offering(&desk, &[ours(0), chosen(0)]);
+        install_first(&mut rt);
+        install_first(&mut rt);
+        let item = ItemRef { id: ours(0).key().id, scope: InstallScope::Global };
+        let off = CustomizationAction::TogglePart { item: item.clone(), part: connector.clone(), enabled: false };
+        host(&rt).customization_action(rt.state.window(), off).unwrap();
+        settle(&mut rt);
+        publish(2, [1, 1]);
+        refresh(&mut rt);
+        let waits = is("1.0.0", Some("1.0.1"), &[]);
+        assert_eq!((error(&rt), sees(&rt)), (None, [is("1.0.1", None, &[&connector]), waits.clone()]));
+
+        // An engine runs, and the next one waits for its end.
+        desk.launcher.is_replaced();
+        publish(3, [2, 1]);
+        refresh(&mut rt);
+        assert_eq!(sees(&rt), [is("1.0.1", Some("1.0.2"), &[&connector]), waits.clone()]);
+        let due = host(&rt).core.borrow().extensions.lock().own_updates().len();
+        assert_eq!(due, 0, "nothing is fetched that cannot be used yet");
+        desk.launcher.generation.store(0, Ordering::SeqCst);
+        let is_there = |version: &'static str| {
+            let expected = [is(version, None, &[&connector]), waits.clone()];
+            move |rt: &Runtime<WindowShell>| sees(rt) == expected
+        };
+        until(&mut rt, "it is not brought up to date after the engine", is_there("1.0.2"));
+        drop(rt);
+
+        // A start brings the next, with another page open. An engine that begins while its files are on their way keeps
+        // what is there.
+        publish(4, [3, 1]);
+        let files = ours(3).address();
+        let asked = desk.web.times(&files);
+        desk.web.stall(Some(files.clone()));
+        let started = desk.staged();
+        started.connect_customization(desk.services()).unwrap();
+        let mut rt = draws(&started, Surface::Conversation);
+        until(&mut rt, "nobody asks for the files", |_| desk.web.times(&files) > asked);
+        desk.launcher.is_replaced();
+        desk.web.stall(None);
+        settle(&mut rt);
+        assert_eq!(sees(&rt), [is("1.0.2", Some("1.0.3"), &[&connector]), waits.clone()]);
+        desk.launcher.generation.store(0, Ordering::SeqCst);
+        until(&mut rt, "it is not brought up to date after the engine", is_there("1.0.3"));
+        host(&rt).set_surface(rt.state.window(), Surface::Customization);
+        settle(&mut rt);
+        assert_eq!((notice(&rt), error(&rt)), (None, None), "nobody hears of it");
+
+        // What the user removed is not brought back.
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item)).unwrap();
+        settle(&mut rt);
+        publish(5, [4, 1]);
+        refresh(&mut rt);
+        assert_eq!(sees(&rt), [None, waits]);
     }
 
     /// The ledger cannot be opened: a folder is in its place, until what this hands back is called.
@@ -7459,7 +7610,8 @@ mod tests {
         press(&mut rt, OWN_CONNECTOR_ADD);
         assert_eq!((error(&rt), notice(&rt).as_deref()), (None, Some("已添加『docs』")));
         assert_eq!(on(), [has("notes", "FAKE-typed"), has("docs", "FAKE-header")]);
-        assert_eq!(*desk.launcher.serves.lock().unwrap(), ["https://docs.example/mcp"]);
+        let reached = [&IN_CHINA[..], &["https://docs.example/mcp"]].concat();
+        assert_eq!(*desk.launcher.serves.lock().unwrap(), reached, "and that is where the first one downloads from");
 
         // Under the name of one that is off it takes its place, and stays off. Its key was for the other program.
         host(&rt)

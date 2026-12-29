@@ -108,6 +108,7 @@ use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
+use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::provenance::InstalledAs;
@@ -444,6 +445,8 @@ pub struct ConnectorLaunch {
     pub credentials: BTreeMap<String, Redacted<String>>,
     /// The project folder it works in, when a window has one open.
     pub directory: Option<CanonicalDirectory>,
+    /// Where it downloads from.
+    pub mirrors: Option<&'static DownloadMirrors>,
 }
 
 impl ConnectorLaunch {
@@ -642,6 +645,8 @@ pub struct CustomizationServices {
     pub preinstalled: Option<PathBuf>,
     /// On what terms the command of a marketplace says where a plugin is.
     pub terms: Option<Arc<OutsideTerms>>,
+    /// Where the connectors download from, which goes by the language of the app.
+    pub mirrors: Option<&'static DownloadMirrors>,
 }
 
 impl Default for CustomizationServices {
@@ -654,6 +659,7 @@ impl Default for CustomizationServices {
             launcher: None,
             preinstalled: None,
             terms: None,
+            mirrors: None,
         }
     }
 }
@@ -1693,12 +1699,15 @@ impl ExtensionsHost {
         InUse { connectors: connectors.collect(), engine: self.present() }
     }
 
-    /// The services of the connectors that are switched on. One that waits is among them: its service is asked for
-    /// the sign-in.
+    /// Where the connectors that are switched on go. One that waits is among them: its service is asked for the
+    /// sign-in.
     fn services_on(&self) -> Vec<ConnectorService> {
         let services = self.in_use().flat_map(|package| {
-            let service = |connector| ConnectorService::of(&entry_of(package, &connector)?.entry, project_of(package));
-            connectors_of(package).into_iter().filter_map(service).collect::<Vec<_>>()
+            let (is_bundled, mirrors) = (package.provider == "bundled", self.services.mirrors);
+            let of =
+                |entry: &RuntimeEntry| ConnectorService::all(&entry.entry, is_bundled, project_of(package), mirrors);
+            let on = connectors_of(package);
+            on.iter().filter_map(|connector| entry_of(package, connector)).flat_map(of).collect::<Vec<_>>()
         });
         services.collect()
     }
@@ -1773,7 +1782,8 @@ impl ExtensionsHost {
         };
         let refs = package.secret_refs.iter();
         let credentials = refs.filter_map(|(id, reference)| Some((id.clone(), value(reference)?))).collect();
-        ConnectorLaunch { package: package.clone(), connector, credentials, directory }
+        let mirrors = self.services.mirrors;
+        ConnectorLaunch { package: package.clone(), connector, credentials, directory, mirrors }
     }
 
     pub fn told_turned(&mut self) {
@@ -2558,6 +2568,10 @@ impl ExtensionsHost {
         let PackageFiles { definition, code, set, keys, order, .. } = package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
+            return Ok(false);
+        }
+        // An engine began to run while a version nobody pressed for was on its way: that waits for its end.
+        if account.is_none() && set.is_some() && self.present().is_some() {
             return Ok(false);
         }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };

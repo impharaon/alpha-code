@@ -1,4 +1,4 @@
-import raw from "./data/cn-mirrors.v1.json"
+import raw from "../../../ext/host/shared/cn-mirrors.v1.json"
 
 export function loadCnMirrors(value: unknown): Readonly<Record<string, string>> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("[cn-mirrors] invalid document")

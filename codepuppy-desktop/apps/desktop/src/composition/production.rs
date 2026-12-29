@@ -944,6 +944,8 @@ pub fn production_ports(
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
         preinstalled,
         terms: Some(outside_terms(composition.layout.clone(), Arc::clone(&egress))),
+        // The host says it, which knows the language.
+        mirrors: None,
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);

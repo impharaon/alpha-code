@@ -50,6 +50,7 @@ use codepuppy_desktop::runtime::{
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
+use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::standing::Works;
 use codepuppy_permissions::egress_cua::EgressDestination;
@@ -609,7 +610,7 @@ fn launch_of(desk: &Desk) -> (ConnectorLaunch, StartContext) {
         grants: Vec::new(),
     };
     let connector = connector_definitions(&[entry()], &[]).remove(0);
-    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None };
+    let launch = ConnectorLaunch { package, connector, credentials: BTreeMap::new(), directory: None, mirrors: None };
     let base = KeyBase::local(BuildChannel::Dev, DataRootKey::of_path(&desk.root));
     let context = StartContext {
         key: ResourceKey::new(
@@ -853,7 +854,7 @@ fn process(id: &str, name: &str, scope: RuntimeScope, key: Option<&str>) -> Conn
     };
     let connector = connector_definitions(&[entry], &[need]).remove(0);
     let credentials = key.map(|key| ("key".to_owned(), Redacted::new(key.to_owned()))).into_iter().collect();
-    ConnectorLaunch { package, connector, credentials, directory: None }
+    ConnectorLaunch { package, connector, credentials, directory: None, mirrors: None }
 }
 
 fn turn_of(launch: &ConnectorLaunch, is_on: bool) -> ConnectorTurn {
@@ -912,9 +913,51 @@ fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_o
     launcher.follow(&[turn_of(&global(Some("FAKE-2")), true)], &[global(Some("FAKE-2"))]);
     assert!(told("/work/site", "FAKE-2") && told("/other", "FAKE-2"));
 
+    // It downloads from where the application says.
+    let registry = || {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config("/other", "notes").unwrap();
+        config["environment"].get("npm_config_registry").cloned()
+    };
+    assert_eq!(registry(), None);
+    let in_china = ConnectorLaunch { mirrors: DownloadMirrors::of("zh"), ..global(Some("FAKE-2")) };
+    launcher.follow(&[turn_of(&in_china, true)], std::slice::from_ref(&in_china));
+    assert_eq!(registry(), Some(json!("https://registry.npmmirror.com")));
+    assert!(told("/other", "FAKE-2"));
+
     // Without the key it cannot do without, it does not go on with the one it had.
     launcher.follow(&[turn_of(&global(None), true)], &[global(None)]);
     assert!(engine.said.lock().unwrap().runs.as_ref().unwrap().held.is_empty());
+}
+
+/// Where the settings of a project name a registry, npm takes that one there: what is told by a variable would count
+/// over it.
+#[test]
+fn a_connector_downloads_from_where_the_user_set_it_to_and_else_from_where_the_application_says() {
+    let shop = std::env::temp_dir().join("cp-connectors-registry").join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.with_file_name(".npmrc"), "registry=https://own.example/\n").unwrap();
+    let shop: &'static str = String::leak(shop.to_str().unwrap().to_owned());
+    let runs = Runs { folders: vec![shop, "/other"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("registries", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (_, context) = launch_of(&desk);
+    let in_china = ConnectorLaunch {
+        mirrors: DownloadMirrors::of("zh"),
+        ..process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"))
+    };
+    let used = ConnectorLaunch { directory: Some(CanonicalDirectory::new("/other").unwrap()), ..in_china.clone() };
+    launcher.launch(&used, &context).unwrap();
+    launcher.follow(&[turn_of(&in_china, true)], std::slice::from_ref(&in_china));
+    let told = |folder: &str| {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config(folder, "notes").unwrap();
+        ["npm_config_registry", "PIP_INDEX_URL"].map(|name| config["environment"].get(name).cloned())
+    };
+    let (npm, python) = ("https://registry.npmmirror.com", "https://pypi.tuna.tsinghua.edu.cn/simple");
+    assert_eq!(told("/other"), [Some(json!(npm)), Some(json!(python))]);
+    assert_eq!(told(shop), [None, Some(json!(python))]);
 }
 
 #[test]

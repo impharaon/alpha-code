@@ -1,7 +1,7 @@
-//! The packages this app comes with (`reconcilePreinstalledPackages` of
-//! `packages/ui-mac/src/main/first-party-reconcile.ts`). Each is installed once, for all projects, and brought up
-//! to date when the app ships a newer one. What the user removed stays removed, what they switched stays switched,
-//! and one that cannot be installed keeps none of the others from it.
+//! The packages this app comes with (`packages/ui-mac/src/main/first-party-reconcile.ts`). Each is installed once, for
+//! all projects, and brought up to date when the app ships a newer one (`reconcilePreinstalledPackages`) and when the
+//! catalog has one that asks the user nothing (`reconcileRemoteFirstPartyUpdates`). What the user removed stays
+//! removed, what they switched stays switched, and one that cannot be installed keeps none of the others from it.
 
 use codepuppy_extensions::preinstalled::{SeededPackage, seeded};
 
@@ -62,16 +62,42 @@ impl ExtensionsHost {
             None => Files::new(),
         };
         verify_files(&definition, &files).map_err(CustomizationError::Import)?;
-        let order = InstallOrder {
-            scope: LedgerScope::Global,
-            consent: InstallConsent::Package,
-            removals: self.removals.stamp(&key),
-            account: None,
-            answer: InstallAnswer::default(),
-        };
+        let order = self.own_order(&key);
         let package =
             PackageFiles { definition: Arc::new(definition), files, code: None, set: None, keys: Keys::new(), order };
         self.install_files(package, at).map(drop)
+    }
+
+    /// Nobody pressed for it, and it is of no account.
+    fn own_order(&self, key: &PackageKey) -> InstallOrder {
+        InstallOrder {
+            scope: LedgerScope::Global,
+            consent: InstallConsent::Package,
+            removals: self.removals.stamp(key),
+            account: None,
+            answer: InstallAnswer::default(),
+        }
+    }
+
+    /// The newer versions of them that the catalog has and that ask the user nothing, still to be fetched. An engine
+    /// that runs keeps what it began with: they wait for its end.
+    pub fn own_updates(&self) -> Vec<PackageFetch> {
+        let Some(roots) = self.roots.as_ref().filter(|_| self.present().is_none()) else { return Vec::new() };
+        let own = self.committed.packages.iter().filter(|row| row.preinstalled);
+        let updates = own.filter_map(|row| {
+            let keys = self.committed.runtime(&row.key).map(|package| &package.secret_refs);
+            let given = keys.into_iter().flat_map(BTreeMap::keys).map(String::as_str).collect();
+            let offer = self.shelf.own_update(&row.key.id, &row.facts.version, &given)?;
+            Some(PackageFetch {
+                http: Arc::clone(&self.services.http),
+                definition: Arc::new(offer.package.definition.clone()),
+                source: PackageSource::Catalog(offer),
+                packages: roots.packages.clone(),
+                runtime: roots.runtime.clone(),
+                order: self.own_order(&row.key),
+            })
+        });
+        updates.collect()
     }
 }
 

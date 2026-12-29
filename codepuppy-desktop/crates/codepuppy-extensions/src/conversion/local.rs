@@ -1791,6 +1791,7 @@ mod tests {
                 credentials: &credentials,
                 variable: &|_| None,
                 app: &AppPlaces::default(),
+                mirrors: None,
             };
             let started = local_process(&entry, package, &around).unwrap().command;
             let spelled = args.iter().map(|arg| arg.replace("${NOTES_TOKEN:-TEST_KEY}", "TEST_KEY"));

@@ -971,11 +971,11 @@ impl ExtensionsScope {
     ) -> Job<Self> {
         let (host, env) = (Arc::clone(&self.host), self.foreign_env.clone());
         let work = move || {
-            let (existing, removals) = host
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .foreign_scan_state(project.as_ref().map(|(id, _)| id));
-            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing);
+            let ((existing, removals), sources) = {
+                let host = host.lock().unwrap_or_else(PoisonError::into_inner);
+                (host.foreign_scan_state(project.as_ref().map(|(id, _)| id)), host.sources())
+            };
+            let scanned = env.scan(project.as_ref().map(|(_, dir)| dir), existing, &sources);
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, _: &mut Effects| {
                 if let Some(page) = own.window(window) {
                     if standing.is_current() {
@@ -1002,7 +1002,7 @@ impl ExtensionsScope {
     /// `ExtensionsHost::install_foreign` and advancing [`ForeignBatchRunner`].
     fn foreign_import_step(
         &self,
-        window: WindowId,
+        (window, account): (WindowId, AccountEpoch),
         dialog: Opened,
         item: ForeignBatchItem,
         runner: ForeignBatchRunner,
@@ -1010,7 +1010,12 @@ impl ExtensionsScope {
         let (host, clock) = (Arc::clone(&self.host), Arc::clone(&self.clock));
         let identity = item.identity.clone();
         let work = move || {
-            let (outcome, look) = act_and_look(&host, |host| host.install_foreign(&item, clock.now_utc()));
+            let sources = host.lock().unwrap_or_else(PoisonError::into_inner).sources();
+            let item = item.read(&sources);
+            let (outcome, look) = act_and_look(&host, |host| match item.is_plugin() {
+                true => host.install_foreign_plugin(&item, account, clock.now_utc()),
+                false => host.install_foreign(&item, clock.now_utc()),
+            });
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
                 own.show(look);
                 if !standing.is_current() {
@@ -1021,7 +1026,7 @@ impl ExtensionsScope {
                 }
                 match runner.record_step(identity, outcome) {
                     ForeignBatchProgress::Continue { next, runner } => {
-                        effects.go_on(own.foreign_import_step(window, dialog, *next, runner));
+                        effects.go_on(own.foreign_import_step((window, account), dialog, *next, runner));
                     }
                     ForeignBatchProgress::Finished(completion) => {
                         let page = own.window(window)?;
@@ -1811,7 +1816,8 @@ impl HostCore {
             (page.opened(), page.foreign.take_batch())
         };
         let Some((first, runner)) = batch else { return Ok(()) };
-        let job = self.extensions.foreign_import_step(window, dialog, first, runner);
+        let by = (window, self.account.epoch());
+        let job = self.extensions.foreign_import_step(by, dialog, first, runner);
         let result = self.submit(job).map_err(HostError::from);
         if result.is_err()
             && let Some(page) = self.own::<ExtensionsScope>().window(window)
@@ -2051,6 +2057,11 @@ impl DesktopHost {
             }
             CustomizationAction::ToggleForeign(index) => {
                 page.foreign.toggle(index);
+            }
+            CustomizationAction::AddForeign(index) => {
+                if let Some(wanted) = page.foreign.wanted(index) {
+                    core.ask_source(window, |desk| Some(desk.ask_for(wanted)))?;
+                }
             }
             CustomizationAction::ImportForeign => {
                 core.start_foreign_import(window)?;
@@ -2464,6 +2475,7 @@ pub(super) mod tests {
     mod search;
     mod sources;
     mod starts;
+    mod takeover;
 
     const NOW: i64 = 1_765_000_000_000;
     const DAY: i64 = 86_400_000;

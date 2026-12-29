@@ -683,6 +683,10 @@ fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceL
         UnimportableReason::MissingReferencedFile { path } => {
             say.filled(Message::CustomizationForeignReasonMissingFile, path).into()
         }
+        UnimportableReason::MissingFolder { path } => {
+            say.filled(Message::CustomizationForeignReasonMissingFolder, path).into()
+        }
+        UnimportableReason::Source(why) => super::sources::reason(say, why).into(),
         UnimportableReason::UnsupportedTransport { transport } => {
             say.filled(Message::CustomizationForeignReasonTransport, transport).into()
         }
@@ -739,12 +743,15 @@ fn foreign_row(say: &I18nCatalog, known: &Known<'_>, row: ForeignRowProjection<'
         ForeignKind::McpServer => Message::CustomizationForeignKindMcp,
         ForeignKind::Agent => Message::CustomizationForeignKindAgent,
         ForeignKind::Command => Message::CustomizationForeignKindCommand,
+        ForeignKind::Skill => Message::CustomizationForeignKindSkill,
+        ForeignKind::Plugin => Message::CustomizationForeignKindPlugin,
     };
     let status = match row.state {
         ForeignRowState::Unimportable(reason) => ForeignRowStatus::Unimportable(unimportable_words(say, reason)),
         ForeignRowState::Imported => ForeignRowStatus::Imported,
         ForeignRowState::Changed => ForeignRowStatus::Changed,
         ForeignRowState::New => ForeignRowStatus::New,
+        ForeignRowState::OwnCode { is_changed } => ForeignRowStatus::OwnCode { is_changed },
     };
     let mut notes: Vec<ChoiceLabel> = row.conflicts.into_iter().map(|c| conflict_message(c).into()).collect();
     notes.extend(row.missing_env.iter().map(|var| say.filled(Message::CustomizationForeignMissingEnv, var).into()));

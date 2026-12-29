@@ -39,7 +39,7 @@ pub use detail::{effort_words, memory_words};
 pub use field::NumberedField;
 pub use foreign::{
     FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, FOREIGN_TOGGLE, ForeignImportView, ForeignPhase, ForeignRowStatus,
-    ForeignRowView, foreign_check_key, foreign_row_key,
+    ForeignRowView, foreign_add_key, foreign_check_key, foreign_row_key,
 };
 pub use import::{FieldLine, IMPORT_CHOOSE_KEY};
 pub use look::{Opened, PageLook, ToolsLook};
@@ -731,6 +731,8 @@ pub enum FeatureAction {
     },
     /// Toggles selection of the discovered Claude Code / Codex entry at this index.
     ToggleForeign(usize),
+    /// Asks whether this one of the list, which runs code of its own, may be installed.
+    AddForeign(usize),
     /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
     ImportForeign,
     /// Rescans Claude Code and Codex locations.
@@ -769,6 +771,7 @@ impl FeatureAction {
             | Self::AddFromAddress
             | Self::AddFromMarket(_)
             | Self::AddFound(_)
+            | Self::AddForeign(_)
             // The assistant that looks into it works for whoever is signed in.
             | Self::HelpStart(_) => &[DrawnFor::Account],
             // The rules of the tools are those of an account, for every folder or for one.

@@ -400,6 +400,14 @@ impl Found {
         Self::of(Captured { tree, source: json!({ "kind": "folder", "locator": path }) }, ports)
     }
 
+    /// The plugin `name` that another tool keeps in `folder`, as the package `id`. The list of plugins that may lie beside
+    /// it is that of its marketplace.
+    pub fn kept_in(folder: &str, id: &str, name: &str, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
+        let (folder, tree) = ports.read_folder(folder).map_err(SourceRefusal::Said)?;
+        let source = json!({ "kind": "folder", "locator": folder, "entryName": name });
+        Captured { tree, source }.converted(id.to_owned(), None, ports).map(|made| Self::plugin(made, ports))
+    }
+
     fn of(captured: Captured, ports: &dyn SourcePorts) -> Result<Self, SourceRefusal> {
         let file = |path: &str| match captured.tree.get(path) {
             Some(Node::File { content, .. }) => Some(content),

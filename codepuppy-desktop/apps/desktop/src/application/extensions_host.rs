@@ -161,6 +161,7 @@ use serde_json::{Map, Value, json};
 
 mod chat_installs;
 mod connectors;
+mod foreign_plugins;
 mod hub;
 mod plugin_code;
 mod project_plugins;
@@ -2588,6 +2589,7 @@ impl ExtensionsHost {
                 let runtime = self.committed.runtime(&row.key);
                 CommittedForeignPackage {
                     key: &row.key,
+                    name: runtime.map_or("", |rt| &rt.name),
                     manifest_digest: row.manifest_digest,
                     components: &comps[idx],
                     declared_need_ids: &need_ids[idx],

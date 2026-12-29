@@ -17,12 +17,13 @@ use serde_json::{Value, json};
 
 use crate::admission::{LedgerEntryKind, canonical_json};
 use crate::conversion::ConvertedPlugin;
-use crate::conversion::local::package_name;
+use crate::conversion::local::{LocalFile, package_name};
+use crate::foreign::folders::{InFolders, InnerFolder};
 use crate::foreign::{
     EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, FileContent, ForeignEntry, ForeignIdentity,
     ForeignKind, ForeignScope, ForeignTool, NameConflict, PlaceId, PlaceLayout, PlaceRoot, ScanInput, ScanReport,
-    SourceFile, SourceToolFilter, StoredToolFilter, UnimportableReason, UnmappedField, codex_referenced_agent_files,
-    places, scan,
+    SourceFile, SourceToolFilter, StoredToolFilter, UnimportableReason, UnmappedField, Unread,
+    codex_referenced_agent_files, places, scan_beside,
 };
 use crate::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, McpSkillConsentState, RemovalStamp, RemovalTracker,
@@ -32,6 +33,8 @@ use crate::host_names::is_ours;
 use crate::key::PackageKey;
 use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView, SecretState};
 use crate::settings::SettingRefusal;
+use crate::sources::desk::Wanted;
+use crate::sources::{Found, SourcePorts};
 
 /// Package option key storing a foreign entry's content fingerprint as a fallback when its secrets
 /// are not currently opened (disabled package or locked key store).
@@ -89,15 +92,23 @@ pub(crate) fn compute_entry_fingerprint(
     content_fingerprint_of_with_filter(manifest_digest, &need_digests, filter_json.as_deref())
 }
 
-/// Whether `entry` is currently importable (new, changed, or same-identity — never unchanged or unimportable).
-pub const fn can_import_entry(entry: &ForeignEntry) -> bool {
-    matches!(entry.outcome, EntryOutcome::Importable(_)) && !matches!(entry.existing, ExistingMatch::Unchanged)
+/// The content fingerprint of a whole plugin: its definition alone. What it asks for besides is the user's to fill in,
+/// and says nothing about whether the other tool has another version of it by now.
+pub(crate) fn plugin_fingerprint(definition: &Value) -> Sha256Digest {
+    compute_entry_fingerprint(definition, &[], &SourceToolFilter::default())
+}
+
+/// Whether `entry` can be chosen for a batch (new, changed, or same-identity — never unchanged or unimportable). One with
+/// code of its own is asked about by itself ([`ForeignImportSession::wanted`]).
+pub fn can_import_entry(entry: &ForeignEntry) -> bool {
+    matches!(&entry.outcome, EntryOutcome::Importable(item) if !item.runs_code())
+        && !matches!(entry.existing, ExistingMatch::Unchanged)
 }
 
 fn is_valid_install_name(kind: ForeignKind, name: &str, taken: &BTreeSet<(ForeignKind, String)>) -> bool {
     !name.trim().is_empty()
         && !name.chars().any(char::is_control)
-        && !is_ours(kind.part(), name)
+        && !kind.part().is_some_and(|part| is_ours(part, name))
         && !taken.contains(&(kind, name.to_owned()))
 }
 
@@ -105,6 +116,22 @@ fn sanitize_base_name(base: &str) -> String {
     let clean: String = base.chars().filter(|c| !c.is_control()).collect();
     let trimmed = clean.trim();
     if trimmed.is_empty() { String::from("entry") } else { trimmed.to_owned() }
+}
+
+/// What `entry` is installed as: by the name `wished` where nothing else has that. A plugin keeps its own, and its parts
+/// get theirs as it is installed.
+fn free_name(entry: &ForeignEntry, wished: &str, taken: &BTreeSet<(ForeignKind, String)>) -> String {
+    if entry.kind == ForeignKind::Plugin || is_valid_install_name(entry.kind, wished, taken) {
+        wished.to_owned()
+    } else {
+        disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, taken)
+    }
+}
+
+/// Whether `known` is `entry` as it was brought over before.
+fn is_it(known: &ExistingEntry, entry: &ForeignEntry) -> bool {
+    known.kind == entry.kind
+        && known.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str())
 }
 
 fn disambiguate_name(
@@ -159,21 +186,13 @@ pub fn assign_install_names(entries: &[ForeignEntry], existing: &[ExistingEntry]
     // Pass 1: already-imported entries matched by stable `package_id` keep their installed name;
     // if the source is now broken, its installed name STILL stays reserved in `taken`.
     for (entry_idx, entry) in entries.iter().enumerate() {
-        let Some((known_idx, known)) = existing
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()))
-        else {
+        let Some((known_idx, known)) = existing.iter().enumerate().find(|(_, item)| is_it(item, entry)) else {
             continue;
         };
         matched_entries.insert(entry_idx);
         matched_existing.insert(known_idx);
         if matches!(entry.outcome, EntryOutcome::Importable(_)) {
-            let chosen = if is_valid_install_name(entry.kind, &known.name, &taken) {
-                known.name.clone()
-            } else {
-                disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, &taken)
-            };
+            let chosen = free_name(entry, &known.name, &taken);
             taken.insert((entry.kind, chosen.clone()));
             assigned.insert(entry.identity.clone(), chosen);
         } else {
@@ -193,11 +212,7 @@ pub fn assign_install_names(entries: &[ForeignEntry], existing: &[ExistingEntry]
         if matched_entries.contains(&entry_idx) || !matches!(entry.outcome, EntryOutcome::Importable(_)) {
             continue;
         }
-        let chosen = if is_valid_install_name(entry.kind, &entry.name, &taken) {
-            entry.name.clone()
-        } else {
-            disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, &taken)
-        };
+        let chosen = free_name(entry, &entry.name, &taken);
         taken.insert((entry.kind, chosen.clone()));
         assigned.insert(entry.identity.clone(), chosen);
     }
@@ -282,6 +297,9 @@ fn apply_install_plan(plugin: &ConvertedPlugin, install_name: &str, resolved_age
 /// stable `local:` package id from `entry.identity` and applying any batch-resolved agent reference.
 pub fn plugin_for_install(entry: &ForeignEntry, install_name: &str) -> Option<ConvertedPlugin> {
     let EntryOutcome::Importable(item) = &entry.outcome else { return None };
+    if entry.kind == ForeignKind::Plugin {
+        return Some(item.plugin.clone());
+    }
     let mut plugin = apply_install_plan(&item.plugin, install_name, item.resolved_agent.as_deref());
     plugin.definition["id"] = Value::String(entry.identity.package_id_str().to_owned());
     Some(plugin)
@@ -301,7 +319,10 @@ pub fn settle_batch(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
         let install_name = entry.install_name.clone();
         let resolved_agent = resolved_agents.get(&entry.identity).cloned();
         let package_id = entry.identity.package_id_str().to_owned();
-        if let EntryOutcome::Importable(item) = &mut entry.outcome {
+        // A whole plugin is installed as it is, and has its fingerprint.
+        if entry.kind != ForeignKind::Plugin
+            && let EntryOutcome::Importable(item) = &mut entry.outcome
+        {
             item.resolved_agent = resolved_agent;
             let mut installed = apply_install_plan(&item.plugin, &install_name, item.resolved_agent.as_deref());
             installed.definition["id"] = Value::String(package_id);
@@ -322,7 +343,7 @@ pub fn settle_batch(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
             EntryOutcome::Unimportable(_) => None,
         };
         for known in existing {
-            if known.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()) {
+            if is_it(known, entry) {
                 entry.existing = match (known.fingerprint, current_fp) {
                     (Some(prev), Some(fp)) if prev == fp => ExistingMatch::Unchanged,
                     (Some(prev), Some(_)) => ExistingMatch::Changed { previous: prev },
@@ -334,7 +355,7 @@ pub fn settle_batch(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
                     .push(NameConflict::AlreadyInstalled { scope: known.scope, package_id: known.package_id.clone() });
             }
         }
-        if is_ours(entry.kind.part(), &entry.name) {
+        if entry.kind.part().is_some_and(|part| is_ours(part, &entry.name)) {
             entry.conflicts.push(NameConflict::BuiltinCommand);
         }
         for (other_idx, (kind, name, tool, scope, place, source_file, identity)) in peers.iter().enumerate() {
@@ -364,6 +385,7 @@ pub fn settle_batch(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
 /// One committed package projected from the ledger for [`project_existing_entries`].
 pub struct CommittedForeignPackage<'a> {
     pub key: &'a PackageKey,
+    pub name: &'a str,
     pub manifest_digest: Sha256Digest,
     pub components: &'a [(LedgerEntryKind, String)],
     pub declared_need_ids: &'a [&'a str],
@@ -393,6 +415,7 @@ pub fn project_existing_entries(packages: &[CommittedForeignPackage<'_>]) -> Vec
                 LedgerEntryKind::Mcp => ForeignKind::McpServer,
                 LedgerEntryKind::Agent => ForeignKind::Agent,
                 LedgerEntryKind::Command => ForeignKind::Command,
+                LedgerEntryKind::Skill => ForeignKind::Skill,
                 _ => continue,
             };
             out.push(ExistingEntry {
@@ -403,6 +426,14 @@ pub fn project_existing_entries(packages: &[CommittedForeignPackage<'_>]) -> Vec
                 fingerprint,
             });
         }
+        // The package as a whole is what a plugin of another tool may be.
+        out.push(ExistingEntry {
+            kind: ForeignKind::Plugin,
+            name: package.name.to_owned(),
+            scope,
+            package_id: Some(package.key.id.clone()),
+            fingerprint: package.is_published.then(|| content_fingerprint_of(package.manifest_digest, &[])),
+        });
     }
     out
 }
@@ -460,7 +491,7 @@ pub enum ForeignInstallDecision {
 
 /// Decides through [`crate::governance::decide_install`] whether `package_id` with
 /// `content_fingerprint` in `scope` needs committing, is already committed, or was removed since
-/// this import was asked.
+/// this import was asked. The package it lies in has a fingerprint of its own, which says nothing of what is set for the part.
 pub fn decide_foreign_install(
     existing: &[ExistingEntry],
     scope: ForeignScope,
@@ -469,7 +500,8 @@ pub fn decide_foreign_install(
     removed_since: bool,
 ) -> ForeignInstallDecision {
     let already_there = existing.iter().any(|entry| {
-        entry.scope == scope
+        entry.kind != ForeignKind::Plugin
+            && entry.scope == scope
             && entry.package_id.as_ref() == Some(package_id)
             && entry.fingerprint == Some(content_fingerprint)
     });
@@ -635,6 +667,28 @@ pub struct ForeignBatchItem {
     pub tool_filter: SourceToolFilter,
     pub content_fingerprint: Sha256Digest,
     pub removal_stamp: RemovalStamp,
+    /// Where a plugin lies.
+    folder: Option<String>,
+}
+
+impl ForeignBatchItem {
+    pub const fn is_plugin(&self) -> bool {
+        self.folder.is_some()
+    }
+
+    /// The same with the files of a plugin as they are now. What brings code of its own since it was listed is not taken
+    /// over: the user was not asked about that.
+    pub fn read(mut self, ports: &dyn SourcePorts) -> Self {
+        if let Some(folder) = &self.folder {
+            match Found::kept_in(folder, self.identity.package_id_str(), &self.install_name, ports) {
+                Ok(Found::Plugin(plugin)) if plugin.made.plugin.definition["risk"]["hostCode"] == false => {
+                    (self.plugin, self.extracted) = (Ok(plugin.made.plugin), plugin.made.secrets);
+                }
+                _ => self.plugin = Err(ForeignFailure::InvalidDefinition),
+            }
+        }
+        self
+    }
 }
 
 /// Token identifying one in-flight foreign scan; only the scan currently under way may end
@@ -674,6 +728,10 @@ pub enum ForeignRowState<'a> {
     Imported,
     Changed,
     New,
+    /// It brings code of its own: a press of its own shows what that is about and asks whether it may run.
+    OwnCode {
+        is_changed: bool,
+    },
 }
 
 /// Settled domain facts for one row of the foreign-import list; bindings translate it 1-to-1.
@@ -861,7 +919,7 @@ impl ForeignImportSession {
                 .map(|entry| entry.identity.clone())
                 .collect()
         } else {
-            report.entries.iter().filter(|entry| can_import_entry(entry)).map(|entry| entry.identity.clone()).collect()
+            report.default_selection()
         };
         let still_present: BTreeSet<&ForeignIdentity> = report.entries.iter().map(|entry| &entry.identity).collect();
         self.failures.retain(|id, _| still_present.contains(id));
@@ -897,6 +955,9 @@ impl ForeignImportSession {
                     EntryOutcome::Importable(item) => {
                         let state = match entry.existing {
                             ExistingMatch::Unchanged => ForeignRowState::Imported,
+                            found if item.runs_code() => {
+                                ForeignRowState::OwnCode { is_changed: matches!(found, ExistingMatch::Changed { .. }) }
+                            }
                             ExistingMatch::Changed { .. } => ForeignRowState::Changed,
                             ExistingMatch::New | ExistingMatch::SameIdentity => ForeignRowState::New,
                         };
@@ -959,6 +1020,15 @@ impl ForeignImportSession {
         }
     }
 
+    /// What the user is asked about before the entry at `index`, which brings code of its own, is installed. `None` for any
+    /// other: those are chosen for the batch.
+    pub fn wanted(&self, index: usize) -> Option<Wanted> {
+        let entry = self.report.as_ref().filter(|_| self.phase == ForeignImportPhase::Ready)?.entries.get(index)?;
+        let EntryOutcome::Importable(item) = &entry.outcome else { return None };
+        let folder = item.folder.clone().filter(|_| item.runs_code() && entry.existing != ExistingMatch::Unchanged)?;
+        Some(Wanted::Kept { folder, id: entry.identity.package_id_str().to_owned(), name: entry.name.clone() })
+    }
+
     /// Starts an import batch over every selected, importable entry, returning the first item and
     /// the runner for any remaining items. Only allowed in [`ForeignImportPhase::Ready`]; a second
     /// press while importing or while a rescan is loading returns `None`.
@@ -992,6 +1062,7 @@ impl ForeignImportSession {
                 tool_filter: item.tool_filter.clone(),
                 content_fingerprint: item.content_fingerprint,
                 removal_stamp,
+                folder: item.folder.clone(),
             });
         }
         let first = remaining.pop_front()?;
@@ -1046,6 +1117,12 @@ pub trait ForeignScanSource {
         max_depth: usize,
         max_bytes: usize,
     ) -> Vec<(PathBuf, String, FileContent)>;
+    /// The folders that lie directly in `dir`, links to one among them; none where there is no such folder.
+    fn folders(&self, dir: &Path) -> Result<Vec<InnerFolder>, Unread>;
+    /// Where the folder `path` really is; `None` when none is there.
+    fn real_folder(&self, path: &Path) -> Option<PathBuf>;
+    /// Everything in the folder of a skill, within the limits of one that is imported by its path.
+    fn read_skill(&self, folder: &Path) -> Result<LocalFile, UnimportableReason>;
     /// Whether environment variable `name` is currently set to a non-empty value.
     fn has_var(&self, name: &str) -> bool;
 }
@@ -1058,9 +1135,11 @@ pub struct ScannedPlaces {
 }
 
 /// Walks every place named by [`crate::foreign::places`], resolves any Codex `config_file` agent
-/// references, calls [`crate::foreign::scan`], and computes unset `${NAME}` warnings per entry.
+/// references, calls [`crate::foreign::scan`], and computes unset `${NAME}` warnings per entry. The plugins are read by
+/// `ports`, as one from a folder is.
 pub fn scan_places(
     source: &dyn ForeignScanSource,
+    ports: &dyn SourcePorts,
     home: Option<&Path>,
     project_dir: Option<&Path>,
     open_project: Option<String>,
@@ -1069,16 +1148,18 @@ pub fn scan_places(
     let mut files = Vec::new();
     let mut seen_paths = BTreeSet::new();
     let mut codex_refs: Vec<(PlaceId, PathBuf, PathBuf, usize, String)> = Vec::new();
+    let root_of = |root: PlaceRoot| match root {
+        PlaceRoot::Home => home,
+        PlaceRoot::Project => project_dir,
+    };
+    let folders = InFolders::found(source, ports, &root_of);
 
     for spec in places(project_dir.is_some()) {
-        let Some(root) = (match spec.root {
-            PlaceRoot::Home => home,
-            PlaceRoot::Project => project_dir,
-        }) else {
-            continue;
-        };
+        let Some(root) = root_of(spec.root) else { continue };
         let target = root.join(spec.relative_path);
         match spec.layout {
+            // [`InFolders`] has them.
+            PlaceLayout::Skills | PlaceLayout::Plugins => {}
             PlaceLayout::SingleFile => {
                 let Some((real, content)) = source.read_file(&target, spec.max_bytes) else { continue };
                 seen_paths.insert(real);
@@ -1105,6 +1186,9 @@ pub fn scan_places(
             }
             PlaceLayout::Directory { extension, max_depth } => {
                 for (real, relative_path, content) in source.read_dir(&target, extension, max_depth, spec.max_bytes) {
+                    if folders.has(&real) {
+                        continue;
+                    }
                     let path = real.to_string_lossy().into_owned();
                     seen_paths.insert(real);
                     files.push(SourceFile { place: spec.id, relative_path, path, content });
@@ -1129,7 +1213,7 @@ pub fn scan_places(
         });
     }
 
-    let report = scan(&ScanInput { open_project, files, existing });
+    let report = scan_beside(&ScanInput { open_project, files, existing }, folders.entries);
     let mut missing_env = BTreeMap::new();
     for entry in &report.entries {
         if let EntryOutcome::Importable(item) = &entry.outcome {
@@ -1272,6 +1356,7 @@ mod tests {
         let components = [(LedgerEntryKind::Mcp, String::from("notes"))];
         let projected = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
+            name: "",
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
@@ -1285,8 +1370,15 @@ mod tests {
             manifest_digest,
             &[("token", secret_digest(&Redacted::new(String::from("FAKE-live-secret"))))],
         );
-        assert_eq!(projected.len(), 1);
+        let kinds: Vec<_> = projected.iter().map(|entry| entry.kind).collect();
+        assert_eq!(kinds, [ForeignKind::McpServer, ForeignKind::Plugin], "the part, and the package as a whole");
         assert_eq!(projected[0].fingerprint, Some(expected_fp));
+        let without = projected[1].fingerprint.unwrap();
+        assert_eq!(
+            decide_foreign_install(&projected, ForeignScope::User, &key.id, without, false),
+            ForeignInstallDecision::Commit,
+            "the part without its key is not what is there"
+        );
         assert_eq!(
             decide_foreign_install(&projected, ForeignScope::User, &key.id, expected_fp, false),
             ForeignInstallDecision::AlreadyCommitted
@@ -1313,6 +1405,7 @@ mod tests {
         let fallback_hex = expected_fp.to_hex();
         let projected_off = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
+            name: "",
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
@@ -1328,6 +1421,7 @@ mod tests {
         let cleared_refs = BTreeMap::new();
         let projected_cleared = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
+            name: "",
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
@@ -1424,6 +1518,7 @@ mod tests {
         let empty_secrets = PackageSecrets::default();
         let existing_after = project_existing_entries(&[CommittedForeignPackage {
             key: &second_key,
+            name: "",
             manifest_digest: second_accepted.definition.digest,
             components: &[(LedgerEntryKind::Mcp, second.install_name.clone())],
             declared_need_ids: &[],
@@ -1478,6 +1573,7 @@ mod tests {
         let components = [(LedgerEntryKind::Mcp, String::from("notes"))];
         let projected = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
+            name: "",
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
@@ -1577,6 +1673,7 @@ mod tests {
         let empty_refs = BTreeMap::new();
         let projected = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
+            name: "",
             manifest_digest: accepted.definition.digest,
             components: &[(LedgerEntryKind::Mcp, item.install_name.clone())],
             declared_need_ids: &[],
@@ -1794,6 +1891,7 @@ mod tests {
         let empty_refs = BTreeMap::new();
         let damaged_projected = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
+            name: "",
             manifest_digest: fp,
             components: &[(LedgerEntryKind::Mcp, String::from("scoped"))],
             declared_need_ids: &[],

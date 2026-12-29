@@ -2532,8 +2532,8 @@ messages! {
         en: "Import from Claude Code and Codex"
     }
     CustomizationForeignEmpty = "customization.foreign.empty" {
-        zh: "没有在 Claude Code 或 Codex 中找到可导入的 MCP 服务器、助手或命令",
-        en: "No MCP servers, agents or commands were found in Claude Code or Codex"
+        zh: "没有在 Claude Code 或 Codex 中找到可导入的 MCP 服务器、助手、命令、技能或插件",
+        en: "No MCP servers, agents, commands, skills or plugins were found in Claude Code or Codex"
     }
     CustomizationForeignAction = "customization.foreign.action" {
         zh: "导入所选项（{}）",
@@ -2563,6 +2563,8 @@ messages! {
     CustomizationForeignKindMcp = "customization.foreign.kind.mcp" { zh: "MCP 服务器", en: "MCP server" }
     CustomizationForeignKindAgent = "customization.foreign.kind.agent" { zh: "助手", en: "Agent" }
     CustomizationForeignKindCommand = "customization.foreign.kind.command" { zh: "命令", en: "Command" }
+    CustomizationForeignKindSkill = "customization.foreign.kind.skill" { zh: "技能", en: "Skill" }
+    CustomizationForeignKindPlugin = "customization.foreign.kind.plugin" { zh: "插件", en: "Plugin" }
     CustomizationForeignSource = "customization.foreign.source" { zh: "来源：{}", en: "Source: {}" }
     CustomizationForeignStatusImported = "customization.foreign.status.imported" { zh: "已导入", en: "Imported" }
     CustomizationForeignStatusChanged = "customization.foreign.status.changed" {
@@ -2649,6 +2651,10 @@ messages! {
     CustomizationForeignReasonMissingFile = "customization.foreign.reason.missing-file" {
         zh: "引用的配置文件不存在：{}",
         en: "Referenced config file not found: {}"
+    }
+    CustomizationForeignReasonMissingFolder = "customization.foreign.reason.missing-folder" {
+        zh: "找不到它的文件夹：{}",
+        en: "Its folder was not found: {}"
     }
     CustomizationForeignReasonTransport = "customization.foreign.reason.transport" {
         zh: "不支持的传输方式：{}",

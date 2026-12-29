@@ -70,6 +70,12 @@ pub enum Came {
 pub enum Wanted {
     Address(String),
     Folder(String),
+    /// The plugin `name` that another tool keeps in `folder`, as the package `id`.
+    Kept {
+        folder: String,
+        id: String,
+        name: String,
+    },
     /// The one at this place of the list of a marketplace.
     Listed(Arc<Market>, usize),
     Hit(Arc<Hit>),
@@ -81,6 +87,7 @@ impl Wanted {
         match self {
             Self::Address(address) => Found::at_address(address, ports),
             Self::Folder(folder) => Found::in_folder(folder, ports),
+            Self::Kept { folder, id, name } => Found::kept_in(folder, id, name, ports),
             Self::Listed(market, at) => market.take(*at, ports),
             Self::Hit(hit) => hit.take(ports),
         }
@@ -312,6 +319,11 @@ impl SourceDesk {
     /// Asks for what is in `folder`, which the user chose in the window of the system.
     pub fn ask_for_folder(&mut self, folder: String) -> (Asked, Wanted) {
         (self.ask(Place::Page), Wanted::Folder(folder))
+    }
+
+    /// Asks for `wanted`, which was chosen somewhere else than on this desk.
+    pub fn ask_for(&mut self, wanted: Wanted) -> (Asked, Wanted) {
+        (self.ask(Place::Page), wanted)
     }
 
     /// Asks for the one at `at` of the list, once.

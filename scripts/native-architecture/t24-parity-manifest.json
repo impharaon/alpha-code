@@ -1739,11 +1739,24 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/foreign.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/foreign/folders.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/foreign_import.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/foreign_plugins.rs",
         "codepuppy-desktop/features/customization/src/import.rs",
         "codepuppy-desktop/apps/desktop/src/application/local_import.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
-      "requiredSymbols": ["read_import", "import_file", "import_chosen", "convert_with_fields", "FieldLine", "LocalFile"],
+      "requiredSymbols": [
+        "read_import",
+        "import_file",
+        "import_chosen",
+        "convert_with_fields",
+        "FieldLine",
+        "LocalFile",
+        "scan_places",
+        "install_foreign_plugin"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::foreign_claude_and_codex_setup_is_imported_sealed_and_used_by_the_model",
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
@@ -1751,12 +1764,14 @@
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_connector_of_another_tool_is_imported_by_its_path_and_runs_once_its_key_was_entered",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_file_chosen_in_the_window_of_the_system_is_imported_once_the_user_read_what_it_becomes",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/takeover.rs::a_skill_and_a_plugin_are_brought_over_with_one_press_and_the_other_tools_keep_theirs",
+        "codepuppy-desktop/apps/desktop/src/application/customization/tests/takeover.rs::a_plugin_with_code_is_shown_and_asked_about_before_anything_of_it_is_there",
         "codepuppy-desktop/crates/codepuppy-extensions/src/conversion/local/fields.rs::each_field_is_what_the_package_has_of_it_or_is_left_behind"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的配置，列出来由用户挑选。也能从 Git 地址、本机文件夹和插件市场安装。不能搜索来源，也不能直接填 npm 包名。候选包上只走过连接器配置。",
+      "gap": "能按路径导入一个连接器配置、技能文件夹或助手文件，路径可以自己写，也可以在系统的窗口里选文件；装之前在确认框里逐项写明文件里的每个设置在这里对应什么、哪些没有导入；也会扫描本机 Claude Code 和 Codex 的连接器、助手、命令、技能和已安装的插件，列出来由用户挑选，搬不过来的写明原因；自带代码的插件单独有一个按钮，先问过用户才装。也能从 Git 地址、本机文件夹和插件市场安装。不能搜索来源，也不能直接填 npm 包名。候选包上只走过连接器配置，技能和插件还没有在候选包上走过。",
       "absentInNative": ["sources_search", "preflight_package_source"]
     },
     {

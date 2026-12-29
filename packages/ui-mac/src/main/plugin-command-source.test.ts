@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { configureCommandSourceFence, locateCommandSource } from "./plugin-command-source"
@@ -15,11 +16,24 @@ writeFileSync(storedSecret, "credential-canary")
 configureCommandSourceFence({ egressProxyPort: 47123, configFence: [{ kind: "subpath", path: protectedConfig }], credentialStores: [{ kind: "literal", path: storedSecret }] })
 const command = (text: string, timeoutSeconds = 60) => ({ kind: "command" as const, command: text, timeoutSeconds, mode: "link" as const })
 
+// 下面第一条在 PR 门里两次卡满 120 秒(2026-12-28 和 12-29)。单独跑 72 次、并行起 4000 个子进程都没有重现,原因未定。
+// 每条命令最多 60 秒,到 100 秒还没回来就写出停在哪条命令、本进程还有哪些子进程、文件操作还应不应:
+// 子进程还在 = 它没结束;没有 = 结束了却没人告诉这里。要赶在 120 秒之前写:一超时 bun 就先杀掉子进程。
+const located = async (text: string, timeoutSeconds?: number) => {
+  const late = setTimeout(async () => {
+    const all = Bun.spawnSync(["/bin/ps", "-axo", "ppid=,pid=,pgid=,stat=,etime=,command="]).stdout.toString().split("\n")
+    const children = all.filter((line) => line.trim().startsWith(`${process.pid} `)).map((line) => line.trim().slice(0, 160))
+    const files = await Promise.race([stat("/tmp").then(() => "answer"), Bun.sleep(2000).then(() => "do not answer")])
+    console.error(`command source stands at ${JSON.stringify(text)}; files ${files}; children of ${process.pid}: ${children.join(" | ")}`)
+  }, 100_000)
+  return await locateCommandSource(command(text, timeoutSeconds)).finally(() => clearTimeout(late))
+}
+
 test("command source protocol accepts one absolute directory line and names every other outcome", async () => {
   const printed = join(sandbox, "printed")
   mkdirSync(printed)
-  expect(await locateCommandSource(command(`printf '%s\\n' '${printed}'`))).toBe(printed)
-  expect(await locateCommandSource(command(`printf '%s' '${printed}'`))).toBe(printed)
+  expect(await located(`printf '%s\\n' '${printed}'`)).toBe(printed)
+  expect(await located(`printf '%s' '${printed}'`)).toBe(printed)
   for (const [text, reason] of [
     [`printf '%s\\n%s\\n' '${printed}' '${printed}'`, "did not print exactly one line"],
     [`printf '%s\\n\\n' '${printed}'`, "did not print exactly one line"],
@@ -27,8 +41,8 @@ test("command source protocol accepts one absolute directory line and names ever
     [`printf '%s\\n' '${storedSecret}'`, `printed "${storedSecret}", which is not a directory`],
     ["echo 'tool: not installed' >&2; exit 3", "exited with 3: tool: not installed"],
   ] as const)
-    await expect(locateCommandSource(command(text))).rejects.toThrow(`Command "${text}" ${reason}`)
-  await expect(locateCommandSource(command("sleep 5", 1))).rejects.toThrow('Command "sleep 5" did not finish within 1 seconds')
+    await expect(located(text)).rejects.toThrow(`Command "${text}" ${reason}`)
+  await expect(located("sleep 5", 1)).rejects.toThrow('Command "sleep 5" did not finish within 1 seconds')
 })
 
 test("a declared timeout beyond the timer range still lets the command finish", async () => {

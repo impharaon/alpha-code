@@ -1086,9 +1086,12 @@ mod macos {
 
     /// What the application makes no pixels of itself is shown by its own page: a drawing whose script never
     /// runs, a picture that moves, a film and a recording. One the system cannot play is said.
-    /// Presses the button of the player and says so once its time goes on.
+    /// Presses the button of the player and says so once its time goes on. Without sound, as every recording here:
+    /// one that sounds becomes what this Mac plays. It takes the headphones from the person's telephone and the
+    /// play key from their music, and taking the headphones out pauses the case.
     const PLAYS: &str = "(() => {
         const media = document.querySelector('audio, video');
+        media.muted = true;
         document.title = 'it stands';
         media.addEventListener('timeupdate', () => { if (media.currentTime > 0) document.title = 'it plays' });
         document.querySelector('.bar button').click();
@@ -1097,6 +1100,7 @@ mod macos {
     /// Says in the title at which second the recording is whenever that changes, and whether it goes on.
     const SAYS_WHERE: &str = "(() => {
         const media = document.querySelector('audio, video');
+        media.muted = true;
         const say = () => { document.title = `${Math.floor(media.currentTime)} ${media.paused ? 'stands' : 'plays'}` };
         for (const news of ['timeupdate', 'seeked', 'pause', 'ended']) media.addEventListener(news, say);
         say();

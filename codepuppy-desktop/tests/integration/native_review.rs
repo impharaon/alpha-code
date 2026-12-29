@@ -834,9 +834,11 @@ fn what_is_typed_outlives_the_message_that_took_its_comment() {
     assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"还没写完，再补一句\""), true)]);
 }
 
-/// A chat with one comment, "old", on a line of its changes.
+/// A chat with one comment, "old", on a line of its changes. They stay when the next message goes out: whoever presses a
+/// line after it presses the same one, whether or not the window has asked for the changes again by then.
 fn commented(world: &World, rt: &mut Runtime<WindowShell>, subject: &str) -> String {
     let session = reviewed(world, rt, subject);
+    world.engine.state().chats.get_mut(&session).unwrap().keeps_changes = true;
     press(rt, &way(4, ChangeSide::New));
     fill(rt, TURN_COMMENT_KEY, "old");
     press(rt, SAVE);

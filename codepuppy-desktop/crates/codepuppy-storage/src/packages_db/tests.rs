@@ -450,6 +450,30 @@ fn a_component_is_switched_and_its_package_as_it_is_told() {
     assert_eq!((absent, read(&db).0), (Err(PackagesDbError::NotInstalled), true));
 }
 
+/// All of them get their names, or none, and nothing else of the package changes.
+#[test]
+fn a_component_goes_by_the_name_it_is_given_and_is_otherwise_as_before() {
+    let (_root, _layout, _hardening, db) = open("db-component-rename");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let package = key("pkg.alpha", &LedgerScope::Global);
+    let read = |db: &PackagesDb| db.installed_packages().unwrap().remove(0);
+    let before = read(&db);
+    let entry = before.components[0].entry_id.clone();
+    let named = |entry: &str, name: &str| (entry.to_owned(), name.to_owned());
+
+    let absent = [named(&entry, "another"), named("skill:absent", "none")];
+    assert_eq!(db.rename_components_tx(&package, &absent, AT), Err(PackagesDbError::NotInstalled));
+    assert_eq!(read(&db), before);
+
+    let renamed = db.rename_components_tx(&package, &absent[..1], AT).unwrap();
+    db.finish(renamed, AT).unwrap();
+    let mut after = read(&db);
+    let part = after.components.iter_mut().find(|part| part.entry_id == entry).unwrap();
+    assert_eq!(std::mem::replace(&mut part.name, before.components[0].name.clone()), "another");
+    after.components.sort_by_key(|part| before.components.iter().position(|own| own.entry_id == part.entry_id));
+    assert_eq!(after, before);
+}
+
 #[test]
 fn the_extensions_port_reports_a_change_that_did_not_happen_as_definite() {
     let (_root, layout, hardening, db) = open("db-extensions-port-refused");

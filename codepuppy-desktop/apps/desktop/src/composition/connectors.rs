@@ -732,6 +732,11 @@ impl EngineConnectors {
         let Some(is_remote) = self.registrations().active_is_remote(&place, project) else {
             return Ok(());
         };
+        if self.registrations().gives_way(name) {
+            engine.leave_connector(name, NOWHERE, folder)?;
+            self.registrations().remove(&place);
+            return Ok(());
+        }
         let listed = engine.connector(name, Some(folder))?;
         if !is_remote {
             self.take_back(engine, &place, listed.as_ref())
@@ -1161,6 +1166,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
 
     fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
         self.0.engine.hand_over_configuration(builtin)
+    }
+
+    fn leave_to_the_user(&self, names: BTreeSet<String>) {
+        self.0.registrations().leave_to_the_user(names);
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {

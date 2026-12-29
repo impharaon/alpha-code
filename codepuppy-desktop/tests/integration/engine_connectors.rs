@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -283,7 +283,12 @@ impl Said {
             }
             "PUT /api/experimental/mcp/notes" => {
                 let address = body.pointer("/config/url").and_then(Value::as_str).unwrap_or_default();
-                if *body != json!({ "config": { "type": "remote", "url": address } }) {
+                let mut config = json!({ "type": "remote", "url": address });
+                // One that is left to the user is not even listed where they have none.
+                if address == NOWHERE && body.pointer("/config/disabled").is_some() {
+                    config["disabled"] = json!(true);
+                }
+                if *body != json!({ "config": config }) {
                     return None;
                 }
                 if address == self.address {
@@ -1020,6 +1025,38 @@ fn a_connector_ends_with_its_package_and_comes_back_with_it_without_a_new_sign_i
         assert_eq!(engine.done(), Vec::<String>::new(), "only what was ended comes back");
         let said = engine.said.lock().unwrap();
         assert_eq!((said.state, said.signed_in, said.address.as_str()), ("connected", !local, ADDRESS));
+    }
+}
+
+/// The user has written one of the name a connector of a package runs under, and the engine runs theirs there. Where the
+/// package's ends, only what the engine was told of that goes: theirs is not disconnected, nor removed. From then on what
+/// is there under the name is the user's.
+#[test]
+fn a_connector_that_ends_under_a_name_the_user_has_taken_ends_nothing_of_theirs() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("gives-way", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    launcher.launch(&launch, &context).err().unwrap();
+    let work = CanonicalDirectory::new("/work").unwrap();
+    let name = String::from("notes");
+    let theirs = || launcher.listed(&[], std::slice::from_ref(&name)).unwrap().written[0].0;
+    for local in [true, false] {
+        let said = Said { connects_to: "connected", local, signed_in: true, ..Said::default() };
+        *engine.said.lock().unwrap() = said;
+        launcher.leave_to_the_user(BTreeSet::new());
+        launcher.opened(std::slice::from_ref(&work), std::slice::from_ref(&launch));
+        assert_eq!((engine.done(), engine.said.lock().unwrap().state), (vec![ADD.to_owned()], "connected"));
+
+        launcher.leave_to_the_user(BTreeSet::from([name.clone()]));
+        assert_eq!(theirs(), Works::Unseen, "what is there was told of the package's");
+        assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        assert_eq!((engine.done(), &*engine.said.lock().unwrap().address), (vec![ADD.to_owned()], NOWHERE));
+        // The engine goes by what the user wrote, whatever it was told before.
+        engine.said.lock().unwrap().state = "connected";
+        assert_eq!(theirs(), Works::Yes);
+        assert_eq!(launcher.follow(&[turn_of(&launch, false)], &[]), []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "it ends once");
     }
 }
 

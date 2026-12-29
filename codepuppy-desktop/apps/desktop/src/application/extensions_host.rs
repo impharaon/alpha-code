@@ -124,7 +124,7 @@ use codepuppy_extensions::sources::searched::Searches;
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
 };
-use codepuppy_extensions::start::{StartId, Starts};
+use codepuppy_extensions::start::{Start, StartId, Starts};
 use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
@@ -608,6 +608,10 @@ pub trait ConnectorLauncher: Send + Sync {
     fn hand_over_configuration(&self, _builtin: Map<String, Value>) -> HandOver {
         HandOver::NoneRuns
     }
+
+    /// The user has connectors of their own under `names` now: what ends under one of them ends nothing of theirs. Waits
+    /// for nothing.
+    fn leave_to_the_user(&self, _names: BTreeSet<String>) {}
 
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
     /// or of another package. Waits for nothing.
@@ -1448,9 +1452,14 @@ impl ExtensionsHost {
 
     /// Has the engines that run load the user's own configuration, where it says something else by now. The connectors
     /// that are on in it are those of `written`. Returns whether these are others than before.
-    pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>) -> bool {
+    pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>, at: UtcTimestamp) -> bool {
         let are_others = self.written.now_on(written, &self.starts());
         self.end_what_is_out_of_use();
+        if let Some(launcher) = &self.services.launcher {
+            launcher.leave_to_the_user(self.written.names().map(|(_, name)| name.to_owned()).collect());
+        }
+        // What the ledger refuses now is tried again as soon as anybody reads what the user wrote once more.
+        self.make_room(at).ok();
         let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
@@ -2403,6 +2412,54 @@ impl ExtensionsHost {
         installed
     }
 
+    /// What the `parts` of the package `key` go by, beside everything that has a name here already.
+    fn names_beside(&self, key: &PackageKey, is_listed: bool, parts: &[Part<'_>]) -> Vec<String> {
+        let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != *key);
+        // What the catalogue lists is made to go together.
+        let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
+        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).chain(self.written.names()).collect();
+        host_names(&key.id, is_listed, parts, &others)
+    }
+
+    /// Has each connector of a package whose name the user gave to one of their own since go by the name an installation
+    /// would give it now: then both work.
+    fn make_room(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        let taken: Vec<_> = self.written.names().collect();
+        let is_taken =
+            |row: &&LedgerPackage| row.components.iter().any(|part| taken.contains(&(part.kind, &part.name)));
+        let named = self.committed.packages.iter().filter(is_taken).map(|row| {
+            let parts = row.components.iter().map(|part| Part {
+                id: &part.entry_id,
+                kind: part.kind,
+                name: &part.name,
+                held: Some(&part.name),
+            });
+            let parts: Vec<_> = parts.collect();
+            let names = self.names_beside(&row.key, row.is_from_catalog, &parts).into_iter();
+            (row.key.clone(), parts.iter().map(|part| part.id.to_owned()).zip(names).collect::<Vec<_>>())
+        });
+        let named: Vec<_> = named.collect();
+        if named.is_empty() {
+            return Ok(());
+        }
+        let on = self.connectors_on().filter_map(|(package, connector)| package.turned_on(&connector));
+        let on: Vec<_> = on.filter(|turn| taken.contains(&(LedgerComponentKind::Mcp, &turn.name))).collect();
+        for turn in &on {
+            let is_its = |start: &&Start| {
+                CanonicalDirectory::new(&start.of.folder).is_ok_and(|folder| self.waits_in(turn, Some(&folder)))
+            };
+            let starts = self.starts();
+            let its: Vec<_> = starts.of(&turn.name).filter(is_its).map(|start| start.of.attempt.clone()).collect();
+            self.written.outdate(&turn.name, its);
+        }
+        self.observe(at);
+        self.save_loads(at);
+        for (key, names) in &named {
+            self.db(at)?.rename_components_tx(key, names, at)?;
+        }
+        self.settle(at)
+    }
+
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         let PackageFiles { definition, fetched: Fetched { set, keys, code, .. }, order } = package;
@@ -2428,10 +2485,6 @@ impl ExtensionsHost {
         let previous = self.committed.packages.iter().find(|row| row.key == key);
         // The packages of the app itself are of the catalogue and come without a publication.
         let is_listed = set.is_some() || account.is_none();
-        let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != key);
-        // What the catalogue lists is made to go together.
-        let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
-        let others: Vec<_> = others.map(|part| (part.kind, part.name.as_str())).chain(self.written.names()).collect();
         let held = |id: &str| previous?.components.iter().find(|part| part.entry_id == id).map(|part| &*part.name);
         let parts = definition.entries.iter().map(|part| Part {
             id: &part.id,
@@ -2439,7 +2492,7 @@ impl ExtensionsHost {
             name: &part.name,
             held: held(&part.id),
         });
-        let names = host_names(&definition.id, is_listed, &parts.collect::<Vec<_>>(), &others);
+        let names = self.names_beside(&key, is_listed, &parts.collect::<Vec<_>>());
         let (runtime, source_key) = code.as_ref().map(|code| (&code.runtime, code.source.clone())).unzip();
         let grants = source_key.iter().filter(|_| *consent == InstallConsent::Definition).map(|source| GrantRecord {
             capability: HOST_CODE_CAPABILITY.to_owned(),

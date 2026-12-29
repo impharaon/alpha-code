@@ -91,6 +91,7 @@ use codepuppy_platform::{
     PackageManagerSetup, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, make_directory,
     own_executable, own_folder, packaged_resources, prepare_channel_root, user_home, user_proxy,
 };
+use codepuppy_preview::PagePort;
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
@@ -113,7 +114,7 @@ use super::chats::database_of;
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
 use super::containers::{DockerPlan, LinePipe};
-use super::documents::{Asking, DocumentKit, Documents, InUse, SlideKit};
+use super::documents::{Asking, DocumentKit, Documents, InUse, PageDrawer, SlideKit};
 use super::egress::EngineEgress;
 use super::engine::{
     AllowedInstallGrant, Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
@@ -912,7 +913,9 @@ impl Question {
                         let (_, connection) = engine.running.get().ok_or(NOT_READY)?;
                         connection.user_files(asked).map_err(|error| error.to_string())
                     };
-                    HostReply::Document(documents.answer(asked, &Asking { may_write: &writes, user_files: &files }))
+                    let request = self.reply.request();
+                    let host = Asking { request, may_write: &writes, user_files: &files };
+                    HostReply::Document(documents.answer(asked, &host))
                 })
             }
             (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
@@ -1224,6 +1227,11 @@ impl SidecarHost for EngineDesk {
                     engine.launches.ended(holding, &identity);
                 }
                 (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::DocumentCancelled { request }, Some(engine)) => {
+                    if let Some(documents) = &engine.documents {
+                        documents.pages().take_back(request);
+                    }
+                }
                 (SidecarInbound::Connectors(news), _) => {
                     if let Some(answers) = self.answers.get() {
                         answers.connectors_told(generation, *news);
@@ -1264,6 +1272,12 @@ impl SidecarHost for EngineDesk {
                 }
                 return;
             }
+        }
+        if let (SidecarInbound::Document(DocumentRequest::RenderPage { .. }), Some(documents), Some(_)) =
+            (&message, &documents, &answers)
+        {
+            // Here, so that nothing that takes it back is read before it.
+            documents.pages().awaits(reply.request());
         }
         if let (SidecarInbound::PinnedFile(_), Some(engine)) = (&message, &engine) {
             // Here, so that nothing that takes it back is read before it.
@@ -1354,6 +1368,8 @@ pub struct ManagedEngineActivator {
     reach: Arc<LocalReach>,
     /// The folders its engines make documents in now.
     documents: Arc<InUse>,
+    /// What draws pages of HTML for them, once the composition handed it over.
+    page_drawer: PageDrawer,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1814,6 +1830,7 @@ impl ManagedEngineActivator {
             computer: Self::computer(&config, &layout, None, None),
             reach: LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new())),
             documents: Arc::default(),
+            page_drawer: Arc::default(),
             layout,
             config,
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
@@ -2082,7 +2099,8 @@ impl ManagedEngineActivator {
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
         let documents = services.as_ref().and_then(|services| {
             let kit = DocumentKit::of(services, &self.files, &prepared.data_root, &prepared.home)?;
-            Some(Arc::new(Documents::new(kit, account.clone(), start.generation, Arc::clone(&self.documents))))
+            let (in_use, drawer) = (Arc::clone(&self.documents), Arc::clone(&self.page_drawer));
+            Some(Arc::new(Documents::new(kit, account.clone(), start.generation, in_use, drawer)))
         });
         bootstrap.documents = documents.as_ref().map(|documents| documents.bootstrap());
         let fence_of = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
@@ -2718,6 +2736,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.desk.credentials.account.set(account).ok();
+    }
+
+    fn draw_pages_with(&self, drawer: Arc<dyn PagePort>) {
+        self.page_drawer.set(drawer).ok();
     }
 
     fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {

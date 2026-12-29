@@ -7,7 +7,7 @@ use std::path::Path;
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
-use serde_json::Number;
+use serde_json::{Number, Value};
 
 use super::connectors::ConnectorLaunchFailure;
 use super::{PinnedFileKey, WireError};
@@ -604,7 +604,14 @@ pub enum DocumentAnswer {
     PythonEnvironment(DocumentPythonEnvironment),
     Environment(Box<DocumentEnvironment>),
     UserFiles(Vec<DocumentUserFile>),
-    NotRendered { code: RenderFault, detail: String },
+    /// The receipt of the pictures, as it lies beside them (`RenderReceipt`).
+    Rendered(Value),
+    NotRendered {
+        code: RenderFault,
+        detail: String,
+        /// What was made all the same (`DocumentArtifactRecord`).
+        artifact: Option<Value>,
+    },
     Failed(String),
 }
 
@@ -615,7 +622,17 @@ enum AnswerValue<'a> {
     PythonEnvironment(&'a DocumentPythonEnvironment),
     Environment(&'a DocumentEnvironment),
     UserFiles(&'a [DocumentUserFile]),
-    NotRendered { status: &'static str, code: RenderFault, detail: &'a str },
+    Rendered {
+        status: &'static str,
+        receipt: &'a Value,
+    },
+    NotRendered {
+        status: &'static str,
+        code: RenderFault,
+        detail: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        artifact: Option<&'a Value>,
+    },
 }
 
 /// The members of `codepuppy.document.host.reply` beside its `type` and `id`.
@@ -637,7 +654,10 @@ impl DocumentAnswer {
             Self::PythonEnvironment(environment) => AnswerValue::PythonEnvironment(environment),
             Self::Environment(environment) => AnswerValue::Environment(environment),
             Self::UserFiles(files) => AnswerValue::UserFiles(files),
-            Self::NotRendered { code, detail } => AnswerValue::NotRendered { status: "failed", code: *code, detail },
+            Self::Rendered(receipt) => AnswerValue::Rendered { status: "rendered", receipt },
+            Self::NotRendered { code, detail, artifact } => {
+                AnswerValue::NotRendered { status: "failed", code: *code, detail, artifact: artifact.as_ref() }
+            }
             Self::Failed(detail) => {
                 let sidecar_generation = generation.get();
                 return DocumentAnswerBody { sidecar_generation, ok: false, value: None, detail: Some(detail) };

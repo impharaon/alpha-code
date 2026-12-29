@@ -20,14 +20,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{Drawing, Drawn, OfficeFormat, PageFormat, PageZoom, Picture};
+use codepuppy_preview::{BesidePage, Drawing, Drawn, OfficeFormat, PageFormat, PageSize, PageZoom, Picture};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rune_objc::cf::NSString;
 use rune_objc::foundation::NSData;
@@ -41,6 +41,7 @@ use super::drawing::{laid, request};
 use super::page::{
     Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge,
 };
+use super::page_render::{FRAMES, PageCut, PageQuestion, WATCH, beside_page};
 use super::partitioned::app_origin_of;
 use super::{
     CaptureFrame, DRAWING_PAGE_CSP, DrawingFailure, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie,
@@ -148,6 +149,8 @@ thread_local! {
     static VIEWS: RefCell<BTreeMap<WebSurfaceHandle, View>> = const { RefCell::new(BTreeMap::new()) };
     /// The container the shell has for each of them. It may come before the view.
     static CONTAINERS: RefCell<BTreeMap<WebSurfaceHandle, Object>> = const { RefCell::new(BTreeMap::new()) };
+    /// The files pages wait for while they are read, each by a number of its own.
+    static TASKS: RefCell<BTreeMap<u64, Object>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// What `pick` takes from the view `handle`; `None` once it is closed.
@@ -248,6 +251,19 @@ pub(super) fn draws_formulas() -> bool {
         && has(c"WKSnapshotConfiguration", sel!(_setUsesTransparentBackground:))
 }
 
+/// The version of WebKit, as its bundle has it.
+pub(super) fn version() -> String {
+    autoreleasepool(|| {
+        let key = text("CFBundleVersion");
+        let (Some(view), Some(bundles)) = (class(c"WKWebView"), class(c"NSBundle")) else { return String::new() };
+        // SAFETY: a class has a bundle, which has a string or null for the key. Both may be asked on any thread.
+        unsafe {
+            let bundle: *mut AnyObject = msg_send![bundles, bundleForClass: view];
+            read(msg_send![bundle, objectForInfoDictionaryKey: key.as_objc_ptr()])
+        }
+    })
+}
+
 /// Whether this process is an application that runs its events: in any other nothing carries out an order,
 /// and nothing was ever drawn. The main thread says so; no other one asks the application.
 static APPLICATION: AtomicU8 = AtomicU8::new(NONE);
@@ -339,6 +355,9 @@ fn execute(order: Order) {
         }
         Order::PlayFrom { handle, seconds } => play_from(handle, seconds),
         Order::Draw { handle, drawing, done } => draw(handle, drawing, done),
+        Order::Ask { handle, asked, done } => ask(handle, &asked, done),
+        Order::Take { handle, cut, done } => take(handle, cut, done),
+        Order::Serve { task, address, found } => serve(task, &address, found),
         Order::Tell { handle, message, credit } => tell(handle, message.as_deref(), credit),
         Order::Destroy { handle } => destroy(handle),
         Order::Remove { store, done } => remove(store, done),
@@ -674,16 +693,29 @@ fn create(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<(Object, Ob
                 forURLScheme: scheme.as_objc_ptr()];
         }
         switch_off(msg_send![configuration.as_ptr(), preferences], policy.profile)?;
-        if policy.profile == app || policy.lays_out() {
+        let runs_scripts = policy.lays_out() || policy.renders_page();
+        if policy.profile == app || runs_scripts {
             let preferences: *mut AnyObject = msg_send![configuration.as_ptr(), preferences];
             let (): () = msg_send![preferences, _setPeerConnectionEnabled: NO];
+        }
+        if policy.renders_page() {
+            let preferences: *mut AnyObject = msg_send![configuration.as_ptr(), preferences];
+            // Nobody sees the page, and it is waited for: its timers go on as they would in a window. A system that
+            // has no such switch lets it take a little longer.
+            if msg_send![preferences, respondsToSelector: sel!(_setHiddenPageDOMTimerThrottlingEnabled:)] {
+                let (): () = msg_send![preferences, _setHiddenPageDOMTimerThrottlingEnabled: NO];
+            }
+            let controller: *mut AnyObject = msg_send![configuration.as_ptr(), userContentController];
+            add_script(controller, FRAMES, &page_world()?)?;
+            add_script(controller, WATCH, &bridge_world()?)?;
         }
         if policy.profile == app {
             install_bridge(msg_send![configuration.as_ptr(), userContentController], &delegate, policy)?;
         } else if policy.profile != wallet {
             let page: *mut AnyObject = msg_send![configuration.as_ptr(), defaultWebpagePreferences];
-            // The page that lays out Office documents runs its own scripts, which its CSP names.
-            let (): () = msg_send![page, setAllowsContentJavaScript: BOOL::from(policy.lays_out())];
+            // The page that lays out Office documents runs its own scripts, which its CSP names, and so does one that
+            // is drawn.
+            let (): () = msg_send![page, setAllowsContentJavaScript: BOOL::from(runs_scripts)];
         }
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
         let allocated: *mut AnyObject = msg_send![class(c"WKWebView")?, alloc];
@@ -706,7 +738,13 @@ fn create(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<(Object, Ob
     }
 }
 
-/// The world the bridge of an MCP App runs in, apart from every page.
+/// The world the scripts of a page run in.
+fn page_world() -> Option<Object> {
+    // SAFETY: returns the one there is.
+    unsafe { Retained::retain_raw(msg_send![class(c"WKContentWorld")?, pageWorld]) }
+}
+
+/// The world of the application, apart from every page. The bridge of an MCP App runs there.
 fn bridge_world() -> Option<Object> {
     let name = text(BRIDGE);
     // SAFETY: returns the world of that name, the same one every time.
@@ -716,12 +754,21 @@ fn bridge_world() -> Option<Object> {
 /// Puts the bridge in the trusted shell of the MCP App, and in none of its frames.
 fn install_bridge(controller: *mut AnyObject, delegate: &Object, policy: &SurfacePolicy) -> Option<()> {
     let (world, name) = (bridge_world()?, text(BRIDGE));
-    let source = text(&bridge_script(&app_origin_of(policy)?));
-    // SAFETY: the controller is the configuration's. It keeps the script and the handler.
+    // SAFETY: the controller is the configuration's. It keeps the handler.
     unsafe {
         let (): () = msg_send![controller, addScriptMessageHandler: delegate.as_ptr(),
             contentWorld: world.as_ptr(), name: name.as_objc_ptr()];
-        const AT_START: isize = 0;
+    }
+    add_script(controller, &bridge_script(&app_origin_of(policy)?), &world)
+}
+
+/// Has `source` run in `world` of every page `controller` is for, before the page has anything, and in none of its
+/// frames.
+fn add_script(controller: *mut AnyObject, source: &str, world: &Object) -> Option<()> {
+    const AT_START: isize = 0;
+    let source = text(source);
+    // SAFETY: the controller is that of a configuration. It keeps the script.
+    unsafe {
         let allocated: *mut AnyObject = msg_send![class(c"WKUserScript")?, alloc];
         let script: *mut AnyObject = msg_send![allocated, initWithSource: source.as_objc_ptr(),
             injectionTime: AT_START, forMainFrameOnly: YES, inContentWorld: world.as_ptr()];
@@ -938,9 +985,18 @@ fn play_from(handle: WebSurfaceHandle, seconds: u32) {
 /// Runs `body` in the page of `view`, with one named string if it needs one, and hands its answer to
 /// `answered`: a string, or nothing when there is none.
 fn ask_page(view: &Object, body: &str, given: Option<(&str, &str)>, answered: impl Fn(String) + 'static) {
-    let (Some(worlds), Some(dictionaries), Some(strings)) =
-        (class(c"WKContentWorld"), class(c"NSDictionary"), class(c"NSString"))
-    else {
+    ask_in(page_world(), view, body, given, answered);
+}
+
+/// The same in `world`.
+fn ask_in(
+    world: Option<Object>,
+    view: &Object,
+    body: &str,
+    given: Option<(&str, &str)>,
+    answered: impl Fn(String) + 'static,
+) {
+    let (Some(world), Some(dictionaries), Some(strings)) = (world, class(c"NSDictionary"), class(c"NSString")) else {
         return answered(String::new());
     };
     let done =
@@ -954,7 +1010,6 @@ fn ask_page(view: &Object, body: &str, given: Option<(&str, &str)>, answered: im
     // SAFETY: the dictionary keeps both strings, the call copies what it is given, and the block is kept
     // until it was called.
     unsafe {
-        let world: *mut AnyObject = msg_send![worlds, pageWorld];
         let arguments: *mut AnyObject = match &given {
             Some((name, value)) => {
                 msg_send![dictionaries, dictionaryWithObject: value.as_objc_ptr(), forKey: name.as_objc_ptr()]
@@ -962,8 +1017,39 @@ fn ask_page(view: &Object, body: &str, given: Option<(&str, &str)>, answered: im
             None => NIL,
         };
         msg_send![view.as_ptr(), callAsyncJavaScript: body.as_objc_ptr(), arguments: arguments, inFrame: NIL,
-            inContentWorld: world, completionHandler: done.as_ptr()]
+            inContentWorld: world.as_ptr(), completionHandler: done.as_ptr()]
     }
+}
+
+/// The view `handle` with its page. One whose process ended has none any more.
+fn with_page(handle: WebSurfaceHandle) -> Option<Object> {
+    open(handle, |open| open.page.is_some().then(|| open.view.clone())).flatten()
+}
+
+fn set_size(view: &Object, size: NSSize) {
+    // SAFETY: a view of this application takes any size.
+    unsafe { msg_send![view.as_ptr(), setFrameSize: size] }
+}
+
+/// Asks the page the assistant wrote in `handle` something. Its own scripts neither hear nor answer it.
+fn ask(handle: WebSurfaceHandle, asked: &PageQuestion, done: mpsc::Sender<String>) {
+    let Some(view) = with_page(handle) else { return };
+    if let Some(PageSize { width, height }) = asked.window {
+        set_size(&view, NSSize::new(f64::from(width), f64::from(height)));
+    }
+    ask_in(bridge_world(), &view, asked.script, Some(("given", &asked.given)), move |said| drop(done.send(said)));
+}
+
+/// Takes a picture of a part of that page.
+fn take(handle: WebSurfaceHandle, cut: PageCut, done: mpsc::Sender<CapturedImage>) {
+    let Some(view) = with_page(handle) else { return };
+    let PageCut { from, size: PageSize { width, height } } = cut;
+    let part = NSRect::new(NSPoint::new(0.0, from), NSSize::new(f64::from(width), f64::from(height)));
+    capture_page(&view, Some(part), [width, height], false, move |taken| {
+        if let Some(taken) = taken {
+            done.send(taken).ok();
+        }
+    });
 }
 
 fn is_drawing(policy: &SurfacePolicy) -> bool {
@@ -972,9 +1058,7 @@ fn is_drawing(policy: &SurfacePolicy) -> bool {
 
 /// Has the page in `handle` draw `drawing`, makes the view as large as that is, and tells `done` what it shows.
 fn draw(handle: WebSurfaceHandle, drawing: Drawing, done: mpsc::Sender<Result<Drawn, DrawingFailure>>) {
-    // One whose process ended has no page any more.
-    let view = open(handle, |open| open.page.is_some().then(|| open.view.clone())).flatten();
-    let (Some(view), Some(asked)) = (view, request(&drawing)) else {
+    let (Some(view), Some(asked)) = (with_page(handle), request(&drawing)) else {
         done.send(Err(DrawingFailure::NoPage)).ok();
         return;
     };
@@ -989,12 +1073,9 @@ fn draw(handle: WebSurfaceHandle, drawing: Drawing, done: mpsc::Sender<Result<Dr
             return drop(done.send(Err(DrawingFailure::NoPage)));
         };
         let [width, height] = laid.view().map(f64::from);
-        // SAFETY: a view of this application takes any size.
-        unsafe {
-            let (): () = msg_send![view.as_ptr(), setFrameSize: NSSize::new(width, height)];
-        }
+        set_size(&view, NSSize::new(width, height));
         let done = done.clone();
-        capture_page(&view, laid.pixels, true, move |image| {
+        capture_page(&view, None, laid.pixels, true, move |image| {
             let picture = image.map(|CapturedImage { width, height, rgba }| Picture { width, height, rgba });
             done.send(picture.map(|picture| laid.drawn(picture)).ok_or(DrawingFailure::Lost)).ok();
         });
@@ -1089,7 +1170,7 @@ fn delegate() -> Option<Object> {
             let of_two = |function: Two| std::mem::transmute::<Two, Imp>(function);
             let start = of_two(answer);
             class.add_method(sel!(webView:startURLSchemeTask:), start, c"v@:@@");
-            class.add_method(sel!(webView:stopURLSchemeTask:), of_two(ignore), c"v@:@@");
+            class.add_method(sel!(webView:stopURLSchemeTask:), of_two(stopped), c"v@:@@");
             class.add_method(sel!(webView:didCommitNavigation:), of_two(came), c"v@:@@");
             class.add_method(sel!(webView:didFinishNavigation:), of_two(finished), c"v@:@@");
             class.add_method(sel!(userContentController:didReceiveScriptMessage:), of_two(received), c"v@:@@");
@@ -1128,15 +1209,48 @@ fn delegate() -> Option<Object> {
 /// How WebKit takes the answer to a question it asked.
 type Answers = Block<dyn Fn(isize)>;
 
-extern "C-unwind" fn ignore(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject) {}
-
 /// A page asks its registered scheme for a document.
 extern "C-unwind" fn answer(_: *mut AnyObject, _: Sel, view: *mut AnyObject, task: *mut AnyObject) {
     // SAFETY: a scheme task has a request.
     let address = address_of(unsafe { msg_send![task, request] });
     let page = handle_of(view).and_then(|handle| open(handle, |open| open.page.clone()).flatten());
-    let found = page.and_then(|page| page.answer(&address));
-    respond(task, &address, found);
+    let found = page.as_ref().and_then(|page| page.answer(&address));
+    match page.and_then(|page| page.beside.clone()).filter(|_| found.is_none()) {
+        Some(beside) => look_beside(beside, task, address),
+        None => drop(respond(task, &address, found)),
+    }
+}
+
+/// Has another thread read the file at `address` beside a page, which waits for it as `task`: the disk may take its
+/// time.
+fn look_beside(beside: Arc<BesidePage>, task: *mut AnyObject, address: String) {
+    static NUMBERS: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the task is WebKit's, and it is kept before this returns.
+    let Some(kept) = (unsafe { Retained::retain_raw(task) }) else { return };
+    TASKS.with_borrow_mut(|tasks| tasks.insert(number, kept));
+    let asked = address.clone();
+    let read = move || {
+        let found = beside_page(&beside, &asked);
+        give(Order::Serve { task: number, address: asked, found });
+    };
+    if thread::Builder::new().name(String::from("page-file")).spawn(read).is_err() {
+        serve(number, &address, None);
+    }
+}
+
+/// Answers the page that waits as the task `number`, if it still does.
+fn serve(number: u64, address: &str, found: Option<Answer>) {
+    if let Some(task) = TASKS.with_borrow_mut(|tasks| tasks.remove(&number)) {
+        respond(task.as_ptr(), address, found);
+    }
+}
+
+/// A page waits for `task` no more. WebKit ends the application that answers it all the same.
+extern "C-unwind" fn stopped(_: *mut AnyObject, _: Sel, _view: *mut AnyObject, task: *mut AnyObject) {
+    let number = TASKS.with_borrow(|tasks| tasks.iter().find(|(_, kept)| kept.as_ptr() == task).map(|(at, _)| *at));
+    let kept = number.and_then(|number| TASKS.with_borrow_mut(|tasks| tasks.remove(&number)));
+    drop(kept);
 }
 
 /// Answers the scheme `task` for `address` with `found`, or that there is no such document.
@@ -1150,7 +1264,8 @@ fn respond(task: *mut AnyObject, address: &str, found: Option<Answer>) -> Option
     let values: Vec<*const AnyObject> = values.iter().map(NSString::as_objc_ptr).collect();
     let (url, version, body) = (url(address)?, text("HTTP/1.1"), NSData::with_bytes(&body));
     // SAFETY: names and values are as many, and the strings behind them live to the end of the function.
-    // The task is answered at once, before WebKit can stop it, in the order it demands.
+    // The task is answered at once or was not stopped until now, on the thread WebKit stops it on, in the order it
+    // demands.
     unsafe {
         let headers: *mut AnyObject = msg_send![class(c"NSDictionary")?, dictionaryWithObjects: values.as_ptr(),
             forKeys: names.as_ptr(), count: names.len()];
@@ -1301,7 +1416,7 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, n
         events.loaded(handle);
     }
     if let Some((frame, taken)) = capture {
-        capture_page(&view, [frame.pixel_width, frame.pixel_height], false, move |pixels| {
+        capture_page(&view, None, [frame.pixel_width, frame.pixel_height], false, move |pixels| {
             if let Some(pixels) = pixels {
                 taken.send(pixels).ok();
             }
@@ -1364,8 +1479,8 @@ extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObje
     let now = Instant::now();
     let Some(handle) = handle_of(view) else { return };
     let again = open(handle, |open| {
-        // Whoever has it draw finds it empty and opens another one.
-        if open.is_drawing() {
+        // Whoever has it draw finds it empty and opens another one, and whoever has it drawn hears that it is gone.
+        if open.is_drawing() || open.policy.renders_page() {
             open.page = None;
         }
         let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
@@ -1380,10 +1495,11 @@ extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObje
 
 // ── pixels ───────────────────────────────────────────────────────────────────────────────────
 
-/// Hands `taken` all that `view` shows, in a picture of `width` by `height` pixels, or nothing if there is none.
-/// `is_clear` leaves out what is behind the page, for a view that draws none.
+/// Hands `taken` all that `view` shows, or that `part` of it, in a picture of `width` by `height` pixels, or nothing if
+/// there is none. `is_clear` leaves out what is behind the page, for a view that draws none.
 fn capture_page(
     view: &Object,
+    part: Option<NSRect>,
     [width, height]: [u32; 2],
     is_clear: bool,
     taken: impl Fn(Option<CapturedImage>) + 'static,
@@ -1400,6 +1516,9 @@ fn capture_page(
         let scale: f64 = msg_send![screen, backingScaleFactor];
         if is_clear {
             let (): () = msg_send![configuration.as_ptr(), _setUsesTransparentBackground: YES];
+        }
+        if let Some(part) = part {
+            let (): () = msg_send![configuration.as_ptr(), setRect: part];
         }
         // The width is given in points of the screen.
         let width = f64::from(width) / if scale > 0.0 { scale } else { 1.0 };

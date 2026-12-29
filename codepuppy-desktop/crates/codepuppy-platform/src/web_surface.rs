@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -28,7 +29,8 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_preview::{
-    Drawing, DrawingFailure, Drawn, NativeTarget, NativeView, OfficeFormat, PageFormat, PageZoom, Snapshot,
+    Drawing, DrawingFailure, Drawn, NativeTarget, NativeView, OfficeFormat, PageFormat, PageSize, PageZoom, SealedPage,
+    Snapshot,
 };
 
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
@@ -43,11 +45,13 @@ mod native;
 #[path = "web_surface/webkit.rs"]
 mod native;
 mod page;
+mod page_render;
 mod partitioned;
 
 pub use drawing::DRAWING_LIBRARIES;
 pub use mcp_app::McpAppProxy;
 pub use page::{CapturedImage, PageEvents};
+pub use page_render::{PageCut, PageQuestion};
 pub use partitioned::{
     CaptureFrame, LoadedDocument, NativeSlotToken, PlatformWebSurfaceBackend, PreviewDocumentSource, WebSurfaceState,
 };
@@ -188,6 +192,12 @@ pub const MEDIA_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-s
 pub const DRAWING_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
      font-src data:; connect-src 'none'; img-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; \
      form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// CSP of a page the assistant wrote, while it becomes a picture. Its scripts are its own and those of the files
+/// beside it, which its scheme serves; nothing is loaded from anywhere else.
+pub const PAGE_RENDER_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' codepuppy-artifact-preview:; \
+     style-src 'unsafe-inline' codepuppy-artifact-preview:; img-src data: blob: codepuppy-artifact-preview:; \
+     font-src data: codepuppy-artifact-preview:; connect-src codepuppy-artifact-preview:; media-src 'none'; \
+     frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 /// MCP App messages the shell may forward before the host returns a credit.
 pub const MCP_APP_CREDIT_WINDOW: u16 = 1;
 /// Largest offscreen capture edge in CSS pixels.
@@ -412,10 +422,16 @@ pub struct SurfacePolicy {
 
 impl SurfacePolicy {
     /// Whether its page is one of the application's own, which lay out an Office document, play a recording or
-    /// draw a formula. No other page of a document runs a script.
+    /// draw a formula. No other page of a document runs a script, but for one that [is drawn](Self::renders_page).
     pub fn lays_out(&self) -> bool {
         let own = [OFFICE_LAYOUT_CSP, MEDIA_PAGE_CSP, DRAWING_PAGE_CSP];
         self.document_csp.as_deref().is_some_and(|csp| own.contains(&csp))
+    }
+
+    /// Whether its page is one the assistant wrote and has drawn. It runs scripts too, those of the page, and shows
+    /// nobody anything.
+    pub fn renders_page(&self) -> bool {
+        self.document_csp.as_deref() == Some(PAGE_RENDER_CSP)
     }
 
     /// Whether a top-level navigation to `url` stays inside this surface's scope.
@@ -478,6 +494,8 @@ pub enum SurfaceSpec {
     OffscreenHtmlCapture(OffscreenCaptureSpec),
     /// A capture of the page of the application that draws the formulas and diagrams of answers.
     DrawingPage,
+    /// A capture of a page the assistant wrote, which is seen in a window of this size at first. It runs its scripts.
+    PageRender(PageSize),
 }
 
 impl SurfaceSpec {
@@ -496,6 +514,7 @@ impl SurfaceSpec {
             Self::OfficeLayout => OFFICE_LAYOUT_CSP,
             Self::MediaPage => MEDIA_PAGE_CSP,
             Self::DrawingPage => DRAWING_PAGE_CSP,
+            Self::PageRender(_) => PAGE_RENDER_CSP,
             _ => HTML_PREVIEW_CSP,
         }
     }
@@ -505,7 +524,9 @@ impl SurfaceSpec {
             Self::WalletSession => WebSurfaceProfile::WalletSession,
             Self::McpAppSandbox(_) => WebSurfaceProfile::McpAppSandbox,
             Self::HtmlPreviewSandbox | Self::OfficeLayout | Self::MediaPage => WebSurfaceProfile::HtmlPreviewSandbox,
-            Self::OffscreenHtmlCapture(_) | Self::DrawingPage => WebSurfaceProfile::OffscreenHtmlCapture,
+            Self::OffscreenHtmlCapture(_) | Self::DrawingPage | Self::PageRender(_) => {
+                WebSurfaceProfile::OffscreenHtmlCapture
+            }
         }
     }
 }
@@ -648,12 +669,18 @@ pub fn policy_for(
             on_screen: true,
             capture: None,
         }),
-        SurfaceSpec::OffscreenHtmlCapture(_) | SurfaceSpec::DrawingPage => {
+        SurfaceSpec::OffscreenHtmlCapture(_) | SurfaceSpec::DrawingPage | SurfaceSpec::PageRender(_) => {
             let (name, capture) = match spec {
-                SurfaceSpec::OffscreenHtmlCapture(capture) => ("offscreen-capture", capture),
-                _ => ("drawing-page", &DRAWING_VIEW),
+                SurfaceSpec::OffscreenHtmlCapture(capture) => ("offscreen-capture", *capture),
+                // As large as it was asked for: whoever asks bounds it by the picture and by the time that may take.
+                SurfaceSpec::PageRender(PageSize { width, height }) => {
+                    ("page-render", OffscreenCaptureSpec { css_width: *width, css_height: *height, ..DRAWING_VIEW })
+                }
+                _ => ("drawing-page", DRAWING_VIEW),
             };
-            capture.validate()?;
+            if !matches!(spec, SurfaceSpec::PageRender(_)) {
+                capture.validate()?;
+            }
             Ok(SurfacePolicy {
                 profile,
                 partition: isolated(name),
@@ -666,7 +693,7 @@ pub fn policy_for(
                 file_urls: false,
                 rejected_origins: 0,
                 on_screen: false,
-                capture: Some(*capture),
+                capture: Some(capture),
             })
         }
     }
@@ -736,6 +763,23 @@ pub trait NativeWebViewBackend: Send + Sync {
     /// `within`. A backend that draws nothing has no such page.
     fn draw(&self, _: WebSurfaceHandle, _: &Drawing, _within: Duration) -> Result<Drawn, DrawingFailure> {
         Err(DrawingFailure::NoPage)
+    }
+    /// Opens `page` in the [`SurfaceSpec::PageRender`] in `handle`, and says when it is loaded. What says nothing and
+    /// ends could not be, here and below. A backend that draws nothing opens none.
+    fn open_page(&self, _: WebSurfaceHandle, _page: &SealedPage) -> Result<Receiver<()>, BackendFailure> {
+        Err(BackendFailure)
+    }
+    /// Asks that page something, apart from its own scripts, and hands over what it says.
+    fn ask_page(&self, _: WebSurfaceHandle, _: PageQuestion) -> Result<Receiver<String>, BackendFailure> {
+        Err(BackendFailure)
+    }
+    /// Takes a picture of a part of it, with a pixel for each of CSS.
+    fn take_page(&self, _: WebSurfaceHandle, _: PageCut) -> Result<Receiver<CapturedImage>, BackendFailure> {
+        Err(BackendFailure)
+    }
+    /// The version of what draws the pages.
+    fn version(&self) -> String {
+        String::new()
     }
     /// Keeps `cookie` in the persistent partition of the open surface `handle`, instead of the one that is
     /// there. A backend that has no place for it refuses it.

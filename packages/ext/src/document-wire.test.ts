@@ -30,6 +30,6 @@ test("the engine takes each answer and each notice of the host", () => {
   expect(isDocumentPythonEnvironment(answers["python-environment"].value)).toBeTrue()
   expect(isDocumentEnvironment(answers.environment.value)).toBeTrue()
   expect(answers["user-files"].value.every(isDocumentUserFile)).toBeTrue()
-  expect(isRenderResult(answers["not-rendered"].value)).toBeTrue()
+  for (const result of [answers.rendered, answers["not-rendered"], answers["changed-meanwhile"]]) expect(isRenderResult(result.value)).toBeTrue()
   expect(isDeferredDocumentCheck(ready.check)).toBeTrue()
 })

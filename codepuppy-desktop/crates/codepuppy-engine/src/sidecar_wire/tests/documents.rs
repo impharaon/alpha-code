@@ -152,9 +152,16 @@ fn the_document_tools_are_answered_and_told_in_the_words_of_the_engine() {
         DocumentUserFile::MessagePath { message: "msg_2".into(), path: "/u/repo/模板.docx".into() },
     ];
     assert_eq!(answer(DocumentAnswer::UserFiles(files)), expected("user-files"));
-    let not_rendered =
-        DocumentAnswer::NotRendered { code: RenderFault::SourceChanged, detail: "the page changed".into() };
-    assert_eq!(answer(not_rendered), expected("not-rendered"));
+    let not_rendered = |artifact| {
+        let (code, detail) = (RenderFault::SourceChanged, "the page changed".into());
+        answer(DocumentAnswer::NotRendered { code, detail, artifact })
+    };
+    assert_eq!(not_rendered(None), expected("not-rendered"));
+    // What a page of HTML became is said as its renderer has it.
+    let [made, receipt] = [("changed-meanwhile", "artifact"), ("rendered", "receipt")]
+        .map(|(name, part)| sample("toEngine", name)["value"][part].clone());
+    assert_eq!(not_rendered(Some(made)), expected("changed-meanwhile"));
+    assert_eq!(answer(DocumentAnswer::Rendered(receipt)), expected("rendered"));
     assert_eq!(answer(DocumentAnswer::Failed("the folder is not writable".into())), expected("refused"));
 
     let told = |notice| ts_body(&HostNotice::Document(notice).encode(&mut mux()).unwrap());

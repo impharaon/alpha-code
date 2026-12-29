@@ -7,8 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{Drawing, Drawn, PageFormat, PageZoom};
+use codepuppy_preview::{BesidePage, Drawing, Drawn, PageFormat, PageZoom};
 
+use super::page_render::{PageCut, PageQuestion};
 use super::partitioned::app_origin_of;
 use super::{
     CaptureFrame, DrawingFailure, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts,
@@ -84,6 +85,24 @@ pub(super) enum Order {
         drawing: Drawing,
         done: mpsc::Sender<Result<Drawn, DrawingFailure>>,
     },
+    /// Asks the page the assistant wrote something.
+    Ask {
+        handle: WebSurfaceHandle,
+        asked: PageQuestion,
+        done: mpsc::Sender<String>,
+    },
+    /// Takes a picture of a part of that page.
+    Take {
+        handle: WebSurfaceHandle,
+        cut: PageCut,
+        done: mpsc::Sender<CapturedImage>,
+    },
+    /// Answers the page that asked for the file at `address` beside it, and waits as `task`.
+    Serve {
+        task: u64,
+        address: String,
+        found: Option<Answer>,
+    },
     /// Gives the MCP App a message, a credit for the next one of its own, or both.
     Tell {
         handle: WebSurfaceHandle,
@@ -133,6 +152,8 @@ pub(super) struct Page {
     pub(super) capture: Cell<Option<(CaptureFrame, mpsc::Sender<CapturedImage>)>>,
     /// Who waits until it is loaded. Dropped without a word, it could not be.
     pub(super) loaded: Cell<Option<mpsc::Sender<()>>>,
+    /// The files beside a page the assistant wrote, which are read when it asks for them.
+    pub(super) beside: Option<Arc<BesidePage>>,
 }
 
 /// One document of a registered scheme.

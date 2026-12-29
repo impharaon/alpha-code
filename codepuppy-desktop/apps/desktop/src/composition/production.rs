@@ -958,14 +958,17 @@ pub fn production_ports(
     if let Some(libraries) = own_executable().and_then(|own| drawing_libraries(&own)) {
         web_views.draw_with(libraries);
     }
-    let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
+    let web_surfaces = Arc::new(ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH));
+    if let Some(engine) = &engine {
+        engine.draw_pages_with(web_surfaces.clone());
+    }
     ProductionPorts {
         clock,
         ids,
         secrets,
         process_endpoints,
         diagnostics,
-        web_surfaces: Arc::new(web_surfaces),
+        web_surfaces,
         web_pictures,
         browser,
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link), services }),

@@ -30,10 +30,11 @@ use std::{fmt, fs, io};
 use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_preview::{Drawing, Drawn, OfficeFormat, PageFormat, PageZoom};
+use codepuppy_preview::{Drawing, Drawn, OfficeFormat, PageFormat, PageZoom, SealedPage};
 
 use super::drawing::{DRAWING_PAGE, drawing_page};
 use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
+use super::page_render::{PageCut, PageQuestion, file_of_page, rendered_page_url};
 use super::{
     BackendFailure, CapturedImage, DRAWING_PAGE_CSP, DrawingFailure, HTML_PREVIEW_CSP, MCP_APP_SCHEME, MEDIA_PAGE_CSP,
     NativeWebViewBackend, NavigationScope, NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents,
@@ -296,9 +297,16 @@ impl PlatformWebSurfaceBackend {
         let answers = drawing_page(folder).ok_or(BackendFailure)?;
         let (loaded, is_there) = mpsc::channel();
         let loaded = Cell::new(Some(loaded));
-        let page = Page { url: url.to_owned(), answers, format: None, cookie: None, capture: Cell::default(), loaded };
+        let (url, capture) = (url.to_owned(), Cell::default());
+        let page = Page { url, answers, format: None, cookie: None, capture, loaded, beside: None };
         native::give(Order::Load { handle, page });
         is_there.recv_timeout(LOADED_WITHIN).map_err(|_| BackendFailure)
+    }
+
+    /// Whether `handle` is open for a page the assistant wrote, and somebody carries out what is asked of it.
+    fn asks_page(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
+        let is_open = self.open().surfaces.get(&handle).is_some_and(|state| state.policy.renders_page());
+        (is_open && native::runs()).then_some(()).ok_or(BackendFailure)
     }
 
     /// The pixels of the document the capture `handle` loaded last, in its [`CaptureFrame`]. Waits for
@@ -490,7 +498,8 @@ fn is_closed_profile(policy: &SurfacePolicy) -> bool {
             let csp = policy.document_csp.as_deref();
             let is_preview = policy.profile == WebSurfaceProfile::HtmlPreviewSandbox;
             let is_layout = policy.lays_out() && is_preview == (csp != Some(DRAWING_PAGE_CSP));
-            policy.network == NetworkAccess::None && (csp == Some(HTML_PREVIEW_CSP) || is_layout)
+            let is_page = policy.renders_page() && !is_preview;
+            policy.network == NetworkAccess::None && (csp == Some(HTML_PREVIEW_CSP) || is_layout || is_page)
         }
     };
     let offscreen = policy.profile == WebSurfaceProfile::OffscreenHtmlCapture;
@@ -576,7 +585,7 @@ fn page(policy: &SurfacePolicy, document: &LoadedDocument, cookie: Option<Sessio
         }
     }
     let (capture, loaded) = Default::default();
-    Page { url: document.url.clone(), answers, format, cookie, capture, loaded }
+    Page { url: document.url.clone(), answers, format, cookie, capture, loaded, beside: None }
 }
 
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
@@ -609,6 +618,44 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         drawn.recv_timeout(within).map_err(silent)?
     }
 
+    fn open_page(&self, handle: WebSurfaceHandle, sealed: &SealedPage) -> Result<mpsc::Receiver<()>, BackendFailure> {
+        self.asks_page(handle)?;
+        let url = rendered_page_url();
+        let answers = vec![file_of_page(url.clone(), "text/html; charset=utf-8", sealed.html.to_vec())];
+        let (loaded, is_there) = mpsc::channel();
+        let (capture, loaded) = (Cell::default(), Cell::new(Some(loaded)));
+        let beside = Some(Arc::clone(&sealed.beside));
+        let page = Page { url, answers, format: None, cookie: None, capture, loaded, beside };
+        native::give(Order::Load { handle, page });
+        Ok(is_there)
+    }
+
+    fn ask_page(
+        &self,
+        handle: WebSurfaceHandle,
+        asked: PageQuestion,
+    ) -> Result<mpsc::Receiver<String>, BackendFailure> {
+        self.asks_page(handle)?;
+        let (done, said) = mpsc::channel();
+        native::give(Order::Ask { handle, asked, done });
+        Ok(said)
+    }
+
+    fn take_page(
+        &self,
+        handle: WebSurfaceHandle,
+        cut: PageCut,
+    ) -> Result<mpsc::Receiver<CapturedImage>, BackendFailure> {
+        self.asks_page(handle)?;
+        let (done, taken) = mpsc::channel();
+        native::give(Order::Take { handle, cut, done });
+        Ok(taken)
+    }
+
+    fn version(&self) -> String {
+        native::version()
+    }
+
     fn tell_app(&self, handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
         native::give(Order::Tell { handle, message: message.map(str::to_owned), credit });
     }
@@ -620,7 +667,9 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         {
             let mut open = self.open();
             let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(name);
-            if taken || !is_closed_profile(policy) {
+            // The scripts of a page the assistant wrote need the switches that keep them in.
+            let is_kept_in = !policy.renders_page() || native::lays_out();
+            if taken || !is_closed_profile(policy) || !is_kept_in {
                 return Err(BackendFailure);
             }
             let slot = policy.on_screen.then(|| {
@@ -644,8 +693,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        // The page that draws answers who asked it.
-        let events = events.filter(|_| own_page(policy) != Some(DRAWING_PAGE));
+        // The page that draws answers who asked it, and so does one that is drawn.
+        let events = events.filter(|_| own_page(policy) != Some(DRAWING_PAGE) && !policy.renders_page());
         let store = persistent.then(|| self.store_of(name));
         native::give(Order::Create { handle, policy: Box::new(policy.clone()), store, events });
         Ok(())

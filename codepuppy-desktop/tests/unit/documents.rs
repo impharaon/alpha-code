@@ -17,7 +17,10 @@ use codepuppy_engine::sidecar_wire::{
     DocumentCheckReport, DocumentIssue, DocumentKind, DocumentRenderRequest, OfficeTrial, OfficeTrialFault,
     OfficeTrialOutcome, OfficeTrialReceipt, PinnedFileKey, UninspectedPage,
 };
-use codepuppy_preview::{CancellationToken, DrawnSlides, PreviewRequestId, SlidesJob};
+use codepuppy_preview::{
+    CancellationToken, DrawnSlides, PageMeasure, PageTrouble, Picture, PreviewRequestId, SealedPage, SlidesJob,
+    UnseenPage,
+};
 use codepuppy_storage::resolve_data_layout;
 use serde_json::json;
 
@@ -44,6 +47,7 @@ fn json_at(path: impl AsRef<Path>) -> Value {
 struct Bench {
     root: PathBuf,
     in_use: Arc<InUse>,
+    drawer: PageDrawer,
 }
 
 impl Drop for Bench {
@@ -59,7 +63,8 @@ impl Bench {
         let name = format!("cp-documents-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         fs::create_dir_all(root.join("project")).unwrap();
-        let bench = Self { root: fs::canonicalize(root).unwrap(), in_use: Arc::default() };
+        let root = fs::canonicalize(root).unwrap();
+        let bench = Self { root, in_use: Arc::default(), drawer: Arc::default() };
         let listed = json!([{ "path": "templates/a.docx", "sha256": bench.asset("templates/a.docx", "a template") }]);
         let templates = json!({ "docx": listed[0] });
         let list = json!({ "schemaVersion": 1, "files": listed, "templates": templates });
@@ -154,7 +159,7 @@ impl Bench {
     fn engine_of(&self, account: &str, generation: u64, room: usize) -> Engine {
         let account = AccountPartition::Account { account_id: AccountId::new(account).unwrap() };
         let (generation, in_use) = (EngineGeneration::new(generation), Arc::clone(&self.in_use));
-        let documents = Documents::new(self.kit(), account, generation, in_use);
+        let documents = Documents::new(self.kit(), account, generation, in_use, Arc::clone(&self.drawer));
         let (tells, told) = mpsc::sync_channel(room);
         documents.speak_by(Box::new(move |notice| tells.send(notice).unwrap()));
         let engine = Engine { documents: Arc::new(documents), told };
@@ -202,7 +207,7 @@ impl Engine {
     }
 
     fn asks(&self, asked: &DocumentRequest) -> DocumentAnswer {
-        self.documents.answer(asked, &Asking { may_write: &|_| true, user_files: &|_| Ok(Vec::new()) })
+        self.documents.answer(asked, &Asking { request: 1, may_write: &|_| true, user_files: &|_| Ok(Vec::new()) })
     }
 
     fn environment(&self, caller: DocumentCaller) -> Result<DocumentEnvironment, String> {
@@ -405,7 +410,8 @@ fn a_chat_is_told_why_it_makes_no_documents() {
     let bench = Bench::new(b"image");
     let engine = bench.engine(7);
     let caller = || DocumentRequest::Environment { caller: bench.caller() };
-    let closed = Asking { may_write: &|path| !path.ends_with(".document-output"), user_files: &|_| Ok(Vec::new()) };
+    let may_write = |path: &Path| !path.ends_with(".document-output");
+    let closed = Asking { request: 1, may_write: &may_write, user_files: &|_| Ok(Vec::new()) };
     let refused = engine.documents.answer(&caller(), &closed);
     assert_eq!(refused, DocumentAnswer::Failed(String::from("document work root is a protected location")));
     assert_eq!(names(&bench.root.join("project")), Vec::<String>::new());
@@ -707,6 +713,89 @@ fn what_the_model_saw_counts_for_the_pages_it_was_shown() {
     assert!(!job.join("check.json").exists());
     assert_eq!(record(&report), "kept");
     assert_eq!(json_at(job.join("check.json")), serde_json::to_value(&report).unwrap());
+}
+
+/// A page that never gets ready. It says when it was opened.
+struct NeverReady(mpsc::SyncSender<()>);
+
+struct Waits(SealedPage);
+
+impl PagePort for NeverReady {
+    fn version(&self) -> String {
+        String::from("1")
+    }
+
+    fn open_unseen<'a>(&'a self, page: SealedPage) -> Result<Box<dyn UnseenPage + 'a>, PageTrouble> {
+        self.0.send(()).unwrap();
+        Ok(Box::new(Waits(page)))
+    }
+}
+
+impl UnseenPage for Waits {
+    fn measured(&mut self) -> Result<PageMeasure, PageTrouble> {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.0.stop.is_cancelled() {
+            assert!(Instant::now() < deadline, "nobody ended it");
+            thread::sleep(Duration::from_millis(2));
+        }
+        Err(PageTrouble::Over)
+    }
+
+    fn canvas(&mut self, _: PageSize) -> Result<Picture, PageTrouble> {
+        Err(PageTrouble::NoView)
+    }
+
+    fn piece(&mut self, _: u32, _: PageSize) -> Result<Picture, PageTrouble> {
+        Err(PageTrouble::NoView)
+    }
+
+    fn blocked(&mut self) -> Result<Vec<String>, PageTrouble> {
+        Err(PageTrouble::NoView)
+    }
+}
+
+/// A page of HTML is drawn for an engine as long as that is there, and what kept it from being drawn is told in the words
+/// of the engine.
+#[test]
+fn a_page_that_is_drawn_ends_with_the_engine_that_asked_for_it() {
+    let bench = Bench::new(b"image");
+    let engine = bench.engine(7);
+    let documents = Arc::clone(&engine.documents);
+    let page = bench.root.join("project/page.html");
+    let source = write(&page, "<p>");
+    let asked = |source_sha256| {
+        let request = DocumentRenderRequest {
+            kind: DocumentKind::Html,
+            path: page.to_str().unwrap().to_owned(),
+            output_path: None,
+            dpi: None,
+            viewport: None,
+            template_path: None,
+        };
+        let (caller, check_id) = (bench.caller(), String::from("chk_1"));
+        let input = Box::new(PageRender { caller, check_id, revision: 0, request, source_sha256 });
+        let host = Asking { request: 1, may_write: &|_| true, user_files: &|_| Ok(Vec::new()) };
+        match documents.answer(&DocumentRequest::RenderPage { input }, &host) {
+            DocumentAnswer::NotRendered { code, detail, artifact } => (code, detail, artifact.is_some()),
+            other => panic!("{other:?}"),
+        }
+    };
+    let nothing_draws = String::from("this computer does not draw pages of HTML now");
+    assert_eq!(asked(source), (RenderFault::Runtime, nothing_draws, false));
+
+    let (opens, opened) = mpsc::sync_channel(1);
+    assert!(bench.drawer.set(Arc::new(NeverReady(opens))).is_ok());
+    assert_eq!(asked(Sha256Digest::hash_bytes(b"another")).0, RenderFault::SourceChanged);
+    assert!(opened.try_recv().is_err(), "it is not opened");
+    let late = (RenderFault::Timeout, String::from("HTML document rendering timeout"), true);
+    thread::scope(|scope| {
+        let waits = scope.spawn(|| asked(source));
+        opened.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(documents.close(), EndState::Ended);
+        assert_eq!(waits.join().unwrap(), late);
+    });
+    assert_eq!(asked(source).0, RenderFault::Timeout);
+    assert!(opened.try_recv().is_err(), "nothing is opened for an engine that is gone");
 }
 
 /// The office program is never fetched for a preview, and the engine is not asked without it. What it says it made is

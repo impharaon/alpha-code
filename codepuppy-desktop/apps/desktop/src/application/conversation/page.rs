@@ -89,7 +89,7 @@ impl HostCore {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             let folder = state.chat.as_ref().map(|chat| &chat.directory);
             let files = |opened: &_, made: &[_]| self.files_of_turn(timeline.session_id(), opened, (folder, made));
-            props.turns = conversation_binding::turns(&props, timeline, models, hour, files);
+            props.turns = conversation_binding::turns(&props, snapshot, timeline, models, hour, files);
             conversation_binding::say_when_plans_return(&mut props, |at| self.shell.offset_at(at), &catalog);
         }
         if let Some(session) = &props.session {

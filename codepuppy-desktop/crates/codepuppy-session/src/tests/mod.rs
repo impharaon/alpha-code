@@ -27,6 +27,7 @@ mod record;
 mod recovery;
 mod rows;
 mod service;
+mod stopped;
 mod taken_back;
 mod tier;
 mod timeline;

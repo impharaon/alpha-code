@@ -50,9 +50,9 @@ fn what_begins_a_turn_keeps_its_place_in_its_chat_and_waits_for_no_other() {
 
     sessions.snapshot.outgoing.get_mut(&first).unwrap().retry_at_ms = Some(RetryWait::UntilUser);
     assert_eq!(going(&mut sessions), [(String::from("ses_1"), true)], "and what is behind it waits");
-    sessions.turn_answered(&summary("ses_1"));
+    sessions.turn_answered(&summary("ses_1"), Ok(()));
     assert_eq!((going(&mut sessions), follows(&sessions)), (vec![(String::from("ses_1"), false)], [false, true]));
-    sessions.turn_answered(&revert);
+    sessions.turn_answered(&revert, Ok(()));
     assert_eq!((going(&mut sessions), follows(&sessions)), (Vec::new(), [false, false]));
 }
 

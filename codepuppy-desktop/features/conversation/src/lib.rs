@@ -542,6 +542,8 @@ pub struct TurnView {
     pub kept: Option<u64>,
     /// Whether the last answer is whole.
     pub is_whole: bool,
+    /// Whether the user stopped it, also where its engine was gone before it said so.
+    pub is_stopped_by_user: bool,
     /// The files it left.
     pub files: Vec<TurnFileView>,
 }

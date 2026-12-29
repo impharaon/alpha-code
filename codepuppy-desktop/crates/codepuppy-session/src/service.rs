@@ -45,7 +45,8 @@ use crate::outgoing::{ActiveStep, ChatWas, LeavingStep, OutgoingPlace, OutgoingR
 use crate::prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
-    AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
+    AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, PartPayload, SessionTimeline,
+    TimelineEvent,
 };
 use crate::tool_display::{ToolDisplaySnapshotV1, ToolProvenance, TrustedBindingSet};
 use crate::unsent::beside::Lifted;
@@ -680,6 +681,7 @@ impl SessionService {
             _ => None,
         };
         let is_all_carried_out = event.event == TimelineEvent::ExecutionIdle;
+        let is_stopped = matches!(event.event, TimelineEvent::PartUpserted { part: PartPayload::Stopped(_), .. });
         let is_turn_ended = matches!(
             event.event,
             TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted | TimelineEvent::ExecutionCutOff
@@ -747,6 +749,9 @@ impl SessionService {
             if is_all_carried_out {
                 self.snapshot.unsent.summaries.remove(&session);
             }
+            if is_stopped {
+                self.snapshot.finds_who_stopped(&session);
+            }
             if is_turn_ended {
                 self.snapshot.forgets_what_was_carried_out(&session);
                 self.retry_waiting_revert(&session);
@@ -786,6 +791,7 @@ impl SessionService {
         }
         self.look_for_commands(&session);
         self.snapshot.finds_what_was_called(&session);
+        self.snapshot.finds_who_stopped(&session);
         self.snapshot.forgets_what_was_carried_out(&session);
         self.settle_undone(&session);
         report.needs_another_snapshot |= self.reconcile_moving_from_history(&session);

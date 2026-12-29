@@ -495,6 +495,10 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
     };
     let sent = ViewProps { sending: vec![next], submission: SubmissionState::Sending, ..page };
     assert!(find(&runtime(&sent), CUT_OFF).is_none(), "the next one is not cut off");
+    let mut theirs = state(ExecutionView::CutOff);
+    theirs.turns.get_mut(&message("msg_1")).unwrap().is_stopped_by_user = true;
+    let rt = runtime(&theirs);
+    assert!(shows(&rt, "已由你停止") && !shows(&rt, "这一轮已中断"), "its engine was gone right after the press");
 
     // While another one is still tried there is nothing to press.
     let rt = runtime(&state(ExecutionView::Disconnected { pending_reconcile: true }));
@@ -651,6 +655,7 @@ fn timed() -> ViewProps {
         tokens: Some(24_000),
         kept: Some(72),
         is_whole: true,
+        is_stopped_by_user: false,
         files: Vec::new(),
     };
     let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };

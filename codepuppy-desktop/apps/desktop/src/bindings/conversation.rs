@@ -612,7 +612,12 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
         let called = Some(row.message).filter(|message| message.role == MessageRole::User);
         let called = called.and_then(|message| session.called(message));
-        timeline_row(row, called, &viewport.session, calls, is_writing)
+        let message = row.message;
+        let mut shown = timeline_row(row, called, &viewport.session, calls, is_writing);
+        if let TimelineItemView::Stopped { by_user } = &mut shown.item {
+            *by_user = session.is_stopped_by_user(message);
+        }
+        shown
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -667,10 +672,11 @@ fn turn_file(TurnFile { path, name, much, is_there }: TurnFile) -> TurnFileView 
     TurnFileView { path, name, much, opens: is_there }
 }
 
-/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is, and
-/// `files` which files the turn left that a message began, and whose calls say that they made some.
+/// What there is to say of the turns `page` has of the chat `timeline`, but for their rows. `hour` is the time of day
+/// where the user is, and `files` which files the turn left that a message began, and whose calls say that they made some.
 pub fn turns(
     page: &ViewProps,
+    session: &SessionSnapshot,
     timeline: &SessionTimeline,
     models: &ModelsSnapshot,
     hour: impl Fn(UtcTimestamp) -> String,
@@ -688,6 +694,7 @@ pub fn turns(
             tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
             kept: tokens.and_then(|tokens| tokens.kept()),
             is_whole: span.ended.is_some(),
+            is_stopped_by_user: timeline.message(&row.message).is_some_and(|begun| session.is_stopped_by_user(begun)),
             files: files(&row.message, &made).into_iter().map(turn_file).collect(),
         };
         (row.message.clone(), view)
@@ -1407,17 +1414,19 @@ pub fn figures_view(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId};
+    use codepuppy_contracts::entities::{
+        AccountEpoch, CanonicalToolId, EngineGeneration, InboxItemId, TurnId, WindowId,
+    };
     use codepuppy_contracts::models::{ModelId, ModelKey, ProviderId};
     use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
-        PartPayload, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
+        PartPayload, StoppedPart, TextPart, TimelineEvent, TokenCount, TurnErrorPart,
     };
     use codepuppy_session::tool_display::TrustedBindingSet;
-    use codepuppy_session::{InboxEvent, QueuedPrompt};
+    use codepuppy_session::{InboxEvent, QueuedPrompt, SessionService, UnsentTexts};
     use codepuppy_ui::{ChoiceLabel, Locale};
     use feature_account::{PlanView, QuotaView};
     use serde_json::{Value, json};
@@ -1554,7 +1563,8 @@ mod tests {
                 };
                 if opened == &message(1) { much.map(file).into() } else { Vec::new() }
             };
-            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()), left)
+            let hour = |at: UtcTimestamp| format!("hour of {}", at.epoch_millis());
+            turns(&page, &SessionSnapshot::default(), &chat, &models, hour, left)
         };
         let file = |much, opens| {
             let (path, name) = (String::from("docs/a.md"), String::from("a.md"));
@@ -1569,6 +1579,7 @@ mod tests {
             tokens: Some(1_234),
             kept: Some(75),
             is_whole: true,
+            is_stopped_by_user: false,
             files: vec![file(FileMuch::Bytes(9), true), file(FileMuch::Lines { added: 0, removed: 2 }, false)],
         };
         let second = TurnView {
@@ -1581,6 +1592,7 @@ mod tests {
             tokens: None,
             kept: None,
             is_whole: false,
+            is_stopped_by_user: false,
             files: Vec::new(),
         };
         let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
@@ -1588,6 +1600,73 @@ mod tests {
         // A page that begins within a turn says who wrote it, and not when it was asked.
         let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), files: Vec::new(), ..first };
         assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
+    }
+
+    /// The engine stores of a turn that it was stopped, and not by whom. What an earlier run kept of the press says that,
+    /// for the end of the turn and for one that has none as its engine was gone.
+    #[test]
+    fn a_turn_the_user_stopped_in_an_earlier_run_is_shown_as_theirs() {
+        let chat = SessionId::new("ses_1").unwrap();
+        let turn = |number| Some(TurnId::new(message(number).as_str()).unwrap());
+        let mut earlier = SessionService::new();
+        for (seq, event) in (1..).zip([
+            TimelineEvent::MessageStarted { message_id: message(1), role: MessageRole::User, turn_id: turn(1) },
+            TimelineEvent::ExecutionStarted { turn_id: turn(1) },
+        ]) {
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+            assert_eq!(earlier.apply_live_event(chat.clone(), event), LiveOutcome::Applied);
+        }
+        earlier.apply(codepuppy_session::Command::RequestStop { session: chat.clone() }).unwrap();
+        let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+
+        let stored = |number, of, role, payload| HistoryMessage {
+            id: message(number),
+            role,
+            turn_id: turn(of),
+            facts: MessageFacts::default(),
+            parts: vec![HistoryPart { id: PartId::new(format!("prt_{number}")).unwrap(), payload }],
+        };
+        let asks = |number| {
+            let text = String::from("写一篇");
+            stored(number, number, MessageRole::User, PartPayload::Text(TextPart { text }))
+        };
+        let ends = |number, of| {
+            stored(number, of, MessageRole::Assistant, PartPayload::Stopped(StoppedPart { by_user: false }))
+        };
+        let history = HistorySnapshot {
+            generation: EngineGeneration::new(1),
+            seq: EventSeq::new(1),
+            messages: vec![asks(1), ends(2, 1), asks(3), ends(4, 3)],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: None,
+            last_model: None,
+        };
+        let mut sessions = SessionService::new();
+        sessions.apply_history(chat.clone(), history).unwrap();
+        sessions.apply(codepuppy_session::Command::UnsentRead { texts }).unwrap();
+        let (snapshot, models) = (sessions.snapshot(), ModelsSnapshot::initial(AccountEpoch::new(1)));
+        let calls = Calls {
+            opened: &BTreeSet::new(),
+            asked: &BTreeSet::new(),
+            models: &models,
+            child_waits: &|_| false,
+            installs: &|_| panic!("nothing was called"),
+            picture: &|_| panic!("nothing was called"),
+            sign_in: &|_| panic!("nothing was called"),
+        };
+        let mut page = ViewProps::new(Some(chat.clone()));
+        let viewport = ViewportKey { window: WindowId::new(1), session: chat.clone() };
+        show_rows(&mut page, snapshot, &viewport, calls);
+        let ends = page.timeline.iter().filter_map(|row| match row.item {
+            TimelineItemView::Stopped { by_user } => Some(by_user),
+            _ => None,
+        });
+        assert_eq!(ends.collect::<Vec<_>>(), [true, false], "nobody knows of the other one");
+        let timeline = snapshot.timeline(&chat).unwrap();
+        let told = turns(&page, snapshot, timeline, &models, |_| String::new(), |_, _| Vec::new());
+        assert_eq!([1, 3].map(|number| told[&message(number)].is_stopped_by_user), [true, false]);
     }
 
     #[test]

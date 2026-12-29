@@ -99,6 +99,7 @@ use codepuppy_extensions::governance::{
     HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
     ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
+use codepuppy_extensions::heard::{Heard, PartKey};
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::host_names::{Part, host_names};
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
@@ -1118,8 +1119,8 @@ pub struct ExtensionsHost {
     last_seen: UtcTimestamp,
     /// What the engines that run have read of the packages.
     loads: Loads,
-    /// What an engine said last of each part that is more than read, by its package and entry.
-    seen: HashMap<(PackageKey, String), Seen>,
+    /// What they said of each part that is more than read.
+    heard: Heard,
     /// What the engines said of the language services, which they start by themselves.
     languages: LanguageServices,
     services: CustomizationServices,
@@ -1402,7 +1403,7 @@ impl ExtensionsHost {
             looks: 0,
             last_seen: now,
             loads: Loads::default(),
-            seen: HashMap::new(),
+            heard: Heard::default(),
             languages: LanguageServices::default(),
             services: CustomizationServices::default(),
             runtime: None,
@@ -1510,12 +1511,6 @@ impl ExtensionsHost {
         self.services.launcher.as_ref()?.present()
     }
 
-    /// Keeps what an engine `seen` says of the part `entry` of the package `key`. Returns whether that is news.
-    fn hear(&mut self, key: &PackageKey, entry: &str, seen: Seen) -> bool {
-        let part = (key.clone(), entry.to_owned());
-        seen.takes_over(self.seen.get(&part), self.present()) && self.seen.insert(part, seen) != Some(seen)
-    }
-
     /// What asks the engine that runs how the connectors are that are on; what it says is for
     /// [`Self::engine_said`]. `None` when none is on, or no engine runs.
     pub fn ask_engine(&self) -> Option<impl FnOnce() -> Vec<ConnectorWord> + Send + 'static> {
@@ -1541,7 +1536,7 @@ impl ExtensionsHost {
         let now = self.now_in_use();
         said.into_iter().fold(false, |is_news, ConnectorWord { package, entry, seen }| {
             let word = Begun { package, entry, step: BegunStep::Word(seen) };
-            now.holds(&word) && self.hear(&word.package, &word.entry, seen) || is_news
+            now.holds(&word) && self.heard.hear((word.package, word.entry), seen, self.present()) || is_news
         })
     }
 
@@ -1553,8 +1548,7 @@ impl ExtensionsHost {
             LedgerComponentKind::HostPlugin => code_of(entry)?,
             _ => return None,
         };
-        let seen = self.seen.get(&(key.clone(), id.to_owned()));
-        Some(seen.map_or(Works::Unseen, |seen| seen.now(self.present(), &revision)))
+        Some(self.heard.works(&(key.clone(), id.to_owned()), &revision, self.present()))
     }
 
     /// How `package` stands.

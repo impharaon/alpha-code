@@ -958,6 +958,14 @@ pub enum HostCodeError {
     TransactionFailed,
 }
 
+impl HostCodeError {
+    /// Whether the package is held back: the user did not agree to it, or its code broke. That the host knows by itself;
+    /// anything else keeps an engine from code that may run.
+    pub const fn is_held(self) -> bool {
+        matches!(self, Self::ConsentRequired | Self::ProjectUntrusted | Self::Quarantined)
+    }
+}
+
 /// Reply to a [`HostCodeBeginRequest`]: admitted with an attempt id, or refused with a reason.
 /// On the wire it is the `result` of `HostCodeBeginReply`: `{ ok: true, attemptId }` or
 /// `{ ok: false, code }`.

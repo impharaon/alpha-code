@@ -105,68 +105,31 @@ impl ExtensionsHost {
         at: UtcTimestamp,
     ) -> HostCodeBeginReply {
         self.observe(at);
-        match self.admit_host_code(generation, request, at) {
-            Ok(attempt) => HostCodeBeginReply::admitted(attempt),
-            Err(reason) => {
-                self.code_refused(generation, (&request.package_id, &request.scope_key, &request.entry_id), reason);
-                HostCodeBeginReply::refused(reason)
+        let admitted = self.admit_host_code(generation, request, at);
+        let folder = &request.directory;
+        match (&admitted, self.code_called(&request.package_id, &request.scope_key, &request.entry_id)) {
+            (Ok(_), Some((part, _))) => self.heard.let_in(generation, part, folder.clone()),
+            (Err(reason), Some((part, revision))) if !reason.is_held() => {
+                self.heard.kept_out(generation, part, folder.clone(), revision);
             }
+            (_, _) => {}
         }
+        admitted.map_or_else(HostCodeBeginReply::refused, HostCodeBeginReply::admitted)
     }
 
-    /// Takes in that the engine of `generation` does not run the code `entry` of the package it calls by this id and
-    /// scope, and why. What the user did not agree to, and what broke, is known here already; anything else keeps that
-    /// engine from code that may run. Returns whether it is news.
-    fn code_refused(
-        &mut self,
-        generation: EngineGeneration,
-        (package, scope_key, entry): (&PackageId, &str, &str),
-        reason: HostCodeError,
-    ) -> bool {
-        let is_held = matches!(
-            reason,
-            HostCodeError::ConsentRequired | HostCodeError::ProjectUntrusted | HostCodeError::Quarantined
-        );
-        let code = || {
-            let package = self.package_called(package, scope_key)?;
-            let code = package.entries.iter().find(|known| id_of(known) == Some(entry)).and_then(code_of)?;
-            Some((key_of(package)?, code))
-        };
-        let Some((key, revision)) = code().filter(|_| !is_held) else { return false };
-        self.hear(&key, entry, Seen { by: Some(generation), revision, works: Works::NotLoaded })
-    }
-
-    /// Takes in which plugins the engine of `generation` does not run in some folder, `now` that it says so. It takes one
-    /// off that list as soon as it may run its code, and from then on that is as its loads went. Returns whether any of
-    /// it is news.
+    /// Takes in which plugins the engine of `generation` does not run in some folder, `now` that it says so. Returns
+    /// whether that is news.
     pub fn code_refused_now(&mut self, generation: EngineGeneration, now: &[PluginRefusal]) -> bool {
-        let mut is_news = false;
-        let mut listed = HashSet::new();
-        for one in now {
-            let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
-            is_news |= self.code_refused(generation, code, one.code);
-            let key = self.package_called(&one.package_id, &one.scope_key).and_then(key_of);
-            listed.extend(key.map(|key| (key, one.entry_id.clone())));
-        }
-        let is_off = |part: &(PackageKey, String), seen: &Seen| {
-            seen.by == Some(generation) && seen.works == Works::NotLoaded && !listed.contains(part)
-        };
-        let off = self.seen.iter().filter(|(part, seen)| is_off(part, seen)).map(|(part, _)| part.clone());
-        for part in off.collect::<Vec<_>>() {
-            self.seen.remove(&part);
-            let of_it = self
-                .attempts
-                .values()
-                .filter(|load| load.generation == generation && load.package == part.0 && load.entry_id == part.1);
-            let runs = |load: &&HostCodeAttemptRecord| {
-                self.supervisor.attempt(&load.attempt).is_some_and(|known| known.phase.runs())
-            };
-            for attempt in of_it.filter(runs).map(|load| load.attempt.clone()).collect::<Vec<_>>() {
-                self.see_loaded(&attempt);
-            }
-            is_news = true;
-        }
-        is_news
+        let may_run = now.iter().filter(|one| !one.code.is_held());
+        let code = may_run.filter_map(|one| self.code_called(&one.package_id, &one.scope_key, &one.entry_id)).collect();
+        self.heard.listed(generation, code, self.present())
+    }
+
+    /// The code `entry` of the package an engine calls by this id and scope, with what stands for it as it is installed.
+    fn code_called(&self, id: &PackageId, scope_key: &str, entry: &str) -> Option<(PartKey, Sha256Digest)> {
+        let package = self.package_called(id, scope_key)?;
+        let code = package.entries.iter().find(|known| id_of(known) == Some(entry)).and_then(code_of)?;
+        Some(((key_of(package)?, entry.to_owned()), code))
     }
 
     /// The installed package the engine calls by this id and scope.
@@ -268,7 +231,8 @@ impl ExtensionsHost {
             None => false,
         };
         if let Some(revision) = entry.filter(is_it).and_then(code_of) {
-            self.hear(&package, &entry_id, Seen { by: Some(generation), revision, works: Works::Yes });
+            let seen = Seen { by: Some(generation), revision, works: Works::Yes };
+            self.heard.hear((package, entry_id), seen, self.present());
         }
     }
 

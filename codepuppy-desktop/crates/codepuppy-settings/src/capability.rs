@@ -29,10 +29,15 @@ use crate::sha256::revision_of;
 
 mod draft;
 mod merge;
+mod written;
 
 pub use draft::CapabilityDraft;
 pub use merge::ClashingPlace;
 use merge::Merged;
+pub use written::{
+    Written, WrittenAgent, WrittenChange, WrittenConnector, WrittenEffect, WrittenKind, WrittenMode, WrittenRef,
+    WrittenRule,
+};
 
 /// The top-level capability members an edit may touch, spelled as OpenCode 2 reads them. The
 /// retired singular `agent` is never written: the engine projection reports it as a legacy
@@ -160,6 +165,8 @@ pub struct CapabilityDocument {
     pub text: String,
     /// Whether it is one capability document. What the user broke by hand has no effect until it is mended.
     pub is_usable: bool,
+    /// The connectors and agents it has; none while it is not usable.
+    pub written: Written,
 }
 
 impl std::fmt::Debug for CapabilityDocument {
@@ -274,8 +281,17 @@ fn typed_values(text: &str) -> Result<BTreeMap<CapabilityKey, Value>, Capability
 }
 
 fn shown(loaded: Loaded) -> CapabilityDocument {
-    let is_usable = view_of(&loaded).is_ok();
-    CapabilityDocument { revision: loaded.revision, text: loaded.text, is_usable }
+    let members = parse_object(&loaded.text).ok();
+    let (is_usable, written) = (members.is_some(), members.as_ref().map(Written::of).unwrap_or_default());
+    CapabilityDocument { revision: loaded.revision, text: loaded.text, is_usable, written }
+}
+
+/// Why an edit of the member `key` in the document of `revision` was refused.
+fn refused(error: EditError, key: CapabilityKey, revision: &RevisionToken) -> CapabilityEditError {
+    match error {
+        EditError::Duplicate(_) => CapabilityEditError::AmbiguousKey { key, revision: revision.clone() },
+        EditError::Document(_) => CapabilityEditError::Malformed { revision: revision.clone() },
+    }
 }
 
 /// Serial coordinator of the user capability document.
@@ -338,10 +354,7 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
                 CapabilityEdit::Set { value, .. } => set_member(&text, key.member(), value),
                 CapabilityEdit::Remove { .. } => remove_member(&text, key.member()),
             };
-            text = next.map_err(|error| match error {
-                EditError::Duplicate(_) => CapabilityEditError::AmbiguousKey { key, revision: loaded.revision.clone() },
-                EditError::Document(_) => CapabilityEditError::Malformed { revision: loaded.revision.clone() },
-            })?;
+            text = next.map_err(|error| refused(error, key, &loaded.revision))?;
         }
         let next = view_of(&Loaded { raw: loaded.raw.clone(), text: text.clone(), revision: loaded.revision.clone() })?;
         if let Some(key) = added_plugin(&current.values, &next.values) {
@@ -351,6 +364,17 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
             return Ok(CapabilityEditSuccess { view: current, changed: false });
         }
         Ok(CapabilityEditSuccess { view: view_of(&self.commit(text)?)?, changed: true })
+    }
+
+    /// Makes `change` to the entry `of` as it is stored by now. Only its own place is written: what the user typed
+    /// elsewhere in the document meanwhile stands.
+    pub fn change_written(&self, of: &WrittenRef, change: WrittenChange) -> Result<(), CapabilityEditError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let loaded = self.load()?;
+        view_of(&loaded)?;
+        let next = written::changed(&loaded.text, of, change);
+        let next = next.map_err(|error| refused(error, of.kind.key(), &loaded.revision))?;
+        if next == loaded.text { Ok(()) } else { self.commit(next).map(|_| ()) }
     }
 
     /// Writes `text` and reads it back; anything but exactly those bytes on disk is a failure.
@@ -722,6 +746,37 @@ mod tests {
         assert_eq!(stored["agents"], reviewer, "the edit lands where OpenCode 2 reads agents");
         assert_eq!(stored["agent"], json!({ "old": {} }), "the user's legacy member is not rewritten");
         assert_eq!(service.read().unwrap().values[&CapabilityKey::Agents], reviewer);
+    }
+
+    #[test]
+    fn an_entry_is_changed_in_the_document_as_it_is_stored_by_then() {
+        let service = CapabilityEditService::new(Memory::with(USER_DOC));
+        let docs = WrittenRef { kind: WrittenKind::Connector, name: String::from("docs") };
+        let is_on = || service.read_document().unwrap().written.is_on(&docs);
+        assert_eq!(is_on(), Some(true));
+        // Somebody typed elsewhere in it since the page showed it: that stands.
+        let typed = USER_DOC.replace("\"manual\"", "\"auto\"");
+        *service.ports.file.lock().unwrap() = Some(typed.clone().into_bytes());
+        service.change_written(&docs, WrittenChange::Switch { is_on: false }).unwrap();
+        assert_eq!(is_on(), Some(false));
+        let stored = service.ports.text().unwrap();
+        assert_eq!(stored, typed.replace("\"remote\" }", "\"remote\", \"disabled\": true }"));
+        service.change_written(&docs, WrittenChange::Switch { is_on: false }).unwrap();
+        assert_eq!(service.ports.commits(), 1, "it is off already");
+        service.change_written(&docs, WrittenChange::Remove).unwrap();
+        assert_eq!((is_on(), service.ports.text().unwrap().contains("// pinned")), (None, true));
+
+        // What could not be stored is told, and a document nobody can read is left as it is.
+        *service.ports.fault.lock().unwrap() = Some("definite");
+        *service.ports.file.lock().unwrap() = Some(typed.clone().into_bytes());
+        let failed = service.change_written(&docs, WrittenChange::Remove).unwrap_err();
+        assert!(matches!(failed, CapabilityEditError::WriteFailed { .. }), "{failed:?}");
+        let broken = "{ \"mcp\": { \"servers\": { \"docs\": {} }";
+        let service = CapabilityEditService::new(Memory::with(broken));
+        assert_eq!(service.read_document().unwrap().written, Written::default());
+        let refused = service.change_written(&docs, WrittenChange::Remove).unwrap_err();
+        assert!(matches!(refused, CapabilityEditError::Malformed { .. }), "{refused:?}");
+        assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(broken), 0));
     }
 
     #[test]

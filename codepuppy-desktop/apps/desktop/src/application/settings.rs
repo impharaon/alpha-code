@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
-use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError};
+use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, Written};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
@@ -204,6 +204,8 @@ impl WindowMemory {
 pub(super) enum SettingsEffect {
     /// Read the capability document again.
     ReadCapability,
+    /// It was read behind a change of it.
+    CapabilityRead(Result<CapabilityDocument, CapabilityEditError>),
 }
 
 impl SettingsScope {
@@ -283,6 +285,16 @@ impl SettingsScope {
     /// Whether what is stored as the capability document, as last read, has no effect.
     pub(super) fn is_configuration_broken(&self) -> bool {
         self.writer.capability.is_broken()
+    }
+
+    /// The connectors and agents the user has in the capability document, as the engines go by it.
+    pub(super) const fn written(&self) -> &Written {
+        self.writer.capability.written()
+    }
+
+    /// What edits it, once there is one to edit.
+    pub(super) fn capabilities(&self) -> Option<Arc<DesktopCapabilities>> {
+        self.writer.capability.service()
     }
 
     /// Reads the capability document, once there is one to edit.
@@ -487,13 +499,6 @@ impl Own<'_, SettingsScope> {
         }
     }
 
-    /// The data root was emptied. Returns whether a window shows the capability document.
-    fn capability_cleared(&mut self) -> bool {
-        self.writer.capability.reset();
-        let is_shown = |part: &mut SettingsWindow| part.section == SettingsSectionTab::Tools;
-        self.windows().into_iter().any(|window| self.window(window).is_some_and(is_shown))
-    }
-
     /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
     /// the save lands; a refused one stays as typed and the page says why.
     fn save_capability(&mut self, window: WindowId, text: String) -> Result<Job<SettingsScope>, HostError> {
@@ -528,8 +533,8 @@ impl Own<'_, SettingsScope> {
 
     /// The capability document as it was read now, by which the engines that run are to work when they can.
     fn capability_read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>, effects: &mut Effects) {
-        if found.as_ref().is_ok_and(|document| document.is_usable) {
-            effects.look_again(ExtensionsEffect::FollowConfiguration);
+        if let Some(usable) = found.as_ref().ok().filter(|document| document.is_usable) {
+            effects.look_again(ExtensionsEffect::FollowConfiguration(usable.written.connectors_on()));
         }
         self.writer.capability.read(found);
     }
@@ -550,6 +555,9 @@ impl HostCore {
     pub(super) fn settings_effect(&mut self, effect: SettingsEffect) -> Result<(), HostError> {
         match effect {
             SettingsEffect::ReadCapability => self.observe_capability(),
+            SettingsEffect::CapabilityRead(found) => {
+                return self.with_own::<SettingsScope, _>(|own, effects| own.capability_read(found, effects)).1;
+            }
         }
         Ok(())
     }
@@ -764,15 +772,13 @@ impl HostCore {
         self.absorb_memory(jobs);
     }
 
-    /// The data root was emptied: every window reads the memory again, and the capability document when it
-    /// shows it.
+    /// The data root was emptied: every window reads the memory and the capability document again.
     pub(super) fn settings_cleared(&mut self) {
         self.settings.memory_context_seq = 0;
         self.settings.memory_context_error = None;
         self.observe_memory(None);
-        if self.own::<SettingsScope>().capability_cleared() {
-            self.observe_capability();
-        }
+        self.settings.writer.capability.reset();
+        self.observe_capability();
     }
 
     // ── the capability document ──────────────────────────────────────────────────────────────

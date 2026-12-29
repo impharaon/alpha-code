@@ -122,6 +122,7 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason, Unrecorded,
 };
+use codepuppy_extensions::written::WrittenConnectors;
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
@@ -353,6 +354,8 @@ pub struct ExtensionsView {
     pub skills: Vec<AskedSkill>,
     /// From when the user's own configuration counts as it is stored.
     pub configuration: InEffect,
+    /// How the connectors work that are on in it, by name.
+    pub written: BTreeMap<String, Works>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
@@ -457,17 +460,29 @@ impl ConnectorLaunch {
     }
 }
 
-/// What an engine said of a connector of a package.
-pub struct ConnectorWord {
-    package: PackageKey,
-    entry: String,
-    seen: Seen,
+/// What an engine said of a connector.
+pub enum ConnectorWord {
+    OfPackage {
+        package: PackageKey,
+        entry: String,
+        seen: Seen,
+    },
+    /// Of the one of this name in the user's own configuration.
+    Written(String, Seen),
 }
 
 impl ConnectorWord {
     pub fn is_starting(&self) -> bool {
-        self.seen.works == Works::Loading
+        let (Self::OfPackage { seen, .. } | Self::Written(_, seen)) = self;
+        seen.works == Works::Loading
     }
+}
+
+/// How an engine says connectors are, each in the place of the one it was asked about.
+pub struct ListedConnectors {
+    pub by: EngineGeneration,
+    pub of_packages: Vec<Works>,
+    pub written: Vec<Works>,
 }
 
 fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) -> Option<&'a RuntimeEntry> {
@@ -514,9 +529,10 @@ pub trait ConnectorLauncher: Send + Sync {
         None
     }
 
-    /// How the engine that runs now says each of `on` is, and which engine that is. One it has not taken up as it is
-    /// set now it says nothing of. Runs off the frame, starts nothing and keeps no engine from ending.
-    fn listed(&self, _on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
+    /// How the engine that runs now says each of `on` is, and each connector the user has in the configuration
+    /// themselves under a name of `written`. One it has not taken up as it is set now it says nothing of. Runs off the
+    /// frame, starts nothing and keeps no engine from ending.
+    fn listed(&self, _on: &[ConnectorLaunch], _written: &[String]) -> Option<ListedConnectors> {
         None
     }
 
@@ -1088,6 +1104,8 @@ pub struct ExtensionsHost {
     roots: Option<PackageRoots>,
     /// Whether the engines that run work by the user's own configuration, which they load with the packages.
     configuration: ConfigurationUse,
+    /// The connectors in it.
+    written: WrittenConnectors,
     supervisor: HostCodeSupervisor,
     /// The latest time this host was told, for changes asked for without one.
     last_seen: UtcTimestamp,
@@ -1373,6 +1391,7 @@ impl ExtensionsHost {
             store,
             roots,
             configuration: ConfigurationUse::default(),
+            written: WrittenConnectors::default(),
             supervisor,
             looks: 0,
             last_seen: now,
@@ -1495,28 +1514,39 @@ impl ExtensionsHost {
     /// [`Self::engine_said`]. `None` when none is on, or no engine runs.
     pub fn ask_engine(&self) -> Option<impl FnOnce() -> Vec<ConnectorWord> + Send + 'static> {
         let launcher = self.services.launcher.clone().filter(|launcher| launcher.present().is_some())?;
-        let on = Some(self.launches()).filter(|on| !on.is_empty())?;
+        let on = self.launches();
+        // Of what it has not loaded yet it would say how that was before.
+        let is_loaded = self.reads_configuration() == Works::Unseen;
+        let (names, written): (Vec<_>, Vec<_>) = self.written.on().clone().into_iter().filter(|_| is_loaded).unzip();
+        if on.is_empty() && names.is_empty() {
+            return None;
+        }
         Some(move || {
-            let Some((by, works)) = launcher.listed(&on) else { return Vec::new() };
-            let said = on.iter().zip(works).filter_map(|(launch, works)| {
-                let revision = setup_of(&launch.package, launch.entry()?);
-                let seen = Seen { by: Some(by), revision, works };
-                Some(ConnectorWord {
-                    package: key_of(&launch.package)?,
-                    entry: launch.connector.entry_id.clone(),
-                    seen,
-                })
+            let Some(listed) = launcher.listed(&on, &names) else { return Vec::new() };
+            let seen = |revision, works| Seen { by: Some(listed.by), revision, works };
+            let of_packages = on.iter().zip(listed.of_packages).filter_map(|(launch, works)| {
+                let seen = seen(setup_of(&launch.package, launch.entry()?), works);
+                let (package, entry) = (key_of(&launch.package)?, launch.connector.entry_id.clone());
+                Some(ConnectorWord::OfPackage { package, entry, seen })
             });
-            said.collect()
+            let written = names.into_iter().zip(written).zip(listed.written);
+            let written = written.map(|((name, revision), works)| ConnectorWord::Written(name, seen(revision, works)));
+            of_packages.chain(written).collect()
         })
     }
 
     /// Takes in what the engine `said` of what still is on. Returns whether any of it is news.
     pub fn engine_said(&mut self, said: Vec<ConnectorWord>) -> bool {
         let now = self.now_in_use();
-        said.into_iter().fold(false, |is_news, ConnectorWord { package, entry, seen }| {
-            let word = Begun { package, entry, step: BegunStep::Word(seen) };
-            now.holds(&word) && self.hear(&word.package, &word.entry, seen) || is_news
+        said.into_iter().fold(false, |is_news, word| {
+            let is_new = match word {
+                ConnectorWord::OfPackage { package, entry, seen } => {
+                    let word = Begun { package, entry, step: BegunStep::Word(seen) };
+                    now.holds(&word) && self.hear(&word.package, &word.entry, seen)
+                }
+                ConnectorWord::Written(name, seen) => self.written.hear(&name, seen, self.present()),
+            };
+            is_new || is_news
         })
     }
 
@@ -1556,13 +1586,26 @@ impl ExtensionsHost {
         }
     }
 
-    /// Has the engines that run load the user's own configuration, where it says something else by now.
-    pub fn follow_configuration(&mut self) {
-        let Some(launcher) = self.services.launcher.clone() else { return };
+    /// Has the engines that run load the user's own configuration, where it says something else by now. The connectors
+    /// that are on in it are those of `written`. Returns whether these are others than before.
+    pub fn follow_configuration(&mut self, written: BTreeMap<String, Sha256Digest>) -> bool {
+        let are_others = self.written.now_on(written);
+        let Some(launcher) = self.services.launcher.clone() else { return are_others };
         let builtin = self.builtin().engine_config();
         if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
             // It is no other code of a package, so the engine that runs can load it.
             self.configuration.asked(launcher.load_packages(builtin, false));
+        }
+        are_others
+    }
+
+    /// How far the engine that runs works by the user's own configuration as it is stored: nothing is to be said of that
+    /// where it does.
+    const fn reads_configuration(&self) -> Works {
+        match self.configuration.in_effect() {
+            InEffect::Now => Works::Unseen,
+            InEffect::OnceIdle => Works::Loading,
+            InEffect::NextMessage | InEffect::NextStart => Works::NotLoaded,
         }
     }
 
@@ -1879,6 +1922,7 @@ impl ExtensionsHost {
             in_chats: self.chat_installs.in_chats(|account| self.installs.is_here(account)),
             skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
+            written: self.written.works(self.present(), self.reads_configuration()),
             turned: self.turns.turned().to_vec(),
             builtin: self.builtin().clone(),
             is_not_loaded: self.loads.is_behind(),
@@ -2143,6 +2187,7 @@ impl ExtensionsHost {
         self.shelf = std::mem::take(&mut previous.shelf);
         self.installs.follow(&mut previous.installs);
         self.sign_ins = std::mem::take(&mut previous.sign_ins);
+        self.written = std::mem::take(&mut previous.written);
         self.runtime = previous.runtime.take();
         self.runtime.iter().for_each(|runtime| runtime.retire(|_| true));
         // Whoever was told of a skill counts on what changes about it after that.

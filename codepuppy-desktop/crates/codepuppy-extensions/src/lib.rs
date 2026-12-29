@@ -47,6 +47,7 @@
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
 //! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
+//! * [`written`]: the connectors the user wrote into the configuration themselves, and what engines say of them.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -99,6 +100,7 @@ pub mod skill_consent;
 pub mod standing;
 pub mod supervisor;
 pub mod wants;
+pub mod written;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};

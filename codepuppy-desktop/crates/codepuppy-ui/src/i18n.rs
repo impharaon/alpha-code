@@ -1623,6 +1623,21 @@ messages! {
     CustomizationScopeProject = "customization.scope.project" { zh: "当前项目", en: "This project" }
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
+    CustomizationWrittenReady = "customization.written.ready" { zh: "已开启，可以使用", en: "Enabled and ready to use" }
+    CustomizationSelfMade = "customization.written.self-made" { zh: "自建", en: "Self-authored" }
+    CustomizationNoDescription = "customization.written.no-description" {
+        zh: "尚未填写说明",
+        en: "No description provided"
+    }
+    CustomizationModePrimary = "customization.mode.primary" { zh: "可直接选用", en: "Pick it directly" }
+    CustomizationModeSubagent = "customization.mode.subagent" {
+        zh: "由其它助手调用",
+        en: "Called by other assistants"
+    }
+    CustomizationModeAll = "customization.mode.all" {
+        zh: "可直接选用，也可由其它助手调用",
+        en: "Pick it directly or let other assistants call it"
+    }
     CustomizationSearchConnectors = "customization.search.connectors" { zh: "搜索连接器", en: "Search connectors" }
     CustomizationSearchSkills = "customization.search.skills" { zh: "搜索技能", en: "Search skills" }
     CustomizationSearchAgents = "customization.search.agents" { zh: "搜索助手", en: "Search agents" }

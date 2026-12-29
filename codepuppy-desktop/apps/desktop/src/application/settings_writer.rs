@@ -25,6 +25,7 @@ use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityDraft, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
+    Written,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
@@ -154,6 +155,8 @@ pub struct CapabilityDesk {
     service: Option<Arc<DesktopCapabilities>>,
     /// The document as last read; `None` until a window asked for it.
     stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
+    /// The connectors and agents of the last one that had an effect, by which the engines go on.
+    written: Written,
     /// The texts on their way to the disk.
     saving: Vec<(WindowId, String)>,
 }
@@ -186,7 +189,14 @@ impl CapabilityDesk {
 
     /// The document was read again.
     pub fn read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>) {
+        if let Some(usable) = found.as_ref().ok().filter(|document| document.is_usable) {
+            self.written.clone_from(&usable.written);
+        }
         self.stored = Some(found);
+    }
+
+    pub const fn written(&self) -> &Written {
+        &self.written
     }
 
     /// The text of the document, which is what is typed over; the reason why there is none while none was read.

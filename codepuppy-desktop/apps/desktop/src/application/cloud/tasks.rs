@@ -82,7 +82,7 @@ fn shows_standalone(state: &WindowState) -> bool {
         && match state.parts.extensions().shown() {
             Shown::List => state.parts.extensions().channel() == CustomizationChannel::Connectors,
             Shown::Package(_) | Shown::Offer { .. } => true,
-            Shown::Part { .. } => false,
+            Shown::Part { .. } | Shown::Written(_) => false,
         }
 }
 
@@ -197,7 +197,7 @@ impl HostCore {
                 let offered = view.catalog.iter().find(|offer| offer.definition.id == *package);
                 (package, part.as_deref(), offered.map(|offer| &offer.definition.cloud))
             }
-            Shown::List | Shown::Part { .. } => return Vec::new(),
+            Shown::List | Shown::Part { .. } | Shown::Written(_) => return Vec::new(),
         };
         entries
             .into_iter()

@@ -7,7 +7,7 @@ use codepuppy_automation::LocalZone;
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_extensions::admission::LedgerEntryKind;
-use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
+use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS, is_agent};
 use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
 use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
@@ -23,8 +23,11 @@ use codepuppy_extensions::foreign_import::{
 use codepuppy_extensions::language_service::LanguageState;
 use codepuppy_extensions::own_connector::OwnConnectorRefusal;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
-use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
+use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Standing, Unagreed, Works};
 use codepuppy_models::BaseUrlRejection;
+use codepuppy_settings::{
+    Written as WrittenEntries, WrittenAgent, WrittenEffect, WrittenKind, WrittenMode, WrittenRef, WrittenRule,
+};
 use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::{Status, ToastLook};
 use codepuppy_ui::i18n::I18nCatalog;
@@ -34,7 +37,7 @@ use feature_customization::{
     ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
     InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
     PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
-    ToolRule, ViewProps,
+    ToolRule, ViewProps, Written, WrittenView,
 };
 
 use super::automation::past_label;
@@ -161,6 +164,8 @@ pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
 /// What of the host the page shows, beside what is the window's own.
 pub struct Known<'a> {
     pub view: &'a ExtensionsView,
+    /// What the user wrote into the configuration themselves.
+    pub written: &'a WrittenEntries,
     /// How far the installed packages were read.
     pub ledger: Reading,
     pub catalog: Reading,
@@ -271,11 +276,67 @@ fn connector(held: &HeldConnector) -> ConnectorView {
             ConnectorWait::Key => ConnectorNeed::Key,
             ConnectorWait::SignIn => ConnectorNeed::SignIn,
         }),
-        failed_at: match held.standing.works {
-            Works::Failed(Some(failure)) => failure_words(failure),
-            _ => None,
-        },
+        failed_at: failed_at(held.standing.works),
     }
+}
+
+fn failed_at(works: Works) -> Option<Message> {
+    if let Works::Failed(Some(failure)) = works { failure_words(failure) } else { None }
+}
+
+/// What the user wrote into the configuration themselves, by name. An agent that is called like one of the engine is a
+/// change of that, which is listed as such.
+fn written(known: &Known<'_>) -> Vec<WrittenView> {
+    let view = |entry, description: &str, is_on, works| WrittenView {
+        entry,
+        description: first_line(description),
+        status: status(Standing::of_written(is_on, works).state()),
+        failed_at: failed_at(works),
+    };
+    let connectors = known.written.connectors.iter().map(|own| {
+        let works = known.view.written.get(&own.name).copied().unwrap_or(Works::Unseen);
+        view(Written::Connector(own.name.clone()), "", own.is_on, works)
+    });
+    let agents = known.written.agents.iter().filter(|own| !is_agent(&own.name));
+    let agents = agents.map(|own| view(Written::Agent(own.name.clone()), &own.description, own.is_on, Works::Unseen));
+    let mut entries: Vec<_> = connectors.chain(agents).collect();
+    entries.sort_by_cached_key(|own| own.entry.name().to_lowercase());
+    entries
+}
+
+/// What an agent of the user's own says of itself, for its page.
+fn written_text(agent: &WrittenAgent) -> PartText {
+    let rule = |own: &WrittenRule| RuleView {
+        tool: own.tool.clone(),
+        pattern: (own.resource != "*").then(|| own.resource.clone()),
+        rule: match own.effect {
+            WrittenEffect::Allow => ToolRule::Allowed,
+            WrittenEffect::Ask => ToolRule::Asked,
+            WrittenEffect::Deny => ToolRule::Denied,
+        },
+    };
+    PartText {
+        instruction: agent.instruction.clone(),
+        rules: agent.rules.iter().map(rule).collect(),
+        mode: Some(match agent.mode {
+            WrittenMode::Primary => Message::CustomizationModePrimary,
+            WrittenMode::Subagent => Message::CustomizationModeSubagent,
+            WrittenMode::All => Message::CustomizationModeAll,
+        }),
+        model: agent.model.clone(),
+        effort: agent.variant.clone(),
+        turns: agent.steps,
+        ..PartText::default()
+    }
+}
+
+/// What the page calls `entry`, as the settings domain does.
+pub fn written_ref(entry: &Written) -> WrittenRef {
+    let (kind, name) = match entry {
+        Written::Connector(name) => (WrittenKind::Connector, name),
+        Written::Agent(name) => (WrittenKind::Agent, name),
+    };
+    WrittenRef { kind, name: name.clone() }
 }
 
 fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&str) -> bool) -> AboutPackage {
@@ -368,6 +429,7 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
         memory: agent.memory.clone(),
         turns: agent.turns,
         skills: agent.skills.iter().map(title).collect(),
+        mode: None,
     }
 }
 
@@ -419,6 +481,9 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     }
     let part = match (shown, window.shown()) {
         (Some(row), Shown::Part { part, .. }) => part_text(&row.package, part),
+        (_, Shown::Written(name)) => {
+            known.written.agents.iter().find(|own| own.name == *name).map(written_text).unwrap_or_default()
+        }
         _ => PartText::default(),
     };
 
@@ -488,6 +553,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         search: window.search().to_owned(),
         installed: packages,
         ledger: if view.is_unsure && known.ledger == Reading::Known { Reading::Failed } else { known.ledger },
+        written: written(known),
         builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
         builtin_text: window.builtin_text().to_owned(),
         offers: offers.collect(),

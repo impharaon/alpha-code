@@ -52,7 +52,7 @@ use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn,
+    ConnectorSignIns, ConnectorTurn, ListedConnectors,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -128,6 +128,17 @@ const fn listed_of(listed: Option<&EngineConnector>) -> ListedConnector {
             ConnectorState::NeedsAuth => ListedConnector::NeedsSignIn,
             ConnectorState::Failed => ListedConnector::Failed,
         },
+    }
+}
+
+/// How the engine says that the connector is which it lists as `found`.
+fn said_by(found: &EngineConnector) -> Works {
+    match found.state {
+        ConnectorState::Connected => Works::Yes,
+        ConnectorState::Pending => Works::Loading,
+        ConnectorState::NeedsAuth => Works::NeedsSignIn,
+        ConnectorState::Failed => Works::Failed(found.why().and_then(ConnectorFailure::in_words)),
+        ConnectorState::Disabled => Works::Unseen,
     }
 }
 
@@ -613,9 +624,10 @@ impl EngineConnectors {
         ask_again
     }
 
-    /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in.
-    fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch]) -> Vec<Works> {
-        let mut said = vec![Vec::new(); on.len()];
+    /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in, and of each connector
+    /// that is there under a name of `written` and came with no package, by the folders it has open.
+    fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch], written: &[String]) -> ListedConnectors {
+        let (mut said, mut own) = (vec![Vec::new(); on.len()], vec![Vec::new(); written.len()]);
         for folder in self.folders(engine).unwrap_or_default() {
             let is_owned = |launch: &ConnectorLaunch| {
                 let Some(name) = name_of(launch) else { return false };
@@ -629,7 +641,10 @@ impl EngineConnectors {
             let here = on.iter().zip(&mut said).filter(|(launch, _)| counts(launch, &folder, on) && is_owned(launch));
             let mut here = here.peekable();
             // One request for all of them, and none where there is nothing to hear of.
-            let Some(Ok(listed)) = here.peek().map(|_| engine.connectors(&folder)) else { continue };
+            if here.peek().is_none() && written.is_empty() {
+                continue;
+            }
+            let Ok(listed) = engine.connectors(&folder) else { continue };
             for (launch, said) in here {
                 let Some(name) = name_of(launch) else { continue };
                 let found = listed.get(name);
@@ -641,23 +656,24 @@ impl EngineConnectors {
                     said.push(self.works(engine.generation(), launch, found));
                 }
             }
+            for (name, own) in written.iter().zip(&mut own) {
+                let is_the_users = |found: &&EngineConnector| {
+                    self.registrations().is_the_users(&place_of(engine, name, &folder), listed_of(Some(found)))
+                };
+                own.extend(listed.get(name).filter(is_the_users).map(said_by));
+            }
         }
-        said.into_iter().map(Works::of_folders).collect()
+        let works = |said: Vec<Vec<Works>>| said.into_iter().map(Works::of_folders).collect();
+        ListedConnectors { by: engine.generation(), of_packages: works(said), written: works(own) }
     }
 
     /// How the connector of `launch` is that the engine of `generation` lists as `found`. A program that waits for its
     /// first use it lists as connected: what it offers is there, and it starts with that use
     /// (`packages/core/src/mcp/codepuppy-first-use.ts`).
     fn works(&self, generation: EngineGeneration, launch: &ConnectorLaunch, found: &EngineConnector) -> Works {
-        match found.state {
-            // It answers without the application it works in, too, which the user may open any time.
-            ConnectorState::Connected if self.missed_app(generation, launch).is_some() => Works::Unseen,
-            ConnectorState::Connected => Works::Yes,
-            ConnectorState::Pending => Works::Loading,
-            ConnectorState::NeedsAuth => Works::NeedsSignIn,
-            ConnectorState::Failed => Works::Failed(found.why().and_then(ConnectorFailure::in_words)),
-            ConnectorState::Disabled => Works::Unseen,
-        }
+        // It answers without the application it works in, too, which the user may open any time.
+        let misses_app = found.state == ConnectorState::Connected && self.missed_app(generation, launch).is_some();
+        if misses_app { Works::Unseen } else { said_by(found) }
     }
 
     /// Runs `call` on the engine that runs now, if any does.
@@ -986,10 +1002,8 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.running_generation()
     }
 
-    fn listed(&self, on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
-        let generation = self.present()?;
-        let works = self.0.engine.glance(generation, |engine| self.0.listed(engine, on))?;
-        Some((generation, works))
+    fn listed(&self, on: &[ConnectorLaunch], written: &[String]) -> Option<ListedConnectors> {
+        self.0.engine.glance(self.present()?, |engine| self.0.listed(engine, on, written))
     }
 
     /// An engine that starts later is told in every folder it opens ([`Self::opened`]).

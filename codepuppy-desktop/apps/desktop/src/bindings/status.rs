@@ -226,10 +226,10 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
     match error {
         CapabilityEditError::ReadFailed(failure) => read_error(*failure),
         CapabilityEditError::NotText { .. } => Message::SettingsCapabilityNoText,
-        CapabilityEditError::Malformed { .. } | CapabilityEditError::NotAnObject { .. } => {
-            Message::SettingsCapabilityBroken
-        }
-        CapabilityEditError::InvalidText
+        // The page that has its text says what to do about it.
+        CapabilityEditError::Malformed { .. }
+        | CapabilityEditError::NotAnObject { .. }
+        | CapabilityEditError::InvalidText
         | CapabilityEditError::InvalidValue { .. }
         | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
         CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,

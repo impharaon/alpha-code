@@ -21,6 +21,7 @@ mod list;
 mod options;
 mod own_connector;
 mod prompt;
+mod written;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use calls::{CALLS_AGAIN, CALLS_MORE, CallView, CallsPress, CallsView};
@@ -34,6 +35,8 @@ pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
+use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
+pub use written::{Written, WrittenView, written_key};
 
 /// The search of the list. What is typed closes the page of a package.
 pub const SEARCH_KEY: &str = "customization/search";
@@ -380,6 +383,8 @@ pub enum Shown {
         package: PackageId,
         part: Option<String>,
     },
+    /// The agent of this name in the user's own configuration.
+    Written(String),
 }
 
 /// A dialog the user opened on the page.
@@ -423,6 +428,8 @@ pub struct PartText {
     /// The files that come with it, with their bytes.
     pub files: Vec<(String, u64)>,
     pub rules: Vec<RuleView>,
+    /// Who an agent that says so works for: the user, other agents, or both.
+    pub mode: Option<Message>,
     /// What an agent asks for: the model, how hard it thinks, what it remembers, how many turns it takes.
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -513,6 +520,8 @@ pub struct ViewProps {
     /// The packages installed for every project and for the one that is open, by name.
     pub installed: Vec<InstalledPackage>,
     pub ledger: Reading,
+    /// What the user wrote into the configuration themselves, by name.
+    pub written: Vec<WrittenView>,
     /// The abilities the engine brings itself, once it is known what the user changed about them.
     pub builtin: Vec<BuiltinView>,
     /// What stands in the field of [`PageDialog::Rewrite`].
@@ -604,6 +613,12 @@ pub enum FeatureAction {
         enabled: bool,
     },
     Uninstall(ItemRef),
+    /// Switches what the user wrote into the configuration themselves, or takes it out.
+    ToggleWritten {
+        entry: Written,
+        enabled: bool,
+    },
+    RemoveWritten(Written),
     GrantProjectTrust(ProjectId),
     /// Signs in with the service of this connector, or without one of the first that waits for it.
     AuthorizeConnector {
@@ -677,6 +692,8 @@ impl FeatureAction {
             | Self::ToggleEnabled { .. }
             | Self::TogglePart { .. }
             | Self::Uninstall(_)
+            | Self::ToggleWritten { .. }
+            | Self::RemoveWritten(_)
             | Self::AuthorizeConnector { .. }
             | Self::ResetQuarantine(_)
             | Self::RefreshCatalog
@@ -702,6 +719,7 @@ pub fn view(props: &ViewProps) -> Node {
         Shown::Package(_) => detail::package(props),
         Shown::Part { part, .. } => detail::part(props, part),
         Shown::Offer { package, part } => detail::offer(props, package, part.as_deref()),
+        Shown::Written(name) => detail::written(props, name),
         Shown::List => None,
     }
     .unwrap_or_else(|| list::view(props));
@@ -727,6 +745,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     .or_else(|| options::intent_action(props, intent))
     .or_else(|| own_connector::intent_action(props, intent))
     .or_else(|| foreign::intent_action(props, intent))
+    .or_else(|| written::intent_action(props, intent))
     .or_else(|| builtin::intent_action(props, intent))
     .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }

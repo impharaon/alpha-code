@@ -1552,11 +1552,11 @@ mod with_the_engine_of_this_repository {
     use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
     use codepuppy_engine::{ConnectorState, ManagedNodeRuntime};
     use codepuppy_ui::Message;
-    use codepuppy_ui::components::open_key;
+    use codepuppy_ui::components::{DirectoryRow, open_key};
     use codepuppy_ui::host::{Env, Runtime};
     use codepuppy_workspace::{ClearLevel, ClearPhase};
     use feature_conversation::COMPOSER;
-    use feature_customization::{FOREIGN_IMPORT_KEY, OPTIONS_SAVE, option_input};
+    use feature_customization::{FOREIGN_IMPORT_KEY, OPTIONS_SAVE, Written, option_input, written_key};
     use serde_json::json;
 
     use super::on_a_managed_engine::language_service_of;
@@ -1890,6 +1890,26 @@ mod with_the_engine_of_this_repository {
         };
         let heard = uses(&mut rt, "search");
         assert!(heard.contains("the note says search with 8 letters"), "{heard}");
+
+        // It stands with the packages, says how it is, and is switched there: in its file, and with the engine.
+        go(&mut rt, Surface::Customization);
+        let own = written_key(&Written::Connector(String::from("search")));
+        let is_ready = |rt: &Runtime<WindowShell>| {
+            let row = node(rt, &own);
+            let line = row.as_ref().and_then(|row| <&DirectoryRow>::try_from(row).ok()?.description.as_ref());
+            line == Some(&Message::CustomizationWrittenReady.into())
+        };
+        wait(&mut rt, "how it is", is_ready);
+        choose_in(&mut rt, &format!("{own}:menu"), Message::CustomizationTurnOn);
+        wait(&mut rt, "it ends", |_| state("search") != Some(ConnectorState::Connected));
+        assert!(!is_ready(&rt) && std::fs::read_to_string(&file).unwrap().contains("\"disabled\": true"));
+        choose_in(&mut rt, &format!("{own}:menu"), Message::CustomizationTurnOn);
+        wait(&mut rt, "how it is again", |rt| state("search") == Some(ConnectorState::Connected) && is_ready(rt));
+        let written = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(written(&std::fs::read_to_string(&file).unwrap()), written(&document("search")), "as it was typed");
+        let heard = uses(&mut rt, "search");
+        assert!(heard.contains("the note says search with 8 letters"), "{heard}");
+        assert_eq!(host.job_error(id_of(&rt)), None);
 
         write(&file, document("docs").as_bytes());
         rt.window_focus(false);

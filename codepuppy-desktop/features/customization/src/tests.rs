@@ -129,6 +129,26 @@ fn on(channel: CustomizationChannel) -> ViewProps {
     ViewProps { channel, ..full() }
 }
 
+/// What the user wrote into the configuration themselves, by name.
+fn own_entries() -> Vec<WrittenView> {
+    let own = |entry: fn(String) -> Written, name: &str, description: &str, status| WrittenView {
+        entry: entry(name.to_owned()),
+        description: description.to_owned(),
+        status,
+        failed_at: None,
+    };
+    vec![
+        own(Written::Connector, "docs", "", RuntimeStatus::Ready),
+        own(Written::Agent, "reviewer", "出门前再看一遍", RuntimeStatus::Enabled),
+        own(Written::Connector, "search", "", RuntimeStatus::Disabled),
+        own(Written::Agent, "writer", "", RuntimeStatus::Disabled),
+    ]
+}
+
+fn with_own(props: ViewProps) -> ViewProps {
+    ViewProps { written: own_entries(), ..props }
+}
+
 fn showing(shown: Shown) -> ViewProps {
     ViewProps { shown, ..full() }
 }
@@ -312,6 +332,12 @@ fn every_state_validates_and_resolves_in_both_locales() {
         let props = ViewProps { installed: vec![package], ..full() };
         cases.push(ViewProps { shown: Shown::Package(item("mcp:git")), ..props.clone() });
         cases.push(props);
+        let mut own = own_entries();
+        own[0].status = status;
+        cases.push(ViewProps { written: own, ..full() });
+    }
+    for name in ["reviewer", "writer", "gone"] {
+        cases.push(with_own(showing(Shown::Written(name.to_owned()))));
     }
     let long = PartText {
         instruction: String::from("# 做法\n\n先看，再改。"),
@@ -592,6 +618,119 @@ fn a_command_of_the_engine_gets_the_words_of_the_user() {
     assert_eq!(opened_menu(&mut rt, &menu), ["编辑自定义内容"]);
 }
 
+/// What came with no package stands with what is installed, tells how it is, and is switched and removed there.
+#[test]
+fn what_the_user_wrote_themselves_stands_with_what_is_installed_and_is_switched_and_removed_there() {
+    let connector = |name: &str| Written::Connector(name.to_owned());
+    let agent = |name: &str| Written::Agent(name.to_owned());
+    let installed = |channel| groups(&with_own(on(channel))).swap_remove(0).2;
+    let of_packages = ["customization/installed/all/mcp:mine", "customization/installed/all/package:kit/mcp:库"];
+    let own = ["docs", "search"].map(|name| written_key(&connector(name)));
+    assert_eq!(installed(CustomizationChannel::Connectors), [of_packages.map(String::from), own].concat());
+    let agents = installed(CustomizationChannel::Agents);
+    assert_eq!(
+        agents[1..3],
+        ["reviewer", "writer"].map(|name| written_key(&agent(name))),
+        "before those of the engine"
+    );
+    for channel in [CustomizationChannel::Skills, CustomizationChannel::Packages] {
+        assert_eq!(groups(&with_own(on(channel))), groups(&on(channel)), "{channel:?} has none of them");
+    }
+
+    // How a connector is stands in its line, or in the mark beside its name where something is the matter.
+    let row = |status, failed_at| {
+        let mut props = with_own(full());
+        (props.written[0].status, props.written[0].failed_at) = (status, failed_at);
+        let row = view(&props).component::<DirectoryRow>(&written_key(&connector("docs"))).unwrap().clone();
+        let rt = runtime(props);
+        let mark = format!("{}:status", written_key(&connector("docs")));
+        (row.description, if absent(&rt, &mark) { String::new() } else { says(&rt, &mark).1 })
+    };
+    let line = |message: Message| Some(ChoiceLabel::from(message));
+    let quiet = String::new();
+    assert_eq!(row(RuntimeStatus::Ready, None), (line(Message::CustomizationWrittenReady), quiet.clone()));
+    assert_eq!(row(RuntimeStatus::Enabled, None), (line(Message::CustomizationStatusEnabled), quiet));
+    assert_eq!(row(RuntimeStatus::Disabled, None), (None, String::from("已关闭")));
+    assert_eq!(row(RuntimeStatus::NeedsAuth, None), (None, String::from("需要登录")));
+    let refused = Some(Message::CustomizationFailureAppClosed);
+    assert_eq!(row(RuntimeStatus::Failed, refused).0, refused.map(ChoiceLabel::from));
+    assert_eq!(row(RuntimeStatus::Failed, None), (None, String::from("连接失败")));
+
+    let mut rt = runtime(with_own(full()));
+    assert!(absent(&rt, &open_key(&written_key(&connector("docs")))), "it has no page");
+    let menu = |entry: &Written| format!("{}:menu", written_key(entry));
+    let docs = menu(&connector("docs"));
+    assert_eq!(says(&rt, &docs), (A11yRole::Button, String::from("管理 docs")));
+    assert_eq!(opened_menu(&mut rt, &docs), ["开启", "移除"]);
+    let switched = |entry: &Written, enabled| Some(FeatureAction::ToggleWritten { entry: entry.clone(), enabled });
+    assert_eq!(press(&mut rt, &menu_item_key(&docs, 0)), switched(&connector("docs"), false));
+    opened_menu(&mut rt, &docs);
+    let removed = |entry: &Written| Some(FeatureAction::RemoveWritten(entry.clone()));
+    assert_eq!(press(&mut rt, &menu_item_key(&docs, 2)), removed(&connector("docs")));
+    let search = menu(&connector("search"));
+    opened_menu(&mut rt, &search);
+    assert_eq!(press(&mut rt, &menu_item_key(&search, 0)), switched(&connector("search"), true));
+
+    // An agent says what it is for, and has a page.
+    let mut rt = runtime(with_own(on(CustomizationChannel::Agents)));
+    let page = view(&rt.state.props);
+    let line = |name: &str| page.component::<DirectoryRow>(&written_key(&agent(name))).unwrap().description.clone();
+    assert_eq!(line("reviewer"), Some(String::from("出门前再看一遍").into()));
+    assert_eq!(line("writer"), Some(Message::CustomizationNoDescription.into()));
+    let key = written_key(&agent("reviewer"));
+    assert_eq!(says(&rt, &format!("{key}:from")).1, "自建");
+    let opened = || Some(FeatureAction::Show(Shown::Written(String::from("reviewer"))));
+    assert_eq!(press(&mut rt, &open_key(&key)), opened());
+    for (entry, words, is_on) in [("reviewer", "停用", true), ("writer", "启用", false)] {
+        let (entry, menu) = (agent(entry), menu(&agent(entry)));
+        assert_eq!(opened_menu(&mut rt, &menu), ["查看详情", words, "移除"]);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, 1)), switched(&entry, !is_on));
+        opened_menu(&mut rt, &menu);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, 3)), removed(&entry));
+    }
+    opened_menu(&mut rt, &menu(&agent("reviewer")));
+    assert_eq!(press(&mut rt, &menu_item_key(&menu(&agent("reviewer")), 0)), opened());
+    let gone = UiIntent::Choose { listbox: WRITTEN_REMOVE, index: 4 };
+    assert_eq!(intent_action(&rt.state.props, gone), None);
+}
+
+/// The page of an agent the user wrote themselves is that of any other agent, with whom it works for.
+#[test]
+fn the_page_of_an_agent_of_the_users_own_tells_what_it_says_of_itself() {
+    let part = PartText {
+        instruction: String::from("读两遍。"),
+        mode: Some(Message::CustomizationModeSubagent),
+        turns: Some(12),
+        rules: vec![rule("edit", ToolRule::Denied)],
+        ..PartText::default()
+    };
+    let shown = |name: &str| with_own(showing(Shown::Written(name.to_owned())));
+    let mut rt = runtime(ViewProps { part, ..shown("reviewer") });
+    for (fact, words) in [
+        ("from", "自建"),
+        ("status", "已启用"),
+        ("mode", "由其它助手调用"),
+        ("model", "模型：跟随当前对话"),
+        ("turns", "最多 12 轮"),
+        ("scope", "生效范围：我的所有项目"),
+    ] {
+        assert_eq!(says(&rt, &format!("customization/detail-{fact}")).1, words);
+    }
+    assert!(!absent(&rt, "customization/part-text"));
+    let reviewer = Written::Agent(String::from("reviewer"));
+    let off = FeatureAction::ToggleWritten { entry: reviewer.clone(), enabled: false };
+    assert_eq!(press(&mut rt, "customization/detail-switch"), Some(off));
+    assert_eq!(opened_menu(&mut rt, "customization/detail:menu"), ["移除"]);
+    let removed = press(&mut rt, &menu_item_key("customization/detail:menu", 0));
+    assert_eq!(removed, Some(FeatureAction::RemoveWritten(reviewer)));
+
+    let rt = runtime(shown("writer"));
+    assert_eq!(says(&rt, "customization/detail-status").1, "已停用");
+    assert_eq!(says(&rt, "customization/part-empty").1, "这个助手没有写角色设定");
+    // One that is there no more leaves the list in its place.
+    assert!(!absent(&runtime(shown("gone")), SEARCH_KEY));
+}
+
 #[test]
 fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     let mut rt = runtime(full());
@@ -602,6 +741,9 @@ fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     assert!(a11y(&rt, "customization/refresh").is_disabled());
     let nothing = runtime(ViewProps { installed: Vec::new(), ..full() });
     assert!(absent(&nothing, "customization/refresh"), "nothing is installed that could be newer");
+    let nothing = || ViewProps { installed: Vec::new(), offers: Vec::new(), ..full() };
+    assert!(!absent(&runtime(nothing()), "customization/empty"));
+    assert!(absent(&runtime(with_own(nothing())), "customization/empty"), "what the user wrote is there");
 }
 
 /// What cannot be read is not taken for nothing: it says so and is read again.
@@ -634,6 +776,15 @@ fn a_search_finds_names_and_descriptions_wherever_the_package_is_listed() {
     let page = view(&skills);
     let review = page.find("customization/found").unwrap().children();
     assert_eq!(review.iter().map(Node::key).collect::<Vec<_>>(), ["customization/builtin/command:review"]);
+    let of_mine = |channel, words: &str| {
+        let page = view(&with_own(ViewProps { search: words.to_owned(), ..on(channel) }));
+        let found = page.find("customization/found").map(Node::children).unwrap_or_default();
+        found.iter().map(|card| card.key().to_owned()).collect::<Vec<_>>()
+    };
+    let docs = written_key(&Written::Connector(String::from("docs")));
+    assert_eq!(of_mine(CustomizationChannel::Connectors, "doc"), [docs]);
+    let reviewer = written_key(&Written::Agent(String::from("reviewer")));
+    assert_eq!(of_mine(CustomizationChannel::Agents, "再看一遍"), [reviewer]);
     let mut rt = runtime(search("没有的东西"));
     assert_eq!(says(&rt, "customization/no-match").1, "没有找到匹配的扩展，请换个关键词试试。");
     assert_eq!(press(&mut rt, &clear_key(SEARCH_KEY)), Some(FeatureAction::ClearSearch));

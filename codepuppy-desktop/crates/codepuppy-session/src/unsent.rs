@@ -689,6 +689,25 @@ impl UnsentTexts {
         self.drafts.retain(|_, kept| kept.is_left_without(&BTreeSet::from([gone.clone()])));
     }
 
+    /// Every message in it that was sent, as it went out: those on their way, and those a draft has of which nobody knows
+    /// the outcome.
+    pub(crate) fn sent(&self) -> impl Iterator<Item = Unclear> {
+        let on_their_way = self.outgoing.values().map(|rec| Unclear::of(rec.clone().into_record().to_prepared()));
+        let back = self.drafts.values().flat_map(|kept| &kept.written.unclear);
+        on_their_way.chain(back.cloned().map(Unclear::from))
+    }
+
+    /// Where the draft is that is the message `id` and nothing else, unchanged since that came back.
+    pub(crate) fn untouched(&self, id: &MessageId) -> Option<&DraftKey> {
+        let is_it = |kept: &&KeptDraft| kept.written.draft.made_of.as_ref() == Some(id);
+        self.drafts.values().find(is_it).map(|kept| &kept.key)
+    }
+
+    /// The draft that is the message `id` and nothing else is none any more.
+    pub(crate) fn is_replaced(&mut self, id: &MessageId) {
+        self.drafts.retain(|_, kept| kept.written.draft.made_of.as_ref() != Some(id));
+    }
+
     /// Whether the message `id` is among those on their way.
     pub fn has_outgoing(&self, id: &MessageId) -> bool {
         self.outgoing.contains_key(id)

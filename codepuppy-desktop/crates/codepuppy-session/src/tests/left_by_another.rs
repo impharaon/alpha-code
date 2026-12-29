@@ -14,8 +14,8 @@ use crate::outgoing::{LiveEngine, OutgoingWish, OutgoingWorld, QueuedProbe, Step
 use crate::service::PromptReceipt;
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
 use crate::{
-    Command, ControlFailure, EngineControl, EngineControlPort, LookUp, OutgoingStep, PromptReconcilePort, QueuedPrompt,
-    SendWaits, SessionService, TakenOut, ToTakeOut, UnsentTexts, WaitsThere,
+    AttachmentRef, Command, ControlFailure, EngineControl, EngineControlPort, LookUp, OutgoingStep,
+    PromptReconcilePort, QueuedPrompt, SendWaits, SessionService, TakenOut, ToTakeOut, UnsentTexts, WaitsThere,
 };
 
 /// The engine of the account before, and those that came after it.
@@ -408,6 +408,76 @@ fn what_nobody_could_claim_is_there_once_when_its_document_is_read_after_all() {
         assert_eq!(words, ["/review", "one"], "is out: {is_out}");
         let on_its_way: Vec<_> = sessions.snapshot().outgoing.keys().collect();
         assert_eq!(on_its_way, [&later], "is out: {is_out}");
+    }
+}
+
+/// All an engine says of such a message is its words. With its document the rest of it is there, its files among that:
+/// while it is still to be taken out, once it is a draft, and in the next run. One that the user wrote on, removed or sent
+/// again meanwhile is as they left it.
+#[test]
+fn what_nobody_could_claim_has_its_files_once_its_document_is_read() {
+    type Since = fn(&mut SessionService, &DraftKey, &SequentialIdMint);
+    fn writes(sessions: &mut SessionService, key: &DraftKey, text: &str) {
+        sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+    }
+    fn begins_again(sessions: &mut SessionService) {
+        sessions.keep_drafts();
+        *sessions = next_run(sessions);
+        sessions.apply(Command::AccountIs(account("b"))).unwrap();
+        sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+    }
+    let cases: [(&str, bool, Since, (&str, usize)); 6] = [
+        ("it is still to be taken out", false, |_, _, _| {}, ("one", 1)),
+        ("it is a draft", true, |_, _, _| {}, ("one", 1)),
+        ("the next run has it", true, |sessions, _, _| begins_again(sessions), ("one", 1)),
+        ("the user went on writing", true, |sessions, key, _| writes(sessions, key, "one more"), ("one more", 0)),
+        ("the user removed it", true, |sessions, key, _| writes(sessions, key, ""), ("", 0)),
+        ("the user sent it", true, |sessions, key, ids| _ = sends(sessions, ids, key, "one"), ("", 0)),
+    ];
+    for is_a_draft_there in [false, true] {
+        for (what, is_out, since, has) in cases {
+            let (mut earlier, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
+            let attachment = AttachmentRef { mime: String::new(), url: String::from("file:///a.md"), filename: None };
+            earlier.apply(Command::AttachToDraft { key: chat.clone(), attachment, content: None }).unwrap();
+            let one = sends(&mut earlier, &ids, &chat, "one");
+            earlier.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: A });
+            if is_a_draft_there {
+                // The answer to it was lost, so it was in the composer again as that run ended.
+                earlier.settle_prompt_submission(&one, ambiguous(AmbiguousCause::Timeout).into()).unwrap();
+            } else {
+                earlier.settle_prompt_submission(&one, PromptAdmission::Admitted.into()).unwrap();
+            }
+            earlier.keep_drafts();
+            let texts = UnsentTexts::decode(&earlier.snapshot().unsent.encode()).unwrap();
+
+            let mut sessions = SessionService::new();
+            sessions.apply(Command::AccountIs(account("b"))).unwrap();
+            sessions.apply(Command::UnsentLooked { is_all: false }).unwrap();
+            sends(&mut sessions, &ids, &chat, "of b");
+            let waits = vec![WaitsThere::Said(queued(&one, "one"))];
+            is_asked(&mut sessions, &chat, B, TakenOut { waits, is_all: true, ..TakenOut::default() });
+            is_kept(&mut sessions);
+            if is_out {
+                is_asked(&mut sessions, &chat, B, gone(&one));
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+                assert_eq!(shown(&sessions, &chat), "one", "{what}");
+            }
+            since(&mut sessions, &chat, &ids);
+            sessions.apply(Command::UnsentRead { texts }).unwrap();
+            sessions.apply(Command::UnsentLooked { is_all: true }).unwrap();
+            if !is_out {
+                is_asked(&mut sessions, &chat, B, gone(&one));
+            }
+            sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            let draft = sessions.snapshot().drafts.get(&chat).cloned().unwrap_or_default();
+            let what = format!("{what}, a draft there: {is_a_draft_there}");
+            assert_eq!((draft.text.as_str(), draft.attachments.len()), has, "{what}");
+            assert!(sessions.snapshot().set_aside(&chat).is_empty(), "{what}");
+            if has.1 > 0 {
+                let id = sends(&mut sessions, &ids, &chat, "one");
+                assert_eq!(sessions.snapshot().outgoing[&id].confirmed.attachments.len(), 1, "{what}");
+            }
+        }
     }
 }
 

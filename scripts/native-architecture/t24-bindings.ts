@@ -643,7 +643,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["SaveMemory"],
-    says: { gap: "记忆" },
+    says: { gap: "候选记忆" },
     published: /^memory-/,
   },
   "ipc.preview": {

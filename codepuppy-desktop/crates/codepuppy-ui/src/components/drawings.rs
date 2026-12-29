@@ -63,7 +63,7 @@ pub struct Drawn {
 /// A picture that moves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Film {
-    /// Its file, a GIF.
+    /// Its file: a GIF, a WebP or a PNG.
     pub file: Arc<[u8]>,
     /// How many bytes of pixels there may be of it at a time. Where all of its pictures take more, only those are made
     /// that are next.

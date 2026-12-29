@@ -156,11 +156,17 @@ fn raster_of(source: &[u8], draw: DrawMedia, cancel: &CancellationToken) -> Opti
     }
 }
 
-/// The size of the GIF `source` and how many pictures it has, one after the other; `None` for any other image.
+/// The size of `source` and how many pictures it has, one after the other; `None` for an image of a type that has never
+/// more than one, or whose others are not played.
 pub(crate) fn pictures_in(source: &[u8]) -> Option<((u32, u32), usize)> {
     let summary = ImageSummary::of(source);
-    let is_gif = summary.media() == Some(MediaFormat::Gif);
-    Some((summary.size.filter(|_| is_gif)?, gif::count(source)))
+    let count = match summary.media_type? {
+        "image/gif" => gif::count(source),
+        "image/webp" => webp::count(source),
+        "image/png" => png::count(source),
+        _ => return None,
+    };
+    Some((summary.size?, count))
 }
 
 /// The pixels of any bytes that are decoded here.
@@ -987,7 +993,7 @@ pub(crate) mod tests {
         let moving = bytes_of(MOVING_GIF);
         assert_eq!(pictures_in(&moving), Some(((20, 16), 2)));
         assert_eq!([GIF, PASSES_GIF].map(|one| pictures_in(&bytes_of(one)).map(|(_, count)| count)), [Some(1); 2]);
-        assert_eq!(pictures_in(include_bytes!("../samples/pillow-rgb.png")), None);
+        assert_eq!(pictures_in(include_bytes!("../samples/pillow.jpg")), None);
         // One that is cut has the pictures that are whole, and what comes after the end of one is none of it.
         let counted = |bytes: &[u8]| pictures_in(bytes).map(|(_, count)| count);
         assert_eq!(counted(&moving[..moving.len() - 3]), Some(1));
@@ -995,6 +1001,97 @@ pub(crate) mod tests {
         for end in 0..moving.len() {
             assert!(counted(&moving[..end]).is_none_or(|count| count <= 2), "{end} bytes");
         }
+    }
+
+    /// Of a picture of a moving WebP: where its corner is, how large it is, and the file it is in by itself.
+    type Frame = ([u32; 2], [u32; 2], &'static str);
+    pub(crate) const FRAMES: [Frame; 2] = [([0, 0], [48, 32], LOSSLESS_WEBP), ([0, 0], [48, 32], LOSSY_WEBP)];
+
+    /// A WebP of this size that moves (RFC 9649, 2.7): each of the `pictures` for a tenth of a second.
+    pub(crate) fn moving_webp(size: [u32; 2], pictures: &[Frame]) -> Vec<u8> {
+        let three = |number: u32| number.to_le_bytes()[..3].to_vec();
+        let sides = |[across, down]: [u32; 2]| [three(across - 1), three(down - 1)].concat();
+        let part = |name: &[u8; 4], data: &[u8]| {
+            assert!(data.len().is_multiple_of(2));
+            [name.as_slice(), &u32::try_from(data.len()).unwrap().to_le_bytes(), data].concat()
+        };
+        let mut parts = part(b"VP8X", &[vec![0x12, 0, 0, 0], sides(size)].concat());
+        parts.extend(part(b"ANIM", &[0; 6]));
+        for ([left, top], own, file) in pictures {
+            let place = [three(left / 2), three(top / 2), sides(*own), three(100), vec![0]].concat();
+            parts.extend(part(b"ANMF", &[&place, &bytes_of(file)[12..]].concat()));
+        }
+        let length = u32::try_from(parts.len() + 4).unwrap().to_le_bytes();
+        [b"RIFF".as_slice(), &length, b"WEBP", &parts].concat()
+    }
+
+    /// A white PNG of this size that moves (PNG, third edition, 11.3.6): so many `pictures` for a tenth of a second each,
+    /// of which the first is also the one that stands still.
+    pub(crate) fn moving_png([width, height]: [u32; 2], pictures: u32) -> Vec<u8> {
+        let still = stored_png(width, &vec![vec![0xff; width.div_ceil(8) as usize]; height as usize]);
+        // It has a head, one part with the pixels and an end.
+        let (head, rest) = still.split_at(33);
+        let (pixels, end) = rest.split_at(rest.len() - 12);
+        let part = |name: &[u8; 4], data: &[u8]| {
+            let named = [name.as_slice(), data].concat();
+            [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &named, &png::crc32(&named).to_be_bytes()].concat()
+        };
+        let mut file = [head, &part(b"acTL", &[pictures.to_be_bytes(), [0; 4]].concat())].concat();
+        for picture in 0..pictures {
+            // The parts of all pictures have their numbers in one row, and the first picture has one part less.
+            let number = (2 * picture).saturating_sub(1);
+            let place = [number.to_be_bytes(), width.to_be_bytes(), height.to_be_bytes(), [0; 4], [0; 4]].concat();
+            file.extend(part(b"fcTL", &[&place[..], &[0, 1, 0, 10, 0, 0]].concat()));
+            if picture == 0 {
+                file.extend(pixels);
+            } else {
+                file.extend(part(b"fdAT", &[&(number + 1).to_be_bytes(), &pixels[8..pixels.len() - 4]].concat()));
+            }
+        }
+        [&file, end].concat()
+    }
+
+    #[test]
+    fn a_webp_and_a_png_say_as_well_how_many_pictures_they_have() {
+        let (webp, png) = (moving_webp([48, 32], &FRAMES), moving_png([48, 32], 3));
+        assert_eq!([&webp, &png].map(|file| pictures_in(file)), [Some(((48, 32), 2)), Some(((48, 32), 3))]);
+        // The first one of them stands still.
+        let white = Picture { width: 48, height: 32, rgba: vec![255; 48 * 32 * 4].into() };
+        assert_eq!([decoded(&webp), decoded(&png)], [decoded(&bytes_of(LOSSLESS_WEBP)), Some(white)]);
+        let counted = |bytes: &[u8]| pictures_in(bytes).map(|(_, count)| count);
+        for still in [LOSSLESS_WEBP, LOSSY_WEBP, ALPHA_WEBP] {
+            assert_eq!(counted(&bytes_of(still)), Some(1));
+        }
+        for still in [&include_bytes!("../samples/pillow.png")[..], include_bytes!("../samples/pillow-rgb.png")] {
+            assert_eq!(counted(still), Some(1));
+        }
+        // The one that stands still may be none of those that move. Behind the 20 bytes that say that they do, 38 say so.
+        let (head, moves, rest) = (&png[..33], &png[33..53], &png[91..]);
+        assert_eq!(counted(&[head, moves, rest].concat()), Some(2));
+        assert_eq!(counted(&[head, rest].concat()), Some(1), "nothing says that they move");
+        // One that is cut has the pictures that are there.
+        assert_eq!(counted(&webp[..webp.len() - 3]), Some(1));
+        for file in [&webp, &png] {
+            let whole = counted(file);
+            assert!((0..file.len()).all(|end| counted(&file[..end]).is_none_or(|count| Some(count) <= whole)));
+        }
+    }
+
+    #[test]
+    fn a_moving_webp_that_begins_with_a_part_of_it_is_clear_beside_that() {
+        let own = decoded(&bytes_of(LOSSLESS_WEBP)).unwrap();
+        let at = |corner: [u32; 2]| decoded(&moving_webp([60, 40], &[(corner, [48, 32], LOSSLESS_WEBP)]));
+        let whole = at([4, 2]).unwrap();
+        assert_eq!((whole.width, whole.height), (60, 40));
+        for (index, pixel) in whole.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (index % 60, index / 60);
+            let place = x.checked_sub(4).zip(y.checked_sub(2)).filter(|(x, y)| *x < 48 && *y < 32);
+            let expected = place.map_or([0; 4], |(x, y)| own.rgba.as_chunks::<4>().0[y * 48 + x]);
+            assert_eq!(*pixel, expected, "{x}, {y}");
+        }
+        assert_eq!([at([14, 0]), at([0, 10])], [None, None], "it stands out over the edge");
+        let endless = moving_webp([1 << 24, 1 << 24], &[([0, 0], [48, 32], LOSSLESS_WEBP)]);
+        assert_eq!(decoded(&endless), None, "it says that it has more pixels than any may have");
     }
 
     #[test]

@@ -58,7 +58,9 @@ fn near(one: [f32; 4], other: [f32; 4]) -> bool {
     one.iter().zip(other).all(|(one, other)| (one - other).abs() < 0.8)
 }
 
-/// A GIF of one pixel that is red, green and blue, a tenth of a second each, over and over.
+const COLOURS: [[u8; 3]; 3] = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+
+/// A GIF of one pixel that has these colours, a tenth of a second each, over and over.
 fn three_colours() -> Arc<[u8]> {
     let mut file = b"GIF89a\x01\0\x01\0\x91\0\0".to_vec();
     file.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
@@ -68,6 +70,58 @@ fn three_colours() -> Arc<[u8]> {
         file.extend([0x44 | colour << 3, 1, 0]);
     }
     file.push(0x3b);
+    file.into()
+}
+
+/// The same as a WebP (RFC 9649).
+fn three_colours_in_webp() -> Arc<[u8]> {
+    let part = |name: &[u8; 4], data: &[u8]| [name.as_slice(), &(data.len() as u32).to_le_bytes(), data].concat();
+    // It moves, and is one pixel large.
+    let mut parts = part(b"VP8X", &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    parts.extend(part(b"ANIM", &[0; 6]));
+    for [red, green, blue] in COLOURS {
+        // One pixel without any transform, cache or group. Each of its values is the only one there is, which takes 11
+        // bits; the last code, for how far back a copy is, takes four.
+        let values = [green, red, blue, 255].into_iter().zip((3..).step_by(11));
+        let bits = values.fold(1_u64 << 47, |bits, (value, at)| bits | (0b101 | u64::from(value) << 3) << at);
+        let pixel = [&[0x2f, 0, 0, 0, 0][..], &bits.to_le_bytes()[..7]].concat();
+        // It covers all, for a tenth of a second.
+        let place = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0];
+        parts.extend(part(b"ANMF", &[&place[..], &part(b"VP8L", &pixel)].concat()));
+    }
+    [b"RIFF", &(parts.len() as u32 + 4).to_le_bytes()[..], b"WEBP", &parts].concat().into()
+}
+
+/// The same as a PNG (third edition, 11.3.6).
+fn three_colours_in_png() -> Arc<[u8]> {
+    fn part(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let named = [name.as_slice(), data].concat();
+        let bit = |sum: u32, _| if sum & 1 == 1 { sum >> 1 ^ 0xedb8_8320 } else { sum >> 1 };
+        let sum = !named.iter().fold(!0, |sum, byte| (0..8).fold(sum ^ u32::from(*byte), bit));
+        [&(data.len() as u32).to_be_bytes()[..], &named, &sum.to_be_bytes()].concat()
+    }
+    let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+    file.extend(part(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    file.extend(part(b"acTL", &[0, 0, 0, 3, 0, 0, 0, 0]));
+    for ([red, green, blue], number) in COLOURS.into_iter().zip([0, 1, 3]) {
+        // It covers all, for a tenth of a second.
+        file.extend(part(
+            b"fcTL",
+            &[0, 0, 0, number, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0],
+        ));
+        // One row without a filter, as it is, with its sums.
+        let row = [0, red, green, blue];
+        let (low, high) = row.iter().fold((1_u16, 0), |(low, high), byte| {
+            let low = low + u16::from(*byte);
+            (low, high + low)
+        });
+        let pixel = [&[0x78, 1, 1, 4, 0, 0xfb, 0xff], &row[..], &high.to_be_bytes(), &low.to_be_bytes()].concat();
+        file.extend(match number {
+            0 => part(b"IDAT", &pixel),
+            _ => part(b"fdAT", &[&[0, 0, 0, number + 1], &pixel[..]].concat()),
+        });
+    }
+    file.extend(part(b"IEND", &[]));
     file.into()
 }
 
@@ -86,12 +140,22 @@ fn painted(rt: &Runtime<Window>) -> Vec<[u8; 3]> {
 /// The window is one of the application, which is told when nobody sees it.
 #[test]
 fn a_picture_that_moves_is_played_while_its_window_is_seen_and_holds_still_while_it_is_not() {
-    const MOVES: &str = "https://a.cn/moves.gif";
-    const RED: [u8; 3] = [255, 0, 0];
-    const GREEN: [u8; 3] = [0, 255, 0];
-    const BLUE: [u8; 3] = [0, 0, 255];
+    plays(three_colours());
+}
+
+#[test]
+fn a_webp_and_a_png_that_move_are_played_and_hold_still_like_a_gif() {
+    plays(three_colours_in_webp());
+    plays(three_colours_in_png());
+}
+
+/// Shows `file`, which has [`COLOURS`], in a window that is seen, not seen and seen again.
+#[track_caller]
+fn plays(file: Arc<[u8]>) {
+    const MOVES: &str = "https://a.cn/moves";
+    let [red, green, blue] = COLOURS;
     let still = Picture { width: 1, height: 1, rgba: [255, 0, 0, 255].into() };
-    let film = Film { file: three_colours(), held: 1024 };
+    let film = Film { file, held: 1024 };
     film_pixels(&film, &still);
     assert!(films_are_ready());
     let loader = Rc::<Drawer>::default();
@@ -111,22 +175,22 @@ fn a_picture_that_moves_is_played_while_its_window_is_seen_and_holds_still_while
         rt.frame(0.0);
     }
     assert_eq!(element(&rt, &image(0)).rect[2..], [40.0, 24.0]);
-    assert_eq!(painted(&rt), [RED]);
+    assert_eq!(painted(&rt), [red]);
     let commits = rt.stats.commits;
     rt.frame(0.12);
-    assert_eq!(painted(&rt), [GREEN]);
+    assert_eq!(painted(&rt), [green]);
 
     // Nobody sees the window, as when it is hidden or another one is over it.
     rt.set_live_visible(false);
     for seconds in [0.0, 0.05, 0.2, 5.0] {
         rt.frame(seconds);
-        assert_eq!((painted(&rt), rt.wake_deadline()), (vec![GREEN], None), "after {seconds} seconds more");
+        assert_eq!((painted(&rt), rt.wake_deadline()), (vec![green], None), "after {seconds} seconds more");
     }
     // It goes on from there, and begins anew after its last picture.
     rt.set_live_visible(true);
     rt.frame(0.0);
-    assert_eq!(painted(&rt), [GREEN]);
-    for colour in [BLUE, RED, GREEN] {
+    assert_eq!(painted(&rt), [green]);
+    for colour in [blue, red, green] {
         rt.frame(0.1);
         assert_eq!(painted(&rt), [colour]);
     }

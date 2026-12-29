@@ -106,7 +106,7 @@ pub struct Drawn {
     pub film: Option<Film>,
 }
 
-/// A picture that moves, for who plays it: a GIF with more than one picture.
+/// A picture that moves, for who plays it: a GIF, a WebP or a PNG with more than one picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Film {
     pub file: Arc<[u8]>,
@@ -696,7 +696,7 @@ fn told(news: &mut BTreeMap<Viewer, u64>, now: u64, entry: &Entry) {
 mod tests {
     use super::*;
     use crate::MediaFormat;
-    use crate::image::tests::{AVIF, bytes_of};
+    use crate::image::tests::{AVIF, FRAMES, bytes_of, moving_png, moving_webp};
 
     const HERE: WindowId = WindowId::new(1);
     const THERE: WindowId = WindowId::new(2);
@@ -1183,12 +1183,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_gif_of_several_pictures_moves_and_is_played_from_its_file() {
-        let film = |file: &[u8]| match of(file) {
+    /// What is played of `file`, which is a picture.
+    fn film(file: &[u8]) -> Option<Film> {
+        match of(file) {
             DrawingState::Drawn(Drawn { film, picture: Some(_), .. }) => film,
             other => panic!("it is a picture: {other:?}"),
-        };
+        }
+    }
+
+    #[test]
+    fn a_webp_and_a_png_of_several_pictures_are_played_from_their_files_as_well() {
+        for (file, pictures) in [(moving_webp([48, 32], &FRAMES), 2), (moving_png([48, 32], 3), 3)] {
+            // Each has 1536 pixels, with a third more than its four bytes a pixel.
+            assert_eq!(film(&file), Some(Film { file: Arc::from(&file[..]), held: pictures * 8192 }));
+        }
+        for still in [moving_webp([48, 32], &FRAMES[..1]), moving_png([48, 32], 1)] {
+            assert_eq!(film(&still), None, "one picture does not move");
+        }
+    }
+
+    #[test]
+    fn a_gif_of_several_pictures_moves_and_is_played_from_its_file() {
         let three = moving(3, 2);
         // Three pictures of six pixels, each with a third more than its four bytes a pixel.
         assert_eq!(film(&three), Some(Film { file: Arc::from(&three[..]), held: 3 * 32 }));

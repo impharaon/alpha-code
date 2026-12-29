@@ -178,6 +178,30 @@ pub(super) fn adler32(bytes: &[u8]) -> u32 {
     high << 16 | low
 }
 
+/// Takes the next part of `rest`, with its name, and the sum of both.
+fn chunk<'a>(rest: &mut &'a [u8]) -> Option<(&'a [u8], u32)> {
+    let (length, named) = rest.split_first_chunk::<4>()?;
+    let end = usize::try_from(u32::from_be_bytes(*length)).ok()?.checked_add(4)?;
+    let (sum, next) = named.get(end..)?.split_first_chunk::<4>()?;
+    *rest = next;
+    Some((named.get(..end)?, u32::from_be_bytes(*sum)))
+}
+
+/// How many pictures there are in `bytes`, which are played one after the other (PNG, third edition, 4.9). One that does
+/// not move is one.
+pub(super) fn count(bytes: &[u8]) -> usize {
+    let mut rest = bytes.strip_prefix(SIGNATURE).unwrap_or_default();
+    let names = std::iter::from_fn(|| chunk(&mut rest)?.0.first_chunk::<4>());
+    let mut names = names.take_while(|name| *name != b"IEND");
+    // That it moves is said before the picture that stands still, which is only sometimes the first of those that move.
+    let (mut moves, mut count) = (false, 0);
+    for name in names.by_ref().take_while(|name| *name != b"IDAT") {
+        moves |= name == b"acTL";
+        count += usize::from(name == b"fcTL");
+    }
+    if moves { count + names.filter(|name| *name == b"fcTL").count() } else { 1 }
+}
+
 /// Decodes a whole picture; one that is cut or altered decodes to nothing.
 pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     let mut rest = bytes.strip_prefix(SIGNATURE)?;
@@ -185,15 +209,11 @@ pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture
     let mut colours = Colours::default();
     let mut packed = Vec::new();
     loop {
-        let (length, named) = rest.split_first_chunk::<4>()?;
-        let end = usize::try_from(u32::from_be_bytes(*length)).ok()?.checked_add(4)?;
-        let (sum, next) = named.get(end..)?.split_first_chunk::<4>()?;
-        let named = named.get(..end)?;
+        let (named, sum) = chunk(&mut rest)?;
         let (name, data) = named.split_first_chunk::<4>()?;
-        rest = next;
         // A name in lower case says that the pixels are right without the chunk.
         let is_needed = name[0].is_ascii_uppercase() || name == b"tRNS";
-        if is_needed && crc32(named) != u32::from_be_bytes(*sum) {
+        if is_needed && crc32(named) != sum {
             return None;
         }
         match (name, &header) {

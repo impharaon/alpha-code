@@ -632,11 +632,8 @@ fn a_proposed_memory_is_confirmed_or_deleted_with_its_own_button() {
     assert!(carried().contains("never tabs") && says(&rt1, 1), "{}", carried());
 
     // Window 2 still shows both. A press on the first is about that one, which waits no more.
-    let (x, y) = rt2.find(&format!("settings/memory-confirm:{first}")).unwrap();
     let before = fs::read_to_string(&indents).unwrap();
-    rt2.pointer_down(x, y);
-    rt2.pointer_up(x, y);
-    refresh(&mut rt2);
+    press(&mut rt2, &format!("settings/memory-confirm:{first}"));
     assert_eq!(fs::read_to_string(&indents).unwrap(), before);
     assert_eq!(memory_text(&gate).0[2], "state: candidate", "the other keeps waiting");
     let other = index(&rt2, "Run the gate before pushing");

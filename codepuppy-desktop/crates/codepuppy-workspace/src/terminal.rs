@@ -3,6 +3,7 @@
 //! screen itself is `vt100`'s; this adds what a user and a program ask of a terminal beside it.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::entities::{WindowId, WorkspaceId};
@@ -13,6 +14,7 @@ use codepuppy_contracts::terminal::{
 };
 use vt100::{Cell, Color, CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
+use crate::terminal_rows::{Mark, Place, Rewrap, SPARE, write_look, write_place};
 use crate::{
     DomainError, FlushOutcome, MouseAct, MouseButton, MouseEncoding, MouseReports, OpenWorkspace, TerminalInput,
     TerminalKey, TerminalModes, TerminalMods, WriteStep,
@@ -28,6 +30,8 @@ pub const DEFAULT_TERMINAL_SIZE: TerminalSize = TerminalSize { columns: 80, rows
 pub const MAX_SIZE_REFUSALS: u8 = 3;
 /// Maximum lines reported per wheel turn to a mouse- or alternate-screen-aware program.
 pub const MAX_WHEEL_LINES_TOLD: i32 = 5;
+/// A character that takes two columns has to fit. The published terminal gets no narrower either.
+pub const NARROWEST_TERMINAL: u16 = 2;
 /// Lines a selection extends by per step while dragging beyond the visible screen.
 pub const SELECTION_LINES_BEYOND: isize = 3;
 
@@ -41,6 +45,8 @@ pub enum TerminalScreenAct {
     SelectBeyond(i8),
     Copy(WindowId),
     OpenLink(WindowId, TerminalPoint),
+    /// The pointer is over this column and row of the screen, or over none.
+    Point(Option<(u16, u16)>),
 }
 
 /// System side-effect requested by a [`TerminalScreenAct`] once evaluated against the screen.
@@ -56,12 +62,41 @@ pub type DrawnScreenRound = (Vec<(WindowId, TerminalScreenAsk)>, Vec<u8>);
 /// Pointer or wheel input on one terminal view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalPointerInput {
-    Press { at: TerminalPoint, row: u16, clicks: u8, mods: TerminalMods },
-    Drag { at: TerminalPoint, row: u16, beyond: i8, mods: TerminalMods },
-    Release { at: TerminalPoint, row: u16, dragged: bool, open_link: bool, mods: TerminalMods },
-    SecondaryPress { column: u16, row: u16 },
-    Move { column: u16, row: u16 },
-    Wheel { column: u16, row: u16, lines: i16, mods: TerminalMods },
+    Press {
+        at: TerminalPoint,
+        row: u16,
+        clicks: u8,
+        mods: TerminalMods,
+    },
+    Drag {
+        at: TerminalPoint,
+        row: u16,
+        beyond: i8,
+        mods: TerminalMods,
+    },
+    Release {
+        at: TerminalPoint,
+        row: u16,
+        dragged: bool,
+        open_link: bool,
+        mods: TerminalMods,
+    },
+    SecondaryPress {
+        column: u16,
+        row: u16,
+    },
+    Move {
+        column: u16,
+        row: u16,
+    },
+    /// It is no longer over the terminal.
+    Leave,
+    Wheel {
+        column: u16,
+        row: u16,
+        lines: i16,
+        mods: TerminalMods,
+    },
 }
 
 /// Character-cell dimensions of a terminal.
@@ -178,6 +213,8 @@ pub struct TerminalInstance {
     size_refusals: u8,
     /// Last `(column, row)` reported to the program for pointer deduplication.
     pointer: Option<(u16, u16)>,
+    /// The cell the screen was last told the pointer is over.
+    pointed: Option<(u16, u16)>,
     /// Queued screen actions waiting for the next draw round.
     waiting_acts: Vec<TerminalScreenAct>,
     /// Whether a background draw round is currently in flight.
@@ -201,6 +238,7 @@ impl TerminalInstance {
             wanted_size: DEFAULT_TERMINAL_SIZE,
             size_refusals: 0,
             pointer: None,
+            pointed: None,
             waiting_acts: Vec::new(),
             in_round: false,
             lease_released: false,
@@ -455,10 +493,11 @@ impl TerminalInstance {
         }
     }
 
-    /// Queues a screen action for the next draw round, coalescing intermediate [`TerminalScreenAct::Size`] steps.
+    /// Queues a screen action for the next draw round. Of sizes and of places of the pointer only the last one counts.
     pub fn queue_act(&mut self, act: TerminalScreenAct) {
-        if matches!(act, TerminalScreenAct::Size(_)) {
-            self.waiting_acts.retain(|queued| !matches!(queued, TerminalScreenAct::Size(_)));
+        let kind = std::mem::discriminant(&act);
+        if matches!(act, TerminalScreenAct::Size(_) | TerminalScreenAct::Point(_)) {
+            self.waiting_acts.retain(|queued| std::mem::discriminant(queued) != kind);
         }
         self.waiting_acts.push(act);
     }
@@ -519,6 +558,7 @@ impl TerminalInstance {
                     TerminalScreenAct::SelectBeyond(beyond)
                 };
                 self.queue_act(act);
+                self.point(Some((at.column, row)));
             }
             TerminalPointerInput::Release { at, row, dragged, open_link, mods } => {
                 report(self, MouseAct::Release(MouseButton::Left), at.column, row, mods);
@@ -535,7 +575,9 @@ impl TerminalInstance {
             }
             TerminalPointerInput::Move { column, row } => {
                 report(self, MouseAct::Move(None), column, row, TerminalMods::default());
+                self.point(Some((column, row)));
             }
+            TerminalPointerInput::Leave => self.point(None),
             TerminalPointerInput::Wheel { column, row, lines, mods } => {
                 match self.send_wheel(window, shown.modes, lines, (column, row, mods), has_pty, &mut write) {
                     WheelAction::ScrollScreen(lines) => self.queue_act(TerminalScreenAct::Scroll(lines)),
@@ -546,22 +588,26 @@ impl TerminalInstance {
         PointerOutcome { verdict, has_screen_work: !self.waiting_acts.is_empty() }
     }
 
-    /// Records the latest size requested for this terminal. When a running terminal's target size changed,
-    /// coalesces a screen resize action and returns `true`.
-    pub fn want_size(&mut self, size: TerminalSize) -> bool {
-        if self.phase == TerminalPhase::Ended {
-            return false;
+    /// Tells the screen which cell the pointer is over, if that is another one.
+    fn point(&mut self, cell: Option<(u16, u16)>) {
+        if std::mem::replace(&mut self.pointed, cell) != cell {
+            self.queue_act(TerminalScreenAct::Point(cell));
         }
+    }
+
+    /// Records the latest size requested for this terminal. When that changed for one that has a screen to read, running
+    /// or ended, coalesces a screen resize action and returns `true`.
+    pub fn want_size(&mut self, size: TerminalSize) -> bool {
         let changed = self.wanted_size != size;
         if changed {
             self.wanted_size = size;
             self.size_refusals = 0;
         }
-        let running_change = changed && self.phase == TerminalPhase::Running;
-        if running_change {
+        let is_seen = changed && matches!(self.phase, TerminalPhase::Running | TerminalPhase::Ended);
+        if is_seen {
             self.queue_act(TerminalScreenAct::Size(size));
         }
-        running_change
+        is_seen
     }
 
     /// Takes queued screen actions and starts a draw round if work is pending.
@@ -898,15 +944,22 @@ impl Within {
     }
 }
 
+/// Cells next to each other: their line, and the first and last column.
+type InLine = (u64, u16, u16);
+
 /// One terminal's screen and the lines above it.
 pub struct TerminalScreen {
     parser: Parser<Asked>,
     within: Within,
     /// The last byte written was a `(`: the next may choose a set of characters.
     after_paren: bool,
+    /// The first bytes of a character whose others did not arrive yet.
+    cut: Vec<u8>,
     from: Option<TerminalPoint>,
     /// First and last place selected, both of them included.
     selected: Option<(TerminalPoint, TerminalPoint)>,
+    /// The column and row in sight the pointer is over.
+    pointed: Option<(u16, u16)>,
     view: Arc<TerminalView>,
     /// Generation of the lease that owns this screen; prevents stale rounds from painting onto a reused `LeaseId`.
     generation: Option<LeaseGeneration>,
@@ -920,13 +973,16 @@ impl std::fmt::Debug for TerminalScreen {
 
 impl TerminalScreen {
     pub fn new(columns: u16, rows: u16) -> Self {
-        let parser = Parser::new_with_callbacks(cells(rows), cells(columns), TERMINAL_LINES, Asked::default());
+        let columns = cells(columns.max(NARROWEST_TERMINAL));
+        let parser = Parser::new_with_callbacks(cells(rows), columns, TERMINAL_LINES, Asked::default());
         let mut screen = Self {
             parser,
             within: Within::Text,
             after_paren: false,
+            cut: Vec::new(),
             from: None,
             selected: None,
+            pointed: None,
             view: Arc::default(),
             generation: None,
         };
@@ -966,6 +1022,7 @@ impl TerminalScreen {
                 let text = self.selected_text();
                 return (!text.is_empty()).then_some((window, TerminalScreenAsk::Copy(text)));
             }
+            TerminalScreenAct::Point(cell) => self.pointed = cell,
             TerminalScreenAct::OpenLink(window, at) => {
                 return self.link_at(at).map(|link| (window, TerminalScreenAsk::OpenLink(link)));
             }
@@ -994,16 +1051,18 @@ impl TerminalScreen {
         let was_alternate = self.parser.screen().alternate_screen();
         // The screen says which set of characters is chosen only once it has read that, so it reads up
         // to there first.
-        for part in bytes.split_inclusive(|byte| std::mem::replace(&mut self.after_paren, *byte == b'(')) {
+        let mut after_paren = std::mem::take(&mut self.after_paren);
+        for part in bytes.split_inclusive(|byte| std::mem::replace(&mut after_paren, *byte == b'(')) {
             if self.parser.callbacks().draws {
                 let mut drawn = Vec::with_capacity(part.len());
                 part.iter().for_each(|byte| self.within.draw(*byte, &mut drawn));
-                self.parser.process(&drawn);
+                self.show(&drawn);
             } else {
                 self.within = Within::Text;
-                self.parser.process(part);
+                self.show(part);
             }
         }
+        self.after_paren = after_paren;
         let screen = self.parser.screen_mut();
         screen.set_scrollback(0);
         if screen.alternate_screen() != was_alternate {
@@ -1012,10 +1071,132 @@ impl TerminalScreen {
         std::mem::take(&mut self.parser.callbacks_mut().answers)
     }
 
-    /// Gives the screen another size. What was selected is not where it was.
+    /// Has the screen read `bytes`. By itself it does not note that a line goes on in the next row when what goes there is
+    /// a character of two columns that found one left: that column is filled first.
+    fn show(&mut self, bytes: &[u8]) {
+        if self.cut.is_empty() && bytes.is_ascii() {
+            return self.parser.process(bytes);
+        }
+        let mut whole = std::mem::take(&mut self.cut);
+        whole.extend_from_slice(bytes);
+        self.cut = whole.split_off(whole.len() - unfinished(&whole));
+        for part in whole.utf8_chunks() {
+            let (text, mut shown) = (part.valid(), 0);
+            for (at, character) in text.char_indices().filter(|(_, character)| !character.is_ascii()) {
+                self.parser.process(&text.as_bytes()[shown..at]);
+                shown = at;
+                let screen = self.parser.screen();
+                if screen.cursor_position().1 + 1 == screen.size().1.get() && takes_two(character) {
+                    self.parser.process(SPARE.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            self.parser.process(&text.as_bytes()[shown..]);
+            self.parser.process(part.invalid());
+        }
+    }
+
+    /// Gives the screen another size. In another width its lines are cut anew, and those above it; what was selected and
+    /// what was in sight stay so. A second screen is only cut off or filled up: its program draws it again.
     pub fn resize(&mut self, columns: u16, rows: u16) {
-        self.parser.set_size(cells(rows), cells(columns));
-        self.select(TerminalSelect::Nothing);
+        let columns = columns.max(NARROWEST_TERMINAL);
+        let screen = self.parser.screen();
+        let (had, scrolled) = (screen.size().1, screen.scrollback());
+        // Its last column has a character, and the next one goes to the next row.
+        let is_full = screen.cursor_position().1 >= had.get();
+        let top = self.first();
+        self.parser.set_size(cells(rows), had);
+        let top = if columns != had.get() || is_full { self.rewrap(columns, is_full, top) } else { top };
+        if scrolled > 0 {
+            let gone = self.parser.callbacks().gone;
+            let screen = self.parser.screen_mut();
+            let above = usize::try_from(top.saturating_sub(gone)).unwrap_or(usize::MAX);
+            screen.set_scrollback(screen.scrollback_len().saturating_sub(above));
+        }
+    }
+
+    /// Puts the lines in rows of `columns`, on a new screen for which everything else is as on the last, and returns
+    /// where the line `top` is now. Of the lines above none gets lost for want of room: only new ones push them out.
+    fn rewrap(&mut self, columns: u16, is_full: bool, top: u64) -> u64 {
+        // Another reader speaks to the screen: this one may be in the middle of a sequence.
+        let mut last = Parser::new(cells(1), cells(1), 0);
+        std::mem::swap(last.screen_mut(), self.parser.screen_mut());
+        let screen = last.screen();
+        let ((rows, had), is_second) = (screen.size(), screen.alternate_screen());
+        let (rows, look, modes) = (rows.get(), screen.attributes_formatted(), screen.input_mode_formatted());
+        let hides = screen.hide_cursor();
+        // Where it is, and where it returns to.
+        let cursors = |last: &mut Parser| {
+            let at = last.screen().cursor_position();
+            last.process(b"\x1b8");
+            [at, last.screen().cursor_position()]
+        };
+        let second = is_second.then(|| {
+            let lines: Vec<TerminalLine> = (0..rows).map(|row| line_of(last.screen(), row)).collect();
+            let cursors = cursors(&mut last);
+            last.process(b"\x1b[?47l");
+            (lines, cursors)
+        });
+        let [(row, column), kept] = cursors(&mut last);
+        let kept_look = last.screen().attributes_formatted();
+
+        let (gone, above) = (self.parser.callbacks().gone, last.screen().scrollback_len());
+        let on_screen = |(row, column): (u16, u16)| Place { row: above + usize::from(row), column };
+        let column = if is_full && !is_second { had.get() } else { column };
+        let of_line = |line: u64, column| match line.checked_sub(gone) {
+            Some(row) => Mark::at(Place { row: usize::try_from(row).unwrap_or(usize::MAX), column }),
+            None => Mark::at(Place::default()),
+        };
+        let of_point =
+            |point: Option<TerminalPoint>| point.map_or(Mark::at(Place::default()), |at| of_line(at.line, at.column));
+        let selected =
+            [self.from, self.selected.map(|(from, _)| from), self.selected.map(|(_, last)| last)].map(of_point);
+        let [from, first, until] = selected;
+        let cursor = Mark::cursor(on_screen((row, column)));
+        let marks =
+            [cursor, Mark::at(on_screen(kept)), Mark::at(on_screen((0, 0))), of_line(top, 0), from, first, until];
+        let mut made = Rewrap::new(columns, marks);
+        let is_written = |row: &u16| !line_of(last.screen(), *row).runs.is_empty();
+        let used = (row..rows).rev().find(is_written).unwrap_or(row);
+        each_row(last.screen_mut(), 0, above + usize::from(used), |_, line| made.take(line));
+
+        // The cursor stays as far from the bottom as it was, but for the rows its lines take more than before.
+        let [cursor, _, start, ..] = made.places();
+        let grown = (cursor.row - start.row).saturating_sub(usize::from(row));
+        let below = usize::from(rows - 1 - row).saturating_sub(grown);
+        let empty = (cursor.row + below).saturating_sub(made.last_row());
+        let (mut text, total, [cursor, kept, _, top, from, first, until]) = made.end(empty);
+        let above = total.saturating_sub(usize::from(rows));
+        let on_screen =
+            |place: Place| Place { row: place.row.saturating_sub(above), column: place.column.min(columns - 1) };
+        write_place(&mut text, on_screen(kept));
+        text.push_str(&kept_look);
+        text.push_str("\x1b7");
+        write_place(&mut text, on_screen(cursor));
+        if let Some((lines, [at, kept])) = second {
+            text.push_str("\x1b[?47h");
+            for (row, line) in lines.iter().enumerate() {
+                for piece in pieces(line).filter(|piece| piece.last() < columns) {
+                    write_place(&mut text, Place { row, column: piece.column });
+                    write_look(&mut text, piece.look);
+                    text.push_str(piece.text);
+                }
+            }
+            let place = |(row, column): (u16, u16)| Place { row: usize::from(row), column: column.min(columns - 1) };
+            write_place(&mut text, place(kept));
+            text.push_str(&kept_look);
+            text.push_str("\x1b7");
+            write_place(&mut text, place(at));
+        }
+        for part in [look.as_str(), modes.as_str(), if hides { "\x1b[?25l" } else { "" }] {
+            text.push_str(part);
+        }
+        let mut new = Parser::new(cells(rows), cells(columns), above.max(TERMINAL_LINES));
+        new.process(text.as_bytes());
+        std::mem::swap(new.screen_mut(), self.parser.screen_mut());
+        let point = |place: Place| TerminalPoint { line: gone + place.row as u64, column: place.column };
+        self.from = self.from.filter(|_| !is_second).map(|_| point(from));
+        self.selected = self.selected.filter(|_| !is_second).map(|_| (point(first), point(until)));
+        point(top).line
     }
 
     /// Moves what is in sight `lines` up, or down when they are negative, as far as there are lines.
@@ -1084,15 +1265,29 @@ impl TerminalScreen {
         text
     }
 
-    /// The address at `point`, which may go on from the row above or in the one below.
+    /// The address at `point` that the user can open.
     pub fn link_at(&mut self, point: TerminalPoint) -> Option<String> {
-        let mut line = point.line;
-        while line > 0 && self.row(line - 1).wraps {
-            line -= 1;
+        self.link(point).map(|(link, _)| link)
+    }
+
+    /// The address at `point`, which may go on from the row above or in the one below, and the cells it takes: a line, and
+    /// the first and last column there.
+    fn link(&mut self, point: TerminalPoint) -> Option<(String, Vec<InLine>)> {
+        // A row with another character than those of an address: none goes through it.
+        let ends = |row: &TerminalLine| pieces(row).any(|piece| !piece.text.chars().all(is_of_link));
+        let (mut line, mut row) = (point.line, self.row(point.line));
+        while line > 0 {
+            let above = self.row(line - 1);
+            if !above.wraps {
+                break;
+            }
+            (line, row) = (line - 1, above);
+            if ends(&row) {
+                break;
+            }
         }
-        let (mut text, mut at) = (String::new(), None);
+        let (mut text, mut at, mut cells) = (String::new(), None, Vec::new());
         loop {
-            let row = self.row(line);
             let mut next = 0;
             for piece in pieces(&row) {
                 text.extend(std::iter::repeat_n(' ', usize::from(piece.column.saturating_sub(next))));
@@ -1100,14 +1295,24 @@ impl TerminalScreen {
                 if line == point.line && (piece.column..next).contains(&point.column) {
                     at = Some(text.len());
                 }
+                cells.push((text.len(), line, piece.column, piece.last()));
                 text.push_str(piece.text);
             }
-            if !row.wraps {
+            if !row.wraps || (line > point.line && ends(&row)) {
                 break;
             }
             line += 1;
+            row = self.row(line);
         }
-        link_in(&text, at?).map(str::to_owned)
+        let found = link_in(&text, at?)?;
+        let mut ranges: Vec<InLine> = Vec::new();
+        for (_, line, from, last) in cells.into_iter().filter(|(at, ..)| found.contains(at)) {
+            match ranges.last_mut().filter(|range| range.0 == line) {
+                Some(range) => range.2 = last,
+                None => ranges.push((line, from, last)),
+            }
+        }
+        Some((text[found].to_owned(), ranges))
     }
 
     /// How the program wants keys, pastes and the pointer told.
@@ -1134,11 +1339,12 @@ impl TerminalScreen {
 
     /// What is in sight now. A row that did not change is the one of the last view.
     pub fn look(&mut self) -> Arc<TerminalView> {
+        let link = self.pointed_link();
         let screen = self.parser.screen();
         let (rows, columns) = screen.size();
         let (rows, columns) = (rows.get(), columns.get());
         let (above, scrolled) = (screen.scrollback_len(), screen.scrollback());
-        let first = self.parser.callbacks().gone + (above - scrolled) as u64;
+        let first = self.first();
         let kept = |line: TerminalLine, row: u16| {
             // It may have moved up since.
             let moved = first.saturating_sub(self.view.first) + u64::from(row);
@@ -1175,9 +1381,29 @@ impl TerminalScreen {
             selected: selected.into_iter().flatten().collect(),
             above,
             scrolled,
-            hears_moves: screen.mouse_protocol_mode() == MouseProtocolMode::AnyMotion,
+            link,
         });
         Arc::clone(&self.view)
+    }
+
+    /// The address under the pointer, as far as it is in sight.
+    fn pointed_link(&mut self) -> Vec<TerminalRange> {
+        let screen = self.parser.screen();
+        let (rows, first) = (u64::from(screen.size().0.get()), self.first());
+        let Some((column, row)) = self.pointed.filter(|(_, row)| u64::from(*row) < rows) else { return Vec::new() };
+        let found = self.link(TerminalPoint { line: first + u64::from(row), column });
+        let ranges = found.into_iter().flat_map(|(_, ranges)| ranges);
+        let in_sight = |(line, from, last): InLine| {
+            let row = line.checked_sub(first).filter(|row| *row < rows)?;
+            Some(TerminalRange { row: u16::try_from(row).ok()?, from, until: last + 1 })
+        };
+        ranges.filter_map(in_sight).collect()
+    }
+
+    /// The first line in sight.
+    fn first(&self) -> u64 {
+        let screen = self.parser.screen();
+        self.parser.callbacks().gone + (screen.scrollback_len() - screen.scrollback()) as u64
     }
 
     /// The row `line`; an empty one when it is gone or not there yet.
@@ -1190,21 +1416,48 @@ impl TerminalScreen {
     /// Has `each` read the rows from `first` to `last`, as far as they are kept.
     fn read(&mut self, first: u64, last: u64, mut each: impl FnMut(u64, &TerminalLine)) {
         let gone = self.parser.callbacks().gone;
-        let screen = self.parser.screen_mut();
-        let in_sight = screen.scrollback();
-        let (above, rows) = (screen.scrollback_len() as u64, u64::from(screen.size().0.get()));
-        let mut line = first.max(gone);
-        while line <= last && line < gone + above + rows {
-            let top = (line - gone).min(above);
-            screen.set_scrollback(usize::try_from(above - top).unwrap_or(0));
-            let until = (gone + top + rows).min(last.saturating_add(1));
-            for line in line..until {
-                each(line, &line_of(screen, u16::try_from(line - gone - top).unwrap_or(u16::MAX)));
-            }
-            line = until;
+        let row_of = |line: u64| usize::try_from(line.saturating_sub(gone)).unwrap_or(usize::MAX);
+        if last >= gone {
+            each_row(self.parser.screen_mut(), row_of(first), row_of(last), |row, line| each(gone + row as u64, line));
         }
-        screen.set_scrollback(in_sight);
     }
+}
+
+/// Has `each` read the rows of `screen` from `first` to `last`, counted from the first one above it, as far as there are.
+fn each_row(screen: &mut Screen, first: usize, last: usize, mut each: impl FnMut(usize, &TerminalLine)) {
+    let in_sight = screen.scrollback();
+    let (above, rows) = (screen.scrollback_len(), usize::from(screen.size().0.get()));
+    let (mut next, end) = (first, last.saturating_add(1).min(above + rows));
+    while next < end {
+        let top = next.min(above);
+        screen.set_scrollback(above - top);
+        let until = (top + rows).min(end);
+        for row in next..until {
+            each(row, &line_of(screen, u16::try_from(row - top).unwrap_or(u16::MAX)));
+        }
+        next = until;
+    }
+    screen.set_scrollback(in_sight);
+}
+
+/// How many bytes at the end of `bytes` begin a character that goes on.
+fn unfinished(bytes: &[u8]) -> usize {
+    let begins = |byte: &u8| !(0x80..0xc0).contains(byte);
+    let Some(back) = bytes.iter().rev().take(4).position(begins).map(|at| at + 1) else { return 0 };
+    let takes = match bytes[bytes.len() - back] {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    };
+    if takes > back { back } else { 0 }
+}
+
+/// Whether the screen gives `character` two columns.
+fn takes_two(character: char) -> bool {
+    let mut screen = Parser::new(cells(1), cells(4), 0);
+    screen.process(character.encode_utf8(&mut [0; 4]).as_bytes());
+    screen.screen().cursor_position().1 == 2
 }
 
 impl Default for TerminalScreen {
@@ -1333,7 +1586,7 @@ fn line_of(screen: &Screen, row: u16) -> TerminalLine {
     for column in 0..screen.size().1.get() {
         // A line above the screen ends where its text does.
         let Some(cell) = screen.cell(row, column) else { break };
-        if cell.is_wide_continuation() {
+        if cell.is_wide_continuation() || cell.contents().starts_with(SPARE) {
             continue;
         }
         let text = if cell.has_contents() { cell.contents() } else { " " };
@@ -1362,25 +1615,28 @@ fn line_of(screen: &Screen, row: u16) -> TerminalLine {
 
 /// What stands in one cell, or in the two a wide character takes.
 #[derive(Clone, Copy)]
-struct Piece<'a> {
-    column: u16,
-    columns: u16,
-    text: &'a str,
+pub(crate) struct Piece<'a> {
+    pub(crate) column: u16,
+    pub(crate) columns: u16,
+    pub(crate) text: &'a str,
+    pub(crate) look: TerminalLook,
 }
 
 impl Piece<'_> {
     /// The last column it takes.
-    const fn last(&self) -> u16 {
+    pub(crate) const fn last(&self) -> u16 {
         self.column + self.columns - 1
     }
 }
 
-fn pieces(row: &TerminalLine) -> impl Iterator<Item = Piece<'_>> {
+pub(crate) fn pieces(row: &TerminalLine) -> impl Iterator<Item = Piece<'_>> {
     row.runs.iter().flat_map(|run| {
         let letters = if run.text.is_ascii() { run.text.len() } else { 0 };
-        let letter =
-            |at: usize| Some(Piece { column: run.column + at as u16, columns: 1, text: run.text.get(at..=at)? });
-        let whole = (letters == 0).then_some(Piece { column: run.column, columns: run.columns, text: &run.text });
+        let look = run.look;
+        let letter = move |at: usize| {
+            Some(Piece { column: run.column + at as u16, columns: 1, text: run.text.get(at..=at)?, look })
+        };
+        let whole = (letters == 0).then_some(Piece { column: run.column, columns: run.columns, text: &run.text, look });
         (0..letters).filter_map(letter).chain(whole)
     })
 }
@@ -1388,10 +1644,17 @@ fn pieces(row: &TerminalLine) -> impl Iterator<Item = Piece<'_>> {
 /// What an address begins with that the user can open: a page or a letter.
 const SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
 
-/// The address `text` has at the byte `at`. The punctuation behind one is not part of it, and one of
+const fn is_of_link(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '_' | '-' | '.' | '~' | ':' | '/' | '?' | '#' | '@' | '!' | '$' | '&' | '*' | '+' | ',' | ';' | '=' | '%'
+        )
+}
+
+/// Where in `text` the address is that has the byte `at`. The punctuation behind one is not part of it, and one of
 /// eight characters or fewer is none.
-fn link_in(text: &str, at: usize) -> Option<&str> {
-    let is_part = |c: char| c.is_ascii_alphanumeric() || "_-.~:/?#@!$&*+,;=%".contains(c);
+fn link_in(text: &str, at: usize) -> Option<Range<usize>> {
     let mut from = 0;
     while let Some(rest) = text.get(from..) {
         let begins = |scheme: &&&str| rest.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme));
@@ -1399,10 +1662,11 @@ fn link_in(text: &str, at: usize) -> Option<&str> {
             from += rest.chars().next()?.len_utf8();
             continue;
         };
-        let end = rest.find(|c| !is_part(c)).unwrap_or(rest.len());
+        let end = rest.find(|c| !is_of_link(c)).unwrap_or(rest.len());
         let link = rest[..end].trim_end_matches(|c| ".,;!?)]".contains(c));
-        if (from..from + link.len()).contains(&at) {
-            return (link.len() > 8 && link.len() > scheme.len()).then_some(link);
+        let place = from..from + link.len();
+        if place.contains(&at) {
+            return (link.len() > 8 && link.len() > scheme.len()).then_some(place);
         }
         from += end;
     }
@@ -1583,7 +1847,258 @@ mod tests {
         screen.resize(30, 5);
         assert_eq!(rows(&mut screen), ["0", "1", "2", "3", ""]);
         screen.resize(0, 0);
-        assert_eq!((screen.look().columns, screen.look().rows), (1, 1));
+        assert_eq!((screen.look().columns, screen.look().rows), (NARROWEST_TERMINAL, 1));
+    }
+
+    /// All rows, how many of them are above the screen, and the row and column of the cursor there.
+    fn whole(screen: &mut TerminalScreen) -> (Vec<String>, usize, Option<(u16, u16)>) {
+        let above = screen.look().above;
+        let mut all = Vec::new();
+        screen.read(0, u64::MAX, |_, line| all.push(line.text()));
+        (all, above, screen.look().cursor.map(|cursor| (cursor.row, cursor.column)))
+    }
+
+    /// The rows and the cursor are those of the core of the published terminal (`ghostty-web` 83c0a07, asked with the same
+    /// bytes and the same sizes).
+    #[test]
+    fn in_another_width_lines_are_cut_anew_as_in_the_published_terminal() {
+        type Sizes<'a> = &'a [((u16, u16), &'a [&'a str], usize, (u16, u16))];
+        let path = "/usr/local/lib/node_modules/some/long/path\r\n$ ls";
+        let path_sizes: Sizes = &[
+            ((20, 5), &["/usr/local/lib/node_", "modules/some/long/pa", "th", "$ ls", ""], 0, (3, 4)),
+            ((12, 5), &["/usr/local/l", "ib/node_modu", "les/some/lon", "g/path", "$ ls"], 0, (4, 4)),
+            ((30, 5), &["/usr/local/lib/node_modules/so", "me/long/path", "$ ls", "", ""], 0, (2, 4)),
+            ((20, 5), &["/usr/local/lib/node_", "modules/some/long/pa", "th", "$ ls", ""], 0, (3, 4)),
+        ];
+        let chinese = "这是一段很长的中文文字需要换行显示\r\n$ ";
+        let chinese_sizes: Sizes = &[
+            ((20, 5), &["这是一段很长的中文文", "字需要换行显示", "$", "", ""], 0, (2, 2)),
+            ((11, 5), &["这是一段很", "长的中文文", "字需要换行", "显示", "$"], 0, (4, 2)),
+            ((7, 5), &["这是一", "段很长", "的中文", "文字需", "要换行", "显示", "$"], 2, (4, 2)),
+            ((20, 5), &["这是一段很长的中文文", "字需要换行显示", "$", "", ""], 0, (2, 2)),
+        ];
+        // A cleared screen stays below the lines above it.
+        let cleared = "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n\x1b[H\x1b[2J$ abcdefg";
+        let cleared_sizes: Sizes = &[
+            ((10, 5), &["1", "2", "3", "$ abcdefg", "", "", "", ""], 3, (0, 9)),
+            ((5, 5), &["1", "2", "3", "$ abc", "defg", "", "", ""], 3, (1, 4)),
+            ((10, 5), &["1", "2", "3", "$ abcdefg", "", "", ""], 2, (1, 9)),
+        ];
+        let within = "$ abcdefghijklmno\x1b[A\x1b[3D";
+        let within_sizes: Sizes = &[
+            ((10, 5), &["$ abcdefgh", "ijklmno", "", "", ""], 0, (0, 4)),
+            ((5, 5), &["$ abc", "defgh", "ijklm", "no", ""], 0, (0, 4)),
+            ((17, 5), &["$ abcdefghijklmno", "", "", "", ""], 0, (0, 4)),
+        ];
+        let full = "h1\r\nh2\r\nh3\r\naaaaaaaaaabbbbb\r\n$ x";
+        let full_sizes: Sizes = &[
+            ((10, 4), &["h1", "h2", "h3", "aaaaaaaaaa", "bbbbb", "$ x"], 2, (3, 3)),
+            ((20, 4), &["h1", "h2", "h3", "aaaaaaaaaabbbbb", "$ x"], 1, (3, 3)),
+            ((5, 4), &["h1", "h2", "h3", "aaaaa", "aaaaa", "bbbbb", "$ x"], 3, (3, 3)),
+            ((10, 4), &["h1", "h2", "h3", "aaaaaaaaaa", "bbbbb", "$ x"], 2, (3, 3)),
+        ];
+        // Another height too. Lines come down from above, and go there, as there is room.
+        let lower = "1\r\n2\r\n3\r\nabcdefgh\r\n5\r\n$ x";
+        let lower_sizes: Sizes = &[
+            ((10, 6), &["1", "2", "3", "abcdefgh", "5", "$ x"], 0, (5, 3)),
+            ((5, 3), &["1", "2", "3", "abcde", "fgh", "5", "$ x"], 4, (2, 3)),
+            ((10, 6), &["1", "2", "3", "abcdefgh", "5", "$ x"], 0, (5, 3)),
+        ];
+        let gap = "ab\x1b[9Gzcdef\r\n$ ";
+        let gap_sizes: Sizes = &[
+            ((10, 3), &["ab      zc", "def", "$"], 0, (2, 2)),
+            ((5, 3), &["ab", "   zc", "def", "$"], 1, (2, 2)),
+            ((20, 3), &["ab      zcdef", "$", ""], 0, (1, 2)),
+        ];
+        let below = "abcdefghijkl\r\n$ \r\n\r\nzz\x1b[3;4H";
+        let below_sizes: Sizes = &[
+            ((10, 6), &["abcdefghij", "kl", "$", "", "zz", ""], 0, (2, 3)),
+            ((5, 6), &["abcde", "fghij", "kl", "$", "", "zz"], 0, (3, 3)),
+        ];
+        for (written, sizes) in [
+            (path, path_sizes),
+            (chinese, chinese_sizes),
+            (cleared, cleared_sizes),
+            (within, within_sizes),
+            (full, full_sizes),
+            (lower, lower_sizes),
+            (gap, gap_sizes),
+            (below, below_sizes),
+        ] {
+            let (columns, rows) = sizes[0].0;
+            let mut screen = TerminalScreen::new(columns, rows);
+            screen.feed(written.as_bytes());
+            for ((columns, rows), lines, above, cursor) in sizes {
+                screen.resize(*columns, *rows);
+                let lines = lines.iter().map(|line| (*line).to_owned()).collect();
+                assert_eq!(whole(&mut screen), (lines, *above, Some(*cursor)), "{written:?} in {columns} columns");
+            }
+        }
+    }
+
+    /// Lines of every length, with wide characters and colours in them, are the same in a width whether they were written
+    /// in it or came to it, by whatever way.
+    #[test]
+    fn a_width_shows_what_was_written_in_it_and_in_another_alike() {
+        let words = [
+            "cargo build",
+            " ",
+            "中文",
+            "\x1b[32mok\x1b[m",
+            "é",
+            "\x1b[1;44m宽 字\x1b[m",
+            "/a/long/path",
+            "─",
+            "👩",
+            "x",
+        ];
+        let mut seed = 7_usize;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) % (1 << 31);
+            (seed >> 8) % below
+        };
+        // A blank that ends a line is none.
+        let mut line = || (0..next(9)).map(|_| words[next(words.len())]).collect::<String>().trim_end().to_owned();
+        let lines: Vec<String> = (0..300).map(|_| line()).collect();
+        let written = format!("{}\r\n$", lines.join("\r\n"));
+        let shown = |screen: &mut TerminalScreen| {
+            let mut all = Vec::new();
+            screen.read(0, u64::MAX, |_, line| all.push(line.clone()));
+            (all, screen.look().cursor)
+        };
+        let in_width = |columns: u16| {
+            let mut screen = TerminalScreen::new(columns, 8);
+            screen.feed(written.as_bytes());
+            shown(&mut screen)
+        };
+        let mut screen = TerminalScreen::new(30, 8);
+        screen.feed(written.as_bytes());
+        for columns in [7, 2, 13, 80, 3, 30, 31] {
+            screen.resize(columns, 8);
+            assert_eq!(shown(&mut screen), in_width(columns), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn what_a_program_goes_on_with_after_another_width_is_as_if_nothing_had_happened() {
+        // In the middle of a sequence and of a character, in a colour, at the end of a full row.
+        let mut screen = TerminalScreen::new(10, 4);
+        screen.feed("\x1b[31mabcdefghij\x1b[1;3".as_bytes());
+        screen.resize(20, 4);
+        screen.feed(b"4mk\xe4\xb8");
+        screen.resize(6, 4);
+        screen.feed(b"\xad!\r\n\x1b[6 q\x1b[?1h$");
+        let line = screen.look();
+        assert_eq!(rows(&mut screen), ["abcdef", "ghijk", "中!", "$"]);
+        let (red, blue) = (&line.lines[1].runs[0], &line.lines[1].runs[1]);
+        assert_eq!((red.text.as_str(), red.look.foreground, red.look.bold), ("ghij", TerminalColor::Indexed(1), false));
+        assert_eq!((blue.text.as_str(), blue.look.foreground, blue.look.bold), ("k", TerminalColor::Indexed(4), true));
+        // How it wants keys, and its cursor.
+        screen.resize(9, 4);
+        assert!(screen.modes().application_cursor);
+        assert_eq!(screen.look().cursor.map(|cursor| (cursor.shape, cursor.blinks)), Some((CursorShape::Bar, false)));
+        screen.feed(b"\x1b[?25l");
+        screen.resize(8, 4);
+        assert_eq!(screen.look().cursor, None);
+    }
+
+    #[test]
+    fn a_program_with_a_screen_of_its_own_draws_that_again_and_finds_the_shell_in_the_new_width() {
+        let mut screen = TerminalScreen::new(10, 4);
+        screen.feed(b"main line that wraps\r\n$ v\x1b[?1049h\x1b[Hits line that wraps\x1b[2;3H");
+        screen.resize(5, 4);
+        assert_eq!(rows(&mut screen), ["its l", "hat w", "", ""], "its rows are cut off, not cut anew");
+        assert_eq!(screen.look().cursor.map(|cursor| (cursor.row, cursor.column)), Some((1, 2)));
+        assert!(screen.modes().alternate_screen);
+        screen.feed(b"\x1b[?1049l");
+        assert_eq!(rows(&mut screen), ["line", "that", "wraps", "$ v"]);
+        assert_eq!(screen.look().cursor.map(|cursor| (cursor.row, cursor.column)), Some((3, 3)), "behind the prompt");
+    }
+
+    #[test]
+    fn what_was_selected_and_what_was_in_sight_stay_so_in_another_width() {
+        let mut screen = TerminalScreen::new(10, 4);
+        let lines: String = (0..30).map(|line| format!("line {line} 中文 goes on\r\n")).collect();
+        screen.feed(lines.as_bytes());
+        screen.scroll(17);
+        let first = screen.look();
+        assert_eq!(first.lines[0].text(), "line 20 中");
+        screen.select(TerminalSelect::From(TerminalPoint { line: first.first, column: 5 }));
+        screen.select(TerminalSelect::To(TerminalPoint { line: first.first + 1, column: 6 }));
+        assert_eq!(screen.selected_text(), "20 中文 goes");
+        for columns in [6, 24, 9, 10] {
+            screen.resize(columns, 4);
+            assert_eq!(screen.selected_text(), "20 中文 goes", "{columns} columns");
+            assert!(screen.look().lines[0].text().starts_with("line"), "{columns}: {:?}", rows(&mut screen));
+            assert!(screen.look().scrolled > 0 && !screen.look().selected.is_empty());
+        }
+        // Another height moves neither.
+        screen.resize(10, 6);
+        assert_eq!((screen.selected_text().as_str(), rows(&mut screen)[0].as_str()), ("20 中文 goes", "line 20 中"));
+    }
+
+    /// However narrow it got, nothing that was kept is gone when it is wide again; new lines alone push out old ones.
+    #[test]
+    fn a_narrow_terminal_loses_no_line() {
+        let mut screen = TerminalScreen::new(100, 24);
+        let lines: String =
+            (0..TERMINAL_LINES).map(|line| format!("{line:05} {}\r\n", "0123456789".repeat(8))).collect();
+        screen.feed(lines.as_bytes());
+        let before = whole(&mut screen);
+        screen.resize(20, 24);
+        let narrow = screen.look();
+        assert_eq!(narrow.above, (TERMINAL_LINES + 1) * 5 - 4 - 24);
+        screen.feed(b"one\r\nmore\r\n");
+        assert_eq!(screen.look().above, narrow.above, "two went for the two that came");
+        screen.resize(100, 24);
+        let after = whole(&mut screen);
+        assert_eq!((after.0.len(), after.0[1].as_str()), (before.0.len() + 2, before.0[1].as_str()));
+    }
+
+    #[test]
+    fn a_line_of_wide_characters_is_one_line_however_it_was_cut() {
+        let mut screen = TerminalScreen::new(7, 4);
+        screen.feed("路径是中文的一行\r\n第二行".as_bytes());
+        assert_eq!(rows(&mut screen), ["路径是", "中文的", "一行", "第二行"]);
+        screen.select(TerminalSelect::From(at(0, 0)));
+        screen.select(TerminalSelect::To(at(3, 5)));
+        assert_eq!(screen.selected_text(), "路径是中文的一行\n第二行");
+        // Ended there by the program, it is none.
+        let mut ended = TerminalScreen::new(7, 4);
+        ended.feed("abcdef\r\n中文".as_bytes());
+        ended.resize(20, 4);
+        assert_eq!(rows(&mut ended), ["abcdef", "中文", "", ""]);
+    }
+
+    #[test]
+    fn the_address_under_the_pointer_is_named_while_a_press_opens_it() {
+        let mut screen = TerminalScreen::new(20, 5);
+        screen.feed(b"go https://example.com/a?b=1. ssh://example.com/ab\r\n");
+        let mut point = |cell| {
+            screen.apply_act(TerminalScreenAct::Point(cell));
+            screen.look().link.clone()
+        };
+        let link = [TerminalRange { row: 0, from: 3, until: 20 }, TerminalRange { row: 1, from: 0, until: 8 }];
+        assert_eq!(point(Some((5, 0))), link);
+        assert_eq!(point(Some((7, 1))), link, "all of it, wherever the pointer is");
+        for cell in [Some((0, 0)), Some((8, 1)), Some((12, 1)), Some((4, 4)), Some((4, 9)), None] {
+            assert_eq!(point(cell), [], "{cell:?}");
+        }
+        // It follows what is under the pointer, not the place.
+        assert_eq!(point(Some((5, 0))), link);
+        screen.feed(b"\r\n\r\n");
+        assert_eq!(
+            screen.look().link,
+            [TerminalRange { row: 0, from: 0, until: 8 }],
+            "one row of it is still in sight"
+        );
+        screen.feed(b"\r\n");
+        assert_eq!(screen.look().link, []);
+        screen.scroll(2);
+        assert_eq!(screen.look().link, link);
+        screen.resize(40, 5);
+        screen.scroll(5);
+        assert_eq!(screen.look().link, [TerminalRange { row: 0, from: 3, until: 28 }]);
     }
 
     fn lease(id: u64, generation: u64) -> ResourceLease {
@@ -1860,8 +2375,10 @@ mod tests {
                         assert_eq!((first.has_size(), first.begin_round(true, false, false)), (Some(s3), None));
                     }
                     (StateCase::Ended, OpCase::Resize) => {
-                        assert!(!first.want_size(TerminalSize { columns: 100, rows: 30 }));
-                        assert_eq!(first.begin_round(true, false, false), None);
+                        // Its screen stays readable, so it is cut anew too. There is no program to tell.
+                        let wanted = TerminalSize { columns: 100, rows: 30 };
+                        assert!(first.want_size(wanted));
+                        assert_eq!(first.take_round(true, false), Some((None, vec![TerminalScreenAct::Size(wanted)])));
                     }
 
                     (StateCase::NotStarted | StateCase::Starting, OpCase::ChunkBackpressure) => {
@@ -2018,6 +2535,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The screen hears of every other cell the pointer comes to, and of the last one only when it is behind. The program
+    /// hears of it when it asked to.
+    #[test]
+    fn a_pointer_that_moves_is_told_to_the_screen_and_to_a_program_that_asked() {
+        let (mut first, _) = make_in_state(StateCase::Running, 1, 1);
+        let mut told = Vec::new();
+        let mut hear = |first: &mut TerminalInstance, shown: &TerminalShown, input| {
+            let write = |bytes: &[u8]| {
+                told.extend_from_slice(bytes);
+                WriteStep::Taken
+            };
+            first.handle_pointer(WindowId::new(1), shown, input, true, write).has_screen_work
+        };
+        let to = |column, row| TerminalPointerInput::Move { column, row };
+        let mut shown = TerminalShown::default();
+        assert!(hear(&mut first, &shown, to(3, 1)) && hear(&mut first, &shown, to(4, 1)));
+        assert_eq!(first.take_round(true, false), Some((None, vec![TerminalScreenAct::Point(Some((4, 1)))])));
+        assert!(!hear(&mut first, &shown, to(4, 1)), "it is there already");
+        first.finish_round(LeaseGeneration::new(1), None, &[], |_| WriteStep::Taken);
+        let mut screen = TerminalScreen::new(20, 5);
+        screen.feed(b"\x1b[?1003h\x1b[?1006h");
+        shown.modes = screen.modes();
+        hear(&mut first, &shown, to(5, 1));
+        assert!(hear(&mut first, &shown, TerminalPointerInput::Leave));
+        assert_eq!(first.take_round(true, false), Some((None, vec![TerminalScreenAct::Point(None)])));
+        assert_eq!(String::from_utf8(told).unwrap(), "\x1b[<35;6;2M");
     }
 
     #[test]

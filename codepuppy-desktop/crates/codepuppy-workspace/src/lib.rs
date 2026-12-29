@@ -24,6 +24,7 @@ mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
+mod terminal_rows;
 mod turn_files;
 mod unsaved;
 mod welcome;

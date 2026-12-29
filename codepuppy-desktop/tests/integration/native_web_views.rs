@@ -24,6 +24,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
@@ -55,10 +56,10 @@ mod macos {
         PreviewRequestId, decode_picture,
     };
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
-    use rune_objc::runtime::objc_getClass;
+    use rune_objc::runtime::{class_addMethod, objc_getClass};
     use rune_objc::{
-        AnyObject, BOOL, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, RcBlock, Sel, autoreleasepool, msg_send,
-        register_once, sel,
+        AnyObject, BOOL, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, RcBlock, Sel, Weak, autoreleasepool, msg_send,
+        msg_send_super, register_once, sel,
     };
 
     use crate::drawing_page::drawing_libraries;
@@ -1502,6 +1503,114 @@ mod macos {
             .unwrap()
     }
 
+    /// A view that was given a page, which this does not keep, and the process it has or had at its end.
+    struct Noted {
+        view: Weak<AnyObject>,
+        process: c_int,
+    }
+
+    impl Noted {
+        /// Whether the view is still there.
+        fn looks(&mut self) -> bool {
+            let view = self.view.load();
+            let process: c_int =
+                view.as_ref().map_or(0, |view| unsafe { msg_send![view.as_ptr(), _webProcessIdentifier] });
+            if process > 0 {
+                self.process = process;
+            }
+            view.is_some()
+        }
+    }
+
+    thread_local! {
+        /// The views since [`notes_views`], on the main thread.
+        static NOTED: RefCell<Vec<Noted>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Has each view noted from here on that is given a page: one nobody sees is in no container. The first one of a
+    /// run makes the class they all have, so there was one before.
+    fn notes_views() {
+        type Loads = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject;
+        type Stops = extern "C-unwind" fn(*mut AnyObject, Sel);
+        fn web_view() -> &'static Class {
+            unsafe { objc_getClass(c"WKWebView".as_ptr()).as_ref() }.unwrap()
+        }
+        extern "C-unwind" fn loads(view: *mut AnyObject, _: Sel, request: *mut AnyObject) -> *mut AnyObject {
+            let noted = Noted { view: unsafe { Weak::from_raw(view) }, process: 0 };
+            NOTED.with_borrow_mut(|views| views.push(noted));
+            unsafe { msg_send_super![&*view, web_view(), loadRequest: request] }
+        }
+        // A view is told this right before it is let go, and has its process then.
+        extern "C-unwind" fn stops(view: *mut AnyObject, _: Sel) {
+            NOTED.with_borrow_mut(|views| {
+                for noted in views {
+                    noted.looks();
+                }
+            });
+            unsafe {
+                let (): () = msg_send_super![&*view, web_view(), stopLoading];
+            }
+        }
+        let are_noted = on_main(|| unsafe {
+            let class = objc_getClass(c"CodePuppyPageView".as_ptr()).cast_mut();
+            let (loads, stops) = (std::mem::transmute::<Loads, Imp>(loads), std::mem::transmute::<Stops, Imp>(stops));
+            !class.is_null()
+                && class_addMethod(class, sel!(loadRequest:), loads, c"@@:@".as_ptr()) != NO
+                && class_addMethod(class, sel!(stopLoading), stops, c"v@:".as_ptr()) != NO
+        });
+        assert!(are_noted, "the views have a class of their own");
+    }
+
+    /// Whether each view that was noted is still there, and its process.
+    fn noted() -> Vec<(bool, c_int)> {
+        on_main(|| {
+            NOTED.with_borrow_mut(|views| views.iter_mut().map(|noted| (noted.looks(), noted.process)).collect())
+        })
+    }
+
+    /// Waits until each of them is gone and its process with it. There were `count` or more.
+    fn none_is_left(host: &Host, count: usize) {
+        until(|| noted().iter().all(|(is_there, _)| !is_there))
+            .unwrap_or_else(|| panic!("a view is still there: {:?}", noted()));
+        let views = noted();
+        let processes: BTreeSet<c_int> = views.iter().map(|(_, process)| *process).collect();
+        assert!(views.len() >= count && !processes.contains(&0), "each had a process: {views:?}");
+        host.is_closed(&processes);
+    }
+
+    /// Looks for a cookie, an entry of the storage and one of a database that a page before it left, leaves each
+    /// itself, and shows in this order what became of them: [`BLUE`] for one it found, [`GREEN`] for one it keeps, red
+    /// for one it cannot keep and [`ORANGE`] as long as it does not know.
+    const KEEPS: &str = "<!doctype html><style>body { margin: 0 }
+        i { position: absolute; top: 0; width: 100px; height: 100px; background: rgb(240,140,20) }</style>
+        <i></i><i style='left: 100px'></i><i style='left: 200px'></i><script>
+        const shown = document.querySelectorAll('i');
+        const tries = async (at, find, keep) => {
+          let became = 'rgb(200,0,0)';
+          try {
+            const before = await find();
+            await keep();
+            if (before) became = 'rgb(30,80,220)';
+            else if (await find()) became = 'rgb(20,180,60)';
+          } catch {}
+          shown[at].style.background = became;
+        };
+        const database = (mode, ask) => new Promise((yes, no) => {
+          const opened = indexedDB.open('kept');
+          opened.onupgradeneeded = () => opened.result.createObjectStore('kept');
+          opened.onerror = no;
+          opened.onsuccess = () => {
+            const change = opened.result.transaction('kept', mode), asked = ask(change.objectStore('kept'));
+            change.oncomplete = () => yes(asked.result);
+            change.onabort = no;
+          };
+        });
+        tries(0, () => document.cookie.includes('kept'), () => { document.cookie = 'kept=yes' });
+        tries(1, () => localStorage.getItem('kept'), () => localStorage.setItem('kept', 'yes'));
+        tries(2, () => database('readonly', (kept) => kept.get('kept')),
+          () => database('readwrite', (kept) => kept.put('yes', 'kept')));
+        </script>";
+
     fn rendered(desk: &Desk) {
         let site = Site::start(|_| filled(ORANGE));
         let host = Host::new(desk, "rendered", None);
@@ -1565,18 +1674,22 @@ mod macos {
         }
         assert!(!receipt.renderer_version.is_empty());
 
-        // A page is looked at from its top to its end while another hangs, which ends once nobody waits for it.
+        // A page is looked at from its top to its end while another hangs, which ends once nobody waits for it. Nothing
+        // is left of either.
+        notes_views();
         let long = "<!doctype html><style>body { margin: 0; height: 1300px;
             background: linear-gradient(rgb(30,80,220) 1000px, rgb(240,140,20) 1000px) }</style>";
-        let (drawn, hung) = thread::scope(|scope| {
+        let (is_begun, drawn, hung) = thread::scope(|scope| {
             pages.awaits(2);
             let hangs = scope.spawn(|| draw(2, PageUse::Html, "<!doctype html><p>a<script>for(;;){}</script>", None));
-            until(|| project.join(".document-output/chk_1/0/2").is_dir()).expect("it was begun");
+            let is_begun = until(|| noted().iter().any(|(_, process)| *process > 0));
             let drawn = draw(3, PageUse::Html, long, Some(PageSize { width: 800, height: 900 }));
             pages.take_back(2);
-            (drawn, hangs.join().unwrap())
+            (is_begun, drawn, hangs.join().unwrap())
         });
+        is_begun.expect("the one that hangs has a process");
         assert_eq!(hung.unwrap_err().fault, PageFault::Timeout);
+        none_is_left(&host, 2);
         let receipt = drawn.unwrap();
         let [top, end] = &receipt.pages[..] else { panic!("{receipt:?}") };
         let [top, end] = [top, end].map(|page| picture_at(&page.path));
@@ -1585,6 +1698,30 @@ mod macos {
         let colours = [90, 110, 399].map(|y| seen(&end, 400, y));
         let is_right = colours.into_iter().zip([BLUE, ORANGE, ORANGE]).all(|(seen, wanted)| is_about(seen, wanted));
         assert!(is_right, "it goes on where the first ends: {colours:?}");
+
+        // Nor of what a page kept: the same one finds nothing of it at the same address.
+        let becomes = |request| {
+            let mut became = [""; 3];
+            until(|| {
+                let size = PageSize { width: 300, height: 200 };
+                let receipt = draw(request, PageUse::Design, KEEPS, Some(size)).unwrap();
+                let picture = picture_at(&receipt.artifact.artifact_path);
+                became = [50, 150, 250].map(|x| {
+                    let colours = [("unknown", ORANGE), ("found", BLUE), ("kept", GREEN), ("not kept", [200, 0, 0])];
+                    let shown = colours.into_iter().find(|(_, colour)| is_about(seen(&picture, x, 50), *colour));
+                    shown.map_or("not drawn", |(name, _)| name)
+                });
+                !became.contains(&"unknown")
+            })
+            .unwrap_or_else(|| panic!("a page does not come to an end: {became:?}"));
+            became
+        };
+        let [first, next] = [4, 5].map(becomes);
+        // Not every system has a cookie for an address that is none of the web.
+        println!("a cookie, an entry of the storage and one of a database: {first:?}");
+        assert_eq!(first[1..], ["kept"; 2], "or the next one would say nothing");
+        assert!(!first.contains(&"found") && next == first, "{first:?}, and then {next:?}");
+        none_is_left(&host, 4);
         assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it keeps nothing");
         assert_eq!(host.heard.failed.lock().unwrap().len(), 0, "nobody hears of it but who asked");

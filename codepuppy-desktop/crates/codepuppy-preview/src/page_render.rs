@@ -6,6 +6,7 @@
 //! were made are decided here ([`PagesUnderWay::draw`]). The page itself is code of anybody: whoever draws it ([`PagePort`])
 //! gives it no network and no file but those that lie beside it ([`BesidePage`]).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -140,12 +141,15 @@ impl BesidePage {
 pub trait PageFiles {
     /// The page as it is on the disk now, or what is wrong with its path.
     fn source(&self) -> Result<Vec<u8>, String>;
-    /// Makes the folder the pictures go to, and looks whether the picture of a design may go where it is to.
+    /// Looks whether the pictures may go where they are to. Writes nothing.
     fn prepare(&self) -> Result<(), String>;
-    /// Puts the picture of a design there, whole or not at all, and only `if_wanted` still. Returns the digest of what
-    /// is there now.
-    fn put_design(&self, png: &[u8], if_wanted: &dyn Fn() -> bool) -> Result<Sha256Digest, String>;
-    /// Puts the file `name` in the folder of the pictures and returns its path.
+    /// What lies in the place of the picture of a design: the digest of a file, one of its own for anything else and
+    /// `None` for nothing.
+    fn lies_there(&self) -> Option<Sha256Digest>;
+    /// Finishes the picture of a design beside its place, asks `if_so`, and puts it there in one step. Nothing is
+    /// touched or left where that says no. Returns the digest of what is there now.
+    fn put_design(&self, png: &[u8], if_so: &dyn Fn() -> bool) -> Result<Sha256Digest, String>;
+    /// Puts the file `name` in the folder of the pictures, which it makes, and returns its path.
     fn put(&self, name: &str, bytes: &[u8]) -> Result<String, String>;
 }
 
@@ -271,6 +275,11 @@ fn raster(detail: impl Into<String>) -> Trouble {
     (PageFault::Raster, detail.into())
 }
 
+/// `what` is another than when the drawing began.
+fn changed(what: &str) -> Trouble {
+    (PageFault::SourceChanged, format!("{what} changed during capture"))
+}
+
 fn said(trouble: PageTrouble) -> Trouble {
     match trouble {
         PageTrouble::Over => (PageFault::Timeout, String::from("HTML document rendering timeout")),
@@ -394,6 +403,7 @@ impl Drawing<'_> {
         let window = order.viewport.unwrap_or(PageSize::USUAL);
         fits(window)?;
         files.prepare().map_err(raster)?;
+        let lay_there = files.lies_there();
 
         let beside = Arc::new(beside);
         let page = SealedPage {
@@ -408,9 +418,10 @@ impl Drawing<'_> {
         let measure = page.measured().map_err(said)?;
         let sides = whole(measure.width).zip(whole(measure.height));
         let (_, height) = sides.ok_or_else(|| raster("invalid HTML document dimensions"))?;
-        let mut pages = Vec::new();
-        match (order.is_for, &order.target) {
-            (PageUse::Design, Some(target)) => {
+        // Kept here until the page was looked at again: what is written in the project is found there.
+        let mut drawn = Vec::new();
+        match order.is_for {
+            PageUse::Design => {
                 let declared = || {
                     let [width, height] = measure.canvas.map(|side| side.and_then(whole));
                     Some(PageSize { width: width?, height: height? })
@@ -420,26 +431,37 @@ impl Drawing<'_> {
                     (PageFault::InvalidInput, String::from(detail))
                 })?;
                 fits(canvas)?;
-                let png = png(&page.canvas(canvas).map_err(said)?, canvas)?;
-                let put = files.put_design(&png, &|| !stop.is_cancelled());
-                // One nobody waits for was not refused.
-                let digest = put.map_err(|detail| self.still().err().unwrap_or_else(|| raster(detail)))?;
-                *artifact = Some(order.artifact(target, digest));
-                pages.push(self.keep(1, &png, canvas)?);
+                drawn.push((png(&page.canvas(canvas).map_err(said)?, canvas)?, canvas));
             }
-            _ => {
+            PageUse::Html => {
                 for (from, piece) in pieces(window, height) {
-                    let png = png(&page.piece(from, piece).map_err(said)?, piece)?;
-                    pages.push(self.keep(pages.len() + 1, &png, piece)?);
+                    drawn.push((png(&page.piece(from, piece).map_err(said)?, piece)?, piece));
                 }
             }
         }
         let blocked = page.blocked().map_err(said)?;
         drop(page);
-        let now = files.source().map(|html| Sha256Digest::hash_bytes(&html));
-        if now != Ok(order.source_digest) {
-            return Err((PageFault::SourceChanged, String::from("HTML source changed during capture")));
+        match (&order.target, &drawn[..]) {
+            (Some(target), [(png, _), ..]) => {
+                let refused = Cell::new(None);
+                let if_so = || {
+                    let looked = self.is_as_it_was().and_then(|()| {
+                        // What came there meanwhile stays, unless it is this very picture, which another request made.
+                        let may_lie = [None, lay_there, Some(Sha256Digest::hash_bytes(png))];
+                        if may_lie.contains(&files.lies_there()) { Ok(()) } else { Err(changed("design PNG target")) }
+                    });
+                    let is_so = looked.is_ok();
+                    refused.set(looked.err());
+                    is_so
+                };
+                let put = files.put_design(png, &if_so);
+                let digest = put.map_err(|detail| refused.take().unwrap_or_else(|| raster(detail)))?;
+                *artifact = Some(order.artifact(target, digest));
+            }
+            _ => self.is_as_it_was()?,
         }
+        let kept = drawn.iter().zip(1..).map(|((png, size), number)| self.keep(number, png, *size));
+        let pages = kept.collect::<Result<Vec<_>, _>>()?;
         let mut diagnostics = Vec::new();
         if measure.undrawn > 0 {
             diagnostics.push(format!("{} image decode(s) failed", measure.undrawn));
@@ -467,8 +489,14 @@ impl Drawing<'_> {
         if self.stop.is_cancelled() { Err(said(PageTrouble::Over)) } else { Ok(()) }
     }
 
-    fn keep(&self, number: usize, png: &[u8], size: PageSize) -> Result<DrawnPage, Trouble> {
+    /// Whether somebody waits for the pictures, and the page is still the one they show.
+    fn is_as_it_was(&self) -> Result<(), Trouble> {
         self.still()?;
+        let now = self.files.source().map(|html| Sha256Digest::hash_bytes(&html));
+        if now == Ok(self.order.source_digest) { Ok(()) } else { Err(changed("HTML source")) }
+    }
+
+    fn keep(&self, number: usize, png: &[u8], size: PageSize) -> Result<DrawnPage, Trouble> {
         let path = self.files.put(&format!("{number}.png"), png).map_err(raster)?;
         let PageSize { width, height } = size;
         Ok(DrawnPage { number, path, sha256: Sha256Digest::hash_bytes(png), width, height })

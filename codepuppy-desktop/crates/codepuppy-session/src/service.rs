@@ -1189,9 +1189,11 @@ impl SessionService {
                 is_not_found: false,
                 said: None,
                 made: BTreeSet::new(),
+                alike: BTreeSet::new(),
             };
             let of = self.snapshot.commands.entry(message_id.clone()).or_insert(of);
             (of.may_run, of.is_not_found) = (true, false);
+            self.snapshot.finds_those_alike(message_id);
         }
         self.message_called(message_id, receipt.called);
         if self.snapshot.is_admitted(message_id) {

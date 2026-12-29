@@ -1437,6 +1437,7 @@ impl SessionService {
             rec.beside.insert(id.clone());
         }
         commands.insert(id.clone(), goes);
+        self.snapshot.finds_those_alike(id);
     }
 
     /// A queued background job (`Save`, `Send`, `Withdraw`, `Ask`) was refused by a full lane or cancelled
@@ -2170,8 +2171,9 @@ impl SessionService {
                 let others = others.map(|(id, other)| (id, other.as_named())).collect();
                 if let (Some(chat), pressed) = of {
                     let sent = SentCommand { others, ..command };
-                    let made = BTreeSet::new();
-                    let of = CommandSent { chat, pressed, sent, may_run: false, is_not_found: false, said: None, made };
+                    let (made, alike) = (BTreeSet::new(), BTreeSet::new());
+                    let (may_run, is_not_found, said) = (false, false, None);
+                    let of = CommandSent { chat, pressed, sent, may_run, is_not_found, said, made, alike };
                     self.snapshot.commands.insert(id.clone(), of);
                 }
             }

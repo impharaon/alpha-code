@@ -918,7 +918,7 @@ fn a_command_whose_answer_is_lost_runs_once() {
 
 /// A command nobody knows the outcome of is in the composer again, and the page says so. Nothing goes to the engine for
 /// as long as nobody presses, and at the press that is asked first what came of it: what ran is not run once more, and
-/// what left nothing runs then.
+/// what left nothing runs then. The chat says what the user wrote, whichever of the two presses it came of.
 #[test]
 fn a_command_that_is_pressed_again_is_looked_for_before_it_runs() {
     let world = World::new("chat-commands-again");
@@ -957,8 +957,7 @@ fn a_command_that_is_pressed_again_is_looked_for_before_it_runs() {
         world.engine.cut_streams();
         until(&mut rt, "the message of the command", |rt| {
             world.clock.advance_millis(1_000);
-            let is_said = |(at, text): &(String, String)| at.starts_with("conversation/item-") && text.contains(said);
-            runs() > 0 && drawn(rt).iter().any(is_said)
+            runs() > 0 && called(rt).last() == Some(&text)
         });
         assert_eq!((given() - before, runs()), (if has_run { 1 } else { 2 }, 1), "{said}");
         world.engine.end_turn(&session);

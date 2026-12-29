@@ -216,6 +216,47 @@ fn only_what_is_surely_of_a_command_is_said_to_be() {
     assert_eq!((talk.called("ses_1", "msg_one"), talk.called("ses_1", "msg_two")), (None, None));
 }
 
+/// The answer to a command is lost, and the user sends it again. What comes then can be of either: it says what they wrote
+/// where that is the same of both, in this run and in the next one, and what the engine has where it is not. What comes
+/// of the other one as well has the same words, and what comes of neither has none.
+#[test]
+fn what_can_be_of_two_commands_says_what_the_user_wrote_if_that_is_the_same() {
+    let old = || user("msg_old", "hello", SaidAs::Words);
+    let made = |id: &str| user(id, "Deploy the site: now", SaidAs::Words);
+    for (second, is_the_same) in [("/deploy now", true), ("/deploy later", false), ("/deploy", false)] {
+        let mut talk = Talk::new();
+        talk.reads("ses_1", vec![old()]);
+        let (first, look) = talk.goes("ses_1", "/deploy now", &["msg_old"]);
+        let on = Some(EngineGeneration::new(1));
+        let lost = PromptReceipt { command: Some(look.clone()), ..PromptReceipt::unanswered() };
+        talk.sessions.end_outgoing_send(&first, on, lost, true);
+        let (id, sent) = talk.goes("ses_1", second, &["msg_old"]);
+        talk.answers((id, SentCommand { others: [(first, look)].into(), ..sent }));
+        let mut quits = talk.restarted();
+        talk.comes("ses_1", &made("msg_one"));
+        quits.reads("ses_1", vec![old(), made("msg_one")]);
+        let deploy = command("deploy", "now", "/deploy now").filter(|_| is_the_same);
+        for (run, after) in [("this one", talk.restarted()), ("the next one", quits)] {
+            let mut after = after;
+            after.reads("ses_1", vec![old(), made("msg_one")]);
+            let of = |id: &str| after.called("ses_1", id);
+            assert_eq!((of("msg_one"), of("msg_old")), (deploy.clone(), None), "{second}, {run}");
+        }
+    }
+
+    // Both run, and nothing came before the second went out.
+    let mut talk = Talk::new();
+    let [first, second] = ["/deploy now"; 2].map(|text| talk.goes("ses_1", text, &[]));
+    talk.answers(first);
+    talk.answers(second);
+    for id in ["msg_one", "msg_two", "msg_three"] {
+        talk.comes("ses_1", &made(id));
+    }
+    let deploy = command("deploy", "now", "/deploy now");
+    let of = ["msg_one", "msg_two", "msg_three"].map(|id| talk.called("ses_1", id));
+    assert_eq!(of, [deploy.clone(), deploy, None]);
+}
+
 /// A skill is kept with its message by the engine, so a chat says what was called however long ago and wherever it was
 /// sent from, also where nothing was said to it.
 #[test]

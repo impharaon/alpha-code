@@ -605,6 +605,13 @@ impl SentCommand {
         (ids, last.is_none())
     }
 
+    /// The same command, as if none of those `alike` had gone to its chat.
+    pub(crate) fn but_for(&self, alike: &BTreeSet<MessageId>) -> Self {
+        let mut sent = self.clone();
+        sent.others.retain(|other, _| !alike.contains(other));
+        sent
+    }
+
     /// Whether its chat has by now what it had before this command.
     pub(crate) fn has_seen_all(&self, now: &Self) -> bool {
         (&self.name, &self.messages, &self.helpers) == (&now.name, &now.messages, &now.helpers)

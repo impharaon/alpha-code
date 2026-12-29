@@ -4,7 +4,7 @@
 // mid-task input requests through the elicitation entry with the owner fixed at creation, and records the first
 // terminal status on the session exactly once.
 import { describe, expect, test } from "bun:test"
-import { CLIENT_CAPABILITIES_META_KEY, type ElicitResult } from "@modelcontextprotocol/client"
+import { CLIENT_CAPABILITIES_META_KEY, type ElicitResult, ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/client"
 import { createMcpHandler, Server } from "@modelcontextprotocol/server"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { Document, Info } from "@opencode/schema/config"
@@ -300,6 +300,28 @@ describe("MCP Tasks over a live connection", () => {
         }),
     )
   })
+
+  // What a server keeps of its tasks in memory goes with its process. Red if the client goes on "reconnecting" to it.
+  test("a task the server does not have any more is over, and the session hears it once", async () => {
+    await run(
+      () => {
+        throw Object.assign(new Error("Unknown task: task-1"), { code: ProtocolErrorCode.InvalidParams })
+      },
+      ({ server, mcp, published }) =>
+        Effect.gen(function* () {
+          yield* mcp.callTool({ server: "worker", name: "long", args: {}, sessionID, owner })
+          const [tracking] = yield* Effect.promise(() => mcp.tasks!.list({ sessionID }))
+          yield* until(() => (tracking!.revision > 0 ? true : undefined), "what the first look found")
+          expect(McpTasks.viewOf(tracking!)).toMatchObject({ status: "failed", transport: "connected", lost: true })
+          expect(McpTasks.viewOf(tracking!).statusMessage).toContain("Unknown task: task-1")
+          yield* until(() => (finishedEvents(published).length > 0 ? true : undefined), "terminal event")
+          const gets = server.state.gets
+          yield* Effect.sleep("60 millis")
+          expect(server.state.gets).toBe(gets)
+          expect(finishedEvents(published)).toHaveLength(1)
+        }),
+    )
+  })
 })
 
 // ---------- the tracker alone, over a scripted wire ----------
@@ -520,6 +542,41 @@ describe("McpTaskTracker", () => {
     expect(recoveries).toEqual(["MCP server needs authorization: HTTP 401"])
     refuse = false
     await waitFor(() => tracking.transport === "connected", "recovered")
+    tracker.close()
+  })
+
+  // The engine and the server's process ended together; the next ones know the task only from the store.
+  test("cancelling a task the server lost with its process ends it at once instead of being refused", async () => {
+    const quiet = { ...head("t", "working"), pollIntervalMs: 60_000 }
+    let saved: McpTasks.TaskRecord[] = [
+      { owner: taskOwner, task: quiet, presentation: { title: "long", serverName: "worker" }, cancelRequested: false, submitted: {}, delivered: false },
+    ]
+    const finished: McpTasks.McpTaskFinished[] = []
+    const tracker = McpTasks.makeTracker({
+      wire: () => ({
+        get: async () => quiet,
+        update: async () => {},
+        cancel: async () => {
+          throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Unknown task: t")
+        },
+      }),
+      store: {
+        load: async () => structuredClone(saved),
+        save: async (records) => {
+          saved = structuredClone(records)
+        },
+      },
+      elicit: async () => accepted,
+      finished: async (event) => {
+        finished.push(event)
+      },
+    })
+    await tracker.restore()
+    await tracker.cancel(taskOwner)
+    const view = McpTasks.viewOf(await tracker.get(taskOwner))
+    expect(view).toMatchObject({ status: "failed", statusMessage: "Unknown task: t", cancelRequested: false, lost: true })
+    expect(finished.map((event) => event.task)).toMatchObject([{ status: "failed", error: { code: -32602, message: "Unknown task: t" } }])
+    await waitFor(() => saved.length === 0, "a store without it")
     tracker.close()
   })
 

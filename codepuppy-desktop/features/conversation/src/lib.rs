@@ -351,11 +351,13 @@ pub enum TaskStateView {
     Done,
     Failed,
     Cancelled,
+    /// Nobody has it any more, so what became of it is not known.
+    Lost,
 }
 
 impl TaskStateView {
     const fn is_over(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled | Self::Lost)
     }
 }
 

@@ -1044,6 +1044,8 @@ fn a_call_that_goes_on_says_how_far_it_is_and_can_be_ended() {
     assert!(find(&rt, cancel).is_none());
     let (rt, _) = shown(TaskView { detail: Some(text("纸用完了")), ..task("k/t", TaskStateView::Failed) });
     assert!(shows(&rt, "未能完成 · 纸用完了") && find(&rt, cancel).is_none());
+    let (rt, _) = shown(task("k/t", TaskStateView::Lost));
+    assert!(shows(&rt, "已结束，没有拿到结果") && find(&rt, cancel).is_none(), "nobody could end it");
     let (rt, _) = shown(task("k/t", TaskStateView::Cancelled));
     assert!(shows(&rt, "已取消") && find(&rt, cancel).is_none());
 }

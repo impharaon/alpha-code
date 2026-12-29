@@ -71,9 +71,14 @@ serveStdio(() => {
   server.setRequestHandler("resources/read", async ({ params: { uri } }) => ({
     contents: [uri === VIEW ? { uri, mimeType: "text/html;profile=mcp-app", text: page } : { uri, text: `what is in ${uri}` }],
   }))
-  server.setRequestHandler("tasks/get", { params: anything }, async () => task(state().task))
-  server.setRequestHandler("tasks/update", { params: anything }, async () => ({}))
-  server.setRequestHandler("tasks/cancel", { params: anything }, async () => ({}))
+  // Without a task in its file it is one that kept them in memory, and was started since.
+  const known = (answer) => async () => {
+    if (state().task) return answer()
+    throw Object.assign(new Error("Unknown task: task-1"), { code: -32602 })
+  }
+  server.setRequestHandler("tasks/get", { params: anything }, known(() => task(state().task)))
+  server.setRequestHandler("tasks/update", { params: anything }, known(() => ({})))
+  server.setRequestHandler("tasks/cancel", { params: anything }, known(() => ({})))
   let note = state().note
   setInterval(() => {
     if (state().note === note) return

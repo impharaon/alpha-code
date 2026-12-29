@@ -466,6 +466,7 @@ fn task_view(tool: &str, task: &ConnectorTask) -> TaskView {
         tool: tool.to_owned(),
         state: match (task.status, task.connection) {
             (TaskStatus::Completed, _) => TaskStateView::Done,
+            (TaskStatus::Failed, _) if task.is_lost => TaskStateView::Lost,
             (TaskStatus::Failed, _) => TaskStateView::Failed,
             (TaskStatus::Cancelled, _) => TaskStateView::Cancelled,
             _ if task.cancel_requested => TaskStateView::Cancelling,
@@ -2026,6 +2027,8 @@ mod tests {
         let failed = shown(json!({ "status": "failed", "statusMessage": "纸用完了" }));
         assert_eq!((failed.state, failed.detail.as_deref()), (TaskStateView::Failed, Some("纸用完了")));
         assert_eq!((failed.result, failed.made.len()), (None, 0));
+        let lost = shown(json!({ "status": "failed", "statusMessage": "no such task", "lost": true }));
+        assert_eq!((lost.state, lost.detail.as_deref()), (TaskStateView::Lost, Some("no such task")));
         assert_eq!(state(json!({ "status": "cancelled" })), TaskStateView::Cancelled);
     }
 

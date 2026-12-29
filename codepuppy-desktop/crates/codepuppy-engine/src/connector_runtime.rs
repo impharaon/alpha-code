@@ -97,6 +97,10 @@ pub struct ConnectorTask {
     pub presentation: TaskPresentation,
     /// What the connector asked for that cannot be answered.
     pub input_error: Option<String>,
+    /// Nobody has it any more, so what became of it is not known: it was in a program that ended, or was kept only for so
+    /// long. It counts as failed.
+    #[serde(default, rename = "lost")]
+    pub is_lost: bool,
     /// How far the user's wish to end it is, which the engine does not tell.
     #[serde(skip)]
     pub end: TaskEnd,
@@ -110,8 +114,7 @@ pub enum TaskEnd {
     Settled,
     /// The connector is told as soon as it can be, by whichever engine runs then.
     Wanted,
-    /// It could not be told so far. The user can ask for it again, and it is told all the same once it can be, unless no
-    /// engine has the task any more.
+    /// It could not be told so far. The user can ask for it again, and it is told all the same once it can be.
     Failed,
 }
 
@@ -496,15 +499,18 @@ impl TaskBook {
     }
 
     /// Whoever was to take up the task `id` is done. `answered` is the engine that said which tasks it has: where this one
-    /// is none of them nobody can end it any more. `None` where the engine was lost before it said so, or none could be
-    /// asked: that says nothing of the task, and the wish stands for the next one.
+    /// is none of them nobody follows it any more and it is over, unless an engine tells of it after all. `None` where the
+    /// engine was lost before it said so, or none could be asked: that says nothing of the task, and the wish stands for
+    /// the next one.
     pub fn is_taken_up(&mut self, id: &str, answered: Option<EngineGeneration>) {
         let is_unknown = answered.is_some_and(|engine| !self.is_of(id, engine));
         let Some(known) = self.tasks.get_mut(id) else { return };
         known.is_awaited = false;
         known.is_tried();
         if is_unknown && known.is_to_end {
-            (known.is_to_end, known.end) = (false, TaskEnd::Failed);
+            (known.is_to_end, known.end) = (false, TaskEnd::Settled);
+            let task = &mut known.task;
+            (task.status, task.status_message, task.is_lost) = (TaskStatus::Failed, None, true);
         }
     }
 
@@ -781,11 +787,7 @@ mod tests {
         assert_eq!((end(&book), step(&mut book, Some(engine))), (TaskEnd::Failed, None));
         assert!(book.end("k/t1") && end(&book) == TaskEnd::Wanted);
         assert_eq!(step(&mut book, None), Some(None));
-        book.is_taken_up("k/t1", Some(engine.next()));
-        assert_eq!((end(&book), step(&mut book, None)), (TaskEnd::Failed, None), "no engine has it");
-        assert!(book.left_behind(None).is_empty());
-
-        book.end("k/t1");
+        book.is_taken_up("k/t1", None);
         for _ in 0..2 {
             assert!(step(&mut book, Some(engine)).is_some(), "it is due until somebody could go and ask");
             book.end_failed("k/t1");
@@ -794,6 +796,42 @@ mod tests {
         assert!(book.end("k/t1") && step(&mut book, Some(engine)).is_some());
         book.end_failed("k/t9");
         assert!(book.of("ses_9").is_empty());
+    }
+
+    /// The program that ran it is gone, and with it all that anybody knew of it. The connector says so where the engine still
+    /// follows the task, and the engine itself where it does not have it either. There is nothing left to end then, and no
+    /// engine is started for it any more. One that tells of it after all is right.
+    #[test]
+    fn a_task_nobody_has_any_more_is_over_and_what_the_user_wanted_with_it() {
+        let [first, next] = [1, 2].map(EngineGeneration::new);
+        let now = |book: &TaskBook| {
+            let task = book.of("ses_1").remove(0);
+            (task.status, task.is_lost, task.end)
+        };
+        for says in ["the connector", "the engine"] {
+            let mut book = TaskBook::default();
+            book.put(first, seen(7, "connected"));
+            assert!(book.end("k/t1"));
+            assert_eq!(step(&mut book, None), Some(None), "{says}");
+            if says == "the connector" {
+                let mut lost = view("t1", "ses_1", 1);
+                (lost["status"], lost["statusMessage"], lost["lost"]) =
+                    (json!("failed"), json!("no such task"), json!(true));
+                assert!(book.put(next, told(lost)));
+            }
+            book.is_taken_up("k/t1", Some(next));
+            assert_eq!(now(&book), (TaskStatus::Failed, true, TaskEnd::Settled), "{says}");
+            assert_eq!([Some(next), None].map(|runs| step(&mut book, runs)), [None, None], "{says}");
+            assert!(book.left_behind(None).is_empty() && !book.end("k/t1"), "{says}");
+        }
+
+        let mut book = TaskBook::default();
+        book.put(first, seen(7, "connected"));
+        assert!(book.end("k/t1") && step(&mut book, None).is_some());
+        book.is_taken_up("k/t1", Some(next));
+        assert!(book.put(next, seen(0, "connected")));
+        assert_eq!(now(&book), (TaskStatus::Working, false, TaskEnd::Settled));
+        assert!(book.end("k/t1"), "it can be ended like any other");
     }
 
     /// Every engine that is started for it is lost before it says which tasks it has. The user hears that it does not work,

@@ -68,6 +68,8 @@ export type TaskTracking = {
   delivered: boolean
   /** A request the client cannot honour (an undeclared capability); shown on the card, the task keeps running. */
   inputError?: string
+  /** The server has no such task any more, so nobody can follow or cancel it, or say what became of it. */
+  lost?: true
 }
 export type McpTaskFinished = { type: "mcp.task.finished"; owner: TaskOwner; task: TerminalTask }
 /** codepuppy(#1886): what the desktop's tool card shows; stored answers and the full result stay in the engine. */
@@ -80,11 +82,16 @@ export const viewOf = (tracking: TaskTracking): McpTaskView => ({
   revision: tracking.revision,
   presentation: tracking.presentation,
   ...(tracking.inputError === undefined ? {} : { inputError: tracking.inputError }),
+  ...(tracking.lost === undefined ? {} : { lost: tracking.lost }),
 })
 /** An input request the client can never answer as sent (malformed parameters): shown once, not retried. */
 export class InputProtocolError extends Error {}
 /** A TaskWire refusal of the credentials (HTTP 401, or 403 insufficient_scope): the server needs a login, not a retry. */
 export class TaskAuthError extends Error {}
+// JSON-RPC "Invalid params": looking at a task and cancelling it take nothing but its id, so the server does not have
+// that one any more. It ended with the process that ran it, or was kept only for so long.
+const UNKNOWN_TASK = -32602
+const isUnknownTask = (error: unknown): error is Error => error instanceof Error && "code" in error && error.code === UNKNOWN_TASK
 
 /** The task methods of one live connection. */
 export interface TaskWire {
@@ -94,7 +101,7 @@ export interface TaskWire {
 }
 
 /** What survives a restart: enough to resume polling, resend unacknowledged answers and record the terminal once. */
-export type TaskRecord = Pick<TaskTracking, "owner" | "task" | "presentation" | "cancelRequested" | "submitted" | "delivered" | "inputError">
+export type TaskRecord = Pick<TaskTracking, "owner" | "task" | "presentation" | "cancelRequested" | "submitted" | "delivered" | "inputError" | "lost">
 /** Engine-owned storage of the tasks not yet recorded on their session. */
 export interface TaskStore {
   readonly load: () => Promise<TaskRecord[]>
@@ -174,8 +181,9 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
     // Recorded tasks are done for good; only the rest is needed after a restart.
     const records: TaskRecord[] = Array.from(handles.values())
       .filter((tracking) => !tracking.delivered)
-      .map(({ owner, task, presentation, cancelRequested, submitted, delivered, inputError }) => ({
-        owner, task, presentation, cancelRequested, submitted, delivered, ...(inputError === undefined ? {} : { inputError }),
+      .map(({ owner, task, presentation, cancelRequested, submitted, delivered, inputError, lost }) => ({
+        owner, task, presentation, cancelRequested, submitted, delivered,
+        ...(inputError === undefined ? {} : { inputError }), ...(lost === undefined ? {} : { lost }),
       }))
     saving = saving.then(() => store.save(records)).catch(() => undefined)
     return saving
@@ -196,6 +204,14 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
     }
     // A network timeout is not a failed task, and it does not clear a pending login.
     if (tracking.transport === "connected") notify(tracking, { transport: "reconnecting" })
+  }
+
+  // The server answered that it does not have the task: waiting for it would never end.
+  const lose = (tracking: TaskTracking, error: Error) => {
+    const { taskId, createdAt, ttlMs } = tracking.task
+    const failure = { code: UNKNOWN_TASK, message: error.message }
+    const task: TerminalTask = { taskId, createdAt, ttlMs, lastUpdatedAt: new Date().toISOString(), status: "failed", statusMessage: error.message, error: failure }
+    notify(tracking, { task, transport: "connected", lost: true })
   }
 
   const deliver = async (tracking: TaskTracking): Promise<void> => {
@@ -272,12 +288,19 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
     for (const controller of open ?? []) controller.abort()
   }
 
+  const settle = async (tracking: TaskTracking) => {
+    closeInputs(tracking)
+    await persist()
+    await deliver(tracking)
+  }
+
   const poll = async (tracking: TaskTracking, signal: AbortSignal) => {
     let failures = 0
     while (!signal.aborted && !isTerminal(tracking.task.status)) {
       const wait = failures > 0 ? Math.min(base * 2 ** failures, 60_000) : (tracking.task.pollIntervalMs ?? base)
       await sleep(wait, signal)
       if (signal.aborted) return
+      if (isTerminal(tracking.task.status)) break
       const wire = input.wire(tracking)
       if (!wire) {
         failures += 1
@@ -287,12 +310,15 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
       const task = await wire.get(tracking.owner.taskId, signal).then(
         (value) => value,
         (error: unknown) => {
-          if (!signal.aborted) away(tracking, error)
+          if (signal.aborted) return undefined
+          if (isUnknownTask(error)) lose(tracking, error)
+          else away(tracking, error)
           return undefined
         },
       )
       if (signal.aborted) return
-      if (!task) {
+      // A task that ended meanwhile stays ended, whatever this look still found.
+      if (!task || isTerminal(tracking.task.status)) {
         failures += 1
         continue
       }
@@ -306,9 +332,7 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
         for (const [inputKey, request] of Object.entries(task.inputRequests)) answer(tracking, inputKey, request)
     }
     if (signal.aborted) return
-    closeInputs(tracking)
-    await persist()
-    await deliver(tracking)
+    await settle(tracking)
   }
 
   const start = (tracking: TaskTracking) => {
@@ -380,10 +404,18 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
       if (isTerminal(tracking.task.status)) return
       const wire = input.wire(tracking)
       if (!wire) throw new Error(`MCP server "${tracking.presentation.serverName}" is not connected`)
-      await wire.cancel(owner.taskId).catch((error: unknown) => {
-        away(tracking, error)
-        throw error
-      })
+      const isLost = await wire.cancel(owner.taskId).then(
+        () => false,
+        (error: unknown) => {
+          if (!isUnknownTask(error)) {
+            away(tracking, error)
+            throw error
+          }
+          lose(tracking, error)
+          return true
+        },
+      )
+      if (isLost) return settle(tracking)
       // Accepted, not ended: keep polling until the server reports the real terminal status.
       notify(tracking, { cancelRequested: true })
     },

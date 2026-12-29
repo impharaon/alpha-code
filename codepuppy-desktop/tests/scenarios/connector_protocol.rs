@@ -308,6 +308,31 @@ fn a_task_the_user_ends_is_ended_by_the_next_engine_though_five_were_lost_in_a_r
     run.quits();
 }
 
+/// The connector is a program that has its tasks in memory: the task ended with the engine that ran that program. The user
+/// presses what ends it, an engine is started for that, and the card says that the task is over instead of offering it
+/// again.
+#[test]
+fn a_task_that_ended_with_its_program_is_over_and_not_offered_to_be_ended() {
+    let machine = machine("connector-task-lost");
+    let mut run = Run::start(&machine);
+    let stand_in = StandIn::joins(&mut run, "stand-in");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
+    task_is(&stand_in, "working", "12 of 42 pages");
+    run.uses("count", &of_it("count({})"), &["allow-once"]);
+    until_card_says(&mut run, &["12 of 42 pages"]);
+
+    machine.engine_crashes();
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the end of the engine", |_| machine.engine_processes().is_empty());
+    stand_in.is(&json!({ "note": "text" }));
+    press(&mut run.chat, END_TASK);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the chat with its new engine", |rt| {
+        element(rt, TASK).is_none() && Run::is_idle(rt)
+    });
+    it_is_over(&mut run, &["Ended without a result"]);
+    assert_eq!(stand_in.calls("count").len(), 1, "it is not started again");
+    run.quits();
+}
+
 /// The engine is lost, and the application is started again: the task goes on each time, asked for by its name and never
 /// started again, and its result stands with its call once it is over.
 #[test]

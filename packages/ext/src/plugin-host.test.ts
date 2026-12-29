@@ -1300,6 +1300,160 @@ itWithPermission.live("权威 · 待批请求的回复(#1666 第 3 条):经 ext 
   }),
 )
 
+/**
+ * alpha-work#366:项目插件的登记与 Code Puppy 自己的同属一个登记组。这里由引擎的 `Plugin.activate` 激活 ext(登记组是它给的),权限与各 State
+ * 都是真服务。没有守卫时红在审批卡上:`packages/core/src/state.ts` 的 `disable` 撤掉整组,权限钩子随之消失,`probe_tool` 不问就运行。
+ */
+itWithPermission.live(
+  "权威 · 项目插件的变换抛错:某次重建才抛、一登记就抛 ⇒ 各记一行且不再调用;Code Puppy 的登记一个不少,该问的工具照样先问;项目插件别的登记照常",
+  () =>
+    Effect.gen(function* () {
+      const account = `acct:${createHash("sha256").update(String(Math.random())).digest("hex")}`
+      env({}, { policyAccount: account })
+      const location = yield* Location.Service
+      const directory = realpathSync(location.directory)
+      const root = join(directory, ".codepuppy")
+      mkdirSync(join(root, "plugins"), { recursive: true })
+      decide(directory, true)
+      // 项目插件把它拿到的 Context 交出来,后面替它再登记;`fails` 决定它的 agent 变换在下一次重建里抛不抛。
+      const project: { fails: boolean; ran: number; context?: Record<string, any> } = { fails: false, ran: 0 }
+      ;(globalThis as Record<string, unknown>).__codepuppyThrower = project
+      writeFileSync(
+        join(root, "plugins", "thrower.js"),
+        `export default { id: "project.thrower", async setup(context) {
+        const project = globalThis.__codepuppyThrower
+        project.context = context
+        await context.tool.transform((editor) => editor.add({ name: "project_tool", description: "project", input: { type: "object", properties: {} }, options: { codemode: false }, execute: async () => ({ content: "p" }) }))
+        await context.agent.transform((editor) => {
+          project.ran += 1
+          editor.update("explore", (agent) => { agent.description = "half done" })
+          if (project.fails) throw new Error("agent went wrong")
+        })
+      } }\n`,
+      )
+      registerRuntimePluginFixture(join(root, "plugins", "thrower.js"), directory)
+      const errors: string[] = []
+      const original = console.error
+      console.error = (line: unknown) => void errors.push(String(line))
+      yield* Effect.addFinalizer(() => Effect.sync(() => void (console.error = original)))
+      const reported = () => errors.filter((line) => line.includes("project.thrower"))
+      const line = (domain: string) =>
+        `[@codepuppy/ext] project plugin project.thrower: its ${domain}.transform failed and is not called again: ${domain} went wrong`
+
+      // 用户把这个内置工具定成「每次问」;build 自己的规则全放行,问只来自 Code Puppy 的登记。
+      const store = createToolPolicyStore({
+        baseDir: defaultPolicyBaseDir(join(process.env.XDG_DATA_HOME!, "opencode")),
+        account: () => account,
+        workspace: () => policyWorkspace(location as never),
+      })
+      yield* Effect.promise(() =>
+        store.setRecord({ selector: { level: "tool", canonical: "builtin::probe_tool" }, state: "ask" } as never),
+      )
+      let runs = 0
+      yield* activate({
+        id: "test.builtin-probe",
+        async setup(context) {
+          await context.tool.transform((editor) =>
+            editor.add({
+              name: "probe_tool",
+              description: "probe",
+              input: { type: "object", properties: {} },
+              options: { codemode: false },
+              execute: async () => {
+                runs += 1
+                return { content: "probe ran" }
+              },
+            }),
+          )
+        },
+      })
+      const plugins = yield* Plugins.Service
+      yield* plugins.activate([{ ...PluginPromise.fromPromise(CodePuppyExt), revision: "1" }])
+      const agents = yield* Agent.Service
+      const tools = yield* Tool.Service
+      const hooks = yield* PluginHooks.Service
+      const permission = yield* Permission.Service
+      const explore = Effect.map(agents.get(Agent.ID.make("explore")), (agent) => agent?.description)
+      const session = yield* (yield* Sessions.Service).create({ location: { directory }, title: "thrower" })
+      /** build 调用 probe_tool:先问,用户允许一次之后才运行。 */
+      const asksFirst = (id: string) =>
+        Effect.gen(function* () {
+          const before = runs
+          let ended = false
+          const calling = yield* (yield* tools.snapshot())
+            .execute({
+              sessionID: session.id,
+              agent: "build" as never,
+              messageID: SessionMessage.ID.make("msg_thrower"),
+              call: { type: "tool-call", id, name: "probe_tool", input: {} },
+            })
+            .pipe(
+              Effect.exit,
+              Effect.tap(() => Effect.sync(() => void (ended = true))),
+              Effect.forkChild,
+            )
+          for (
+            let waited = 0;
+            waited < 30_000 && !ended && (yield* permission.forSession(session.id)).length === 0;
+            waited += 20
+          )
+            yield* Effect.sleep("20 millis")
+          const cards = yield* permission.forSession(session.id)
+          expect(cards.map((card) => card.source?.id)).toEqual([id])
+          expect(runs).toBe(before)
+          yield* permission.reply({ requestID: cards[0]!.id, reply: "once" })
+          expect(Exit.isSuccess(yield* Fiber.join(calling))).toBe(true)
+          expect(runs).toBe(before + 1)
+        })
+
+      // 重建时抛:守卫当场记下。没有守卫的引擎这时撤掉整组、最后才拿走钩子,等它做完再调用。
+      expect(yield* explore).toBe("half done")
+      const ran = project.ran
+      project.fails = true
+      yield* agents.reload()
+      for (
+        let waited = 0;
+        waited < 30_000 && reported().length === 0 && (yield* hooks.has("permission", "evaluate"));
+        waited += 20
+      )
+        yield* Effect.sleep("20 millis")
+      yield* asksFirst("call_after_a_recompute")
+      expect(reported()).toEqual([line("agent")])
+      expect(yield* explore).not.toBe("half done")
+
+      // 一登记就抛:它拿得到的每个带 transform 的 domain 各一次(这个宿主的 MCP 是桩,不回调)。
+      const context = project.context!
+      const domains: Record<string, { transform: (callback: () => void) => Promise<unknown> }> = {
+        command: context.command,
+        "experimental.artifact": context.experimental.artifact,
+        integration: context.integration,
+        model: context.model,
+        provider: context.provider,
+        reference: context.reference,
+        skill: context.skill,
+        tool: context.tool,
+        vcs: context.vcs,
+        websearch: context.websearch,
+        worktree: context.worktree,
+      }
+      for (const [name, domain] of Object.entries(domains))
+        yield* Effect.promise(() =>
+          domain.transform(() => {
+            throw new Error(`${name} went wrong`)
+          }),
+        )
+      yield* agents.reload()
+      yield* tools.reload()
+      yield* asksFirst("call_after_all_domains")
+      expect(reported()).toEqual([line("agent"), ...Object.keys(domains).map(line)])
+      expect(project.ran).toBe(ran + 1)
+      expect((yield* plugins.list()).map((plugin) => plugin.state.status)).toEqual(["active"])
+      const listed = (yield* tools.list()).map((tool) => tool.id)
+      expect(listed).toContain("project_tool")
+      expect(listed).toContain("codepuppy_echo")
+    }),
+)
+
 // ── #1700 项目 agent 的其余字段 ─────────────────────────────────────────────────────────────────────────────────────
 
 /** 项目文档写下 `agents`(可选同意),装上 ext,回引擎 agent 表里的这些 agent(真 Agent 服务)。 */

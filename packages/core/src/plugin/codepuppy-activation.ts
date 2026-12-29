@@ -34,3 +34,15 @@ export const activatesIn = (location: Location.Interface, activation: Effect.Eff
   if (begun) Deferred.doneUnsafe(begun, Exit.succeed(activation))
 }
 // codepuppy ── end
+
+// codepuppy(#366) ── whether Code Puppy's approval rules stand in a folder, for `Permission`. They are registrations of our
+// own plugin: where the host gave the engine that plugin and it is not active, the engine would judge by the rules of the
+// assistant alone and let run what has to be asked for. Written by `plugin.ts` only, read by `Permission`'s one judgement
+// only. A folder whose definitions do not name our plugin is judged as upstream judges it.
+/** The id of `CodePuppyExt` (packages/ext/src/plugin.ts). */
+export const CODEPUPPY_PLUGIN = "codepuppy.ext"
+const withoutRules = new WeakSet<Location.Interface>()
+export const approvalRulesStand = (location: Location.Interface) => !withoutRules.has(location)
+export const setApprovalRulesStand = (location: Location.Interface, stand: boolean) =>
+  void (stand ? withoutRules.delete(location) : withoutRules.add(location))
+// codepuppy ── end

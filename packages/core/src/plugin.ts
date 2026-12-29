@@ -13,7 +13,13 @@ import { Bus } from "./bus.js"
 import { Location } from "./location.js"
 import { PluginHost } from "./plugin/host.js"
 import { type Failure, type Generation, Service } from "./plugin/service.js"
-import { activatesIn, activationCaller, InActivation } from "./plugin/codepuppy-activation.js"
+import {
+  activatesIn,
+  activationCaller,
+  CODEPUPPY_PLUGIN,
+  InActivation,
+  setApprovalRulesStand,
+} from "./plugin/codepuppy-activation.js"
 import { State } from "./state.js"
 
 export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
@@ -65,6 +71,15 @@ const layer = Layer.effect(
       })
     }
     const hold = () => Effect.sync(holdUnsafe)
+    // codepuppy(#366): said at the end of every activation, before the latch lets go who waits. An earlier version of our
+    // plugin that was put back counts as active. Closing says nothing: nobody runs in the folder any more, or the engine
+    // is stopping.
+    const judged = (named: boolean) =>
+      Effect.sync(() => {
+        if (closed) return
+        const ours = active.get(Plugin.ID.make(CODEPUPPY_PLUGIN))?.activation
+        setApprovalRulesStand(location, !named || (ours !== undefined && ours.failure === undefined))
+      })
     const pendingFailures = yield* Queue.unbounded<PendingFailure>()
     let discovered: readonly Failure[] = []
     let inventory: Plugin.Info[] = []
@@ -106,6 +121,8 @@ const layer = Layer.effect(
           error: `Plugin disabled after ${failure.state}.transform failed. Check server logs for details.`,
           ref: `err_${crypto.randomUUID().slice(0, 8)}`,
         }
+        // codepuppy(#366): at once. This runs as the group is taken out; its hooks go later, with the scope.
+        if (plugin.id === CODEPUPPY_PLUGIN && !closed) setApprovalRulesStand(location, false)
         Queue.offerUnsafe(pendingFailures, {
           plugin,
           scope: activation.scope,
@@ -236,7 +253,7 @@ const layer = Layer.effect(
                 // codepuppy(#1963): State 通知在本纤程里跑完,MCP 收敛据此记「落在激活内」。
               ).pipe(Effect.provideService(InActivation, true))
               yield* publish(inventory)
-            }),
+            }).pipe(Effect.ensuring(judged(ids.has(Plugin.ID.make(CODEPUPPY_PLUGIN))))), // codepuppy(#366)
           ),
         ({ release, heldAt }) =>
           release.pipe(Effect.andThen(Effect.logInfo("plugin.activation", { phase: "released", heldMs: Date.now() - heldAt }))),

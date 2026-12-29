@@ -410,10 +410,12 @@ fn asked(index: usize, files: &CloudFilesView) -> Node {
         Stack::row(of(&format!("file{at}"))).gap(8).align(Align::Center).children(children).into()
     };
     let found = InlineNotice::new(of("found"), Tone::Warning, files.found.join("\n")).title(Message::CloudFilesFound);
-    let only = Stack::column(of("only")).gap(2).children(nodes![
+    let only = Stack::column(of("only-words")).gap(2).grow().children(nodes![
         Text::new(of("only-word"), Message::CloudFilesOnly),
         small("only-hint", Message::CloudFilesOnlyHint.into()).muted(),
     ]);
+    let count = small("count", files.count.clone().into()).muted();
+    let only = Stack::row(of("only")).gap(8).align(Align::Center).one_line().children(nodes![only, count]);
     let rows = Stack::column(of("rows")).gap(4).scrolls_at(240);
     let rows = rows.children(files.files.iter().enumerate().map(file).collect());
     let list = CollapsibleGroup::new(of("list"), Message::CloudFilesList).note(files.count.clone());

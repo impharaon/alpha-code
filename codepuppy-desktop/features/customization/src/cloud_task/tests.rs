@@ -204,9 +204,12 @@ fn a_review_takes_files_and_asks_before_what_may_have_to_be_protected_leaves() {
         {
             assert!(said.contains(part), "{part} is missing in {said}");
         }
-        assert!(!said.contains("config/.env"), "it is folded at first: {said}");
-        tap(&mut rt, "cloud-task/1:files-list:fold");
-        rt.frame(1.0);
+        // Folded at first, and as it was left the next time.
+        if key == "cloud-task/files-agree#1" {
+            assert!(!said.contains("config/.env"), "{said}");
+            tap(&mut rt, "cloud-task/1:files-list:fold");
+            rt.frame(1.0);
+        }
         let said = words(&rt);
         assert!(said.contains("config/.env") && said.contains("14 B") && said.contains("含隐私信息"), "{said}");
         assert_eq!(press(&mut rt, key), Some(action));

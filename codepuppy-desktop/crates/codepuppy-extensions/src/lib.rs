@@ -15,6 +15,7 @@
 //! * [`kept_catalog`]: the publication that is there without the network.
 //! * [`preinstalled`]: the packages an app comes with, and which of them are due.
 //! * [`facts`]: what a page tells of a package and its parts.
+//! * [`provenance`]: where a package came from, what of it does not run here and which others are the same.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
@@ -86,6 +87,7 @@ pub mod preinstalled;
 pub mod process;
 pub mod project_extensions;
 pub mod project_plugin;
+pub mod provenance;
 pub mod published;
 pub mod reach;
 pub mod receiver;

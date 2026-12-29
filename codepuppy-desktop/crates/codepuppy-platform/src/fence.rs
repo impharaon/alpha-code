@@ -900,6 +900,9 @@ mod seatbelt_integration {
             std::fs::create_dir_all(directory).unwrap();
         }
         std::fs::write(creds.join("token"), "secret").unwrap();
+        // Right in the data root, as the file in which the user writes connectors by hand.
+        let by_hand = data_root.join("config-copy");
+        std::fs::write(&by_hand, "{}").unwrap();
         let spec = FencePolicySpec {
             writable_roots: vec![canonical(&repo)],
             free_places: Vec::new(),
@@ -923,6 +926,11 @@ mod seatbelt_integration {
             "carve-out inside the root"
         );
         assert!(!run(&profile, &touch(&data_root.join("settings-copy"))), "data root outside engine storage");
+        assert!(!run(&profile, &touch(&by_hand)), "the user's own file");
+        // By another name, in a folder where one may write, it could be changed.
+        let link = |from: &Path, to: &str| format!("ln '{}' '{}'", from.display(), repo.join(to).display());
+        let links = format!("{} && ! {}", link(&repo.join("a.txt"), "b.txt"), link(&by_hand, "by-hand"));
+        assert!(run(&profile, &links), "a second name for a file of the workspace, and none for that of the user");
         assert!(!run(&profile, &touch(&outside.join("o"))), "outside every allowance");
         assert!(!run(&profile, &format!("cat '{}'", creds.join("token").display())), "credential read");
         assert!(

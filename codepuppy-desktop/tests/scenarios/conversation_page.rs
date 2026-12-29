@@ -21,6 +21,7 @@ mod support;
 mod wave2;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
@@ -912,6 +913,57 @@ fn a_command_whose_answer_is_lost_runs_once() {
     press(&mut rt, "conversation/send");
     until(&mut rt, "the message of the command", |rt| called(rt).last().is_some_and(|last| last == "/deploy nowhere"));
     assert_eq!((runs("nowhere"), value(&rt, COMPOSER)), (1, String::new()));
+    quit(host, vec![rt]);
+}
+
+/// A command nobody knows the outcome of is in the composer again, and the page says so. Nothing goes to the engine for
+/// as long as nobody presses, and at the press that is asked first what came of it: what ran is not run once more, and
+/// what left nothing runs then.
+#[test]
+fn a_command_that_is_pressed_again_is_looked_for_before_it_runs() {
+    let world = World::new("chat-commands-again");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let given = || world.engine.asked(&format!("POST /api/session/{session}/command"));
+    for (said, has_run) in [("to production", true), ("nowhere", false)] {
+        {
+            let mut state = world.engine.state();
+            (state.falls_silent, state.lose_next_command) = (has_run, !has_run);
+        }
+        let (before, text) = (given(), format!("/deploy {said}"));
+        let runs = || world.engine.state().commanded.iter().filter(|run| run["text"] == said).count();
+        fill(&mut rt, COMPOSER, &text);
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "nobody knows", |rt| element(rt, "conversation/reconcile").is_some());
+        world.engine.state().mute = true;
+        for _ in 0..60 {
+            world.clock.advance_millis(1_000);
+            refresh(&mut rt);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let is_unknown = element(&rt, "conversation/reconciling").is_some();
+        let seen = (is_unknown, value(&rt, COMPOSER), given() - before, runs());
+        assert_eq!(seen, (true, text.clone(), 1, usize::from(has_run)));
+
+        world.engine.state().mute = false;
+        press(&mut rt, "conversation/send");
+        until(&mut rt, "what became of it", |rt| {
+            value(rt, COMPOSER).is_empty() && element(rt, "conversation/reconciling").is_none()
+        });
+        // The chat could not be read while the engine was silent: it is as whoever listens again reads it.
+        world.engine.cut_streams();
+        until(&mut rt, "the message of the command", |rt| {
+            world.clock.advance_millis(1_000);
+            let is_said = |(at, text): &(String, String)| at.starts_with("conversation/item-") && text.contains(said);
+            runs() > 0 && drawn(rt).iter().any(is_said)
+        });
+        assert_eq!((given() - before, runs()), (if has_run { 1 } else { 2 }, 1), "{said}");
+        world.engine.end_turn(&session);
+        until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    }
     quit(host, vec![rt]);
 }
 

@@ -1254,6 +1254,45 @@ fn a_message_nobody_knows_the_outcome_of_keeps_nobody_from_sending() {
     }
 }
 
+/// The message waits in the queue as the engine ends, which nobody heard, and the user goes on writing in it where it came
+/// back. That is another message. It goes out once an engine let go of the one it was, and not before one says so: only
+/// what was sent last is carried out.
+#[test]
+fn a_message_that_was_edited_where_it_came_back_goes_out_after_the_one_it_was_left_the_queue() {
+    const SENT: &str = "and the plan?";
+    const EDITED: &str = "and the plan? please";
+    let mut talk = Talk::begun("lost-edited-in-place");
+    {
+        let mut state = talk.world.engine.state();
+        (state.lose_next_answer, state.tells_nothing) = (true, true);
+    }
+    fill(&mut talk.rt, COMPOSER, SENT);
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of(SENT) == 1);
+    talk.world.engine.crash();
+    until(&mut talk.rt, "that nobody knows of it", |rt| node(rt, RECONCILING).is_some());
+    fill(&mut talk.rt, COMPOSER, " please");
+    assert_eq!(value(&talk.rt, COMPOSER), EDITED);
+    press(&mut talk.rt, SEND);
+    talk.waits(60);
+    let waits = |talk: &Talk| {
+        let state = talk.world.engine.state();
+        let texts = state.chats[&talk.session].inbox.iter().filter_map(|item| item["payload"]["text"].as_str());
+        texts.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!((waits(&talk), talk.world.engine.prompts_of(EDITED)), (vec![SENT.to_owned()], 0));
+
+    talk.world.engine.state().tells_nothing = false;
+    talk.waits(60);
+    until(&mut talk.rt, "the message", |_| talk.world.engine.prompts_of(EDITED) == 1);
+    talk.waits(60);
+    let served = talk.world.engine.state().served.clone();
+    let last = |what: &str| served.iter().rposition(|line| line.contains(what)).unwrap();
+    assert!(!waits(&talk).contains(&SENT.to_owned()) && last("/inbox/") < last("/prompt"), "{served:?}");
+    assert_eq!([SENT, EDITED].map(|text| talk.world.engine.prompts_of(text)), [1, 1]);
+    talk.quits();
+}
+
 /// `and the plan?` waits in the queue of the engine behind the answer to the first account as another one signs in, who
 /// writes something else in its place. The next engine is asked for what waits before that goes to the chat, and has it
 /// no more by then: also where it says nothing for a while, where the application is quit meanwhile, and where the same

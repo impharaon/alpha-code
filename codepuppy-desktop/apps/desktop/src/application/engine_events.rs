@@ -3862,6 +3862,41 @@ mod tests {
         assert_eq!(told(&engine), (Vec::new(), vec![2]));
     }
 
+    /// The same with a message in each of two chats, which the disk did not take at first and has both by then. Each is
+    /// written down for that engine by a write of its own and goes out as that ends, so the plan by which the first one has
+    /// the engine taken over does not hold the other one.
+    #[test]
+    fn two_messages_go_out_once_each_that_meet_an_engine_the_host_did_not_take_over_yet() {
+        let clock = standing_clock();
+        let (host, engine, window) = chat_at("two-met-on-the-way", Some(Arc::clone(&clock)));
+        let folder = host.chat(window).unwrap().directory;
+        let windows = [window, chat_in(&host, &folder, "ses_2")];
+        let at = std::path::Path::new(folder.as_str());
+        run_tool("/bin/rm", &["-f", "state/drafts.json"], at);
+        run_tool("/bin/mkdir", &["-p", "state/drafts.json/in-the-way"], at);
+        windows.into_iter().for_each(|window| sends(&host, window));
+        for _ in 0..8 {
+            settle(&host);
+            clock.advance_millis(31_000);
+        }
+        settle(&host);
+        assert_eq!(told(&engine), (Vec::new(), Vec::new()), "neither is written down");
+
+        // The drafts are written before it is time to try either message again.
+        run_tool("/bin/rm", &["-r", "state/drafts.json"], at);
+        clock.advance_millis(10_000);
+        assert!(host.core.borrow_mut().store_unsent());
+        let lazy = Arc::clone(host.core.borrow().server.engine().unwrap());
+        lazy.end_running(EngineDemand::user("test"));
+        let next = lazy.request_blocking(LeaseOwner::Application, EngineDemand::RECOVERY).unwrap();
+        lazy.give_back(next);
+        settle(&host);
+        let submitted = engine.submitted_on.lock().unwrap();
+        let mut sent: Vec<_> = submitted.iter().map(|(of, sent)| (of.get(), sent.session_id.clone())).collect();
+        sent.sort();
+        assert_eq!(sent, ["ses_1", "ses_2"].map(|chat| (2, Some(session(chat)))));
+    }
+
     /// A message waits in the queue of an engine that ends as it is to let go of it, for a folder was taken back. The next
     /// one goes on with that queue. The message is on its way there as another account comes, so it is not handed over, and
     /// an engine may have it all the same: it is taken out of the queue, and whatever the user presses then, it is carried

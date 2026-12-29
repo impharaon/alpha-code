@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use catalog::{Offer, Publisher};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{
+    AutomationTask, CatchUpPolicy, RunFailureReason, RunPhase, RunRecord, RunStage, ScheduleSpec,
+};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalScope, AutomationId, CanonicalDirectory, EnginePurpose, InboxItemId, InstallScope, MessageId,
     SessionId,
@@ -3476,6 +3478,72 @@ fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
         assert_eq!((turns.len(), of_task(turns.last().unwrap())), (5, 1), "{turns:?}");
         assert_eq!(machine.world.platform.count(DISPATCH), 1);
         assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none(), "{:?}", drawn(&run.rt));
+        run.quits();
+    }
+}
+
+/// A run of an automation hands a task to the cloud and ends its turn. It is over only once its chat went on with what
+/// came back, and that is what it answers. Nobody is asked for anything on the way, also where the application was closed
+/// meanwhile and nobody opens the chat again.
+#[test]
+fn a_run_of_an_automation_goes_on_with_what_its_cloud_task_made() {
+    for is_closed in [false, true] {
+        let machine = machine(&format!("run-cloud-{is_closed}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        go(&mut run.rt, Surface::Automations);
+        fill(&mut run.rt, "automation/sentence", "每天 9 点汇总周报");
+        press(&mut run.rt, "automation/new-create");
+        run.wait("the automation", |rt| automation_row(rt, "汇总周报").is_some());
+        show_automation(&mut run.rt, "汇总周报");
+        let input = json!({ "autonomy": "pipeline", "kind": "research", "input": { "question": "What is new?" } });
+        machine.gateway.calls_next("call_cloud", "cloud_dispatch", &input);
+        machine.gateway.says_next("it is on its way");
+        press(&mut run.rt, "automation/run-now");
+        let clock = Arc::clone(&machine.world.clock);
+        let goes_on = |rt: &Runtime<WindowShell>| {
+            clock.advance_millis(50);
+            host_of(rt).poll_automation_schedule();
+        };
+        let stage = |rt: &Runtime<WindowShell>| runs_of(host_of(rt))[0].stage();
+        run.wait("the end of its turn", |rt| {
+            goes_on(rt);
+            told(&machine).len() == 2 && stage(rt) == RunStage::AwaitsCloud
+        });
+        run.waits(20);
+        assert_eq!(stage(&run.rt), RunStage::AwaitsCloud);
+        let still_runs = if is_closed {
+            run.quits();
+            None
+        } else {
+            Some(run)
+        };
+
+        let job = "job_acct_a_1";
+        {
+            let mut platform = machine.world.platform.state();
+            platform.schedules.files.insert(String::from(job), vec![("art_report", "report.md", &b"three things"[..])]);
+            platform.jobs.insert(String::from(job), json!({ "finalAnswer": "Three things." }));
+        }
+        let folder = format!("{}/.codepuppy/runs/{job}", machine.world.directory().as_str());
+        let written = Path::new(machine.world.directory().as_str()).join("weekly.md");
+        let notes = json!({ "path": written, "content": "three things came back" });
+        machine.gateway.calls_next("call_write", "write", &notes);
+        machine.gateway.says_next("the weekly notes are written");
+        let mut run = still_runs.unwrap_or_else(|| Run::start(&machine));
+        run.wait("the end of the run", |rt| {
+            goes_on(rt);
+            runs_of(host_of(rt)).first().is_some_and(|run| run.phase.is_terminal())
+        });
+        let [ended] = <[RunRecord; 1]>::try_from(runs_of(&run.host)).unwrap();
+        assert!(matches!(ended.phase, RunPhase::Succeeded { .. }), "{:?}", ended.phase);
+        assert_eq!(ended.summary.as_deref(), Some("the weekly notes are written"));
+        assert_eq!(std::fs::read_to_string(&written).ok().as_deref(), Some("three things came back"));
+        let turns = told(&machine);
+        let of_task = |turn: &Vec<String>| turn.iter().filter(|text| text.contains("Code Puppy cloud task")).count();
+        assert_eq!((turns.len(), of_task(&turns[2])), (4, 1), "{turns:?}");
+        assert!(turns[2].iter().any(|text| text.contains(&format!("{folder}/artifacts/report.md"))), "{turns:?}");
+        assert_eq!(machine.world.platform.count("POST /v1/cloud/jobs"), 1);
         run.quits();
     }
 }

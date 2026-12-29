@@ -24,7 +24,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
+use codepuppy_contracts::primitives::{ResourceLease, Sha256Digest, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
@@ -278,6 +278,9 @@ pub struct PlatformState {
     pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The permits for files that were given and not used yet, each with the list it is for, and how many there were.
+    pub permits: BTreeMap<String, String>,
+    pub permitted: usize,
     /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
     /// `packages/gateway/src/lib/cloud-core.ts`).
     pub taken: BTreeMap<String, String>,
@@ -566,6 +569,26 @@ impl PlatformState {
     }
 }
 
+/// What the platform says to the files of a task it does not take (alpha-platform
+/// `packages/gateway/src/lib/upload-consent.ts`): they are those of their list, which names whoever sends them, and a list
+/// the user had to agree to needs the permit for it, which counts once.
+fn refused_files(state: &mut PlatformState, asked: &Asked, subject: &str) -> Option<Reply> {
+    let upload = asked.body.get("upload")?;
+    let text = upload["manifest"].as_str().unwrap();
+    let list: Value = serde_json::from_str(text).unwrap();
+    let of = |file: &Value| {
+        let content = file["content"].as_str().unwrap().as_bytes();
+        let sha256 = Sha256Digest::hash_bytes(content).to_hex();
+        json!({ "path": file["path"], "size_bytes": content.len(), "sha256": sha256 })
+    };
+    let files: Vec<Value> = upload["files"].as_array().unwrap().iter().map(of).collect();
+    let is_theirs = list["files"] == json!(files) && list["tenant_id"] == json!(subject);
+    let permit = asked.headers.get("x-codepuppy-upload-consent").and_then(|permit| state.permits.remove(permit));
+    let is_permitted = list["consent_required"] == json!(false) || permit.as_deref() == Some(text);
+    let refused = json!({ "error": "refused", "code": "upload_consent_required" });
+    (!is_theirs || !is_permitted).then(|| Reply::Json(403, refused))
+}
+
 impl Platform {
     pub fn start() -> Platform {
         let state = PlatformState {
@@ -653,6 +676,9 @@ impl Platform {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
+        if is_dispatch && let Some(refused) = refused_files(&mut state.lock().unwrap(), asked, &subject) {
+            return refused;
+        }
         if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
@@ -727,6 +753,14 @@ impl Platform {
                 state.wallets_opened.push(subject_of(asked.body["refresh_token"].as_str().unwrap()));
                 let cookie = ("Set-Cookie", String::from("alpha_session=ticket; Path=/; HttpOnly"));
                 Reply::Raw(200, vec![cookie], json!({ "expiresAt": NOW + 600_000 }).to_string().into_bytes())
+            }
+            "POST /auth/upload-consent" => {
+                let list = asked.body["manifest"].as_str().unwrap();
+                assert_eq!(asked.body["manifest_sha256"], json!(Sha256Digest::hash_bytes(list.as_bytes()).to_hex()));
+                state.permitted += 1;
+                let permit = format!("permit-{}", state.permitted);
+                state.permits.insert(permit.clone(), list.to_owned());
+                Reply::Json(200, json!({ "upload_consent": permit }))
             }
             "GET /v1/cloud/account-status" => {
                 let mut status = sample(ACCOUNT_STATUS);

@@ -1082,7 +1082,8 @@ fn a_picture_is_told_by_what_its_call_came_to() {
             data["id"] = json!("c1");
             data
         };
-        let (input, content) = (json!({ "prompt": "a cat" }), json!([{ "type": "text", "text": end.to_string() }]));
+        let input = json!({ "prompt": "a cat", "output_path": "assets/cat.png" });
+        let content = json!([{ "type": "text", "text": end.to_string() }]);
         let mut events = vec![
             event("evt_1", "session.tool.input.started", data(json!({ "name": name }))),
             event("evt_2", "session.tool.called", data(json!({ "input": input }))),
@@ -1138,7 +1139,12 @@ fn a_picture_is_told_by_what_its_call_came_to() {
     };
     let failed = |certainty: &str, code: &str| json!({ "failure": { "code": code, "certainty": certainty, "request_id": "req_1", "message": "why" } });
     let request = RequestId::new("req_1").unwrap();
-    let kept = PictureOutcome::Kept { request, why: NotSaved::Network, said: String::from("why") };
+    let kept = PictureOutcome::Kept {
+        request,
+        why: NotSaved::Network,
+        said: String::from("why"),
+        named: Some(String::from("assets/cat.png")),
+    };
     for (end, wanted) in [
         (Value::Null, Some(PictureOutcome::Asked)),
         (saved.clone(), Some(is_saved)),

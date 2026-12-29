@@ -2,11 +2,11 @@
 //! by the calls that ask the same, and found again after a restart without paying twice.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
-use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use super::activity::Held;
 use super::{Harness, account, epoch, job};
@@ -15,7 +15,7 @@ use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, UploadConsentLedger};
 use crate::video_archive::{SourceRange, VideoAnswer, VideoAsk, VideoFailure, VideoState};
-use crate::{AccountEpochPort, AccountNow, CloudContext, CloudTransportPort, DomainError};
+use crate::{AccountEpochPort, AccountNow, CloudContext, CloudStoragePorts, CloudTransportPort, DomainError};
 
 const CLIP: &[u8] = b"clip.mp4";
 
@@ -93,6 +93,23 @@ impl Asked {
     fn sent(&self) -> [usize; 3] {
         [CloudRoute::VideoUnderstand, CloudRoute::JobStatus, CloudRoute::JobCancel]
             .map(|route| self.h.transport.sent_on(route))
+    }
+}
+
+/// The storage of a test where somebody looks at the runs each time they are written.
+struct Looks<'a> {
+    storage: &'a dyn CloudStoragePorts,
+    look: &'a (dyn Fn() + Sync),
+}
+
+impl CloudStoragePorts for Looks<'_> {
+    fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+        self.storage.read(file)
+    }
+
+    fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        (self.look)();
+        self.storage.write(file, bytes)
     }
 }
 
@@ -287,8 +304,8 @@ fn a_call_that_asks_what_another_is_sending_joins_it() {
         });
         waits.recv().unwrap();
         let b = asked.start(&jobs, "b").unwrap();
-        assert_eq!(b.state, VideoState::Sending);
-        assert_eq!(asked.follow(&jobs, "b", &b), Ok(VideoState::Sending));
+        assert_eq!(b.state, VideoState::Sending { clip: Sha256Digest::hash_bytes(CLIP) });
+        assert_eq!(asked.follow(&jobs, "b", &b), Ok(b.state.clone()));
         release.send(()).unwrap();
         assert_eq!(sending.join().unwrap().request_id, b.request_id);
         assert_eq!(asked.sent(), [1, 0, 0]);
@@ -296,6 +313,111 @@ fn a_call_that_asks_what_another_is_sending_joins_it() {
         assert_eq!(asked.cancel(&jobs, "a", &b), Ok(VideoState::Cancelled));
         assert_eq!(asked.sent(), [1, 0, 0]);
     });
+}
+
+/// The footage takes a while to get there. The call that asks is told meanwhile that it goes, by the id it finds the
+/// question by afterwards: also where the cloud refused it or never had it, and nothing is on record of it any more.
+#[test]
+fn a_call_is_told_that_its_footage_goes_and_later_what_came_of_it() {
+    let refused = || Err(MutationFailure::definite(CloudFailure::PaymentRequired { code: None }));
+    let failed = |code: &str| VideoState::Failed { code: code.to_owned() };
+    for (answer, came_to) in [
+        (accepted("job_1"), running("job_1", Some(JobPhase::Running))),
+        (refused(), failed("payment-required")),
+        (lost(), VideoState::NotReceived),
+    ] {
+        let asked = Asked::new();
+        let (entered, waits) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::channel();
+        let held = Held::new(&asked.h.transport as &dyn CloudTransportPort, entered, released);
+        let is_lost = answer == lost();
+        asked.h.transport.answer(answer);
+        if is_lost {
+            asked.h.transport.find(ReconcileFinding::NotReceived);
+        } else {
+            asked.h.transport.answer(status("job_1", "running", "null"));
+        }
+        let jobs = asked.started();
+        // Everybody asks whenever something about one that came to nothing is written down, so between its last steps.
+        let known = Mutex::new(None);
+        let between = Mutex::new(Vec::new());
+        let looks = Looks {
+            storage: asked.h.storage.as_ref(),
+            look: &|| {
+                let known = known.lock().unwrap().clone();
+                let hears = |by, id| jobs.follow_video(caller(by), id, &asked.planner(), &asked.h.ctx());
+                between.lock().unwrap().extend(known.iter().flat_map(|id| ["a", "c"].map(|by| hears(by, id))));
+            },
+        };
+        std::thread::scope(|scope| {
+            // Gone with this thread, so that a failure here holds the other one up no longer.
+            let release = release;
+            let sending = scope.spawn(|| {
+                let ctx = CloudContext { transport: &held, storage: &looks, ..asked.h.ctx() };
+                jobs.start_video(caller("a"), &question(), CLIP, &asked.planner(), &ctx)
+            });
+            waits.recv().unwrap();
+            assert_eq!(jobs.video_on_its_way(caller("b")), None);
+            asked.start(&jobs, "c").unwrap();
+            let goes = jobs.video_on_its_way(caller("a")).unwrap();
+            assert_eq!(goes.state, VideoState::Sending { clip: Sha256Digest::hash_bytes(CLIP) });
+            assert_eq!(asked.follow(&jobs, "a", &goes), Ok(goes.state.clone()));
+            let is_accepted = matches!(came_to, VideoState::Running { .. });
+            *known.lock().unwrap() = (!is_accepted).then(|| goes.request_id.clone());
+            release.send(()).unwrap();
+            // One the cloud did not answer is looked up.
+            release.send(()).ok();
+            sending.join().unwrap().ok();
+            assert_eq!(jobs.video_on_its_way(caller("a")), None);
+            let between = std::mem::take(&mut *between.lock().unwrap());
+            assert!(between.is_empty() == is_accepted && between.iter().all(Result::is_ok), "{between:?}");
+            assert_eq!(asked.follow(&jobs, "a", &goes), Ok(came_to.clone()));
+            assert_eq!(asked.follow(&jobs, "b", &goes), Err(DomainError::UnknownRequest));
+            if came_to == failed("payment-required") {
+                assert_eq!(asked.cancel(&jobs, "a", &goes), Ok(VideoState::Cancelled));
+                assert_eq!(asked.follow(&jobs, "a", &goes), Err(DomainError::UnknownRequest));
+            }
+            asked.h.transport.answer(status("job_1", "running", "null"));
+            assert_eq!(asked.follow(&jobs, "c", &goes), Ok(came_to.clone()), "who joined it hears the same");
+            assert_eq!(asked.sent()[0], 1);
+        });
+    }
+}
+
+/// The user stops the turn while its footage goes. The job the cloud makes of it all the same is stopped as soon as it is
+/// known, and not where another call waits for the same.
+#[test]
+fn a_call_that_gives_up_while_its_footage_goes_leaves_no_job_behind_that_nobody_wants() {
+    for is_shared in [false, true] {
+        let asked = Asked::new();
+        let (entered, waits) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::channel();
+        let held = Held::new(&asked.h.transport as &dyn CloudTransportPort, entered, released);
+        asked.h.transport.answer(accepted("job_1"));
+        asked.h.transport.answer(status("job_1", "cancelled", "null"));
+        let jobs = asked.started();
+        std::thread::scope(|scope| {
+            // Gone with this thread, so that a failure here holds the other one up no longer.
+            let release = release;
+            let sending = scope.spawn(|| {
+                let ctx = CloudContext { transport: &held, ..asked.h.ctx() };
+                jobs.start_video(caller("a"), &question(), CLIP, &asked.planner(), &ctx)
+            });
+            waits.recv().unwrap();
+            let goes = jobs.video_on_its_way(caller("a")).unwrap();
+            if is_shared {
+                asked.start(&jobs, "b").unwrap();
+            }
+            assert_eq!(asked.cancel(&jobs, "a", &goes), Ok(VideoState::Cancelled));
+            assert_eq!((jobs.video_on_its_way(caller("a")), asked.sent()), (None, [0, 0, 0]));
+            // The question goes on, and then the cancel.
+            release.send(()).unwrap();
+            release.send(()).ok();
+            assert_eq!(sending.join().unwrap().unwrap().state, VideoState::Cancelled);
+            assert_eq!(asked.follow(&jobs, "a", &goes), Ok(VideoState::Cancelled));
+            assert_eq!((asked.sent(), jobs.unwanted(&account(1))), ([1, 0, usize::from(!is_shared)], Vec::new()));
+        });
+    }
 }
 
 #[test]

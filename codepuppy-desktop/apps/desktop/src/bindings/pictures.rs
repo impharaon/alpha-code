@@ -22,7 +22,7 @@ pub fn file_of(picture: &MadePicture, folder: &CanonicalDirectory, run: Option<&
             (run.saved_files.first().filter(|_| is_here)?.clone(), None)
         }
         // The ledger lets go of what is saved.
-        (PictureOutcome::Kept { said, .. }, None) => (CloudCallFailure::place_of_unsaved(said)?, None),
+        (PictureOutcome::Kept { said, named, .. }, None) => CloudCallFailure::place_of_unsaved(said, named.as_deref())?,
         _ => return None,
     };
     Some(ShelfPicture { folder: folder.clone(), path, made })
@@ -53,7 +53,7 @@ pub fn standing(
         PictureOutcome::Cancelled => PictureStanding::Cancelled,
         PictureOutcome::Saved { path, pixels, .. } => saved(file.map_or(path, |file| &file.path), *pixels),
         PictureOutcome::Refused(why) => refused(*why),
-        PictureOutcome::Kept { why, .. } => match (file, on_shelf, run.and_then(|run| run.delivery)) {
+        PictureOutcome::Kept { why, named, .. } => match (file, on_shelf, run.and_then(|run| run.delivery)) {
             (Some(file), _, Some(Delivery::Saved)) => saved(&file.path, None),
             (_, _, Some(Delivery::Fetching)) => PictureStanding::Fetched,
             (_, _, Some(Delivery::Retrying)) => kept(NotSaved::Network, true),
@@ -63,8 +63,10 @@ pub fn standing(
             (_, _, Some(Delivery::LocalBlocked(_))) => kept(NotSaved::Other, true),
             (_, _, Some(Delivery::Gone)) => kept(NotSaved::Gone, false),
             (_, _, Some(Delivery::Failed | Delivery::Saved)) => kept(*why, true),
-            // It was saved since, which the ledger does not keep.
-            (Some(file), Some(OnShelf::Drawn { .. }), None) => saved(&file.path, None),
+            // It was saved since, which the ledger does not keep. What lies where it was asked to be can be another one.
+            (Some(file), Some(OnShelf::Drawn { is_as_made, .. }), None) if *is_as_made || named.is_none() => {
+                saved(&file.path, None)
+            }
             // Whoever paid for it is not signed in.
             (_, _, None) if *why == NotSaved::SignedOut => kept(*why, false),
             (_, _, None) => PictureStanding::Untold,

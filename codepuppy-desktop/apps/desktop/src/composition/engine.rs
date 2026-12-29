@@ -255,8 +255,9 @@ pub trait EngineLivePort: Send + Sync {
     fn plugins_hear(&self, news: &NewsOfChat) {
         self.connection().map(|connection| connection.plugins_hear(news));
     }
-    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open.
-    fn tasks_came_back(&self, _back: &[RunReturn]) {}
+    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open, and
+    /// one of `_of_runs` as soon as the engine was told that nobody attends it.
+    fn tasks_came_back(&self, _back: &[RunReturn], _of_runs: &BTreeSet<SessionId>) {}
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -2261,8 +2262,8 @@ impl LazyEngine {
     }
 
     /// Tells the engine of `generation` which cloud tasks are back. See [`EngineLivePort::tasks_came_back`].
-    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn]) {
-        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back));
+    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn], of_runs: &BTreeSet<SessionId>) {
+        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back, of_runs));
     }
 
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not

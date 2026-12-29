@@ -9,6 +9,7 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::Redacted;
@@ -16,13 +17,15 @@ use codepuppy_contracts::primitives::Redacted;
 use super::user_proxy::{UserProxy, user_proxy};
 use crate::crypto::{OsSecretSource, SecretSource};
 use crate::hardening::restrict_file_to_owner;
-use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
+use crate::subprocess::{Complaints, RunError, ToolRun, run_hearing, windows_system_tool};
 
 /// Default cap of a response body.
 pub const DEFAULT_RESPONSE_CAP: usize = 64 * 1024 * 1024;
 /// Largest request body `curl` receives inline in its stdin configuration; a larger one travels in a
 /// [`BodyFile`].
 const CURL_INLINE_BODY_MAX: usize = 4 * 1024 * 1024;
+/// How much of a body goes out at a time.
+const BODY_PART: usize = 64 * 1024;
 /// Largest response head a client of this computer's own services parses.
 pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
 
@@ -177,8 +180,13 @@ fn split_authority(authority: &str) -> Result<(&str, Option<u16>), RequestError>
 
 /// The header a service of the Anthropic kind reads its key from.
 const API_KEY_HEADER: &str = "x-api-key";
+/// The header the gateway reads the permit for the user's files from (`codepuppy-cloud-jobs.ts`).
+const PERMIT_HEADER: &str = "x-codepuppy-upload-consent";
 
-/// One HTTP request. Headers carry no secret; the bearer token and the key travel separately.
+/// Is told how much of a body has left, again and again while it does.
+pub type SentPort = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// One HTTP request. Headers carry no secret; the bearer token, the key and the permit travel separately.
 #[derive(Clone)]
 pub struct HttpRequest {
     verb: HttpVerb,
@@ -186,7 +194,9 @@ pub struct HttpRequest {
     headers: Vec<(String, String)>,
     bearer: Option<Redacted<String>>,
     api_key: Option<Redacted<String>>,
+    permit: Option<Redacted<String>>,
     body: Vec<u8>,
+    sent: Option<SentPort>,
     timeout: Duration,
     /// It is to somebody else's server ([`Self::to_others`]).
     is_to_others: bool,
@@ -201,7 +211,9 @@ impl HttpRequest {
             headers: Vec::new(),
             bearer: None,
             api_key: None,
+            permit: None,
             body: Vec::new(),
+            sent: None,
             timeout,
             is_to_others: false,
             response_cap: None,
@@ -222,12 +234,12 @@ impl HttpRequest {
         self
     }
 
-    /// Adds a header. `Authorization`, `x-api-key`, `Host`, `Content-Length`, `Connection` and
+    /// Adds a header. `Authorization`, `x-api-key`, the one of a permit, `Host`, `Content-Length`, `Connection` and
     /// `Transfer-Encoding` are owned by the client and refused here.
     pub fn header(mut self, name: &str, value: &str) -> Result<Self, RequestError> {
-        let reserved = ["authorization", API_KEY_HEADER, "host", "content-length", "connection", "transfer-encoding"]
-            .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        let owned = ["authorization", API_KEY_HEADER, PERMIT_HEADER, "host", "content-length", "connection"];
+        let mut owned = owned.iter().chain(&["transfer-encoding"]);
+        let reserved = owned.any(|owned| name.eq_ignore_ascii_case(owned));
         let name_ok = !name.is_empty()
             && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
         let value_ok = value.bytes().all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f));
@@ -250,15 +262,29 @@ impl HttpRequest {
         Ok(self)
     }
 
+    /// Sends the permit for the files in the body, on the terms of [`Self::bearer`].
+    pub fn permit(mut self, permit: Redacted<String>) -> Result<Self, RequestError> {
+        self.permit = Some(credential(permit)?);
+        Ok(self)
+    }
+
     /// The header lines that carry a secret, as they are written out.
     fn credential_lines(&self) -> impl Iterator<Item = String> + '_ {
         let bearer = self.bearer.iter().map(|token| format!("Authorization: Bearer {}", token.expose_secret()));
-        bearer.chain(self.api_key.iter().map(|key| format!("{API_KEY_HEADER}: {}", key.expose_secret())))
+        let keys = [(API_KEY_HEADER, &self.api_key), (PERMIT_HEADER, &self.permit)];
+        let line = |(name, secret): (&str, &Redacted<String>)| format!("{name}: {}", secret.expose_secret());
+        bearer.chain(keys.into_iter().filter_map(|(name, secret)| Some((name, secret.as_ref()?))).map(line))
     }
 
     pub fn body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self
+    }
+
+    /// Tells `sent` how much of the body has left while it is on its way.
+    #[must_use]
+    pub fn telling(self, sent: SentPort) -> Self {
+        Self { sent: Some(sent), ..self }
     }
 
     /// The same request for `url` in its place: for a network that answers for an address itself.
@@ -306,6 +332,7 @@ impl fmt::Debug for HttpRequest {
             .field("headers", &self.headers)
             .field("bearer", &self.bearer)
             .field("api_key", &self.api_key)
+            .field("permit", &self.permit)
             .field("body_bytes", &self.body.len())
             .field("timeout", &self.timeout)
             .finish()
@@ -419,8 +446,13 @@ impl HttpExchangePort for LoopbackHttpClient {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"\r\n");
-        wire.extend_from_slice(&request.body);
         stream.write_all(&wire).map_err(|error| io_failure(error.kind()))?;
+        let mut left = 0;
+        for part in request.body.chunks(BODY_PART) {
+            stream.write_all(part).map_err(|error| io_failure(error.kind()))?;
+            left += part.len();
+            request.sent.iter().for_each(|sent| sent(left));
+        }
         stream.flush().map_err(|error| io_failure(error.kind()))?;
         let mut received = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
@@ -640,7 +672,8 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
     config.push_str(&format!("url = {}\n", value(request.url.as_str())?));
     config.push_str(&format!("request = \"{}\"\n", request.verb.as_str()));
     for line in [
-        "silent",
+        // The bar is all it says of itself, and [`bar_of`] reads it.
+        if request.sent.is_some() { "progress-bar" } else { "silent" },
         "show-error",
         "include",
         "suppress-connect-headers",
@@ -671,6 +704,29 @@ pub(crate) fn proxy_config(proxy: Option<&UserProxy>) -> Result<String, Transpor
     let value = |text: &str| config_value(text).ok_or(TransportFailure::NotPermitted);
     let Some(UserProxy { url, bypass }) = proxy else { return Ok(String::new()) };
     Ok(format!("proxy = {}\nnoproxy = {}\n", value(url.expose_secret())?, value(&bypass.join(","))?))
+}
+
+/// Hears the bar curl draws of a body of `length` bytes: `####   14.4%`, each over the one before.
+fn bar_of(sent: SentPort, length: usize) -> Complaints {
+    let mut line = Vec::new();
+    Box::new(move |said| {
+        for byte in said {
+            match byte {
+                b'\r' | b'\n' => line.clear(),
+                b'%' => {
+                    let digits = String::from_utf8_lossy(&line);
+                    let share = digits.trim_start_matches('#').trim().parse::<f64>().ok();
+                    if let Some(share) = share.filter(|share| (0.0..=100.0).contains(share)) {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)]
+                        sent((length as f64 * share / 100.0) as usize);
+                    }
+                }
+                // Longer than any bar it draws.
+                _ if line.len() < 512 => line.push(*byte),
+                _ => {}
+            }
+        }
+    })
 }
 
 /// Maps a curl exit status (curl's `libcurl-errors`) to a transport failure.
@@ -710,7 +766,7 @@ impl HttpExchangePort for CurlHttpsClient {
             config.push_str(&proxy_config(user_proxy().map_err(|_| TransportFailure::Unreachable)?.as_ref())?);
         }
         let response_cap = request.response_cap.unwrap_or(self.response_cap);
-        let output = run(ToolRun {
+        let tool = ToolRun {
             program: &self.program,
             // `--disable` must come first: no user `.curlrc` may add options.
             args: vec![OsString::from("--disable"), OsString::from("--config"), OsString::from("-")],
@@ -718,8 +774,9 @@ impl HttpExchangePort for CurlHttpsClient {
             // curl enforces `max-time` itself; this is the backstop for a hung tool.
             timeout: request.timeout.saturating_add(Duration::from_secs(5)),
             stdout_cap: response_cap.saturating_add(MAX_HEAD_BYTES * 4),
-        })
-        .map_err(|error| match error {
+        };
+        let bar = request.sent.clone().map(|sent| bar_of(sent, request.body.len()));
+        let output = run_hearing(tool, bar.unwrap_or_else(|| Box::new(|_| ()))).map_err(|error| match error {
             RunError::Spawn(_) => TransportFailure::NotPermitted,
             RunError::TimedOut => TransportFailure::Timeout,
             RunError::Wait(_) => TransportFailure::ConnectionLost,

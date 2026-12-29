@@ -29,6 +29,8 @@ pub enum PictureOutcome {
         why: NotSaved,
         /// What was said of it, which names it as the cloud does.
         said: String,
+        /// Where it was asked to be, from the project on.
+        named: Option<String>,
     },
     /// Nothing was made and nothing was paid.
     Refused(PictureRefusal),

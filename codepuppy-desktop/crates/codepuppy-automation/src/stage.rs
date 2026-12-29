@@ -14,11 +14,102 @@ pub enum RunStage {
     /// Whoever is to run it has it.
     Begins,
     Works,
-    /// Tasks in the cloud it started go on.
+    /// Tasks in the cloud it started go on, or what they made is on its way to it.
     AwaitsCloud,
     /// The user wants it to end.
     Stops,
     Over,
+}
+
+/// How far what a run left is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunRead {
+    /// To be read as soon as the run is over.
+    Unasked,
+    Reading,
+    Failed,
+    /// Its prompt is not in the chat any more.
+    Gone,
+    Is {
+        said: String,
+        /// `None` for one that worked in no project.
+        files: Option<Vec<String>>,
+        unread: usize,
+    },
+}
+
+/// The run somebody looks at by itself. It stays that one whatever is asked for from there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSheet {
+    run: AutomationRunId,
+    left: RunRead,
+    is_looked_at: bool,
+    /// The newest run of its automation as another one was asked for from here.
+    begun_after: Option<AutomationRunId>,
+    is_copied: bool,
+}
+
+impl RunSheet {
+    pub const fn new(run: AutomationRunId) -> Self {
+        Self { run, left: RunRead::Unasked, is_looked_at: false, begun_after: None, is_copied: false }
+    }
+
+    pub const fn run(&self) -> &AutomationRunId {
+        &self.run
+    }
+
+    pub const fn left(&self) -> &RunRead {
+        &self.left
+    }
+
+    /// Where what `run` left is to be read now: it is over, and that was not asked for yet.
+    pub fn to_read<'a>(
+        &self,
+        run: &'a RunRecord,
+    ) -> Option<(&'a SessionId, &'a MessageId, Option<&'a CanonicalDirectory>)> {
+        run.left_in().filter(|_| self.left == RunRead::Unasked && self.run == run.run_id)
+    }
+
+    pub fn reads(&mut self) {
+        self.left = RunRead::Reading;
+    }
+
+    /// `None`: it could not be read.
+    pub fn has_read(&mut self, left: Option<RunRead>) {
+        self.left = left.unwrap_or(RunRead::Failed);
+    }
+
+    /// The user wants it read once more.
+    pub fn read_again(&mut self) {
+        self.left = RunRead::Unasked;
+    }
+
+    /// The user had it asked for again how the run ended.
+    pub fn looked_at(&mut self) {
+        self.is_looked_at = true;
+    }
+
+    pub const fn is_looked_at(&self) -> bool {
+        self.is_looked_at
+    }
+
+    /// Another run was asked for while `newest` was the last one.
+    pub fn asked_for_another(&mut self, newest: Option<AutomationRunId>) {
+        self.begun_after = newest;
+    }
+
+    /// Whether the one asked for from here has begun, now that `newest` is the last one.
+    pub fn has_another_begun(&self, newest: Option<&AutomationRunId>) -> bool {
+        self.begun_after.is_some() && self.begun_after.as_ref() != newest
+    }
+
+    pub fn copied(&mut self) {
+        self.is_copied = true;
+    }
+
+    pub const fn is_copied(&self) -> bool {
+        self.is_copied
+    }
 }
 
 impl AutomationService {
@@ -36,7 +127,9 @@ impl RunRecord {
             RunPhase::Queued | RunPhase::WaitsForEngine => RunStage::Prepares,
             RunPhase::PendingStage => RunStage::Submits,
             RunPhase::Staged => RunStage::Begins,
-            _ if self.cloud_jobs.iter().any(|job| !job.state.is_terminal()) => RunStage::AwaitsCloud,
+            _ if self.cloud_jobs.iter().any(|job| !job.state.is_terminal()) || self.waits_for_return() => {
+                RunStage::AwaitsCloud
+            }
             _ => RunStage::Works,
         }
     }

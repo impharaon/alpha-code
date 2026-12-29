@@ -6,9 +6,10 @@
 //! without inventing retry counts or falsely claiming a paid call did not run.
 
 use codepuppy_contracts::entities::RequestId;
+use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::DomainError;
-use crate::artifact::GeneratedImage;
+use crate::artifact::{ArtifactRef, GeneratedImage};
 use crate::jobs::{CloudFailure, DispatchOutcome};
 use crate::tools::FirstPartyCloudTool;
 
@@ -47,6 +48,13 @@ pub struct CloudCallFailure {
 
 /// What stands before the name the cloud has for an image that was not saved.
 const KEPT_AS: &str = "; the cloud keeps it as ";
+/// What stands between that name and what the image is.
+const DIGEST_IS: &str = " (sha256 ";
+
+fn kept_as(image: &ArtifactRef) -> String {
+    let digest = image.sha256().map(|digest| format!("{DIGEST_IS}{})", digest.to_hex()));
+    format!("{KEPT_AS}{}{}", image.id(), digest.unwrap_or_default())
+}
 
 impl CloudCallFailure {
     fn refusal_parts(refusal: &CloudFailure) -> (&str, Option<u16>, CloudCallNext, bool) {
@@ -236,34 +244,46 @@ impl CloudCallFailure {
     }
 
     /// A paid image was generated and charged, but saving it locally failed.
-    pub fn unsaved_image(code: &str, why: &str, artifact_id: &str, id: &RequestId) -> Self {
+    pub fn unsaved_image(code: &str, why: &str, image: &ArtifactRef, id: &RequestId) -> Self {
         Self {
             certainty: CallCertainty::ChargedUnsaved,
             code: code.to_owned(),
             status: None,
-            message: format!("the image was generated and charged, but not saved: {why}{KEPT_AS}{artifact_id}"),
+            message: format!("the image was generated and charged, but not saved: {why}{}", kept_as(image)),
             retryable: false,
             request_id: Some(id.clone()),
             next: CloudCallNext::None,
         }
     }
 
-    /// Where the image that `said` tells is not saved lies once it is, from its project on, when nobody named another
-    /// place for it: `said` is what [`Self::unsaved_image`] says.
-    pub fn place_of_unsaved(said: &str) -> Option<String> {
-        let artifact = said.rsplit_once(KEPT_AS)?.1;
+    /// Where the image that `said` tells is not saved lies once it is, from its project on, and what it is: at the place
+    /// `named` for it, or at that of its own. `said` is what [`Self::unsaved_image`] says. Something else can lie at a
+    /// place that was named, so nobody knows one of an image that could not be told from it.
+    pub fn place_of_unsaved(said: &str, named: Option<&str>) -> Option<(String, Option<Sha256Digest>)> {
+        let kept = said.rsplit_once(KEPT_AS)?.1;
+        let (artifact, digest) = match kept.split_once(DIGEST_IS) {
+            Some((artifact, digest)) => (artifact, Some(Sha256Digest::parse_hex(digest.strip_suffix(')')?).ok()?)),
+            None => (kept, None),
+        };
         let is_name = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
-        (artifact.starts_with("art_") && artifact.bytes().all(is_name)).then(|| GeneratedImage::path_of(artifact))
+        if !artifact.starts_with("art_") || !artifact.bytes().all(is_name) {
+            return None;
+        }
+        match named.filter(|named| !named.is_empty()) {
+            Some(named) => digest.map(|digest| (named.replace('\\', "/"), Some(digest))),
+            None => Some((GeneratedImage::path_of(artifact), digest)),
+        }
     }
 
     /// A paid image was generated and charged, but the account changed before it could be saved here.
-    pub fn unsaved_image_account_changed(artifact_id: &str, id: &RequestId) -> Self {
+    pub fn unsaved_image_account_changed(image: &ArtifactRef, id: &RequestId) -> Self {
         Self {
             certainty: CallCertainty::ChargedUnsaved,
             code: String::from("account-changed"),
             status: None,
             message: format!(
-                "the image was generated and charged, but not saved here because the account changed{KEPT_AS}{artifact_id}"
+                "the image was generated and charged, but not saved here because the account changed{}",
+                kept_as(image)
             ),
             retryable: false,
             request_id: Some(id.clone()),
@@ -327,15 +347,35 @@ mod tests {
 
     #[test]
     fn outcome_classification_distinguishes_charged_lost_unknown_and_not_run() {
-        let unsaved = CloudCallFailure::unsaved_image("disk", "disk full", "art_1", &req());
+        let image = |digest: Option<&str>| {
+            let content = serde_json::json!({ "kind": "http-stream", "url": "/v1/cloud/artifacts/art_1/content" });
+            let mut told = serde_json::json!({ "id": "art_1", "schemaVersion": 1, "size": 5, "contentRef": content });
+            digest.into_iter().for_each(|digest| told["sha256"] = digest.into());
+            ArtifactRef::decode(&told).unwrap()
+        };
+        let unsaved = CloudCallFailure::unsaved_image("disk", "disk full", &image(None), &req());
         assert_eq!((unsaved.certainty, unsaved.retryable), (CallCertainty::ChargedUnsaved, false));
         assert!(unsaved.message.contains("generated and charged, but not saved"));
-        let place = Some(String::from(".codepuppy/runs/art_1/artifacts/image.png"));
-        assert_eq!(CloudCallFailure::place_of_unsaved(&unsaved.message), place);
-        let changed = CloudCallFailure::unsaved_image_account_changed("art_1", &req());
-        assert_eq!(CloudCallFailure::place_of_unsaved(&changed.message), place);
+        let own = |digest| Some((String::from(".codepuppy/runs/art_1/artifacts/image.png"), digest));
+        assert_eq!(CloudCallFailure::place_of_unsaved(&unsaved.message, None), own(None));
+        assert_eq!(
+            CloudCallFailure::place_of_unsaved(&unsaved.message, Some("art/cat.png")),
+            None,
+            "it may be another"
+        );
+        let changed = CloudCallFailure::unsaved_image_account_changed(&image(None), &req());
+        assert_eq!(CloudCallFailure::place_of_unsaved(&changed.message, None), own(None));
+        let digest = Sha256Digest::hash_bytes(b"a cat");
+        for told in [
+            CloudCallFailure::unsaved_image("disk", "disk full", &image(Some(&digest.to_hex())), &req()),
+            CloudCallFailure::unsaved_image_account_changed(&image(Some(&digest.to_hex())), &req()),
+        ] {
+            assert_eq!(CloudCallFailure::place_of_unsaved(&told.message, None), own(Some(digest)));
+            let named = CloudCallFailure::place_of_unsaved(&told.message, Some("art\\cat.png"));
+            assert_eq!(named, Some((String::from("art/cat.png"), Some(digest))));
+        }
         for said in ["art_1", &unsaved.message.replace("art_1", "../../notes"), &unsaved.message.replace("art_1", "")] {
-            assert_eq!(CloudCallFailure::place_of_unsaved(said), None, "{said}");
+            assert_eq!(CloudCallFailure::place_of_unsaved(said, None), None, "{said}");
         }
 
         let lost = CloudCallFailure::from_dispatch(
@@ -405,12 +445,12 @@ mod tests {
         let unreadable_free = CloudCallFailure::unreadable_answer(&req());
         assert_eq!((unreadable_free.certainty, unreadable_free.request_id), (CallCertainty::NotRun, Some(req())));
 
-        let paid_switched = CloudCallFailure::unsaved_image_account_changed("art_99", &req());
+        let paid_switched = CloudCallFailure::unsaved_image_account_changed(&image(None), &req());
         assert_eq!(
             (paid_switched.certainty, paid_switched.code.as_str(), paid_switched.next, paid_switched.retryable),
             (CallCertainty::ChargedUnsaved, "account-changed", CloudCallNext::CodepuppyAccess, false)
         );
-        assert!(paid_switched.message.contains("art_99") && paid_switched.message.contains("not saved here"));
+        assert!(paid_switched.message.contains("art_1") && paid_switched.message.contains("not saved here"));
 
         let cancelled = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::ImageGenerate,

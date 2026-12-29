@@ -1,12 +1,15 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use codepuppy_account::{Edition, EndpointUrl};
+use codepuppy_cloud::chosen_files::ChosenFile;
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime};
 use codepuppy_cloud::{
-    ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudContext, CloudJobService, CloudRequestPlanner,
-    CloudToolCall, FirstPartyCloudTool, IdempotencyKey, LedgerCursor, ScheduleForm, SourceRange, UploadConsentLedger,
-    UploadIntent, VideoSource,
+    AccountNow, ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudContext, CloudJobService,
+    CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, LedgerCursor, ScheduleForm, SourceRange,
+    TaskForm, UploadConsentLedger, UploadIntent, VideoSource,
 };
+use codepuppy_contracts::entities::{AccountId, CanonicalDirectory};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
@@ -56,13 +59,17 @@ impl CloudCredentialPort for Credentials {
     }
 }
 
-/// The files being uploaded now.
+/// The files being uploaded now, and how much of which has left.
 #[derive(Default)]
-struct Files(Vec<Vec<u8>>);
+struct Files(Vec<Vec<u8>>, Arc<Mutex<Vec<(Sha256Digest, usize)>>>);
 
 impl UploadSourcePort for Files {
     fn file(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
         self.0.iter().find(|bytes| Sha256Digest::hash_bytes(bytes) == *digest).map(|bytes| Arc::from(bytes.as_slice()))
+    }
+
+    fn left(&self, digest: &Sha256Digest, bytes: usize) {
+        self.1.lock().unwrap().push((*digest, bytes));
     }
 }
 
@@ -377,7 +384,7 @@ fn until<'a>(rest: &'a [u8], delimiter: &str) -> (&'a [u8], &'a [u8]) {
 #[test]
 fn a_video_question_is_a_job_whose_clip_follows_its_envelope_and_manifest() {
     let server = TestServer::start(vec![Reply::json(202, r#"{"job_id":"job_v"}"#)]);
-    let files = Files(vec![CLIP.to_vec()]);
+    let files = Files(vec![CLIP.to_vec()], Arc::default());
     let (transport, credentials) =
         transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
     let request = video("req_video_1", CLIP);
@@ -490,7 +497,7 @@ impl codepuppy_cloud::CloudStoragePorts for NoFiles {
 #[test]
 fn an_archived_turn_is_a_text_field_with_its_attachments_behind_it() {
     let server = TestServer::start(vec![Reply::json(200, "{}"), Reply::json(400, r#"{"error":"turn_not_json"}"#)]);
-    let files = Files(vec![b"%PDF-1".to_vec()]);
+    let files = Files(vec![b"%PDF-1".to_vec()], Arc::default());
     let (transport, _) = transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, TOKEN);
     let request = archived_turn(serde_json::json!(["%PDF-1"]));
     assert_eq!(transport.send(&request).unwrap(), CloudAnswer::Body(b"{}".to_vec()));
@@ -509,7 +516,87 @@ fn an_archived_turn_is_a_text_field_with_its_attachments_behind_it() {
     assert_eq!(transport.send(&archived_turn(serde_json::json!([]))), Err(MutationFailure::definite(refused)));
 }
 
+/// Of the whole body that goes out only the clip counts for whoever waits: nothing of it has left with the envelope, and
+/// all of it before the end of the form.
+#[test]
+fn whoever_waits_for_a_clip_hears_how_much_of_the_clip_has_left() {
+    let server = TestServer::start(vec![Reply::json(202, r#"{"job_id":"job_v"}"#)]);
+    let clip = [CLIP, &vec![7; 300_000]].concat();
+    let left = Arc::<Mutex<Vec<_>>>::default();
+    let files = Files(vec![clip.clone()], Arc::clone(&left));
+    let (transport, _) =
+        transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
+    transport.send(&video("req_video_2", &clip)).unwrap();
+    let left = left.lock().unwrap();
+    assert!(left.iter().all(|(digest, _)| *digest == Sha256Digest::hash_bytes(&clip)));
+    let left: Vec<usize> = left.iter().map(|(_, bytes)| *bytes).collect();
+    assert!(left.len() > 2 && left.is_sorted() && left[0] < 64 * 1024, "{left:?}");
+    assert_eq!(left.last(), Some(&clip.len()));
+
+    let (envelope, watched) = (vec![0; 10], Some((Sha256Digest::hash_bytes(&clip), 10..13)));
+    let body = UploadBody { watched, ..UploadBody::of(envelope, String::new()) };
+    let heard = Arc::<Mutex<Vec<_>>>::default();
+    let sent = body.progress(Arc::new(Files(Vec::new(), Arc::clone(&heard)))).unwrap();
+    [0, 10, 11, 13, 20].into_iter().for_each(|of_the_whole| sent(of_the_whole));
+    let heard: Vec<usize> = heard.lock().unwrap().iter().map(|(_, bytes)| *bytes).collect();
+    assert_eq!(heard, [0, 0, 1, 3, 3]);
+}
+
 /// An upload without its bytes would be refused for good; it stays here and can be sent later.
+/// Files the user had to agree to leave with a permit of the website for exactly that list, a new one every time. Without one
+/// nothing of them leaves, and files nobody was asked about need none.
+#[test]
+fn files_the_user_agreed_to_leave_with_a_permit_for_their_list_and_not_without() {
+    let limits = CheckedLimits::locked().unwrap();
+    let review = json!({ "kind": "cloud", "behavior": { "pipelineKind": "code-review", "inputContract": [] } });
+    let form = TaskForm::of(&review).unwrap();
+    let now = AccountNow { epoch: AccountEpoch::new(1), id: Some(AccountId::new("usr_1").unwrap()) };
+    let folder = CanonicalDirectory::new("/work/a").unwrap();
+    let task = |content: &str| {
+        let file = ChosenFile { path: String::from("a.md"), bytes: content.as_bytes().to_vec() };
+        let bare = form.prepare(&BTreeMap::new(), &now).unwrap();
+        let (task, _) = bare.with_files(vec![file], &folder, "2026-12-28T10:00:00.000Z", &limits).unwrap();
+        plan(1, "req_files", &task.authorize(&now, folder.clone()).unwrap().1)
+    };
+    let taken = || Reply::json(202, r#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#);
+    let server = TestServer::start(vec![
+        taken(),
+        Reply::json(200, r#"{"upload_consent":"permit-1"}"#),
+        taken(),
+        Reply::json(200, r#"{"upload_consent":"permit-2"}"#),
+        taken(),
+        Reply::json(503, "{}"),
+        Reply::json(200, "{}"),
+        Reply::json(401, "{}"),
+    ]);
+    let (transport, _) = transport(&server.base(), CloudRouteTable::desktop_baseline());
+    let done = Ok(CloudAnswer::Accepted { job: CloudJobId::new("job_1").unwrap() });
+    assert_eq!(transport.send(&task("fn main() {}")), done);
+    assert_eq!(server.next_request().header("x-codepuppy-upload-consent"), None);
+
+    let request = task("me@example.com");
+    for permit in ["permit-1", "permit-2"] {
+        assert_eq!(transport.send(&request), done);
+        let asked = server.next_request();
+        assert_eq!(asked.request_line(), "POST /auth/upload-consent HTTP/1.1");
+        assert_eq!(asked.header("authorization").unwrap(), format!("Bearer {TOKEN}"));
+        let list = request.agreed().unwrap();
+        let sha256 = Sha256Digest::hash_bytes(list.as_bytes()).to_hex();
+        let expected = json!({ "schema_version": 1, "manifest": list, "manifest_sha256": sha256 });
+        assert_eq!(serde_json::from_slice::<Value>(&asked.body).unwrap(), expected);
+        let sent = server.next_request();
+        assert_eq!(sent.request_line(), "POST /v1/cloud/jobs HTTP/1.1");
+        assert_eq!(sent.header("x-codepuppy-upload-consent").unwrap(), permit);
+        assert_eq!(sent.body, request.body());
+    }
+    let none = || CloudFailure::InvalidRequest { code: Some(String::from("upload-consent-issuance-failed")) };
+    for failure in [none(), none(), CloudFailure::Unauthorized] {
+        let came = transport.send_observed(&request);
+        assert_eq!((came.answer, came.never_sent), (Err(MutationFailure::definite(failure)), true));
+        assert_eq!(server.next_request().request_line(), "POST /auth/upload-consent HTTP/1.1");
+    }
+}
+
 #[test]
 fn an_upload_whose_file_is_gone_never_leaves() {
     let server = TestServer::start(vec![Reply::json(200, "{}")]);
@@ -518,7 +605,7 @@ fn an_upload_whose_file_is_gone_never_leaves() {
     assert_eq!(transport.send(&video("req_gone", CLIP)), kept);
     assert_eq!(transport.send(&archived_turn(serde_json::json!(["%PDF-1"]))), kept);
     let text = b"no container";
-    let files = Files(vec![text.to_vec()]);
+    let files = Files(vec![text.to_vec()], Arc::default());
     let (transport, _) =
         transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
     assert_eq!(transport.send(&video("req_text", text)), kept, "not a video");

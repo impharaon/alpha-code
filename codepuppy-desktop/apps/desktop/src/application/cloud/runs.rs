@@ -4,7 +4,8 @@
 
 use std::path::Path;
 
-use codepuppy_cloud::delivery::{DeliveryOrder, RunDelivery, deliver_answer, deliver_run_files};
+use codepuppy_automation::JobWaiter;
+use codepuppy_cloud::delivery::{DeliveryOrder, RunDelivery, RunReturn, deliver_answer, deliver_run_files};
 use codepuppy_cloud::{Attempt, DueRun, Errand, Heard, MadeFile};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::runs::RunFolder;
@@ -97,17 +98,33 @@ impl HostCore {
             | self.tell_of_returns(&jobs, account.as_ref())
     }
 
-    /// Has the engine that runs take the tasks that are back to the chats that ordered them.
+    /// Has the engine that runs take the tasks that are back to the chats that ordered them, as far as those go on.
     fn tell_of_returns(&mut self, jobs: &CloudJobService, account: Option<&AccountId>) -> bool {
         let running = self.server.engine().cloned().zip(self.server.live());
-        let Some(((engine, live), account)) = running.zip(account) else { return false };
+        // Whether a chat is that of a run shows once those are read.
+        let Some(((engine, live), account)) = running.zip(account).filter(|_| self.automations().is_read()) else {
+            return false;
+        };
         let generation = live.generation;
         let back = self.cloud.follower.back(jobs, account, generation);
+        let runs = self.automations().service();
+        let waiter = |back: &RunReturn| runs.map_or(JobWaiter::Chat, |runs| runs.waiter_of(&back.job));
+        let (over, back): (Vec<_>, Vec<_>) = back.into_iter().partition(|back| waiter(back) == JobWaiter::Nobody);
+        let of_runs = back.iter().filter(|back| waiter(back) == JobWaiter::Run).map(|back| back.session.clone());
+        let of_runs: BTreeSet<_> = of_runs.collect();
+        if !over.is_empty() {
+            let cloud = Arc::clone(&self.cloud.host);
+            let forget = move || {
+                over.iter().for_each(|back| cloud.returned(&back.job));
+                nothing::<CloudScope>()
+            };
+            self.submit(Job::on(LaneName::Host, forget).within(&[])).ok();
+        }
         if back.is_empty() {
             return false;
         }
         let tell = Job::on(LaneName::Engine, move || {
-            engine.tasks_came_back(generation, &back);
+            engine.tasks_came_back(generation, &back, &of_runs);
             nothing::<CloudScope>()
         });
         let is_told = self.submit(tell.within(&[Scope::Account])).is_ok();

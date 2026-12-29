@@ -267,15 +267,15 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
             unit: VideoUnit::Bytes,
         })),
     };
-    let shown = |origin| {
+    let reports = [
+        (ToolCallStatus::Running, CallFacts { time: Span::begun(at(1_000)), ..CallFacts::default() }),
+        (ToolCallStatus::Error, said.clone()),
+        // What arrives late says nothing of a call that is over.
+        (ToolCallStatus::Running, CallFacts::default()),
+    ];
+    let shown = |origin, reports: &[(ToolCallStatus, CallFacts)]| {
         let mut chat = timeline();
-        let events = [
-            (ToolCallStatus::Running, CallFacts { time: Span::begun(at(1_000)), ..CallFacts::default() }),
-            (ToolCallStatus::Error, said.clone()),
-            // What arrives late says nothing of a call that is over.
-            (ToolCallStatus::Running, CallFacts::default()),
-        ];
-        for (seq, (status, facts)) in (1..).zip(events) {
+        for (seq, (status, facts)) in (1..).zip(reports.iter().cloned()) {
             let part = call(origin, status, facts);
             hear(
                 &mut chat,
@@ -286,7 +286,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         let PartContent::ToolCall(call) = &chat.message(&mid("msg_a")).unwrap().parts[0].content else { panic!() };
         (call.display.summary.clone(), call.display.facts.clone())
     };
-    let (about, facts) = shown(ToolOrigin::Builtin);
+    let (about, facts) = shown(ToolOrigin::Builtin, &reports);
     assert_eq!(
         (about.as_str(), facts.time),
         ("ls", span(1_000, 13_000)),
@@ -297,11 +297,14 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     assert_eq!((facts.cause, facts.result), (said.cause.clone(), said.result.clone()));
     assert_eq!((facts.subagent, facts.video), (said.subagent.clone(), said.video.clone()));
     assert_eq!(facts.install, Some(Box::new(install(&format!("GitHub token={REDACTED}")))));
-    let (about, facts) = shown(ToolOrigin::Mcp);
     // Which calls they were is said of a stranger too: what goes on after one is told by that.
     let connector_calls = said.connector_calls;
     let nothing_else = CallFacts { time: span(1_000, 13_000), connector_calls, ..CallFacts::default() };
-    assert_eq!((about.as_str(), facts), ("", nothing_else));
+    // Whether it is the first report that says all of it or a later one.
+    for reports in [&reports[..], &reports[1..2]] {
+        let (about, facts) = shown(ToolOrigin::Mcp, reports);
+        assert_eq!((about.as_str(), &facts), ("", &nothing_else));
+    }
 }
 
 #[test]

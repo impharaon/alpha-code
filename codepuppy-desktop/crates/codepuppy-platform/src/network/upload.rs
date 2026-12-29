@@ -10,6 +10,7 @@
 //! - A chat archive turn (`docs/contracts/chat-archive-upload.md` of alpha-web): the plain text
 //!   field `turn`, then one `attachment_<index>` file per attachment the turn lists.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use codepuppy_cloud::{CloudRoute, DirectCloudHttpRequest};
@@ -20,16 +21,34 @@ use serde_json::{Value, json};
 
 use crate::clock::SystemClock;
 use crate::network::account::jwt_claims;
+use crate::network::http::SentPort;
 
 /// The files requests upload, by digest. `None` once a file is no longer being uploaded.
 pub trait UploadSourcePort: Send + Sync {
     fn file(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>>;
+
+    /// That `bytes` of the file have left by now.
+    fn left(&self, _digest: &Sha256Digest, _bytes: usize) {}
 }
 
 /// A body with its content type.
 pub(super) struct UploadBody {
     pub(super) content_type: String,
     pub(super) bytes: Vec<u8>,
+    /// The file whoever waits for this hears about, and where it lies in `bytes`.
+    pub(super) watched: Option<(Sha256Digest, Range<usize>)>,
+}
+
+impl UploadBody {
+    pub(super) const fn of(bytes: Vec<u8>, content_type: String) -> Self {
+        Self { content_type, bytes, watched: None }
+    }
+
+    /// Tells `source` how much of the file has left once so much of the whole has.
+    pub(super) fn progress(&self, source: Arc<dyn UploadSourcePort>) -> Option<SentPort> {
+        let (digest, lies) = self.watched.clone()?;
+        Some(Arc::new(move |sent| source.left(&digest, sent.clamp(lies.start, lies.end) - lies.start)))
+    }
 }
 
 /// Whether `route` uploads files.
@@ -85,7 +104,7 @@ impl Multipart {
 
     fn finish(mut self) -> UploadBody {
         self.bytes.extend_from_slice(format!("--{}--\r\n", self.boundary).as_bytes());
-        UploadBody { content_type: format!("multipart/form-data; boundary={}", self.boundary), bytes: self.bytes }
+        UploadBody::of(self.bytes, format!("multipart/form-data; boundary={}", self.boundary))
     }
 }
 
@@ -127,7 +146,9 @@ fn video(
     form.json("envelope", envelope.to_string().as_bytes());
     form.json("manifest", manifest.to_string().as_bytes());
     form.file("file", "video", mime, &clip);
-    Some(form.finish())
+    // The line break stands behind it.
+    let end = form.bytes.len() - 2;
+    Some(UploadBody { watched: Some((upload.digest, end - clip.len()..end)), ..form.finish() })
 }
 
 /// The media type of a clip by its container, as the gateway names it (`VIDEO_MIMES`).

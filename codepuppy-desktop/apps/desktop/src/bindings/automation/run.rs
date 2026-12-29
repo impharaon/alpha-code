@@ -1,11 +1,10 @@
 //! One run by itself, in the words of the released client (`automation-run-sheet.tsx`).
 
-use codepuppy_automation::{RunRecord, RunStage};
+use codepuppy_automation::{RunRead, RunRecord, RunStage};
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{RunLeft, RunSheetView};
 
 use super::*;
-use crate::application::automation::run_sheet::RunRead;
 
 const fn stage_word(stage: RunStage) -> Message {
     match stage {
@@ -30,13 +29,13 @@ impl Shown<'_> {
     /// The run the window looks at, while it is one of the automation `id` called `name`.
     pub(super) fn run_sheet(&self, id: &AutomationId, name: &str) -> Option<RunSheetView> {
         let sheet = self.part.sheet()?;
-        let run = self.view.service()?.run(&sheet.run).filter(|run| run.automation == *id)?;
+        let run = self.view.service()?.run(sheet.run()).filter(|run| run.automation == *id)?;
         let RunView { started, standing, time, result, is_running, .. } = self.run_view(Ran::Here(run), false);
         let is_stopping = is_running && (run.stop_wanted || self.is_being_stopped(&run.run_id));
         let is_looking = self.part.waits_for(&Press::Look(run.run_id.clone()));
         let has_chat = run.chat().is_some();
         let catalog = I18nCatalog::new(self.locale);
-        let left = match &sheet.left {
+        let left = match sheet.left() {
             _ if run.left_in().is_none() => RunLeft::Nothing,
             RunRead::Unasked | RunRead::Reading => RunLeft::Reading,
             RunRead::Failed => {
@@ -61,12 +60,12 @@ impl Shown<'_> {
             RunPhase::Failed { .. } => format!("{word}: {result}"),
             _ => word.to_owned(),
         };
-        let mut notices = vec![self.run_notice(run, (is_stopping, is_looking, sheet.is_looked_at), result, &standing)];
+        let mut notices =
+            vec![self.run_notice(run, (is_stopping, is_looking, sheet.is_looked_at()), result, &standing)];
         if run.phase == RunPhase::Cancelled {
             notices.push(Some((Tone::Neutral, Message::AutomationRunWasStopped.into())));
         }
-        let newest = self.view.service()?.newest_run(id);
-        if sheet.begun_after.is_some() && sheet.begun_after.as_ref() != newest {
+        if sheet.has_another_begun(self.view.service()?.newest_run(id)) {
             notices.push(Some((Tone::Info, Message::AutomationRunBegunAgain.into())));
         }
         let trace = if has_chat { Message::AutomationRunTraceChat } else { Message::AutomationRunTraceNone };
@@ -91,7 +90,7 @@ impl Shown<'_> {
                 (Message::AutomationRunReference, run.run_id.as_str().to_owned().into()),
                 (Message::AutomationRunTrace, trace.into()),
             ],
-            is_copied: sheet.is_copied,
+            is_copied: sheet.is_copied(),
             started,
             standing,
         })

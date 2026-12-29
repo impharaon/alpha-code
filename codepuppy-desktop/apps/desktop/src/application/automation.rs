@@ -11,11 +11,11 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationService, InFlightCloudWishSet, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, SchedulePollStep,
-    StartFacts,
+    AutomationService, InFlightCloudWishSet, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, RunSheet,
+    SchedulePollStep, StartFacts,
 };
-use codepuppy_cloud::{CloudJobService, JobStatus};
-use codepuppy_contracts::entities::{AccountId, AutomationId, CloudJobId, EnginePurpose, StagedPromptRef};
+use codepuppy_cloud::JobStatus;
+use codepuppy_contracts::entities::{AutomationId, EnginePurpose, StagedPromptRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_models::ChatChoice;
@@ -27,7 +27,6 @@ use self::changes::Changes;
 use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
-use self::run_sheet::RunSheet;
 use self::sidecar_answers::linked;
 use super::models::saved_default;
 use super::system::alerts::Alert;
@@ -40,7 +39,7 @@ mod in_cloud;
 mod login;
 mod model;
 pub(crate) mod page;
-pub(crate) mod run_sheet;
+mod run_sheet;
 
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);
@@ -755,7 +754,7 @@ impl HostCore {
             SchedulePollStep::RunLedger | SchedulePollStep::LookUpRuns | SchedulePollStep::StartDueRuns => {}
         }
         let starts = step == SchedulePollStep::StartDueRuns;
-        let tracked = tracked_cloud_jobs(self.cloud.host().read().as_ref());
+        let tracked = self.cloud.host().read().map(|jobs| jobs.not_back());
         let (abandoned, _) = self
             .automation
             .view
@@ -816,7 +815,7 @@ impl HostCore {
     /// Asks the cloud about the jobs unfinished runs wait for, away from the frame, so a run ends when
     /// its last job has, whether or not anybody looks. Returns whether it handed anything over.
     fn follow_awaited_jobs(&mut self) -> bool {
-        let tracked = tracked_cloud_jobs(self.cloud.host().read().as_ref());
+        let tracked = self.cloud.host().read().map(|jobs| jobs.not_back());
         let account = self.cloud_account();
         let (_, awaited) = self
             .automation
@@ -882,7 +881,7 @@ impl HostCore {
         word: impl Fn(&automation_binding::Shown<'_>) -> T,
     ) -> T {
         self.sync_automation_context_with(settings, true);
-        let (tracked, account) = (tracked_cloud_jobs(self.cloud.host().read().as_ref()), self.cloud_account());
+        let (tracked, account) = (self.cloud.host().read().map(|jobs| jobs.not_back()), self.cloud_account());
         word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
@@ -902,10 +901,6 @@ fn resolved_automation_model(models: &ModelsScope, settings: &SettingsSnapshot) 
     let saved = saved_default(settings);
     let resolved = models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
     resolved.chat_model().map(ModelKey::engine_ref)
-}
-
-fn tracked_cloud_jobs(jobs: Option<&CloudJobService>) -> Option<Vec<(CloudJobId, AccountId)>> {
-    Some(jobs?.runs().iter().filter_map(|run| Some((run.job()?.clone(), run.account.clone()))).collect())
 }
 
 /// What a run that `error` kept from starting is on record with.
@@ -1134,7 +1129,7 @@ mod tests {
         DirectCloudHttpRequest, FirstPartyCloudTool, ReconcileFinding,
     };
     use codepuppy_contracts::entities::{
-        ApprovalRequestId, AutomationId, MessageId, PreviewResourceRef, ServerOwner, TurnId, WorkspaceId,
+        ApprovalRequestId, AutomationId, CloudJobId, MessageId, PreviewResourceRef, ServerOwner, TurnId, WorkspaceId,
     };
     use codepuppy_contracts::layout::{
         BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey,
@@ -4501,6 +4496,7 @@ mod tests {
                 started_at: ago(2),
                 updated_at: ago(1),
                 cloud_jobs: Vec::new(),
+                taken_in: BTreeSet::new(),
                 summary: None,
                 is_answer_unread: false,
                 was_sign_in_unreadable: false,
@@ -5461,7 +5457,10 @@ mod tests {
             assert_eq!(drawn(&mut rt, STATUS), Some(said(Message::AutomationRunRunning)));
             assert_eq!(drawn(&mut rt, "automation/run-0-cloud-0").as_deref(), Some("job_8 · 3/5"));
 
+            world.cloud.moves(job("job_8"), if end == CloudJobState::Failed { "failed" } else { "completed" });
             tell(end, Some(CloudJobSteps { completed: 5, total: 5 }));
+            world.pass(CLOUD_EVERY);
+            rest(&host);
             world.pass(FOLLOW_EVERY);
             drive(&host, "the end", has_ended);
             assert_eq!(drawn(&mut rt, STATUS), Some(said(label)));
@@ -6567,6 +6566,8 @@ mod tests {
         world.cloud.moves(job("job_9"), "completed");
         world.pass(CLOUD_EVERY);
         drive(&host, "job_9 completed", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Completed);
+        // Whoever looked meanwhile looks again only after its time, which passes for it from then on.
+        rest(&host);
         world.pass(FOLLOW_EVERY);
         drive(&host, "run settled", has_ended);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });

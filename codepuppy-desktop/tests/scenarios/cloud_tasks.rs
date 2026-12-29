@@ -48,6 +48,8 @@ const ABILITY: &str = "customization/offer/package:cloud-tasks/";
 /// The forms of `package:cloud-tasks`, in the order of the page: the review, which has no fields, then a question, then
 /// code and the type of a document.
 const REVIEW: &str = "cloud-task/start#0";
+const PICK: &str = "cloud-task/files#0";
+const AGREE: &str = "cloud-task/files-agree#0";
 const QUESTION: &str = "cloud-task/field-00";
 const CODE: &str = "cloud-task/field-01";
 const START: &str = "cloud-task/start#1";
@@ -57,6 +59,7 @@ const AGAIN: &str = "cloud-task/1:failure-way";
 const DISMISS: &str = "cloud-task/dismiss#1";
 const ACTIVITY: &str = "app/activity";
 const DISPATCH: &str = "POST /v1/cloud/jobs";
+const PERMIT: &str = "POST /auth/upload-consent";
 const ADMISSION: &str = "GET /v1/cloud/account-status";
 const REPORT: &[u8] = "# 结论\n三件事".as_bytes();
 
@@ -289,6 +292,80 @@ fn a_review_sends_the_changes_of_the_chosen_project_and_says_which() {
     assert!(scope(&rt, Message::CloudReviewLastCommit), "{:?}", page(&rt));
 }
 
+/// Files of a project go to a review as they are, and what it says comes to that project. What may have to be protected in
+/// them the user reads before, and it leaves once they agreed, with a permit for exactly that list each time. Nothing
+/// leaves of files from elsewhere, without an answer, and without a permit.
+#[test]
+fn a_review_sends_the_files_the_user_chose_and_asks_about_what_may_have_to_be_protected() {
+    let world = World::new("cloud-files");
+    let (_host, mut rt) = opened_on(&world);
+    let home = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = home.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(project.join("src/.env"), "MAIL=me@example.com\n").unwrap();
+    std::fs::write(home.join("elsewhere.txt"), "mine alone\n").unwrap();
+    let asked_for = |rt: &Runtime<WindowShell>, title: Message| {
+        let (_, options) = rt.file_dialog().unwrap_or_else(|| panic!("no dialog: {:?}", page(rt)));
+        assert_eq!(options.title, said(rt, title));
+        options.directory.clone()
+    };
+    let choose = |rt: &mut Runtime<WindowShell>, files: Option<&[&str]>| {
+        press(rt, PICK);
+        refresh(rt);
+        asked_for(rt, Message::CloudReviewProject);
+        rt.resolve_file_dialog(Some(project.clone())).unwrap();
+        refresh(rt);
+        assert_eq!(asked_for(rt, Message::CloudFilesChoose), Some(project.clone()));
+        let files = files.map(|files| files.iter().map(|file| project.join(file)).collect());
+        rt.resolve_file_dialog_files(files).unwrap();
+        settled(rt);
+    };
+    let asked = || [DISPATCH, PERMIT].map(|line| world.platform.count(line));
+    choose(&mut rt, None);
+    choose(&mut rt, Some(&["src/main.rs", "../elsewhere.txt"]));
+    assert!(tells(&rt, Message::CloudFilesUnread), "{:?}", page(&rt));
+    assert_eq!(asked(), [0, 0]);
+
+    let main = json!({ "path": "src/main.rs", "content": "fn main() {}\n" });
+    choose(&mut rt, Some(&["src/main.rs"]));
+    let sent = dispatched(&world);
+    assert_eq!(
+        (asked(), &sent[0]["kind"], &sent[0]["upload"]["files"]),
+        ([1, 0], &json!("code-review"), &json!([main]))
+    );
+    assert!(tells(&rt, Message::CloudFilesUnasked), "{:?}", page(&rt));
+    done(&world, "job_acct_a_1", vec![("art_report", "review.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+    let kept = project.join(".codepuppy/runs/job_acct_a_1/artifacts/review.md");
+    assert_eq!(std::fs::read(kept).unwrap(), REPORT, "{:?}", page(&rt));
+
+    let both = ["src/main.rs", "src/.env"];
+    choose(&mut rt, Some(&both));
+    assert!(tells(&rt, Message::CloudFilesFound) && element(&rt, AGREE).is_some(), "{:?}", page(&rt));
+    press(&mut rt, "cloud-task/files-decline#0");
+    settled(&mut rt);
+    assert!(element(&rt, AGREE).is_none(), "{:?}", page(&rt));
+    assert_eq!(asked(), [1, 0]);
+
+    choose(&mut rt, Some(&both));
+    world.platform.state().next.insert(PERMIT.into(), vec![Fate::Refused(503, "busy")].into());
+    press(&mut rt, AGREE);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudFilesNoPermit) && element(&rt, AGREE).is_none(), "{:?}", page(&rt));
+    assert_eq!(asked(), [1, 1]);
+
+    choose(&mut rt, Some(&both));
+    world.platform.state().next.insert(DISPATCH.into(), vec![Fate::AnswerLost].into());
+    press(&mut rt, AGREE);
+    settled(&mut rt);
+    let sent = dispatched(&world);
+    assert_eq!((sent.len(), asked()), (2, [3, 3]), "one task, asked for twice: {:?}", page(&rt));
+    let settings = json!({ "path": "src/.env", "content": "MAIL=me@example.com\n" });
+    assert_eq!(sent[1]["upload"]["files"], json!([settings, main]));
+    assert!(tells(&rt, Message::CloudTaskQueued), "{:?}", page(&rt));
+}
+
 /// Nobody hears whether the cloud took the task. It is asked for under its key until somebody does, and pressed
 /// once more it is the same task: without asking for a folder it already has, while one without a folder still asks.
 #[test]
@@ -454,8 +531,7 @@ fn asks_the_cloud(
 
 /// The model of the chat `session` calls the cloud for a picture, as the extension of the engine does, and the chat
 /// hears of the call. Returns what came of it, for [`has_drawn`].
-fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &str) -> CloudCallReply {
-    let input = json!({ "prompt": prompt });
+fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, input: &Value) -> CloudCallReply {
     {
         let mut engine = world.engine.state();
         let mut tell = |kind: &str, mut data: Value| {
@@ -468,7 +544,7 @@ fn draws(world: &World, host: &DesktopHost, session: &str, id: &str, prompt: &st
         tell("session.tool.called", json!({ "input": input }));
         tell("session.tool.progress", json!({ "metadata": { "codepuppyDisplay": of_the_cloud() } }));
     }
-    asks_the_cloud(world, host, session, id, CloudCallTool::CloudImageGenerate, &input)
+    asks_the_cloud(world, host, session, id, CloudCallTool::CloudImageGenerate, input)
 }
 
 /// Whose the engine says the tool for pictures is.
@@ -484,8 +560,8 @@ fn of_the_cloud() -> Value {
     })
 }
 
-/// The call `id` of [`draws`] for `prompt` ends with `reply`, and the turn with it. The engine keeps it in its history.
-fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &CloudCallReply) {
+/// The call `id` of [`draws`] for `input` ends with `reply`, and the turn with it. The engine keeps it in its history.
+fn has_drawn(world: &World, session: &str, (id, input): (&str, &Value), reply: &CloudCallReply) {
     let metadata = json!({ "codepuppyDisplay": of_the_cloud() });
     let mut end = json!({ "metadata": metadata });
     let (kind, status) = match reply {
@@ -500,7 +576,7 @@ fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &C
         }
     };
     let (mut state, mut data) = (end.clone(), end);
-    (state["status"], state["input"]) = (json!(status), json!({ "prompt": prompt }));
+    (state["status"], state["input"]) = (json!(status), input.clone());
     let call = json!({
         "type": "tool", "id": id, "name": "cloud_image_generate", "state": state, "time": { "created": NOW, "ran": NOW },
     });
@@ -514,20 +590,81 @@ fn has_drawn(world: &World, session: &str, (id, prompt): (&str, &str), reply: &C
     world.engine.end_turn(session);
 }
 
+/// Four pixels by two, of one colour.
+const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\
+    \xf0\xca\xea4\x00\x00\x00\x10IDATx\xdac8Q\xa1\x01G\x0c\xc8\x1c\x00\x97Z\x0bA\x11UQ\xf5\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// The same in another colour.
+const OTHER_PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\xf0\xca\xea4\x00\x00\x00\x10\
+    IDATx\xdac\xe0:\x11\x05G\x0c\xc8\x1c\x00wz\x09a\x0a|\xc3\x93\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// The application over `world`, which knows the tool for pictures for its own.
+fn draws_with(world: &World) -> DesktopHost {
+    let host = world.start();
+    let of_the_cloud = [String::from("cloud_image_generate")].into();
+    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    host
+}
+
+/// A picture that was to be saved under a name of the user and got here only later stands in its chat, also in the next
+/// run of the application. Another file that lies there since is not taken for it.
+#[test]
+fn a_picture_that_came_later_stands_where_it_was_asked_to_be_after_a_restart() {
+    let world = World::new("cloud-picture-named");
+    let mut host = draws_with(&world);
+    let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    const ARTIFACT: &str = "art_tool_image_generate_0000000000000000000000000000000c";
+    world.platform.state().schedules.files.insert("image_generate".into(), vec![(ARTIFACT, "image.png", PNG)]);
+    let content = format!("GET /v1/cloud/artifacts/{ARTIFACT}/content");
+    world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
+    let card = |part: &str| format!("conversation/item-tool:call_1:picture{part}");
+    let place = world.folder.path.join("art/bird.png");
+
+    let session = send(&world, &mut rt, "draw a bird");
+    let bird = json!({ "prompt": "a bird", "output_path": "art/bird.png" });
+    let reply = draws(&world, &host, &session, "call_1", &bird);
+    has_drawn(&world, &session, ("call_1", &bird), &reply);
+    until(&mut rt, "that it can be fetched again", |rt| {
+        world.clock.advance_millis(1_000);
+        element(rt, &card(":again")).is_some()
+    });
+    settled(&mut rt);
+    world.platform.state().next.remove(&content);
+    press(&mut rt, &card(":again"));
+    until(&mut rt, "the picture", |rt| element(rt, &card(":picture")).is_some());
+    assert_eq!(std::fs::read(&place).unwrap(), PNG);
+
+    let chat = SessionId::new(&*session).unwrap();
+    for is_another in [false, true] {
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        if is_another {
+            std::fs::write(&place, OTHER_PNG).unwrap();
+        }
+        host = draws_with(&world);
+        rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
+        settled(&mut rt);
+        host.open_chat_session(id_of(&rt), Some(chat.clone())).unwrap();
+        // Its step is there in either case, and its file is read once that is.
+        let step = said(&rt, Message::ConversationStepsFailed).replace("{}", "1");
+        until(&mut rt, "the chat", |rt| reads(rt, &step));
+        settled(&mut rt);
+        assert_eq!(element(&rt, &card(":picture")).is_some(), !is_another, "{:?}", drawn(&rt));
+        assert!(element(&rt, &card(":again")).is_none());
+    }
+    assert_eq!(world.platform.count("POST /v1/tools/image_generate"), 1);
+}
+
 /// A picture the cloud makes for the assistant stands in the chat: it is looked at, copied and opened there. One that
 /// was paid for and did not get here is fetched again from there, for nothing, and stands there then.
 #[test]
 fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying_again() {
     const GENERATE: &str = "POST /v1/tools/image_generate";
-    // Four pixels by two, of one colour.
-    const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00\
-        \xf0\xca\xea4\x00\x00\x00\x10IDATx\xdac8Q\xa1\x01G\x0c\xc8\x1c\x00\x97Z\x0bA\x11UQ\xf5\x00\x00\x00\x00IEND\xaeB`\x82";
     let system = Arc::new(Opened::default());
     let mut world = World::new("cloud-picture");
     world.user_files.system = Some(system.clone());
-    let host = world.start();
-    let of_the_cloud = [String::from("cloud_image_generate")].into();
-    host.set_trusted_tool_bindings(TrustedBindingSet::of(OwnTools { of_the_cloud, ..OwnTools::default() }));
+    let host = draws_with(&world);
     let mut rt = opened(host.open_window(Surface::Conversation).headless(WINDOW, Env::new(false, 2.0)));
     ready_to_chat(&world, &mut rt, "acct_a");
     let artifact = |last: char| format!("art_tool_image_generate_0000000000000000000000000000000{last}");
@@ -541,11 +678,12 @@ fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying
 
     put('a');
     let session = send(&world, &mut rt, "draw a cat");
-    let reply = draws(&world, &host, &session, "call_1", "a cat in the rain");
+    let cat = json!({ "prompt": "a cat in the rain" });
+    let reply = draws(&world, &host, &session, "call_1", &cat);
     assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
     until(&mut rt, "that it is made", |rt| tells(rt, Message::PictureMaking));
     assert!(reads(&rt, "a cat in the rain") && element(&rt, &card("call_1", ":view")).is_none(), "{:?}", drawn(&rt));
-    has_drawn(&world, &session, ("call_1", "a cat in the rain"), &reply);
+    has_drawn(&world, &session, ("call_1", &cat), &reply);
     until(&mut rt, "the picture", |rt| element(rt, &card("call_1", ":picture")).is_some());
     assert!(reads(&rt, "1024 × 512") && !tells(&rt, Message::PictureMaking), "{:?}", drawn(&rt));
     press(&mut rt, &card("call_1", ":open"));
@@ -567,10 +705,11 @@ fn a_picture_of_the_cloud_stands_in_its_chat_and_is_fetched_again_without_paying
     let content = format!("GET /v1/cloud/artifacts/{}/content", artifact('b'));
     world.platform.state().next.insert(content.clone(), std::iter::repeat_with(|| Fate::Lost).take(40).collect());
     let session = send(&world, &mut rt, "draw a dog");
-    let reply = draws(&world, &host, &session, "call_2", "a dog in the snow");
+    let dog = json!({ "prompt": "a dog in the snow" });
+    let reply = draws(&world, &host, &session, "call_2", &dog);
     let is_kept = |failure: &CloudToolFailure| failure.certainty == Some(CloudCallCertainty::ChargedUnsaved);
     assert!(matches!(&reply, CloudCallReply::Failed { failure, .. } if is_kept(failure)), "{reply:?}");
-    has_drawn(&world, &session, ("call_2", "a dog in the snow"), &reply);
+    has_drawn(&world, &session, ("call_2", &dog), &reply);
     until(&mut rt, "that it can be fetched again", |rt| {
         world.clock.advance_millis(1_000);
         element(rt, &card("call_2", ":again")).is_some()

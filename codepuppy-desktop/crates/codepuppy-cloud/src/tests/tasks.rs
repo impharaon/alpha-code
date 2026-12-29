@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Harness, account, epoch, job};
 use crate::activity::{RunActivity, RunPhase};
+use crate::chosen_files::{ChosenFile, FilesRefusal};
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::preflight::{TaskAdmission, Verdict};
@@ -296,6 +297,65 @@ fn changes_of_code_go_out_as_they_are_in_the_project_and_the_same_ones_are_one_w
         "other changes, and those of another project, are tasks of their own"
     );
     assert_eq!((key(3), service.activity(&account(1)).len()), (key(0), 3));
+}
+
+/// Files of a project go with a review in the place of its changes. The same ones the cloud never answered for are the
+/// same task, sent as it was, also when the user has it asked for again. Whoever sends a list the user had to agree to is
+/// told of it every time.
+#[test]
+fn files_of_a_project_go_with_a_review_and_the_same_ones_are_one_wish() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let form = TaskForm::of(&published("cloud:code-review")).unwrap();
+    let (nothing, limits) = (BTreeMap::new(), CheckedLimits::locked().unwrap());
+    let lost = || Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout });
+    let taken = |name: &str| Ok(CloudAnswer::Accepted { job: job(name) });
+    let with = |bare: PreparedTask, content: &str, folder: &str, at: &str| {
+        let file = ChosenFile { path: String::from("src/a.rs"), bytes: content.as_bytes().to_vec() };
+        bare.with_files(vec![file], &CanonicalDirectory::new(folder).unwrap(), at, &limits)
+    };
+    let bare = || form.prepare(&nothing, &h.account.current()).unwrap();
+    let at = "2026-12-28T10:00:00.000Z";
+    // As the task goes out, a quote takes two bytes.
+    let quotes = "\"".repeat(200 * 1024);
+    assert_eq!(with(bare(), &quotes, "/work/a", at).unwrap_err(), FilesRefusal::TooLarge);
+
+    let (first, preview) = with(bare(), "me@example.com", "/work/a", at).unwrap();
+    assert!(preview.asks() && !first.lacks_changes() && !first.needs_folder());
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    send(&h, &service, (first, "/work/elsewhere"), lost()).unwrap();
+    let body: Value = serde_json::from_slice(h.transport.sent(0).body()).unwrap();
+    assert_eq!((&body["kind"], &body["input"]), (&json!("code-review"), &json!({})));
+    assert_eq!(body["upload"]["files"], json!([{ "path": "src/a.rs", "content": "me@example.com" }]));
+    assert_eq!(h.transport.sent(0).agreed(), body["upload"]["manifest"].as_str());
+    let unheard = service.activity(&account(1)).pop().unwrap();
+    assert_eq!(unheard.order.as_ref().unwrap().folder.as_str(), "/work/a", "its results go where its files are");
+
+    let pressed = |content: &str, folder: &str| {
+        let next = form.prepare_or_reask(&nothing, Some(&unheard), &h.account.current()).unwrap();
+        with(next, content, folder, "2026-12-28T10:05:00.000Z").unwrap().0
+    };
+    send(&h, &service, (pressed("fn main() {}", "/work/a"), "/work/a"), taken("job_2")).unwrap();
+    send(&h, &service, (pressed("me@example.com", "/work/b"), "/work/b"), taken("job_3")).unwrap();
+    assert_eq!(h.transport.sent(1).agreed(), None, "nothing was found in it");
+    let of_first = |at: usize| {
+        let sent = h.transport.sent(at);
+        (sent.idempotency_key().cloned(), sent.body().to_vec(), sent.agreed().map(str::to_owned))
+    };
+    assert!(of_first(1).0 != of_first(0).0 && of_first(2).0 != of_first(0).0, "each of them is a task of its own");
+
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    h.transport.answer(lost());
+    let consents = UploadConsentLedger::new();
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    service.resend_persisted(&unheard.request_id, &planner, &h.ctx()).unwrap();
+    send(&h, &service, (pressed("me@example.com", "/work/a"), "/work/a"), taken("job_1")).unwrap();
+    let last = h.transport.send_count() - 1;
+    assert!(last >= 4);
+    for at in 3..=last {
+        assert_eq!(of_first(at), of_first(0), "{at}");
+    }
+    assert_eq!(service.activity(&account(1)).len(), 3);
 }
 
 /// Two windows have the same form filled in alike and each a folder of its own. The first press gets no answer before

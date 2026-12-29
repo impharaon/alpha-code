@@ -164,6 +164,62 @@ fn a_review_says_what_it_sends_and_which_changes_these_are() {
     assert_eq!(press(&mut rt, "cloud-task/start#0"), None);
 }
 
+/// Files of a project go as well as its changes. What was found in them is read before they leave, with every file in
+/// a list, and then they go or nothing does.
+#[test]
+fn a_review_takes_files_and_asks_before_what_may_have_to_be_protected_leaves() {
+    let files = [("src/main.rs", "1.2 KB", false), ("config/.env", "14 B", true)];
+    let file = |(path, size, is_flagged): (&str, &str, bool)| CloudFileView {
+        path: path.to_owned(),
+        size: size.to_owned(),
+        is_flagged,
+    };
+    let review = CloudTaskView {
+        id: Some(task_id("review")),
+        start: Some(Message::CloudReviewStart),
+        takes_files: true,
+        ..CloudTaskView::default()
+    };
+    let mut rt = drawn(vec![research(), review.clone()]);
+    let said = words(&rt);
+    assert!(said.contains("只读取和发送你明确选择的文件") && said.contains("发送 Git 代码改动"), "{said}");
+    assert_eq!(press(&mut rt, "cloud-task/files#1"), Some(CloudTaskAction::Pick(task_id("review"))));
+    assert_eq!(press(&mut rt, "cloud-task/start#1"), Some(CloudTaskAction::Start(task_id("review"))));
+
+    let found = ["1 个文件可能含有邮箱或电话号码", "1 个文件位于存放凭据或其它受保护内容的路径"];
+    let asks = CloudFilesView {
+        found: found.map(str::to_owned).to_vec(),
+        count: String::from("2 个文件，共 1.2 KB"),
+        files: files.map(file).to_vec(),
+    };
+    let asked = CloudTaskView { asks: Some(asks), ..review.clone() };
+    for (key, action) in [
+        ("cloud-task/files-agree#1", CloudTaskAction::Agree(task_id("review"))),
+        ("cloud-task/files-decline#1", CloudTaskAction::Decline(task_id("review"))),
+    ] {
+        let mut rt = drawn(vec![research(), asked.clone()]);
+        rt.frame(1.0);
+        let said = words(&rt);
+        for part in found.into_iter().chain(["同意仅对上面列出的文件有效", "2 个文件，共 1.2 KB", "不用于训练"])
+        {
+            assert!(said.contains(part), "{part} is missing in {said}");
+        }
+        // Folded at first, and as it was left the next time.
+        if key == "cloud-task/files-agree#1" {
+            assert!(!said.contains("config/.env"), "{said}");
+            tap(&mut rt, "cloud-task/1:files-list:fold");
+            rt.frame(1.0);
+        }
+        let said = words(&rt);
+        assert!(said.contains("config/.env") && said.contains("14 B") && said.contains("含隐私信息"), "{said}");
+        assert_eq!(press(&mut rt, key), Some(action));
+    }
+
+    let mut rt = drawn(vec![CloudTaskView { step: CloudTaskStep::Sending, ..review }]);
+    assert!(words(&rt).contains("正在发送…"));
+    assert_eq!([press(&mut rt, "cloud-task/files#0"), press(&mut rt, "cloud-task/start#0")], [None, None]);
+}
+
 /// The fields are counted through all the forms. A form that goes leaves another field under the same key.
 #[test]
 fn a_field_is_found_again_where_it_stands_after_another_form_went() {

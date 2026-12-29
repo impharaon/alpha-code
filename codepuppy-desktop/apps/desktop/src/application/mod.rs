@@ -81,7 +81,7 @@ use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
     DesktopMemory, DesktopWorkspaces, HostWorkspaces, MemoryPortsBox, SharedClock, SharedRegistration, WorkspaceRoots,
 };
-use crate::composition::uploads::UploadShelf;
+use crate::composition::uploads::{UnderWay, UploadShelf};
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
     WalletPagePort,

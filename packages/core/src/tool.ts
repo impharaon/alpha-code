@@ -52,6 +52,7 @@ import { Mime } from "./mime.js"
 import { Permission } from "./permission.js"
 import { ProtectedFiles } from "@opencode/schema/codepuppy-protected-files"
 import { PermissionPolicy } from "./permission/policy.js"
+import { approvalRulesAway, approvalRulesReason } from "./plugin/codepuppy-activation.js" // codepuppy(#366)
 import { PluginHooks } from "./plugin/hooks.js"
 import { Location } from "./location.js"
 import { ExecutionScope, mintExecutionOrigin, SESSION_TOOL_NAMES, type SessionToolName } from "@opencode/util/codepuppy-execution"
@@ -283,10 +284,19 @@ const layer = Layer.effect(
       input,
     })
 
+    // codepuppy(#366) ── a tool that asks for no permission by itself is asked for by our plugin only, in the before hook. So
+    // no tool runs, nested ones neither, when our plugin is away as that hook begins or right before the body.
+    const underRules = Effect.suspend(() => {
+      const away = approvalRulesAway(location)
+      return away ? Effect.fail(new Tool.Error({ message: approvalRulesReason[away] })) : Effect.void
+    })
+    // codepuppy ── end
+
     const beforeExecute = (name: string, info: Tool.Info | undefined, input: unknown, context: Call) =>
-      hooks
-        .trigger("tool", "execute.before", hookEvent(name, info, input, context))
-        .pipe(Effect.provideService(ExecutionScope, undefined)) // codepuppy(ADR-051): hooks never carry a tool's provenance
+      underRules.pipe(
+        Effect.andThen(hooks.trigger("tool", "execute.before", hookEvent(name, info, input, context))),
+        Effect.provideService(ExecutionScope, undefined), // codepuppy(ADR-051): hooks never carry a tool's provenance
+      )
 
     // Reports a failed call through the plugin after hook, giving it the same normalized error a direct call gets.
     const fail = Effect.fnUntraced(function* (
@@ -375,7 +385,8 @@ const layer = Layer.effect(
         !flags.current().full_codemode.enabled
           ? tool
           : { ...tool, execute: (decoded: unknown, call: Tool.Context) => runDurable(phases, decoded, call) }
-      const execution = yield* execute(runnable, input, { ...context, tool: calls(reachable, context) }).pipe(
+      const execution = yield* underRules.pipe(
+        Effect.andThen(execute(runnable, input, { ...context, tool: calls(reachable, context) })), // codepuppy(#366)
         Effect.provideService(ExecutionScope, origin),
         toResult,
       )
@@ -586,6 +597,7 @@ const layer = Layer.effect(
             // will wait on, so it has to be stopped here.
             let data: Schema.Json | undefined
             const started = yield* Effect.gen(function* () {
+              yield* underRules // codepuppy(#366): this phase runs the tool without `executeTool`
               const decoded = yield* decode(tool, event.input, true)
               // Saved before the work begins: a value JSON cannot hold would otherwise only fail after it started.
               const savedInput = jsonInput(event.input, decoded)

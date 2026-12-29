@@ -39,8 +39,8 @@ export const activatesIn = (location: Location.Interface, activation: Effect.Eff
 
 // codepuppy(#366) ── whether Code Puppy's approval rules stand in a folder, for `Permission`. They are registrations of our
 // own plugin: where the host gave the engine that plugin and it is not active, the engine would judge by the rules of the
-// assistant alone and let run what has to be asked for. Written by `plugin.ts` only, read by `Permission`'s one judgement
-// only. Where the host gave no plugin of ours, a folder is judged as upstream judges it.
+// assistant alone and let run what has to be asked for. Written by `plugin.ts` only; read where `Permission` judges and
+// where `Tool` executes. Where the host gave no plugin of ours, a folder is judged as upstream judges it.
 /** The id of `CodePuppyExt` (packages/ext/src/plugin.ts). */
 export const CODEPUPPY_PLUGIN = "codepuppy.ext"
 /** The folder of our plugin, when the host gives it. */
@@ -49,6 +49,12 @@ export const isCodePuppyPlugin = (plugin: { readonly id: string; readonly source
   plugin.id === CODEPUPPY_PLUGIN || (plugin.source?.type === "local" && plugin.source.path === givenPlugin())
 /** `reloading`: our plugin is being exchanged and comes back. `missing`: it did not. */
 type RulesAway = "reloading" | "missing"
+/** What the model reads when a permission or a tool is refused for it. */
+export const approvalRulesReason: Record<RulesAway, string> = {
+  missing:
+    "Code Puppy's approval rules are not active in this folder, so nothing was run. Restarting the engine brings them back.",
+  reloading: "Code Puppy's approval rules are being reloaded in this folder, so nothing was run. Try again.",
+}
 const rulesAway = new WeakMap<Location.Interface, RulesAway>()
 export const approvalRulesAway = (location: Location.Interface) => rulesAway.get(location)
 export const setApprovalRules = (location: Location.Interface, rules: "stand" | RulesAway) =>

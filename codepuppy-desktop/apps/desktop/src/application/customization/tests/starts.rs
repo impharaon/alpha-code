@@ -171,9 +171,34 @@ fn another_folder_is_chosen_for_a_connector_and_kept_where_the_user_wrote_it() {
 
     let without = SEARCH.replace(", \"cwd\": \"/gone/notes\"", "");
     configures(&desk, &without);
+    // The page is opened again, which reads what an editor wrote.
+    in_chat(&mut rt);
+    on_its_page(&desk, &mut rt);
     tells(&desk, &mut rt, "three", stopped(Obstacle::FolderNoRepository));
     assert!(rt.find(PROBLEMS_KEY).is_none(), "it has nothing to do here");
     assert_eq!(chooses(&mut rt, Some("/work/notes")), (without, in_folder("/work/notes")));
+}
+
+/// The user mends the place in an editor while the dialog for another folder is open, and chooses one in it all the same.
+/// What they wrote stands: the engine starts the connector with that, and the row tells of that start.
+#[test]
+fn a_folder_that_was_mended_while_the_dialog_was_open_stays_as_it_was_written() {
+    let desk = Desk::new("start-folder-mended");
+    configures(&desk, SEARCH);
+    let mut rt = desk.start();
+    on_its_page(&desk, &mut rt);
+    tells(&desk, &mut rt, "one", stopped(Obstacle::FolderMissing));
+    press(&mut rt, &help());
+    settle(&mut rt);
+    assert!(rt.file_dialog().is_some());
+    let mended = SEARCH.replace("/gone/notes", "/mended/notes");
+    configures(&desk, &mended);
+    answer(&mut rt, Some("/work/notes"));
+    assert_eq!((configured(&desk), error(&rt)), (mended, None));
+    assert_eq!(asked_again(&desk), vec![], "the engine loads what is there now");
+    assert_eq!(shows(&rt).1, None, "what the start before stopped at is over");
+    tells(&desk, &mut rt, "two", StartState::Connecting);
+    assert_eq!(shows(&rt), is_so("正在连接", None));
 }
 
 /// An engine that keeps what it was sent.
@@ -229,11 +254,16 @@ fn asks_through(desk: &Desk, assistant: &Arc<Assistant>, default: Option<PathBuf
     host.set_foreign_source_env(ForeignSourceEnv::isolated(desk.root.join("home"), BTreeMap::new()));
     host.connect_customization(desk.services()).unwrap();
     let mut rt = goes_on(&host);
+    can_pay(&host);
+    settle(&mut rt);
+    rt
+}
+
+/// Whoever is signed in can pay for an answer.
+fn can_pay(host: &DesktopHost) {
     let epoch = host.account_snapshot().unwrap().epoch;
     let signed_in = AccountFacts { epoch, account: None, logged_in: true, account_usable: true, verified: true };
     host.account_facts_arrived(signed_in).unwrap();
-    settle(&mut rt);
-    rt
 }
 
 /// What the assistant was asked so far.
@@ -316,6 +346,45 @@ fn the_assistant_is_asked_what_a_start_stopped_at_in_a_chat_of_its_own() {
     let sent = self::asked(&rt, &assistant);
     assert_eq!((error(&rt), sent.len()), (None, 2));
     assert!(sent[1].session_id.is_some() && sent[1].session_id != sent[0].session_id);
+}
+
+/// The user presses, the sign-in is over while the folder is looked up, and whoever is there next could pay for an answer:
+/// they did not press for one. The question is in its chat, the window is there, and one press sends it for them. What
+/// was being written in the new chat is where it was.
+#[test]
+fn a_question_pressed_under_a_sign_in_that_is_over_is_sent_by_the_next_press_only() {
+    let (desk, assistant) = (Desk::new("start-asked-before"), Arc::<Assistant>::default());
+    desk.has_a_folder();
+    configures(&desk, SEARCH);
+    let mut rt = asks_through(&desk, &assistant, Some(desk.root.join("documents/default")));
+    in_chat(&mut rt);
+    type_text(&mut rt, COMPOSER, "half a thought");
+    let new_chat = host(&rt).draft_key(rt.state.window()).unwrap();
+    on_its_page(&desk, &mut rt);
+    tells(&desk, &mut rt, "one", stopped(Obstacle::DockerMissing));
+
+    let held = host(&rt).core.borrow_mut().hold_lane(LaneName::Folder);
+    press_only(&mut rt, &help());
+    host(&rt).account_service().unwrap().forget_all_credentials();
+    host(&rt).account_changed();
+    can_pay(&host(&rt));
+    drop(held);
+    settle(&mut rt);
+    settle(&mut rt);
+    assert!(assistant.0.lock().unwrap().is_empty(), "nobody who is there now pressed");
+    assert!(draft(&rt).starts_with("连接器「search」启动失败"), "{}", draft(&rt));
+    let of_it = chat(&rt).expect("it is in a chat of its own");
+    assert_eq!(host(&rt).session_snapshot().drafts[&new_chat].text, "half a thought");
+
+    let send = feature_conversation::FeatureAction::Send;
+    host(&rt).conversation_action(rt.state.window(), send).unwrap();
+    settle(&mut rt);
+    settle(&mut rt);
+    let sent = self::asked(&rt, &assistant);
+    let [asked] = &sent[..] else { panic!("{sent:?}") };
+    assert!(asked.text.starts_with("连接器「search」启动失败"), "{}", asked.text);
+    assert_eq!((asked.session_id.as_ref(), chat(&rt).as_ref()), (Some(&of_it), Some(&of_it)));
+    assert_eq!((draft(&rt).as_str(), error(&rt)), ("", None));
 }
 
 /// As `packages/core/src/mcp/codepuppy-connector-diagnostic.ts` writes it.

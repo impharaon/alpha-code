@@ -62,6 +62,8 @@ pub enum Moved {
     Before,
     /// Wherever it is started: the document says nothing of it.
     Anywhere,
+    /// Where somebody wrote since it was to be moved. That stands.
+    Elsewhere,
 }
 
 impl Moved {
@@ -69,7 +71,7 @@ impl Moved {
     /// What the document says anew the engine starts by itself.
     pub fn starts_in<F>(self, before: F, chose: F) -> Option<F> {
         match self {
-            Self::Now => None,
+            Self::Now | Self::Elsewhere => None,
             Self::Before => Some(before),
             Self::Anywhere => Some(chose),
         }
@@ -83,6 +85,8 @@ pub struct WrittenConnector {
     pub is_on: bool,
     /// Of all that is written of it. What was heard of it before it was written anew says nothing of it now.
     pub revision: Sha256Digest,
+    /// The folder it says it works in; `None` for the one that is open.
+    works_in: Option<String>,
 }
 
 /// How an agent is reached.
@@ -138,6 +142,7 @@ impl Written {
             name: name.clone(),
             is_on: is_on(fields),
             revision: Sha256Digest::hash_bytes(value.to_string().as_bytes()),
+            works_in: works_in(fields).map(str::to_owned),
         };
         Written {
             connectors: entries(members, WrittenKind::Connector).map(connector).collect(),
@@ -148,6 +153,11 @@ impl Written {
     /// The connectors that are on, by name, each with all that is written of it.
     pub fn connectors_on(&self) -> BTreeMap<String, Sha256Digest> {
         self.connectors.iter().filter(|own| own.is_on).map(|own| (own.name.clone(), own.revision)).collect()
+    }
+
+    /// The folder the connector `name` says it works in, which is what it is moved from.
+    pub fn works_in(&self, name: &str) -> Option<&str> {
+        self.connectors.iter().find(|own| own.name == name)?.works_in.as_deref()
     }
 
     /// Whether the entry `of` is on; `None` for one that is not there.
@@ -223,6 +233,14 @@ fn is_on(fields: &Map<String, Value>) -> bool {
     fields.get(DISABLED).and_then(Value::as_bool) != Some(true)
 }
 
+/// Where the connector with these `fields` says it works. `None` where it says nothing of that, or that it is the folder
+/// that is open: it does wherever it is started then.
+fn works_in(fields: &Map<String, Value>) -> Option<&str> {
+    let runs_here = fields.get("type").and_then(Value::as_str) != Some("remote");
+    let place = fields.get(WORKS_IN)?.as_str()?;
+    (runs_here && !place.contains(OPEN_FOLDER)).then_some(place)
+}
+
 fn agent(name: &str, fields: &Map<String, Value>) -> WrittenAgent {
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     let model = fields.get("model");
@@ -286,26 +304,29 @@ pub(super) fn changed(text: &str, of: &WrittenRef, change: WrittenChange) -> Res
     if is_on_in(&next)? == wanted { Ok(next) } else { Err(JsoncError::Malformed.into()) }
 }
 
-/// `text` with the connector `name` at work in `folder`, and every other byte as it was. `None` where nothing says where
-/// it works, or that it works in the folder that is open: it does wherever it is started then.
-pub(super) fn moved(text: &str, name: &str, folder: &str) -> Result<Option<String>, EditError> {
+/// What becomes of the connector `name` in `text`, which worked in `from` as it was asked to work in `to`, and the text
+/// that says so where that is another one, every other byte as it was. Where it works in no folder of its own, or not in
+/// `from` any more, the text stays.
+pub(super) fn moved(
+    text: &str,
+    name: &str,
+    (from, to): (Option<&str>, &str),
+) -> Result<(Moved, Option<String>), EditError> {
     let place = |text: &str| {
         let members = parse_object(text)?;
         let own = entries(&members, WrittenKind::Connector).find(|(own, ..)| *own == name);
-        let runs_here = |fields: &Map<String, Value>| fields.get("type").and_then(Value::as_str) != Some("remote");
-        let fields = own.map(|(_, fields, _)| fields).filter(|fields| runs_here(fields));
-        let place = fields.and_then(|fields| fields.get(WORKS_IN)?.as_str());
-        Ok::<_, EditError>(place.filter(|place| !place.contains(OPEN_FOLDER)).map(str::to_owned))
+        Ok::<_, EditError>(own.and_then(|(_, fields, _)| works_in(fields)).map(str::to_owned))
     };
-    match place(text)? {
-        None => return Ok(None),
-        Some(now) if now == folder => return Ok(Some(text.to_owned())),
+    match place(text)?.as_deref() {
+        now if now != from => return Ok((Moved::Elsewhere, None)),
+        None => return Ok((Moved::Anywhere, None)),
+        Some(now) if now == to => return Ok((Moved::Before, None)),
         Some(_) => {}
     }
     let names = WrittenKind::Connector.place().iter().copied().chain([name, WORKS_IN]);
     let path: Vec<String> = names.map(str::to_owned).collect();
-    let next = write_at(text, &path, Some(&Value::from(folder).to_string()))?;
-    if place(&next)?.as_deref() == Some(folder) { Ok(Some(next)) } else { Err(JsoncError::Malformed.into()) }
+    let next = write_at(text, &path, Some(&Value::from(to).to_string()))?;
+    if place(&next)?.as_deref() == Some(to) { Ok((Moved::Now, Some(next))) } else { Err(JsoncError::Malformed.into()) }
 }
 
 #[cfg(test)]
@@ -430,22 +451,30 @@ mod tests {
         let own = |place: &str| of(&format!("\"command\": [\"notes\"], \"cwd\": \"{place}\", // there\n"));
         let folder = "/work/\u{56fe} \"1\"";
         let there = own("/work/\u{56fe} \\\"1\\\"");
-        assert_eq!(moved(&own("/gone"), "notes", folder).unwrap(), Some(there.clone()));
-        assert_eq!(moved(&there, "notes", folder).unwrap(), Some(there), "it works there already");
-        for elsewhere in [
+        let there_now = (Moved::Now, Some(there.clone()));
+        assert_eq!(moved(&own("/gone"), "notes", (Some("/gone"), folder)).unwrap(), there_now);
+        let before = moved(&there, "notes", (Some(folder), folder)).unwrap();
+        assert_eq!(before, (Moved::Before, None), "it works there already");
+        for anywhere in [
             own("{workspace}/tools"),
             of("\"command\": [\"notes\"]"),
             of("\"type\": \"remote\", \"url\": \"https://notes.example\", \"cwd\": \"/gone\""),
             String::from("{}"),
         ] {
-            assert_eq!(moved(&elsewhere, "notes", folder).unwrap(), None, "{elsewhere}");
+            assert_eq!(moved(&anywhere, "notes", (None, folder)).unwrap(), (Moved::Anywhere, None), "{anywhere}");
+            assert_eq!(written(&anywhere).works_in("notes"), None, "{anywhere}");
+            // It said where it works as it was to be moved, and somebody took that away since.
+            let since = moved(&anywhere, "notes", (Some("/gone"), folder)).unwrap();
+            assert_eq!(since, (Moved::Elsewhere, None), "{anywhere}");
         }
-        assert_eq!(moved(&own("/gone"), "other", folder).unwrap(), None);
+        assert_eq!(written(&own("/gone")).works_in("notes"), Some("/gone"));
+        assert_eq!(moved(&own("/gone"), "other", (None, folder)).unwrap(), (Moved::Anywhere, None));
         let twice = of("\"cwd\": \"/a\", \"cwd\": \"/b\"");
-        assert!(matches!(moved(&twice, "notes", folder), Err(EditError::Duplicate(_))));
+        assert!(matches!(moved(&twice, "notes", (Some("/b"), folder)), Err(EditError::Duplicate(_))));
 
-        let starts_in = [Moved::Now, Moved::Before, Moved::Anywhere].map(|moved| moved.starts_in("/open", folder));
-        assert_eq!(starts_in, [None, Some("/open"), Some(folder)]);
+        let starts_in = [Moved::Now, Moved::Before, Moved::Anywhere, Moved::Elsewhere];
+        let starts_in = starts_in.map(|moved| moved.starts_in("/open", folder));
+        assert_eq!(starts_in, [None, Some("/open"), Some(folder), None]);
     }
 
     #[test]

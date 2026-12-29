@@ -2196,7 +2196,7 @@ mod tests {
         let window = host.open_window(Surface::Conversation).window();
         engine.refuses.lock().unwrap().push_back(StartFailure::clean("engine-predecessor-running"));
         let open = host.chat(window).unwrap();
-        let question = (String::from("why is that"), Vec::new());
+        let question = host.core.borrow_mut().press_to_ask((String::from("why is that"), Vec::new()));
         host.core.borrow_mut().ask_assistant(window, question, Ok((open.workspace, open.directory)));
         settle(&host);
         let asked = host.chat(window).unwrap().session.expect("it has a chat of its own");

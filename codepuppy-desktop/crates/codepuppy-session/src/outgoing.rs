@@ -37,8 +37,8 @@ use crate::prompt::{FileVersion, PromptOrigin, agent_of_tier, same_revision};
 use crate::service::{HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome};
 use crate::unsent::PersistedOutgoing;
 use crate::{
-    Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, LastPress, Press, SessionEffect,
-    Snapshot, StartedChat, SubmissionRecord, SubmissionState,
+    Command, CommandSent, ControlFailure, DomainError, Draft, DraftKey, EngineControl, LastPress, ModelChoice, Press,
+    SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
 };
 
 /// Maximum backoff between retries of a failed step (30 seconds).
@@ -2100,13 +2100,13 @@ impl SessionService {
     pub fn prepare_outgoing_submission(
         &mut self,
         key: &DraftKey,
-        choice: (Option<EngineModelRef>, Option<ReasoningVariantId>, bool),
+        choice: ModelChoice,
         directory: CanonicalDirectory,
         delivery: PromptDelivery,
         ids: &dyn IdMintPort,
         outdated: &[CommentedLine],
     ) -> Result<MessageId, DomainError> {
-        let (model, variant, is_decided) = choice;
+        let (model, variant, is_decided) = self.pressed_with(key).unwrap_or(choice);
         self.apply(Command::SetDraftModel { key: key.clone(), model, variant })?;
         let prepared = self.prepare_with_comments(
             key,
@@ -2117,6 +2117,7 @@ impl SessionService {
         )?;
         let id = prepared.submission().message_id.clone();
         self.set_outgoing_model_decided(&id, is_decided);
+        self.is_made_of_question(key, &id);
         Ok(id)
     }
 

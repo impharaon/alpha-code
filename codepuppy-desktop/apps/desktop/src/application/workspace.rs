@@ -1005,9 +1005,9 @@ impl HostCore {
                         let found = self.attach(&folder, window, true);
                         self.file_folder_found(window, path, found);
                     }
-                    Some(Opening::Question { folder, text, files }) => {
+                    Some(Opening::Question { folder, question }) => {
                         let found = way(folder).and_then(|folder| self.attach(&folder, window, false));
-                        self.ask_assistant(window, (text, files), found);
+                        self.ask_assistant(window, question, found);
                     }
                     Some(Opening::Folder { .. }) | None => {}
                 }
@@ -1058,7 +1058,7 @@ impl HostCore {
                 self.arrive(window, &route, Some(folder));
             }
             (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
-            (Some(Opening::Question { text, files, .. }), found) => self.ask_assistant(window, (text, files), found),
+            (Some(Opening::Question { question, .. }), found) => self.ask_assistant(window, question, found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link { .. }), Err(error)) => {
                 self.windows.tell(window, error);

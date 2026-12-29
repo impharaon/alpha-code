@@ -27,12 +27,14 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_contracts::entities::SessionId;
@@ -46,7 +48,7 @@ use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, INFO_BUTTON, INFO_FIGURES, SEND, STOP};
-use live::{Live, Sent};
+use live::{Live, Sent, letters};
 use packaged::*;
 use serde_json::{Value, json};
 use support::*;
@@ -505,14 +507,23 @@ const COUNTS: &str = "Count from 1 to 200, one number on each line, and nothing 
 /// How long one may take, the pause before its first word included (`PATIENCE` of `live/run.ts`).
 const PROVIDER_PATIENCE: Duration = Duration::from_secs(180);
 
-/// Over which of the three ways a request for a model came. None where it has the key of another one.
+/// Who signs in on the computer first ([`Run::start`]), and who does after that and is there when the chats begin. The
+/// platform knows both.
+const FIRST: &str = "acct_permissions";
+const NEXT: &str = "acct_another";
+
+/// Over which way a request for a model came, by where it goes and who pays there. The platform for whoever signed in
+/// first is a way of its own, which nobody picks. None where the two do not belong together.
 fn way_of(asked: &Asked, port: u16) -> Option<&'static str> {
     let (host, bearer) = (asked.headers.get("host")?.as_str(), asked.bearer.as_deref()?);
-    match host {
-        host if host == DEEPSEEK.0 => (bearer == DEEPSEEK.1).then_some("byok"),
-        host if host == LAB.0 => (bearer == LAB.1).then_some("custom"),
-        host => (host == format!("127.0.0.1:{port}") && ![DEEPSEEK.1, LAB.1].contains(&bearer)).then_some("platform"),
-    }
+    let (platform, account) = (format!("127.0.0.1:{port}"), subject_of(bearer));
+    let ways = [
+        ("platform", platform.as_str(), account == NEXT),
+        ("platform, for the first account", platform.as_str(), account == FIRST),
+        ("byok", DEEPSEEK.0, bearer == DEEPSEEK.1),
+        ("custom", LAB.0, bearer == LAB.1),
+    ];
+    ways.into_iter().find(|(_, at, is_theirs)| *at == host && *is_theirs).map(|(way, ..)| way)
 }
 
 /// What was sent in `sent`, how much of that the provider had kept, what it wrote and how much of that it only thought. A
@@ -587,7 +598,8 @@ impl<'a> Talks<'a> {
 
     /// Writes down what was seen so far. Neither a question nor an answer is in it.
     fn notes(&self) {
-        self.live.notes(&json!({ "routes": self.routes, "named": self.live.named(), "wrong": self.wrong }));
+        let named: usize = self.live.tally().values().map(|[_, named]| named).sum();
+        self.live.notes(&json!({ "routes": self.routes, "named": named, "wrong": self.wrong }));
     }
 
     /// Draws until `done`, or until a request of this chat was turned away.
@@ -595,8 +607,7 @@ impl<'a> Talks<'a> {
         let (live, start) = (Arc::clone(&self.live), self.start);
         let is_refused = |one: &Sent| one.kept_back.is_some() || one.status.is_some_and(|status| status != 200);
         let is_refused = || live.sent()[start..].iter().any(is_refused);
-        comes(&mut self.run.rt, PROVIDER_PATIENCE, |rt| done(rt) || is_refused());
-        if !is_refused() && done(&self.run.rt) {
+        if comes(&mut self.run.rt, PROVIDER_PATIENCE, |rt| done(rt) || is_refused()) && !is_refused() {
             return Ok(());
         }
         self.wrong.push(format!("{what} did not come"));
@@ -680,13 +691,16 @@ impl<'a> Talks<'a> {
         Ok(())
     }
 
-    /// The last answer since the request `first` came piece by piece to its end, and is on the page under `question`.
+    /// The last answer since the request `first` came piece by piece to its end, and all of it is on the page under
+    /// `question`.
     fn came_in_pieces(&mut self, way: &str, first: usize, question: &str) {
         let sent = self.live.sent().split_off(first);
         let is_whole = |last: &Sent| last.pieces > 1 && last.is_whole && !last.was_left;
         self.holds(format!("{way}: an answer in pieces, to its end"), sent.last().is_some_and(is_whole));
         self.holds(format!("{way}: the provider says what it took"), sent.iter().all(|one| one.counted.is_some()));
-        self.holds(format!("{way}: the answer is on the page"), has_answer(&self.run.rt, question));
+        let shown = messages(&self.run.rt).pop().filter(|_| has_answer(&self.run.rt, question));
+        let (shown, came) = (shown.map(|text| letters(&text)), sent.last().map(|last| last.letters));
+        self.holds(format!("{way}: of {came:?} letters {shown:?} are on the page"), shown == came);
     }
 
     fn uses_a_tool(&mut self, way: &'static str) -> Result<(), Broken> {
@@ -726,19 +740,33 @@ impl<'a> Talks<'a> {
         self.live.expects(way, 1);
         self.run.types(COUNTS, SEND);
         let (rests, is_stoppable) = (self.rests(first), |rt: &Runtime<WindowShell>| node(rt, STOP).is_some());
-        let is_coming = || live.sent().get(first).is_some_and(|one| one.pieces > 1 && one.took_ms.is_none());
+        // Its request is open, and there is more of it than at the look before.
+        let looked = Cell::new(0);
+        let is_coming = || {
+            let Some(one) = live.sent().get(first).cloned() else { return false };
+            let before = looked.replace(one.pieces);
+            before > 0 && one.pieces > before && one.took_ms.is_none()
+        };
         self.waits(&format!("{way}: the beginning of an answer"), |rt| {
             is_coming() && has_answer(rt, COUNTS) && is_stoppable(rt) || rests()
         })?;
-        if is_stoppable(&self.run.rt) {
-            press_only(&mut self.run.rt, STOP);
+        // One that is over by now was stopped by nobody, whatever it looks like afterwards.
+        if live.sent()[first].took_ms.is_some() || !is_stoppable(&self.run.rt) {
+            self.wrong.push(format!("{way}: the answer was over before anybody stopped it"));
+            return Err(Broken);
         }
+        let (had, pressed) = (messages(&self.run.rt).pop().unwrap(), Instant::now());
+        press_only(&mut self.run.rt, STOP);
         self.waits(&format!("{way}: the stop"), |rt| rests() && !is_stoppable(rt) && feet(rt).len() == turns + 1)?;
-        let was_left = self.live.sent()[first..].iter().all(|one| one.was_left && !one.is_whole);
-        self.holds(format!("{way}: the request ended with the stop"), was_left);
-        self.holds(format!("{way}: what had come is still there"), has_answer(&self.run.rt, COUNTS));
-        let seen = "回答到达途中按了停止，发给服务商的请求随即断开，已到的部分留在对话里，没有再发请求";
+        let one = live.sent().remove(first);
+        let after = one.ended.and_then(|ended| ended.checked_duration_since(pressed));
+        let was_cut = one.was_left && !one.is_whole && after.is_some();
+        self.holds(format!("{way}: the request ended after the stop and before its answer did"), was_cut);
+        let has = messages(&self.run.rt).pop().filter(|_| has_answer(&self.run.rt, COUNTS));
+        self.holds(format!("{way}: what had come is still there"), has.is_some_and(|has| has.starts_with(&had)));
+        let seen = "回答到达途中按了停止，之后发给服务商的请求断开，当时已显示的部分留在对话里，没有再发请求";
         self.turn(way, "stopped", first, 1, seen);
+        self.turns.last_mut().unwrap()["cutAfterStopSeconds"] = json!(after.map(|after| after.as_secs_f64()));
         Ok(())
     }
 
@@ -759,8 +787,9 @@ impl<'a> Talks<'a> {
 
 /// The packaged application asks real providers over its three ways, each in a chat of its own. An answer comes in
 /// pieces, one takes a tool the user allows, one is stopped while it comes. One press is one request, or two with a tool,
-/// and none is made again or over another way. What the provider counted is what the page shows, and the next start
-/// shows every chat as it was and asks nobody. The words of a provider are compared with nothing.
+/// and none is made again, over another way or for the account that was signed in before. What the provider counted is
+/// what the page shows, and the next start shows every chat as it was and asks nobody. Of the words of a provider only
+/// their number is looked at.
 #[test]
 #[ignore = "asks real providers (CODEPUPPY_SCENE_LIVE); scripts/native-sdk-probe/live/packaged.ts runs it"]
 fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
@@ -769,15 +798,22 @@ fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
         let hands_on = Arc::clone(&live);
         bench.machine.gateway.serves_beside(move |asked| hands_on.answers(asked, way_of(asked, port)));
         let mut run = Run::start(bench);
+        sign_out_by_menu(&mut run.rt);
+        go(&mut run.rt, Surface::Account);
+        sign_in(&bench.machine.world, &mut run.rt, "account/sign-in", NEXT);
+        run.enters();
         brings_both(&mut run, live.picks("custom").unwrap_or(LAB_MODEL));
         let mut talks = Talks::on(run, &live, Vec::new(), Vec::new());
-        let mut chats = Vec::new();
+        let (mut chats, mut expected) = (Vec::new(), BTreeMap::new());
         for way in ROUTES.map(|route| route.kind) {
             let Some(model) = live.picks(way) else { continue };
             let shown = talks.talks(way, model);
             chats.push(shown.map(|shown| (talks.run.chat.session().unwrap(), shown)));
+            // Four for the three turns, and one that has the chat named.
+            expected.insert(way, [4, 1]);
         }
-        let asked = live.sent().len();
+        let asked = live.tally();
+        talks.holds(format!("over each way {expected:?} was asked for, and {asked:?} came"), asked == expected);
         let Talks { run, routes, wrong, .. } = talks;
         run.quits();
 
@@ -786,11 +822,11 @@ fn a_real_provider_answers_takes_a_tool_and_is_stopped_over_every_way() {
             let Some((session, before)) = chat else { continue };
             talks.routes[at]["again"] = talks.reads_again(session, before).unwrap_or(Value::Null);
         }
-        let is_quiet = live.sent().len() == asked;
-        talks.holds(String::from("a chat that is read again asks for nothing"), is_quiet);
+        let is_quiet = live.tally() == asked;
+        talks.holds(String::from("a chat that is read again asks for nothing, and for no name"), is_quiet);
         talks.notes();
         let Talks { run, wrong, .. } = talks;
         run.quits();
-        assert_eq!((live.sent().len(), wrong), (asked, Vec::new()));
+        assert_eq!((live.tally(), wrong), (asked, Vec::new()));
     });
 }

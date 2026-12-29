@@ -3,8 +3,10 @@
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 
-use super::{Memory, MemoryContextKey, MemoryId, MemoryInput, MemoryItem, MemoryListing, MemoryRequest, MemoryScope};
-use super::{MemoryAnswer, MemoryState};
+use super::{
+    Memory, MemoryAnswer, MemoryContextKey, MemoryInput, MemoryItem, MemoryListing, MemoryRequest, MemoryScope,
+};
+use super::{MemoryState, SeenMemory};
 
 /// One queued memory operation tagged with caller `purpose`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +141,11 @@ pub enum MemoryFilter {
 }
 
 impl MemoryItem {
+    /// What a press on it is about.
+    pub fn seen(&self) -> SeenMemory {
+        SeenMemory { file: self.file.clone(), revision: self.revision.clone() }
+    }
+
     /// Whether a conversation in `project` may carry it.
     pub fn is_of(&self, project: &MemoryContextKey) -> bool {
         match &self.scope {
@@ -237,10 +244,10 @@ impl MemoryPage {
         self.draft = Some(MemoryDraft { of: None, title: String::new(), body: String::new(), scope, saving: None });
     }
 
-    /// Reads `id` for the user to change it, in operation `seq`.
-    pub fn open(&mut self, id: MemoryId, seq: u64) -> MemoryRequest {
+    /// Reads the memory in `file` for the user to change it, in operation `seq`.
+    pub fn open(&mut self, file: String, seq: u64) -> MemoryRequest {
         self.opening = Some(seq);
-        MemoryRequest::Open(id)
+        MemoryRequest::Open(file)
     }
 
     /// The user leaves the memory as it is stored. What is on its way to the disk still gets there.
@@ -271,7 +278,7 @@ impl MemoryPage {
     pub fn save(&mut self, seq: u64) -> Option<MemoryRequest> {
         let draft = self.open_draft().filter(|draft| draft.is_titled())?;
         draft.saving = Some(seq);
-        let of = draft.of.as_ref().map(|item| (item.id.clone(), item.revision.clone()));
+        let of = draft.of.as_ref().map(MemoryItem::seen);
         let input =
             MemoryInput { of, title: draft.title.clone(), body: draft.body.clone(), scope: draft.scope.clone() };
         Some(MemoryRequest::Save(input))

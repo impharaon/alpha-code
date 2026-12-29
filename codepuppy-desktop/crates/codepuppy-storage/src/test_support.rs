@@ -45,6 +45,26 @@ std::thread_local! {
     static UNLISTED: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+/// What another program does with the next file this thread moves aside: right before that, or right after it.
+type Meanwhile = Box<dyn FnOnce(&Path)>;
+
+std::thread_local! {
+    static AROUND_THE_MOVE: RefCell<Option<(bool, Meanwhile)>> = const { RefCell::new(None) };
+}
+
+/// Lets `another` in right before the next file is moved aside on this thread, or right after it when `is_moved`.
+pub fn at_the_next_move(is_moved: bool, another: impl FnOnce(&Path) + 'static) {
+    AROUND_THE_MOVE.set(Some((is_moved, Box::new(another))));
+}
+
+/// The file at `path` is moved aside now, or `is_moved`.
+pub fn around_the_move(path: &Path, is_moved: bool) {
+    let another = AROUND_THE_MOVE.with_borrow_mut(|next| next.take_if(|(after, _)| *after == is_moved));
+    if let Some((_, another)) = another {
+        another(path);
+    }
+}
+
 /// Until the answer is called nobody can say on this thread what is in any folder, while each file is read and written
 /// as ever. The answer says how often somebody asked.
 pub fn unlisted() -> impl FnOnce() -> usize {

@@ -269,7 +269,7 @@ pub enum FeatureAction {
         of_project: bool,
     },
     AddMemory,
-    /// Opens the memory with this identity to be changed.
+    /// Opens the memory in this file to be changed.
     EditMemory(String),
     /// Which chats use the memory in the dialog.
     GiveMemoryTo(MemoryScopeView),
@@ -278,10 +278,14 @@ pub enum FeatureAction {
     CloseMemory,
     /// The user confirms a proposal as it was shown: chats use it from now on.
     ConfirmMemory {
-        id: String,
+        file: String,
         shown: RevisionToken,
     },
-    DeleteMemory(String),
+    /// The user deletes a memory as it was shown.
+    DeleteMemory {
+        file: String,
+        shown: RevisionToken,
+    },
     SetNotification(AlertKind, bool),
     SetSoundEnabled(AlertKind, bool),
     SetSound(AlertKind, String),
@@ -347,7 +351,7 @@ impl FeatureAction {
             | Self::SaveMemory
             | Self::CloseMemory
             | Self::ConfirmMemory { .. }
-            | Self::DeleteMemory(_)
+            | Self::DeleteMemory { .. }
             | Self::SetNotification(..)
             | Self::SetSoundEnabled(..)
             | Self::SetSound(..)
@@ -454,7 +458,7 @@ impl FeatureAction {
             | Self::SaveMemory
             | Self::CloseMemory
             | Self::ConfirmMemory { .. }
-            | Self::DeleteMemory(_)
+            | Self::DeleteMemory { .. }
             | Self::SaveCapability(_)
             | Self::Tools(_)
             | Self::OpenCapabilityFile

@@ -431,6 +431,7 @@ impl Composition {
         let engines = engine.clone();
         let own_tools = system.own_tools.clone();
         let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
+        let memory = MemoryFileStore::new(user_files.default_folder.as_deref(), &self.layout, self.hardening.0.clone());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -444,7 +445,7 @@ impl Composition {
             process_endpoints,
             gateway,
             secrets,
-            memory: Box::new(MemoryFileStore::new(user_files.default_folder.as_deref(), self.hardening.0.clone())),
+            memory: Box::new(memory),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
             engine_database: self.engine_storage.database.clone(),

@@ -502,6 +502,14 @@ messages! {
         zh: "这条记忆刚被改过,请重新打开再改",
         en: "This memory was just changed. Open it again, then edit."
     }
+    SettingsMemoryChangedKept = "settings.memory.changed-kept" {
+        zh: "这条记忆刚被改过，没有删除",
+        en: "This memory was just changed, so it wasn’t deleted"
+    }
+    SettingsMemoryChangedWaits = "settings.memory.changed-waits" {
+        zh: "这条记忆刚被改过，没有确认",
+        en: "This memory was just changed, so it wasn’t confirmed"
+    }
     SettingsMemoryUnavailable = "settings.memory.unavailable" {
         zh: "暂时读不到记忆",
         en: "Memory can’t be read right now"

@@ -244,6 +244,47 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     assert_eq!(reread.ui, after.ui);
 }
 
+/// The page still shows the memory as it was when the user presses delete, while their editor has just saved another
+/// text, or made a copy that takes the first place among the files with this identity. The press is about what the row
+/// showed.
+#[test]
+fn a_memory_that_was_changed_since_it_was_listed_is_not_deleted_and_the_page_shows_what_it_says_now() {
+    let (root, user) =
+        (TempRoot::new("w1-memory-shown", BuildChannel::Dev), TempRoot::new("w1-shown-user", BuildChannel::Dev));
+    let composition = sealed_composition(&root);
+    let file = write_memory(&user.path, "commits", "Commits", PRIVATE, "prefer small ones");
+    let first = fs::read_to_string(&file).unwrap();
+    let gateway = Arc::new(ScriptedGateway::default());
+    let host = start(&composition, &gateway, Extras::of_user(&user));
+    let mut rt = runtime(host.open_window(Surface::Settings), false);
+    press(&mut rt, "settings/tab-memory");
+    follow(&mut rt, "list", |rt| memories(rt).len() == 1);
+
+    // The button is pressed before the page heard of the new text.
+    let (x, y) = rt.find("settings/memory-delete:0").unwrap();
+    let by_hand = first.replace("title: Commits", "title: Commit rules").replace("small", "one at a time, small");
+    fs::write(&file, &by_hand).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    refresh(&mut rt);
+    assert_eq!(fs::read_to_string(&file).ok().as_deref(), Some(by_hand.as_str()), "the editor's text is there");
+    let say = |message| I18nCatalog::new(Locale::EnUs).text(message);
+    let says =
+        |rt: &Runtime<WindowShell>, words: &str| rt.elements().iter().any(|info| info.text.as_deref() == Some(words));
+    assert!(says(&rt, say(codepuppy_ui::Message::SettingsMemoryChangedKept)), "the user is told why");
+    assert_eq!(memories(&rt).iter().map(|row| row[0].as_str()).collect::<Vec<_>>(), ["Commit rules"]);
+
+    // A copy is made in the file manager. The row is that of the file it was listed for.
+    let (x, y) = rt.find("settings/memory-delete:0").unwrap();
+    let copy = file.with_file_name("a copy.md");
+    fs::write(&copy, &by_hand).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    refresh(&mut rt);
+    assert_eq!(memory_files(&user), std::slice::from_ref(&copy), "nothing is left beside it either");
+    follow(&mut rt, "copy", |rt| memories(rt).len() == 1);
+}
+
 #[test]
 fn a_hand_edit_of_a_memory_is_never_overwritten_by_a_window_holding_the_old_text() {
     let (root, user) =

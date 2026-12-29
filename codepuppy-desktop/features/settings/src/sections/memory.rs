@@ -55,7 +55,9 @@ impl MemoryScopeView {
 /// One memory in the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryRowView {
-    pub id: String,
+    /// The name of its file, which no other has.
+    pub file: String,
+    /// The version that is shown.
     pub revision: RevisionToken,
     pub title: String,
     pub scope: MemoryScopeView,
@@ -275,6 +277,7 @@ pub(super) fn command(props: &ViewProps, id: &str) -> Option<FeatureAction> {
 
 pub(super) fn choose(props: &ViewProps, list: &str, index: usize) -> Option<FeatureAction> {
     let row = || props.memory.listed()?.rows.get(index);
+    let shown = |row: &MemoryRowView| (row.file.clone(), row.revision.clone());
     match list {
         MEMORY_LIMIT_KEY => {
             props.settings.as_ref()?;
@@ -282,11 +285,11 @@ pub(super) fn choose(props: &ViewProps, list: &str, index: usize) -> Option<Feat
         }
         FILTER_KEY => (index < 2).then_some(FeatureAction::ListMemories { of_project: index == 1 }),
         CONFIRM_KEY => {
-            let row = row().filter(|row| row.waits)?;
-            Some(FeatureAction::ConfirmMemory { id: row.id.clone(), shown: row.revision.clone() })
+            let (file, shown) = row().filter(|row| row.waits).map(shown)?;
+            Some(FeatureAction::ConfirmMemory { file, shown })
         }
-        EDIT_KEY => row().map(|row| FeatureAction::EditMemory(row.id.clone())),
-        DELETE_KEY => row().map(|row| FeatureAction::DeleteMemory(row.id.clone())),
+        EDIT_KEY => row().map(|row| FeatureAction::EditMemory(row.file.clone())),
+        DELETE_KEY => row().map(shown).map(|(file, shown)| FeatureAction::DeleteMemory { file, shown }),
         SCOPE_KEY => props.memory.draft.as_ref()?.scopes.get(index).cloned().map(FeatureAction::GiveMemoryTo),
         _ => None,
     }

@@ -3,6 +3,7 @@
 //! The memories are the user's own files: one markdown file each, in the folder `Memory` of the folder the user works in
 //! ([`form`]). They read, change and remove them with whatever they like, so every look takes them from the disk, and
 //! what is written goes by the revision of the very bytes it was made of: a change made elsewhere is never written over.
+//! A press is about one file as the user saw it ([`SeenMemory`]): what became of that file since is not touched.
 //!
 //! What the assistant proposes waits in such a file until the user confirms it. What a running engine reads is a copy of
 //! the confirmed ones ([`context`]).
@@ -34,11 +35,6 @@ pub use shelf::{
 pub struct MemoryId(String);
 
 impl MemoryId {
-    /// The one a page names as `id`.
-    pub fn shown_as(id: &str) -> Self {
-        Self(id.to_owned())
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -78,6 +74,14 @@ pub struct MemoryItem {
     pub file: String,
 }
 
+/// One memory as the user saw it when they pressed: its file, and the version of it. Two files may name one identity,
+/// and one file may hold another text by now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenMemory {
+    pub file: String,
+    pub revision: RevisionToken,
+}
+
 /// One memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Memory {
@@ -105,8 +109,8 @@ pub struct MemoryListing {
 /// A memory as the user wants it stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryInput {
-    /// The one that is changed, at the revision it was opened at; `None` for a new one.
-    pub of: Option<(MemoryId, RevisionToken)>,
+    /// The one that is changed, as it was opened; `None` for a new one.
+    pub of: Option<SeenMemory>,
     pub title: String,
     pub body: String,
     pub scope: MemoryScope,
@@ -115,14 +119,12 @@ pub struct MemoryInput {
 /// What a caller asks to do with the memories.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemoryRequest {
-    Open(MemoryId),
+    /// The one in this file, as it is now.
+    Open(String),
     Save(MemoryInput),
-    /// Confirm one that waits, as it was shown.
-    Confirm {
-        id: MemoryId,
-        expected: RevisionToken,
-    },
-    Delete(MemoryId),
+    /// Confirm one that waits.
+    Confirm(SeenMemory),
+    Delete(SeenMemory),
 }
 
 impl MemoryRequest {
@@ -131,7 +133,7 @@ impl MemoryRequest {
         match self {
             Self::Open(_) => MemoryPress::Open,
             Self::Save(_) => MemoryPress::Save,
-            Self::Confirm { .. } => MemoryPress::Confirm,
+            Self::Confirm(_) => MemoryPress::Confirm,
             Self::Delete(_) => MemoryPress::Delete,
         }
     }
@@ -155,7 +157,7 @@ pub enum MemoryError {
     ReadFailed(StorageFailure),
     #[error("the memory changed since it was read")]
     Changed,
-    #[error("no memory with that identity")]
+    #[error("no memory in that file")]
     NotFound,
     #[error("the memory is not waiting for confirmation")]
     NotACandidate,
@@ -199,15 +201,15 @@ pub trait MemoryPorts: Send + Sync {
     fn files(&self) -> Result<Vec<MemoryFile>, StorageFailure>;
     /// The same without looking into them.
     fn marks(&self) -> Result<Vec<MemoryMark>, StorageFailure>;
-    /// Replaces the file `name`, but only while it is still at `expected`, or not there for `None`. The check and the
-    /// write are one step, so a change made since is reported instead of being written over.
+    /// Replaces the file `name`, but only while it is still at `expected`, or not there for `None`. What was really
+    /// replaced is looked at, so a change another program made at any moment is reported and stays.
     fn commit(
         &self,
         name: &str,
         expected: Option<&RevisionToken>,
         bytes: &[u8],
     ) -> Result<(), MutationFailure<MemoryCommitError>>;
-    /// Removes the file `name`, but only while it is still at `expected`.
+    /// Removes the file `name`, but only while it is still at `expected`, which goes by what was really taken away.
     fn remove(&self, name: &str, expected: &RevisionToken) -> Result<(), MutationFailure<MemoryCommitError>>;
     /// The folder itself, which is there from now on.
     fn folder(&self) -> Result<PathBuf, StorageFailure>;
@@ -240,14 +242,20 @@ impl<P: MemoryPorts + ?Sized> MemoryPorts for Box<P> {
     }
 }
 
+impl From<MemoryCommitError> for MemoryError {
+    fn from(refused: MemoryCommitError) -> Self {
+        match refused {
+            MemoryCommitError::RevisionConflict => Self::Changed,
+            MemoryCommitError::Storage(failure) => Self::WriteFailed(Some(MutationFailure::definite(failure))),
+        }
+    }
+}
+
 /// The memories as they are stored, and the files nobody can look into.
 struct Scan {
     memories: Vec<Memory>,
     closed: Vec<(String, MemoryUnread)>,
 }
-
-/// How often a write that is based on what was just read is tried when somebody else wrote between the two.
-const TRIES: usize = 3;
 
 /// Serial writer of the memory files.
 pub struct MemoryService<P, C> {
@@ -322,9 +330,15 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
         Some(list)
     }
 
-    fn find(&self, id: &MemoryId) -> Result<Memory, MemoryError> {
-        let found = self.scan()?.memories.into_iter().find(|memory| memory.item.id == *id);
+    fn find(&self, file: &str) -> Result<Memory, MemoryError> {
+        let found = self.scan()?.memories.into_iter().find(|memory| memory.item.file == file);
         found.ok_or(MemoryError::NotFound)
+    }
+
+    /// The memory `seen`, as long as it is what the user saw.
+    fn still(&self, seen: &SeenMemory) -> Result<Memory, MemoryError> {
+        let stored = self.find(&seen.file)?;
+        if stored.item.revision == seen.revision { Ok(stored) } else { Err(MemoryError::Changed) }
     }
 
     /// The folder the user finds the files in, which is there from now on.
@@ -358,10 +372,7 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
         let text = form::write(memory);
         match self.ports.commit(&memory.item.file, expected, text.as_bytes()) {
             Ok(()) => Ok(()),
-            Err(MutationFailure::Definite { error: MemoryCommitError::RevisionConflict }) => Err(MemoryError::Changed),
-            Err(MutationFailure::Definite { error: MemoryCommitError::Storage(failure) }) => {
-                Err(MemoryError::WriteFailed(Some(MutationFailure::definite(failure))))
-            }
+            Err(MutationFailure::Definite { error }) => Err(error.into()),
             // It is there, or it is not: a memory that is there is not written a second time.
             Err(MutationFailure::Ambiguous { correlation_id, cause }) => {
                 let revision = revision_of(text.as_bytes());
@@ -384,66 +395,55 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
             return Err(MemoryError::InvalidInput);
         }
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((id, expected)) = of else {
+        let Some(seen) = of else {
             let id = self.mint(&title, &self.scan()?);
             let (file, revision) = (form::file_name(&title, &id), revision_of(b""));
             let (state, updated_at) = (MemoryState::Active, self.clock.now_utc());
             let item = MemoryItem { id, title, scope, state, revision, updated_at, utc_offset: 0, file };
             return self.commit(&Memory { item, body, rest: Vec::new() }, None);
         };
-        let stored = self.find(&id)?;
-        if stored.item.revision != expected {
-            return Err(MemoryError::Changed);
-        }
-        self.commit(&Memory { item: MemoryItem { title, scope, ..stored.item }, body, ..stored }, Some(&expected))
+        let stored = self.still(&seen)?;
+        self.commit(&Memory { item: MemoryItem { title, scope, ..stored.item }, body, ..stored }, Some(&seen.revision))
     }
 
     /// The user confirms one that waits, as it was shown to them.
-    pub fn confirm(&self, id: &MemoryId, expected: &RevisionToken) -> Result<(), MemoryError> {
+    pub fn confirm(&self, seen: &SeenMemory) -> Result<(), MemoryError> {
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut stored = self.find(id)?;
-        if stored.item.revision != *expected {
-            return Err(MemoryError::Changed);
-        }
+        let mut stored = self.still(seen)?;
         if stored.item.state != MemoryState::Candidate {
             return Err(MemoryError::NotACandidate);
         }
         stored.item.state = MemoryState::Active;
-        self.commit(&stored, Some(expected))
+        self.commit(&stored, Some(&seen.revision))
     }
 
-    /// Removes the one memory the user names, whatever it says by now. Nothing else ever does (ADR-025#workspace).
-    pub fn delete(&self, id: &MemoryId) -> Result<MemoryItem, MemoryError> {
+    /// Removes the one memory the user names, as they saw it. Nothing else ever does (ADR-025#workspace).
+    pub fn delete(&self, seen: &SeenMemory) -> Result<MemoryItem, MemoryError> {
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut refused = MemoryError::Changed;
-        for _ in 0..TRIES {
-            let Memory { item, .. } = self.find(id)?;
-            refused = match self.ports.remove(&item.file, &item.revision) {
-                Ok(()) => return Ok(item),
-                Err(MutationFailure::Definite { error: MemoryCommitError::RevisionConflict }) => continue,
-                Err(MutationFailure::Definite { error: MemoryCommitError::Storage(failure) }) => {
-                    MemoryError::WriteFailed(Some(MutationFailure::definite(failure)))
-                }
-                Err(MutationFailure::Ambiguous { .. }) if self.find(id) == Err(MemoryError::NotFound) => {
-                    return Ok(item);
-                }
-                Err(MutationFailure::Ambiguous { correlation_id, cause }) => {
-                    MemoryError::WriteFailed(Some(MutationFailure::Ambiguous { correlation_id, cause }))
-                }
-            };
-            break;
+        let Memory { item, .. } = self.still(seen)?;
+        let is_gone = || self.ports.marks().is_ok_and(|marks| marks.iter().all(|mark| mark.name != item.file));
+        match self.ports.remove(&item.file, &item.revision) {
+            Ok(()) => Ok(item),
+            Err(MutationFailure::Definite { error }) => Err(error.into()),
+            Err(MutationFailure::Ambiguous { .. }) if is_gone() => Ok(item),
+            Err(MutationFailure::Ambiguous { correlation_id, cause }) => {
+                Err(MemoryError::WriteFailed(Some(MutationFailure::Ambiguous { correlation_id, cause })))
+            }
         }
-        Err(refused)
     }
 
-    /// Does what `request` asks for.
+    /// Does what `request` asks for. After one that was about another version the list is told again: it showed that one.
     pub fn apply(&self, request: MemoryRequest) -> Result<MemoryAnswer, MemoryError> {
-        match request {
-            MemoryRequest::Open(id) => self.find(&id).map(MemoryAnswer::Opened),
+        let answer = match request {
+            MemoryRequest::Open(file) => self.find(&file).map(MemoryAnswer::Opened),
             MemoryRequest::Save(input) => self.save(input).map(|()| MemoryAnswer::Saved),
-            MemoryRequest::Confirm { id, expected } => self.confirm(&id, &expected).map(|()| MemoryAnswer::Confirmed),
-            MemoryRequest::Delete(id) => self.delete(&id).map(MemoryAnswer::Deleted),
+            MemoryRequest::Confirm(seen) => self.confirm(&seen).map(|()| MemoryAnswer::Confirmed),
+            MemoryRequest::Delete(seen) => self.delete(&seen).map(MemoryAnswer::Deleted),
+        };
+        if answer == Err(MemoryError::Changed) {
+            *self.told.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
+        answer
     }
 }
 

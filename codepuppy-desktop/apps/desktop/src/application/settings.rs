@@ -13,7 +13,7 @@ use codepuppy_settings::storage::StorageStep;
 use codepuppy_settings::{CapabilityDocument, CapabilityDraft, CapabilityEditError, KnownEntries};
 use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{
-    MemoryContextKey, MemoryField, MemoryFilter, MemoryId, MemoryListing, MemoryPage, MemoryRequest, memory_project,
+    MemoryContextKey, MemoryField, MemoryFilter, MemoryListing, MemoryPage, MemoryRequest, SeenMemory, memory_project,
 };
 use feature_settings::{ComponentView, EditorChoice};
 
@@ -670,8 +670,8 @@ impl HostCore {
                 page.add(project);
                 None
             }),
-            SettingsAction::EditMemory(id) => {
-                self.press_memory(window, |page, seq| Some(page.open(MemoryId::shown_as(id), seq)))
+            SettingsAction::EditMemory(file) => {
+                self.press_memory(window, |page, seq| Some(page.open(file.clone(), seq)))
             }
             SettingsAction::GiveMemoryTo(chosen) => self.press_memory(window, |page, _| {
                 let scopes = page.draft.as_ref()?.scopes(project.as_ref());
@@ -684,12 +684,12 @@ impl HostCore {
                 page.close();
                 None
             }),
-            SettingsAction::ConfirmMemory { id, shown } => self.press_memory(window, |_, _| {
-                Some(MemoryRequest::Confirm { id: MemoryId::shown_as(id), expected: shown.clone() })
+            SettingsAction::ConfirmMemory { file, shown } => self.press_memory(window, |_, _| {
+                Some(MemoryRequest::Confirm(SeenMemory { file: file.clone(), revision: shown.clone() }))
             }),
-            SettingsAction::DeleteMemory(id) => {
-                self.press_memory(window, |_, _| Some(MemoryRequest::Delete(MemoryId::shown_as(id))))
-            }
+            SettingsAction::DeleteMemory { file, shown } => self.press_memory(window, |_, _| {
+                Some(MemoryRequest::Delete(SeenMemory { file: file.clone(), revision: shown.clone() }))
+            }),
             _ => return None,
         })
     }
@@ -2131,7 +2131,7 @@ mod tests {
 
         // The worker refreshes what engines read, and nobody takes that back yet.
         root.remember(None, "of the user");
-        host.settings_action(window, SettingsAction::EditMemory(memory_id(None))).unwrap();
+        host.settings_action(window, SettingsAction::EditMemory(format!("{}.md", memory_id(None)))).unwrap();
         let worker = host.core.borrow().settings.memory.gauge();
         let deadline = Instant::now() + Duration::from_secs(30);
         while worker.load().unread == 0 || worker.load().held() > worker.load().unread {

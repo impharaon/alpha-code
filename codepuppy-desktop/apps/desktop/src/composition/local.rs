@@ -648,7 +648,8 @@ mod tests {
             crate::compose(&layout, &codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let settings = Arc::new(SettingsService::new(SettingsPortsBox::new(Box::new(composed.settings))));
         settings.reload().unwrap();
-        let files = codepuppy_storage::MemoryFileStore::new(None, Arc::new(PlatformWriteHardening));
+        let layout = codepuppy_storage::resolve_data_layout(&layout).unwrap();
+        let files = codepuppy_storage::MemoryFileStore::new(None, &layout, Arc::new(PlatformWriteHardening));
         let clock = SharedClock(Arc::new(codepuppy_platform::SystemClock::new()));
         let memory = Arc::new(DesktopMemory::new(Box::new(files), clock));
         let context = MemoryContext::new(&dir, settings, memory);

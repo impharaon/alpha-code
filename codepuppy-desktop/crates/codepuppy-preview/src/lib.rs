@@ -30,6 +30,7 @@ mod drawing;
 mod image;
 mod integrity;
 mod office;
+mod page_render;
 mod path;
 mod placement;
 mod read;
@@ -65,6 +66,11 @@ pub use integrity::{
 pub use office::{
     CancellationToken, OFFICE_CACHE_CAPACITY, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition,
     OfficeRenditionCache, RenderedPage,
+};
+pub use page_render::{
+    BesidePage, DrawnPage, NotDrawn, PAGE_RENDER_WITHIN, PageArtifact, PageFault, PageFiles, PageMeasure,
+    PageNeighbours, PageOrder, PagePort, PageReceipt, PageSize, PageTrouble, PageUse, PagesUnderWay, RENDERED_PAGE,
+    SealedPage, UnseenPage, is_design_target,
 };
 pub use path::{WorkspaceRelativePath, lies_within};
 pub use placement::{

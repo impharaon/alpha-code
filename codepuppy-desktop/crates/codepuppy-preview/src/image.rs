@@ -162,7 +162,7 @@ pub(crate) fn png_of(picture: &Picture) -> Option<Vec<u8>> {
 }
 
 /// The bytes of a buffer of these factors; `None` when it would take more than [`MAX_HELD_BYTES`].
-fn held<const N: usize>(factors: [usize; N]) -> Option<usize> {
+pub(crate) fn held<const N: usize>(factors: [usize; N]) -> Option<usize> {
     let bytes = factors.into_iter().try_fold(1_usize, usize::checked_mul)?;
     (bytes <= MAX_HELD_BYTES).then_some(bytes)
 }
@@ -533,13 +533,47 @@ pub(crate) mod tests {
             });
             let picture = Picture { width: 200, height: 150, rgba: noise.collect::<Vec<u8>>().into() };
             let file = png_of(&picture).unwrap();
-            assert_eq!(file.len() < picture.rgba.len(), !is_clear, "what every pixel says is left out");
+            assert_eq!(file[25], if is_clear { 6 } else { 2 }, "what every pixel says is left out");
             assert_eq!(decode_icon(&file), Some(picture));
         }
         for wrong in [vec![0; 7], Vec::new()] {
             assert_eq!(png_of(&Picture { width: 2, height: 1, rgba: wrong.into() }), None);
         }
         assert_eq!(png::adler32(b"Wikipedia"), 0x11e6_0398);
+    }
+
+    #[test]
+    fn a_picture_is_no_larger_than_what_is_seen_on_it() {
+        let mut number = 1_u32;
+        let mut noise = move || {
+            number ^= number << 13;
+            number ^= number >> 17;
+            number ^= number << 5;
+            number as u8
+        };
+        // A page in one colour with a square of anything in it.
+        let mut page = [250, 250, 250, 255].repeat(1440 * 900);
+        for row in 100..150 {
+            let from = (row * 1440 + 200) * 4;
+            page[from..from + 50 * 4].as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[1] = noise());
+        }
+        let page = Picture { width: 1440, height: 900, rgba: page.into() };
+        let file = png_of(&page).unwrap();
+        assert!(file.len() < 100_000, "{} bytes", file.len());
+        assert_eq!(decode_icon(&file), Some(page));
+
+        // One line with every length and every distance something comes again in.
+        let mut line: Vec<u8> = (0..40_000).map(|_| noise()).collect();
+        for length in 1..600 {
+            let back = (length * length * 7919) % 40_000 + 1;
+            let from = line.len() - back;
+            (from..from + length).for_each(|at| line.push(line[at]));
+            line.push(noise());
+        }
+        line.truncate(line.len() / 3 * 3);
+        let rgba: Vec<u8> = line.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect();
+        let line = Picture { width: (rgba.len() / 4) as u32, height: 1, rgba: rgba.into() };
+        assert_eq!(decode_icon(&png_of(&line).unwrap()), Some(line));
     }
 
     #[test]

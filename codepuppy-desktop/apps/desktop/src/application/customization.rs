@@ -2176,6 +2176,14 @@ impl DesktopHost {
             CustomizationAction::AuthorizeConnector { item, part } => {
                 core.begin_sign_in(window, item, part, SignIn::default())?;
             }
+            CustomizationAction::ChangeConnectorAccount { item, part } => {
+                core.begin_sign_in(window, item, Some(part), SignIn::anew())?;
+            }
+            CustomizationAction::SignOutConnector { item, part } => {
+                let press = core.press_in(window)?;
+                let out = core.extensions.sign_out_connector(press, key(item), part);
+                core.begin_press(press, Awaited::Other, out)?;
+            }
             CustomizationAction::TestConnection { item, part } => {
                 let project = core.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
                 let press = core.press_in(window)?;
@@ -2338,7 +2346,8 @@ mod tests {
     use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit};
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
-        AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
+        AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionState,
+        ConnectorAuthorizerPort,
     };
     use codepuppy_extensions::connector_failure::ConnectorFailure;
     use codepuppy_extensions::connector_verdict::Verdict;
@@ -3416,6 +3425,17 @@ mod tests {
         host(rt).place(rt.state.window(), Place::Dialog)
     }
 
+    /// The first thing on the page whose key ends like this.
+    fn ending(rt: &Runtime<WindowShell>, end: &str) -> Option<String> {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(end))
+    }
+
+    /// How every account stands that somebody signed in to a connector with.
+    fn accounts(desk: &Desk) -> Vec<ConnectionState> {
+        let read = |row: &ConnectionRecord| ConnectionRecordV1::read(&row.record_json).unwrap().state();
+        desk.connections().iter().map(read).collect()
+    }
+
     /// The way to hand in the address of a browser that did not come back.
     const NOT_BACK: &str = "customization/sign-in:not-back:fold";
 
@@ -4186,6 +4206,81 @@ mod tests {
         assert_eq!((dialog(&rt), error(&rt), desk.connections().len()), (None, None, 1));
     }
 
+    /// The user takes another account for a connector they are signed in to, or leaves it. What they have is left only once
+    /// the next one is complete, and with it whatever the connector was seen to do.
+    #[test]
+    fn the_account_of_a_connector_is_changed_or_left_in_its_menu() {
+        let desk = Desk::new("connector-account");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        assert_eq!(ending(&rt, ":account"), None, "nobody is signed in to it");
+        press(&mut rt, "customization/detail:authorize");
+        let menu = ending(&rt, ":account").expect("the menu of the account");
+        assert_eq!((accounts(&desk), desk.user.heard()), (vec![ConnectionState::Ready], vec![]));
+
+        // Another one is wanted, and given up again.
+        desk.user.stays.store(true, Ordering::SeqCst);
+        let entries = [Message::CustomizationTestConnection, Message::ConnectorAccountChange, Message::AccountSignOut];
+        let choose_only = |rt: &mut Runtime<WindowShell>, message| {
+            press_only(rt, &menu);
+            press_only(rt, &menu_item_key(&menu, entries.iter().position(|entry| *entry == message).unwrap()));
+        };
+        choose_only(&mut rt, Message::ConnectorAccountChange);
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        assert_eq!(desk.user.heard(), ["anew"], "as another client, or the service takes the account it knows");
+        press(&mut rt, "customization/sign-in:cancel");
+        assert_eq!((dialog(&rt), error(&rt), desk.user.heard()), (None, None, vec!["anew", "given up"]));
+        assert_eq!(
+            (accounts(&desk), status(&rt)),
+            (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
+        );
+
+        // The user leaves while another window waits for the next account: nothing comes of that any more.
+        choose_only(&mut rt, Message::ConnectorAccountChange);
+        until(&mut rt, "the browser has no page", |rt| rt.find(NOT_BACK).is_some());
+        let view = Rc::clone(&host(&rt).core).borrow().extensions.view().packages[0].clone();
+        let item = ItemRef { id: view.package.key.id.clone(), scope: InstallScope::Global };
+        let part = view.connectors[0].entry_id.clone();
+        let out = CustomizationAction::SignOutConnector { item: item.clone(), part: part.clone() };
+        let another = host(&rt).open_window(Surface::Customization).window();
+        host(&rt).customization_action(another, out.clone()).unwrap();
+        settle(&mut rt);
+        assert_eq!(desk.user.heard()[2..], ["anew", "over", "signed out"], "one after the other");
+        assert_eq!((dialog(&rt), error(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
+        assert_eq!((ending(&rt, ":account"), status(&rt)), (None, says(Message::CustomizationWordSignIn)));
+
+        // The next one is signed in as if there never was another.
+        desk.user.stays.store(false, Ordering::SeqCst);
+        press(&mut rt, "customization/detail:authorize");
+        assert_eq!(
+            (accounts(&desk), status(&rt)),
+            (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
+        );
+        // Or they leave there and want another account here before that is done: they have it in the end.
+        host(&rt).customization_action(another, out).unwrap();
+        let change = CustomizationAction::ChangeConnectorAccount { item, part };
+        host(&rt).customization_action(rt.state.window(), change).unwrap();
+        settle(&mut rt);
+        assert_eq!(desk.user.heard()[5..], ["signed out", "anew"]);
+        assert_eq!(
+            (accounts(&desk), dialog(&rt), error(&rt), status(&rt)),
+            (vec![ConnectionState::Ready], None, None, says(Message::CustomizationStatusEnabled))
+        );
+        // What could not be left stays, and the page says so.
+        desk.user.outs.lock().unwrap().push_back(SignInFailure::new(SignInFault::OutOfReach));
+        choose_in(&mut rt, &menu, Message::AccountSignOut);
+        assert_eq!(failure(&rt), Some(Message::ConnectorAccountNotLeft.key()));
+        assert_eq!(
+            (accounts(&desk), status(&rt)),
+            (vec![ConnectionState::Ready], says(Message::CustomizationStatusEnabled))
+        );
+        choose_in(&mut rt, &menu, Message::AccountSignOut);
+        assert_eq!((error(&rt), notice(&rt), accounts(&desk)), (None, None, vec![ConnectionState::Disconnected]));
+        assert_eq!(status(&rt), says(Message::CustomizationWordSignIn));
+    }
+
     /// Nor does it go on where the change that ends it could not be published, or for a service the package is not at
     /// any more.
     #[test]
@@ -4613,7 +4708,7 @@ mod tests {
 
         // The engine's own word for what is missing reaches the row and the message.
         desk.launcher.ends.lock().unwrap().insert("notes", ConnectorFailure::ProgramMissing.code());
-        press(&mut rt, &format!("{}:test", row("notes")));
+        choose_in(&mut rt, &format!("{}:account", row("notes")), Message::CustomizationTestConnection);
         let because = "本次测试失败：缺少启动它需要的程序";
         assert_eq!(notice(&rt).as_deref(), Some(because));
         assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, Message::CustomizationConnectorFailed.key()]);
@@ -4621,6 +4716,12 @@ mod tests {
         let shown = shown.component::<SettingRow>(&row("notes")).unwrap();
         assert_eq!(shown.description, Some(ChoiceLabel::Text(because.to_owned())));
         assert_eq!(status(&rt), says(Message::CustomizationConnectorFailed), "nor is the package called ready");
+
+        // Left, it asks for a sign-in again whatever it was seen to do, though its package announces none.
+        choose_in(&mut rt, &format!("{}:account", row("notes")), Message::AccountSignOut);
+        assert_eq!((error(&rt), accounts(&desk)), (None, vec![ConnectionState::Disconnected]));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, sign_in]);
+        assert!(offers(&rt, "docs", "test") && offers(&rt, "notes", "authorize"));
     }
 
     /// The engine that asks the host in these tests.

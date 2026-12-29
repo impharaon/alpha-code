@@ -108,6 +108,26 @@ impl ExtensionsScope {
             Step::GoesOn
         })
     }
+
+    /// Signs the user out of the connector `part` of the package `key`.
+    pub(super) fn sign_out_connector(&self, press: Press, key: PackageKey, part: String) -> Job<Self> {
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.sign_out(&key, &part);
+        self.step(press, ask, move |own, pending, effects| {
+            let lane = own.outside_lane(LaneName::Cloud);
+            effects.go_on(press.outside(
+                lane,
+                move || pending.run(),
+                move |own, out, effects| {
+                    let record = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                        host.record_sign_out(out, clock.now_utc())
+                    };
+                    effects.go_on(own.step(press, record, |_, (), _| Step::Ends(None)));
+                    Step::GoesOn
+                },
+            ));
+            Step::GoesOn
+        })
+    }
 }
 
 impl Own<'_, ExtensionsScope> {

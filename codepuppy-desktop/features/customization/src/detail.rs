@@ -68,7 +68,7 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let mut badge = Vec::new();
         let mut failed_at = None;
         let mut its = package.status;
-        if let Some(ConnectorView { transport, status, needs, failed_at: reason }) = part.connector {
+        if let Some(ConnectorView { transport, status, needs, is_signed_in, failed_at: reason }) = part.connector {
             its = status;
             let part_at = part_index(at, index);
             let (name, words, press) = match needs {
@@ -80,7 +80,10 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
                 }
                 None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
             };
-            if is_on {
+            if is_on && is_signed_in && needs.is_none() {
+                let title = list::said(&say, &part.title);
+                control.insert(0, account::menu(props, &key, &title, part_at, package.is_busy));
+            } else if is_on {
                 let way_on = Button::ghost(format!("{key}:{name}"), words).sm().busy(package.is_busy);
                 control.insert(0, way_on.press(press).into());
             }

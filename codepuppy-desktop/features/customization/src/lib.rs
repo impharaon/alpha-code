@@ -10,6 +10,7 @@ use codepuppy_ui::components::{Stack, Status, Toast, ToastLook, Toasts};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, Locale, Message, Node, UiIntent, nodes};
 
+mod account;
 mod builtin;
 mod card;
 pub mod cloud_task;
@@ -246,6 +247,8 @@ pub struct ConnectorView {
     pub status: RuntimeStatus,
     /// What gets it going.
     pub needs: Option<ConnectorNeed>,
+    /// The user is signed in with its service.
+    pub is_signed_in: bool,
     /// What it failed at, where that is known.
     pub failed_at: Option<Message>,
 }
@@ -605,6 +608,15 @@ pub enum FeatureAction {
         item: ItemRef,
         part: Option<String>,
     },
+    /// Signs in to this connector with another account, which takes the place of the one there is.
+    ChangeConnectorAccount {
+        item: ItemRef,
+        part: String,
+    },
+    SignOutConnector {
+        item: ItemRef,
+        part: String,
+    },
     /// Tests this connector, or without one all of them.
     TestConnection {
         item: ItemRef,
@@ -672,6 +684,8 @@ impl FeatureAction {
             | Self::TogglePart { .. }
             | Self::Uninstall(_)
             | Self::AuthorizeConnector { .. }
+            | Self::ChangeConnectorAccount { .. }
+            | Self::SignOutConnector { .. }
             | Self::ResetQuarantine(_)
             | Self::RefreshCatalog
             | Self::ReadAgain
@@ -715,6 +729,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
     own.or_else(|| options::intent_action(props, intent))
+        .or_else(|| account::intent_action(props, intent))
         .or_else(|| own_connector::intent_action(props, intent))
         .or_else(|| foreign::intent_action(props, intent))
         .or_else(|| builtin::intent_action(props, intent))

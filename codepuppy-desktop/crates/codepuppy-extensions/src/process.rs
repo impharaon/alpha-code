@@ -145,7 +145,7 @@ pub fn local_process(
     let mut environment = fill.told()?;
     environment.extend(own);
     if let Some(mirrors) = around.mirrors.filter(|_| DownloadMirrors::serve(entry, package.is_bundled)) {
-        mirrors.tell(&mut environment, around.variable);
+        mirrors.tell(&mut environment);
     }
     let timeouts = timeouts(entry, filled.first());
     Ok(LocalProcess { command: filled, folder, environment, timeouts })

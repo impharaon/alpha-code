@@ -16,6 +16,7 @@
 //! switched on for whoever uses it here, and off again when nobody does any more.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -41,9 +42,11 @@ use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::definition::ConnectorEndpoint;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
+use codepuppy_extensions::mirrors::OwnSettings;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
 use codepuppy_extensions::standing::Works;
+use codepuppy_platform::filesystem::read_named_file;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
@@ -84,6 +87,8 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 const CONNECT_POLL: Duration = Duration::from_millis(200);
 /// How long the engine may take to connect one (`packages/core/src/mcp/client.ts`).
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+/// No file of settings of a package manager is larger.
+const SETTINGS_MAX: u64 = 1024 * 1024;
 /// Where a connector with a sign-in points while its package is out of use. Nothing answers there, and the
 /// extension takes the address for a connector that is switched off (`NEUTRALIZED_MCP_SERVER` of
 /// `packages/ext/host/main/mcp-default-deny.ts`). To disconnect it would sign the user out.
@@ -215,6 +220,12 @@ fn process_of(
         options: &package.options,
         needs: &package.secrets,
     };
+    let text = |file: &Path| {
+        let (_, content) = read_named_file(file, SETTINGS_MAX).ok()?;
+        String::from_utf8(content).ok()
+    };
+    let user = OwnSettings { folder: Path::new(folder.as_str()), variable, file: &text };
+    let mirrors = mirrors.map(|mirrors| mirrors.left_open_by(&user));
     let around = Surroundings {
         project: folder.as_str(),
         version: package
@@ -225,7 +236,7 @@ fn process_of(
         credentials,
         variable,
         app,
-        mirrors: *mirrors,
+        mirrors: mirrors.as_ref(),
     };
     let LocalProcess { command, folder, environment, timeouts } =
         local_process(&launch.entry()?.entry, of, &around).ok()?;

@@ -930,6 +930,36 @@ fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_o
     assert!(engine.said.lock().unwrap().runs.as_ref().unwrap().held.is_empty());
 }
 
+/// Where the settings of a project name a registry, npm takes that one there: what is told by a variable would count
+/// over it.
+#[test]
+fn a_connector_downloads_from_where_the_user_set_it_to_and_else_from_where_the_application_says() {
+    let shop = std::env::temp_dir().join("cp-connectors-registry").join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.with_file_name(".npmrc"), "registry=https://own.example/\n").unwrap();
+    let shop: &'static str = String::leak(shop.to_str().unwrap().to_owned());
+    let runs = Runs { folders: vec![shop, "/other"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("registries", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (_, context) = launch_of(&desk);
+    let in_china = ConnectorLaunch {
+        mirrors: DownloadMirrors::of("zh"),
+        ..process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"))
+    };
+    let used = ConnectorLaunch { directory: Some(CanonicalDirectory::new("/other").unwrap()), ..in_china.clone() };
+    launcher.launch(&used, &context).unwrap();
+    launcher.follow(&[turn_of(&in_china, true)], std::slice::from_ref(&in_china));
+    let told = |folder: &str| {
+        let engine = engine.said.lock().unwrap();
+        let config = engine.runs.as_ref().unwrap().config(folder, "notes").unwrap();
+        ["npm_config_registry", "PIP_INDEX_URL"].map(|name| config["environment"].get(name).cloned())
+    };
+    let (npm, python) = ("https://registry.npmmirror.com", "https://pypi.tuna.tsinghua.edu.cn/simple");
+    assert_eq!(told("/other"), [Some(json!(npm)), Some(json!(python))]);
+    assert_eq!(told(shop), [None, Some(json!(python))]);
+}
+
 #[test]
 fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_the_users_own_alone() {
     let site = CanonicalDirectory::new("/work/site").unwrap();

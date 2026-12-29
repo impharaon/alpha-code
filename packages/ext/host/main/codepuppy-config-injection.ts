@@ -473,6 +473,7 @@ export function injectCodePuppyConfig(
       codepuppyConfigPath: codepuppyJsoncPath(),
       userConfigDir: bootstrap.paths.engineConfigDirectory,
       injectedMcpNames,
+      remoteIsTheUsers: bootstrap.ownConnectors?.inUserConfig,
     })
 
     // 显式槽与模型底表:main 在 fork 前写好的那两个文件(engine-explicit-config.ts);这里只推出路径,底表以文件在缺为准。

@@ -324,6 +324,13 @@ test("model timeouts are a strict same-build bootstrap field", () => {
   expect(() => parseCodePuppyBootstrap({ ...valid(), modelTimeouts: { headersMs: 0, chunkMs: 1 } })).toThrow(CodePuppyBootstrapError)
 })
 
+test("the place of the user's own remote connectors is their file only where the host says so", () => {
+  const fields = { ownConnectors: { inUserConfig: true } }
+  expect(parseCodePuppyBootstrap({ ...valid(), ...fields })).toMatchObject(fields)
+  expect(parseCodePuppyBootstrap(valid()).ownConnectors).toBeUndefined()
+  expect(failure({ ...valid(), ownConnectors: { inUserConfig: false } }).path).toBe("ownConnectors.inUserConfig")
+})
+
 // #1896: the BYOK output-cap readings are retired — the real output limit reaches the engine from the applied BYOK catalog
 // as each model's `limit.output`. A document still carrying the field is a different build's document and is rejected.
 test("byokOutputCaps is no longer a bootstrap field", () => {

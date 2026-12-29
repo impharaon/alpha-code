@@ -2,8 +2,8 @@
 // 用户全局 opencode 配置是外部输入面。sidecar fork 时只枚举引擎真实的全局配置目录,
 // 把不在 alpha 治理集的 mcp 以中和条目(`disabled:true`,见 NEUTRALIZED_MCP_SERVER)写进注入配置;
 // 治理内 server 不复制、不改写。项目配置面、上游 MCP 实现均不动。
-// `#1381`:codepuppy.jsonc 自己的 `type:"remote"` 条目同样压成中和条目(除非它正是本轮从真源注入的名字)——
-// 见函数体内的说明。
+// `#1381`:codepuppy.jsonc 自己的 `type:"remote"` 条目同样压成中和条目(除非它正是本轮从真源注入的名字,或那份文件本身就是
+// 真源,如原生端)—— 见函数体内的说明。
 //
 // `#1667`:枚举的目录 = sidecar 经 `start()` 的 `config.directory` 交给引擎的那一个(engine-paths.ts 的
 // engineGlobalConfigDirectory,同一个函数)。读取/解析逐文件 best-effort,任何坏文件只
@@ -38,6 +38,11 @@ export function injectMcpDefaultDeny(
     userConfigDir: string
     /** 本轮 injectCodePuppyConfig 新放入 config.mcp 的名称;不得把继承 env 当成治理来源。 */
     injectedMcpNames?: Iterable<string>
+    /**
+     * `codepuppyConfigPath` 就是用户自己的远程连接器的真源(启动文档的 `ownConnectors`,原生端):`#1381` 的两条前提都不成立 ——
+     * 围栏内写不了那份文件,也没有别处记着它们 —— 所以里面的远程条目与本地条目一样是用户写的,照原样连。
+     */
+    remoteIsTheUsers?: boolean
     /** 仅测试注入;生产固定同步读盘,与 sidecar fork 注入时序一致。 */
     readFile?: (file: string) => string
     logError?: (message: string) => void
@@ -69,7 +74,7 @@ export function injectMcpDefaultDeny(
     // 已治理的连接器启用。本地条目一字不动:它们不需要出网授权,仍是 codepuppy.jsonc 的正当居民。
     const injected = new Set(options.injectedMcpNames ?? [])
     const codepuppyRemote = Object.entries(codepuppyMcp)
-      .filter(([, leaf]) => asRecord(leaf).type === "remote")
+      .filter(([, leaf]) => !options.remoteIsTheUsers && asRecord(leaf).type === "remote")
       .map(([name]) => name)
     const governed = new Set([...Object.keys(codepuppyMcp).filter((name) => !codepuppyRemote.includes(name)), ...injected])
     const denied = [...globalNames].filter((name) => !governed.has(name)).sort()

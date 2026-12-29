@@ -2582,7 +2582,8 @@ impl ExtensionsHost {
             _ => {}
         }
         let previous = self.committed.packages.iter().find(|row| row.key == key);
-        let is_listed = set.is_some();
+        // The packages of the app itself are of the catalogue and come without a publication.
+        let is_listed = set.is_some() || account.is_none();
         let others = self.committed.packages.iter().filter(|row| row.key.scope == key.scope && row.key != key);
         // What the catalogue lists is made to go together.
         let others = others.filter(|row| !(is_listed && row.is_from_catalog)).flat_map(|row| &row.components);
@@ -2610,7 +2611,7 @@ impl ExtensionsHost {
             } else {
                 DesiredState::Disabled
             },
-            install_metadata_json: is_listed.then(|| {
+            install_metadata_json: set.is_some().then(|| {
                 json!({ "installChannel": { "kind": "catalog", "catalogId": definition.id.as_str() } }).to_string()
             }),
             preinstalled: *scope == LedgerScope::Global

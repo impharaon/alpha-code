@@ -510,3 +510,127 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
         is_entry_only: false,
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use codepuppy_cloud::TaskOrder;
+    use codepuppy_contracts::entities::CanonicalDirectory;
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    use super::*;
+
+    fn run(phase: RunPhase, delivery: Option<Delivery>) -> RunActivity {
+        let folder = CanonicalDirectory::new("/work/alpha").unwrap();
+        RunActivity {
+            request_id: RequestId::new("req_1").unwrap(),
+            account: AccountId::new("a").unwrap(),
+            tool: FirstPartyCloudTool::Dispatch,
+            job: Some(CloudJobId::new("job_1").unwrap()),
+            phase,
+            kind: Some(String::from("research")),
+            created_at: UtcTimestamp::from_epoch_millis(0),
+            order: Some(TaskOrder { kind: None, folder, session: None }),
+            request_body: None,
+            failure: None,
+            ended_at: None,
+            delivery,
+            answer: None,
+            saved_files: Vec::new(),
+            is_stopping: false,
+        }
+    }
+
+    /// What it says while it runs, or where what it made is.
+    type Step = Result<Message, Option<String>>;
+    type InTheWay = Option<(ChoiceLabel, Option<CloudTaskWay>)>;
+
+    /// How far the form of `run` is, in short.
+    fn says(run: &RunActivity) -> (Step, InTheWay) {
+        let (step, failure) = step_of_run(run, false, false);
+        let step = match step {
+            CloudTaskStep::Running { said, .. } => Ok(said),
+            CloudTaskStep::Done { folder, .. } => Err(Some(folder)),
+            CloudTaskStep::Open | CloudTaskStep::Sending => Err(None),
+        };
+        (step, failure.map(|failure| (failure.words, failure.way)))
+    }
+
+    #[test]
+    fn a_form_says_how_far_its_task_is_and_what_came_in_its_way() {
+        use JobPhase::{Blocked, Cancelled, Cancelling, Completed, Failed, Queued, Running};
+        let (retry, over) = (Some(CloudTaskWay::Retry), Err(None));
+        let of_job = Err(Some(String::from("/work/alpha/.codepuppy/runs/job_1")));
+        let no_space = Delivery::LocalBlocked(LocalIoFailure::Write(DiskFailure::NoSpace));
+        let queued = (Ok(Message::CloudTaskQueued), None);
+        let works = (Ok(Message::CloudTaskProgress), None);
+        let fetched = (Ok(Message::CloudTaskCompleted), None);
+        let ended = |words: Message, way| (over.clone(), Some((ChoiceLabel::from(words), way)));
+        for (phase, delivery, expected) in [
+            (RunPhase::Accepted, None, queued.clone()),
+            (RunPhase::Job(Queued), None, queued),
+            (RunPhase::Job(Running), None, works.clone()),
+            (RunPhase::Job(Blocked), None, works.clone()),
+            (RunPhase::Job(Cancelling), None, works),
+            (RunPhase::Job(Completed), None, fetched.clone()),
+            (RunPhase::Job(Completed), Some(Delivery::Fetching), fetched.clone()),
+            (RunPhase::Job(Completed), Some(Delivery::Retrying), fetched.clone()),
+            (RunPhase::Job(Completed), Some(Delivery::Gone), fetched),
+            (RunPhase::Job(Completed), Some(Delivery::Saved), (of_job, None)),
+            (RunPhase::Job(Completed), Some(no_space), ended(Message::WorkspaceDiskFull, retry)),
+            (RunPhase::Job(Completed), Some(Delivery::Failed), ended(Message::CloudTaskSaveFailed, retry)),
+            (RunPhase::Job(Failed), None, ended(Message::CloudTaskRunFailed, None)),
+            (RunPhase::Job(Cancelled), None, ended(Message::CloudTaskRunFailed, None)),
+            (RunPhase::Job(Failed), Some(Delivery::Gone), ended(Message::CloudTaskGone, None)),
+            (RunPhase::NotReceived, None, ended(Message::CloudTaskUnreachable, None)),
+            (RunPhase::Unconfirmed, None, ended(Message::CloudTaskUnknownSend, retry)),
+            (RunPhase::Answered, Some(Delivery::Fetching), ended(Message::CloudTaskSaveFailed, retry)),
+            (RunPhase::Answered, Some(Delivery::Gone), ended(Message::CloudTaskGone, None)),
+            (RunPhase::Answered, None, (over.clone(), None)),
+        ] {
+            assert_eq!(says(&run(phase, delivery)), expected, "{phase:?} {delivery:?}");
+        }
+        for (code, words, way) in [
+            ("unauthorized", Message::CloudTaskSignInFirst, Some(CloudTaskWay::SignIn)),
+            ("account_allowance_exhausted", Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
+            ("account_wallet_insufficient", Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
+            ("account_suspended", Message::CloudTaskSuspended, None),
+            ("pipeline_kind_retired", Message::CloudTaskRetired, None),
+            ("pipeline_input_invalid", Message::CloudTaskChanged, None),
+            ("dispatch_dead", Message::CloudTaskRunFailed, None),
+        ] {
+            let failed = RunActivity { failure: Some(code.to_owned()), ..run(RunPhase::Job(Failed), None) };
+            assert_eq!(says(&failed), ended(words, way), "{code}");
+        }
+    }
+
+    /// Where the results are: the first file of what was answered at once, and the folder of the task of any other.
+    #[test]
+    fn a_form_names_where_the_results_are_as_far_as_they_are_here() {
+        let files = vec![String::from("a.png"), String::from("b.png")];
+        let has = |phase, delivery| RunActivity { saved_files: files.clone(), ..run(phase, delivery) };
+        let failed = Some(Delivery::Failed);
+        let completed = RunPhase::Job(JobPhase::Completed);
+        let place = |run: &RunActivity| says(run).0.unwrap_err();
+        assert_eq!(place(&has(RunPhase::Answered, failed)).as_deref(), Some("/work/alpha/a.png"));
+        assert_eq!(place(&has(completed, failed)).as_deref(), Some("/work/alpha/.codepuppy/runs/job_1"));
+        let told = |order| RunActivity { answer: Some(String::from("so")), order, ..run(RunPhase::Answered, None) };
+        assert_eq!(place(&told(None)).as_deref(), Some(""), "a text is nowhere");
+        assert_eq!(place(&RunActivity { order: None, ..has(completed, failed) }), None);
+    }
+
+    #[test]
+    fn a_task_that_is_to_end_says_so_while_the_cloud_works_on_it() {
+        let cancel = |run: &RunActivity, is_asked| match step_of_run(run, false, is_asked).0 {
+            CloudTaskStep::Running { cancel, .. } => cancel,
+            other => panic!("{other:?}"),
+        };
+        let works = run(RunPhase::Job(JobPhase::Running), None);
+        let stops = RunActivity { is_stopping: true, ..works.clone() };
+        let seen = [cancel(&works, false), cancel(&works, true), cancel(&stops, true), cancel(&stops, false)];
+        let (asked, stopping) = (CloudTaskCancel::Asked, CloudTaskCancel::Stopping);
+        assert_eq!(seen, [CloudTaskCancel::No, asked, stopping, stopping]);
+        let fetched = run(RunPhase::Job(JobPhase::Completed), Some(Delivery::Fetching));
+        assert_eq!(cancel(&fetched, true), CloudTaskCancel::Over);
+    }
+}

@@ -85,3 +85,45 @@ impl Drop for HeldUploads {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A file is there for the transport while its upload runs, says how much of it has left, and is told of once.
+    #[test]
+    fn a_file_is_on_the_shelf_while_it_is_held_and_is_told_of_once() {
+        let (shelf, told) = (Arc::<UploadShelf>::default(), Arc::<AtomicUsize>::default());
+        let file: Arc<[u8]> = Arc::from(&b"a clip"[..]);
+        let digest = Sha256Digest::hash_bytes(&file);
+        assert_eq!((shelf.file(&digest), shelf.sent(&digest)), (None, None));
+
+        let hears = Arc::clone(&told);
+        let held =
+            Arc::clone(&shelf).hold_one(Arc::clone(&file), Box::new(move || _ = hears.fetch_add(1, Ordering::SeqCst)));
+        assert_eq!((shelf.sent(&digest), told.load(Ordering::SeqCst)), (Some((0, 6)), 0));
+        assert_eq!([shelf.file(&digest), shelf.file(&digest)], [Some(Arc::clone(&file)), Some(file)]);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        shelf.left(&digest, 4);
+        assert_eq!(shelf.sent(&digest), Some((4, 6)));
+
+        drop(held);
+        assert_eq!((shelf.file(&digest), shelf.sent(&digest)), (None, None));
+        shelf.left(&digest, 6);
+        assert_eq!(shelf.sent(&digest), None, "what is over says nothing any more");
+    }
+
+    #[test]
+    fn letting_go_of_one_upload_leaves_the_files_of_another() {
+        let shelf = Arc::<UploadShelf>::default();
+        let [one, other]: [Arc<[u8]>; 2] = [&b"one"[..], &b"other"[..]].map(Arc::from);
+        let first = Arc::clone(&shelf).hold([Arc::clone(&one)]);
+        let _second = Arc::clone(&shelf).hold([Arc::clone(&other)]);
+        drop(first);
+        let is_there = [one, other].map(|file| shelf.file(&Sha256Digest::hash_bytes(&file)).is_some());
+        assert_eq!(is_there, [false, true]);
+    }
+}

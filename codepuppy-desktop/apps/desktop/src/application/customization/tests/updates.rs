@@ -133,7 +133,8 @@ fn all_that_is_newer_is_brought_one_after_the_other() {
     let (desk, mut rt) = desk("newer-all");
     desk.web.put(REPOSITORY, recorded("opencode/superpowers/selection.tar.gz"));
     write(&desk, ".opencode/plugins/notes.js", "export const Notes = async () => ({})\n");
-    let offers = [Offer::connector(false), Offer::next()];
+    // One the app came with is brought by itself, and nobody has to want it.
+    let offers = [Offer::connector(false), Offer::next()].map(Offer::of_others);
     desk.web.publish(1, &offers[..1]);
     press(&mut rt, CHECK);
     assert_eq!(notice(&rt).as_deref(), Some("发现 2 个可更新"));
@@ -160,6 +161,7 @@ fn all_that_is_newer_is_brought_one_after_the_other() {
         assert!(asked.len() < 4, "{asked:?}");
         // The user does not want the first.
         let answer = if asked.len() == 1 { "customization/consent:deny" } else { "customization/consent:allow" };
+        settle(&mut rt);
         press_only(&mut rt, answer);
         until(&mut rt, "it is still asked", |rt| props_of(rt).consent.is_none_or(|now| now.item != consent.item));
     }

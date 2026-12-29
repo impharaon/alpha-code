@@ -120,6 +120,64 @@ pub(super) fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0, |sum, byte| sum >> 8 ^ TABLE[usize::from(sum as u8 ^ byte)])
 }
 
+/// `picture` as a file whose pixels stand there as they are: this is for the few whose own file is gone, and packs
+/// nothing.
+pub(super) fn encode(picture: &Picture) -> Option<Vec<u8>> {
+    /// What one part of the pixels has at most (RFC 1951, 3.2.4).
+    const MOST: usize = 0xffff;
+    let [width, height] = [picture.width, picture.height].map(|side| side as usize);
+    if picture.rgba.is_empty() || held([width, height, 4])? != picture.rgba.len() {
+        return None;
+    }
+    let is_clear = picture.rgba.iter().skip(3).step_by(4).any(|alpha| *alpha != OPAQUE);
+    let (kind, taken) = if is_clear { (6, 4) } else { (2, 3) };
+    let mut lines = Vec::with_capacity(held([height, width * taken + 1])?);
+    for row in picture.rgba.chunks_exact(width * 4) {
+        // No filter.
+        lines.push(0);
+        lines.extend(row.as_chunks::<4>().0.iter().flat_map(|pixel| &pixel[..taken]));
+    }
+
+    let mut packed = Vec::with_capacity(lines.len() + lines.len() / 1024 + 16);
+    packed.extend([0x78, 0x01]);
+    let mut parts = lines.chunks(MOST).peekable();
+    while let Some(part) = parts.next() {
+        let length = part.len() as u16;
+        packed.push(u8::from(parts.peek().is_none()));
+        packed.extend(length.to_le_bytes());
+        packed.extend((!length).to_le_bytes());
+        packed.extend_from_slice(part);
+    }
+    packed.extend(adler32(&lines).to_be_bytes());
+
+    let mut head = [picture.width.to_be_bytes(), picture.height.to_be_bytes()].concat();
+    head.extend([8, kind, 0, 0, 0]);
+    let mut file = SIGNATURE.to_vec();
+    for (name, data) in [(b"IHDR", &head), (b"IDAT", &packed), (b"IEND", &Vec::new())] {
+        file.extend(u32::try_from(data.len()).ok()?.to_be_bytes());
+        let from = file.len();
+        file.extend_from_slice(name);
+        file.extend_from_slice(data);
+        file.extend(crc32(&file[from..]).to_be_bytes());
+    }
+    Some(file)
+}
+
+/// The sum at the end of what is packed (RFC 1950, 8.2).
+pub(super) fn adler32(bytes: &[u8]) -> u32 {
+    const MODULUS: u32 = 65_521;
+    let (mut low, mut high) = (1_u32, 0_u32);
+    // So many can be added before a sum is too large for its place.
+    for part in bytes.chunks(5_552) {
+        for byte in part {
+            low += u32::from(*byte);
+            high += low;
+        }
+        (low, high) = (low % MODULUS, high % MODULUS);
+    }
+    high << 16 | low
+}
+
 /// Decodes a whole picture; one that is cut or altered decodes to nothing.
 pub(super) fn decode(bytes: &[u8], cancel: &CancellationToken) -> Option<Picture> {
     let mut rest = bytes.strip_prefix(SIGNATURE)?;

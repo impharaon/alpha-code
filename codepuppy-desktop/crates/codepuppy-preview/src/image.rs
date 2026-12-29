@@ -156,6 +156,11 @@ pub fn decode_icon(source: &[u8]) -> Option<Picture> {
     png::decode(source, &CancellationToken::default())
 }
 
+/// `picture` as a PNG, as large as its pixels are. `None` when these are not as many as it says.
+pub(crate) fn png_of(picture: &Picture) -> Option<Vec<u8>> {
+    png::encode(picture)
+}
+
 /// The bytes of a buffer of these factors; `None` when it would take more than [`MAX_HELD_BYTES`].
 fn held<const N: usize>(factors: [usize; N]) -> Option<usize> {
     let bytes = factors.into_iter().try_fold(1_usize, usize::checked_mul)?;
@@ -517,6 +522,24 @@ pub(crate) mod tests {
     pub(crate) fn bytes_of(hexadecimal: &str) -> Vec<u8> {
         let digits: Vec<char> = hexadecimal.chars().filter(|digit| !digit.is_whitespace()).collect();
         digits.chunks(2).map(|pair| u8::from_str_radix(&pair.iter().collect::<String>(), 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_picture_is_written_as_a_png_that_has_its_pixels() {
+        // More than one part of a file can hold, with and without anything one looks through.
+        for is_clear in [false, true] {
+            let noise = (0..200_u32 * 150 * 4).map(|at| {
+                if at % 4 == 3 && (!is_clear || at < 400) { 255 } else { (at.wrapping_mul(2_654_435_761) >> 24) as u8 }
+            });
+            let picture = Picture { width: 200, height: 150, rgba: noise.collect::<Vec<u8>>().into() };
+            let file = png_of(&picture).unwrap();
+            assert_eq!(file.len() < picture.rgba.len(), !is_clear, "what every pixel says is left out");
+            assert_eq!(decode_icon(&file), Some(picture));
+        }
+        for wrong in [vec![0; 7], Vec::new()] {
+            assert_eq!(png_of(&Picture { width: 2, height: 1, rgba: wrong.into() }), None);
+        }
+        assert_eq!(png::adler32(b"Wikipedia"), 0x11e6_0398);
     }
 
     #[test]

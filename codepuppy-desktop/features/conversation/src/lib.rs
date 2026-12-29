@@ -388,6 +388,8 @@ pub struct ToolCardView {
     pub source: ToolSourceView,
     /// What the call is about; `None` for a tool only its name is shown of.
     pub summary: Option<String>,
+    /// The file it was to change or write. The words above are none to open it by.
+    pub file: Option<String>,
     /// What the model says a command is for.
     pub purpose: Option<String>,
     /// Why it failed, in the words of the tool, and as far as that is known in ours.

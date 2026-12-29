@@ -3253,7 +3253,13 @@ fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
     ready_to_chat(&world, &mut rt, "acct_a");
     let session = send(&world, &mut rt, "write it down");
     let name = "100% #1?.txt";
-    std::fs::write(Path::new(world.directory().as_str()).join(name), "the numbers add up").unwrap();
+    // Two whose names differ in nothing one sees in a line of words.
+    let (changed, beside) = ("docs/Q1  plan.md", "docs/Q1 plan.md");
+    let root = PathBuf::from(world.directory().as_str());
+    std::fs::create_dir(root.join("docs")).unwrap();
+    for (name, says) in [(name, "the numbers add up"), (changed, "the new plan"), (beside, "the plan of last year")] {
+        std::fs::write(root.join(name), says).unwrap();
+    }
     {
         let mut engine = world.engine.state();
         let location = engine.chats[&session].location.clone();
@@ -3270,9 +3276,11 @@ fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
                 "authority": { "kind": "not-asserted" } })
         };
         let writes = json!({ "path": name, "content": "the numbers add up" });
+        let changes = json!({ "path": changed, "oldString": "an old", "newString": "the new" });
         let sends = json!({ "agent": "general", "description": "Checks files", "prompt": "check" });
         for (id, tool, input, metadata) in [
             ("call_w", "write", writes, json!({ "codepuppyDisplay": own("write") })),
+            ("call_e", "edit", changes, json!({ "codepuppyDisplay": own("edit") })),
             (
                 "call_s",
                 "subagent",
@@ -3285,6 +3293,13 @@ fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
             tells("session.tool.success", json!({ "id": id, "metadata": metadata }));
         }
     }
+    // A turn that runs lists the last ones, and those before them behind a line.
+    let earlier = |rt: &Runtime<WindowShell>| {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":steps:all"))
+    };
+    until(&mut rt, "the line for the first ones", |rt| earlier(rt).is_some());
+    let line = earlier(&rt).unwrap();
+    press(&mut rt, &line);
     let opens = |rt: &mut Runtime<WindowShell>, call: &str, words: &str| {
         let step = format!("conversation/item-tool:{call}");
         until(rt, call, |rt| element(rt, &step).is_some());
@@ -3294,11 +3309,13 @@ fn a_step_opens_the_file_it_wrote_and_the_chat_it_began() {
         assert_eq!(label_of(rt, &button).as_deref(), Some(words));
         press(rt, &button);
     };
-    opens(&mut rt, "call_w", "Open in panel");
-    until(&mut rt, "the file", |rt| {
-        rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains("the numbers add up")))
-    });
-    go(&mut rt, Surface::Conversation);
+    for (call, says) in [("call_w", "the numbers add up"), ("call_e", "the new plan")] {
+        opens(&mut rt, call, "Open in panel");
+        until(&mut rt, "the file", |rt| {
+            rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains(says)))
+        });
+        go(&mut rt, Surface::Conversation);
+    }
     opens(&mut rt, "call_s", "Open subsession");
     until(&mut rt, "the chat of the subagent", |rt| {
         let chat = host_of(rt).chat(id_of(rt)).and_then(|chat| chat.session);

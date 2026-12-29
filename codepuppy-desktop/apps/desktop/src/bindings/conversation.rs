@@ -416,6 +416,7 @@ fn tool_card(
         name: if name.is_empty() { String::from("?") } else { name },
         source: tool_source(tool, owner),
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
+        file: tool.facts.file.as_deref().cloned(),
         purpose: tool.facts.purpose.as_deref().map(str::to_owned),
         error: tool.facts.error.clone(),
         cause: tool.facts.cause.as_deref().cloned(),

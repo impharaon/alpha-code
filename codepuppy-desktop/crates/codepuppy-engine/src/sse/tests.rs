@@ -791,7 +791,7 @@ fn facts_of(tool: &str, input: Value, end: Value) -> CallFacts {
         json!({ "id": "msg_b", "type": "assistant", "time": { "created": 1, "completed": 2 }, "content": [part] });
     let history = project_message(&stored, None, &ToolDisplays::default());
     let PartPayload::ToolCall(read) = &history[0].parts[0].payload else { panic!("{history:?}") };
-    let of = |facts: &CallFacts| (facts.result.clone(), facts.made.clone());
+    let of = |facts: &CallFacts| (facts.result.clone(), facts.made.clone(), facts.file.clone());
     assert_eq!(of(&live), of(&read.facts), "the same live and from the history");
     live
 }
@@ -843,6 +843,22 @@ fn a_call_names_the_files_it_made_and_no_other_that_it_changed() {
     assert_eq!(made("patch", json!({}), end(ours("patch", files.clone()))), ["new.md"]);
     let input = json!({ "path": "old.md", "oldString": "a", "newString": "b" });
     assert_eq!(made("edit", input, end(ours("edit", files))), Vec::<String>::new());
+}
+
+/// The shapes are those of `packages/core/src/tool/plugin/{write,edit}.ts`, and of the engine before that.
+#[test]
+fn a_call_names_the_file_it_was_to_change_as_it_was_told_to() {
+    let named = |tool: &str, input: Value, source: &str| {
+        let end = json!({ "content": [{ "type": "text", "text": "ok" }], "metadata": display(source, tool) });
+        facts_of(tool, input, end).file.map(|file| *file)
+    };
+    let path = "docs/Q1  plan.md";
+    for (tool, field) in [("edit", "path"), ("write", "path"), ("multiedit", "filePath"), ("write", "filePath")] {
+        assert_eq!(named(tool, json!({ field: path }), "builtin").as_deref(), Some(path), "{tool} {field}");
+    }
+    assert_eq!(named("read", json!({ "path": path }), "builtin"), None, "it changes nothing");
+    assert_eq!(named("write", json!({ "path": path }), "mcp"), None, "nobody vouches for it");
+    assert_eq!(named("write", json!({ "path": "" }), "builtin"), None);
 }
 
 /// The shapes are those of `packages/core/src/tool/plugin/todo.ts`.

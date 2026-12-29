@@ -82,6 +82,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
     ToolCardView {
         name: text(name),
         summary: about.map(text),
+        file: None,
         purpose: None,
         error: None,
         cause: None,
@@ -860,18 +861,19 @@ fn a_search_opens_to_what_it_found_and_a_page_opens_from_there() {
 /// A step leads to the file it wrote and to the chat of the subagent it sent out, whatever is in the name of the file.
 #[test]
 fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
-    let used = |part: &str, name: &str, about: &str, status| {
-        row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
+    let used = |part: &str, name: &str, file: Option<&str>, status| {
+        let called = card(name, ToolSourceView::Builtin, Some("docs/what it says.md"), status);
+        row(part, TimelineItemView::ToolCard(ToolCardView { file: file.map(text), ..called }))
     };
     let mut task = card("subagent", ToolSourceView::Builtin, Some("核对数字"), ToolStatusView::Done);
     task.chat = Some(Box::new(SessionId::new("ses_child").unwrap()));
     let props = chat(vec![
         asked("msg_1", "改一下"),
-        used("edit", "edit", "docs/100% #1?.md", ToolStatusView::Done),
-        used("write", "write", "/work/out.md", ToolStatusView::Error),
-        used("read", "read", "a.md", ToolStatusView::Done),
+        used("edit", "edit", Some("docs/100%  #1?.md"), ToolStatusView::Done),
+        used("write", "write", Some("/work/out.md"), ToolStatusView::Error),
+        used("read", "read", None, ToolStatusView::Done),
         row("task", TimelineItemView::ToolCard(task)),
-        used("lost", "subagent", "没开始", ToolStatusView::Error),
+        used("lost", "subagent", None, ToolStatusView::Error),
         said("answer", "好了"),
     ]);
     let mut rt = runtime(&props);
@@ -887,7 +889,7 @@ fn a_step_leads_to_the_file_it_wrote_and_to_the_chat_it_began() {
         found
     };
     let file = |link: &str| Some((text("在面板打开"), FeatureAction::OpenLink(text(link))));
-    assert_eq!(leads("edit"), file("./docs/100%25 %231%3F.md"));
+    assert_eq!(leads("edit"), file("./docs/100%25  %231%3F.md"));
     assert_eq!(leads("write"), file("/work/out.md"));
     assert_eq!(leads("read"), None);
     let child = FeatureAction::OpenChat(SessionId::new("ses_child").unwrap());

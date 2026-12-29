@@ -15,6 +15,7 @@ use crate::conversion::{AcceptedConversion, ConversionNotice, ConversionRefusal,
 use crate::declared::{ONE_CONNECTOR_NEEDED, declare};
 use crate::definition::PackageDefinition;
 use crate::facts::PackageFacts;
+use crate::foreign::ExtractedSecret;
 use crate::foreign_import::prepare_foreign_secrets;
 use crate::provenance::InstalledAs;
 use crate::settings::SettingRefusal;
@@ -58,6 +59,12 @@ impl ToInstall {
         let is_said = |field: &String| fields.iter().any(|own| own.field == *field && own.becomes.is_err());
         package.notices.retain(|notice| !notice.field.as_ref().is_some_and(is_said));
         Ok(Self { fields, ..package })
+    }
+
+    /// A `plugin` that is installed in another tool, with the keys that stood in it there.
+    pub fn taken_over(plugin: ConvertedPlugin, stood_in_it: &[ExtractedSecret]) -> Result<Self, PlaceRefusal> {
+        let keys = prepare_foreign_secrets(stood_in_it)?;
+        Ok(Self::accepted(plugin.accept()?, keys))
     }
 
     fn accepted(AcceptedConversion { definition, notices, files }: AcceptedConversion, keys: Keys) -> Self {

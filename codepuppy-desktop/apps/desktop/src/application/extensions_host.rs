@@ -1013,9 +1013,13 @@ impl PackageFiles {
 fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
     let kind = match error {
         CustomizationError::Ledger(PackagesDbError::Storage(storage)) => ForeignInstallErrorKind::Storage(storage),
-        CustomizationError::Setting(_) => ForeignInstallErrorKind::SettingRefusal,
+        CustomizationError::Setting(_) | CustomizationError::Place(PlaceRefusal::Key(_)) => {
+            ForeignInstallErrorKind::SettingRefusal
+        }
         CustomizationError::Ledger(PackagesDbError::ComponentConflict) => ForeignInstallErrorKind::ComponentConflict,
-        CustomizationError::Import(_) | CustomizationError::Refused(_) => ForeignInstallErrorKind::InvalidDefinition,
+        CustomizationError::Import(_) | CustomizationError::Place(_) | CustomizationError::Refused(_) => {
+            ForeignInstallErrorKind::InvalidDefinition
+        }
         _ => ForeignInstallErrorKind::Other,
     };
     ForeignFailure::from_install_error(kind)

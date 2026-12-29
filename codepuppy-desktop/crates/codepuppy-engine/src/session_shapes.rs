@@ -17,13 +17,13 @@ use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_platform::network::cloud::attachment::decoded_size;
-use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
     ReasoningPart, SaidAs, Span, StoppedPart, TextPart, TokenCount,
 };
 use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel};
 use codepuppy_session::tool_result;
+use codepuppy_session::{QueuedPrompt, WaitsThere};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -123,6 +123,15 @@ pub(crate) fn queued_prompt(id: &str, item: &Value) -> Option<QueuedPrompt> {
         text: item.get("payload").and_then(|payload| text(payload, "text")).unwrap_or_default().to_owned(),
         delivery: delivery_of(item)?,
     })
+}
+
+/// What of the user the inbox item `item` is, by whatever name it waits. `None` when it is nothing they asked for.
+pub(crate) fn waits_there(item: &Value) -> Option<WaitsThere> {
+    let id = text(item, "id")?;
+    if text(item, "type")? == "compaction" {
+        return Some(WaitsThere::Summary(InboxItemId::new(id).ok()?));
+    }
+    queued_prompt(id, item).map(WaitsThere::Said)
 }
 
 /// The message a delivered inbox item becomes: its payload under the item's id. `None` when it

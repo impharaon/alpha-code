@@ -557,7 +557,7 @@ fn a_document_that_cannot_be_read_is_none_and_not_one_that_keeps_nothing() {
         assert_eq!(UnsentTexts::decode(damaged), None);
     }
     let read = UnsentTexts::decode(
-        br#"{"v":9,"pressed":3,"drafts":{
+        br#"{"v":10,"pressed":3,"drafts":{
             "1":{"revision":1,"key":{"window":1,"workspace":"ws_1"},"typed":2,"text":"x"},
             "3":{"revision":1,"key":{"window":1,"workspace":"ws_1","session":"ses_1"},"typed":4,"text":""}}}"#,
     )
@@ -1181,7 +1181,7 @@ impl Desk {
                 let (session, item) = (session("ses_1"), InboxItemId::new(id.as_str()).unwrap());
                 let withdraw = OutgoingStep::Withdraw { id: id.clone(), engine, session: session.clone(), item };
                 self.sessions.begin_outgoing_step(&withdraw);
-                self.sessions.settle_outgoing_withdraw(&id, engine, Ok(()));
+                self.sessions.settle_outgoing_withdraw(&id, engine, Ok(()), 0);
                 self.sessions.begin_outgoing_step(&OutgoingStep::Ask { id: id.clone(), engine, session });
                 self.sessions.settle_outgoing_ask(&id, engine, QueuedProbe::Absent, false, 0);
                 return true;

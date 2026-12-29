@@ -551,7 +551,7 @@ impl HostCore {
                 let (g, ctl) = (*engine, EngineControl::CancelQueued { session: session.clone(), item: item.clone() });
                 let Some(l) = self.server.engine().cloned() else {
                     let res = self.server.control().map_or(Err(ControlFailure::EngineOffline), |c| c.control(&ctl));
-                    self.conversation.session.settle_outgoing_withdraw(id, g, res);
+                    self.conversation.session.settle_outgoing_withdraw(id, g, res, now_ms);
                     return true;
                 };
                 let (i1, i2) = (id.clone(), id.clone());

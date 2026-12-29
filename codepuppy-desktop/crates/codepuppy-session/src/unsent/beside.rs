@@ -8,7 +8,6 @@ use codepuppy_contracts::permissions::PermissionTier;
 use super::{Composer, DraftId, KeptDraft, set};
 use crate::composer::{ENGINE_AGENT, Mention, Mentioned};
 use crate::on_its_way::Repeated;
-use crate::outgoing::OutgoingWish;
 use crate::{Draft, DraftKey, GoesOn, ModelPick, ReviewComment, SessionService, Snapshot, SubmissionRecord, unsent};
 
 /// A message that is set aside.
@@ -217,7 +216,7 @@ impl SessionService {
         let Some(id) = self.snapshot.beside_as(key, item) else { return false };
         let Some(kept) = self.snapshot.unsent.drafts.remove(&id) else { return false };
         for repeated in &kept.written.back {
-            if !self.set_outgoing_wish(&repeated.message, OutgoingWish::Drop) {
+            if !self.is_unwanted(&repeated.message) {
                 self.snapshot.submissions.remove(&repeated.message);
                 self.release_unused_latest(&repeated.message);
             }

@@ -22,6 +22,7 @@ use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptS
 
 use crate::comments::{Claim, is_comments};
 use crate::composer::{Looked, MadeKind, SentCommand, mention_parts};
+use crate::left_by_another::Whose;
 use crate::outgoing::{ActiveStep, OutgoingPlace, OutgoingRecord, OutgoingWish, may_call};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 
@@ -58,6 +59,7 @@ impl Repeated {
 pub(crate) struct Unclear {
     /// The press it went out with last.
     pub(crate) pressed: Press,
+    pub(crate) whose: Whose,
     pub(crate) submission: PromptSubmissionSnapshot,
     pub(crate) draft: Draft,
     pub(crate) comments: Claim,
@@ -68,9 +70,9 @@ pub(crate) struct Unclear {
 impl Unclear {
     /// The message `prepared`, of which nobody knows whether it arrived.
     pub(crate) fn of(prepared: PreparedPrompt) -> Self {
-        let PreparedPrompt { pressed, submission, confirmed: draft, comments, repeats, .. } = prepared;
+        let PreparedPrompt { pressed, whose, submission, confirmed: draft, comments, repeats, .. } = prepared;
         let repeats = repeats.into_iter().map(|repeated| repeated.message).collect();
-        Self { pressed, submission, draft, comments, repeats }
+        Self { pressed, whose, submission, draft, comments, repeats }
     }
 
     /// Once it arrived so did what `message` says.
@@ -165,6 +167,14 @@ impl PreparedPrompt {
     fn arrived(&self, messages: &[MessageId]) -> Vec<&Unclear> {
         self.unclear.iter().filter(|earlier| messages.contains(&earlier.submission.message_id)).collect()
     }
+
+    /// Whether one of its files may be what one of `arrived` took along, which only what is in it says.
+    fn has_files_to_read(&self, arrived: &[&Unclear]) -> bool {
+        self.confirmed.revisions.iter().filter(|(_, now)| now.read.is_none()).any(|(url, now)| {
+            let was = arrived.iter().filter_map(|earlier| earlier.draft.revisions.get(url));
+            was.into_iter().any(|was| was.read.is_some() && !was.is_still(*now))
+        })
+    }
 }
 
 /// Has `send` send `prepared` once, and says what came back. `ports` are asked first for what nobody knows the outcome
@@ -186,8 +196,9 @@ pub fn send_what_did_not_arrive(
         };
     }
     let has_arrived = |earlier: &&Unclear| {
-        let command = prepared.commands.get(&earlier.submission.message_id);
-        probe_submission(ports, &earlier.submission, command) == ReconcileOutcome::Accepted
+        let id = &earlier.submission.message_id;
+        prepared.there.contains(id)
+            || probe_submission(ports, &earlier.submission, prepared.commands.get(id)) == ReconcileOutcome::Accepted
     };
     let found: Vec<&Unclear> = prepared.unclear.iter().filter(has_arrived).collect();
     let arrived: Vec<MessageId> = found.iter().map(|earlier| earlier.submission.message_id.clone()).collect();
@@ -318,12 +329,13 @@ impl Snapshot {
         self.latest_submission(key).filter(|sent| !is_another(sent))
     }
 
-    /// The drafts sent from that of `key` that did not arrive yet.
+    /// The drafts sent from that of `key` that did not arrive yet and may be there again.
     pub(crate) fn sent_from<'a>(&'a self, key: &'a DraftKey) -> impl Iterator<Item = &'a Draft> {
         self.outgoing
             .values()
             .filter(move |rec| {
-                !rec.is_in_draft() && !matches!(rec.place, OutgoingPlace::There { .. }) && &rec.key == key
+                let is_out = !rec.is_in_draft() && !matches!(rec.place, OutgoingPlace::There { .. });
+                is_out && rec.wish != OutgoingWish::Drop && &rec.key == key
             })
             .map(|rec| &rec.confirmed)
     }
@@ -358,10 +370,12 @@ impl SessionService {
         let sent = self.snapshot.submissions.get(message).filter(|sent| self.snapshot.came_back(sent))?;
         let is_there = key.session.is_none() || key.session == sent.submission.session_id;
         let runs_on = |of: &Draft| (of.model.clone(), of.variant.clone());
+        // Where none was chosen, the one that is known by now is no choice either.
+        let is_unchosen = sent.confirmed.model.is_none() && !self.snapshot.picked_models.contains_key(key);
         let is_it = is_there
             && sent.submission.directory == *directory
             && sent.comments.part() == comments.part()
-            && runs_on(&sent.confirmed) == runs_on(&self.snapshot.drafts[key]);
+            && (is_unchosen || runs_on(&sent.confirmed) == runs_on(&self.snapshot.drafts[key]));
         (is_it && sent.comments.is_sure).then_some(sent)
     }
 
@@ -397,6 +411,10 @@ impl SessionService {
         });
         record.place = OutgoingPlace::Here { prior_engine };
         record.chat_was = self.snapshot.chat_is(&record);
+        if let Some(chat) = &submission.session_id {
+            self.snapshot.engines.is_asked_whose(chat);
+        }
+        self.snapshot.is_sent_instead_of(&prepared.unclear);
         self.snapshot.outgoing.insert(submission.message_id.clone(), record);
         self.goes_on(key);
         self.snapshot.drafts.remove(key);
@@ -563,7 +581,9 @@ impl SessionService {
         let later = self.snapshot.outgoing.iter().filter(|(_, rec)| repeats_it(rec));
         for (later, rec) in later.map(|(id, rec)| (id.clone(), rec.clone())).collect::<Vec<_>>() {
             let prepared = rec.to_prepared();
-            if rec.is_with_none() {
+            if rec.is_with_none() && prepared.has_files_to_read(&prepared.arrived(&arrived)) {
+                // Its files are read as it goes out, and what is the same is none of it then.
+            } else if rec.is_with_none() {
                 self.earlier_arrived(&later, &arrived);
             } else if rec.is_in_draft() && prepared.without(&prepared.arrived(&arrived)).is_none() {
                 self.gives_way(&later);

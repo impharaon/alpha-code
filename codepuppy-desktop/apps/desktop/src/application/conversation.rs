@@ -1175,14 +1175,12 @@ impl HostCore {
         self.read_history(window, session)
     }
 
-    /// Asks for the history of `session` when this host shows nothing of it yet, could not read it before, or
+    /// Asks for the history of `session` when this host does not have all of it yet, could not read it before, or
     /// heard that the chat is gone. The engine holds it: one that does not run is started for it, off the frame.
     /// It has none of a chat that is [yet to begin](ConversationScope::is_yet_to_begin), and that is not gone.
     fn read_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
         let snapshot = self.conversation.session.snapshot();
-        let shown = snapshot.timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
-            && !snapshot.is_gone(session)
-            && !self.server.is_awaited(session);
+        let shown = snapshot.has_all_of(session) && !snapshot.is_gone(session) && !self.server.is_awaited(session);
         if shown {
             self.usage_due(session);
         }

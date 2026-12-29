@@ -570,6 +570,8 @@ pub struct Snapshot {
     pub media: MediaPrefetchCoordinator,
     /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
     pub chats: BTreeMap<SessionId, KnownChat>,
+    /// Those that began with a message this host sent: whoever listens to the engine heard all of them.
+    pub(crate) begun: BTreeSet<SessionId>,
     /// Chats that were here and are not any more. One that comes back is not among them.
     pub gone: BTreeSet<SessionId>,
     /// The sessions that work for another one, by whom they are.
@@ -894,6 +896,14 @@ impl Snapshot {
 
     pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {
         self.timelines.get(session)
+    }
+
+    /// Whether all that was said in `session` is here: its history was read, or it began here. What only the live stream
+    /// told may begin in the middle of it: a chat goes on by itself before anybody opens it.
+    pub fn has_all_of(&self, session: &SessionId) -> bool {
+        self.timeline(session).is_some_and(|timeline| {
+            !timeline.awaiting_snapshot() && (timeline.is_read() || self.begun.contains(session))
+        })
     }
 
     /// The card of the call that is the part `call` of `message` in `session`.

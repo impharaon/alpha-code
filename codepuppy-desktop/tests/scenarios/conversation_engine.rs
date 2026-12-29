@@ -3491,6 +3491,15 @@ impl Run<'_> {
         });
     }
 
+    /// Waits until the model was asked for `turns` turns.
+    fn waits_to_be_asked(&mut self, turns: usize) {
+        let machine = self.machine;
+        self.wait("the model is asked", |_| {
+            machine.world.clock.advance_millis(50);
+            told(machine).len() == turns
+        });
+    }
+
     /// Waits until the chat says `reply` by itself.
     fn goes_on_with(&mut self, reply: &str) {
         let clock = Arc::clone(&self.machine.world.clock);
@@ -3515,12 +3524,15 @@ impl Run<'_> {
 }
 
 /// The assistant hands a task to the cloud and ends its turn. Once the task is done and its files are here, the chat
-/// goes on with them by itself, once; also where the application was closed meanwhile and the chat is opened again. A
-/// task that failed comes back as well: the assistant has to say so.
+/// goes on with them by itself, once; also where the application was closed meanwhile and the chat is opened again. All
+/// that was said is there, also in a chat that went on before it is opened. A task that failed comes back as well: the
+/// assistant has to say so.
 #[test]
 fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
-    for (is_closed, is_done) in [(false, true), (true, true), (false, false)] {
-        let machine = machine(&format!("chat-cloud-{is_closed}-{is_done}"));
+    for (is_closed, opens_later, is_done) in
+        [(false, false, true), (true, false, true), (true, true, true), (false, false, false)]
+    {
+        let machine = machine(&format!("chat-cloud-{is_closed}-{opens_later}-{is_done}"));
         let mut run = Run::start(&machine);
         run.begins();
         run.hands_to_the_cloud("What is new?");
@@ -3539,8 +3551,17 @@ fn a_chat_goes_on_by_itself_with_what_its_cloud_task_made() {
             machine.world.platform.state().jobs.insert(String::from(job), json!("failed"));
         }
         machine.gateway.says_next("three things came back");
-        let mut run = still_runs.unwrap_or_else(|| Run::starts_again(&machine, &session));
+        let mut run = still_runs.unwrap_or_else(|| {
+            let mut run = Run::start(&machine);
+            if opens_later {
+                run.waits_to_be_asked(3);
+            }
+            run.host.open_chat_session(id_of(&run.rt), Some(session.clone())).unwrap();
+            run
+        });
         run.goes_on_with("three things came back");
+        let said = ["What is new?", "it is on its way", "three things came back"];
+        run.wait("all that was said", |rt| rows(rt) == said);
         let turns = told(&machine);
         let last = turns.last().unwrap();
         assert_eq!((turns.len(), of_tasks(last)), (3, 1), "{turns:?}");

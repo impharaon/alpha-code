@@ -19,7 +19,7 @@ export const LOOKED_THROUGH = [
   "cloud/tasks.rs", "conversation.rs", "conversation/looks.rs", "conversation/page.rs", "customization.rs",
   "customization/project_trust.rs", "customization/sign_in.rs", "customization/sources.rs",
   "data_clear/host.rs", "extensions_host.rs", "extensions_host/chat_installs.rs",
-  "extensions_host/connectors.rs", "extensions_host/hub.rs", "extensions_host/plugin_code.rs",
+  "extensions_host/connectors.rs", "extensions_host/foreign_plugins.rs", "extensions_host/hub.rs", "extensions_host/plugin_code.rs",
   "extensions_host/preinstalled.rs", "extensions_host/project_plugins.rs", "extensions_host/project_trust.rs",
   "frame.rs", "input.rs", "kernel.rs", "memory_worker.rs", "mod.rs", "receipts.rs", "runtimes.rs",
   "settings.rs", "settings/editors.rs", "settings/language.rs", "settings/rows.rs", "settings/shortcuts.rs",

@@ -439,7 +439,7 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
     ["automation.rs", "type Whole = Box<dyn FnOnce(&mut HostCore) + Send>;", "type Whole", "host-core-reach"],
     ["settings.rs", "fn reach(own: &mut Own<'_, AutomationScope>) {\n    own.window(window);\n}", "fn reach", "use-case-state"],
     ["mod.rs", "pub(crate) use self::cloud::CloudScope as Shared;", "as Shared", "use-case-state"],
-    ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}", "mem::take", "use-case-state"],
+    ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n        self.models.is_known();\n    }\n}", "mem::take", "use-case-state"],
     ["startup.rs", "impl HostCore {\n    fn is_known(&self) -> bool {\n        self.models.is_known()\n    }\n}", "fn is_known", "host-core-method"],
     ["runtimes.rs", "impl HostCore {\n    fn leak_runtime(&self) -> bool {\n        self.runtimes.drawn.is_empty()\n    }\n}", "fn leak_runtime", "host-core-method"],
     ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.kernel.lane(LaneName::Files).close();\n    }\n}", "self.kernel.lane", "host-core-reach"],
@@ -447,6 +447,13 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
     const changed = add(file, code)(real)
     expect(found(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])
   }
+  // A listed module covers its folder: the same method without the second use case is found there for where it stands, too.
+  expect(LOOKED_THROUGH).toContain("conversation.rs")
+  const astray = add("conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}")(real)
+  expect(found(astray)).toEqual([
+    expect.stringMatching(/^host-core-method conversation\/sending\.rs:\d+: forget .*touches approvals alone/),
+    expect.stringContaining("use-case-state " + at(astray, "conversation/sending.rs", "mem::take")),
+  ])
 
   // B2 real workspace: mutating reviewed `runtimes_effect` (enforced) voids its digest and fails G5;
   // so does `shows_account`, whose file is enforced as well, via `(self).cloud`. `open_uninstall_help` is in a file that is only observed:

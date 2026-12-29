@@ -554,6 +554,16 @@ pub trait ConnectorLauncher: Send + Sync {
         self.present().into_iter().collect()
     }
 
+    /// Does `work` where no engine is there, and lets none begin before it is done. Returns whether it was. An engine
+    /// that is to start waits for it, so it waits for none.
+    fn between_engines(&self, work: &mut dyn FnMut()) -> bool {
+        let is_free = self.engines().is_empty();
+        if is_free {
+            work();
+        }
+        is_free
+    }
+
     /// How the engine that runs now says each of `on` is, and each connector the user has in the configuration
     /// themselves under a name of `written`. One it has not taken up as it is set now it says nothing of. Runs off the
     /// frame, starts nothing and keeps no engine from ending.
@@ -1447,6 +1457,15 @@ impl ExtensionsHost {
     /// The engine that runs now, for the user.
     pub(super) fn present(&self) -> Option<EngineGeneration> {
         self.services.launcher.as_ref()?.present()
+    }
+
+    fn has_engines(&self) -> bool {
+        self.services.launcher.as_ref().is_some_and(|launcher| !launcher.engines().is_empty())
+    }
+
+    /// Whether newer versions of what this app comes with waited for the engines, and can come now. Says so once.
+    pub(super) fn own_updates_go_on(&mut self) -> bool {
+        self.shelf.own_goes_on(self.has_engines())
     }
 
     fn starts(&self) -> Arc<Starts> {
@@ -2472,7 +2491,19 @@ impl ExtensionsHost {
     /// installed now: not where the user removed it, or somebody else signed in, while its files were on their way.
     pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         self.observe(at);
-        let installed = self.commit_files(&package, at);
+        // One of the catalog that nobody pressed for waits for any engine that began while its files were on their way.
+        let is_unasked = package.set.is_some() && package.order.account.is_none();
+        let launcher = self.services.launcher.clone().filter(|_| is_unasked);
+        let mut installed = Ok(false);
+        let mut commits = || installed = self.commit_files(&package, at);
+        let is_there = match launcher {
+            Some(launcher) => !launcher.between_engines(&mut commits),
+            None => {
+                commits();
+                false
+            }
+        };
+        self.shelf.own_may_come(is_there);
         let answer = package.order.answer;
         if installed == Ok(true) {
             answer.installed();
@@ -2491,10 +2522,6 @@ impl ExtensionsHost {
         let PackageFiles { definition, code, set, keys, order, .. } = package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
         if account.is_some_and(|owner| !self.installs.is_here(owner)) {
-            return Ok(false);
-        }
-        // An engine began to run while a version nobody pressed for was on its way: that waits for its end.
-        if account.is_none() && set.is_some() && self.present().is_some() {
             return Ok(false);
         }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };

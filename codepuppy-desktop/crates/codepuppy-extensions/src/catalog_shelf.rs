@@ -30,6 +30,8 @@ pub struct CatalogShelf {
     trust: Option<CatalogTrustState>,
     /// The publication that holds, with what it lists.
     held: Option<(Arc<CoherentCatalogSet>, Vec<Arc<CatalogPackage>>)>,
+    /// What takes the place of the app's own packages waits for the end of the engines.
+    own_wait: bool,
 }
 
 /// Whether `trust` no longer holds for the publication `set`, which it held for once.
@@ -45,7 +47,7 @@ fn takes_back(
 impl CatalogShelf {
     /// One that goes by `roots`. The default goes by none and never offers anything.
     pub const fn new(roots: Vec<TrustRoot>) -> Self {
-        Self { trust: Some(CatalogTrustState::new(roots)), held: None }
+        Self { trust: Some(CatalogTrustState::new(roots)), held: None, own_wait: false }
     }
 
     /// What a refresh goes on from.
@@ -177,6 +179,18 @@ impl CatalogShelf {
                 && self.is_installable(definition)
                 && preinstalled::asks_nothing(definition, given)
         })
+    }
+
+    /// Whether [what nobody pressed for](Self::own_update) may come now. An engine keeps what it began with: where one
+    /// `is_there`, also one that only starts or has still to end, it waits until none is.
+    pub const fn own_may_come(&mut self, is_there: bool) -> bool {
+        self.own_wait |= is_there;
+        !is_there
+    }
+
+    /// Whether some of that waited and no engine `is_there` any more. Says so once.
+    pub const fn own_goes_on(&mut self, is_there: bool) -> bool {
+        !is_there && std::mem::replace(&mut self.own_wait, false)
     }
 
     /// Whether the package `id`, which came from the catalog, is offered no more, in any version. Before there is a

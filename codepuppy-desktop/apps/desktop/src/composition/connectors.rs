@@ -1085,6 +1085,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         self.0.engine.there()
     }
 
+    fn between_engines(&self, work: &mut dyn FnMut()) -> bool {
+        self.0.engine.between_engines(work)
+    }
+
     fn starts(&self) -> Arc<Starts> {
         self.present().map(|generation| self.0.engine.starts_in(generation)).unwrap_or_default()
     }

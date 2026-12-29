@@ -639,6 +639,17 @@ fn what_takes_the_place_of_a_package_of_the_app_is_newer_and_can_be_installed() 
     assert_eq!(takes(&shelf, "1.0.0"), None);
 }
 
+/// Nobody pressed for it, so it waits for the last engine that is there, and is told once that it can go on.
+#[test]
+fn what_nobody_pressed_for_waits_until_no_engine_is_there() {
+    let mut shelf = CatalogShelf::default();
+    assert_eq!((shelf.own_goes_on(false), shelf.own_may_come(false)), (false, true), "nothing waited");
+    for asks in 1..3 {
+        assert!((0..asks).all(|_| !shelf.own_may_come(true)));
+        assert_eq!([true, false, false].map(|is_there| shelf.own_goes_on(is_there)), [false, true, false], "{asks}");
+    }
+}
+
 /// Takes in `candidate` as a refresh does.
 fn refresh(shelf: &mut CatalogShelf, w: &World, candidate: &CatalogCandidate) -> Result<(), CatalogTrustError> {
     let mut trust = shelf.trust().unwrap().clone();

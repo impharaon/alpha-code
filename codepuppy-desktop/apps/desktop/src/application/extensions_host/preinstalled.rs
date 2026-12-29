@@ -79,10 +79,11 @@ impl ExtensionsHost {
         }
     }
 
-    /// The newer versions of them that the catalog has and that ask the user nothing, still to be fetched. An engine
-    /// that runs keeps what it began with: they wait for its end.
-    pub fn own_updates(&self) -> Vec<PackageFetch> {
-        let Some(roots) = self.roots.as_ref().filter(|_| self.present().is_none()) else { return Vec::new() };
+    /// The newer versions of them that the catalog has and that ask the user nothing, still to be fetched, where they
+    /// [may come](CatalogShelf::own_may_come).
+    pub fn own_updates(&mut self) -> Vec<PackageFetch> {
+        let may_come = self.shelf.own_may_come(self.has_engines());
+        let Some(roots) = self.roots.as_ref().filter(|_| may_come) else { return Vec::new() };
         let own = self.committed.packages.iter().filter(|row| row.preinstalled);
         let updates = own.filter_map(|row| {
             let keys = self.committed.runtime(&row.key).map(|package| &package.secret_refs);

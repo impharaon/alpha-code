@@ -14,7 +14,7 @@ use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::foreign::{
-    ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind, Unread,
+    EntryOutcome, ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind, Unread,
 };
 use codepuppy_extensions::foreign_import::{
     ForeignBatchOutcome, ForeignConflictKind, ForeignImportPhase, ForeignRowProjection, ForeignRowState,
@@ -43,6 +43,7 @@ use feature_customization::{
 };
 
 use super::automation::past_label;
+use super::chat_installs::runs_itself;
 use super::connector_start;
 use super::package_tools::{self, KnownTools};
 use super::settings::not_loaded;
@@ -744,6 +745,7 @@ fn foreign_failure_words(say: &I18nCatalog, failure: ForeignFailure, name: &str)
         ForeignFailure::ProjectClosed => Message::CustomizationForeignFailProjectClosed.into(),
         ForeignFailure::WriteFailed => Message::CustomizationForeignFailWrite.into(),
         ForeignFailure::InvalidDefinition => Message::CustomizationForeignFailInvalid.into(),
+        ForeignFailure::Changed => Message::CustomizationForeignFailChanged.into(),
         ForeignFailure::Removed => say.filled(Message::CustomizationRemoved, name).into(),
     }
 }
@@ -772,7 +774,12 @@ fn foreign_row(say: &I18nCatalog, known: &Known<'_>, row: ForeignRowProjection<'
         ForeignRowState::New => ForeignRowStatus::New,
         ForeignRowState::OwnCode { is_changed } => ForeignRowStatus::OwnCode { is_changed },
     };
-    let mut notes: Vec<ChoiceLabel> = row.conflicts.into_iter().map(|c| conflict_message(c).into()).collect();
+    let runs_itself = match &entry.outcome {
+        EntryOutcome::Importable(item) => runs_itself(&item.runs_itself, say),
+        EntryOutcome::Unimportable(_) => None,
+    };
+    let mut notes: Vec<ChoiceLabel> = runs_itself.map(ChoiceLabel::Text).into_iter().collect();
+    notes.extend(row.conflicts.into_iter().map(|c| ChoiceLabel::from(conflict_message(c))));
     notes.extend(row.missing_env.iter().map(|var| say.filled(Message::CustomizationForeignMissingEnv, var).into()));
     notes.extend(row.unmapped_fields.iter().map(|field| unmapped_words(say, field)));
     let live_status = entry

@@ -2746,6 +2746,10 @@ messages! {
         zh: "该项配置未通过校验，未导入",
         en: "Item did not pass validation; not imported"
     }
+    CustomizationForeignFailChanged = "customization.foreign.fail.changed" {
+        zh: "列出后内容有变化，该项未导入",
+        en: "Content changed since it was listed; item not imported"
+    }
     CustomizationReopen = "customization.reopen" {
         zh: "扩展记录还没恢复，请重新打开应用",
         en: "Your extensions haven’t recovered yet. Reopen the app."

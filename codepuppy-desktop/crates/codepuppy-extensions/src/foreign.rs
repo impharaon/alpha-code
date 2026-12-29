@@ -20,6 +20,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Number, Value, json};
 
 use crate::admission::{LedgerEntryKind, canonical_json};
+use crate::assistant::RunsItself;
 use crate::conversion::frontmatter::frontmatter;
 use crate::conversion::local::{
     CommandSyntax, ConvertedLocal, LocalFile, ServerRefusal, convert_server_with_secrets, convert_with_secrets,
@@ -502,6 +503,8 @@ pub struct ImportableItem {
     /// Rewritten `invocation.agent` when a command targets an agent renamed in the same batch.
     pub resolved_agent: Option<String>,
     pub content_fingerprint: Sha256Digest,
+    /// What of a plugin runs by itself. No other kind has any of it.
+    pub runs_itself: RunsItself,
     /// Where a plugin lies. Its files are read again when it is brought over: the list goes without them.
     pub folder: Option<String>,
 }
@@ -1209,6 +1212,7 @@ fn finalize_entry(
         tool_filter,
         resolved_agent: None,
         content_fingerprint,
+        runs_itself: RunsItself::default(),
         folder: None,
     })
 }

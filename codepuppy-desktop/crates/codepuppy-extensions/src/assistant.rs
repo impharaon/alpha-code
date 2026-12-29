@@ -78,6 +78,29 @@ impl Reaches {
     }
 }
 
+/// The parts of a package that nobody calls: each runs by itself at what it waits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunsItself {
+    pub hooks: usize,
+    pub monitors: usize,
+    pub language_servers: usize,
+}
+
+impl RunsItself {
+    pub(crate) fn of(definition: &PackageDefinition) -> Self {
+        let count = |kind| definition.entries.iter().filter(|entry| entry.kind == kind).count();
+        Self {
+            hooks: count(LedgerEntryKind::Hook),
+            monitors: count(LedgerEntryKind::Monitor),
+            language_servers: count(LedgerEntryKind::Lsp),
+        }
+    }
+
+    const fn is_within(&self, shown: &Self) -> bool {
+        self.hooks <= shown.hooks && self.monitors <= shown.monitors && self.language_servers <= shown.language_servers
+    }
+}
+
 /// What an install of a package brings along.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallPlan {
@@ -90,10 +113,7 @@ pub struct InstallPlan {
     pub skills: usize,
     pub agents: usize,
     pub commands: usize,
-    /// Nobody calls these: each runs by itself at what it waits for.
-    pub hooks: usize,
-    pub monitors: usize,
-    pub language_servers: usize,
+    pub runs_itself: RunsItself,
     /// It has code of its own that the engine loads, which nothing holds back.
     pub runs_code: bool,
     /// The tools its publisher lists.
@@ -261,6 +281,14 @@ impl InstallPlan {
         Self { from: found.from, kind: found.kind, reaches: reaches(&[connector], &name), name, ..Self::default() }
     }
 
+    /// Whether whoever agreed to what was `shown` knows of all this does unasked: what of this computer it goes to, what of
+    /// it runs by itself, and the commands. Code of its own is asked about on the page in any case.
+    pub(crate) fn is_within(&self, shown: &Self) -> bool {
+        self.reaches.iter().all(|reaches| reaches.is_among(&shown.reaches))
+            && self.runs_itself.is_within(&shown.runs_itself)
+            && self.commands <= shown.commands
+    }
+
     fn of_parts(
         definition: &PackageDefinition,
         written: &Value,
@@ -276,9 +304,7 @@ impl InstallPlan {
             skills: count(LedgerEntryKind::Skill),
             agents: count(LedgerEntryKind::Agent),
             commands: count(LedgerEntryKind::Command),
-            hooks: count(LedgerEntryKind::Hook),
-            monitors: count(LedgerEntryKind::Monitor),
-            language_servers: count(LedgerEntryKind::Lsp),
+            runs_itself: RunsItself::of(definition),
             runs_code: definition.host_code,
             tools: facts.tools.len(),
             needs_sign_in: needs_sign_in(written),

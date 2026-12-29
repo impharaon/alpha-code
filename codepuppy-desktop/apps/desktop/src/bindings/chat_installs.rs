@@ -3,7 +3,7 @@
 
 use codepuppy_contracts::entities::{InstallScope, ProjectId};
 use codepuppy_contracts::session::InstallCall;
-use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches};
+use codepuppy_extensions::assistant::{InstallPlan, PackageKind, Publisher, Reaches, RunsItself};
 use codepuppy_extensions::chat_install::{CardSays, ChatInstallFailure, InChat};
 use codepuppy_extensions::provenance::SourceKind;
 use codepuppy_extensions::standing::PackageRuntimeState;
@@ -29,24 +29,31 @@ pub(crate) fn subject(plan: &InstallPlan, catalog: &I18nCatalog) -> (IconName, S
     (icon, catalog.filled(named, &plan.name))
 }
 
+fn counted(parts: &[(usize, Message)], catalog: &I18nCatalog) -> String {
+    let parts = parts.iter().filter(|(count, _)| *count > 0);
+    parts.map(|(count, words)| catalog.filled(*words, &count.to_string())).collect::<Vec<_>>().join(" · ")
+}
+
+/// What runs by itself of a package, in one line; `None` where nothing does.
+pub(super) fn runs_itself(parts: &RunsItself, catalog: &I18nCatalog) -> Option<String> {
+    let parts = [
+        (parts.hooks, Message::InstallHooks),
+        (parts.monitors, Message::InstallMonitors),
+        (parts.language_servers, Message::InstallLanguageServers),
+    ];
+    let said = Some(counted(&parts, catalog)).filter(|said| !said.is_empty())?;
+    Some(catalog.filled(Message::InstallRunsItself, &said))
+}
+
 /// Whom it is from, what it brings along, what of that runs by itself, what it needs, and what of this computer it goes
 /// to: a line each.
 pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
-    let counted = |parts: &[(usize, Message)]| {
-        let parts = parts.iter().filter(|(count, _)| *count > 0);
-        parts.map(|(count, words)| catalog.filled(*words, &count.to_string())).collect::<Vec<_>>().join(" · ")
-    };
     let brings = [
         (plan.connectors, Message::InstallConnectors),
         (plan.skills, Message::InstallSkills),
         (plan.agents, Message::InstallAgents),
         (plan.commands, Message::InstallCommands),
         (plan.tools, Message::InstallTools),
-    ];
-    let runs_itself = [
-        (plan.hooks, Message::InstallHooks),
-        (plan.monitors, Message::InstallMonitors),
-        (plan.language_servers, Message::InstallLanguageServers),
     ];
     let sign_in = plan.needs_sign_in.then(|| catalog.filled(Message::InstallNeedsSignIn, &plan.name));
     let key = plan.needs_key.then(|| catalog.text(Message::InstallNeedsKey).to_owned());
@@ -58,15 +65,16 @@ pub(crate) fn lines(plan: &InstallPlan, catalog: &I18nCatalog) -> Vec<String> {
         None if plan.from == SourceKind::Catalog => Message::InstallFromHub,
         None => source(plan.from),
     });
+    let line =
+        |words, what: String| Some(what).filter(|what| !what.is_empty()).map(|what| catalog.filled(words, &what));
     let said = [
-        (Message::InstallSource, source.to_owned()),
-        (Message::InstallContents, counted(&brings)),
-        (Message::InstallRunsItself, counted(&runs_itself)),
-        (Message::InstallNeeds, needs.join(" · ")),
+        line(Message::InstallSource, source.to_owned()),
+        line(Message::InstallContents, counted(&brings, catalog)),
+        runs_itself(&plan.runs_itself, catalog),
+        line(Message::InstallNeeds, needs.join(" · ")),
     ];
-    let said = said.into_iter().filter(|(_, what)| !what.is_empty()).map(|(words, what)| catalog.filled(words, &what));
     let code = plan.runs_code.then(|| catalog.text(Message::CustomizationRunsCodeShort).to_owned());
-    said.chain(code).chain(plan.reaches.iter().map(|reaches| goes_to(reaches, catalog))).collect()
+    said.into_iter().flatten().chain(code).chain(plan.reaches.iter().map(|reaches| goes_to(reaches, catalog))).collect()
 }
 
 fn goes_to(reaches: &Reaches, catalog: &I18nCatalog) -> String {
@@ -282,9 +290,7 @@ mod tests {
             publisher: Some(Publisher::Community),
             connectors: 2,
             skills: 1,
-            hooks: 2,
-            monitors: 1,
-            language_servers: 3,
+            runs_itself: RunsItself { hooks: 2, monitors: 1, language_servers: 3 },
             runs_code: true,
             tools: 12,
             needs_sign_in: true,

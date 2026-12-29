@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -206,8 +206,9 @@ impl DrawingDesk {
                 let file = self.load(address);
                 self.tell(|shelf| shelf.loaded(digest, file));
             }
-            PictureWork::Decode(file) => {
-                let state = DrawingState::of_picture(file, draw_media, &CancellationToken::default());
+            PictureWork::Decode { file, within } => {
+                let file = Arc::clone(file);
+                let state = read_within(*within, move |cancel| DrawingState::of_picture(&file, draw_media, cancel));
                 self.tell(|shelf| shelf.done(digest, state));
             }
         }));
@@ -233,11 +234,30 @@ impl DrawingDesk {
     }
 }
 
+/// What `reads` finds in a picture. One it is not done with in this time is lost, as one is that is too much for it: it
+/// hears that nobody waits any more, and what never ends keeps a thread of its own and nobody else.
+fn read_within(
+    within: Duration,
+    reads: impl FnOnce(&CancellationToken) -> DrawingState + Send + 'static,
+) -> DrawingState {
+    let cancel = CancellationToken::default();
+    let (tell, told) = mpsc::channel();
+    let waited_for = cancel.clone();
+    let read = move || drop(tell.send(reads(&waited_for)));
+    if thread::Builder::new().name(String::from("picture reader")).spawn(read).is_err() {
+        return DrawingState::Unloaded;
+    }
+    told.recv_timeout(within).unwrap_or_else(|_| {
+        cancel.cancel();
+        DrawingState::Lost
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{Receiver, Sender};
 
     use codepuppy_preview::{DrawingKind, Picture};
 
@@ -440,6 +460,22 @@ mod tests {
         // A drawing has two pixels for a point, as the screen has, and a photo one for each of its own.
         assert_eq!(sizes, [Some(([40.0, 30.0], [80, 60])), Some(([48.0, 32.0], [48, 32])), None]);
         assert_eq!(desk.find(&all[2]), DrawingState::Refused("".into()));
+    }
+
+    #[test]
+    fn a_picture_whose_reader_does_not_end_is_lost_and_the_reader_hears_that_nobody_waits() {
+        let (tell, told) = mpsc::channel();
+        let state = read_within(Duration::from_millis(20), move |cancel| {
+            while !cancel.is_cancelled() {
+                thread::yield_now();
+            }
+            tell.send(()).ok();
+            DrawingState::Awaited
+        });
+        assert_eq!(state, DrawingState::Lost);
+        told.recv_timeout(SOON).unwrap();
+        assert_eq!(read_within(SOON, |_| DrawingState::Refused("".into())), DrawingState::Refused("".into()));
+        assert_eq!(read_within(SOON, |_| panic!("one that is too much")), DrawingState::Lost);
     }
 
     /// As many as are loaded at the same time end their threads, and the next one is there all the same.

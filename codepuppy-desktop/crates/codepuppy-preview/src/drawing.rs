@@ -20,6 +20,9 @@ use crate::{CancellationToken, DrawMedia, Picture};
 /// How long the page may take for one drawing. After that its source is shown, and the page that did not answer is
 /// closed.
 const DRAWN_WITHIN: Duration = Duration::from_secs(10);
+/// How long it may take until the pixels of a picture that came are there, with the time a program of the system takes
+/// for them. After that its words are shown, and the next one has its turn.
+const DECODED_WITHIN: Duration = Duration::from_secs(30);
 /// How long the page is kept while there is nothing to draw.
 const PAGE_KEPT: Duration = Duration::from_secs(30);
 
@@ -166,8 +169,9 @@ enum Page {
 pub enum PictureWork {
     /// Load the file at this address, and say what [came](DrawingShelf::loaded).
     Load(Arc<str>),
-    /// Look [what is in this file](DrawingState::of_picture), and say what [became](DrawingShelf::done) of it.
-    Decode(Arc<[u8]>),
+    /// Look [what is in this file](DrawingState::of_picture), wait for that no longer, and say what
+    /// [became](DrawingShelf::done) of it: it is [lost](DrawingState::Lost) when it took too long.
+    Decode { file: Arc<[u8]>, within: Duration },
 }
 
 /// The file of a picture.
@@ -454,7 +458,7 @@ impl DrawingShelf {
             && let Some((digest, file)) = come.first()
         {
             self.decoding = Some(*digest);
-            return Some((*digest, PictureWork::Decode(Arc::clone(file))));
+            return Some((*digest, PictureWork::Decode { file: Arc::clone(file), within: DECODED_WITHIN }));
         }
         if self.loading.len() + come.len() >= LOADED_AT_ONCE {
             return None;
@@ -644,7 +648,7 @@ mod tests {
         let work = std::iter::from_fn(|| shelf.next_picture());
         let said = work.map(|(_, work)| match work {
             PictureWork::Load(address) => format!("load {address}"),
-            PictureWork::Decode(file) => format!("decode {}", file.len()),
+            PictureWork::Decode { file, .. } => format!("decode {}", file.len()),
         });
         said.collect()
     }
@@ -923,6 +927,31 @@ mod tests {
         shelf.see(HERE, "a", &both, Sight::Near);
         assert_eq!(work(&mut shelf), ["load away"]);
         assert_eq!(shelf.find(&both[1]), DrawingState::Refused("".into()));
+    }
+
+    #[test]
+    fn a_picture_that_takes_too_long_gives_way_to_the_next_and_is_not_tried_again() {
+        let mut shelf = DrawingShelf::new("test 1");
+        for (viewer, address, bytes) in [("a", "stuck", 1), ("b", "next", 2)] {
+            see(&mut shelf, viewer, &picture(address), Sight::OnScreen);
+            assert_eq!(work(&mut shelf).last(), Some(&format!("load {address}")));
+            loaded(&mut shelf, address, bytes);
+            if address == "stuck" {
+                let Some((_, PictureWork::Decode { within, .. })) = shelf.next_picture() else {
+                    panic!("it is decoded first");
+                };
+                assert_eq!(within, DECODED_WITHIN);
+            }
+        }
+        assert_eq!(work(&mut shelf), Vec::<String>::new(), "one is decoded at a time, for as long as it may take");
+        done(&mut shelf, "stuck", DrawingState::Lost);
+        assert_eq!(work(&mut shelf), ["decode 2"]);
+        done(&mut shelf, "next", DrawingState::Drawn(pixels(4)));
+        assert_eq!(shelf.find(&picture("next")), DrawingState::Drawn(pixels(4)));
+        for sight in [Sight::Away, Sight::OnScreen] {
+            see(&mut shelf, "a", &picture("stuck"), sight);
+        }
+        assert_eq!((work(&mut shelf), shelf.find(&picture("stuck"))), (Vec::new(), DrawingState::Lost));
     }
 
     #[test]

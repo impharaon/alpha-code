@@ -378,6 +378,38 @@ fn a_save_that_fails_after_the_answer_keeps_the_outcome_and_marks_the_ledger_uns
     assert!(storage.text(CloudStateFile::PendingRuns).contains("job_6"));
 }
 
+/// A wish counts whether or not it can be written, and is written by the next one who can. One that comes while the
+/// ledger is written is not in that, and is written after it.
+#[test]
+fn a_wish_that_was_not_written_with_the_others_is_written_with_the_next_change() {
+    struct WishesMeanwhile<'a>(&'a super::MemoryStorage, &'a CloudJobService);
+    impl crate::CloudStoragePorts for WishesMeanwhile<'_> {
+        fn read(&self, file: CloudStateFile) -> Result<codepuppy_contracts::storage::RawReadOutcome, StorageFailure> {
+            self.0.read(file)
+        }
+        fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            self.1.want_stop(&job("job_2"), &account(1)).unwrap();
+            self.0.write(file, bytes)
+        }
+    }
+    let (h, fixture) = (Harness::new(1), Fixture::new());
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    for id in ["job_1", "job_2"] {
+        h.transport.answer(Ok(CloudAnswer::Accepted { job: job(id) }));
+        service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+    }
+    let on_record = || CloudJobService::load(h.storage.as_ref()).unwrap().unwanted(&account(1));
+
+    service.want_stop(&job("job_1"), &account(1)).unwrap();
+    h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    assert_eq!(service.flush(h.storage.as_ref()), Err(DomainError::Storage(StorageFailure::StorageFull)));
+    assert_eq!((service.unwanted(&account(1)), on_record()), (vec![job("job_1")], Vec::new()));
+    service.flush(&WishesMeanwhile(h.storage.as_ref(), &service)).unwrap();
+    assert_eq!(on_record(), [job("job_1")]);
+    service.flush(h.storage.as_ref()).unwrap();
+    assert_eq!(on_record(), [job("job_1"), job("job_2")]);
+}
+
 #[test]
 fn a_restarted_counter_never_reuses_a_ledgered_request_id_or_rebinds_its_job() {
     let h = Harness::new(1);
@@ -572,11 +604,10 @@ fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
         let unwanted = service.unwanted(&account(1));
         assert_eq!(unwanted.is_empty(), !is_told_again, "{failure:?}");
         assert_eq!(service.activity(&account(1))[0].is_stopping, is_told_again, "{failure:?}");
-        // Pressed again it counts again, also when it cannot be written.
-        h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
-        service.want_stop(&first, &account(1), h.storage.as_ref()).unwrap();
+        // Pressed again it counts again.
+        service.want_stop(&first, &account(1)).unwrap();
         assert_eq!(service.unwanted(&account(1)), std::slice::from_ref(&first));
-        assert_eq!(service.want_stop(&first, &account(2), h.storage.as_ref()), Err(DomainError::StaleEpoch));
+        assert_eq!(service.want_stop(&first, &account(2)), Err(DomainError::StaleEpoch));
 
         // The cloud does not know it any more: there is nothing to stop.
         h.transport.answer(Err(MutationFailure::Definite { error: CloudFailure::NotFound }));

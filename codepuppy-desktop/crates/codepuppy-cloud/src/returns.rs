@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CloudStoragePorts;
 use crate::delivery::{DueRun, FileDeliveryState, STATUS_FILE, Tries};
-use crate::jobs::CloudJobService;
+use crate::jobs::{CloudJobService, Ledger};
 
 /// A task of a chat that ended and whose files are here, until that chat goes on with them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +97,22 @@ impl RunReturn {
     }
 }
 
+impl Ledger {
+    /// `account` wants `job` to end, which it did before. Nobody goes on with what it made.
+    pub(crate) fn comes_back_no_more(&mut self, job: &CloudJobId, account: &AccountId) {
+        let mut due = self.document.due.iter_mut().filter(|due| due.job == *job && due.account == *account);
+        self.unsaved |= due.next().is_some_and(|due| !std::mem::replace(&mut due.stop_wanted, true));
+        self.leaves(|back| back.job == *job && back.account == *account);
+    }
+
+    /// Nobody waits any more for the tasks that `leave`.
+    fn leaves(&mut self, leave: impl Fn(&RunReturn) -> bool) {
+        let known = self.document.returns.len();
+        self.document.returns.retain(|back| !leave(back));
+        self.unsaved |= self.document.returns.len() < known;
+    }
+}
+
 impl CloudJobService {
     /// The tasks of `account` that are back and whose chat has not gone on with them, oldest first.
     pub fn returns(&self, account: &AccountId) -> Vec<RunReturn> {
@@ -159,19 +175,6 @@ impl CloudJobService {
         }
     }
 
-    /// `account` wants `job` to end, which it did before. Nobody goes on with what it made.
-    pub(crate) fn comes_back_no_more(&self, job: &CloudJobId, account: &AccountId, storage: &dyn CloudStoragePorts) {
-        let is_news = {
-            let document = &mut self.ledger().document;
-            let mut due = document.due.iter_mut().filter(|due| due.job == *job && due.account == *account);
-            due.next().is_some_and(|due| !std::mem::replace(&mut due.stop_wanted, true))
-        };
-        if is_news {
-            self.persist_best_effort(storage);
-        }
-        self.back_leaves(|back| back.job == *job && back.account == *account, storage);
-    }
-
     fn not_taken(&self, job: &CloudJobId, by: EngineGeneration, now: MonotonicInstant) {
         self.with_return(job, |back| {
             if let Some(given) = back.given.as_mut().filter(|given| given.to == by) {
@@ -187,14 +190,7 @@ impl CloudJobService {
 
     /// Nobody waits any more for the tasks that `leave`.
     fn back_leaves(&self, leave: impl Fn(&RunReturn) -> bool, storage: &dyn CloudStoragePorts) {
-        let is_news = {
-            let returns = &mut self.ledger().document.returns;
-            let known = returns.len();
-            returns.retain(|back| !leave(back));
-            returns.len() < known
-        };
-        if is_news {
-            self.persist_best_effort(storage);
-        }
+        self.ledger().leaves(leave);
+        self.flush_best_effort(storage);
     }
 }

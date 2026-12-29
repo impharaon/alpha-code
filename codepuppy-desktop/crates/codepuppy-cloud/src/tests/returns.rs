@@ -72,9 +72,13 @@ impl World {
         self.is_saved(id);
     }
 
-    /// The user presses its stop.
+    /// The user presses its stop. It is written after that.
     fn is_to_end(&self, id: &str) {
-        self.jobs.want_stop(&job(id), &account(1), self.h.storage.as_ref()).unwrap();
+        self.jobs.want_stop(&job(id), &account(1)).unwrap();
+    }
+
+    fn is_written(&self) {
+        self.jobs.flush(self.h.storage.as_ref()).unwrap();
     }
 
     /// The application starts again, with what is on record, and another engine.
@@ -121,12 +125,15 @@ impl World {
 const NONE: [&str; 0] = [];
 
 /// What it made is fetched all the same, whenever the user wanted it to end and whichever of the two was quicker, also
-/// over a restart. Nobody goes on with that, and nobody waits for it. One that failed by itself is told of.
+/// over a restart and before that wish is written. Nobody goes on with that, and nobody waits for it. One that failed by
+/// itself is told of.
 #[test]
 fn a_task_the_user_wanted_to_end_is_saved_and_comes_back_to_nobody() {
     let wishes = ["while it runs", "while its files are fetched", "once it is back"];
+    let ends = [(None, "cancelled"), (None, "completed"), (Some("run_1"), "completed")];
+    let ends = ends.into_iter().flat_map(|end| [(end, true), (end, false)]);
     for (moment, when) in wishes.into_iter().enumerate() {
-        for (run, phase) in [(None, "cancelled"), (None, "completed"), (Some("run_1"), "completed")] {
+        for ((run, phase), is_written) in ends.clone() {
             let mut world = World::new();
             world.goes_on.set(Some(true));
             world.is_unattended.set(true);
@@ -134,7 +141,10 @@ fn a_task_the_user_wanted_to_end_is_saved_and_comes_back_to_nobody() {
             for step in 0..wishes.len() {
                 if step == moment {
                     world.is_to_end("job_1");
-                    world.restarts();
+                    if is_written {
+                        world.is_written();
+                        world.restarts();
+                    }
                 }
                 match step {
                     0 => world.ends("job_1", phase),

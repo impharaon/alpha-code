@@ -477,7 +477,7 @@ impl HostCore {
     /// Has the cloud stop the task of `request`. The form says why it could not.
     fn cancel_task(&mut self, window: WindowId, key: Option<TaskKey>, request: &RequestId) -> Result<(), HostError> {
         let Some(run) = self.run_of(request) else { return Ok(()) };
-        self.own::<CloudScope>().bind_task_job(window, key, &run).map_or(Ok(()), |job| self.stop_job(Some(window), job))
+        self.own::<CloudScope>().bind_task_job(window, key, &run).map_or(Ok(()), |job| self.stop_job(job))
     }
 
     /// Has `request` tried again ([`CloudJobService::retry`]).

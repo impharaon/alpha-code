@@ -72,7 +72,7 @@ fn a_stop_does_not_wait_for_the_next_look_and_one_during_a_look_is_told_right_af
     follower.looked(h.clock.monotonic(), &Heard::default());
     follower.stop_asked(wished.clone());
     assert!(follower.is_stop_asked(&wished) && look(&follower).is_none(), "it is told once it is on record");
-    service.want_stop(&wished, &account(1), h.storage.as_ref()).unwrap();
+    service.want_stop(&wished, &account(1)).unwrap();
     follower.stop_recorded(&wished);
     assert_eq!((look(&follower), follower.is_stop_asked(&wished)), (Some(1), false), "at once, ordered or not");
 
@@ -91,7 +91,7 @@ fn a_stop_does_not_wait_for_the_next_look_and_one_during_a_look_is_told_right_af
     follower.stop_lost(&wished);
     assert!(!follower.is_stop_asked(&wished), "the user may ask again");
     // One that ended before its wish came to the record is no failure.
-    assert_eq!(service.want_stop(&job("job_gone"), &account(1), h.storage.as_ref()), Ok(()));
+    assert_eq!(service.want_stop(&job("job_gone"), &account(1)), Ok(()));
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn a_look_stops_what_is_to_end_and_asks_about_the_rest_except_what_the_cloud_doe
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     let ids = ["job_stop", "job_done", "job_gone", "job_silent"];
     let jobs = ids.map(|id| started(&h, &service, id, true));
-    service.want_stop(&jobs[0], &account(1), h.storage.as_ref()).unwrap();
+    service.want_stop(&jobs[0], &account(1)).unwrap();
     h.transport.answer(status(ids[0], "cancelling"));
     h.transport.answer(status(ids[1], "completed"));
     h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
@@ -172,7 +172,7 @@ fn a_run_given_up_ends_its_jobs_once_and_other_accounts_keep_theirs() {
     let given_up = [first.clone(), job("job_never_seen")];
     assert_eq!(service.given_up(&account(1), &given_up), std::slice::from_ref(&first));
     assert!(service.given_up(&account(2), &given_up).is_empty());
-    service.want_stop(&first, &account(1), h.storage.as_ref()).unwrap();
+    service.want_stop(&first, &account(1)).unwrap();
     assert!(service.given_up(&account(1), &given_up).is_empty(), "it has been said");
     assert_eq!(service.given_up(&account(1), std::slice::from_ref(&second)), std::slice::from_ref(&second));
     let waiting = |who: Option<u64>| service.waiting_for_others(who.map(account).as_ref());

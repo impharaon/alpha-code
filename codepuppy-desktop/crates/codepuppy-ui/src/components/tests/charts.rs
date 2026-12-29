@@ -146,6 +146,12 @@ fn the_frame_makes_the_chart_larger_and_copies_saves_and_opens_it() {
     let (name, file) = markdown_table(&words, 0, &I18nCatalog::new(Locale::ZhCn)).expect("a file");
     assert_eq!(name, "收支.csv");
     assert_eq!(file, "\u{feff}项目,收入\r\n一月,1200\r\n二月,-400\r\n三月,800");
+    // A title is no name of a file, and no way to one.
+    for (title, named) in [(r"../2025/26:\n赚?", "_2025_26__赚_.csv"), (" ... ", "图表.csv")] {
+        let words = words.replace("收支", title);
+        let (name, _) = markdown_table(&words, 0, &I18nCatalog::new(Locale::ZhCn)).expect("a file");
+        assert_eq!(name, named);
+    }
 }
 
 #[test]

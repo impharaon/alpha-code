@@ -9,7 +9,7 @@ use codepuppy_ui::{
     DesktopTheme, I18nCatalog, Locale, NativeSlots, RenderContext, ThemeChoice, WindowParts, dress_app, render_node_in,
 };
 use rune::{App, AppSpec, Cx, El, col};
-use scenes::{Gallery, SCENES};
+use scenes::{Gallery, SCENES, slots};
 
 /// The scenes by the names of the pages.
 macro_rules! scenes {
@@ -35,14 +35,14 @@ fn view(window: &Window, cx: &mut Cx<Window>) -> El {
 }
 
 fn main() {
-    let window = || Window { gallery: Gallery::new(SCENES[0]), slots: NativeSlots::default() };
+    let window = || Window { gallery: Gallery::new(SCENES[0]), slots: slots() };
     let spec = AppSpec {
         scenes: scenes![
             "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet",
             "notices", "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges",
             "written", "data", "charts", "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards",
             "picture", "empty", "composer", "large", "add", "tiers", "models", "offers", "first", "chat", "running",
-            "waiting", "begins",
+            "waiting", "begins", "guide",
         ],
         ..AppSpec::new("Code Puppy", (760.0, 720.0), window, view)
     };

@@ -88,6 +88,8 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     core.type_attachment(window, String::from("/project/a.png"));
     core.type_chat_search(window, String::from("定价"));
     core.own::<ExtensionsScope>().type_import(window, String::from("/project/plugin.zip"));
+    let (typed, secrets) = (String::from("TOKEN=typed"), feature_customization::OwnConnectorField::Secrets);
+    core.own::<ExtensionsScope>().type_own_connector(window, secrets, typed);
     let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
     core.select_automation(window, Some(id));
     core.type_automation(window, feature_automation::TextInput::Sentence, String::from("summarise"));
@@ -98,6 +100,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
 
     let parts = &state.parts;
     assert!(parts.models().form().is_none() && parts.extensions().import_input().is_empty());
+    assert_eq!(parts.extensions().own_text(secrets), "");
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("", ""));
     assert!(parts.conversation().chat_search().is_none() && parts.automation().new_automation().is_none());
     assert_eq!(parts.automation().selected(), None);
@@ -106,6 +109,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     state.return_after_data_clear(left, false);
     let parts = &state.parts;
     assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
+    assert_eq!(parts.extensions().own_text(secrets), "TOKEN=typed");
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));
     let written = parts.automation().new_automation().map(|new| new.sentence.as_str());
     assert_eq!((parts.conversation().chat_search(), written), (Some("定价"), Some("summarise")));

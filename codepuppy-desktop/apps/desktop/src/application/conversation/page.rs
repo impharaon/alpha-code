@@ -81,7 +81,9 @@ impl HostCore {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let mut props = self.conversation_props_with(window, state, models);
         props.locale = state.summary.locale;
-        props.is_unconfigured = self.settings.is_configuration_broken();
+        props.unconfigured = self.settings.configuration_fault(&catalog);
+        props.late = self.server.late().map(conversation_binding::late_engine);
+        props.has_recording = self.workspace.has_recording(window);
         let chat = self.draft_key(window).and_then(|key| self.conversation.chat_of(key));
         props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
@@ -150,7 +152,11 @@ impl HostCore {
 
 impl DesktopHost {
     /// Does what the page of the chat in `window` asks for beside the chat itself.
-    pub(super) fn chat_page_action(&self, window: WindowId, action: PageAction) -> Result<(), HostError> {
+    pub(in crate::application) fn chat_page_action(
+        &self,
+        window: WindowId,
+        action: PageAction,
+    ) -> Result<(), HostError> {
         match action {
             PageAction::NameMissing => {
                 let mut core = self.core.borrow_mut();
@@ -159,6 +165,7 @@ impl DesktopHost {
                 Ok(())
             }
             PageAction::OpenConfiguration => self.core.borrow_mut().open_configuration(window),
+            PageAction::RestartEngine => self.core.borrow_mut().restart_engine(window),
             PageAction::ToggleModels => {
                 // The list opens with all of them, and with what there is now to pay them from.
                 self.picker_action(window, PickerAction::SetSearchQuery(String::new()))?;

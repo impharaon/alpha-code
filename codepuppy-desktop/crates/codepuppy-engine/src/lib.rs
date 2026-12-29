@@ -40,8 +40,8 @@ pub use connection::{
     CallEnd, ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCall, ConnectorCalls, ConnectorSignIn,
     ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
     EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, Lineage,
-    LocalConnector, OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
-    ViewedCall,
+    LocalConnector, OpenError, SessionLine, SignInRefusal, SignInState, SlidesMade, SlidesToDraw, StopAuthority,
+    ToolRulesError, ToolRulesOf, ViewedCall,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use managed::{
@@ -67,7 +67,7 @@ pub use project::{project_of, project_opened_by};
 pub use projection::{
     ConfigDiagnostic, ConfigLayers, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause,
     LastGoodState, ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay,
-    project_user_engine_config,
+    project_user_engine_config, retired_spellings,
 };
 pub use registration::ReplayRegistrationSource;
 pub use session_shapes::file_part;

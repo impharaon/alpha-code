@@ -20,8 +20,14 @@
     const part = (name) => bar.querySelector(name);
     const [button, track, played, thumb] = ["button", ".track", ".track i", ".track b"].map(part);
     const length = () => (Number.isFinite(media.duration) ? media.duration : 0);
+    // Some do not say how long they are.
     const go = (seconds) => {
-      media.currentTime = Math.min(Math.max(0, seconds), length());
+      media.currentTime = Math.min(Math.max(0, seconds), length() || Infinity);
+    };
+    // The application calls this for a time an answer names. At its end a recording would begin anew.
+    globalThis.__codepuppyPlayFrom = (seconds) => {
+      go(seconds);
+      if (seconds < (length() || Infinity)) void media.play();
     };
     const draw = () => {
       const share = length() > 0 ? Math.min(media.currentTime / length(), 1) * 100 : 0;

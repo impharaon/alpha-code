@@ -6,11 +6,13 @@ use std::sync::Arc;
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::DomainError;
-use crate::content::{ContentFacts, ContentKind, TextForm, classify, kind_of_extension};
+use crate::content::{ContentFacts, ContentKind, OfficeFormat, TextForm, classify, kind_of_extension};
+use crate::convert::count_slides;
 use crate::image::ImageSummary;
 use crate::integrity::{ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, VerifiedContent};
 use crate::office::CancellationToken;
 use crate::sheet::{JsonTree, TextTable};
+use crate::slides::MANY_SLIDES;
 
 /// Most bytes of a text entry shown, as in the released client (`shared/file-viewer.ts`); the rest is still read
 /// and verified when a digest is recorded.
@@ -203,7 +205,9 @@ impl ReadCheck {
             Kept::Text { text, truncated, laid }
         } else {
             let image = if kind == ContentKind::ImageMedia { ImageSummary::of(&kept) } else { ImageSummary::default() };
-            Kept::Document { bytes: Arc::from(kept), image }
+            let is_deck = kind == ContentKind::OfficeDocument { format: OfficeFormat::Pptx };
+            let has_few_slides = is_deck && (1..MANY_SLIDES).contains(&count_slides(&kept));
+            Kept::Document { bytes: Arc::from(kept), image, has_few_slides }
         };
         Ok(Some(CheckedRead { kind: Some(kind), content, kept }))
     }
@@ -270,8 +274,9 @@ impl CheckedRead {
 pub(crate) enum Kept {
     /// What is shown of a text; `None` when the bytes are none.
     Text { text: Option<Arc<str>>, truncated: bool, laid: TextLayout },
-    /// Every byte of another kind, and what the bytes of an image say of it.
-    Document { bytes: Arc<[u8]>, image: ImageSummary },
+    /// Every byte of another kind, what the bytes of an image say of it, and whether it is a presentation an office
+    /// program can be asked to draw.
+    Document { bytes: Arc<[u8]>, image: ImageSummary, has_few_slides: bool },
 }
 
 /// Text of verified bytes. A text cut at the display limit may end inside a character, which is

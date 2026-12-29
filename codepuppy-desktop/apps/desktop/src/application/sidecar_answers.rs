@@ -34,6 +34,7 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, ReplyWritten, SidecarInbound};
 use codepuppy_extensions::catalog::CatalogFreshness;
 use codepuppy_extensions::chat_install::AllowedInstalls;
+use codepuppy_extensions::language_service::LanguageReport;
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
@@ -622,6 +623,7 @@ impl SidecarAnswers {
             | SidecarInbound::FenceRevised(_)
             | SidecarInbound::FolderReady(_)
             | SidecarInbound::Connectors(_)
+            | SidecarInbound::LanguageService(_)
             // The start of a connector is the composition's: it knows the installation and the way out.
             | SidecarInbound::ConnectorLaunch(_)
             | SidecarInbound::LaunchChanged(_)
@@ -710,6 +712,22 @@ impl SidecarAnswers {
         })
     }
 
+    /// `engine` says how language services do: `said` is what nobody took in yet, the oldest first.
+    pub fn language_services(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: EngineGeneration,
+        said: impl Iterator<Item = LanguageReport>,
+    ) {
+        self.take_in(admitted, |host| {
+            let mut is_news = false;
+            for one in said {
+                is_news |= host.language_service(engine, one);
+            }
+            is_news
+        });
+    }
+
     /// Has the packages `take` in what an engine says of them. The pages hear of it when it is news. Returns whether
     /// they could.
     fn take_in(&self, admitted: &AdmittedAnswer, take: impl FnOnce(&mut ExtensionsHost) -> bool) -> bool {
@@ -728,7 +746,7 @@ impl SidecarAnswers {
     /// page may have been open for days. Where it does not answer, what was read last counts.
     fn ask_catalog(&self, admitted: &AdmittedAnswer) {
         let freshness = || self.freshness.lock().unwrap_or_else(PoisonError::into_inner);
-        if !freshness().is_due(false, self.clock.monotonic()) {
+        if !freshness().is_due(true, self.clock.monotonic()) {
             return;
         }
         // One that is connected to no catalog has none to ask.

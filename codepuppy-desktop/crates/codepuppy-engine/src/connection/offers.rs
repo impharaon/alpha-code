@@ -64,17 +64,22 @@ impl EngineConnectionHandle {
         read_list(self, &at(EngineRequest::get(path), Some(folder)))
     }
 
+    /// The connectors of `folder` that are signed in and run. One that does not say so lists none.
+    pub(crate) fn connectors_in(&self, folder: &str) -> Vec<String> {
+        let is_connected =
+            |server: &Value| server.get("status").and_then(|status| text(status, "status")) == Some("connected");
+        let servers = self.listed_in(folder, &["api", "mcp"]).unwrap_or_default();
+        let servers = servers.iter().filter(|server| is_connected(server));
+        servers.filter_map(|server| Some(text(server, "name")?.to_owned())).collect()
+    }
+
     /// What `directory` has for a message to name. Its connectors and its changed files only add to that:
     /// a folder that does not say which there are lists none.
     pub fn folder_offers(&self, directory: &CanonicalDirectory) -> Result<FolderOffers, EngineReadError> {
         let folder = self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
         await_plugins(self, Some(&folder))?;
         let list = |path: &[&str]| self.listed_in(&folder, path);
-        let is_connected =
-            |server: &Value| server.get("status").and_then(|status| text(status, "status")) == Some("connected");
-        let servers = list(&["api", "mcp"]).unwrap_or_default();
-        let servers = servers.iter().filter(|server| is_connected(server));
-        let servers: Vec<String> = servers.filter_map(|server| Some(text(server, "name")?.to_owned())).collect();
+        let servers = self.connectors_in(&folder);
         let commands = described(list(&["api", "command"])?, "name");
         let skills = described(list(&["api", "skill"])?, "id");
         let catalog = at(EngineRequest::get(&["api", "mcp", "resource"]), Some(&folder));

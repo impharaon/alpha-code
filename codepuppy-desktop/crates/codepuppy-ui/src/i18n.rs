@@ -425,6 +425,42 @@ messages! {
     SettingsKeybindTaken = "settings.keybinds.taken" { zh: "已被「{}」使用", en: "Already used by “{}”" }
     SettingsKeybindNotChanged = "settings.keybinds.not-changed" { zh: "没改:已被「{}」使用", en: "Not changed: already used by “{}”" }
     SettingsKeybindUnusable = "settings.keybinds.unusable" { zh: "这个键不能用,换一个", en: "That key can’t be used. Try another." }
+    // How much the application keeps on this computer, and what of it can go (`StorageSection.tsx` of the released client).
+    SettingsStorage = "settings.storage" { zh: "本机存储", en: "Storage on this computer" }
+    SettingsStorageUsage = "settings.storage.usage" { zh: "本机存储占用", en: "What takes up the space" }
+    SettingsStorageChats = "settings.storage.chats" { zh: "会话记录", en: "Chats" }
+    SettingsStorageExtensions = "settings.storage.extensions" { zh: "扩展与组件", en: "Extensions and components" }
+    SettingsStorageCache = "settings.storage.cache" { zh: "缓存", en: "Cache" }
+    SettingsStorageBackups = "settings.storage.backups" { zh: "备份", en: "Backups" }
+    SettingsStorageUnneeded = "settings.storage.unneeded" { zh: "可回收的缓存", en: "Cache that can go" }
+    SettingsStorageCheck = "settings.storage.check" { zh: "重新检查", en: "Check again" }
+    SettingsStorageFree = "settings.storage.free" { zh: "立即回收", en: "Free up now" }
+    SettingsStorageChecking = "settings.storage.checking" { zh: "正在检查…", en: "Checking…" }
+    SettingsStorageFreeing = "settings.storage.freeing" { zh: "正在回收…", en: "Freeing up…" }
+    SettingsStorageBusy = "settings.storage.busy" {
+        zh: "扩展正在安装或更新，稍后再试",
+        en: "Extensions are being installed or updated. Try again in a moment."
+    }
+    SettingsStorageUnreadable = "settings.storage.unreadable" {
+        zh: "检查到异常，这次没有回收任何内容",
+        en: "Something is wrong with the list of extensions, so nothing was removed."
+    }
+    SettingsStorageUnfinished = "settings.storage.unfinished" {
+        zh: "检查没有完成，可以再试一次",
+        en: "The check didn’t finish. You can try again."
+    }
+    SettingsStorageFreed = "settings.storage.freed" { zh: "已回收 {} 个", en: "{} removed" }
+    SettingsStorageCanGo = "settings.storage.can-go" { zh: "{} 个可回收", en: "{} can go" }
+    SettingsStorageAll = "settings.storage.all" { zh: "共 {} 个", en: "{} in all" }
+    SettingsStorageLeft = "settings.storage.left" {
+        zh: "{} 个这次没能删除",
+        en: "{} couldn’t be removed this time"
+    }
+    SettingsStorageUnaffected = "settings.storage.unaffected" {
+        zh: "已安装的扩展不受影响",
+        en: "Installed extensions stay as they are"
+    }
+    SettingsStorageNothing = "settings.storage.nothing" { zh: "没有可回收的缓存", en: "There is nothing to free up" }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
@@ -1981,6 +2017,26 @@ messages! {
     CustomizationFailureSignIn = "customization.failure.sign-in" { zh: "需要重新登录", en: "Sign in again" }
     CustomizationFailureProtocol = "customization.failure.protocol" { zh: "返回的内容无法识别", en: "Unrecognized response" }
     CustomizationFailureBroken = "customization.failure.broken" { zh: "连接中断", en: "Connection dropped" }
+    CustomizationLanguageOn = "customization.language.on" {
+        zh: "语言服务已启用，打开匹配文件时启动",
+        en: "Language server enabled; starts when a matching file is opened"
+    }
+    CustomizationLanguageNoProgram = "customization.language.no-program" {
+        zh: "本机缺少程序 {}",
+        en: "Program {} is not installed on this computer"
+    }
+    CustomizationLanguageNotStarted = "customization.language.not-started" {
+        zh: "语言服务启动失败（{}）",
+        en: "Language server failed to start ({})"
+    }
+    CustomizationLanguageNotUnderstood = "customization.language.not-understood" {
+        zh: "语言服务通信出错（{}）",
+        en: "Language server protocol error ({})"
+    }
+    CustomizationLanguageWorks = "customization.language.works" {
+        zh: "语言服务诊断已就绪",
+        en: "Language server diagnostics are ready"
+    }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
@@ -1989,6 +2045,60 @@ messages! {
     CustomizationImportFailed = "customization.import.failed" {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
         en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
+    }
+    CustomizationOwn = "customization.own" { zh: "自定义连接器", en: "Custom connector" }
+    CustomizationOwnTitle = "customization.own.title" {
+        zh: "添加自己的连接器（MCP）",
+        en: "Add your own connector (MCP)"
+    }
+    CustomizationOwnHint = "customization.own.hint" {
+        zh: "你可以添加 Claude Code、Codex 或 Cursor 使用的 MCP 连接器。请提供服务说明中的启动命令或地址。启动命令只支持 npx、uvx、node、python 等允许的程序；远程地址必须以 https:// 开头。",
+        en: "You can add MCP connectors used by Claude Code, Codex, or Cursor. Provide the startup command or address from the service’s instructions. Commands are limited to allowed programs such as npx, uvx, node, and python; remote addresses must start with https://."
+    }
+    CustomizationOwnName = "customization.own.name" { zh: "名称", en: "Name" }
+    CustomizationOwnLocal = "customization.own.local" { zh: "本地命令", en: "Local command" }
+    CustomizationOwnRemote = "customization.own.remote" { zh: "远程服务地址", en: "Remote service address" }
+    CustomizationOwnCommand = "customization.own.command" {
+        zh: "启动命令（空格分隔）",
+        en: "Launch command (space-separated)"
+    }
+    CustomizationOwnAddress = "customization.own.address" { zh: "服务地址（https）", en: "Server URL (https)" }
+    CustomizationOwnSettings = "customization.own.settings" {
+        zh: "服务设置（可选，每行 KEY=VALUE）",
+        en: "Service settings (optional, one KEY=VALUE per line)"
+    }
+    CustomizationOwnSecrets = "customization.own.secrets" {
+        zh: "服务密钥（每行 KEY=VALUE；加密保存，配置文件不保存密钥内容）",
+        en: "Service secrets (one KEY=VALUE per line; stored encrypted, with no secret values in the config file)"
+    }
+    CustomizationOwnAdd = "customization.own.add" { zh: "添加并连接", en: "Add & connect" }
+    CustomizationOwnRefused = "customization.own.refused" {
+        zh: "连接器未能添加。请检查名称、启动命令或服务地址和所需设置后重试。",
+        en: "The connector could not be added. Check its name, startup command or service address, and required settings, then retry."
+    }
+    CustomizationOwnAddressInvalid = "customization.own.address.invalid" {
+        zh: "请填写以 https:// 开头的有效服务地址，例如 https://mcp.example.com/mcp。",
+        en: "Enter a valid service address starting with https://, such as https://mcp.example.com/mcp."
+    }
+    CustomizationOwnAddressHttps = "customization.own.address.https" {
+        zh: "服务地址必须以 https:// 开头。请换用 https 地址。",
+        en: "The service address must start with https://. Please use an https address."
+    }
+    CustomizationOwnAddressLocal = "customization.own.address.local" {
+        zh: "这里不支持连接本机地址，例如 localhost 或 127.0.0.1。请填写远程服务器地址。",
+        en: "Local addresses such as localhost or 127.0.0.1 are not supported here. Enter a remote server address."
+    }
+    CustomizationOwnAddressHost = "customization.own.address.host" {
+        zh: "请使用域名或 IPv4 地址。不支持通配符、末尾带点的域名或 IPv6 地址。",
+        en: "Use a domain name or IPv4 address. Wildcards, domains ending in a dot, and IPv6 addresses are not supported."
+    }
+    CustomizationOwnAddressPort = "customization.own.address.port" {
+        zh: "端口号必须在 1–65535 之间，请检查服务地址。",
+        en: "The port must be between 1 and 65535. Check the service address."
+    }
+    CustomizationOwnOff = "customization.own.off" {
+        zh: "已安装，尚未开启。需要使用时，请打开这一行的开关。",
+        en: "Installed but off. Turn on the switch in this row when you want to use it."
     }
     CustomizationForeignTitle = "customization.foreign.title" {
         zh: "从 Claude Code 和 Codex 导入",
@@ -2503,6 +2613,10 @@ messages! {
         zh: "引擎正在启动，就绪后自动发送",
         en: "The engine is starting. Your message goes out once it’s ready."
     }
+    ConversationHeldUntilReady = "conversation.held.until-ready" {
+        zh: "就绪后自动发送",
+        en: "Your message goes out once it’s ready."
+    }
     ConversationFollows = "conversation.follows" {
         zh: "命令还在运行，结束后自动发送",
         en: "A command is still running. Your message goes out when it ends."
@@ -2678,6 +2792,14 @@ messages! {
     }
     ComposerModelLoading = "composer.model.loading" { zh: "正在读取模型…", en: "Reading model…" }
     ComposerModelFailed = "composer.model.failed" { zh: "模型读取失败", en: "Model read failed" }
+    // An engine that is late (`codepuppy-composer.tsx` of the released client), with the seconds it was waited for.
+    ComposerEngineSilent = "composer.engine.silent" {
+        zh: "本机引擎暂未响应",
+        en: "The local engine isn’t responding"
+    }
+    ComposerEngineRestarting = "composer.engine.restarting" { zh: "引擎正在重启", en: "The engine is restarting" }
+    ComposerWaited = "composer.engine.waited" { zh: "（已等待 {} 秒）", en: " ({} s)" }
+    ComposerEngineRestart = "composer.engine.restart" { zh: "重启引擎", en: "Restart engine" }
     ComposerStop = "composer.stop" { zh: "停止生成", en: "Stop generating" }
     ComposerStopping = "composer.stopping" { zh: "正在停止", en: "Stopping" }
     ComposerContextUsage = "composer.context" { zh: "上下文用量 {}%", en: "Context usage {}%" }
@@ -2739,6 +2861,10 @@ messages! {
     }
     ConversationCopyMessage = "conversation.copy.message" { zh: "复制消息", en: "Copy message" }
     ConversationCopyAnswer = "conversation.copy.answer" { zh: "复制回复", en: "Copy response" }
+    ConversationRanCommand = "conversation.called.command" { zh: "运行命令 ·", en: "Ran command ·" }
+    ConversationRanSkill = "conversation.called.skill" { zh: "运行技能 ·", en: "Ran skill ·" }
+    ConversationRanPrompt = "conversation.called.connector" { zh: "MCP ·", en: "MCP ·" }
+    ConversationSeePrompt = "conversation.called.prompt" { zh: "查看展开提示词", en: "View expanded prompt" }
     ConversationTurnFailed = "conversation.turn.failed" { zh: "这轮回复没有完成", en: "This reply didn't finish" }
     FailureMoney = "failure.money" { zh: "余额或会员不足", en: "Not enough balance or membership" }
     FailurePlan = "failure.plan" { zh: "会员额度已用完。", en: "Your membership allowance is used up." }
@@ -2870,8 +2996,8 @@ messages! {
     ConversationKeptLittle = "conversation.kept.little" { zh: "低", en: "Low" }
     ConversationWaitsDecision = "conversation.waits.decision" { zh: "等待你的决定", en: "Waiting for your decision" }
     ConversationWaitsDecisionHint = "conversation.waits.decision.hint" {
-        zh: "生成已暂停，到审批窗口里选择",
-        en: "Generation is paused — choose in the approval window"
+        zh: "生成已暂停，到输入框上方的审批卡选择",
+        en: "Generation is paused — choose in the approval card above the composer"
     }
     ConversationWaitsAnswer = "conversation.waits.answer" { zh: "等你回答", en: "Waiting for your answer" }
     ConversationWaitsAnswerHint = "conversation.waits.answer.hint" {
@@ -3156,6 +3282,18 @@ messages! {
         en: "Global configuration is not active"
     }
     ConfigurationOpen = "configuration.open" { zh: "打开配置", en: "Open configuration" }
+    // Why, with the reason or the names of the parts.
+    ConfigurationNotLoaded = "configuration.not-loaded" {
+        zh: "引擎无法加载此配置（{}）",
+        en: "The engine can’t load this configuration ({})"
+    }
+    ConfigurationMalformed = "configuration.malformed" { zh: "格式有误", en: "invalid format" }
+    ConfigurationNoText = "configuration.no-text" { zh: "不是文本", en: "not text" }
+    ConfigurationUnread = "configuration.unread" { zh: "文件读不出来", en: "the file can’t be read" }
+    ConfigurationPartsIgnored = "configuration.parts-ignored" {
+        zh: "引擎忽略了部分配置项（{}）",
+        en: "The engine ignored parts of the configuration ({})"
+    }
 
     // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
     ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }
@@ -3539,6 +3677,15 @@ messages! {
     }
     UpdateNews = "update.news" { zh: "已更新到 {}", en: "Updated to {}" }
     UpdateNewsShow = "update.news.show" { zh: "更新内容", en: "What's new" }
+    GuideTitle = "guide.title" { zh: "欢迎来到 Code Puppy", en: "Welcome to Code Puppy" }
+    GuideWords = "guide.words" { zh: "三步开始你的第一个项目", en: "Start your first project in three steps" }
+    GuideSignIn = "guide.sign-in" { zh: "登录账号", en: "Sign in" }
+    GuideModel = "guide.model" { zh: "选择模型", en: "Choose a model" }
+    GuideProject = "guide.project" { zh: "打开第一个项目", en: "Open your first project" }
+    GuideDone = "guide.done" { zh: "已完成", en: "Done" }
+    GuideNow = "guide.now" { zh: "进行中", en: "In progress" }
+    GuideGoOn = "guide.go-on" { zh: "继续", en: "Continue" }
+    GuideSkip = "guide.skip" { zh: "跳过，使用自己的 API 密钥", en: "Skip and use your own API key" }
     RecoveryKicker = "recovery.kicker" { zh: "恢复", en: "RECOVERY" }
     RecoveryRunning = "recovery.running" { zh: "正在执行恢复操作…", en: "Running recovery action…" }
     RecoveryNotDone = "recovery.not-done" {
@@ -3630,8 +3777,22 @@ messages! {
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     AnswerPictureSave = "answer.picture.save" { zh: "保存到…", en: "Save Image As…" }
     AnswerPictureCopy = "answer.picture.copy" { zh: "复制图片", en: "Copy Image" }
+    AnswerPicture = "answer.picture" { zh: "图片", en: "Picture" }
+    AnswerTime = "answer.time" { zh: "跳到 {}", en: "Jump to {}" }
+    AnswerPictureNotLoaded = "answer.picture.not-loaded" {
+        zh: "图片没有下载下来，请检查网络后重试",
+        en: "The picture didn’t download. Check your connection and try again."
+    }
+    AnswerPictureNotSaved = "answer.picture.not-saved" {
+        zh: "图片没有存下来，请换个位置重试",
+        en: "The picture wasn’t saved. Try another place."
+    }
     AnswerTable = "answer.table" { zh: "数据表", en: "Table" }
     AnswerTableExport = "answer.table.export" { zh: "导出 CSV", en: "Export CSV" }
+    AnswerTableNotSaved = "answer.table.not-saved" {
+        zh: "数据没有存下来，请换个位置重试",
+        en: "The data wasn’t saved. Try another place."
+    }
     AnswerTableBroken = "answer.table.broken" { zh: "数据表无法显示", en: "The table cannot be shown" }
     AnswerTableNotJson = "answer.table.not-json" {
         zh: "不是合法的 JSON:第 {index} 行第 {name} 个字读不下去",
@@ -3709,6 +3870,41 @@ messages! {
         en: "“{name}” is no kind of note: use info / success / warning / error"
     }
     AnswerNoteEmpty = "answer.note.empty" { zh: "提示内容为空", en: "The note is empty" }
+    AnswerFormulaBroken = "answer.formula.broken" { zh: "公式无法显示", en: "The formula cannot be shown" }
+    AnswerFormulaEmpty = "answer.formula.empty" { zh: "公式为空", en: "The formula is empty" }
+    AnswerFormulaClosed = "answer.formula.closed" {
+        zh: "公式里的右花括号多于左花括号",
+        en: "The formula closes a brace it did not open"
+    }
+    AnswerFormulaOpen = "answer.formula.open" {
+        zh: "公式里的花括号没有配平",
+        en: "The formula leaves a brace open"
+    }
+    AnswerFormulaWrong = "answer.formula.wrong" { zh: "公式无法排版:{name}", en: "The formula cannot be set: {name}" }
+    AnswerDiagram = "answer.diagram" { zh: "流程图", en: "Diagram" }
+    AnswerDiagramBroken = "answer.diagram.broken" { zh: "流程图无法显示", en: "The diagram cannot be shown" }
+    AnswerDiagramEmpty = "answer.diagram.empty" { zh: "流程图内容为空", en: "The diagram is empty" }
+    AnswerDiagramLine = "answer.diagram.line" {
+        zh: "流程图语法有误:第 {index} 行附近",
+        en: "The diagram has a mistake near line {index}"
+    }
+    AnswerDiagramType = "answer.diagram.type" {
+        zh: "流程图语法有误:第一行要写图的类型,例如 flowchart TD",
+        en: "The diagram has a mistake: its first line names its type, such as flowchart TD"
+    }
+    AnswerDiagramSyntax = "answer.diagram.syntax" {
+        zh: "流程图语法有误:{name}",
+        en: "The diagram has a mistake: {name}"
+    }
+    AnswerDiagramWrong = "answer.diagram.wrong" { zh: "流程图语法有误", en: "The diagram has a mistake" }
+    AnswerDiagramNothing = "answer.diagram.nothing" {
+        zh: "流程图没能排出图形",
+        en: "Nothing came of the diagram"
+    }
+    AnswerDiagramUnloaded = "answer.diagram.unloaded" {
+        zh: "流程图排版组件没能加载,上面显示的是原文",
+        en: "What draws diagrams could not be loaded: this is the source"
+    }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }

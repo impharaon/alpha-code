@@ -6,12 +6,16 @@
 //! (`packages/ui-mac/src/shared/package-codepuppy-connection.ts`): an unknown field is refused and
 //! there is none for a credential, so neither side can put one into the ledger.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::definition::{ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed};
 use crate::encoding::{format_iso_utc, parse_iso_utc};
+use crate::settings::name_of;
 
 const SCHEMA: &str = "codepuppy.connection-record.v1";
 const MAX_LABEL: usize = 120;
@@ -322,10 +326,22 @@ pub fn outstanding<'a>(
     }
 }
 
+/// The keys the connectors in `unmet` wait for, each with what is [`outstanding`], or only those of the connector `part`:
+/// by the id of each, what the `secrets` of the definition call it.
+pub fn missing_keys(
+    unmet: &[(ConnectorDefinition, ConnectorNeeds)],
+    part: Option<&str>,
+    secrets: &[Value],
+) -> BTreeMap<String, String> {
+    let waiting = unmet.iter().filter(|(connector, _)| part.is_none_or(|part| part == connector.entry_id));
+    let ids = waiting.flat_map(|(_, needs)| &needs.secrets);
+    ids.map(|id| (id.clone(), name_of(secrets, id).to_owned())).collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -474,6 +490,24 @@ mod tests {
             endpoint: ConnectorEndpoint::Http { url: Some(url.to_owned()), event_stream: false },
             needs: ConnectorNeeds { secrets: Vec::new(), login },
         }
+    }
+
+    #[test]
+    fn the_keys_that_are_missing_are_told_by_what_their_package_calls_them_for_all_of_it_or_for_one_part() {
+        let waits = |part: &str, keys: &[&str]| {
+            let secrets = keys.iter().map(|key| (*key).to_owned()).collect();
+            (remote(part, "https://notes.example/mcp", None), ConnectorNeeds { secrets, login: None })
+        };
+        let unmet = [waits("mcp:notes", &["SPACE", "TOKEN"]), waits("mcp:board", &["TOKEN", "BOARD"])];
+        let secrets = [json!({ "id": "TOKEN", "label": "Your token" }), json!({ "id": "BOARD", "label": "" })];
+        let told = |part| missing_keys(&unmet, part, &secrets).into_iter().collect::<Vec<_>>();
+        let is = |keys: &[(&str, &str)]| {
+            keys.iter().map(|(id, name)| ((*id).to_owned(), (*name).to_owned())).collect::<Vec<_>>()
+        };
+        let (token, board, space) = (("TOKEN", "Your token"), ("BOARD", "BOARD"), ("SPACE", "SPACE"));
+        assert_eq!(told(None), is(&[board, space, token]), "each once");
+        assert_eq!(told(Some("mcp:notes")), is(&[space, token]));
+        assert_eq!(told(Some("mcp:clock")), is(&[]));
     }
 
     #[test]

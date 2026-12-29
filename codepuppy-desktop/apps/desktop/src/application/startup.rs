@@ -174,6 +174,7 @@ impl HostCore {
             | LaneName::Renewal
             | LaneName::Cloud
             | LaneName::Files
+            | LaneName::Slides
             | LaneName::Folder
             | LaneName::Terminal
             | LaneName::Engine
@@ -579,6 +580,10 @@ impl DesktopHost {
         if let Some(pty) = core.workspace.terminals() {
             let waker = core.kernel.waker.clone();
             pty.wake_on_output(Arc::new(move || waker.wake()));
+        }
+        if let Some(drawings) = core.workspace.drawings() {
+            let waker = core.kernel.waker.clone();
+            drawings.wake_on_news(Arc::new(move || waker.wake()));
         }
     }
 

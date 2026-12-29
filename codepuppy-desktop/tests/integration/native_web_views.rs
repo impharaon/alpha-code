@@ -6,6 +6,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
 #[cfg(target_os = "macos")]
+#[path = "../support/drawing_page.rs"]
+mod drawing_page;
+#[cfg(target_os = "macos")]
 #[path = "../support/office_page.rs"]
 mod office_page;
 #[path = "../support/supervised.rs"]
@@ -45,17 +48,20 @@ mod macos {
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
-    use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat, PageZoom};
+    use codepuppy_preview::{
+        Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, OfficeFormat, PageFormat, PageZoom,
+    };
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
 
+    use crate::drawing_page::drawing_libraries;
     use crate::office_page::office_page;
     use crate::supervised;
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 16] = [
+    const CASES: [Case; 19] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -68,6 +74,9 @@ mod macos {
         ("recordings_films_and_moving_pictures_are_shown", recordings),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
+        ("formulas_and_diagrams_are_drawn_as_the_released_client_draws_them", drawings),
+        ("the_page_that_draws_reaches_nothing_and_one_that_hangs_is_left", drawing_page),
+        ("an_answer_brings_no_script_to_where_it_is_drawn_and_nothing_it_names_is_loaded", untrusted),
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
         ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
         ("a_page_has_the_keyboard_again_after_it_was_covered", keyboard),
@@ -97,6 +106,7 @@ mod macos {
         const ACCESSORY: isize = 1;
         const BUFFERED: usize = 2;
         const TITLED: usize = 1;
+        supervised::behind_the_others(Path::new(&std::env::var_os("HOME").unwrap()));
         let window = unsafe {
             let app: *mut AnyObject = msg_send![objc_getClass(c"NSApplication".as_ptr()), sharedApplication];
             let _: rune_objc::BOOL = msg_send![app, setActivationPolicy: ACCESSORY];
@@ -1084,6 +1094,42 @@ mod macos {
         document.querySelector('.bar button').click();
     })()";
 
+    /// Says in the title at which second the recording is whenever that changes, and whether it goes on.
+    const SAYS_WHERE: &str = "(() => {
+        const media = document.querySelector('audio, video');
+        const say = () => { document.title = `${Math.floor(media.currentTime)} ${media.paused ? 'stands' : 'plays'}` };
+        for (const news of ['timeupdate', 'seeked', 'pause', 'ended']) media.addEventListener(news, say);
+        say();
+    })()";
+
+    /// A time an answer names is where the recording goes on from, without a touch on its page. One behind its end does
+    /// not begin it anew.
+    fn a_time_is_gone_to(host: &Arc<Host>) {
+        const RATE: usize = 8000;
+        const LENGTH: usize = 90;
+        let mut sound = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data".to_vec();
+        sound.extend(((RATE * LENGTH) as u32).to_le_bytes());
+        sound.resize(sound.len() + RATE * LENGTH, 128);
+        let size = (sound.len() - 8) as u32;
+        sound[4..8].copy_from_slice(&size.to_le_bytes());
+        let view = host.open_page(PageFormat::Media(MediaFormat::Wav), &sound);
+        host.show(view);
+        host.heard.is_loaded(view, 1);
+        host.container.runs(SAYS_WHERE);
+        let title = || host.container.title();
+        until(|| title() == "0 stands").unwrap_or_else(|| panic!("it began by itself: {}", title()));
+        for second in [75_usize, 5] {
+            host.carrier.play_from(view, second as u32).unwrap();
+            let goes_on = || [1, 2].iter().any(|later| title() == format!("{} plays", second + later));
+            until(goes_on).unwrap_or_else(|| panic!("{second}: {}", title()));
+        }
+        host.carrier.play_from(view, 4000).unwrap();
+        until(|| title() == "90 stands").unwrap_or_else(|| panic!("behind the end: {}", title()));
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(title(), "90 stands", "it does not begin anew");
+        host.carrier.close(view).unwrap();
+    }
+
     fn recordings(desk: &Desk) {
         let site = Site::start(|_| String::new());
         let host = Host::new(desk, "recordings", None);
@@ -1156,6 +1202,7 @@ mod macos {
             host.carrier.close(view).unwrap();
             host.is_closed(&processes);
         }
+        a_time_is_gone_to(&host);
         for (format, bytes) in [
             (MediaFormat::Mp4, &film[..64]),
             (MediaFormat::Mp3, b"no sound"),
@@ -1307,6 +1354,227 @@ mod macos {
             );
         }
         host.carrier.close(handle).unwrap();
+    }
+
+    /// How long one drawing may take here.
+    const DRAWN_WITHIN: Duration = Duration::from_secs(20);
+
+    fn drawing(kind: DrawingKind, source: &str) -> Drawing {
+        let (size, ink) = (1400, [200, 0, 0]);
+        Drawing { kind, source: Arc::from(source), size, ink, is_dark: false, width: None, scale: 200 }
+    }
+
+    /// The pixels of `drawn` that are there, each once, with how much of it is there.
+    fn colours_of(drawn: &Drawn) -> BTreeSet<[u8; 4]> {
+        let picture = drawn.picture.as_ref().unwrap();
+        let there = picture.rgba.as_chunks::<4>().0.iter().filter(|pixel| pixel[3] > 0);
+        there.copied().collect()
+    }
+
+    const LINE: DrawingKind = DrawingKind::Formula { is_apart: false };
+    const DIAGRAM: DrawingKind = DrawingKind::Diagram;
+
+    fn drawings(desk: &Desk) {
+        const APART: DrawingKind = DrawingKind::Formula { is_apart: true };
+        let host = Host::new(desk, "drawings", None);
+        assert!(host.carrier.open_drawing_page().is_err(), "nobody said where the libraries are");
+        host.carrier.backend().draw_with(drawing_libraries());
+        assert!(host.carrier.backend().draws_formulas());
+        let page = host.carrier.open_drawing_page().unwrap();
+        let draw = |wanted: &Drawing| host.carrier.draw(page, wanted, DRAWN_WITHIN);
+
+        let short = draw(&drawing(LINE, "x^2")).unwrap();
+        let picture = short.picture.as_ref().unwrap();
+        let sides = [short.width, short.height].map(|side| (2.0 * (side + 2.0 * short.margin)) as u32);
+        assert_eq!([picture.width, picture.height], sides, "two pixels a point, with room for what reaches over");
+        assert!((13.0..18.0).contains(&short.width) && short.ascent < short.height, "{short:?}");
+        // The letters are in the colour that was asked for, and nothing is behind them.
+        let colours = colours_of(&short);
+        assert!(colours.contains(&[200, 0, 0, 255]), "{colours:?}");
+        assert!(colours.iter().all(|pixel| pixel[3] < 8 || is_about([pixel[0], pixel[1], pixel[2]], [200, 0, 0])));
+        assert_eq!(&picture.rgba[..4], [0; 4]);
+
+        let fraction = r"\sum_{i=1}^{n} \frac{a_i}{b_i} = \int_0^1 f(x)\,dx";
+        let [line, apart] = [LINE, APART].map(|kind| draw(&drawing(kind, fraction)).unwrap());
+        assert!(apart.height > line.height * 1.5, "one on its own lines is larger: {line:?} {apart:?}");
+        let large = draw(&Drawing { size: 2800, ..drawing(LINE, "x^2") }).unwrap();
+        assert!((large.width - 2.0 * short.width).abs() <= 2.0, "{large:?}");
+        // Where it is told how wide its place is it goes on in the next line.
+        let long = drawing(LINE, "a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+r+s+t+u+v+w+x+y+z = 0");
+        let whole = draw(&long).unwrap();
+        let broken = draw(&Drawing { width: Some(200), ..long }).unwrap();
+        assert!(whole.width > 400.0 && broken.width <= 200.0 && broken.height > 1.8 * whole.height, "{broken:?}");
+        // The number of a formula stands at the edge of its place.
+        let numbered = draw(&Drawing { width: Some(600), ..drawing(APART, r"E = mc^2 \tag{7}") }).unwrap();
+        assert_eq!(numbered.width, 600.0);
+
+        let flow = drawing(DIAGRAM, "flowchart TD\n  A[开始] --> B{好吗}\n  B -->|是| C[结束]");
+        let light = draw(&flow).unwrap();
+        assert!(light.width > 80.0 && light.height > 150.0, "{light:?}");
+        assert!(colours_of(&light).contains(&[236, 236, 255, 255]), "the ground of a box in the light theme");
+        let dark = draw(&Drawing { is_dark: true, ..flow.clone() }).unwrap();
+        assert!(!colours_of(&dark).contains(&[236, 236, 255, 255]));
+        assert_eq!(draw(&flow).unwrap(), light, "one after the other changes nothing");
+
+        for source in [
+            "sequenceDiagram\n  甲->>乙: 你好\n  乙-->>甲: 好",
+            "classDiagram\n  Animal <|-- Duck\n  Animal : +int age",
+            "stateDiagram-v2\n  [*] --> Still\n  Still --> [*]",
+            "erDiagram\n  CUSTOMER ||--o{ ORDER : places",
+            "gantt\n  title 计划\n  dateFormat YYYY-MM-DD\n  section 一\n  做 :a1, 2026-01-01, 30d",
+            "pie title 份额\n  \"梨\" : 7\n  \"苹果\" : 3",
+            "mindmap\n  root((根))\n    一\n    二",
+            "timeline\n  title 历史\n  2025 : 一\n  2026 : 二",
+            "gitGraph\n  commit\n  branch b\n  commit",
+            "quadrantChart\n  x-axis 低 --> 高\n  y-axis 低 --> 高\n  甲: [0.3, 0.6]",
+            "xychart-beta\n  x-axis [\"一\", \"二\"]\n  bar [3, 5]",
+            // The library reads no other letters here, in the released client as well.
+            "sankey-beta\n\npear,juice,3\npear,jam,4",
+            "architecture-beta\n  service db(database)[库]\n  service web(server)[站]\n  db:R -- L:web",
+            "block-beta\n  a b c",
+        ] {
+            let begun = Instant::now();
+            let drawn = draw(&drawing(DIAGRAM, source)).unwrap_or_else(|failure| panic!("{source}: {failure}"));
+            assert!(colours_of(&drawn).len() > 3 && drawn.width > 40.0, "{source}: {drawn:?}");
+            assert!(begun.elapsed() < Duration::from_secs(5), "{source}: {:?}", begun.elapsed());
+        }
+
+        // What is wrong with a source is said in the words of the library, and the next one is drawn all the same.
+        for (kind, source, said) in [
+            (LINE, r"\nosuch{x}", r"KaTeX parse error: Undefined control sequence: \nosuch"),
+            (DIAGRAM, "flowchart TD\n  A[开始 --> B", "Parse error on line 3"),
+            (DIAGRAM, "这不是图", "No diagram type detected"),
+        ] {
+            let Err(DrawingFailure::Refused(words)) = draw(&drawing(kind, source)) else { panic!("{source}") };
+            assert!(words.starts_with(said), "{words}");
+        }
+        assert_eq!(draw(&drawing(LINE, "x^2")).unwrap(), short);
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it keeps nothing");
+
+        // It belongs to the account that is there, and ends with it.
+        host.sign_in(SECOND, "anna");
+        assert_eq!(draw(&drawing(LINE, "x^2")), Err(DrawingFailure::NoPage));
+        let next = host.carrier.open_drawing_page().unwrap();
+        assert_eq!(host.carrier.draw(next, &drawing(LINE, "x^2"), DRAWN_WITHIN).unwrap(), short);
+        host.carrier.close(next).unwrap();
+        assert_eq!(host.heard.failed.lock().unwrap().len(), 0, "nobody hears of it but who asked");
+    }
+
+    fn drawing_page(desk: &Desk) {
+        let site = Site::start(|path| if path == "/wallet" { filled(GREEN) } else { String::new() });
+        let (folder, away) = (desk.home.join("libraries"), site.url(""));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("katex.css"), "").unwrap();
+        let file = format!("file://{}", desk.home.join("own.svg").display());
+        fs::write(desk.home.join("own.svg"), PICTURE).unwrap();
+        // A library that does all it can, and draws a text with what became of it. It lets pages of an answer
+        // through as they are.
+        let library = format!(
+            "globalThis.katex = {{ renderToString: () => '' }};
+             const refused = (work) => Promise.race([work(), new Promise((_, no) => setTimeout(no, 1500))]).then(() => 'held', () => '');
+             const image = (src) => new Promise((yes, no) => Object.assign(new Image(), {{ onload: yes, onerror: no, src }}));
+             globalThis.mermaid = {{
+               initialize() {{}},
+               async parse(source) {{ if (source === 'hangs') for (;;); }},
+               async render(_, source) {{
+                 if (source.startsWith('<')) return {{ svg: source }};
+                 const tries = [
+                   refused(() => fetch('{away}/fetch', {{ mode: 'no-cors' }})),
+                   refused(() => import('{away}/script.js')),
+                   refused(() => image('{away}/image')),
+                   refused(() => fetch('/__codepuppy_drawing__/page.html')),
+                   refused(() => fetch('{file}')),
+                   refused(() => image('{file}')),
+                   refused(() => new Promise((yes, no) => Object.assign(new WebSocket('{away}'.replace('http', 'ws')), {{ onopen: yes, onerror: no }}))),
+                   refused(async () => new Function('return 1')()),
+                   Promise.resolve(typeof RTCPeerConnection === 'undefined' ? '' : 'peer'),
+                 ];
+                 window.open('{away}/window');
+                 const held = (await Promise.all(tries)).map((said, at) => said && `${{at}} ${{said}}`).filter(Boolean);
+                 throw new Error('held: ' + held.join(', '));
+               }},
+             }};"
+        );
+        fs::write(folder.join("katex.js"), library).unwrap();
+        let host = Host::new(desk, "drawing-page", Some(&site));
+        host.carrier.backend().draw_with(folder.clone());
+        assert!(host.carrier.open_drawing_page().is_err(), "a page without a library is none");
+        fs::write(folder.join("mermaid.js"), "").unwrap();
+        let page = host.carrier.open_drawing_page().unwrap();
+        let diagram = |source| drawing(DIAGRAM, source);
+        let html = format!(
+            "<svg viewBox='0 0 40 40'></svg><img src='{away}/html' onerror='{TAKEN}'>\
+             <iframe src='{away}/frame'></iframe><iframe srcdoc='<script>delete parent.draw</script>'></iframe>\
+             <svg onload='{TAKEN}'><image href='{away}/picture'/></svg><link rel='stylesheet' href='{away}/style'>"
+        );
+        host.carrier.draw(page, &diagram(&html), DRAWN_WITHIN).unwrap();
+        settle();
+        let said = host.carrier.draw(page, &diagram("tries"), DRAWN_WITHIN);
+        assert_eq!(said, Err(DrawingFailure::Refused(String::from("held: "))));
+        settle();
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+
+        // One that never ends takes its own page with it and no other.
+        let begun = Instant::now();
+        assert_eq!(host.carrier.draw(page, &diagram("hangs"), Duration::from_secs(1)), Err(DrawingFailure::Lost));
+        assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+        host.carrier.close(page).unwrap();
+        assert_eq!(host.carrier.draw(page, &diagram("tries"), DRAWN_WITHIN), Err(DrawingFailure::NoPage));
+        let next = host.carrier.open_drawing_page().unwrap();
+        let said = host.carrier.draw(next, &diagram("tries"), DRAWN_WITHIN);
+        assert_eq!(said, Err(DrawingFailure::Refused(String::from("held: "))));
+        host.carrier.close(next).unwrap();
+
+        // Nothing of the one that hangs is left: as long as it is, nobody can remove what an account stored.
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.heard.is_loaded(wallet, 1);
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    /// A script of an answer. Once one has run the page draws nothing any more.
+    const TAKEN: &str = "delete globalThis.draw";
+    /// A picture all in [`GREEN`].
+    const PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>\
+         <rect width='40' height='40' fill='#14b43c'/></svg>";
+
+    fn untrusted(desk: &Desk) {
+        let (site, own) = (Site::start(|_| String::new()), desk.home.join("own.svg"));
+        fs::write(&own, PICTURE).unwrap();
+        let host = Host::new(desk, "untrusted", None);
+        host.carrier.backend().draw_with(drawing_libraries());
+        let page = host.carrier.open_drawing_page().unwrap();
+        let draw = |kind, source: &str| host.carrier.draw(page, &drawing(kind, source), DRAWN_WITHIN);
+        let before = draw(LINE, "x^2").unwrap();
+        let [red, green, blue] = GREEN;
+        for address in [site.url("/"), format!("file://{}", own.display())] {
+            // What an answer may set of the library itself, and what it may ask of one that trusts it.
+            let settings = format!(
+                r#"%%{{init: {{"securityLevel": "loose", "htmlLabels": true, "flowchart": {{"htmlLabels": true}},
+                "themeCSS": ".nodeLabel {{ background: url({address}?ground) }}"}}}}%%"#
+            );
+            let label = format!("<img src='{address}?label' onerror='{TAKEN}'><script>{TAKEN}</script>A");
+            for (kind, source) in [
+                (DIAGRAM, format!("{settings}\nflowchart TD\n  A[\"{label}\"] --> B")),
+                (DIAGRAM, format!("flowchart TD\n  A@{{ img: \"{address}?node\", label: \"A\" }} --> B")),
+                (LINE, format!(r"\includegraphics{{{address}?figure}} x")),
+                (LINE, format!(r"\htmlStyle{{background: url({address}?style)}}{{x}}")),
+            ] {
+                match draw(kind, &source) {
+                    Ok(drawn) => assert!(!colours_of(&drawn).contains(&[red, green, blue, 255]), "{source}"),
+                    Err(DrawingFailure::Refused(_)) => {}
+                    Err(failure) => panic!("{source}: {failure}"),
+                }
+                settle();
+            }
+        }
+        assert_eq!(draw(LINE, "x^2").unwrap(), before);
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+        host.carrier.close(page).unwrap();
     }
 
     fn unreachable(desk: &Desk) {

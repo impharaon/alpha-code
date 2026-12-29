@@ -193,19 +193,24 @@ impl HostCore {
     }
 
     /// Ends the engine of the chats, with whatever it works on, and starts another. A chat that ran on it says that
-    /// it was stopped, as when an engine ends by itself.
+    /// it was stopped, as when an engine ends by itself. Another press is for the same one, until that is stuck itself.
     pub(in crate::application) fn restart_engine(&mut self, window: WindowId) -> Result<(), HostError> {
-        if self.system.diagnosis.restart == EngineRestart::Running {
-            return Ok(());
-        }
         let Some(engine) = self.server.engine().cloned() else {
             self.system.diagnosis.restart = EngineRestart::Failed;
             self.kernel.redraw();
             return Ok(());
         };
+        let is_on_its_way = self.system.diagnosis.restart == EngineRestart::Running;
+        if is_on_its_way && !engine.delay().is_some_and(|delay| delay.is_stuck) {
+            return Ok(());
+        }
         let demand = EngineDemand::user(RESTART);
         // At once: whatever waits for its answers in front of the start hears that none comes.
         engine.end_running(demand);
+        if is_on_its_way {
+            // What waits for that one gets the next.
+            return Ok(());
+        }
         let start = move || -> Settle<SystemScope> {
             let started = engine.request_blocking(LeaseOwner::Application, demand);
             let is_running = started.map(|held| drop(EngineHold::new(engine, held))).is_ok();

@@ -1,5 +1,6 @@
 //! The wallet, an HTML preview and a document in real windows of the application: from the button or the file to a
-//! page the system draws in the place the layout has for it, and back to nothing.
+//! page the system draws in the place the layout has for it, and back to nothing. And an answer, whose formula and
+//! diagram a page off the screen draws and whose picture is loaded.
 //!
 //! The Production composition runs here with the servers of [`entrypoints`], and Rune runs a window that
 //! opens without taking the keyboard. What is on the screen is asked of the page itself: the wallet
@@ -7,10 +8,14 @@
 //! anything, so the window says whether it has a view for it. `native_web_views` of the platform crate
 //! reads the pixels of every profile.
 //!
-//! The system draws no window while the screen is locked. What only a drawn window shows is not looked at
-//! then: the case is `ignored` and says what it did prove, and nothing counts it as passed.
+//! Whoever works on this computer sees nothing of it: the windows stay behind all others, unless
+//! `CODEPUPPY_WINDOW_ON_SCREEN` asks for them. And the system draws no window while the screen is locked. What only a
+//! window on a screen shows is not proven either way: the case is `ignored` and says what it did prove, and nothing
+//! counts it as passed.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../support/drawing_page.rs"]
+mod drawing_page;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -28,6 +33,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::cell::RefCell;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -47,12 +53,12 @@ use codepuppy_platform::web_surface::web_view_stores;
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::{Command as PreviewCommand, PageZoom, PreviewBody, PreviewStatus, ReadyPreview};
 use codepuppy_ui::UiIntent;
-use codepuppy_ui::host::{App, AppHandle, Env};
+use codepuppy_ui::host::{App, AppHandle, ElementInfo, Env, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
-use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
+use entrypoints::{LOST_PAGE, PATIENCE, World, opened, ready_to_chat, send, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
 use feature_account::{FeatureAction, WebPage};
-use supervised::is_screen_locked;
+use supervised::{is_screen_locked, is_unseen};
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
@@ -62,6 +68,7 @@ const QUITS: &str = "quitting_right_after_the_sign_out_leaves_nothing_of_the_wal
 const STAYS: &str = "a_wallet_the_system_did_not_give_up_goes_while_the_application_stays_open";
 const FAILS: &str = "a_wallet_that_does_not_load_says_so_and_loads_when_it_is_asked_for_again";
 const CLEARS: &str = "a_clear_leaves_nothing_the_system_keeps_of_the_wallet_or_says_that_it_does";
+const DRAWS: &str = "an_answer_has_its_formula_and_its_diagram_drawn_by_the_packaged_libraries";
 /// The button of the window of the wallet that asks for its page again.
 const AGAIN: &str = "wallet/page:retry";
 /// Names the case an application of its own is for, which ends itself. These need no window anybody sees.
@@ -91,15 +98,17 @@ fn main() {
         return;
     }
     let (mut chosen, home) =
-        supervised::begin_as(&[QUITS, STAYS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET], as_an_application);
+        supervised::begin_as(&[QUITS, STAYS, FAILS, CLEARS, DRAWS, PREVIEW, DOCUMENT, WALLET], as_an_application);
+    supervised::behind_the_others(&home);
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
         Ok(STAYS) => return signs_out_and_stays(&home),
         Ok(FAILS) => return opens_a_wallet_twice(),
         Ok(CLEARS) => return clears_the_data(&home),
+        Ok(DRAWS) => return draws_an_answer(),
         _ => {}
     }
-    for alone in [QUITS, STAYS, FAILS, CLEARS] {
+    for alone in [QUITS, STAYS, FAILS, CLEARS, DRAWS] {
         if !chosen.contains(&alone) {
             continue;
         }
@@ -118,7 +127,7 @@ fn main() {
         return;
     }
     if chosen.contains(&DOCUMENT) {
-        package_the_office_page();
+        package_page("office-page", &office_page::office_page());
     }
     let Started { world, app, window, other, partitions, ownership } = Started::now();
     supervised::run_beside(vec![(
@@ -135,12 +144,14 @@ fn main() {
                 let seen = the_wallet(&world, &window, other, &partitions, &home, &ownership);
                 looked.push((WALLET, seen, UNSEEN_WALLET));
             }
-            if looked.iter().all(|(_, seen, _)| *seen) {
+            if looked.iter().all(|(_, seen, _)| *seen) && !is_unseen() {
                 return;
             }
+            let why = if is_unseen() { "its windows were behind all others" } else { "the screen is locked" };
             for (name, seen, proven) in looked {
-                let without_a_window = format!("ignored, the screen is locked; proven: {proven}");
-                println!("test {name} ... {}", if seen { "ok" } else { &without_a_window });
+                let proven = if seen { "all of it, but on no screen" } else { proven };
+                let without_a_window = format!("ignored, {why}; proven: {proven}");
+                println!("test {name} ... {}", if seen && !is_unseen() { "ok" } else { &without_a_window });
             }
             exit(0);
         }),
@@ -415,15 +426,19 @@ fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
-/// Waits until a drawn window shows `what`, which it has to. On a locked screen this is not looked at, and
-/// returns `false`.
+/// Waits until a drawn window shows `what`, which it has to on a screen. On a locked one this is not looked at, and
+/// returns `false`. Behind the other windows it is, and what does not come there is only said.
 fn shows(what: &str, mut holds: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + PATIENCE;
     while !holds() {
         if is_screen_locked() {
             return false;
         }
-        assert!(Instant::now() < end, "{what}");
+        if Instant::now() > end {
+            assert!(is_unseen(), "{what}");
+            println!("not seen behind the other windows: {what}");
+            return false;
+        }
         thread::sleep(Duration::from_millis(50));
     }
     true
@@ -548,12 +563,66 @@ fn as_an_application(home: &Path) -> Command {
     run
 }
 
-/// Puts the page that lays out documents where a package has it.
-fn package_the_office_page() {
+/// Puts the `files` of a page of the application where a package has them.
+fn package_page(name: &str, files: &Path) {
     let contents = std::env::current_exe().unwrap().ancestors().nth(2).unwrap().to_path_buf();
     let engine = contents.join("Resources/runtimes/engine");
     std::fs::create_dir_all(&engine).unwrap();
-    std::os::unix::fs::symlink(office_page::office_page(), engine.join("office-page")).unwrap();
+    std::os::unix::fs::symlink(files, engine.join(name)).unwrap();
+}
+
+thread_local! {
+    /// The window with the chat, which has no place on the screen. The thread that draws has it.
+    static CHAT: RefCell<Option<Runtime<WindowShell>>> = const { RefCell::new(None) };
+}
+
+/// The assistant answers with a formula, a diagram and a picture. The application finds the libraries in its package
+/// and has a page of the system draw the first two, off the screen, and the answer has all of them where their source
+/// stood.
+fn draws_an_answer() {
+    const CAT: &[u8] = include_bytes!("../../crates/codepuppy-preview/samples/pillow-rgb.png");
+    package_page("drawing-page", &drawing_page::drawing_libraries());
+    let world = World::new("web-view-answer");
+    world.platform.state().catalog.insert("pictures/cat.png".to_owned(), CAT.to_vec());
+    let host = world.start();
+    let shell = host.open_window(Surface::Account);
+    let mut chat = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut chat, "acct_a");
+    let session = send(&world, &mut chat, "draw it");
+    CHAT.set(Some(chat));
+    let mut app = shell.app("Code Puppy (test)");
+    (app.accessory, app.open_inactive) = (true, true);
+    let window = Window(app.handle());
+    run_while(app, move || {
+        let formula = r"\dfrac{1}{\dfrac{2}{\dfrac{3}{x}}}";
+        let diagram = "```mermaid\nflowchart TD\n  A --> B\n```";
+        let picture = "![A cat](https://codepuppy.cn/catalog/pictures/cat.png)";
+        world.engine.say(&session, &format!("It is ${formula}$.\n\n{diagram}\n\n{picture}"));
+        world.engine.end_turn(&session);
+        let is_drawn = |chat: &Runtime<WindowShell>| {
+            let of = |is_it: &dyn Fn(&ElementInfo) -> bool| chat.elements().into_iter().find(|info| is_it(info));
+            let line = of(&|info| info.text.as_ref().is_some_and(|text| text.starts_with("It is $")));
+            let named = |name: &str| of(&|info| info.role == "img" && info.label.as_deref() == Some(name));
+            // The first is one line as long as it is its source, and the diagram is higher than it is wide.
+            line.is_some_and(|line| line.rect[3] > 50.0)
+                && named("Diagram").is_some_and(|info| info.rect[3] > info.rect[2])
+                && named("A cat").is_some_and(|info| info.rect[2..] == [40.0, 24.0])
+        };
+        // The window is none of the application's, which wakes only its own. Returns what is there instead.
+        let draw = move |chat: &mut Option<Runtime<WindowShell>>| {
+            let chat = chat.as_mut().unwrap();
+            support::refresh(chat);
+            let elements = || chat.elements().into_iter().filter(|info| info.text.is_some() || info.role == "img");
+            let there = || elements().map(|info| (info.label, info.text, info.rect)).collect::<Vec<_>>();
+            (!is_drawn(chat)).then(there)
+        };
+        let end = Instant::now() + PATIENCE;
+        while let Some(instead) = window.ask(move |_| CHAT.with_borrow_mut(draw)) {
+            assert!(Instant::now() < end, "all three are pictures: {instead:?}");
+            thread::sleep(Duration::from_millis(15));
+        }
+        std::process::exit(0);
+    });
 }
 
 /// A Word document of one page and a film, shown by the view. What is no document at all is not, and is said.

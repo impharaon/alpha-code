@@ -13,11 +13,14 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, n
 
 use crate::{
     ADD, ADD_ROWS, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER, ExecutionView, FOLDER,
-    FOLDERS, HELD, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH, OffersView, PLAN, PLAN_COMMAND,
-    PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING, REJECTED, SEND, STOP,
-    SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, attachments, comments, models, record,
+    FOLDERS, HELD, HistoryView, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH, OffersView, PLAN,
+    PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING, REJECTED,
+    RESTART_ENGINE, RESTART_ENGINE_COMMAND, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND, TIERS,
+    ViewProps, attachments, comments, models, record,
 };
 
+/// Says that the chat goes on by itself as soon as the engine answers.
+const SYNCING: &str = "conversation/syncing";
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
 const ALL_ALLOWED: usize = PermissionTier::ALL.len() - 1;
 
@@ -182,9 +185,22 @@ fn tray(props: &ViewProps, is_first: bool) -> ComposerTray {
     ComposerTray::new("conversation/tray", children)
 }
 
+/// The line while something waits for the engine: `words`. One that is late is named, with how long it has been waited
+/// for and what comes `then`, and at last with the way to another one. There is nothing to try again: the page goes on by
+/// itself as soon as one answers.
+fn waits_for_engine(props: &ViewProps, key: &'static str, words: Message, then: Option<Message>) -> ComposerNotice {
+    let Some(late) = props.late else { return ComposerNotice::new(key, words).busy() };
+    let what = if late.is_another { Message::ComposerEngineRestarting } else { Message::ComposerEngineSilent };
+    let notice = ComposerNotice::new(key, what).busy().since(Some(late.since)).detail(then);
+    if late.is_stuck {
+        notice.action(RESTART_ENGINE, Message::ComposerEngineRestart, RESTART_ENGINE_COMMAND)
+    } else {
+        notice
+    }
+}
+
 /// What became of the last message, when that is not simply that it was sent.
 fn notice(props: &ViewProps) -> Option<ComposerNotice> {
-    let waits = |key, words| ComposerNotice::new(key, words).busy();
     Some(match props.submission {
         // Nothing goes on with it by itself.
         SubmissionState::Reconciling => ComposerNotice::new(RECONCILING, Message::ConversationReconciling).action(
@@ -198,16 +214,24 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
         SubmissionState::TurnStays => {
             ComposerNotice::new(REJECTED, Message::ConversationTurnStays).look(NoticeLook::Failed)
         }
-        SubmissionState::Held => waits(HELD, Message::ConversationHeld),
-        SubmissionState::Follows => waits(HELD, Message::ConversationFollows),
+        SubmissionState::Held => {
+            waits_for_engine(props, HELD, Message::ConversationHeld, Some(Message::ConversationHeldUntilReady))
+        }
+        SubmissionState::Follows => {
+            waits_for_engine(props, HELD, Message::ConversationFollows, Some(Message::ConversationFollows))
+        }
         // Of one that rests the message itself says that it waits.
         SubmissionState::Idle | SubmissionState::Sending | SubmissionState::Rests => match props.execution {
             ExecutionView::Disconnected { pending_reconcile: true } => {
-                waits("conversation/syncing", Message::CommonLoading)
+                waits_for_engine(props, SYNCING, Message::CommonLoading, None)
             }
             ExecutionView::Disconnected { pending_reconcile: false } => {
                 let gone = ComposerNotice::new(OUT_OF_REACH, Message::ConversationOutOfReach).look(NoticeLook::Failed);
                 gone.action(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND)
+            }
+            // The page says itself that it reads the chat.
+            _ if props.history == HistoryView::Reading && props.late.is_some() => {
+                waits_for_engine(props, SYNCING, Message::ConversationReading, None)
             }
             ExecutionView::CutOff | ExecutionView::Idle | ExecutionView::Running | ExecutionView::Stopping => {
                 return None;

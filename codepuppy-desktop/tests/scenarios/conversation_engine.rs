@@ -46,7 +46,8 @@ use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_desktop::bindings::sidebar::chat_key;
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key, chat_part_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -303,7 +304,8 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     run.ends_with("third");
     let within = ["the plan", "now", "Note it down"];
     assert_eq!(told(&machine)[1..], [within.to_vec(), [&within[..], &["later"]].concat()]);
-    assert_eq!(rows(&run.rt), ["the plan", "first", "now", "Note it down", "second", "later", "third"]);
+    assert_eq!(rows(&run.rt), ["the plan", "first", "now", "second", "later", "third"]);
+    assert_eq!(called(&run.rt), ["/note it down"], "a command reads as it was written");
     assert_eq!(waiting(&run.rt), Vec::<String>::new());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
@@ -733,7 +735,10 @@ fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
     machine.gateway.says_next("told");
     write(&folder.join("go"), b"");
     run.ends_with("told");
-    assert_eq!(rows(&run.rt), ["Deploy to staging by friday", "deployed", "and tell me", "told"]);
+    assert_eq!(
+        (rows(&run.rt), called(&run.rt)),
+        (["deployed", "and tell me", "told"].map(String::from).into(), vec!["/deploy to staging".to_owned()])
+    );
     assert_eq!((told(&machine).len(), began()), (2, 2));
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
@@ -1546,9 +1551,9 @@ impl<'a> Run<'a> {
 }
 
 /// AC-14: a package the catalog takes back goes on where it is on. Once it is switched off nobody gets it going again,
-/// as a whole or by one of its parts, also when that was said while the application was closed, or when nobody can be
-/// asked any more. It can always be switched off and removed, what was not taken back is as before, and so is what was
-/// taken back by mistake.
+/// as a whole or by one of its parts, also when that was said while the application was closed, which the start learns
+/// though nobody opens the page, or when nobody can be asked any more. It can always be switched off and removed, what
+/// was not taken back is as before, and so is what was taken back by mistake.
 #[test]
 fn a_package_the_catalog_took_back_is_not_switched_on_again() {
     let machine = machine("chat-taken-back");
@@ -1604,9 +1609,15 @@ fn a_package_the_catalog_took_back_is_not_switched_on_again() {
 
     publisher.takes_back("notes");
     publisher.publishes(platform, &[&filing]);
+    let reads = || platform.count("GET /catalog/v2/channels/stable.json");
+    let before = reads();
     let mut run = Run::starts_again(&machine, &session);
+    run.wait("the catalog of today", |rt| reads() > before && host_of(rt).pending_background_jobs() == 0);
+    // Whoever opens the page reaches nobody.
+    platform.state().offline = true;
     run.shows_packages();
-    run.wait("that it was taken back", is_marked_gone);
+    assert!(is_marked_gone(&run.rt), "nobody said that it was taken back");
+    platform.state().offline = false;
     assert_eq!(run.gets(), all, "what is on goes on, taken back while the application was closed");
     run.switches("notes");
     assert_eq!(run.gets(), other);
@@ -1681,6 +1692,102 @@ fn the_model_finds_an_extension_and_hears_what_became_of_it_once_the_user_allowe
     let extension = report["extensions"].as_array().unwrap().iter().find(|it| it["packageId"] == "package:filing");
     assert_eq!(extension.map(|it| &it["enabled"]), Some(&json!(false)), "{told}");
     run.quits();
+}
+
+/// The package `package:listening`, which writes down what it hears of the chats into `heard`.
+fn listening(heard: &Path) -> Offer {
+    let heard = heard.to_str().unwrap();
+    let hook = |event: &str, order: u32| {
+        json!({
+            "kind": "hook", "id": format!("hook:hooks/hooks.json#{event}/0/0"), "sourcePath": "hooks/hooks.json",
+            "sourceName": event, "hook": {
+                "event": event, "type": "command", "command": [format!("(cat; echo) >> '{heard}'")],
+                "async": false, "asyncRewake": false, "timeoutSeconds": 20, "onFailure": "continue", "order": order,
+                "scope": { "kind": "package" },
+            },
+        })
+    };
+    let hooks = json!([hook("SessionEnd", 0), hook("Notification", 1)]);
+    Offer::new("listening", "Listening", hooks, &[("hooks/hooks.json", "{}")])
+}
+
+/// What a plugin has to do as a chat ends is done when the user goes to another one or to a new one, deletes it or signs
+/// out, and not while its turn runs. What it has for a chat that waits for the user is done then.
+#[test]
+fn a_plugin_hears_that_the_user_left_a_chat_and_that_one_waits_for_them() {
+    let machine = machine("chat-hooks");
+    let (publisher, file) = (Publisher::new(), Path::new(machine.world.directory().as_str()).join("heard.jsonl"));
+    assert!(machine.catalog.set(publisher.catalog()).is_ok());
+    publisher.publishes(&machine.world.platform, &[&listening(&file)]);
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    run.shows_packages();
+    run.wait("the catalog", |rt| offered(rt).len() == 1);
+    run.installs("Listening");
+    run.wait("the install", |rt| node(rt, &card_of("listening")).is_some());
+    go_to_chat_alone(&mut run.rt);
+
+    // All it heard by now, each with the chat and why.
+    let mut all: Vec<(String, String)> = Vec::new();
+    let mut hears = |run: &mut Run<'_>, news: &[(&SessionId, &str)]| {
+        all.extend(news.iter().map(|(chat, what)| (chat.as_str().to_owned(), (*what).to_owned())));
+        let heard = || -> Vec<(String, String)> {
+            let lines = std::fs::read_to_string(&file).unwrap_or_default();
+            let lines = lines.lines().filter(|line| !line.is_empty()).map(|line| {
+                let said: Value = serde_json::from_str(line).unwrap();
+                let why = said["reason"].as_str().or(said["notification_type"].as_str()).unwrap().to_owned();
+                assert!(said["reason"].is_string() || !said["message"].as_str().unwrap().is_empty(), "{said}");
+                (said["session_id"].as_str().unwrap().to_owned(), why)
+            });
+            lines.collect()
+        };
+        let count = all.len();
+        run.wait("what the plugin hears", |_| heard().len() >= count);
+        assert_eq!(heard(), all);
+    };
+
+    run.asks("and now", "now too");
+    let first = run.session();
+    hears(&mut run, &[(&first, "idle_prompt")]);
+    press(&mut run.rt, NEW_CHAT_KEY);
+    hears(&mut run, &[(&first, "clear")]);
+
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let input = json!({ "command": "echo kept > kept.txt", "description": "keep it" });
+    machine.gateway.calls_next("call_keep", "shell", &input);
+    machine.gateway.says_next("it is kept");
+    run.send("keep it", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+    let second = run.session();
+    hears(&mut run, &[(&second, "permission_prompt")]);
+    // It goes on without the user, who comes back to it.
+    press(&mut run.rt, &chat_key(&first));
+    press(&mut run.rt, &chat_key(&second));
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("it is kept");
+    hears(&mut run, &[(&second, "idle_prompt")]);
+    press(&mut run.rt, &chat_key(&first));
+    hears(&mut run, &[(&second, "resume")]);
+
+    run.asks("still there", "yes");
+    hears(&mut run, &[(&first, "idle_prompt")]);
+    let menu = chat_part_key(&first, "menu");
+    press(&mut run.rt, &menu);
+    let mut entries = (0..4).map(|at| menu_item_key(&menu, at));
+    let delete = entries.find(|entry| label_of(&run.rt, entry).as_deref() == Some("Delete")).unwrap();
+    press(&mut run.rt, &delete);
+    press(&mut run.rt, CONFIRM_KEY);
+    run.wait("a new chat", |rt| host_of(rt).chat(id_of(rt)).unwrap().session.is_none());
+    hears(&mut run, &[(&first, "clear")]);
+
+    run.asks("the last one", "good night");
+    let third = run.session();
+    hears(&mut run, &[(&third, "idle_prompt")]);
+    sign_out_by_menu(&mut run.rt);
+    hears(&mut run, &[(&third, "logout")]);
+    run.host.shutdown(PATIENCE);
+    assert_eq!(machine.engine_processes(), Vec::<String>::new());
 }
 
 // ── a computer without a network ─────────────────────────────────────────────────────────────
@@ -3046,11 +3153,66 @@ fn a_command_that_waits_for_one_account_is_in_the_input_and_paid_for_by_no_other
         go(&mut run.rt, Surface::Conversation);
         drop(held);
         run.wait("what waited", |rt| value(rt, COMPOSER) == "/init mind the tests" && waiting(rt).is_empty());
+        run.wait("what became of the summary", |rt| {
+            has_rendered_text(rt, "The conversation couldn’t be compacted. You can try again.")
+        });
         empty(&mut run.rt, COMPOSER);
         run.asks("mine, says b", "to b");
         let of_b = |call: &ModelCall| call.bearer.as_deref().map(subject_of).as_deref() == Some("acct_b");
         let of_b: Vec<_> = machine.gateway.turns().into_iter().filter(of_b).map(|call| call.turn_users()).collect();
         assert_eq!(of_b, [["mine, says b"]]);
+        run.quits();
+    }
+}
+
+/// The engine is gone with a turn while another message waits behind it, and the user removes that before the next one is
+/// there. The queue is on the disk and outlives every engine: the message is out of that before anything else goes to the
+/// chat, also where the application is started again first, and where so many engines were lost that none starts but for
+/// a press.
+#[test]
+fn what_was_removed_while_no_engine_ran_is_carried_out_by_none() {
+    for what_follows in ["a-press", "another-engine", "another-run"] {
+        let machine = machine(&format!("chat-removed-{what_follows}"));
+        let mut run = Run::start(&machine);
+        run.begins();
+        run.asks("ready", "ready too");
+        let session = run.session();
+        let held = run.is_answered("a long story", "once upon");
+        run.queues("not this", &[]);
+        run.wait("the queue of the engine", |rt| {
+            host_of(rt).session_snapshot().timeline(&session).is_some_and(|chat| chat.dock().queue().len() == 1)
+        });
+        let (process, engine) = (run.kills_its_engine(), Arc::clone(&run.engine));
+        let runs = || engine.process(EnginePurpose::Interactive).is_some();
+        run.wait("the loss", |_| !runs());
+        // None starts by itself after the sixth.
+        for _ in 0..if what_follows == "a-press" { 5 } else { 0 } {
+            let clock = Arc::clone(&machine.world.clock);
+            run.wait("another engine", |_| {
+                clock.advance_millis(500);
+                runs()
+            });
+            run.kills_its_engine();
+            run.wait("its loss", |_| !runs());
+        }
+        run.asks_of("not this", REMOVE);
+        let still_there = (what_follows == "a-press").then(|| waiting(&run.rt));
+        drop((held, engine));
+        match what_follows {
+            "another-engine" => _ = run.gets_another_than(process),
+            "another-run" => {
+                let report = run.host.shutdown(PATIENCE);
+                assert_eq!(report.owned_children_remaining, 0, "{report:?}");
+                drop(run);
+                run = Run::starts_again(&machine, &session);
+            }
+            _ => {}
+        }
+        run.asks("go on", "it goes on");
+        let of_it = |turn: Vec<String>| turn.into_iter().filter(|text| text.contains("not this")).count();
+        let told: Vec<usize> = told(&machine).into_iter().map(of_it).collect();
+        assert_eq!((told, still_there.unwrap_or_default()), (vec![0; 3], Vec::<String>::new()), "{what_follows}");
+        assert_eq!(waiting(&run.rt), Vec::<String>::new(), "{what_follows}");
         run.quits();
     }
 }

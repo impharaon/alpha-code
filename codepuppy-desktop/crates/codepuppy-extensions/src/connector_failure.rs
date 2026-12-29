@@ -4,24 +4,14 @@
 //! (`parseFailureCode` of `packages/schema/src/codepuppy-net-failure.ts`). The words are the service's own; what
 //! the page says goes by the code.
 
-/// What a connection failed at (`NetFailureLayer`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NetLayer {
-    Policy,
-    Dns,
-    Tcp,
-    ConnectTimeout,
-    TlsSilent,
-    TlsFailed,
-    TlsCertificate,
-    Http,
-    Timeout,
-}
+use codepuppy_contracts::session::NetLayer;
 
 /// Why a connector does not run, or nobody is signed in to its service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectorFailure {
     Net(NetLayer),
+    /// The service answered with an error.
+    Http,
     /// Nothing listens at an address of this computer.
     NothingServes,
     FolderMissing,
@@ -63,7 +53,7 @@ const CODES: [(&str, ConnectorFailure); 30] = [
     ("tls-silent", ConnectorFailure::Net(NetLayer::TlsSilent)),
     ("tls-failed", ConnectorFailure::Net(NetLayer::TlsFailed)),
     ("tls-cert", ConnectorFailure::Net(NetLayer::TlsCertificate)),
-    ("http", ConnectorFailure::Net(NetLayer::Http)),
+    ("http", ConnectorFailure::Http),
     ("timeout", ConnectorFailure::Net(NetLayer::Timeout)),
     ("workspace_missing", ConnectorFailure::FolderMissing),
     ("workspace_not_git", ConnectorFailure::FolderNoRepository),
@@ -134,7 +124,7 @@ mod tests {
         for (words, failure) in [
             ("[codepuppy:spawn_failed] MCP server process exited with code 3", ConnectorFailure::NotStarted),
             ("[codepuppy:dependency_missing] ENOENT: no such file or directory", ConnectorFailure::ProgramMissing),
-            ("[codepuppy:http] HTTP 500", ConnectorFailure::Net(NetLayer::Http)),
+            ("[codepuppy:http] HTTP 500", ConnectorFailure::Http),
             ("[codepuppy:tls-cert|notes.example] self signed", ConnectorFailure::Net(NetLayer::TlsCertificate)),
             ("[codepuppy:tcp] ECONNREFUSED: Unable to connect", ConnectorFailure::Net(NetLayer::Tcp)),
             ("[codepuppy:tcp] Plugin MCP service-unavailable: nothing there", ConnectorFailure::NothingServes),

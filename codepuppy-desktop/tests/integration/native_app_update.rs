@@ -43,13 +43,17 @@ const PATIENCE: Duration = Duration::from_secs(60);
 type Case = fn(&Check);
 
 fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let folder = match words.as_slice() {
+        [flag, folder] if flag == FOLDER => Some(Path::new(folder)),
+        _ => None,
+    };
+    // Whoever opened it waits for a word of this very start, which is not to be taken before it is the last one.
+    folder.inspect(|folder| supervised::behind_the_others(folder));
     run_update_helper();
     announce_start();
-    let words: Vec<String> = std::env::args().skip(1).collect();
-    if let [flag, folder] = words.as_slice()
-        && flag == FOLDER
-    {
-        return run_as_the_application(Path::new(folder));
+    if let Some(folder) = folder {
+        return run_as_the_application(folder);
     }
     // No other system replaces an application this way.
     if host_target() != HostTarget::MacOs {

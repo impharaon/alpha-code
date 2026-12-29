@@ -5,6 +5,8 @@
 //! pre-minted message id and is never resent automatically (S2).
 #![forbid(unsafe_code)]
 
+mod attended;
+mod called;
 pub mod chats;
 pub mod comments;
 pub mod composer;
@@ -18,6 +20,7 @@ pub mod on_its_way;
 pub mod outgoing;
 pub mod projects;
 pub mod prompt;
+pub mod readers;
 pub mod record;
 pub mod recovery;
 pub mod service;
@@ -30,8 +33,8 @@ pub mod unsent;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
-    WindowId, WorkspaceId,
+    AccountId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId,
+    SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -43,6 +46,8 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use attended::{ChatLeft, ChatNews, ChatWaits, NewsOfChat};
+pub use called::{Called, CalledOf};
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::{CommentWriting, ReviewComment, said};
 pub use composer::{CallKind, CameSince, Looked, MadeKind, SentCommand, SlashCall, slash_call};
@@ -50,7 +55,7 @@ pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedP
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use helpers::Helper;
-pub use left_by_another::{LookUp, LookedUp, TakenOut, take_out};
+pub use left_by_another::{LookUp, LookedUp, TakenOut, ToTakeOut, take_out};
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
@@ -62,6 +67,7 @@ pub use outgoing::{
 };
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{FileVersion, PromptInput, PromptOrigin, prepare_submission};
+pub use readers::{FileReaders, ReaderStates};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
     FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_outgoing,
@@ -1045,9 +1051,11 @@ pub enum Command {
         session: SessionId,
         is_deleted: bool,
     },
-    /// Another account is signed in, or none. What was read of the chats was read for the one before; the chats
-    /// themselves, and what the user wrote and did not send yet, are this computer's.
-    AccountChanged,
+    /// The one that is signed in changed, or was read, and none is there without a name. What was read of the chats was
+    /// read for the one before; the chats themselves, and what the user wrote and did not send yet, are this computer's.
+    AccountChanged(Option<AccountId>),
+    /// It is known who is signed in now, or that nobody is. No engine is asked for a message or gets one before that.
+    AccountIs(Option<AccountId>),
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,

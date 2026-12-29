@@ -52,11 +52,11 @@ use codepuppy_platform::{
     EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, PtyError, PtyOutputChunk, PtySessionHandle,
     PtySessionSpec, PtySize, PtySupervisor, RunningInstance, SystemHttpClient, TransportFailure,
 };
-use codepuppy_session::{HistorySnapshot, MAX_ATTACHMENT_BYTES};
+use codepuppy_session::{HistorySnapshot, MAX_ATTACHMENT_BYTES, NewsOfChat};
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{
-    AttachedPicture, AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark,
-    TierLook, Toasts, menu_item_key, open_key,
+    AttachedPicture, AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, QuestionBubble, SendState,
+    StatusMark, TierLook, Toasts, menu_item_key, open_key,
 };
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
@@ -806,10 +806,11 @@ impl Platform {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
     }
 
-    /// Every request in order but those for the list of the providers: every start asks for it, whoever is
-    /// signed in.
+    /// Every request in order but those for the list of the providers and the catalog of the extensions: every start
+    /// asks for them, whoever is signed in.
     pub fn asked_on_purpose(&self) -> Vec<(String, Option<String>)> {
-        self.state().asked.iter().filter(|(line, _)| line != PROVIDER_LIST_LINE).cloned().collect()
+        let is_of_a_start = |line: &str| line == PROVIDER_LIST_LINE || line.starts_with("GET /catalog/");
+        self.state().asked.iter().filter(|(line, _)| !is_of_a_start(line)).cloned().collect()
     }
 
     /// Whose credentials the requests for `line` carried.
@@ -981,6 +982,8 @@ pub struct EngineState {
     pub platform: Vec<(String, String)>,
     /// What the engine that runs now registered.
     pub models: Vec<(String, String)>,
+    /// What its plugins heard of the chats.
+    pub plugins_heard: Vec<NewsOfChat>,
     /// It does not read out what was said in a session.
     pub mute: bool,
     /// The next command that is run falls silent about it: its answer is lost, no stream tells of its message, and
@@ -1036,6 +1039,11 @@ pub struct EngineState {
     pub broken: bool,
     /// How often it did not.
     pub failed_starts: usize,
+    /// It neither comes up nor fails: its start goes on until that is given up.
+    pub stuck: bool,
+    /// How many starts were stuck, and how many of them were given up.
+    pub stuck_starts: usize,
+    pub given_up: usize,
     /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
     pub hung: bool,
     /// How often it gave one.
@@ -1116,7 +1124,7 @@ impl EngineState {
         let payload = &item["payload"];
         chat.messages.push(json!({
             "id": item["id"], "type": "user", "time": { "created": NOW }, "text": payload["text"],
-            "metadata": payload["metadata"], "files": payload["files"],
+            "metadata": payload["metadata"], "files": payload["files"], "skills": payload["skills"],
         }));
         (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
         chat.changed.clear();
@@ -1715,6 +1723,7 @@ impl Engine {
 pub struct Live {
     pub connection: EngineConnectionHandle,
     pub events: EngineEventStream,
+    pub state: Arc<Mutex<EngineState>>,
 }
 
 impl EngineLivePort for Live {
@@ -1732,6 +1741,10 @@ impl EngineLivePort for Live {
 
     fn connection(&self) -> Option<&EngineConnectionHandle> {
         Some(&self.connection)
+    }
+
+    fn plugins_hear(&self, news: &NewsOfChat) {
+        self.state.lock().unwrap().plugins_heard.push(news.clone());
     }
 }
 
@@ -1762,6 +1775,17 @@ impl EngineActivatorPort for Engine {
             if state.broken {
                 state.failed_starts += 1;
                 return Err(StartFailure::clean("engine-exited"));
+            }
+            if state.stuck {
+                state.stuck_starts += 1;
+                drop(state);
+                // A case that broke off meanwhile has its host end all the same.
+                let began = Instant::now();
+                while !start.cancel.is_cancelled() && began.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.state().given_up += 1;
+                return Err(StartFailure::clean("engine-start-cancelled"));
             }
         }
         let refused = |_| StartFailure::clean("engine-connection-refused");
@@ -1796,7 +1820,7 @@ impl EngineActivatorPort for Engine {
             approvals: port.clone(),
             registration: Arc::new(LiveEngineRegistrationSource::new(handle.clone(), None)),
             automation: port,
-            live: Arc::new(Live { connection: handle, events }),
+            live: Arc::new(Live { connection: handle, events, state: Arc::clone(&self.state) }),
         })
     }
 
@@ -2364,6 +2388,15 @@ pub fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
     drawn(rt).into_iter().filter(|(key, _)| is_said(key)).map(|row| row.1).collect()
 }
 
+/// What the messages of the chat a window shows called by the name after a `/`, from the first to the last, as it was
+/// written.
+pub fn called(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let keys = rt.elements().into_iter().filter_map(|info| info.key?.strip_suffix(":call").map(str::to_owned));
+    let calls = keys.filter_map(|key| page.component::<QuestionBubble>(&key)?.call.clone());
+    calls.map(|call| format!("/{} {}", call.name, call.said).trim_end().to_owned()).collect()
+}
+
 /// Whether a row of the timeline on screen reads `text`.
 pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
     rt.elements().into_iter().any(|info| {
@@ -2737,6 +2770,13 @@ pub fn choose_only(rt: &mut Runtime<WindowShell>, key: &str, message: Message) {
 pub fn package_status(rt: &Runtime<WindowShell>) -> Option<String> {
     let page = host_of(rt).page(id_of(rt)).unwrap();
     page.component::<StatusMark>("customization/detail-status")?.label.as_ref().map(words_of)
+}
+
+/// What the list says under the name of the package `id`, which is installed for every project.
+pub fn row_says(host: &DesktopHost, window: WindowId, id: &PackageId) -> Option<String> {
+    let item = ItemRef { id: id.clone(), scope: InstallScope::Global };
+    let page = host.page(window).unwrap();
+    page.component::<DirectoryRow>(&installed_key(&item))?.description.as_ref().map(words_of)
 }
 
 /// What the page of the extensions answers a press with.

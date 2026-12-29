@@ -190,7 +190,7 @@ pub struct Engines {
     ended_by_itself: bool,
     /// The ones a folder was taken back from: whatever such a one has is to leave it.
     revoked: BTreeSet<EngineGeneration>,
-    /// What they may have of another account, by its chat.
+    /// What they may have that is not to be carried out, by its chat.
     pub(crate) left: BTreeMap<SessionId, Left>,
 }
 
@@ -239,12 +239,12 @@ impl Engines {
         self.revoked.clear();
     }
 
-    /// Whether the message `id` is one of another account that is still to be taken out of the queue of its chat.
+    /// Whether the message `id` is still to be taken out of the queue of its chat.
     pub(crate) fn is_left(&self, id: &MessageId) -> bool {
         self.left.values().any(|left| left.messages.contains(id))
     }
 
-    /// Whether nothing may go to the chat of `rec` yet, for that has something of another account.
+    /// Whether nothing may go to the chat of `rec` yet, for that has something that is not to be carried out.
     fn holds(&self, rec: &OutgoingRecord) -> bool {
         rec.submission.session_id.as_ref().is_some_and(|chat| self.left.contains_key(chat))
     }
@@ -350,7 +350,7 @@ pub enum OutgoingStep {
     Withdraw { id: MessageId, engine: EngineGeneration, session: SessionId, item: InboxItemId },
     /// Probe `id` in `session` read-only on `engine` (`probe_queued`).
     Ask { id: MessageId, engine: EngineGeneration, session: SessionId },
-    /// Take what another account [left in `chat`](Snapshot::left_in) out of the queue of `engine` ([`crate::take_out`]).
+    /// Take what is not to be carried out [in `chat`](Snapshot::left_in) out of the queue of `engine` ([`crate::take_out`]).
     TakeOut { chat: SessionId, engine: EngineGeneration },
 }
 
@@ -749,7 +749,7 @@ pub fn plan_outgoing_steps(
         },
         ..*world
     };
-    // What another account left there is no engine's to go on with.
+    // What is left there is no engine's to go on with.
     let is_free = |(id, rec): &(&MessageId, &OutgoingRecord)| rec.place.is_here() || !world.engines.is_left(id);
     let left = world.engines.left.iter().filter_map(|(chat, left)| left.step(chat, records, &world));
     let steps = ordered.into_iter().filter(is_free).filter_map(|(id, rec)| plan_one_record(id, rec, &world));
@@ -786,7 +786,7 @@ fn plan_here(
     prior_engine: Option<EngineGeneration>,
     world: &OutgoingWorld<'_>,
 ) -> Option<OutgoingStep> {
-    // What another account left there is taken out for itself.
+    // What is left there is taken out for itself.
     if let Some(old) = prior_engine.filter(|_| !world.engines.is_left(id)) {
         let leaves_old = matches!(rec.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft)
             || world.current_engine.is_none_or(|cur| cur.generation != old);
@@ -1485,7 +1485,16 @@ impl SessionService {
             }
             QueuedProbe::Delivered => {
                 rec.clear_backoff();
+                let ran = self.snapshot.commands.get_mut(id).map(|command| {
+                    command.said = Some(Box::new(PersistedOutgoing::from_record(rec)));
+                    command.chat.clone()
+                });
                 self.settle_outgoing_delivered(id);
+                if let Some(chat) = ran {
+                    self.snapshot.finds_what_was_called(&chat);
+                    self.snapshot.forgets_what_was_carried_out(&chat);
+                    self.snapshot.sync_outgoing_to_unsent();
+                }
             }
             QueuedProbe::StillQueued => {
                 let is_to_stay = rec.from_restart || !rec.is_in_draft();
@@ -1599,6 +1608,9 @@ impl SessionService {
     /// Completes a `Drop` wish once no engine holds `id`: removes from `outgoing`, `submissions`, and its draft. Where a
     /// later message or draft says it and an engine may have it after all, it is asked for before that one goes out.
     pub(crate) fn finish_outgoing_drop(&mut self, id: &MessageId) {
+        if let Some(rec) = self.snapshot.outgoing.get(id).cloned() {
+            self.snapshot.is_left_in_the_queue(&rec);
+        }
         self.stops_before_it_goes(id);
         let mut unknown = None;
         if let Some(rec) = self.snapshot.outgoing.remove(id) {
@@ -1902,6 +1914,9 @@ impl SessionService {
                 if let Some(key) = release_key {
                     self.release_attachments(&key);
                     self.let_go(&key);
+                }
+                if let Some(chat) = self.snapshot.commands.get(id).map(|command| command.chat.clone()) {
+                    self.snapshot.finds_what_was_called(&chat);
                 }
             }
             SubmitOutcome::Rejected { .. } => {

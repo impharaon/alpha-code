@@ -25,6 +25,7 @@ pub mod runtime_snapshot;
 pub mod settings_store;
 #[cfg(test)]
 mod test_support;
+pub mod usage;
 pub mod workspace_files;
 pub mod write_locations_store;
 

@@ -223,8 +223,9 @@ function checkLayout(files: Map<string, string>, report: Report) {
   for (const path of ["engine", ENGINE_FILES.node, ENGINE_FILES.entry, ENGINE_FILES.fence, dirname(ENGINE_FILES.ext), ENGINE_FILES.office]) {
     if (!install.includes(path.split("/").map(part => `.join("${part}")`).join(""))) report("package-layout", path, ENGINE + ":1", `the desktop does not look for ${path} in an installed engine`)
   }
-  const page = dirname(ENGINE_FILES.officePage)
-  if (!files.get(PRODUCTION)?.includes(`.join("engine").join("${page}")`)) report("package-layout", page, PRODUCTION + ":1", `the desktop does not look for ${page} in an installed engine`)
+  for (const page of [ENGINE_FILES.officePage, ENGINE_FILES.drawingDiagrams].map(file => dirname(file))) {
+    if (!files.get(PRODUCTION)?.includes(`.join("engine").join("${page}")`)) report("package-layout", page, PRODUCTION + ":1", `the desktop does not look for ${page} in an installed engine`)
+  }
 }
 
 function checkScripts(scripts: Map<string, string>, report: Report) {

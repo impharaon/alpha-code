@@ -4,12 +4,12 @@
 use std::borrow::Cow;
 use std::hash::Hash;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, col, el, memo, row};
 
 use super::code::code_block;
-use super::draw::{Draw, Picture, copied_words};
+use super::draw::{Draw, copied_words};
+use super::drawings::{block_key, watched};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, NodeKey, Part};
 use crate::Role;
@@ -20,21 +20,25 @@ mod blocks;
 mod chart;
 mod data;
 mod file;
+mod formula;
 mod frame;
 mod json;
 mod measures;
 mod parse;
 mod pictures;
 mod reason;
+mod times;
 
 pub use file::MarkdownFile;
 
 use blocks::Page;
 use chart::Chart;
 use data::Data;
+pub(crate) use formula::LINE_END;
 use measures::{ANSWER, FILE, QUIET};
 use parse::{Block, blocks, each_words};
-use pictures::{Known, Pictures, addresses};
+use pictures::{Pictures, addresses};
+use times::second_of;
 
 /// The longest text that is drawn, in letters. What is longer is cut there and counts as finished. No text has
 /// as many blocks.
@@ -43,6 +47,10 @@ const LONGEST: usize = 60_000;
 /// The widest an answer gets, and a file: longer lines are hard to read.
 const WIDEST: f32 = 760.0;
 const WIDEST_FILE: f32 = 656.0;
+
+/// The letters of the released client (`codepuppy-ui/base.css`): digits of one width, straight sixes and
+/// nines, and the slanted comma of PingFang.
+const LETTERS: &str = "'tnum' 1, 'ss01' 1, 'cv01' 1";
 
 /// The cursor after a text that is being written: there for half of the time.
 const BLINK: &[Beat] = &[
@@ -59,12 +67,14 @@ const BLINK: &[Beat] = &[
 ///
 /// A block of code in the language `datatable` is a table written as data, and drawn as a
 /// [`DataTable`](super::DataTable) once all of it is there. One in the language `chart` is drawn as bars, lines,
-/// areas or a ring, in a frame that makes it larger and smaller.
+/// areas or a ring, in a frame that makes it larger and smaller. A formula between dollars or in the language
+/// `math` and a diagram in the language `mermaid` are drawn by whoever does that for the window
+/// ([`Drawings`](super::drawings::Drawings)), once somebody is about to see them; their source stands there until then.
+/// The same loads the pictures.
 ///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
-/// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file. [`markdown_pictures`]
-/// tells which pictures the page loads. Many texts on one page send under one name and are told apart by their
-/// numbers: [`Markdown::among`].
+/// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file. Many texts on one page send
+/// under one name and are told apart by their numbers: [`Markdown::among`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Markdown {
@@ -77,7 +87,8 @@ pub struct Markdown {
     pub file: Option<MarkdownFile>,
     pub opens: Option<&'static str>,
     pub export: Option<&'static str>,
-    pub pictures: Option<(&'static str, Known)>,
+    pub pictures: Option<&'static str>,
+    pub times: Option<&'static str>,
 }
 
 impl Markdown {
@@ -93,6 +104,7 @@ impl Markdown {
             opens: None,
             export: None,
             pictures: None,
+            times: None,
         }
     }
 
@@ -120,24 +132,15 @@ impl Markdown {
         /// The tables and charts written as data have a button that saves their numbers. A press on it arrives as
         /// [`UiIntent::Choose`] with `list` and a number; [`markdown_table`] tells what the file holds.
         fn export(list: &'static str) => export = Some(list);
-        /// The pictures that came, by their addresses, and `None` for one that cannot be shown. One of
-        /// [`markdown_pictures`] that is not among them is on its way, and nothing stands in its place yet.
-        /// Without a page that loads them there are only their words.
+        /// Its pictures are shown: those of [`markdown_pictures`] as soon as they came. Nothing stands in the place
+        /// of one that is on its way, and its words where it cannot be shown. Without this there are only words.
         ///
         /// A right click on a picture offers to copy it, and to save its file: that arrives as
         /// [`UiIntent::Choose`] with `list` and its place in [`markdown_pictures`].
-        fn pictures(list: &'static str, known: impl IntoIterator<Item = (String, Option<Picture>)>)
-            => pictures = Some((list, known.into_iter().collect()));
-    }
-
-    /// What there is of the pictures, to see when one came.
-    fn seen(&self) -> impl Hash + use<> {
-        let known = self.pictures.iter().flat_map(|(_, known)| known);
-        let seen = known.map(|(address, picture)| {
-            let pixels = picture.as_ref().map(|Picture { rgba, .. }| Arc::as_ptr(rgba).cast::<u8>() as usize);
-            (address.clone(), pixels)
-        });
-        (self.pictures.is_some(), seen.collect::<Vec<_>>())
+        fn pictures(list: &'static str) => pictures = Some(list);
+        /// Its times, `[12:30]` or `[1:02:03]`, can be pressed: there is a recording that plays from there. That
+        /// arrives as [`UiIntent::Choose`] with `list` and the second. Without this they are words.
+        fn times(list: &'static str) => times = Some(list);
     }
 }
 
@@ -170,6 +173,16 @@ pub fn markdown_pictures(text: &str) -> Vec<String> {
     addresses(&blocks(shown(text))).into_iter().map(str::to_owned).collect()
 }
 
+/// The title of a chart as the name of a file, if one is left of it. The browser the released client saves with puts
+/// `_` where a letter stands in no name.
+fn file_name(title: &str) -> Option<String> {
+    const LONGEST: usize = 60;
+    let is_none = |letter: char| letter.is_control() || r#"/\:*?"<>|"#.contains(letter);
+    let name: String = title.chars().take(LONGEST).collect();
+    let name = name.trim_matches(|letter: char| letter == '.' || letter.is_whitespace()).replace(is_none, "_");
+    Some(name).filter(|name| !name.is_empty())
+}
+
 /// The name and the content of the file for the button with this number of a table or a chart in `text`: CSV,
 /// the rows of a table as they were sorted when it was pressed. The released client asks where to save it.
 pub fn markdown_table(text: &str, number: usize, catalog: &I18nCatalog) -> Option<(String, String)> {
@@ -178,10 +191,11 @@ pub fn markdown_table(text: &str, number: usize, catalog: &I18nCatalog) -> Optio
     let (language, source) = blocks.get(number % LONGEST)?.figure()?;
     let (name, content) = if is_chart(language) {
         let chart = Chart::read(source).ok()?;
-        let name = match chart.name() {
-            ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
-            ChoiceLabel::Text(title) => title,
+        let title = match chart.name() {
+            ChoiceLabel::Text(title) => file_name(&title),
+            ChoiceLabel::Message(_) => None,
         };
+        let name = title.unwrap_or_else(|| catalog.text(Message::AnswerChart).to_owned());
         (name, chart.file(catalog.text(Message::AnswerChartItem)))
     } else if is_table(language) {
         let sorted = order.map(|order| (order / 2, order % 2 == 1));
@@ -198,6 +212,14 @@ fn is_chart(language: &str) -> bool {
 
 fn is_table(language: &str) -> bool {
     language.eq_ignore_ascii_case("datatable")
+}
+
+fn is_formula(language: &str) -> bool {
+    language.eq_ignore_ascii_case("math")
+}
+
+fn is_diagram(language: &str) -> bool {
+    language.eq_ignore_ascii_case("mermaid")
 }
 
 /// The number that stands for the table in the block `index`, sorted by a column, from the last to the first or
@@ -223,7 +245,7 @@ fn shown(text: &str) -> &str {
 /// What the look of a text depends on besides the text.
 fn look(draw: &Draw<'_>) -> impl Hash + use<> {
     let scale = &draw.theme.typography;
-    (draw.theme.mode, scale.body_font_size, scale.sans, scale.mono, draw.catalog.locale())
+    (draw.theme.mode, scale.body_font_size, scale.sans, scale.mono, draw.catalog.locale(), draw.memory.density())
 }
 
 /// How many blocks this thread made of texts.
@@ -242,7 +264,7 @@ impl Part for Markdown {
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
-        for list in [Some(self.list), self.opens, self.export, self.pictures.as_ref().map(|(list, _)| *list)] {
+        for list in [Some(self.list), self.opens, self.export, self.pictures, self.times] {
             tell(Fact::Sends(list.map(|listbox| UiIntent::Choose { listbox, index: 0 })));
         }
     }
@@ -253,7 +275,7 @@ impl Part for Markdown {
         let version = (
             (&self.text, self.file.as_ref().map(MarkdownFile::mark), self.list, self.first),
             (self.is_streaming, self.is_quiet),
-            (self.opens, self.export, self.seen()),
+            (self.opens, self.export, self.pictures, self.times),
             look(draw),
             draw.memory.digest_in(key),
         );
@@ -264,7 +286,7 @@ impl Part for Markdown {
 impl Markdown {
     /// All of the text, on a page that lasts.
     fn page(&self, draw: &Draw<'_>) -> El {
-        let (key, list, first) = (&*self.key, self.list, self.first);
+        let (key, list, first, times) = (&*self.key, self.list, self.first, self.times);
         let words = shown(&self.text);
         let (blocks, is_cut) = match &self.file {
             Some(file) => (Cow::Borrowed(file.blocks()), file.is_cut()),
@@ -279,33 +301,33 @@ impl Markdown {
         };
         let send = Rc::clone(&draw.send);
         let press = LinkHandler::from_erased(move |state, link, _| {
-            if let Some(number) = number_of(link) {
-                send(state, UiIntent::Choose { listbox: list, index: first + number });
+            let time = || times.zip(second_of(link));
+            if let Some((listbox, number)) = number_of(link).map(|number| (list, number)).or_else(time) {
+                send(state, UiIntent::Choose { listbox, index: first + number });
             }
         });
-        let pictures = self.pictures.as_ref();
-        let pictures = pictures.map(|(list, known)| Pictures { list, known, addresses: addresses(&blocks) });
-        let page = Page::new(draw, (key, list, first), measures, press, pictures);
-        let seen = self.seen();
+        let pictures = self.pictures.map(|list| Pictures { list, addresses: addresses(&blocks) });
+        let page = Page::new(draw, (key, list, first), measures, press, (pictures, times.is_some()));
         let mut last: Option<f32> = None;
+        let text_key = key;
         let drawn = blocks.iter().enumerate().map(|(index, block)| {
             let (above, under) = page.room(block, 0);
             // Whatever the first block of a file asks for, the page has its own edge.
             let top = if is_file { 0.0 } else { above };
             let gap = last.replace(under).map_or(top, |last| last.max(above));
-            let key = format!("{key}:block{index}");
+            let key = block_key(text_key, index);
             // What is still being written cannot be drawn yet.
             let is_whole = !(is_growing && block.is_open());
             let figure = block.figure().filter(|_| !is_file && is_whole);
             let version = (
                 (block, is_whole),
                 (is_file, self.is_quiet),
-                (self.opens, self.export, &seen),
+                (self.opens, self.export, self.pictures, times),
                 gap.to_bits(),
                 look(draw),
                 draw.memory.digest_in(&key),
             );
-            memo(key.clone(), version, || {
+            let made = || {
                 if let Block::Callout { source, note, .. } = block
                     && is_whole
                 {
@@ -320,10 +342,18 @@ impl Markdown {
                     page.data(&key, source, open, |sorted| sent(self.export, table_number(index, sorted)))
                 } else if is_chart(language) {
                     page.chart(&key, source, open, sent(self.export, index))
+                } else if is_formula(language) {
+                    page.formula_block(&key, source, language)
+                } else if is_diagram(language) {
+                    page.diagram(&key, source, language, open)
                 } else {
                     code_block(draw, &key, source, language, open.map(|open| draw.press(open)))
                 };
                 drawn.mt(gap)
+            };
+            memo(key.clone(), version, || {
+                let drawn = made();
+                watched(&draw.memory, text_key, index, page.asked.take(), drawn)
             })
         });
         let whole = col().w_full().max_w(if is_file { WIDEST_FILE } else { WIDEST }).role(Role::Group.aria());

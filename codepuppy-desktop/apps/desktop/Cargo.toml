@@ -182,6 +182,10 @@ name = "conversation_steps"
 path = "../../tests/scenarios/conversation_steps.rs"
 
 [[test]]
+name = "answers"
+path = "../../tests/scenarios/answers.rs"
+
+[[test]]
 name = "sending"
 path = "../../tests/scenarios/sending.rs"
 

@@ -16,6 +16,7 @@ mod memory;
 mod notifications;
 mod runtimes;
 mod shortcuts;
+mod storage;
 mod tools;
 
 pub use diagnostics::{ProblemView, StartedView};
@@ -26,6 +27,7 @@ pub use notifications::{AlertKind, Told};
 pub use runtimes::{ComponentAction, ComponentId, ComponentState, ComponentView, VersionView};
 pub(crate) use shortcuts::listed_commands;
 pub use shortcuts::{ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by};
+pub use storage::StorageView;
 pub use tools::{CAPABILITY_CLASHES, NO_OS_SANDBOX};
 
 use codepuppy_ui::{Message, Node, UiIntent};

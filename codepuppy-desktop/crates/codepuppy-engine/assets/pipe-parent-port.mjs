@@ -430,6 +430,7 @@ function hexSkill(message) {
 }
 
 const CONNECTOR_REPLY = "codepuppy.mcp-runtime.reply"
+const SESSION_REPLY = "codepuppy.plugin.session.reply"
 
 /** A connector may answer with more than one frame holds. Whoever asked hears that, and waits for nothing. */
 function connectorReply(message) {
@@ -443,7 +444,11 @@ function connectorReply(message) {
 
 port.postMessage = (message) => {
   const type = message?.type
-  if (typeof type !== "string") return console.error("parent port: a message without a type was not sent")
+  if (typeof type !== "string") {
+    // What became of a message about a chat has only its number, which is the host's.
+    if (typeof message?.ok === "boolean" && Number.isSafeInteger(message.id)) return control(SESSION_REPLY, message.id, message)
+    return console.error("parent port: a message without a type was not sent")
+  }
   switch (type) {
     // Nothing changes it while this process runs.
     case "package-manager-environment.request":
@@ -778,8 +783,8 @@ function receiveControl(payload) {
   }
   // A string is the entry's own name for its request.
   if (requestId >= RANGE && typeof body.id !== "string") body.id = requestId % RANGE
-  // The entry answers this one by the number in it.
-  if (kind === "codepuppy.mcp-runtime.request") body.id = requestId
+  // The entry answers these by the number in them.
+  if (kind === "codepuppy.mcp-runtime.request" || kind === "codepuppy.plugin.session") body.id = requestId
   // These carry the entry's own message, `type` included or deliberately without one.
   if (kind.startsWith("codepuppy.")) {
     const privateInput = body.result?.lease?.shellPrivateInput

@@ -7,10 +7,12 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{PageFormat, PageZoom};
+use codepuppy_preview::{Drawing, Drawn, PageFormat, PageZoom};
 
 use super::partitioned::app_origin_of;
-use super::{CaptureFrame, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts};
+use super::{
+    CaptureFrame, DrawingFailure, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts,
+};
 use crate::crypto::sha256;
 
 /// What a drawn page asks of the application. Called on the thread that draws, so it only notes the
@@ -71,6 +73,17 @@ pub(super) enum Order {
         handle: WebSurfaceHandle,
         zoom: PageZoom,
     },
+    /// Plays the recording of a preview from there.
+    PlayFrom {
+        handle: WebSurfaceHandle,
+        seconds: u32,
+    },
+    /// Has the page of the application that draws formulas and diagrams draw one.
+    Draw {
+        handle: WebSurfaceHandle,
+        drawing: Drawing,
+        done: mpsc::Sender<Result<Drawn, DrawingFailure>>,
+    },
     /// Gives the MCP App a message, a credit for the next one of its own, or both.
     Tell {
         handle: WebSurfaceHandle,
@@ -118,6 +131,8 @@ pub(super) struct Page {
     pub(super) cookie: Option<SessionCookie>,
     /// Where the pixels go once the page is loaded. Dropped without them, there are none.
     pub(super) capture: Cell<Option<(CaptureFrame, mpsc::Sender<CapturedImage>)>>,
+    /// Who waits until it is loaded. Dropped without a word, it could not be.
+    pub(super) loaded: Cell<Option<mpsc::Sender<()>>>,
 }
 
 /// One document of a registered scheme.

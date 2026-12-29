@@ -12,6 +12,7 @@ use codepuppy_account::{
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, EngineGeneration, HostCodeAttemptId};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_settings::storage::{StorageFound, StorageStep};
 
 use super::*;
 use crate::CredentialFileStore;
@@ -199,6 +200,16 @@ fn a_new_ledger_has_exactly_the_fifteen_tables_in_wal_with_enforced_keys() {
     assert!(root.0.join("state").join("packages.db").is_file());
     assert!(hardening.restricted() >= 1, "the database file is restricted to the owner");
     db.quick_check().unwrap();
+}
+
+#[test]
+fn a_scope_of_the_ledger_has_the_folder_of_its_project_and_none_without_one() {
+    let LedgerScope::Project { project: shop, path } = project() else { panic!() };
+    for scope in [LedgerScope::Global, project()] {
+        assert_eq!(LedgerScope::of(scope.install_scope(), scope.project_path().cloned()), Some(scope));
+    }
+    assert_eq!(LedgerScope::of(InstallScope::Global, Some(path)), None);
+    assert_eq!(LedgerScope::of(InstallScope::Project { project_id: shop }, None), None);
 }
 
 #[test]
@@ -528,6 +539,65 @@ fn an_install_interrupted_before_commit_is_rolled_back_on_recovery() {
     assert!(!content.exists(), "content no committed row references is removed");
     assert!(report.cleanup.deferred.is_empty());
     assert!(db.installed_packages().unwrap().is_empty());
+}
+
+/// The user frees what no package needs any more: what the installed ones need stays, and while one is being installed
+/// nobody can say what that is.
+#[test]
+fn what_no_package_needs_is_counted_and_goes_when_the_user_says_so() {
+    let (_root, layout, _, db) = open("db-unneeded");
+    let content = |key, name: &str| layout.path(key).join(name);
+    let put = |at: &std::path::Path| {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join("SKILL.md"), b"# skill").unwrap();
+    };
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let own = content(LayoutKey::Packages, &digest(110).to_hex());
+    put(&own);
+    assert_eq!(db.kept_content(), Ok(Some(KeptContent { all: 1, unneeded: 0 })));
+    let (left, code) =
+        (content(LayoutKey::Packages, &digest(200).to_hex()), content(LayoutKey::Runtime, "of-no-digest"));
+    [&left, &code].into_iter().for_each(|at| put(at));
+
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    assert_eq!((db.kept_content(), db.free_content()), (Ok(None), Ok(None)), "a package is on its way");
+    db.abort(&prepared, AT).unwrap();
+    assert!(left.exists() && code.exists());
+
+    assert_eq!(db.kept_content(), Ok(Some(KeptContent { all: 3, unneeded: 2 })));
+    assert_eq!(db.free_content(), Ok(Some(KeptContent { all: 1, unneeded: 0 })));
+    assert!(!left.exists() && !code.exists());
+    assert!(own.join("SKILL.md").exists(), "what is installed stays");
+}
+
+/// What the page of the settings hears of it: without a ledger there is nothing, and where that cannot be read nothing
+/// is removed.
+#[test]
+fn the_ledger_says_what_became_of_a_look_at_the_contents_and_of_freeing_them() {
+    let (_root, layout, hardening) = root("ledger-unneeded");
+    let store = |existing| {
+        let snapshot = crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        PackagesLedgerStore::open(existing, Box::new(|| Err(PackagesDbError::InvalidInput)), snapshot, None)
+    };
+    let counted = |all, unneeded, freed| StorageFound::Counted { content: KeptContent { all, unneeded }, freed };
+    let steps = |store: &PackagesLedgerStore| {
+        [StorageStep::Check, StorageStep::Free, StorageStep::Check].map(|step| store.review_content(step))
+    };
+    assert_eq!(steps(&store(Ok(None))), [counted(0, 0, None); 3]);
+
+    let left = layout.path(LayoutKey::Packages).join(digest(200).to_hex());
+    std::fs::create_dir_all(&left).unwrap();
+    assert_eq!(steps(&store(Err(PackagesDbError::Integrity))), [StorageFound::Unreadable; 3]);
+    assert!(left.exists());
+
+    let db = PackagesDb::open_with_sealer(&layout, hardening.clone(), test_sealer()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    std::fs::create_dir_all(&left).unwrap();
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let store = store(Ok(Some(db)));
+    assert_eq!(steps(&store), [StorageFound::Changing; 3]);
+    store.existing().unwrap().unwrap().abort(&prepared, AT).unwrap();
+    assert_eq!(steps(&store), [counted(1, 1, None), counted(0, 0, Some(1)), counted(0, 0, None)]);
 }
 
 #[test]

@@ -118,6 +118,12 @@ fn retired_spellings_are_dropped_with_their_source_lines() {
         .collect();
     assert_eq!(lines, [(4, "agent", "agents"), (5, "command", "commands"), (9, "mcp.github", "mcp.servers.github")]);
     assert_eq!(report.diagnostics[0].to_string(), "第 4 行使用了旧写法 agent，请改为 agents");
+    // Whoever reads the text hears the same of it, and nothing of one that is no config.
+    assert_eq!(retired_spellings(text), report.diagnostics);
+    assert_eq!(
+        [retired_spellings("{}"), retired_spellings("[1]"), retired_spellings("{ \"agent\": ")],
+        [const { Vec::new() }; 3]
+    );
     assert_eq!(
         store.stored().unwrap(),
         json!({

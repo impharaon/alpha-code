@@ -39,7 +39,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
 pub use codepuppy_engine::life::Aspect;
-use codepuppy_engine::life::{End, Fact, Life, Need, Next};
+use codepuppy_engine::life::{Delay, End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
@@ -59,7 +59,7 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, HeldBack,
-    Helper, Looked, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
+    Helper, Looked, NewsOfChat, PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome,
     SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -67,6 +67,7 @@ use codepuppy_workspace::{ChatWrites, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
+use super::documents::SlideKit;
 use super::egress::EngineEgress;
 use super::local::FENCE_REVISION;
 use super::projects::UserProjects;
@@ -74,12 +75,15 @@ use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
     AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
-    ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, ThreadExecutor,
-    WaiterId, WaiterPoll,
+    ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, TaskExecutor,
+    ThreadExecutor, WaiterId, WaiterPoll,
 };
 
 /// How long one request waits for the engine to become ready.
 pub const ENGINE_START_WAIT_MS: u32 = 60_000;
+/// How long a turn waits at most for what holds an engine that takes work and runs no turn. A read is over by then. A task
+/// of a connector or the slides may go on for minutes, and the turn begins beside them.
+const HOLD_WAIT: Duration = Duration::from_secs(3);
 /// What an automation run asks for the engine as.
 const AUTOMATION_RUN: &str = "automation.run";
 /// A message of the user needs the engine.
@@ -241,6 +245,10 @@ pub trait EngineLivePort: Send + Sync {
     fn package_file_opened(&self, _open: PackageLanguageOpen) -> bool {
         false
     }
+    /// Has the plugins in the engine hear `news` of a chat. Nobody waits for what they do about it.
+    fn plugins_hear(&self, news: &NewsOfChat) {
+        self.connection().map(|connection| connection.plugins_hear(news));
+    }
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -391,6 +399,11 @@ pub trait EngineActivatorPort: Send + Sync {
     fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         None
     }
+    /// What the installation of the engine draws slides with. An activator that runs no installation of its own
+    /// has nothing.
+    fn slide_kit(&self) -> Option<SlideKit> {
+        None
+    }
     /// What the installation of the engine has for `connector`. An activator that runs no installation of its
     /// own has nothing.
     fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
@@ -457,23 +470,34 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 purpose: *purpose,
                 account_epoch: *account_epoch,
                 generation: self.generations.next(),
-                cancel: context.cancel.clone(),
+                cancel: context.cancel.of_an_attempt(),
             };
-            self.generations.starting(start.generation, context);
+            self.generations.starting(&start, context);
             if let Some(settle) = self.generations.settles_first.get() {
                 let (account_epoch, engine_generation) = (start.account_epoch, start.generation);
                 settle(&EpochFence { account_epoch, engine_generation, workspace_id: None });
             }
-            let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.not_started(&start))?;
+            let ports = match self.activator.activate_engine(&start) {
+                Ok(ports) => ports,
+                Err(failure) => {
+                    self.generations.not_started(&start);
+                    // The user has another one take its place. Whoever waits for this one gets that.
+                    if failure.cleaned_up && start.cancel.is_cancelled() && !context.cancel.is_cancelled() {
+                        continue;
+                    }
+                    return Err(failure);
+                }
+            };
             self.note_readiness(ports.live.as_ref());
-            // What the account calls models with may have changed while the engine started. Nobody
-            // was given this one yet, so the start goes on with another.
+            // What the account calls models with may have changed while the engine started, or the user has another one
+            // take its place just as it comes up. Nobody was given this one yet, so the start goes on with another.
             self.activator.refresh_models(ports.instance);
             let follows = || {
                 let generations = &self.generations;
                 generations.follows_for(self.activator.as_ref(), ports.generation, ports.instance, Need::Look)
             };
-            if context.cancel.is_cancelled() || follows() != Some(Next::Now) {
+            let gives_way = start.cancel.is_cancelled() || follows() == Some(Next::Now);
+            if context.cancel.is_cancelled() || !gives_way {
                 break ports;
             }
             self.generations.let_go(ports.generation);
@@ -539,6 +563,8 @@ struct Instance {
     generation: LeaseGeneration,
     /// Its name to the activator, once it runs.
     engine: Option<EngineInstanceId>,
+    /// Ends its start.
+    gives_up: CancelFlag,
     /// How it ended, once it has.
     end: Option<End>,
     /// What the engine reports, kept until it is stopped, so what it said last can still be
@@ -567,15 +593,23 @@ impl Generations {
         self.instances.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn starting(&self, generation: EngineGeneration, context: &StartContext) {
-        let (key, lease) = (context.key.clone(), context.generation);
+    fn starting(&self, start: &EngineStart, context: &StartContext) {
+        let (key, lease, gives_up) = (context.key.clone(), context.generation, start.cancel.clone());
         let registers_for = self.registers_for.get().map(|now| now());
         let lists = self.lists.load(Ordering::SeqCst);
         let closings = self.projects.get().map_or(0, UserProjects::closings);
         let (engine, end, live, signs) = (None, None, None, None);
-        let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings, signs };
-        self.instances().insert(generation, instance);
-        self.note(Fact::Starts(generation));
+        let instance =
+            Instance { key, generation: lease, engine, gives_up, end, live, registers_for, lists, closings, signs };
+        self.instances().insert(start.generation, instance);
+        self.note(Fact::Starts(start.generation));
+    }
+
+    /// The engine of `key` that is still starting gives way to another one.
+    fn starts_anew(&self, key: &ResourceKey) {
+        let instances = self.instances();
+        let starting = instances.values().filter(|instance| &instance.key == key && instance.engine.is_none());
+        starting.for_each(|instance| instance.gives_up.cancel());
     }
 
     fn life(&self) -> MutexGuard<'_, Life> {
@@ -839,11 +873,13 @@ pub struct StartingEngine {
 /// What a request without an engine waits for.
 #[derive(Debug)]
 enum WaitsFor {
-    /// The end of the work an engine still has that calls models the way the account did before. That
-    /// engine takes no other prompt; one that is up to date is asked for once it is idle.
+    /// The end of what an engine still does that is behind: one that is up to date is asked for once it is idle. One that
+    /// calls models the way the account did before takes no other prompt until then. Any other is waited for no longer
+    /// than [`HOLD_WAIT`] from `since`.
     EarlierWork {
         owner: LeaseOwner,
         demand: EngineDemand,
+        since: MonotonicInstant,
     },
     Start(WaiterId),
     /// It was answered or withdrawn.
@@ -853,6 +889,14 @@ enum WaitsFor {
 impl StartingEngine {
     const fn new(key: Arc<ResourceKey>, waits: WaitsFor) -> Self {
         Self { key, waits: Mutex::new(waits) }
+    }
+
+    /// From when on it waits for what an earlier engine still does.
+    pub fn waits_since(&self) -> Option<MonotonicInstant> {
+        match &*self.waits() {
+            WaitsFor::EarlierWork { since, .. } => Some(*since),
+            WaitsFor::Start(_) | WaitsFor::Nothing => None,
+        }
     }
 
     fn waits(&self) -> MutexGuard<'_, WaitsFor> {
@@ -1004,8 +1048,20 @@ impl LazyEngine {
         ids: Arc<dyn IdMintPort>,
         diagnostics: Arc<RuntimeDiagnostics>,
     ) -> LazyEngine {
+        Self::run_by(Arc::new(ThreadExecutor), activator, site, clock, ids, diagnostics)
+    }
+
+    /// [`Self::new`], with `executor` for what starts and ends the engines.
+    pub(crate) fn run_by(
+        executor: Arc<dyn TaskExecutor>,
+        activator: Arc<dyn EngineActivatorPort>,
+        site: EngineSite,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdMintPort>,
+        diagnostics: Arc<RuntimeDiagnostics>,
+    ) -> LazyEngine {
         let (watch, noted) = (Arc::clone(&clock), Arc::clone(&diagnostics));
-        let registry = ResourceRegistry::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
+        let registry = ResourceRegistry::new(clock, Arc::clone(&ids), executor, diagnostics);
         let generations = Arc::new(Generations {
             next: AtomicU64::new(site.generation.get()),
             registered: Mutex::new(None),
@@ -1201,6 +1257,11 @@ impl LazyEngine {
 
     /// A chat ran on the engine that is gone, so another one is [brought back](Self::bring_back) however it ended.
     pub fn left_a_chat(&self) {
+        // Only an engine that ended is missed, and the thread that ends this one may not be at it yet.
+        let is_over = |state: &RuntimeState| !matches!(state, RuntimeState::Starting | RuntimeState::Ready);
+        if let Some((generation, _)) = self.latest().filter(|(_, state)| is_over(state)) {
+            self.generations.note(Fact::LetGo(generation));
+        }
         self.generations.note(Fact::Missed);
     }
 
@@ -1388,6 +1449,11 @@ impl LazyEngine {
         self.activator.runtimes()
     }
 
+    /// What the installation draws slides with.
+    pub(super) fn slide_kit(&self) -> Option<SlideKit> {
+        self.activator.slide_kit()
+    }
+
     /// What the installation the engine of `generation` runs from has for `connector`.
     pub(crate) fn app_places_in(&self, generation: EngineGeneration, connector: &str) -> AppPlaces {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
@@ -1422,18 +1488,26 @@ impl LazyEngine {
     }
 
     /// Stops the engine of `key` if another is to take its place for `demand`, so that the request at hand gets that
-    /// one. An engine that still has work keeps running, whoever asks: `true` then, where nothing new may begin on it.
-    fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand) -> bool {
+    /// one. An engine that still has work keeps running, whoever asks: `true` then, where nothing new may begin on it, or
+    /// where the turn that is to begin [still waits](Self::waits_for_holder) `since` then.
+    fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand, since: MonotonicInstant) -> bool {
         let Some((engine, generation, instance)) = self.generations.of_key(key) else { return false };
         self.activator.refresh_models(instance);
         let follows = self.follows_for(engine, instance, demand.need());
         let Some(Next::WhenIdle { takes_work, .. }) = follows else { return false };
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
-        if self.registry.expire_idle(key, generation).is_ok() || takes_work {
+        if self.registry.expire_idle(key, generation).is_ok() || takes_work && !self.waits_for_holder(demand, since) {
             return false;
         }
         let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;
         self.registry.view(key).is_some_and(runs)
+    }
+
+    /// Whether the turn that begins with `demand` waits for what holds an engine that takes work: it would run without
+    /// what the user changed before they sent it. It waits for no other turn, which may take long.
+    fn waits_for_holder(&self, demand: EngineDemand, since: MonotonicInstant) -> bool {
+        let waited = Duration::from_nanos(self.generations.clock.monotonic().saturating_elapsed_since(since));
+        demand.need() == Need::Turn && waited < HOLD_WAIT && self.turns().is_empty()
     }
 
     fn acquire(
@@ -1452,9 +1526,10 @@ impl LazyEngine {
         key: &ResourceKey,
         owner: LeaseOwner,
         demand: EngineDemand,
+        since: MonotonicInstant,
     ) -> Result<Option<Acquisition<EngineRuntimePorts>>, AcquireError> {
         self.settle_losses();
-        if self.outdated_at_work(key, demand) && demand.waits_for_earlier_work() {
+        if self.outdated_at_work(key, demand, since) && demand.waits_for_earlier_work() {
             return Ok(None);
         }
         self.acquire(key, owner, demand).map(Some)
@@ -1463,14 +1538,24 @@ impl LazyEngine {
     /// Asks for an engine that calls models the way the account does now, without waiting: it is
     /// ready, it starts on another thread, or it starts once the one that runs has done its work.
     pub fn request(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<EngineAnswer, AcquireError> {
+        self.request_since(owner, demand, self.generations.clock.monotonic())
+    }
+
+    /// [`Self::request`] of who asks more than once for the same, and waits `since` then: it waits no longer for that.
+    pub fn request_since(
+        &self,
+        owner: LeaseOwner,
+        demand: EngineDemand,
+        since: MonotonicInstant,
+    ) -> Result<EngineAnswer, AcquireError> {
         self.enter_on_demand();
         let key = Arc::new(self.key(demand.purpose)?);
-        Ok(match self.acquire_up_to_date(&key, owner.clone(), demand)? {
+        Ok(match self.acquire_up_to_date(&key, owner.clone(), demand, since)? {
             Some(Acquisition::Ready(leased)) => EngineAnswer::Ready(HeldEngine { key, leased }),
             Some(Acquisition::Waiting(waiter)) => {
                 EngineAnswer::Starting(StartingEngine::new(key, WaitsFor::Start(waiter)))
             }
-            None => EngineAnswer::Starting(StartingEngine::new(key, WaitsFor::EarlierWork { owner, demand })),
+            None => EngineAnswer::Starting(StartingEngine::new(key, WaitsFor::EarlierWork { owner, demand, since })),
         })
     }
 
@@ -1479,8 +1564,8 @@ impl LazyEngine {
     pub fn poll(&self, starting: &StartingEngine) -> EnginePoll {
         let mut waits = starting.waits();
         let answer = match &*waits {
-            WaitsFor::EarlierWork { owner, demand } => {
-                match self.acquire_up_to_date(&starting.key, owner.clone(), *demand) {
+            WaitsFor::EarlierWork { owner, demand, since } => {
+                match self.acquire_up_to_date(&starting.key, owner.clone(), *demand, *since) {
                     Ok(None) => return EnginePoll::Starting,
                     Ok(Some(Acquisition::Waiting(waiter))) => {
                         *waits = WaitsFor::Start(waiter);
@@ -1530,16 +1615,23 @@ impl LazyEngine {
         }
     }
 
-    /// Ends the engine that runs for `demand` whatever it works on, as the user asked for. The next request gets
-    /// another one, once this one is gone.
+    /// Ends the engine that runs or starts for `demand` whatever it works on, as the user asked for. The next request
+    /// gets another one, once this one is gone, and so does whoever waited for its start.
     pub fn end_running(&self, demand: EngineDemand) {
         self.settle_losses();
-        let running = self.key(demand.purpose).ok().and_then(|key| Some((self.generations.of_key(&key)?, key)));
-        if let Some(((engine, generation, _), key)) = running
-            && self.registry.retire(&key, generation)
-        {
+        self.generations.note(Fact::Anew);
+        let Ok(key) = self.key(demand.purpose) else { return };
+        let Some((engine, generation, _)) = self.generations.of_key(&key) else {
+            return self.generations.starts_anew(&key);
+        };
+        if self.registry.retire(&key, generation) {
             self.turns_ended_with(engine);
         }
+    }
+
+    /// How it is for whoever waits for the engine ([`Life::delay`]).
+    pub fn delay(&self) -> Option<Delay> {
+        self.generations.life().delay(self.generations.clock.monotonic())
     }
 
     /// Starts the engine without holding it: it is reclaimed when nobody asks for it in time.
@@ -1584,8 +1676,9 @@ impl LazyEngine {
         self.settle_losses();
         let key = Arc::new(self.key(demand.purpose)?);
         let is_a_turn = demand.need() == Need::Turn && demand.waits_for_earlier_work();
-        if self.outdated_at_work(&key, demand) && is_a_turn {
-            return self.wait(&StartingEngine::new(key, WaitsFor::EarlierWork { owner, demand }));
+        let since = self.generations.clock.monotonic();
+        if self.outdated_at_work(&key, demand, since) && is_a_turn {
+            return self.wait(&StartingEngine::new(key, WaitsFor::EarlierWork { owner, demand, since }));
         }
         let leased = match self.acquire(&key, owner, demand)? {
             Acquisition::Ready(leased) => leased,
@@ -2151,6 +2244,14 @@ impl LazyEngine {
         told.unwrap_or(false)
     }
 
+    /// Has the plugins in the interactive engine, if one runs, hear `news` of its chats. See
+    /// [`EngineLivePort::plugins_hear`].
+    pub fn plugins_hear(&self, news: &[NewsOfChat]) {
+        if let Some(live) = self.running_generation().and_then(|engine| self.live_of(engine)) {
+            news.iter().for_each(|news| live.plugins_hear(news));
+        }
+    }
+
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not
     /// among the conversations this host follows. Never on the UI thread.
     pub fn run_history(&self, session: &SessionId) -> Option<HistorySnapshot> {
@@ -2280,17 +2381,22 @@ impl LazyEngine {
         self.is_handed_out(&instances.get(generation)?.key).then(|| facts.clone())
     }
 
-    /// The generation of the interactive engine that runs now. One that comes up talks already before anybody can hold
-    /// it, but what is asked of it then reaches nobody: it does not run yet.
+    /// The generation of the interactive engine that runs now. One that was told to stop is none any more, also
+    /// before the thread that ends it is at it: nobody gets an answer from it.
     pub fn running_generation(&self) -> Option<EngineGeneration> {
-        let latest = self.generations.latest().as_ref().map(|(generation, _)| *generation)?;
-        let (key, started) = {
+        self.latest().filter(|(_, state)| *state == RuntimeState::Ready).map(|(generation, _)| generation)
+    }
+
+    /// The engine that registered last and was not let go of yet, and how it is with that.
+    fn latest(&self) -> Option<(EngineGeneration, RuntimeState)> {
+        let generation = self.generations.latest().as_ref().map(|(generation, _)| *generation)?;
+        let (key, instance) = {
             let instances = self.generations.instances();
-            let instance = instances.get(&latest)?;
-            (instance.key.clone(), instance.generation)
+            let latest = instances.get(&generation)?;
+            (latest.key.clone(), latest.generation)
         };
-        let slot = self.registry.view(&key).filter(|slot| slot.generation == started);
-        (!slot.is_some_and(|slot| slot.state() == RuntimeState::Starting)).then_some(latest)
+        let view = self.registry.view(&key).filter(|view| view.generation == instance);
+        Some((generation, view.map_or(RuntimeState::Dormant, |view| view.state())))
     }
 
     /// The engine port of automation runs that start for `reason`.
@@ -2741,6 +2847,10 @@ pub(crate) mod tests {
         stops: AtomicUsize,
         files_behind_through: AtomicU64,
         account_behind_through: AtomicU64,
+        /// So many of its first starts go on until they are given up.
+        hangs_through: AtomicUsize,
+        /// This one of them comes up just then all the same.
+        comes_up: AtomicUsize,
     }
 
     impl EngineActivatorPort for StandInActivator {
@@ -2750,6 +2860,12 @@ pub(crate) mod tests {
 
         fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
             let ordinal = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            if ordinal <= self.hangs_through.load(Ordering::SeqCst) {
+                by_and_by("its end", || start.cancel.is_cancelled());
+                if ordinal != self.comes_up.load(Ordering::SeqCst) {
+                    return Err(StartFailure::clean("given-up"));
+                }
+            }
             let instance = EngineInstanceId(ordinal as u64);
             let ports = Arc::new(StandInPorts(start.generation));
             Ok(EngineRuntimePorts {
@@ -2819,8 +2935,21 @@ pub(crate) mod tests {
         (comes_up, go_on)
     }
 
+    fn by_and_by(what: &str, is_so: impl Fn() -> bool) {
+        let began = std::time::Instant::now();
+        while !is_so() {
+            assert!(began.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The engines `activator` starts, for the account of the epoch 1.
     fn engines(activator: &Arc<StandInActivator>, data_root: &str) -> LazyEngine {
+        engines_at(activator, data_root).0
+    }
+
+    /// The same with the clock they go by.
+    fn engines_at(activator: &Arc<StandInActivator>, data_root: &str) -> (LazyEngine, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
         let ids = Arc::new(SequentialIdMint::default());
         let diagnostics = Arc::new(RuntimeDiagnostics::default());
@@ -2830,7 +2959,8 @@ pub(crate) mod tests {
             account_epoch: AccountEpoch::new(1),
             generation: EngineGeneration::new(1),
         };
-        LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock, ids, diagnostics)
+        let engine = LazyEngine::new(Arc::<StandInActivator>::clone(activator), site, clock.clone(), ids, diagnostics);
+        (engine, clock)
     }
 
     /// An engine runs once it can be held. Before that nobody takes it for one: what is asked of it goes nowhere, and
@@ -2887,6 +3017,44 @@ pub(crate) mod tests {
         assert_eq!(([true, false].map(reaches), starts()), ([false, false], 3));
     }
 
+    /// The start of an engine does not end, and the user has another one take its place, more than once: whoever waited
+    /// for the first gets the last, also when one comes up just as it is given up. None takes the place of one nobody
+    /// waits for any more.
+    #[test]
+    fn another_start_takes_the_place_of_one_that_hangs_for_as_long_as_somebody_waits() {
+        let (activator, demand) = (Arc::new(StandInActivator::default()), EngineDemand::user("test"));
+        activator.hangs_through.store(2, Ordering::SeqCst);
+        activator.comes_up.store(2, Ordering::SeqCst);
+        let starts = || activator.starts.load(Ordering::SeqCst);
+        let engine = engines(&activator, "/test/anew");
+        let got = std::thread::scope(|scope| {
+            let waits = scope.spawn(|| {
+                let held = engine.request_blocking(LeaseOwner::Application, demand)?;
+                let generation = held.ports().generation;
+                engine.give_back(held);
+                Ok::<_, AcquireError>(generation)
+            });
+            for nth in [1, 2] {
+                by_and_by("the start", || starts() == nth);
+                engine.end_running(demand);
+            }
+            waits.join().unwrap()
+        });
+        assert_eq!((got.ok(), starts()), (engine.running_generation(), 3));
+        assert!(engine.running_generation().is_some());
+        assert_eq!(activator.stops.load(Ordering::SeqCst), 1, "the one that came up too late");
+
+        let engine = engines(&activator, "/test/given-up");
+        activator.hangs_through.store(4, Ordering::SeqCst);
+        let Ok(EngineAnswer::Starting(starting)) = engine.request(LeaseOwner::Application, demand) else {
+            panic!("it does not start");
+        };
+        by_and_by("the start", || starts() == 4);
+        engine.cancel(&starting);
+        by_and_by("the end of it", || engine.registry.is_dormant(ResourceKind::Engine));
+        assert_eq!(starts(), 4);
+    }
+
     /// Nobody can say what the user chose about a tool while the engine that keeps it cannot be asked. "None" is a choice
     /// as well, and nobody said that either.
     #[test]
@@ -2928,6 +3096,78 @@ pub(crate) mod tests {
         let nothing = |starts| Some((false, false, starts));
         assert_eq!(seen, Some([nothing(1), Some((true, true, 2)), nothing(2)]));
         assert_eq!(asks(), (true, true, 2));
+    }
+
+    /// The thread that ends an engine may come late. Whoever asks meanwhile which engine runs is not sent to that one, which
+    /// answers nobody any more.
+    #[test]
+    fn an_engine_that_was_told_to_stop_runs_no_more_before_its_end_has_begun() {
+        let activator = Arc::new(StandInActivator::default());
+        let engine = engines(&activator, "/test/told-to-stop");
+        let demand = EngineDemand::user("test");
+        let start = || engine.request_blocking(LeaseOwner::Application, demand).map(|held| engine.give_back(held));
+        start().unwrap();
+        let first = engine.running_generation().unwrap();
+        let (key, instance) = {
+            let instances = engine.generations.instances();
+            (instances[&first].key.clone(), instances[&first].generation)
+        };
+        // Its end waits for this one.
+        let life = engine.generations.life();
+        assert!(engine.registry.retire(&key, instance));
+        let seen = (engine.is_running(demand.purpose), engine.running_generation());
+        drop(life);
+        assert_eq!(seen, (false, None));
+        start().unwrap();
+        assert!(engine.running_generation().is_some_and(|next| next > first));
+    }
+
+    /// A turn waits for what holds an engine that is behind in the files, but not for long, and neither for another turn
+    /// nor where it only reads. With what the user took back it never begins, however long that takes.
+    #[test]
+    fn a_turn_waits_for_a_moment_for_what_holds_an_engine_and_for_no_other_turn() {
+        // What it is behind in, what asks for it, and whether a turn runs in it.
+        let ways = [
+            ("files", CONVERSATION_SEND, false),
+            ("files", CONVERSATION_SEND, true),
+            ("files", "test", false),
+            ("account", CONVERSATION_SEND, false),
+        ];
+        let seen = ways.map(|(behind, subject, has_turn)| {
+            let activator = Arc::new(StandInActivator::default());
+            let (engine, clock) = engines_at(&activator, &format!("/test/held-{behind}-{subject}-{has_turn}"));
+            let holds = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+            let first = holds.ports().generation;
+            if has_turn {
+                assert!(engine.turn_started_in(&SessionId::new("ses_1").unwrap(), first));
+            }
+            let through =
+                if behind == "files" { &activator.files_behind_through } else { &activator.account_behind_through };
+            through.store(1, Ordering::SeqCst);
+            let owner = LeaseOwner::Application;
+            let mut starting = match engine.request(owner, EngineDemand::user(subject)).unwrap() {
+                EngineAnswer::Starting(starting) => Some(starting),
+                EngineAnswer::Ready(held) => {
+                    assert_eq!(held.ports().generation, first);
+                    engine.give_back(held);
+                    None
+                }
+            };
+            // At once, a moment before the end of the wait, at its end, and long after it.
+            let waits = [0, 2_999, 1, 600_000].map(|millis| {
+                clock.advance_millis(millis);
+                let answer = starting.as_ref().map(|starting| engine.poll(starting));
+                if let Some(EnginePoll::Ready(held)) = answer {
+                    assert_eq!(held.ports().generation, first);
+                    engine.give_back(held);
+                    starting = None;
+                }
+                starting.is_some()
+            });
+            engine.give_back(holds);
+            waits
+        });
+        assert_eq!(seen, [[true, true, false, false], [false; 4], [false; 4], [true; 4]]);
     }
 
     #[test]

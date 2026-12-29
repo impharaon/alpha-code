@@ -1066,6 +1066,8 @@ fn a_wallet_session_that_stayed_goes_while_the_application_runs_or_with_the_next
     };
     sign_in(&host, &outside, window, SUBJECT);
     let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    // The sign-out writes down once whose the unsent messages are.
+    poll_until(&host, "the rest of the sign-out", |host| host.pending_background_jobs() == 0);
     // Not at every frame.
     for _ in 0..50 {
         host.run_due_work();
@@ -2663,8 +2665,9 @@ fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
 }
 
-/// The Customization Center of Production asks the published catalog when the user does and not
-/// before, and signs in to connectors on the engine: without one it says so.
+/// Production asks the published catalog once after its start, whatever page is open. Where that reached nobody the
+/// Customization Center asks again as it opens, and says why it has none when the user presses for it and not before. It
+/// signs in to connectors on the engine.
 #[test]
 fn the_customization_center_asks_the_published_catalog_as_it_opens() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
@@ -2676,19 +2679,20 @@ fn the_customization_center_asks_the_published_catalog_as_it_opens() {
     assert!(services.authorizer.is_some() && services.launcher.is_some());
     let host = composed.desktop_host(outside.config());
     assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
-    let (window, _rt) = open_drawn(&host, Surface::Customization);
+    let (window, _rt) = open_drawn(&host, Surface::Workspace);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    let is_asked = || !outside.http.sent().is_empty();
-    poll_until(&host, "the page's own refresh", |host| is_asked() && host.pending_background_jobs() == 0);
     let web = HostEnvironment::registry().unwrap();
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
-    let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
-    assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    let first = format!("{web}/catalog/v2/channels/trust.json");
+    let asked = || outside.http.public.lock().unwrap().iter().filter(|sent| sent.url == first).count();
+    poll_until(&host, "the look of the start", |host| asked() == 1 && host.pending_background_jobs() == 0);
+    host.set_surface(window, Surface::Customization);
+    poll_until(&host, "the page's own look", |host| asked() == 2 && host.pending_background_jobs() == 0);
     assert_eq!(host.job_error(window), None, "nobody pressed anything");
 
     host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
     poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
-    assert_eq!(outside.http.sent().len(), 2);
+    assert_eq!((asked(), outside.http.sent()), (3, vec![]));
     let failure = host.job_error(window);
     let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
     assert!(unreachable, "the network is down, and the page says it: {failure:?}");

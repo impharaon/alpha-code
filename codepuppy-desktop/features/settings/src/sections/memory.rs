@@ -1,8 +1,9 @@
-//! 存储与记忆: what the application remembers for every chat.
+//! 存储与记忆: how much the application keeps, and what it remembers for every chat.
 
 use codepuppy_ui::components::{Button, NumberStepper, SettingGroup, SettingRow};
 use codepuppy_ui::{ActionListButton, Message, Node, nodes};
 
+use super::storage;
 use crate::full::{FeatureAction, MemoryProjectionStatus, SettingsTextField, ViewProps, text_field};
 
 /// The memory projection's item limit the document accepts; the page offers every value in it.
@@ -25,7 +26,8 @@ pub(super) fn saving_rows() -> impl Iterator<Item = &'static str> {
 }
 
 pub(super) fn contents() -> Vec<Message> {
-    vec![Message::SettingsMemoryInject, Message::SettingsMemoryMaxItems, Message::SettingsMemoryText]
+    let memory = [Message::SettingsMemoryInject, Message::SettingsMemoryMaxItems, Message::SettingsMemoryText];
+    storage::contents().into_iter().chain(memory).collect()
 }
 
 /// The text of the memory with its state and its buttons. It has a source of its own and stays when the
@@ -92,7 +94,7 @@ pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
         ];
         SettingGroup::new("settings/memory-use", None::<Message>).children(rows)
     });
-    use_of_it.into_iter().chain([text_of_the_memory(props)]).map(Node::from).collect()
+    storage::card(props).into_iter().chain(use_of_it).chain([text_of_the_memory(props)]).map(Node::from).collect()
 }
 
 pub(super) fn command(props: &ViewProps, id: &str) -> Option<FeatureAction> {
@@ -101,7 +103,7 @@ pub(super) fn command(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         MEMORY_SAVE => memory.can_save().then(|| FeatureAction::SaveMemory(memory.text.clone())),
         MEMORY_RELOAD => (memory.status != MemoryProjectionStatus::Pending).then_some(FeatureAction::ReloadMemory),
         MEMORY_INJECT_COMMAND => Some(FeatureAction::SetMemoryInject(!props.settings.as_ref()?.memory.inject)),
-        _ => None,
+        other => storage::command(props, other),
     }
 }
 

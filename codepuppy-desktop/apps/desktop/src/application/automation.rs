@@ -4993,7 +4993,11 @@ mod tests {
 
         let run = only_run(&host).staged.session_id;
         let form = format!(r#"{{ "id": "frm_1", "sessionID": "{}", "title": "?", "fields": [] }}"#, run.as_str());
-        let asked = EngineElicitation { prompt: serde_json::from_str(&form).unwrap(), directory: Ok(project.clone()) };
+        let asked = EngineElicitation {
+            prompt: serde_json::from_str(&form).unwrap(),
+            is_of_connector: false,
+            directory: Ok(project.clone()),
+        };
         world.inbox().questions.lock().unwrap().push((project, asked));
         world.inbox().says.lock().unwrap().push_back(EngineLiveNotification::Connected);
         rest(&host);

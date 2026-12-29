@@ -28,11 +28,11 @@ use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
-use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_platform::network::cloud::attachment::attachment_bytes;
-use codepuppy_session::EngineControl;
+use codepuppy_session::{ChatLeft, ChatNews, ChatWaits, EngineControl};
 use codepuppy_ui::components::{
     AttachedPicture, AttachmentChip, Component, PictureDialog, TurnStep, TurnStepState, menu_item_key, offer_row_key,
     palette_row_key, queued_menu_key,
@@ -703,7 +703,7 @@ fn a_command_is_picked_from_the_list_and_run() {
 
     fill(&mut rt, COMPOSER, "to staging");
     hit(&mut rt, Key::Enter);
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     assert!(value(&rt, COMPOSER).is_empty());
     let commanded = world.engine.state().commanded.clone();
     assert_eq!(commanded, [json!({ "name": "deploy", "text": "to staging", "delivery": "queue" })]);
@@ -721,6 +721,63 @@ fn a_command_is_picked_from_the_list_and_run() {
     press(&mut rt, "conversation/send");
     until(&mut rt, "the prompt", |_| world.engine.prompts_of("sum it up") == 1);
     assert_eq!(last_prompt(&world)["skills"], json!([{ "id": "pdf" }]));
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+    quit(host, vec![rt]);
+}
+
+/// The chat says which command or skill was called and what was said to it, and not the text the engine made of that: a
+/// press on the line shows it. To edit the message is to call the same again. All of it is there in the next run.
+#[test]
+fn a_chat_says_what_was_called_and_opens_to_what_was_made_of_it() {
+    let world = World::new("chat-called");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let calls = |rt: &mut Runtime<WindowShell>, text: &str, all: &[&str]| {
+        fill(rt, COMPOSER, text);
+        press(rt, "conversation/send");
+        until(rt, text, |rt| called(rt) == all && value(rt, COMPOSER).is_empty());
+        world.engine.end_turn(&session);
+        until(rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    };
+    calls(&mut rt, "/deploy to staging", &["/deploy to staging"]);
+    calls(&mut rt, "/pdf sum it up", &["/deploy to staging", "/pdf sum it up"]);
+    let line = |rt: &Runtime<WindowShell>, at: usize| {
+        let lines = rt.elements().into_iter().filter_map(|info| info.key.filter(|key| key.ends_with(":call")));
+        lines.collect::<Vec<_>>()[at].clone()
+    };
+    let opens = |rt: &mut Runtime<WindowShell>| {
+        assert_eq!(rows(rt), ["hello"], "what was made of it is not shown by itself");
+        let heard = [0, 1].map(|at| label_of(rt, &line(rt, at)).unwrap());
+        let wanted = ["Ran command · deploy to staging", "Ran skill · pdf sum it up"];
+        assert_eq!(heard, wanted.map(|words| format!("{words}, View expanded prompt")));
+        let first = line(rt, 0);
+        press(rt, &first);
+        refresh(rt);
+        assert_eq!(rows(rt), ["hello", "Deploy the site: to staging"]);
+        press(rt, &first);
+        refresh(rt);
+        assert_eq!(rows(rt), ["hello"]);
+    };
+    opens(&mut rt);
+    quit(host, vec![rt]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "what was called", |rt| called(rt) == ["/deploy to staging", "/pdf sum it up"]);
+    opens(&mut rt);
+    for (at, written) in [(1, "/pdf sum it up"), (0, "/deploy to staging")] {
+        let edit = line(&rt, at).replace(":call", ":edit");
+        press(&mut rt, &edit);
+        until(&mut rt, written, |rt| value(rt, COMPOSER) == written);
+    }
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "that it ran again", |_| world.engine.state().commanded.len() == 2);
+    let commanded = world.engine.state().commanded.clone();
+    assert_eq!(commanded[0], commanded[1]);
     assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
     quit(host, vec![rt]);
 }
@@ -751,7 +808,7 @@ fn of_a_skill_and_a_command_of_one_name_the_picked_one_runs() {
     };
     pick(&mut rt, "Prints it");
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Print to PDF: Prints it"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/pdf Prints it"]);
     let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
     world.engine.end_turn(session.as_str());
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
@@ -790,7 +847,7 @@ fn a_command_that_does_not_run_gives_its_text_back() {
     assert_eq!(world.engine.prompts_of("/deploy to staging"), 0);
     world.engine.state().hides_commands = false;
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     quit(host, vec![rt]);
 }
 
@@ -814,10 +871,10 @@ fn a_command_whose_answer_is_lost_runs_once() {
     world.engine.state().lose_next_answer = true;
     give(&mut rt, "to staging");
     until(&mut rt, "the outcome", |rt| {
-        shows(rt, "Deploy the site: to staging") || says(rt, "conversation/rejected").is_some()
+        called(rt) == ["/deploy to staging"] || says(rt, "conversation/rejected").is_some()
     });
     assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER)), (None, String::new()));
-    assert!(shows(&rt, "Deploy the site: to staging"));
+    assert_eq!(called(&rt), ["/deploy to staging"]);
     assert_eq!(runs("to staging"), 1);
     world.engine.end_turn(&session);
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
@@ -848,7 +905,7 @@ fn a_command_whose_answer_is_lost_runs_once() {
     press(&mut rt, "conversation/reconcile");
     until(&mut rt, "that it was not sent", |rt| says(rt, "conversation/rejected").is_some());
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: nowhere"));
+    until(&mut rt, "the message of the command", |rt| called(rt).last().is_some_and(|last| last == "/deploy nowhere"));
     assert_eq!((runs("nowhere"), value(&rt, COMPOSER)), (1, String::new()));
     quit(host, vec![rt]);
 }
@@ -893,7 +950,7 @@ fn a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed()
     press(&mut rt, "conversation/send");
     until(&mut rt, "the next card", |rt| element(rt, &card("allow-once")).is_some());
     press(&mut rt, &card("allow-once"));
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
     assert_eq!((runs(), host.chat(id_of(&rt)).unwrap().session), (1, Some(session)));
     assert_eq!(world.engine.answers_to("per_first"), []);
@@ -1069,7 +1126,7 @@ fn a_command_that_ran_as_the_application_ended_is_not_there_to_run_again() {
     let mut rt = window(&host);
     go_back_to(&host, &mut rt, &session);
     until(&mut rt, "what became of it", |rt| {
-        shows(rt, "Deploy the site: to staging") && host.session_snapshot().outgoing.is_empty()
+        called(rt) == ["/deploy to staging"] && host.session_snapshot().outgoing.is_empty()
     });
     assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.state().commanded.len()), ("", 1));
     assert!(element(&rt, "conversation/reconcile").is_none());
@@ -1828,16 +1885,17 @@ fn sent_files(rt: &Runtime<WindowShell>) -> Vec<String> {
     rt.elements().into_iter().filter_map(|info| info.key).filter(is_file).collect()
 }
 
+/// How wide and high the picture at `key` is, once it is there to see.
+fn seen(rt: &Runtime<WindowShell>, key: &str) -> Option<(u32, u32)> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let shown = page.component::<AttachedPicture>(key)?;
+    shown.picture.as_ref().and(shown.size)
+}
+
 /// A picture that goes along is there to see: small over the text and in its message, large when it is pressed. Over the
 /// text it says how the chosen model gets it. In its message it is what was sent, whatever stands at its place since.
 #[test]
 fn a_picture_that_goes_along_is_seen_small_and_large() {
-    /// How wide and high the picture at `key` is, once it is there to see.
-    fn seen(rt: &Runtime<WindowShell>, key: &str) -> Option<(u32, u32)> {
-        let page = host_of(rt).page(id_of(rt)).unwrap();
-        let shown = page.component::<AttachedPicture>(key)?;
-        shown.picture.as_ref().and(shown.size)
-    }
     let world = World::new("chat-picture");
     let host = world.start();
     let mut rt = window(&host);
@@ -1886,6 +1944,37 @@ fn a_picture_that_goes_along_is_seen_small_and_large() {
     assert_eq!(large(&rt), Some((40, 40)));
     press(&mut rt, &format!("{LARGE_PICTURE}:close"));
     assert_eq!(large(&rt), None);
+    quit(host, vec![rt]);
+}
+
+/// One that moves is a picture as well, the one it begins with, and a photo stands upright however the camera was held.
+#[test]
+fn a_picture_that_moves_and_a_photo_taken_on_its_side_are_there_to_see() {
+    /// 20 by 10 pixels, of which the first one is drawn.
+    const MOVES: &[u8] =
+        b"GIF89a\x14\0\x0a\0\x80\0\0\xc8\x28\x3c\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    const PHOTO: &[u8] = include_bytes!("../../crates/codepuppy-preview/samples/pillow-turned.jpg");
+    let world = World::new("chat-picture-kinds");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let folder = PathBuf::from(world.directory().as_str());
+    for (name, bytes) in [("moves.gif", MOVES), ("side.jpg", PHOTO)] {
+        std::fs::write(folder.join(name), bytes).unwrap();
+        attach(&mut rt, &folder.join(name));
+    }
+    let both = [Some((20, 10)), Some((24, 40))];
+    until(&mut rt, "the small pictures", |rt| [0, 1].map(|at| seen(rt, &format!("{ATTACHED_FILES}#{at}"))) == both);
+    sent(&world, &mut rt, "look at these");
+    let files = <[String; 2]>::try_from(sent_files(&rt)).unwrap();
+    assert_eq!(files.each_ref().map(|file| seen(&rt, file)), both);
+    for (file, name, size) in [(&files[0], "moves.gif", (20, 10)), (&files[1], "side.jpg", (24, 40))] {
+        press(&mut rt, &format!("{file}:open"));
+        let page = host.page(id_of(&rt)).unwrap();
+        let large = page.component::<PictureDialog>(LARGE_PICTURE).unwrap();
+        assert_eq!((large.picture.width, large.picture.height), size, "{name}");
+        press(&mut rt, &format!("{LARGE_PICTURE}:close"));
+    }
     quit(host, vec![rt]);
 }
 
@@ -2100,6 +2189,76 @@ fn a_question_opens_the_page_it_points_to() {
     quit(host, vec![rt]);
 }
 
+/// A plugin has something to do when the user is done with a chat, and when a chat waits for them. It hears of the first
+/// once no window has the chat any more and nothing goes on in it, and of the second whether the user is there or not.
+/// The pages beside a chat are none it was left for, and a window that closes leaves its chat as it is.
+#[test]
+fn the_plugins_hear_when_a_chat_is_left_and_when_it_waits_for_the_user() {
+    let world = World::new("chat-plugins");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let hears = |rt: &mut Runtime<WindowShell>, of: &[(&str, ChatNews)]| {
+        until(rt, "what its plugins hear", |_| world.engine.state().plugins_heard.len() >= of.len());
+        // What comes too much comes by then too.
+        (0..3).for_each(|_| refresh(rt));
+        let heard = std::mem::take(&mut world.engine.state().plugins_heard);
+        let heard: Vec<_> = heard.into_iter().map(|news| (news.session.as_str().to_owned(), news.news)).collect();
+        assert_eq!(heard, of.iter().map(|(chat, news)| ((*chat).to_owned(), news.clone())).collect::<Vec<_>>());
+    };
+    let is_done = |session: &str| {
+        let state = world.engine.state();
+        let last = state.chats[session].messages.iter().rfind(|message| message["type"] != "idle").unwrap();
+        ChatNews::Waits { for_what: ChatWaits::NextMessage, occurrence: last["id"].as_str().unwrap().to_owned() }
+    };
+
+    let first = sent(&world, &mut rt, "the first chat");
+    hears(&mut rt, &[(&first, is_done(&first))]);
+    go(&mut rt, Surface::Settings);
+    go(&mut rt, Surface::Conversation);
+    hears(&mut rt, &[]);
+    press(&mut rt, NEW_CHAT_KEY);
+    hears(&mut rt, &[(&first, ChatNews::Left(ChatLeft::ForNone))]);
+
+    // It is left in the middle of its turn, and over when that is.
+    let second = send(&world, &mut rt, "the second chat");
+    press(&mut rt, &chat_key(&SessionId::new(&*first).unwrap()));
+    hears(&mut rt, &[]);
+    world.engine.ask(&second, "per_1", "bash", &["ls"]);
+    let waits = |for_what: ChatWaits, occurrence: &str| ChatNews::Waits { for_what, occurrence: occurrence.to_owned() };
+    hears(&mut rt, &[(&second, waits(ChatWaits::Permission("bash".into()), "per_1"))]);
+    until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
+    press(&mut rt, &card("allow-once"));
+    world.engine.end_turn(&second);
+    hears(&mut rt, &[(&second, is_done(&second)), (&second, ChatNews::Left(ChatLeft::ForAnother))]);
+
+    // Of two windows with one chat the last one leaves it.
+    let mut beside = window(&host);
+    go_back_to(&host, &mut beside, &first);
+    press(&mut rt, &chat_key(&SessionId::new(&*second).unwrap()));
+    hears(&mut rt, &[]);
+    let closing = id_of(&beside);
+    drop(beside);
+    host.close_window(closing);
+    hears(&mut rt, &[]);
+
+    // What a connector asks is told; what the model asks is a part of its turn.
+    let asks = |id: &str, metadata: Value| {
+        let field = json!({ "key": "city", "type": "string", "title": "City" });
+        let form =
+            json!({ "id": id, "sessionID": second, "title": "Where to?", "fields": [field], "metadata": metadata });
+        world.engine.state().publish("form.created", &json!({ "form": form }), "");
+    };
+    asks("frm_1", json!({}));
+    asks("frm_2", json!({ "kind": "mcp-elicitation", "server": "travel" }));
+    hears(&mut rt, &[(&second, waits(ChatWaits::Answer("Where to?".into()), "frm_2"))]);
+
+    sign_out_by_menu(&mut rt);
+    until(&mut rt, "the sign-out", |rt| production::account_of(host_of(rt)).is_none());
+    hears(&mut rt, &[(&second, ChatNews::Left(ChatLeft::SignedOut))]);
+    quit(host, vec![rt]);
+}
+
 // ── a chat as a whole ───────────────────────────────────────────────────────────────────────
 
 /// What the engine says of a context of 8,000 with `measured` in it, in the shape of `SessionContextUsage`.
@@ -2243,7 +2402,7 @@ fn the_turn_of_a_command_is_archived() {
     let session = asked(&world, &mut rt, TALK[0], TALK[1]);
     fill(&mut rt, COMPOSER, "/deploy to staging");
     press(&mut rt, "conversation/send");
-    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    until(&mut rt, "the message of the command", |rt| called(rt) == ["/deploy to staging"]);
     until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
     world.engine.say(&session, "deployed");
     world.engine.end_turn(&session);

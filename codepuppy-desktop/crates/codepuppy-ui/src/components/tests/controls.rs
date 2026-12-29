@@ -1,5 +1,7 @@
 //! Buttons, switches, choices, badges and what says how far something is.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 #[test]
@@ -223,4 +225,26 @@ fn a_meter_says_how_much_is_used_and_turns_to_a_warning_and_an_error() {
     assert!(fills("test/warn").contains(&Palette::LIGHT.warning.foreground.color()));
     assert!(fills("test/full").contains(&Palette::LIGHT.danger.foreground.color()));
     assert!(!fills("test/calm").contains(&Palette::LIGHT.warning.foreground.color()));
+}
+
+/// How much each part takes is read whole however narrow the page is. As many as have room are side by side.
+#[test]
+fn what_each_part_takes_is_read_whole_in_a_narrow_window_as_well() {
+    let kept = [("会话记录", "1.5 GB"), ("扩展与组件", "212 MB"), ("缓存", "24 MB"), ("备份", "4 MB")];
+    let shown = |beside: u16| {
+        let meter = StackedMeter::new("test/kept", text("本机存储占用"), 100).in_columns();
+        let meter = kept.iter().fold(meter, |meter, (kind, size)| meter.part(text(kind), 25, text(size)));
+        let rt = window(nodes![Stack::column("test/room").padding([0, beside, 0, 0]).child(meter)]);
+        let all = rt.elements();
+        let place = |words: &str| all.iter().find(|info| info.text.as_deref() == Some(words)).expect("the words").rect;
+        kept.map(|(kind, size)| [place(kind), place(size)])
+    };
+    let lines =
+        |shown: &[[[f32; 4]; 2]; 4]| shown.map(|[_, [_, top, ..]]| top as i32).into_iter().collect::<BTreeSet<_>>();
+    let widths = |shown: &[[[f32; 4]; 2]; 4]| shown.map(|both| both.map(|[_, _, width, _]| width));
+    let (wide, narrow, narrowest) = (shown(0), shown(420), shown(600));
+    assert_eq!([&wide, &narrow, &narrowest].map(|shown| lines(shown).len()), [1, 2, 4]);
+    assert_eq!([widths(&narrow), widths(&narrowest)], [widths(&wide); 2], "nothing is cut off");
+    // What is under another begins where that begins.
+    assert_eq!([narrow[2][0][0], narrow[3][0][0]], [narrow[0][0][0], narrow[1][0][0]]);
 }

@@ -17,7 +17,7 @@ pub mod beside;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{AccountId, MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
@@ -25,6 +25,7 @@ use codepuppy_contracts::session::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::called::{self, KeptCall};
 use crate::comments::{Claim, CommentWriting, ReviewComment};
 use crate::composer::{mention_parts, mentioned_in};
 use crate::left_by_another::Left;
@@ -503,8 +504,15 @@ pub struct UnsentTexts {
     /// the model each of these chats goes on with.
     last: BTreeMap<SessionId, LastPress>,
     models: BTreeMap<SessionId, (Press, LastModel)>,
-    /// What another account left in the queues of the engines, by its chat.
+    /// What is to be taken out of the queues of the engines, by its chat.
     left: BTreeMap<SessionId, Left>,
+    /// Whose the messages on their way are and what else the engines have in their queues: the account the last press
+    /// was checked for, or none.
+    pub(crate) account: Option<AccountId>,
+    /// The chats with a request to sum them up that may wait in the queue of an engine still.
+    pub(crate) summaries: BTreeSet<SessionId>,
+    /// What was called by its name in the messages that commands made, the oldest first.
+    pub(crate) called: Vec<KeptCall>,
     /// Chats that were deleted. What comes back there is for the window that still shows one, and not for the disk.
     deleted: BTreeSet<SessionId>,
 }
@@ -530,17 +538,36 @@ struct Document {
     models: BTreeMap<SessionId, (Press, LastModel)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     left: BTreeMap<SessionId, Left>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<AccountId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    summaries: BTreeSet<SessionId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    called: Vec<KeptCall>,
 }
 
 impl UnsentTexts {
     /// What the document `bytes` keeps; `None` when they are no document of this build.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
-        let Document { pressed, mut drafts, writing, outgoing, commands, goes_on, last, models, left, .. } = read?;
-        drafts.retain(|_, kept| !kept.written.is_blank());
-        let outgoing = outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec)).collect();
-        let deleted = BTreeSet::new();
-        Some(Self { pressed, drafts, writing, outgoing, commands, goes_on, last, models, left, deleted })
+        let mut document = read?;
+        document.drafts.retain(|_, kept| !kept.written.is_blank());
+        let outgoing = document.outgoing.into_iter().map(|rec| (rec.submission.message_id.clone(), rec));
+        Some(Self {
+            pressed: document.pressed,
+            drafts: document.drafts,
+            writing: document.writing,
+            outgoing: outgoing.collect(),
+            commands: document.commands,
+            goes_on: document.goes_on,
+            last: document.last,
+            models: document.models,
+            left: document.left,
+            called: document.called,
+            account: document.account,
+            summaries: document.summaries,
+            deleted: BTreeSet::new(),
+        })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -555,9 +582,25 @@ impl UnsentTexts {
         commands.retain(|_, of| !self.deleted.contains(&of.chat));
         let (pressed, outgoing, goes_on) = (self.pressed, outgoing.cloned().collect(), self.goes_on.clone());
         let (writing, mut left) = (self.writing.clone(), self.left.clone());
+        let (account, mut summaries) = (self.account.clone(), self.summaries.clone());
         left.retain(|chat, _| !self.deleted.contains(chat));
-        let document =
-            Document { v: VERSION, pressed, drafts, writing, outgoing, commands, goes_on, last, models, left };
+        summaries.retain(|chat| !self.deleted.contains(chat));
+        let called = self.called.iter().filter(|call| !self.deleted.contains(&call.chat)).cloned().collect();
+        let document = Document {
+            v: VERSION,
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            commands,
+            goes_on,
+            last,
+            models,
+            left,
+            called,
+            account,
+            summaries,
+        };
         serde_json::to_vec(&document).unwrap_or_default()
     }
 
@@ -1338,8 +1381,24 @@ impl SessionService {
     /// read before: what could not be read then may come at any time.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts) {
         self.shown.is_read = true;
-        let UnsentTexts { pressed, drafts, writing, outgoing, mut commands, goes_on, last, models, mut left, .. } =
-            texts;
+        let UnsentTexts {
+            pressed,
+            drafts,
+            writing,
+            outgoing,
+            mut commands,
+            goes_on,
+            last,
+            models,
+            mut left,
+            called,
+            ..
+        } = texts;
+        called::go_on_with(called, &mut self.snapshot.unsent.called);
+        self.snapshot.unsent.summaries.extend(texts.summaries);
+        if !self.is_account_known {
+            self.snapshot.unsent.account = texts.account;
+        }
         self.snapshot.presses_go_on_from(pressed);
         self.snapshot.unsent.goes_on_from(pressed);
         self.snapshot.goes_on.extend(goes_on);
@@ -1410,7 +1469,10 @@ impl SessionService {
             numbers.extend(rec.comments.taken().iter().map(|comment| comment.id.0));
             unknown.extend(rec.unclear.iter().map(|sent| (rec.key.clone(), sent.clone())));
             match (rec.place, rec.wish) {
-                (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => continue,
+                (OutgoingPlace::Here { prior_engine: None }, OutgoingWish::Drop) => {
+                    self.snapshot.is_left_in_the_queue(&rec);
+                    continue;
+                }
                 (OutgoingPlace::Unknown { engine, .. }, OutgoingWish::Drop) => {
                     rec.place = OutgoingPlace::Leaving { engine, step: LeavingStep::Withdraw };
                 }

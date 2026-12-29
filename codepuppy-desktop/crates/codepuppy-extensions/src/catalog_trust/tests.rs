@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::catalog_shelf::CatalogShelf;
+use crate::chat_install::ChatInstallFailure;
 use crate::encoding::format_iso_utc;
 use crate::kept_catalog::KeptCatalog;
 use crate::tests::Ledger;
@@ -659,6 +660,47 @@ fn the_shelf_offers_what_still_holds_of_the_last_catalog_that_did() {
     assert!(refresh(&mut shelf, &w, &fourth.candidate(true)).is_err());
     assert!(!shelf.has_catalog() && shelf.packages().is_empty() && !shelf.is_withdrawn(&other.id));
     assert!(is_taken_back(&shelf, &one));
+}
+
+/// One that is denied, or has a command by the name of the application's own, cannot be installed here. A computer that
+/// has no catalog says so, and not that there is no such package.
+#[test]
+fn a_chat_finds_and_is_offered_only_what_can_be_installed() {
+    let mut w = world();
+    let mut own = crate::tests::corpus::definitions()["bases"]["bundle"].take();
+    let mut entries = own["entries"].as_array_mut().unwrap().iter_mut();
+    entries.find(|entry| entry["kind"] == "command").unwrap()["sourceName"] = json!("review");
+    let listed = |version: &str| {
+        let mut payload: Value = serde_json::from_slice(&listing(version, 2)).unwrap();
+        let own = json!({ "id": own["id"], "minKernelRevision": 9, "manifest": own });
+        payload["packages"].as_array_mut().unwrap().push(own);
+        payload.to_string().into_bytes()
+    };
+    w.first.payload = listed(&w.first.version);
+    let mut shelf = CatalogShelf::new(vec![w.a.root()]);
+    let of = |shelf: &CatalogShelf| {
+        let ids = ["mcp:chrome-devtools", "mcp:fetch", "claude-code:workbench", "mcp:gone"];
+        let found = shelf.search("", "zh");
+        let found = found.map(|found| found.iter().map(|found| found.id.as_str().to_owned()).collect::<Vec<_>>());
+        (found, ids.map(|id| shelf.offer_in_chat(id).map(|offer| offer.package.definition.id.as_str() == id)))
+    };
+    let (is_offered, unknown) = (Ok(true), Err(ChatInstallFailure::UnknownId));
+    assert_eq!(of(&shelf), (None, [Err(ChatInstallFailure::SourceUnreachable); 4]));
+    refresh(&mut shelf, &w, &w.first.candidate(true)).unwrap();
+    let [denied, _, _] = shelf.packages() else { panic!("three") };
+    let mut advisory = pulled("adv-001", denied.definition.content.digest());
+    advisory["catalogId"] = json!("mcp:chrome-devtools");
+    let found = |ids: &[&str]| Some(ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+    assert_eq!(of(&shelf), (found(&["mcp:chrome-devtools", "mcp:fetch"]), [is_offered, is_offered, unknown, unknown]));
+
+    let next = Publication {
+        payload: listed("2026-07-05.10"),
+        version: String::from("2026-07-05.10"),
+        advisories: vec![advisory],
+        ..w.next(w.first.trust.clone(), 1, &w.a)
+    };
+    refresh(&mut shelf, &w, &next.candidate(false)).unwrap();
+    assert_eq!(of(&shelf), (found(&["mcp:fetch"]), [unknown, is_offered, unknown, unknown]));
 }
 
 /// What was taken back is not put to work again, as a whole or by one of its parts, while that stands and is about

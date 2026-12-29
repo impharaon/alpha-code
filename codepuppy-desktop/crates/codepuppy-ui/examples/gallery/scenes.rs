@@ -1,15 +1,18 @@
 //! Every component of the design system in every state, a page for each group. The example draws the
 //! pages; `tests/gallery.rs` walks through them.
 
+use std::rc::Rc;
+
+use codepuppy_ui::components::drawings::{Drawing, DrawingKind, DrawingState, Drawings, Drawn, Sight};
 use codepuppy_ui::components::{
     AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, CommandPalette, ConsentDialog, ConsentItem,
-    ContextMenu, Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark,
-    Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup, PaletteItem, PaletteSends, Picture, Place, Popover,
-    Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented, Select, Sheet, ShortcutField, Skeleton, Slider,
-    Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs, TerminalTabs, Text, TextArea, TextField, TextSize,
-    Toast, ToastLook, Toasts, Tooltip, UploadRing,
+    ContextMenu, Dialog, Divider, Figure, Glyph, Guide, GuideStep, GuideStepState, IconButton, Ink, InlineEdit,
+    InlineNotice, Item, KeyHints, Loader, LogoSize, Mark, Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup,
+    PaletteItem, PaletteSends, Picture, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
+    Select, Sheet, ShortcutField, Size, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch,
+    Tabs, TerminalTabs, Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
 };
-use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{BrandName, IconName, NativeSlots, Node, Tone, UiIntent, nodes};
 
 #[path = "chat.rs"]
 mod chat;
@@ -19,12 +22,12 @@ mod patterns;
 mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 46] = [
+pub const SCENES: [&str; 47] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
     "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "data",
     "charts", "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
     "palette", "composer", "large", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting", "asked",
-    "begins",
+    "begins", "guide",
 ];
 
 /// A picture of stripes in a frame.
@@ -36,6 +39,38 @@ fn striped(width: u32, height: u32) -> Picture {
     };
     let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| pixel(x, y))).collect::<Vec<u8>>().into();
     Picture { width, height, rgba }
+}
+
+/// Loads the pictures of the page `pictures`; one of them never comes. Nobody draws here, so the source of a formula
+/// stays.
+struct Album;
+
+impl Drawings for Album {
+    fn find(&self, drawing: &Drawing) -> DrawingState {
+        let picture = match drawing.source.strip_prefix("https://pictures.test/") {
+            Some("small.png") if drawing.kind == DrawingKind::Picture => striped(240, 150),
+            Some("wide.png") if drawing.kind == DrawingKind::Picture => striped(1600, 500),
+            Some("late.png") => return DrawingState::Awaited,
+            _ => return DrawingState::Unloaded,
+        };
+        let [width, height] = [picture.width, picture.height].map(|side| side as f32);
+        DrawingState::Drawn(Drawn { width, height, ascent: height, margin: 0.0, picture: Some(picture) })
+    }
+
+    fn see(&self, _: &str, _: &[Drawing], _: Sight) {}
+
+    fn leave(&self, _: &str) {}
+
+    fn news(&self, _: &str) -> u64 {
+        0
+    }
+}
+
+/// What a window of the gallery is drawn with.
+pub fn slots() -> NativeSlots {
+    let slots = NativeSlots::default();
+    slots.draw_with(Rc::new(Album));
+    slots
 }
 
 /// An answer that is being written.
@@ -90,6 +125,7 @@ impl Gallery {
             "alert" => nodes![behind(), alert()],
             "consent" => nodes![behind(), consent()],
             "sheet" => nodes![behind(), sheet()],
+            "guide" => nodes![behind(), guide(self.is_on)],
             "large" => nodes![behind(), chat::large(self.chosen)],
             "notices" => patterns::notices(self.is_on),
             "settings" => patterns::settings(self.chosen, self.is_on),
@@ -108,10 +144,7 @@ impl Gallery {
                 nodes![answer.opens("gallery/figures").export("gallery/tables")]
             }
             "pictures" => {
-                let known = [("small", Some(striped(240, 150))), ("wide", Some(striped(1600, 500))), ("none", None)];
-                let known = known.map(|(name, picture)| (format!("https://pictures.test/{name}.png"), picture));
-                let answer = Markdown::new("gallery/pictures", include_str!("pictures.txt"));
-                nodes![answer.pictures("gallery/saved", known)]
+                nodes![Markdown::new("gallery/pictures", include_str!("pictures.txt")).pictures("gallery/saved")]
             }
             "nodes" => patterns::plain(self.chosen, self.is_on),
             "palette" => nodes![behind(), palette(self.chosen)],
@@ -287,6 +320,31 @@ impl Gallery {
 /// A page under a dialog.
 fn behind() -> Node {
     Text::new("gallery/behind", "后面的页面。".to_owned()).into()
+}
+
+/// What somebody who is new here sees first; `is_first` while the first step is due.
+fn guide(is_first: bool) -> Guide {
+    let [first, second] = if is_first {
+        [GuideStepState::Now, GuideStepState::Later]
+    } else {
+        [GuideStepState::Done, GuideStepState::Now]
+    };
+    let steps = vec![
+        GuideStep::new("登录账号".to_owned(), first),
+        GuideStep::new("选择模型".to_owned(), second),
+        GuideStep::new("打开第一个项目".to_owned(), GuideStepState::Later),
+    ];
+    let go_on = if is_first { "登录" } else { "继续" };
+    let failed = "没有打开浏览器，再试一次。".to_owned();
+    let failed = is_first.then(|| InlineNotice::new("gallery/guide-failed", Tone::Danger, failed).into());
+    Guide::new("gallery/guide", "欢迎来到 Code Puppy".to_owned(), steps)
+        .description("三步开始你的第一个项目".to_owned())
+        .children(failed.into_iter().collect())
+        .footer(nodes![
+            Button::primary("gallery/guide-go", go_on.to_owned()).size(Size::Lg).wide().press("gallery.press"),
+            Button::ghost("gallery/guide-skip", "跳过，使用自己的 API 密钥".to_owned()).sm().press("gallery.press"),
+        ])
+        .close("gallery.press")
 }
 
 fn alert() -> AlertDialog {

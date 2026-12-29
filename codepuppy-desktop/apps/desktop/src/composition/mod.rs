@@ -28,9 +28,10 @@ use codepuppy_platform::web_surface::{
     EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfaceBounds, ViewContainer, WalletOwner,
 };
 use codepuppy_platform::{
-    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, RootOwnership, SecretSource, SystemClock,
+    DrawingDesk, OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, RootOwnership, SecretSource,
+    SystemClock,
 };
-use codepuppy_preview::PreviewReadPort;
+use codepuppy_preview::{PreviewReadPort, SlidesPort};
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
@@ -420,7 +421,9 @@ impl Composition {
             customization,
             preview_reader,
             preview_views,
+            slides,
             connector_apps,
+            drawings,
             account_link,
             runtimes,
             diagnostics,
@@ -467,7 +470,9 @@ impl Composition {
             packages_source,
             preview_reader,
             preview_views,
+            slides,
             connector_apps,
+            drawings,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(|| system_disk(&self.layout)),
@@ -650,8 +655,12 @@ pub struct HostEnvironment {
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     /// The native views of the preview panes; `None` opens none.
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Has an office program draw the slides they show; `None` leaves them as the views lay them out.
+    pub slides: Option<Arc<dyn SlidesPort>>,
     /// The tasks of connectors, and the views they have for results; `None` shows neither.
     pub connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
+    /// Has the formulas and diagrams of answers drawn and their pictures loaded; `None` leaves what is written.
+    pub drawings: Option<Arc<DrawingDesk>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
     /// The large parts of the application that are fetched; `None` where nothing fetches them.
@@ -696,7 +705,9 @@ impl HostEnvironment {
             customization: None,
             preview_reader: None,
             preview_views: None,
+            slides: None,
             connector_apps: None,
+            drawings: None,
             account_link: None,
             runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
@@ -759,7 +770,9 @@ pub(crate) struct HostParts {
     /// Reads the bytes of an authorised workspace file; `None` leaves them to the authority's adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
+    pub slides: Option<Arc<dyn SlidesPort>>,
     pub connector_apps: Option<Arc<dyn ConnectorAppsPort>>,
+    pub drawings: Option<Arc<DrawingDesk>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,

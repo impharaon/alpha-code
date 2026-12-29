@@ -14,6 +14,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_extensions::recovery::{
     SkillPublishDecision, StoredQuarantine, UnreadableSkill, decide_skill_publication,
 };
+use codepuppy_settings::storage::{KeptContent, StorageFound, StorageStep};
 
 use super::files::exclude_unreadable_skills;
 use super::{
@@ -331,6 +332,24 @@ impl PackagesLedgerStore {
     pub fn tell_nothing_installed(&self) {
         if matches!(self.ledger, Ledger::NotCreated) {
             self.snapshot.publish_nothing_installed().ok();
+        }
+    }
+
+    /// Does `step` with the contents of the packages. Without a ledger there are none.
+    pub fn review_content(&self, step: StorageStep) -> StorageFound {
+        let db = match &self.ledger {
+            Ledger::NotCreated => return StorageFound::Counted { content: KeptContent::default(), freed: None },
+            Ledger::Unavailable(_) => return StorageFound::Unreadable,
+            Ledger::Open(db) => db,
+        };
+        let (before, frees) = (db.kept_content(), step == StorageStep::Free);
+        let now = if frees { before.and_then(|_| db.free_content()) } else { before };
+        match (before, now) {
+            (Ok(Some(before)), Ok(Some(content))) => {
+                StorageFound::Counted { content, freed: frees.then(|| before.all.saturating_sub(content.all)) }
+            }
+            (Err(_), _) | (_, Err(_)) => StorageFound::Unreadable,
+            _ => StorageFound::Changing,
         }
     }
 

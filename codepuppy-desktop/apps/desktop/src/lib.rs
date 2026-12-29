@@ -39,6 +39,7 @@ pub mod bindings {
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
+    pub(crate) mod drawings;
     pub mod gone;
     pub mod models;
     pub mod palette;

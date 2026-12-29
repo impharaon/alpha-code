@@ -161,7 +161,8 @@ pub(crate) fn installed(props: &ViewProps, at: usize) -> Option<Node> {
     let actions = update_button(props, package, &key, at).into_iter().chain(way_on(package, &key, at));
     let actions = actions.chain([package_menu(props, package, &key, at)]).collect();
     let row = DirectoryRow::new(key.clone(), package.about.name.clone());
-    let row = row.description(described(&package.about.description.clone().into()));
+    let told = package.services.as_ref().unwrap_or(&package.about.description);
+    let row = row.description(described(&told.clone().into()));
     let logo = logo(&key, package.item.id.as_str(), &package.about.name, LogoSize::Medium);
     let row = row.lead(nodes![logo]).badge(badges).actions(actions);
     Some(row.open((INSTALLED_OPEN, at)).into())

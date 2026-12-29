@@ -9,13 +9,14 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, file_revision, resolve_contained_file};
+use codepuppy_preview::{LargePicture, ShownFiles};
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::tool_display::{ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
-    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, FileVersion,
-    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, SendWaits, StartedChat, SubmissionRecord, UnsentTexts,
+    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileReaders, FileRefusal,
+    FileVersion, MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, SendWaits, StartedChat, SubmissionRecord, UnsentTexts,
     classify_attachment,
 };
 use codepuppy_ui::Message;
@@ -25,7 +26,6 @@ use self::composer::ComposerList;
 use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
-use self::looks::{LookedAt, Looks};
 use self::sending::HostSend;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
@@ -41,6 +41,7 @@ mod files;
 mod inspect;
 mod looks;
 mod page;
+mod plugins;
 mod sending;
 mod unsent;
 
@@ -60,7 +61,9 @@ pub(super) struct ConversationScope {
     /// What each folder has for a message to name, as the engine said last.
     offers: BTreeMap<CanonicalDirectory, FolderOffers>,
     usages: ChatUsages,
-    looks: Looks,
+    /// What the files on the pages look like, and where their readers stand.
+    files: ShownFiles,
+    readers: FileReaders,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
     /// Why the last send of a chat with no open window went nowhere; shown once any window opens that chat.
@@ -112,7 +115,7 @@ pub(crate) struct ConversationWindow {
     /// The address of a page the user wants to see.
     opens: Option<String>,
     /// The picture the window looks at large.
-    looks_at: Option<LookedAt>,
+    looks_at: Option<LargePicture>,
     /// The form the user wanted to send before everything was in it.
     unfilled: Option<ElicitationRequestId>,
 }
@@ -510,6 +513,15 @@ impl Own<'_, ConversationScope> {
         }
     }
 
+    /// The chat `session`, which the windows of `shown` have open, was to be summed up and is not.
+    fn say_not_summed_up(&mut self, session: SessionId, shown: Vec<DraftKey>) {
+        let why = || Unsent::Refused(HostError::OperationRefused(Message::ContextCompactFailed));
+        if shown.is_empty() {
+            self.unsent_by_session.insert(session, why());
+        }
+        self.unsent.extend(shown.into_iter().map(|key| (key, why())));
+    }
+
     /// The file of an attachment was read. A file that cannot be read leaves the draft, and its
     /// path is back in the field.
     fn attachment_read(
@@ -521,7 +533,8 @@ impl Own<'_, ConversationScope> {
         match read {
             Ok(content) => {
                 let (key, url) = (file.key.clone(), file.url.clone());
-                self.looks.is_attached(&url);
+                // It may be another one by now.
+                self.files.forget(&url);
                 // Ending the read of a file no draft holds any more changes nothing.
                 self.session.apply(codepuppy_session::Command::AttachmentRead { key, url, content }).ok();
                 // The chip says when nobody makes its transcript.
@@ -1111,11 +1124,18 @@ impl HostCore {
         Ok(())
     }
 
-    /// Says of the messages that came back into their drafts by what became of the engine that they were not sent.
+    /// Says of the messages that came back into their drafts by what became of the engine that they were not sent, and
+    /// of the chats that were to be summed up that they are not.
     fn tell_of_returned(&mut self) {
         for key in self.conversation.session.take_returned_queued() {
             self.kernel.redraw();
             self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::EngineOffline)));
+        }
+        for chat in self.conversation.session.take_dropped_summaries() {
+            self.kernel.redraw();
+            let shows = |window| self.draft_key(window).filter(|key| key.session.as_ref() == Some(&chat));
+            let shown = self.windows.ids().into_iter().filter_map(shows).collect();
+            self.own::<ConversationScope>().say_not_summed_up(chat, shown);
         }
     }
 
@@ -1124,7 +1144,8 @@ impl HostCore {
     /// read again.
     pub(super) fn read_for_the_next_account(&mut self) {
         // Forgetting cannot fail.
-        self.conversation.session.apply(codepuppy_session::Command::AccountChanged).ok();
+        let account = self.account.signed_in();
+        self.conversation.session.apply(codepuppy_session::Command::AccountChanged(account)).ok();
         self.tell_of_returned();
         self.drain_checkpoint_notices();
         self.nothing_is_awaited();
@@ -1588,6 +1609,13 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 return core.open_answer_block(window, info, &source);
             }
+            ConversationAction::SaveTable { text, number } => {
+                return self.core.borrow_mut().save_answer_table(window, &text, number);
+            }
+            ConversationAction::SavePicture(address) => {
+                return self.core.borrow_mut().save_answer_picture(window, address);
+            }
+            ConversationAction::PlayFrom(seconds) => return self.core.borrow_mut().play_from(window, seconds),
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.

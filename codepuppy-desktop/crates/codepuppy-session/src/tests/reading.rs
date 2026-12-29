@@ -185,3 +185,14 @@ fn a_file_is_attached_again_as_it_is_there_now() {
     assert_eq!(again(&pasted).unwrap().1, pasted.url);
     assert_eq!(again(&AttachmentPart::default()), None, "nobody knows where it is");
 }
+
+#[test]
+fn only_what_a_message_carries_itself_is_there_as_it_was_sent() {
+    let at = |url: &str| AttachmentPart { url: url.to_owned(), ..AttachmentPart::default() };
+    let carried = at("data:image/png;base64,iVBORw0KGgo=");
+    assert_eq!(carried.as_sent(), Some(carried.url.as_str()));
+    // Another file may lie at the same path by now, and nobody may have said where it was.
+    for elsewhere in [contract(), clip(), at("file:///Users/a/Pictures/a.png"), at("")] {
+        assert_eq!(elsewhere.as_sent(), None, "{elsewhere:?}");
+    }
+}

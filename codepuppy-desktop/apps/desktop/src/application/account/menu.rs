@@ -85,7 +85,8 @@ impl HostCore {
         let catalog = I18nCatalog::new(locale);
         let name = format!("{}.csv", catalog.text(Message::AccountBills));
         let text = feature_account::bills_file(&account_binding::bills(said, locale, usize::MAX), &catalog);
-        self.windows.ask_system(window, SystemAsk::SaveText { name, text });
+        let failed = Message::AccountBillsNotExported;
+        self.windows.ask_system(window, SystemAsk::SaveText { name, text, failed });
         Ok(())
     }
 
@@ -171,24 +172,24 @@ impl DesktopHost {
         core.windows.redraw(window);
     }
 
-    /// The system could not ask where the text of `window` goes.
-    pub(crate) fn text_not_saved(&self, window: WindowId) {
-        self.record_intent_result(window, Err(HostError::OperationRefused(Message::AccountBillsNotExported)));
+    /// The system could not ask where the text of `window` goes, which says `failed`.
+    pub(crate) fn text_not_saved(&self, window: WindowId, failed: Message) {
+        self.record_intent_result(window, Err(HostError::OperationRefused(failed)));
     }
 
-    /// The user said where `text` goes, in a dialog of `window`.
-    pub(crate) fn save_text(&self, window: WindowId, place: PathBuf, text: String) {
+    /// The user said where `text` goes, in a dialog of `window`. That says `failed` when it is not there then.
+    pub(crate) fn save_text(&self, window: WindowId, place: PathBuf, text: String, failed: Message) {
         let place = CopyPlace::chosen_now(place);
         let store = self.core.borrow().cloud.file_store();
         let save = move || -> Settle<AccountScope> {
             let saved = save_bytes_with(text.as_bytes(), &place, Some(store.as_ref()));
-            let failed = |failure| {
+            let refused = move |failure| {
                 HostError::OperationRefused(match failure {
                     SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
-                    _ => Message::AccountBillsNotExported,
+                    _ => failed,
                 })
             };
-            Box::new(move |_, _, _| saved.err().map(failed))
+            Box::new(move |_, _, _| saved.err().map(refused))
         };
         // The user has the file whoever is signed in by then.
         let save = Job::on(LaneName::Folder, save).asked_in(window).within(&[]);

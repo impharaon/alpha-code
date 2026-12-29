@@ -137,7 +137,7 @@ pub(super) fn compact(amount: f64) -> String {
 }
 
 /// About how wide `words` are in ems: a Chinese character is one, any other letter 0.6.
-fn ems(words: &str) -> f32 {
+pub(super) fn ems(words: &str) -> f32 {
     let is_wide = |letter: char| matches!(letter, '\u{2e80}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
     words.chars().map(|letter| if is_wide(letter) { 1.0 } else { 0.6 }).sum()
 }

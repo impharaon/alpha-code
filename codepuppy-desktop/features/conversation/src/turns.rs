@@ -15,8 +15,8 @@ use crate::files;
 use crate::installs;
 use crate::steps::{self, Course};
 use crate::{
-    AgentView, EDIT, ExecutionView, FIGURES, LINKS, SendingView, TimelineItemView, TimelineRowView, ToolCardView,
-    ToolStatusView, TurnView, ViewProps,
+    AgentView, EDIT, ExecutionView, FIGURES, LINKS, PICTURES, SendingView, TABLES, TIMES, TimelineItemView,
+    TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
 /// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
@@ -144,7 +144,8 @@ fn goes_on(props: &ViewProps, rows: &[TimelineRowView]) -> bool {
 fn at(props: &ViewProps, catalog: &I18nCatalog) -> Course {
     let retries = || props.retries.as_ref().map(|retry| tried_again(retry, catalog).into());
     let held_up_by = props.held_up_by.map(ChoiceLabel::from).or_else(retries).filter(|_| props.running());
-    Course { goes_on: true, waits_for: props.waits_for, held_up_by, ..Course::default() }
+    let has_recording = props.has_recording;
+    Course { goes_on: true, waits_for: props.waits_for, held_up_by, has_recording, ..Course::default() }
 }
 
 /// The turn of a message that is on its way: it looks like one that has just begun, or says that it waits.
@@ -166,7 +167,8 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
 /// What the user said, with what went along.
 fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog: &I18nCatalog) -> Option<Node> {
     let (sent, dot) = sent(turn, catalog);
-    let (mut first, mut texts, mut comments, mut files) = (None, Vec::new(), Vec::new(), Vec::new());
+    let (mut first, mut call, mut texts) = (None, None, Vec::new());
+    let (mut comments, mut files) = (Vec::new(), Vec::new());
     for row in rows {
         match &row.item {
             TimelineItemView::UserText { text } if !text.is_empty() => {
@@ -176,6 +178,12 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
             TimelineItemView::Commented { text, comments: sent } => {
                 first.get_or_insert(*row);
                 texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
+                comments.extend(sent);
+            }
+            TimelineItemView::Called { call: called, made, comments: sent } => {
+                first.get_or_insert(*row);
+                call = Some(called.clone());
+                texts.extend(Some(made.as_str()).filter(|text| !text.is_empty()));
                 comments.extend(sent);
             }
             TimelineItemView::Attachment(file) => files.push(file),
@@ -190,7 +198,7 @@ fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog
         return has_files.then(|| question.meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let question = QuestionBubble::new(key.clone(), texts.join("\n")).pictures(pictures).files(files);
+    let question = QuestionBubble::new(key.clone(), texts.join("\n")).call(call).pictures(pictures).files(files);
     let mut question = question.meta(sent).dot(dot);
     if !comments.is_empty() {
         let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
@@ -262,9 +270,10 @@ fn turn(
     let has_failed = matches!(ending, Some(Ending::Failed(..)));
     let is_over = !course.goes_on;
     let course = Course { is_answering: !answered.is_empty(), has_failed, ..course };
+    let has_recording = course.has_recording;
 
     let compacted = done.iter().filter_map(|row| match &row.item {
-        TimelineItemView::CompactionSummary { summary } => Some(compacted(row, summary)),
+        TimelineItemView::CompactionSummary { summary } => Some(compacted(row, summary, course.has_recording)),
         _ => None,
     });
     let mut nodes: Vec<Node> = compacted.collect();
@@ -274,7 +283,7 @@ fn turn(
     nodes.extend(steps::node(format!("{key}:steps"), &steps, course, catalog));
     for row in answered.iter().map(|index| done[*index]) {
         if let TimelineItemView::AssistantText { text, is_streaming } = &row.item {
-            nodes.push(written(row, text).streaming(*is_streaming).into());
+            nodes.push(written(row, text, has_recording).streaming(*is_streaming).into());
         }
     }
     nodes.extend(done.iter().filter_map(|row| match &row.item {
@@ -298,14 +307,17 @@ fn turn(
     Stack::column(key).gap(16).children(nodes).into()
 }
 
-/// `text` as it is written in `row`. Its links and the blocks that open by themselves arrive with the number of
-/// the part.
-pub(crate) fn written(row: &TimelineRowView, text: &str) -> Markdown {
-    Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part)).opens(FIGURES)
+/// `text` as it is written in `row`. Its links, the blocks that open by themselves, and the tables and pictures that
+/// are kept as a file arrive with the number of the part. So do its times, with the second instead, while there is a
+/// recording that plays from there.
+pub(crate) fn written(row: &TimelineRowView, text: &str, has_recording: bool) -> Markdown {
+    let written = Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part));
+    let written = written.opens(FIGURES).export(TABLES).pictures(PICTURES);
+    if has_recording { written.times(TIMES) } else { written }
 }
 
-fn compacted(row: &TimelineRowView, summary: &str) -> Node {
-    let kept = (!summary.trim().is_empty()).then(|| written(row, summary));
+fn compacted(row: &TimelineRowView, summary: &str, has_recording: bool) -> Node {
+    let kept = (!summary.trim().is_empty()).then(|| written(row, summary, has_recording));
     let key = item_key(&row.part);
     CompactionNote::new(key, Message::ConversationCompacted, Message::ConversationCompactedKept, kept).into()
 }

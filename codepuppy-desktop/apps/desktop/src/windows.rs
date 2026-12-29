@@ -19,7 +19,7 @@ use codepuppy_session::composer::Offer;
 use codepuppy_settings::DocumentState;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
-use feature_customization::{PageDialog, Shown};
+use feature_customization::{OwnConnectorField, PageDialog, Shown};
 use feature_models::CustomProviderField;
 use feature_models::providers::PLATFORM_SEARCH_KEY;
 use feature_settings::ProblemView;
@@ -212,6 +212,8 @@ pub(crate) enum PageTextField {
     Elicitation(usize),
     /// The path of a file to import into the extensions.
     Import,
+    /// What the user types of a connector of their own.
+    OwnConnector(OwnConnectorField),
     /// The search of the Customization Center.
     PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
@@ -248,6 +250,7 @@ impl PageTextField {
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
+            Self::OwnConnector(field) => field.key(),
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
@@ -262,6 +265,7 @@ impl PageTextField {
     pub(crate) const fn is_multiline(self) -> bool {
         match self {
             Self::Automation(input) => input.is_multiline(),
+            Self::OwnConnector(field) => field.is_multiline(),
             Self::CloudTask { is_long, .. } => is_long,
             Self::Builtin | Self::LineComment => true,
             _ => false,
@@ -270,7 +274,12 @@ impl PageTextField {
 
     /// Whether what is typed into the field is shown as dots and never kept beside it.
     pub(crate) const fn is_secret(self) -> bool {
-        matches!(self, Self::CustomProvider(CustomProviderField::ApiKey) | Self::Option { secret: true, .. })
+        matches!(
+            self,
+            Self::CustomProvider(CustomProviderField::ApiKey)
+                | Self::Option { secret: true, .. }
+                | Self::OwnConnector(OwnConnectorField::Secrets)
+        )
     }
 }
 
@@ -436,7 +445,10 @@ impl WindowState {
                 feature_customization::BUILTIN_TEXT_KEY => {
                     Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
                 }
-                _ => None,
+                key => {
+                    let field = OwnConnectorField::from_key(key)?;
+                    Some((PageTextField::OwnConnector(field), self.parts.extensions().own_text(field)))
+                }
             },
             Surface::Automations | Surface::Account => None,
         }

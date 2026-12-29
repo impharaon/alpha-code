@@ -31,7 +31,7 @@ use crate::service::attached_again;
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
 use crate::{AttachmentRef, LastAgent, LastModel};
 
-pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
+pub use facts::{MessageFacts, SaidAs, Span, TokenCount, TurnFacts, TurnPhase};
 pub use reading::{FileReading, FileState, ReaderState, ReadingFault, ReadingOutcome};
 pub use rows::TimelineRow;
 
@@ -91,6 +91,12 @@ pub struct AttachmentPart {
 impl AttachmentPart {
     pub fn class(&self) -> AttachmentClass {
         classify_attachment(self.filename.as_deref().unwrap_or(&self.url), &self.mime)
+    }
+
+    /// The address that has what was sent, which is one that carries it itself. What lies at a path by now may be another
+    /// file.
+    pub fn as_sent(&self) -> Option<&str> {
+        Some(self.url.as_str()).filter(|url| url.starts_with("data:"))
     }
 
     /// The attachment that sends it once more. `address` is the address of a file by its path in the folder of the

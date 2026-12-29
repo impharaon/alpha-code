@@ -22,9 +22,9 @@
 //! - Whether a connector works is asked of whatever runs it, and of nothing else ([`connectors`]).
 //! - Whether an install goes on is [`decide_install`]'s answer, when it is asked for and when it is
 //!   committed. The page and a chat that ask for one package get one install.
-//! - What an engine asks for in a chat waits for the user: an install they did not allow on its card in the chat
-//!   ([`RequestedInstall`], [`chat_installs`]) and the consent to a skill of a connector ([`SkillConsents`]). Neither is
-//!   written before they agree.
+//! - Who is asked about an install, who waits for one and what becomes of it is [`InstallDesk`]'s to say. What an engine
+//!   asks for in a chat waits for the user: an install they did not allow on its card there ([`chat_installs`]) and the
+//!   consent to a skill of a connector ([`SkillConsents`]). Neither is written before they agree.
 //! - The credentials of the installed packages are read here and nowhere else, each only as its own
 //!   package names it and where that package keeps them ([`PackageCredentials`]).
 //! - Which packages may run is decided in one place, by the projection the pages show: the connectors an engine
@@ -56,9 +56,9 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
     HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord,
     HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow,
-    InstallSubjectFailure, InstallSubjectRef, InstallSubjectScope, JsonDocument, NativeFileSyncFailure,
-    NativeFileSyncReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, SkillResources, StatusObservation, WireBytes,
+    InstallSubjectFailure, InstallSubjectRef, JsonDocument, NativeFileSyncFailure, NativeFileSyncReply, RemoteSkill,
+    RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
+    SkillResources, StatusObservation, WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -75,7 +75,7 @@ use codepuppy_extensions::catalog_trust::{
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
-use codepuppy_extensions::chat_install::{ChatInstalls, InChat};
+use codepuppy_extensions::chat_install::{ChatInstall, ChatInstalls, InChat, InstallFailure, InstallFault};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
     ConnectorAuthorizerPort, NoSignIn, SignInCandidate, next_sign_in, outstanding, sign_in_of,
@@ -94,14 +94,17 @@ use codepuppy_extensions::foreign_import::{
     project_existing_entries,
 };
 use codepuppy_extensions::governance::{
-    AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
-    InstallSubject, McpSkillConsentState, ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
+    HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
+    ProjectTrustState, RemovalStamp, RemovalTracker, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::in_use::{Begun, BegunStep, ConnectorInUse, InUse, SignIns};
+use codepuppy_extensions::install_desk::{self, InstallDesk};
 use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::known::{Known, Unread};
+use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
+use codepuppy_extensions::own_connector::OwnPackage;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
@@ -125,6 +128,7 @@ use codepuppy_platform::{
     make_executable,
 };
 use codepuppy_preview::PreviewReadError;
+use codepuppy_settings::storage::{StorageFound, StorageStep};
 pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
     CommittedLedgerRead, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord, HostCodeAttemptRecord,
@@ -147,7 +151,6 @@ mod plugin_code;
 mod project_plugins;
 mod project_trust;
 
-use self::chat_installs::ChatInstall;
 use self::connectors::LaunchedConnector;
 pub use self::connectors::{ConnectionTest, GrantedAuthorization, HeldConnector, PendingAuthorization, TestOutcome};
 use crate::composition::PlatformWriteHardening;
@@ -301,6 +304,8 @@ pub struct PackageView {
     pub update: Option<String>,
     /// The catalog it came from does not offer it any more. It goes on as it is.
     pub is_withdrawn: bool,
+    /// How its language services that are on do, by what it calls them.
+    pub services: Vec<(String, LanguageState)>,
 }
 
 /// An install a window was asked to agree to. Agreeing covers exactly `definition`.
@@ -928,7 +933,7 @@ impl PackageFetch {
         let (files, code) = match checked_files(http.as_ref(), &definition, source, &packages) {
             Ok(checked) => checked,
             Err(error) => {
-                order.answer.failed(&error);
+                order.answer.failed(error.clone());
                 return Err(error);
             }
         };
@@ -1009,79 +1014,21 @@ pub enum InstallStep {
     Fetch(Box<PackageFetch>),
 }
 
-// ── one install of a package at a time ───────────────────────────────────────────────────────
+pub type InstallEnd = install_desk::InstallEnd<CustomizationError>;
+pub type AwaitedInstall = install_desk::AwaitedInstall<CustomizationError>;
+type InstallAnswer = install_desk::InstallAnswer<CustomizationError>;
 
-/// How an install ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InstallEnd {
-    Installed,
-    Failed(CustomizationError),
-    /// Nothing came of it, and nothing went wrong: the user declined it, or whom it was for has gone.
-    Dropped,
-}
-
-/// The end of one install; `None` until it is there.
-#[derive(Debug, Default)]
-struct Settlement(Mutex<Option<InstallEnd>>);
-
-impl Settlement {
-    fn settle(&self, end: InstallEnd) {
-        lock(&self.0).get_or_insert(end);
+impl InstallFailure for CustomizationError {
+    fn fault(&self) -> InstallFault {
+        match self {
+            Self::NotOffered => InstallFault::NotOffered,
+            Self::Withdrawn => InstallFault::TakenBack,
+            Self::ConsentChanged => InstallFault::NotAsShown,
+            Self::WrongContent | Self::WrongSize => InstallFault::NotThePublishedFile,
+            Self::Unreachable(_) | Self::Answered(_) | Self::AddressRefused => InstallFault::OutOfReach,
+            _ => InstallFault::NotCommitted,
+        }
     }
-}
-
-/// The one answer to everybody who waits for an install. There is one for each subject from the first
-/// question or press about it, and it goes with the install through every step: whoever drops it on the
-/// way, for whatever reason, has answered that nothing was installed.
-#[derive(Debug, Default)]
-struct InstallAnswer(Arc<Settlement>);
-
-impl InstallAnswer {
-    fn installed(self) {
-        self.0.settle(InstallEnd::Installed);
-    }
-
-    fn failed(self, error: &CustomizationError) {
-        self.0.settle(InstallEnd::Failed(error.clone()));
-    }
-
-    fn awaited(&self) -> AwaitedInstall {
-        AwaitedInstall(Arc::clone(&self.0))
-    }
-}
-
-impl Drop for InstallAnswer {
-    fn drop(&mut self) {
-        self.0.settle(InstallEnd::Dropped);
-    }
-}
-
-/// The side of whoever waits for an install, an engine or a page.
-#[derive(Clone, Debug)]
-pub struct AwaitedInstall(Arc<Settlement>);
-
-impl AwaitedInstall {
-    /// How it ended; `None` while it is on its way.
-    pub fn end(&self) -> Option<InstallEnd> {
-        lock(&self.0.0).clone()
-    }
-}
-
-/// An install whose files are on their way or being committed.
-struct RunningInstall {
-    subject: InstallSubject,
-    /// Whom it is for. It ends with them, so nobody who comes after them waits for it.
-    account: AccountEpoch,
-    install: AwaitedInstall,
-}
-
-/// An install an engine asked for in a chat. It is pinned to what the catalog offered then.
-struct RequestedInstall {
-    request: String,
-    offer: Offer,
-    subject: InstallSubject,
-    account: AccountEpoch,
-    answer: InstallAnswer,
 }
 
 // ── the credentials of the packages ──────────────────────────────────────────────────────────
@@ -1117,32 +1064,12 @@ impl PackageCredentials {
 
 // ── the host ─────────────────────────────────────────────────────────────────────────────────
 
-/// What waits for one window's consent.
+/// What an install goes on with once the user agrees to it.
 struct PendingConsent {
     definition: Arc<PackageDefinition>,
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
-    account: AccountEpoch,
-    answer: InstallAnswer,
-}
-
-impl PendingConsent {
-    fn subject(&self) -> InstallSubject {
-        subject_of(&self.definition, project_in(&self.scope))
-    }
-}
-
-/// The one project an install for `scope` is about; `None` for all of them.
-const fn project_in(scope: &LedgerScope) -> Option<&CanonicalDirectory> {
-    match scope {
-        LedgerScope::Global => None,
-        LedgerScope::Project { path, .. } => Some(path),
-    }
-}
-
-fn subject_of(definition: &PackageDefinition, project: Option<&CanonicalDirectory>) -> InstallSubject {
-    InstallSubject { id: definition.id.clone(), digest: definition.digest, project: project.cloned() }
 }
 
 /// Where the packages of the data root live.
@@ -1169,19 +1096,17 @@ pub struct ExtensionsHost {
     loads: Loads,
     /// What an engine said last of each part that is more than read, by its package and entry.
     seen: HashMap<(PackageKey, String), Seen>,
+    /// What the engines said of the language services, which they start by themselves.
+    languages: LanguageServices,
     services: CustomizationServices,
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
-    install_account: InstallAccount,
-    consents: BTreeMap<WindowId, PendingConsent>,
-    /// What engines asked to install, the oldest first. One subject is in here, in [`Self::consents`] or in
-    /// [`Self::running`], and only once.
-    requested: Vec<RequestedInstall>,
-    running: Vec<RunningInstall>,
-    /// Of those, the ones the user allowed in chats whose files nobody fetches yet.
+    /// What the page asks about for a chat is pinned to what the catalog offered when that asked.
+    installs: InstallDesk<PendingConsent, Offer, CustomizationError>,
+    /// Of those on their way, the ones the user allowed in chats whose files nobody fetches yet.
     agreed: Vec<PackageFetch>,
     /// The installs chats asked for, for whoever asks what became of one.
-    chat_installs: ChatInstalls<ChatInstall>,
+    chat_installs: ChatInstalls<ChatInstall<HubInstallRequest, CustomizationError>>,
     /// How often the user removed each package since this host is here.
     removals: RemovalTracker,
     skills: SkillConsents,
@@ -1454,13 +1379,11 @@ impl ExtensionsHost {
             last_seen: now,
             loads: Loads::default(),
             seen: HashMap::new(),
+            languages: LanguageServices::default(),
             services: CustomizationServices::default(),
             runtime: None,
             shelf: CatalogShelf::default(),
-            install_account: InstallAccount::default(),
-            consents: BTreeMap::new(),
-            requested: Vec::new(),
-            running: Vec::new(),
+            installs: InstallDesk::default(),
             agreed: Vec::new(),
             chat_installs: ChatInstalls::default(),
             removals: RemovalTracker::default(),
@@ -1701,13 +1624,8 @@ impl ExtensionsHost {
     /// the sign-in.
     fn services_on(&self) -> Vec<ConnectorService> {
         let services = self.in_use().flat_map(|package| {
-            let project = project_of(package);
-            connectors_of(package).into_iter().filter_map(move |connector| match connector.endpoint {
-                ConnectorEndpoint::Http { url: Some(url), .. } => {
-                    Some(ConnectorService { project: project.clone(), url })
-                }
-                _ => None,
-            })
+            let service = |connector| ConnectorService::of(&entry_of(package, &connector)?.entry, project_of(package));
+            connectors_of(package).into_iter().filter_map(service).collect::<Vec<_>>()
         });
         services.collect()
     }
@@ -1922,6 +1840,10 @@ impl ExtensionsHost {
         let packages = self.committed.packages.iter().map(|package| {
             let runtime = self.committed.runtime(&package.key);
             let standing = self.standing(package);
+            let is_on = |entry: &str| {
+                let mut entries = runtime.into_iter().flat_map(|runtime| &runtime.entries);
+                standing.is_on && entries.any(|own| own.live() && id_of(own) == Some(entry))
+            };
             PackageView {
                 standing,
                 connectors: self.held_connectors(&package.key, standing),
@@ -1932,18 +1854,19 @@ impl ExtensionsHost {
                     .unwrap_or_default(),
                 update: self.shelf.update_of(&package.key.id, &package.facts.version),
                 is_withdrawn: package.is_from_catalog && self.shelf.is_withdrawn(&package.key.id),
+                services: self.languages.of((&package.key.id, &package.manifest_digest), is_on, self.present()),
                 package: package.clone(),
             }
         });
-        let consents = self.consents.iter().map(|(window, waiting)| {
+        let consents = self.installs.asked_in_windows().map(|(window, waiting)| {
             let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
             let definition = Arc::clone(&waiting.definition);
-            (*window, ConsentView { key, definition, notices: waiting.notices.clone() })
+            (window, ConsentView { key, definition, notices: waiting.notices.clone() })
         });
-        let requested = self.requested.iter().map(|asked| RequestedView {
-            request: asked.request.clone(),
-            definition: Arc::new(asked.offer.package.definition.clone()),
-            directory: asked.subject.project.clone(),
+        let requested = self.installs.asked_in_chats().map(|(request, subject, offer)| RequestedView {
+            request: request.to_owned(),
+            definition: Arc::new(offer.package.definition.clone()),
+            directory: subject.project.clone(),
         });
         ExtensionsView {
             packages: packages.collect(),
@@ -1954,7 +1877,7 @@ impl ExtensionsHost {
                 .then(|| self.shelf.packages().iter().map(|offer| offer.definition.id.clone()).collect()),
             consents: consents.collect(),
             requested: requested.collect(),
-            in_chats: self.in_chats(),
+            in_chats: self.chat_installs.in_chats(|account| self.installs.is_here(account)),
             skills: self.skills.asked(),
             configuration: self.configuration.in_effect(),
             turned: self.turns.turned().to_vec(),
@@ -1966,7 +1889,7 @@ impl ExtensionsHost {
                 || self.committed.secrets.has_closed(),
             key_store_unavailable: self.committed.secrets.has_waiting(),
             engine: self.present(),
-            install_ended_by_account_change: self.install_account.has_ended_notice(),
+            install_ended_by_account_change: self.installs.has_ended_notice(),
         }
     }
 
@@ -2159,6 +2082,15 @@ impl ExtensionsHost {
         self.loads.list_read(generation, list)
     }
 
+    /// The engine of `generation` says how a language service does. Returns whether that is news.
+    pub fn language_service(&mut self, generation: EngineGeneration, report: LanguageReport) -> bool {
+        let is_news = self.languages.take(generation, report);
+        let packages = &self.committed.packages;
+        self.languages
+            .keep(|id, digest| packages.iter().any(|own| (&own.key.id, &own.manifest_digest) == (id, digest)));
+        is_news
+    }
+
     /// What the user changed about the abilities the engine brings itself.
     pub fn builtin(&self) -> &BuiltinPolicy {
         self.committed.builtin.get()
@@ -2210,7 +2142,7 @@ impl ExtensionsHost {
         self.looks = previous.looks;
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
-        self.install_account = std::mem::take(&mut previous.install_account);
+        self.installs.follow(&mut previous.installs);
         self.sign_ins = std::mem::take(&mut previous.sign_ins);
         self.runtime = previous.runtime.take();
         self.runtime.iter().for_each(|runtime| runtime.retire(|_| true));
@@ -2335,58 +2267,23 @@ impl ExtensionsHost {
         previous: Option<codepuppy_contracts::entities::AccountId>,
         current: Option<codepuppy_contracts::entities::AccountId>,
     ) {
-        let had_waiting = self.requested.iter().any(|asked| asked.account != epoch)
-            || self.consents.values().any(|waiting| waiting.account != epoch);
-        if !self.install_account.changed(epoch, previous, current, had_waiting) {
-            return;
-        }
-        let accounts = &self.install_account;
-        self.requested.retain(|asked| accounts.standing(asked.account) == AccountStanding::Current);
-        self.consents.retain(|_, waiting| accounts.standing(waiting.account) == AccountStanding::Current);
-        self.running.retain(|run| accounts.standing(run.account) == AccountStanding::Current);
-        self.agreed.retain(|fetch| {
-            fetch.order.account.is_none_or(|account| accounts.standing(account) == AccountStanding::Current)
-        });
+        self.installs.account_changed(epoch, previous, current);
+        let installs = &self.installs;
+        self.agreed.retain(|fetch| fetch.order.account.is_none_or(|account| installs.is_here(account)));
     }
 
     /// Consumes the ended-by-account-change notice for the active account so the page shows it once.
     pub fn take_ended_notice(&mut self) -> bool {
-        self.install_account.take_ended_notice()
-    }
-
-    /// The install of `subject` that `account` waits for already, while it has not ended.
-    fn on_its_way(&mut self, subject: &InstallSubject, account: AccountEpoch) -> Option<AwaitedInstall> {
-        let accounts = &self.install_account;
-        self.running
-            .retain(|run| run.install.end().is_none() && accounts.standing(run.account) == AccountStanding::Current);
-        let same = |run: &&RunningInstall| {
-            accounts.relation(account, subject, run.account, &run.subject) == InstallRelation::SameInstall
-        };
-        self.running.iter().find(same).map(|run| run.install.clone())
+        self.installs.take_ended_notice()
     }
 
     /// How many hold the only install that has not ended, its own side among them.
     #[cfg(test)]
     pub(super) fn who_hold_the_install(&self) -> usize {
-        let mut running = self.running.iter().filter(|run| run.install.end().is_none());
+        let mut running = self.installs.running();
         let (install, other) = (running.next(), running.next());
         assert!(other.is_none(), "two installs are on their way");
-        install.map_or(0, |run| Arc::strong_count(&run.install.0))
-    }
-
-    /// Takes back the question the user of `account` was asked about `subject`, in a window or for a chat:
-    /// who asks for it now under the same account goes on with the answer whoever asked first waits for.
-    fn take_question(&mut self, subject: &InstallSubject, account: AccountEpoch) -> InstallAnswer {
-        let accounts = &self.install_account;
-        let same = |owner, held: &InstallSubject| {
-            accounts.relation(account, subject, owner, held) == InstallRelation::SameInstall
-        };
-        if let Some(at) = self.requested.iter().position(|asked| same(asked.account, &asked.subject)) {
-            return self.requested.remove(at).answer;
-        }
-        let asked = self.consents.iter().find(|(_, waiting)| same(waiting.account, &waiting.subject()));
-        let asked = asked.map(|(window, _)| *window).and_then(|window| self.consents.remove(&window));
-        asked.map(|waiting| waiting.answer).unwrap_or_default()
+        install.map_or(0, |(.., install)| Arc::strong_count(install))
     }
 
     /// Starts the install of a catalog package for `window`. One that runs its own code waits for the
@@ -2399,24 +2296,25 @@ impl ExtensionsHost {
         id: &PackageId,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        if self.install_account.standing(account) == AccountStanding::Gone {
+        if !self.installs.is_here(account) {
             return Err(CustomizationError::ConsentChanged);
         }
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let subject = subject_of(&definition, project_in(&scope));
-        if let Some(install) = self.on_its_way(&subject, account) {
+        let subject = InstallSubject::of(&definition, scope.project_path());
+        if let Some(install) = self.installs.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let (consent, answer) = (InstallConsent::Package, self.take_question(&subject, account));
-        let asks = self.decide(&definition, project_in(&scope), consent, false) == InstallDecision::AsksUser;
+        let consent = InstallConsent::Package;
+        let asks = self.decide(&definition, scope.project_path(), consent, false) == InstallDecision::AsksUser;
         let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, notices: Vec::new(), scope, source, account, answer };
+        let install = PendingConsent { definition, notices: Vec::new(), scope, source };
         if !asks {
-            return self.go_on(install, consent, account);
+            let answer = self.installs.take_question(&subject, account);
+            return self.go_on(install, answer, consent, account);
         }
-        self.ask(window, open, install);
+        self.installs.ask((window, account), open, subject, install);
         Ok(InstallStep::AwaitsConsent)
     }
 
@@ -2429,43 +2327,31 @@ impl ExtensionsHost {
         plugin: ConvertedPlugin,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
-        if self.install_account.standing(account) == AccountStanding::Gone {
+        if !self.installs.is_here(account) {
             return Err(CustomizationError::ConsentChanged);
         }
         let accepted = plugin.accept().map_err(CustomizationError::Import)?;
         let source = PackageSource::Import(accepted.files);
         let definition = Arc::new(accepted.definition);
-        let subject = subject_of(&definition, project_in(&scope));
-        if let Some(install) = self.on_its_way(&subject, account) {
+        let subject = InstallSubject::of(&definition, scope.project_path());
+        if let Some(install) = self.installs.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let answer = self.take_question(&subject, account);
-        self.ask(
-            window,
-            open,
-            PendingConsent { definition, notices: accepted.notices, scope, source, account, answer },
-        );
+        let install = PendingConsent { definition, notices: accepted.notices, scope, source };
+        self.installs.ask((window, account), open, subject, install);
         Ok(InstallStep::AwaitsConsent)
     }
 
-    fn ask(&mut self, window: WindowId, open: &BTreeSet<WindowId>, waiting: PendingConsent) {
-        self.consents.retain(|asked, _| open.contains(asked));
-        self.consents.insert(window, waiting);
-    }
-
-    /// Goes on with an install the user agreed to as `consent` says, unless there is nothing to install.
+    /// Goes on with an install the user of `account` agreed to as `consent` says, unless there is nothing to install.
     fn go_on(
         &mut self,
         agreed: PendingConsent,
+        answer: InstallAnswer,
         consent: InstallConsent,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        if self.install_account.may_confirm(account, agreed.account) == AccountStanding::Gone {
-            return Err(CustomizationError::ConsentChanged);
-        }
-        let subject = agreed.subject();
-        let PendingConsent { definition, scope, source, answer, .. } = agreed;
-        if self.decide_now(&definition, project_in(&scope), consent, false)? == InstallDecision::IsThere {
+        let PendingConsent { definition, scope, source, .. } = agreed;
+        if self.decide_now(&definition, scope.project_path(), consent, false)? == InstallDecision::IsThere {
             answer.installed();
             return Ok(InstallStep::IsThere);
         }
@@ -2474,7 +2360,7 @@ impl ExtensionsHost {
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let removals = self.removals.stamp(&key);
-        self.running.push(RunningInstall { subject, account, install: answer.awaited() });
+        self.installs.begin(InstallSubject::of(&definition, scope.project_path()), account, &answer);
         Ok(InstallStep::Fetch(Box::new(PackageFetch {
             http: Arc::clone(&self.services.http),
             definition,
@@ -2494,21 +2380,16 @@ impl ExtensionsHost {
         scope: LedgerScope,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        let accounts = &self.install_account;
-        let at = self.requested.iter().position(|asked| {
-            asked.request == request && accounts.may_confirm(account, asked.account) == AccountStanding::Current
-        });
-        let RequestedInstall { offer, answer, .. } = self.requested.remove(at.ok_or(CustomizationError::RequestGone)?);
+        let (offer, answer) = self.installs.confirm(request, account).ok_or(CustomizationError::RequestGone)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let source = PackageSource::Catalog(offer);
-        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source, account, answer };
-        self.go_on(agreed, InstallConsent::Definition, account)
+        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source: PackageSource::Catalog(offer) };
+        self.go_on(agreed, answer, InstallConsent::Definition, account)
     }
 
     /// Nothing comes of what the engine asked for under `request`: the user declined it, or nobody can
     /// be asked any more.
     pub fn decline_request(&mut self, request: &str) {
-        self.requested.retain(|asked| asked.request != request);
+        self.installs.decline(request);
     }
 
     /// The user of `window` agreed to the definition `digest` names. Anything else that waits there
@@ -2518,20 +2399,19 @@ impl ExtensionsHost {
         (window, account): (WindowId, AccountEpoch),
         digest: &Sha256Digest,
     ) -> Result<InstallStep, CustomizationError> {
-        let matches = self.consents.get(&window).is_some_and(|waiting| {
-            waiting.definition.digest == *digest
-                && self.install_account.may_confirm(account, waiting.account) == AccountStanding::Current
-        });
-        if !matches {
-            return Err(CustomizationError::ConsentChanged);
-        }
-        let agreed = self.consents.remove(&window).ok_or(CustomizationError::ConsentChanged)?;
-        self.go_on(agreed, InstallConsent::Definition, account)
+        let agreed = self.installs.agree((window, account), digest);
+        let (agreed, answer) = agreed.ok_or(CustomizationError::ConsentChanged)?;
+        self.go_on(agreed, answer, InstallConsent::Definition, account)
     }
 
     /// The user of `window` does not agree to what it was asked, or closed it.
     pub fn dismiss_consent(&mut self, window: WindowId) {
-        self.consents.remove(&window);
+        self.installs.dismiss(window);
+    }
+
+    /// Looks what the packages keep on this computer, and has what none needs any more removed where `step` says so.
+    pub(super) fn review_content(&self, step: StorageStep) -> StorageFound {
+        self.store.review_content(step)
     }
 
     /// Installs a package whose files are here, unless what the user agreed to is withdrawn, removed or
@@ -2549,7 +2429,7 @@ impl ExtensionsHost {
         // What was unpacked is no package's. Not to have cleared it now is made up for by the next change.
         self.store.sweep_uncommitted(at);
         if let Err(error) = &installed {
-            answer.failed(error);
+            answer.failed(error.clone());
         }
         installed
     }
@@ -2558,7 +2438,7 @@ impl ExtensionsHost {
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         let PackageFiles { definition, code, set, order, .. } = package;
         let InstallOrder { scope, consent, removals, account, .. } = order;
-        if account.is_some_and(|owner| self.install_account.standing(owner) == AccountStanding::Gone) {
+        if account.is_some_and(|owner| !self.installs.is_here(owner)) {
             return Ok(false);
         }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
@@ -2571,7 +2451,7 @@ impl ExtensionsHost {
         }
         let removed_since = self.removals.removed_since(&key, *removals);
         // A deny-list may have arrived while the files were on their way.
-        match self.decide_now(definition, project_in(scope), *consent, removed_since)? {
+        match self.decide_now(definition, scope.project_path(), *consent, removed_since)? {
             InstallDecision::IsThere => return Ok(true),
             InstallDecision::Removed => return Ok(false),
             _ => {}
@@ -2705,12 +2585,39 @@ impl ExtensionsHost {
                 LedgerScope::Project { project: project.clone(), path: path.clone() }
             }
         };
+        self.put(definition, &accepted.files, scope, plan.enabled, config.as_ref(), at).map_err(foreign_failure_of)?;
+        Ok(true)
+    }
+
+    /// Adds the connector the user typed, for all their projects, in the place of the one they typed under that name
+    /// before. Returns whether it is on: that one may have been switched off.
+    pub fn add_own(&mut self, own: &OwnPackage, at: UtcTimestamp) -> Result<bool, CustomizationError> {
+        self.observe(at);
+        self.settle(at).ok();
+        let key = PackageKey { id: own.definition.id.clone(), scope: InstallScope::Global };
+        let is_on = self.committed.packages.iter().find(|row| row.key == key).is_none_or(|row| row.enabled);
+        let config = PackageConfig { options: BTreeMap::new(), secrets: own.secrets.clone() };
+        self.put(&own.definition, &own.files, LedgerScope::Global, is_on, Some(&config), at)?;
+        Ok(is_on)
+    }
+
+    /// Puts a package that brings no code of its own into the ledger with its files and with what it is given, in one
+    /// transaction.
+    fn put(
+        &mut self,
+        definition: &PackageDefinition,
+        files: &Files,
+        scope: LedgerScope,
+        is_on: bool,
+        config: Option<&PackageConfig>,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
         let install = PackageInstall {
             package_id: definition.id.clone(),
             manifest_json: definition.json.clone(),
             manifest_digest: definition.digest,
             materialization: Materialization::Copy { content: definition.content },
-            desired_state: if plan.enabled { DesiredState::Enabled } else { DesiredState::Disabled },
+            desired_state: if is_on { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
             components: component_records(definition, None),
@@ -2718,14 +2625,13 @@ impl ExtensionsHost {
             source_key: None,
             scope,
         };
-        let roots = self.roots.as_ref().ok_or(ForeignFailure::WriteFailed)?;
+        let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let tree = PackageTree {
             root: roots.packages.join(definition.content.digest().to_hex()),
-            files: &accepted.files,
+            files,
             programs: executable_paths(definition),
         };
-        self.install_with(&install, &[tree], config.as_ref(), at).map_err(foreign_failure_of)?;
-        Ok(true)
+        self.install_with(&install, &[tree], config, at)
     }
 
     // ── connectors ───────────────────────────────────────────────────────────────────────────

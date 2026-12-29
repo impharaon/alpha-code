@@ -16,7 +16,8 @@
 //!
 //! An Office document or PDF is laid out in the native view where the host has one that does
 //! ([`PreviewService::lay_out_documents`]), and shown as pages of its text everywhere else, after a
-//! layout that failed too. Recordings, films and pictures that move are shown there likewise; nothing else shows
+//! layout that failed too. A presentation is shown as an office program draws it, once one did ([`SlidesPort`]).
+//! Recordings, films and pictures that move are shown there likewise; nothing else shows
 //! a recording.
 #![forbid(unsafe_code)]
 
@@ -25,6 +26,7 @@ mod connector_icon;
 mod connector_view;
 mod content;
 mod convert;
+mod drawing;
 mod image;
 mod integrity;
 mod office;
@@ -34,8 +36,9 @@ mod read;
 mod service;
 mod sheet;
 mod shown;
+mod slides;
 
-pub use answer::{answer_block, answer_language};
+pub use answer::{answer_block, answer_language, picture_ending};
 pub use connector_icon::{ConnectorIcon, GivenIcons};
 pub use connector_view::{
     ConnectorView, NewViews, VIEW_FAREWELL, ViewContents, ViewFailure, ViewStage, call_of_view, connector_view_of,
@@ -46,6 +49,9 @@ pub use content::{
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
+pub use drawing::{
+    Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureWork, Sight,
+};
 pub use image::{
     ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
@@ -65,7 +71,8 @@ pub use placement::{
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
-pub use shown::{FileLook, ShownFile, ShownFiles};
+pub use shown::{FileLook, LargePicture, ShownFile, ShownFiles};
+pub use slides::{DrawnSlides, SlidesJob, SlidesPort};
 
 use std::sync::Arc;
 
@@ -251,10 +258,22 @@ pub enum Command {
         source_digest: Sha256Digest,
         is_drawn: bool,
     },
+    /// What an office program made of the slides `request` was for; `None` when there is nothing of it.
+    SlidesDrawn {
+        window: WindowId,
+        request: PreviewRequestId,
+        pages: Option<DrawnSlides>,
+    },
     /// The document in the view of `window` is shown at `zoom`, until another one is opened there.
     Zoom {
         window: WindowId,
         zoom: PageZoom,
+    },
+    /// The recording or film `window` is on is to be played from there: as soon as its view has laid it out, unless
+    /// the window is on something else by then.
+    PlayFrom {
+        window: WindowId,
+        seconds: u32,
     },
     /// The pixels of the image `request` was made for, decoded from `source_digest`; `None` when its
     /// bytes are no whole image.
@@ -335,7 +354,9 @@ impl Command {
             | Self::OfficePagesArrived { window, .. }
             | Self::OfficeFailed { window, .. }
             | Self::LayoutEnded { window, .. }
+            | Self::SlidesDrawn { window, .. }
             | Self::Zoom { window, .. }
+            | Self::PlayFrom { window, .. }
             | Self::PictureDecoded { window, .. }
             | Self::WorkspaceChanged { window, .. }
             | Self::PlaceNative { window, .. }
@@ -375,6 +396,9 @@ pub enum Effect {
         request: PreviewRequestId,
     },
     ConvertOffice(OfficeConversionJob),
+    /// Have an office program draw the slides that are shown already, as [`SlidesPort`] does. It is answered with
+    /// [`Command::SlidesDrawn`] also where nothing does that.
+    DrawSlides(SlidesJob),
     CancelConversion {
         window: WindowId,
         request: PreviewRequestId,
@@ -388,6 +412,11 @@ pub enum Effect {
     },
     HideNative {
         window: WindowId,
+    },
+    /// Play what the view of `window` has laid out from there.
+    PlayFrom {
+        window: WindowId,
+        seconds: u32,
     },
 }
 

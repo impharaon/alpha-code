@@ -226,7 +226,11 @@ fn head(props: &ViewProps) -> Node {
         }
     }
     let add = Button::new(ADD_KEY, Message::CustomizationAdd).sm().trailing(IconName::ChevronDown);
-    children.push(Menu::new(add).item(MenuItem::new(Message::CustomizationImport).press(IMPORT_OPEN)).into());
+    let mut menu = Menu::new(add);
+    if props.channel == CustomizationChannel::Connectors {
+        menu = menu.item(MenuItem::new(Message::CustomizationOwn).press(own_connector::OPEN));
+    }
+    children.push(menu.item(MenuItem::new(Message::CustomizationImport).press(IMPORT_OPEN)).into());
     Stack::row("customization/head").gap(12).align(Align::Center).children(children).into()
 }
 

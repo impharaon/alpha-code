@@ -1,5 +1,6 @@
 //! The pictures of an answer. The released client shows them as a browser does: in the line, a point for each
-//! pixel, their lower edge where the letters stand.
+//! pixel, their lower edge where the letters stand. They are asked for as drawings are
+//! ([`Drawings`](crate::components::drawings::Drawings)), once somebody is about to see them.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,23 +12,21 @@ use rune::{
 };
 
 use super::blocks::Page;
+use super::formula::pixels;
 use super::parse::{Block, Image, Length, Look, Words, each_words};
 use crate::components::draw::Picture;
+use crate::components::drawings::{Drawing, DrawingKind, DrawingState};
 use crate::i18n::Message;
 use crate::icons::{IconName, icon};
-use crate::render::{UiIntent, raster_pixels};
+use crate::render::UiIntent;
 
 /// The mark before the words of a picture that cannot be shown.
 const BROKEN: f32 = 16.0;
 
-/// The pictures that came, by their addresses, and `None` for one that cannot be shown.
-pub(super) type Known = Vec<(String, Option<Picture>)>;
-
-/// The pictures a page has for an answer.
+/// The pictures of an answer on a page that shows them.
 pub(super) struct Pictures<'a> {
     /// The list that a press on one is sent with.
     pub list: &'static str,
-    pub known: &'a Known,
     /// The addresses of all that are loaded, in their order.
     pub addresses: Vec<&'a str>,
 }
@@ -55,9 +54,9 @@ pub(super) fn addresses(blocks: &[Block]) -> Vec<&str> {
     addresses
 }
 
-/// How large `picture` is shown: as it is or as it was written to be, and no wider than `room`.
-fn size(image: &Image, picture: &Picture, room: Option<f32>) -> [f32; 2] {
-    let [width, height] = [picture.width, picture.height].map(|side| side.max(1) as f32);
+/// How large a picture of the size `own` is shown: as it is or as it was written to be, and no wider than `room`.
+fn size(image: &Image, own: [f32; 2], room: Option<f32>) -> [f32; 2] {
+    let [width, height] = own.map(|side| side.max(1.0));
     let shape = width / height;
     let points = |length: Option<Length>, whole: Option<f32>| match length? {
         Length::Points(points) => Some(f32::from(points)),
@@ -82,27 +81,38 @@ fn copy(picture: &Picture, tx: &mut Tx) {
 }
 
 impl Page<'_> {
+    /// What there is of the picture at `address`, which is loaded once somebody is near. Where nobody does that it is
+    /// one that did not come.
+    fn loaded(&self, address: &str) -> DrawingState {
+        let (kind, source) = (DrawingKind::Picture, Arc::from(address));
+        let drawing = Drawing { kind, source, size: 0, ink: [0; 3], is_dark: false, width: None, scale: 100 };
+        let state = self.draw.memory.find(&drawing);
+        self.asked.borrow_mut().push(drawing);
+        state.unwrap_or(DrawingState::Unloaded)
+    }
+
     /// `image` as it stands in a line of `style`, at most `room` wide. There is nothing yet of one on its way,
     /// and nothing to say of one that cannot be shown and has no words.
     pub(super) fn picture(&self, image: &Image, style: TextStyle, room: Option<f32>) -> Option<Drawn> {
         let number = |pictures: &Pictures<'_>| pictures.addresses.iter().position(|other| *other == image.address);
-        let loaded = self.pictures.as_ref().and_then(|pictures| Some((pictures, number(pictures)?)));
-        let picture = match &loaded {
-            Some((pictures, _)) => pictures.known.iter().find(|(address, _)| *address == image.address)?.1.as_ref(),
-            None => None,
+        let known = self.pictures.as_ref().and_then(|pictures| Some((pictures.list, number(pictures)?)));
+        let loaded = match known.map(|_| self.loaded(&image.address)) {
+            Some(DrawingState::Awaited) => return None,
+            Some(DrawingState::Drawn(loaded)) => Some(loaded),
+            _ => None,
         };
-        let mut drawn = match picture {
-            Some(picture) => {
-                let shown = raster_pixels(picture.width, picture.height, &picture.rgba);
-                let el = el().pixels_fit(&shown, SurfaceFit::Stretch);
-                Drawn { size: size(image, picture, room), align: InlineAlign::Baseline, el }
+        let mut drawn = match &loaded {
+            Some(loaded) => {
+                let el = el().pixels_fit(&pixels(loaded), SurfaceFit::Stretch);
+                let size = size(image, [loaded.width, loaded.height], room);
+                Drawn { size, align: InlineAlign::Baseline, el }
             }
             None if image.words.is_empty() => return None,
             None => self.words_of(image, style, room),
         };
-        if let Some((pictures, index)) = loaded {
-            let save = UiIntent::Choose { listbox: pictures.list, index: self.first + index };
-            drawn.el = self.with_menu(drawn.el, picture, save);
+        if let Some((listbox, index)) = known {
+            let save = UiIntent::Choose { listbox, index: self.first + index };
+            drawn.el = self.with_menu(drawn.el, loaded.and_then(|loaded| loaded.picture), save);
         }
         drawn.el = drawn.el.key(format!("{}:image{}", self.key, image.number));
         if !image.title.is_empty() {
@@ -134,9 +144,9 @@ impl Page<'_> {
 
     /// `shown` with the menu of a right click: `save` is sent for the file, and the picture itself is copied.
     /// The file can also be saved when it cannot be shown.
-    fn with_menu(&self, shown: El, picture: Option<&Picture>, save: UiIntent) -> El {
+    fn with_menu(&self, shown: El, picture: Option<Picture>, save: UiIntent) -> El {
         let [file, copied] = [Message::AnswerPictureSave, Message::AnswerPictureCopy].map(|name| self.draw.word(name));
-        let (picture, send) = (picture.cloned(), Rc::clone(&self.draw.send));
+        let send = Rc::clone(&self.draw.send);
         shown.on_secondary_press_local_handler(PointerHandler::any(move |event, tx| {
             let (picture, send) = (picture.clone(), Rc::clone(&send));
             let entries =
@@ -159,8 +169,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_as_large_as_it_is_or_was_written_to_be_and_no_wider_than_its_place() {
-        let picture = Picture { width: 240, height: 150, rgba: vec![0; 240 * 150 * 4].into() };
-        let of = |width, height, room| size(&Image { width, height, ..Image::default() }, &picture, room);
+        let of = |width, height, room| size(&Image { width, height, ..Image::default() }, [240.0, 150.0], room);
         let [points, percent] = [Length::Points, Length::Percent];
         assert_eq!(of(None, None, Some(680.0)), [240.0, 150.0]);
         assert_eq!(of(Some(points(120)), None, Some(680.0)), [120.0, 75.0]);

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::thread;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+    AccountId, CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -28,7 +28,7 @@ use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery};
 
-use super::{ambiguous, definite, dir};
+use super::{account, ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
 use crate::left_by_another::Left;
 use crate::on_its_way::{Repeated, Unclear};
@@ -63,6 +63,7 @@ struct Fixture {
     variant: ReasoningVariantId,
     pdf: AttachmentRef,
     pdf_digest: Sha256Digest,
+    accounts: [Option<AccountId>; 2],
     probe_key_98: DraftKey,
     probe_key_99: DraftKey,
 }
@@ -101,6 +102,7 @@ impl Fixture {
                 filename: Some(String::from("report.pdf")),
             },
             pdf_digest: Sha256Digest::hash_bytes(b"%PDF-1.7-v1"),
+            accounts: ["a", "b"].map(account),
         }
     }
 
@@ -157,7 +159,9 @@ struct DiskDigest {
     outgoing: [Option<(OutgoingPlace, OutgoingWish, bool)>; MAX_IDS as usize],
     /// Those a later one says, which are none of the user's any more.
     is_replaced: [bool; MAX_IDS as usize],
-    /// Those another account left in the queue, and whether it left anything there.
+    /// Whether it is the document of the second account.
+    is_of_b: bool,
+    /// Those that are to be taken out of the queue, and whether anything is.
     left: [bool; MAX_IDS as usize],
     is_left: bool,
 }
@@ -216,11 +220,12 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
     let has_intact_draft = fx.draft_matches_intact(&probe_svc, &fx.probe_key_99);
     let has_any_text = decoded.of(Some(&fx.session_id)).is_some();
     let mut left = [false; MAX_IDS as usize];
-    for id in probe_svc.snapshot().left_in(&fx.session_id) {
+    for id in probe_svc.snapshot().left_in(&fx.session_id).messages {
         left[usize::from(fx.number(id.as_str())) - 1] = true;
     }
     let is_left = probe_svc.snapshot().engines.left.contains_key(&fx.session_id);
-    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, left, is_left };
+    let is_of_b = decoded.account == fx.accounts[1];
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, is_of_b, left, is_left };
     let arc = Arc::new(decoded);
     alike.push((unsent.clone(), Arc::clone(&arc), digest));
     (arc, digest)
@@ -299,7 +304,7 @@ impl SentDigest {
 /// Whatever the next events depend on. An id is told apart by how many were made after it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StateKey {
-    facts: [bool; 13],
+    facts: [bool; 15],
     troubles: u8,
     changes: u8,
     engine: u8,
@@ -309,7 +314,7 @@ struct StateKey {
     jobs: Vec<JobDigest>,
     records: Vec<(u8, RecordDigest, Vec<u8>)>,
     sent: Vec<(u8, SentDigest)>,
-    /// The messages another account left, whether an engine is asked for them now, and whether that is due again.
+    /// The messages that are to be taken out of the queue, whether an engine is asked for them now, and whether that is due again.
     left: Vec<(u8, bool, bool)>,
     /// The messages that are in the composer again.
     back: Vec<u8>,
@@ -333,8 +338,14 @@ struct World {
     is_stopped: bool,
     queue_full: bool,
     disk_full: bool,
+    /// Who is signed in: the first account or the second.
+    is_b: bool,
+    /// What is in the queue of the engines was sent by the second one.
+    sent_by_b: bool,
     /// What is in the queue of the engines was sent by another account.
     is_of_another: bool,
+    /// The engine that took in what is there.
+    taken_by: u8,
     /// An engine was lost, another account came or it is another run, and the user did not go on since.
     rests: bool,
     troubles: u8,
@@ -443,6 +454,7 @@ impl World {
         let (model, variant) = (Some(fx.model.clone()), Some(fx.variant.clone()));
         let (attachment, content) = (fx.pdf.clone(), Some(fx.pdf_digest));
         for command in [
+            Command::AccountIs(fx.accounts[0].clone()),
             Command::UnsentRead { texts: UnsentTexts::default() },
             Command::ChatShown { key: key.clone() },
             Command::SelectTier { key: key.clone(), tier: PermissionTier::Ask },
@@ -464,7 +476,10 @@ impl World {
             is_stopped: false,
             queue_full: false,
             disk_full: false,
+            is_b: false,
+            sent_by_b: false,
             is_of_another: false,
+            taken_by: 0,
             rests: false,
             troubles,
             changes,
@@ -583,7 +598,8 @@ impl World {
             if self.queue > 0 || self.delivered > 0 {
                 return Err(format!("I1: it is carried out twice: queue={} delivered={}", self.queue, self.delivered));
             }
-            (self.queue, self.is_of_another) = (message, false);
+            (self.queue, self.is_of_another, self.sent_by_b) = (message, false, self.is_b);
+            self.taken_by = self.engine;
         }
         Ok(())
     }
@@ -895,7 +911,13 @@ impl World {
                 }
                 if !is_found {
                     let refused = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
-                    ends(Event::SendRefused, false, &mut |next| sent(next, refused.clone()));
+                    ends(Event::SendRefused, false, &mut |next| {
+                        if job.is_unclear && next.late == job.message {
+                            // It was looked for before it went once more.
+                            next.late = 0;
+                        }
+                        sent(next, refused.clone());
+                    });
                 }
                 let mut next = self.clone();
                 next.takes(job.message)?;
@@ -954,7 +976,7 @@ impl World {
             let is_free = !runs || ok;
             let Some(mut next) = (if is_free { Some(self.clone()) } else { self.troubled() }) else { continue };
             next.jobs.remove(index);
-            let left = next.sessions.snapshot().left_in(&fx.session_id);
+            let left = next.sessions.snapshot().left_in(&fx.session_id).messages;
             let (arrived, gone) = left.iter().cloned().partition(|id| self.delivered == fx.number(id.as_str()));
             if worked && left.iter().any(|id| fx.number(id.as_str()) == self.queue) {
                 next.queue = 0;
@@ -962,7 +984,7 @@ impl World {
             if ok && left.iter().any(|id| fx.number(id.as_str()) == self.late) {
                 next.late = 0;
             }
-            let taken = TakenOut { arrived, gone, made: Vec::new(), is_all: true };
+            let taken = TakenOut { arrived, gone, is_all: true, ..TakenOut::default() };
             let taken = if ok && !job.is_stale { taken } else { TakenOut::default() };
             next.sessions.settle_taken_out(&fx.session_id, engine, taken, next.now_ms);
             next.flush(fx, cache);
@@ -1006,8 +1028,11 @@ impl World {
             next.flush(fx, cache);
             out.push((event, true, next));
         };
-        // What another account sent is carried out by nothing but a message that is sent now.
-        if self.queue > 0 && !self.is_of_another {
+        // What another account sent is carried out by nothing but a message that is sent now, and so is what is to be taken
+        // out once the engine that took it in is gone.
+        let is_left = self.queue > 0 && self.taken_by != self.engine;
+        let is_left = is_left && self.sessions.snapshot().engines.is_left(fx.id(self.queue));
+        if self.queue > 0 && !self.is_of_another && !is_left {
             let (id, item) = &fx.messages[usize::from(self.queue) - 1];
             if self.queue != queued {
                 let said = TimelineEvent::Inbox(InboxEvent::Enqueued { item: item.clone() });
@@ -1072,7 +1097,8 @@ impl World {
             out.push((Event::WindowOpen(next.window_open), !self.window_open, next));
         }
         if has_record && let Some(mut next) = self.troubled() {
-            next.sessions.apply(Command::AccountChanged).unwrap();
+            next.is_b = !self.is_b;
+            next.sessions.apply(Command::AccountChanged(fx.accounts[usize::from(next.is_b)].clone())).unwrap();
             next.jobs.iter_mut().for_each(|job| job.is_stale = true);
             next.engine_ends();
             next.refresh_drafts(fx);
@@ -1081,26 +1107,33 @@ impl World {
             next.flush(fx, cache);
             out.push((Event::OtherAccount, false, next));
         }
-        let Some(mut next) = self.troubled().filter(|_| !self.disk_full) else { return };
-        let mut sessions = SessionService::new();
-        sessions.apply(Command::UnsentRead { texts: (*self.disk_doc).clone() }).unwrap();
-        next.open_window += 1;
-        if self.window_open {
-            sessions.apply(Command::ChatShown { key: fx.key_for(next.open_window) }).unwrap();
+        // The sign-in and the messages are read in any order.
+        for is_known_first in [false, true] {
+            let Some(mut next) = self.troubled().filter(|_| !self.disk_full) else { return };
+            let known = Command::AccountIs(fx.accounts[usize::from(self.is_b)].clone());
+            let read = Command::UnsentRead { texts: (*self.disk_doc).clone() };
+            let mut sessions = SessionService::new();
+            for command in if is_known_first { [known, read] } else { [read, known] } {
+                sessions.apply(command).unwrap();
+            }
+            next.open_window += 1;
+            if self.window_open {
+                sessions.apply(Command::ChatShown { key: fx.key_for(next.open_window) }).unwrap();
+            }
+            (next.sessions, next.queue_full) = (sessions, false);
+            next.rests = next.record().is_some();
+            // What was wished as the application ended was not written yet: the message is as it was.
+            let is_as_it_was = self.disk_digest.last().is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
+            next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
+            next.is_stopped = false;
+            // Nor was another account that came and went, and whoever sent it is there again.
+            next.is_of_another &= self.sent_by_b != self.is_b || self.disk_digest.left.contains(&true);
+            next.jobs.clear();
+            next.engine_ends();
+            next.engine = 0;
+            next.refresh_drafts(fx);
+            out.push((Event::Restart, false, next));
         }
-        (next.sessions, next.queue_full) = (sessions, false);
-        next.rests = next.record().is_some();
-        // What was wished as the application ended was not written yet: the message is as it was.
-        let is_as_it_was = self.disk_digest.last().is_some_and(|(_, wish, _)| wish != OutgoingWish::Drop);
-        next.drop_wished &= !is_as_it_was && !self.disk_digest.has_intact_draft;
-        next.is_stopped = false;
-        // Nor does this run know of another account where the disk did not hear of that before the last one was over.
-        next.is_of_another &= self.disk_digest.left.contains(&true);
-        next.jobs.clear();
-        next.engine_ends();
-        next.engine = 0;
-        next.refresh_drafts(fx);
-        out.push((Event::Restart, false, next));
     }
 }
 
@@ -1139,6 +1172,8 @@ impl Walked for World {
             disk.outgoing[..usize::from(self.minted)].reverse();
             disk.is_replaced[..usize::from(self.minted)].reverse();
             disk.left[..usize::from(self.minted)].reverse();
+            // Nor does it matter which of the two is there.
+            disk.is_of_b ^= self.is_b;
             disk
         };
         let digest = |job: &Job| {
@@ -1172,6 +1207,8 @@ impl Walked for World {
                 self.is_said(fx),
                 !self.sessions.outlived.is_empty(),
                 self.is_of_another,
+                self.sent_by_b != self.is_b,
+                self.queue > 0 && self.taken_by == self.engine,
                 self.rests,
                 record.is_some_and(|rec| rec.key.window == key.window),
             ],
@@ -1236,6 +1273,17 @@ impl Walked for World {
             if pressed.snapshot().outgoing[id].wish == OutgoingWish::Now {
                 return says("I1: it goes now beside the later one that says it");
             }
+        }
+        // Nothing asks an engine for one that is on its way no more, and that no later one says that is still to be let go,
+        // and the next turn of the chat carries it out.
+        let engines = &self.sessions.snapshot().engines;
+        let is_to_go = |id: &MessageId| {
+            let mut said = messages.values().filter(|rec| rec.wish == OutgoingWish::Drop).flat_map(|rec| &rec.unclear);
+            messages.contains_key(id) || said.any(|sent| sent.submission.message_id == *id)
+        };
+        let is_seen_to = |id| is_to_go(id) || engines.is_left(id) || !self.jobs.is_empty();
+        if self.drop_wished && self.queue > 0 && !is_seen_to(fx.id(self.queue)) {
+            return says("I3: it was taken away, and an engine has it still");
         }
         let is_delivered = self.delivered > 0;
         let Some(rec) = self.record() else {
@@ -1388,6 +1436,8 @@ struct PairKey {
     jobs: Vec<(ActiveStep, u8)>,
     records: [Option<RecordDigest>; 2],
     sent: [Option<SentDigest>; 2],
+    /// Those that are to be taken out of the queue.
+    left: [bool; MAX_IDS as usize],
     outlived: [bool; 2],
     is_in_draft: [bool; 2],
     is_lost: bool,
@@ -1478,6 +1528,10 @@ impl Pair {
                 self.sessions.decide_outgoing_model(id, Some(fx.model.clone()), Some(fx.variant.clone()));
             }
             self.sessions.begin_outgoing_step(step);
+            if let OutgoingStep::TakeOut { chat, engine } = step {
+                self.is_taken_out(chat, *engine, fx);
+                continue;
+            }
             for number in self.sent() {
                 let is_new = |step: &ActiveStep| !self.jobs.contains(&(*step, number));
                 let Some(active) = self.record(fx, number).and_then(|rec| rec.active_step).filter(is_new) else {
@@ -1490,6 +1544,16 @@ impl Pair {
                 }
             }
         }
+    }
+
+    /// The engine lets go of what is left in `chat` at once. What else can come of that is walked with one message.
+    fn is_taken_out(&mut self, chat: &SessionId, engine: EngineGeneration, fx: &Fixture) {
+        let left = self.sessions.snapshot().left_in(chat).messages;
+        let (arrived, gone): (Vec<_>, Vec<_>) =
+            left.into_iter().partition(|id| self.delivered.contains(&fx.number(id.as_str())));
+        self.queue.retain(|queued| !gone.contains(fx.id(*queued)));
+        let taken = TakenOut { arrived, gone, is_all: true, ..TakenOut::default() };
+        self.sessions.settle_taken_out(chat, engine, taken, self.now_ms);
     }
 
     fn the_answer(&self, index: usize, fx: &Fixture, out: &mut Vec<(PairEvent, bool, Self)>) {
@@ -1599,6 +1663,7 @@ impl Walked for Pair {
             jobs: self.jobs.clone(),
             records: each.map(|id| snapshot.outgoing.get(id).map(|rec| RecordDigest::of(rec, self.now_ms))),
             sent: each.map(|id| snapshot.submissions.get(id).map(SentDigest::of)),
+            left: std::array::from_fn(|index| snapshot.engines.is_left(&fx.messages[index].0)),
             outlived: each.map(|id| self.sessions.outlived.contains(id)),
             is_in_draft: SAID.map(|said| self.is_to_be_sent(said)),
             is_lost: self.sessions.snapshot().engines.is_gone(self.generation()),
@@ -1685,7 +1750,7 @@ impl Walked for Pair {
             out.push((PairEvent::EngineStarts, true, next));
             return Ok(out);
         }
-        if let Some(number) = self.queue.first() {
+        if let Some(number) = self.queue.first().filter(|queued| !snapshot.engines.is_left(fx.id(**queued))) {
             next.queue.remove(0);
             next.delivered.insert(*number);
             let live = LiveEvent {
@@ -1731,8 +1796,11 @@ impl Walked for Pair {
             && self.record(fx, earlier).is_none_or(is_out_of_the_way)
             && self.record(fx, later).is_some_and(|rec| rec.place.is_here() && !waits(rec));
         let later = fx.id(later);
-        let begins = |step: &OutgoingStep| {
-            !matches!(step, OutgoingStep::DropLocal { .. } | OutgoingStep::ResetToHere { .. }) && id_of(step) == later
+        let begins = |step: &OutgoingStep| match step {
+            // Nothing goes to the chat before that.
+            OutgoingStep::TakeOut { .. } => true,
+            OutgoingStep::DropLocal { .. } | OutgoingStep::ResetToHere { .. } => false,
+            step => id_of(step) == later,
         };
         if is_free_to_go && !self.plan().iter().any(begins) {
             return Err(String::from("E: the later one waits for an earlier one that goes nowhere by itself"));
@@ -2083,7 +2151,8 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     // is taken back and sent.
     let outlived = arrived_unheard(&fx, &mut cache, &[TakenIn, EngineLost { keeps_queue: true }]);
     let mut is_asked_for = vec![PressChanged, Wish(OutgoingWish::BackToDraft), Wish(OutgoingWish::Drop), Press, Pump];
-    is_asked_for.extend([Wish(OutgoingWish::BackToDraft), Press, EngineStarts, Pump, Pump]);
+    is_asked_for.extend([Wish(OutgoingWish::BackToDraft), Press, EngineStarts, Pump]);
+    is_asked_for.extend([TakenOut { worked: true, ok: true }, Pump]);
     // The first was with an engine that was lost, which is no word about where the later one is.
     let mut later_is_there = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack];
     later_is_there.extend([EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump, TakenIn]);

@@ -491,6 +491,9 @@ impl HostCore {
                 .map(|sink| sink.account_epoch_changed(snapshot.epoch, owner))
                 .unwrap_or_default();
             self.account.wipe.mark_due();
+            if let Some(drawings) = self.workspace.drawings() {
+                drawings.forget();
+            }
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
@@ -500,6 +503,9 @@ impl HostCore {
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view().pending.len();
             self.advance_approval_fence(fence);
+            if previous_account.is_some() {
+                self.chats_leave_with_account();
+            }
             // Engines started for the earlier account stop, and prompts waiting for one are not sent.
             if let Some(engine) = self.server.engine() {
                 engine.account_changed(snapshot.epoch);
@@ -1194,7 +1200,7 @@ mod tests {
         let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap().files;
         let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
         let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
-        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());
+        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned(), Message::AccountBillsNotExported);
         write(&place);
         drop(busy);
         desktop.settle();
@@ -1203,7 +1209,7 @@ mod tests {
         assert_eq!(desktop.host.job_error(desktop.window), Some(taken));
 
         // The same place once more: the dialog has asked about what is there now.
-        desktop.host.save_text(desktop.window, place, "ours".to_owned());
+        desktop.host.save_text(desktop.window, place, "ours".to_owned(), Message::AccountBillsNotExported);
         desktop.settle();
         assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
     }

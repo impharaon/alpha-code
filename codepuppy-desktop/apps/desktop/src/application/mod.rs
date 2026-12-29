@@ -384,7 +384,9 @@ impl DesktopHost {
             cloud_transport,
             preview_authority,
             preview_views,
+            slides,
             connector_apps,
+            drawings,
             packages,
             packages_source,
             runtime_snapshot,
@@ -504,7 +506,9 @@ impl DesktopHost {
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
+            slides,
             apps: connector_apps,
+            drawings,
         };
         let mut core = HostCore {
             windows: WindowManager::new(Arc::clone(&diagnostics)),

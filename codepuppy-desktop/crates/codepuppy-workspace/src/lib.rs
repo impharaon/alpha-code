@@ -26,6 +26,7 @@ mod terminal;
 mod terminal_input;
 mod turn_files;
 mod unsaved;
+mod welcome;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,6 +98,7 @@ pub use terminal_input::{
 };
 pub use turn_files::{HowMuch, TurnFile, TurnFiles};
 pub use unsaved::UnsavedFiles;
+pub use welcome::Welcome;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,

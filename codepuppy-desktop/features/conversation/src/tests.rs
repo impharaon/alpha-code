@@ -9,8 +9,8 @@ use codepuppy_contracts::session::{
     AnsweredQuestion, ChangedRow, FileFate, FoundLine, FoundPage, KeptIn, LineChange, NetLayer, StepFile, TaskState,
 };
 use codepuppy_ui::components::{
-    AnswerFoot, CommentCard, Mark, Picture, PictureRoute, QuestionBubble, Status, TurnStep, fold_key, menu_item_key,
-    overlay_layer, popup_key, queued_menu_key,
+    AnswerFoot, CallLook, CommentCard, Mark, Picture, PictureRoute, QuestionBubble, Status, TurnStep, fold_key,
+    markdown_table, menu_item_key, overlay_layer, popup_key, queued_menu_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
@@ -1099,6 +1099,30 @@ fn a_message_that_waits_stands_in_the_chat_and_says_so() {
     assert_eq!(bubble(&both, 7), (text("第 7 条"), mark()));
 }
 
+/// A message that called something is one like any other: with its files and its comments, and it can be written again.
+#[test]
+fn a_message_that_called_something_says_so() {
+    let call = QuestionCall { look: CallLook::Command, name: text("review"), said: text("the last commit") };
+    let comments =
+        vec![SentComment { path: text("b.rs"), line: 3, text: text("x"), note: text("改名"), is_outdated: false }];
+    let item = TimelineItemView::Called { call: call.clone(), made: text("Look at the last commit."), comments };
+    let props = chat(vec![
+        TimelineRowView { item, ..asked("msg_1", "") },
+        with_file("msg_1", "msg_1:file-0", file("", "日志.txt")),
+        said("answer", "好"),
+    ]);
+    let page = view(&props);
+    page.validate().unwrap();
+    let key = item_key(&PartId::new("msg_1:text:0").unwrap());
+    let question = page.component::<QuestionBubble>(&key).unwrap();
+    assert_eq!((question.call.as_ref(), &*question.text), (Some(&call), "Look at the last commit."));
+    assert!(page.component::<CommentCard>(&format!("{key}:comment-0")).is_some());
+    let (_, _, edit) = question.edit.as_ref().unwrap();
+    assert_eq!(intent_action(&props, *edit), Some(FeatureAction::EditMessage(message("msg_1"))));
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/item-msg_1:file-0").contains("日志.txt"));
+}
+
 /// The comments that went with a message stand in it, each with its place, its line and all of what was written. A
 /// message that is nothing but comments is one like any other.
 #[test]
@@ -1703,6 +1727,61 @@ fn a_block_that_is_a_drawing_opens_by_itself() {
     }
 }
 
+/// The rows of a table in the order they are in there.
+#[test]
+fn the_numbers_of_a_chart_and_a_table_are_saved_from_the_answer_they_are_in() {
+    let words = "```chart\n{\"type\":\"bar\",\"title\":\"收支\",\"labels\":[\"一月\",\"二月\"],\
+                 \"series\":[{\"name\":\"收入\",\"values\":[3,-1.5]}]}\n```\n\n\
+                 ```datatable\n{\"columns\":[{\"key\":\"a\",\"label\":\"名\"}],\"rows\":[{\"a\":\"乙\"},{\"a\":\"甲\"}]}\n```";
+    let props = chat(vec![asked("msg_1", "画出来"), said("aside", "好的。"), said("answer", words)]);
+    let mut rt = runtime(&props);
+    let mut saved = |button: &str| {
+        let Some(FeatureAction::SaveTable { text, number }) =
+            does(&mut rt, &props, &format!("conversation/item-answer:body:{button}"))
+        else {
+            return None;
+        };
+        markdown_table(&text, number, &I18nCatalog::new(Locale::ZhCn))
+    };
+    assert_eq!(saved("block0:save"), Some((text("收支.csv"), text("\u{feff}项目,收入\r\n一月,3\r\n二月,-1.5"))));
+    let table = |rows: &str| Some((text("数据表.csv"), format!("\u{feff}名\r\n{rows}")));
+    assert_eq!(saved("block1:export"), table("乙\r\n甲"));
+    assert_eq!(saved("block1:head0"), None);
+    assert_eq!(saved("block1:export"), table("甲\r\n乙"));
+}
+
+/// The menu on a picture sends its place among those of the answer that are loaded. Another answer may stand there by
+/// then.
+#[test]
+fn a_picture_is_saved_from_the_answer_it_is_in() {
+    let words = "![猫](https://a.cn/cat.png) ![明文](http://a.cn/plain.png)\n\n![狗](https://a.cn/dog.png)";
+    let props = chat(vec![asked("msg_1", "找两张图"), said("aside", "好的。"), said("answer", words)]);
+    let pressed = |number: usize| choose(PICTURES, turns::mark(&PartId::new("answer").unwrap()) + number);
+    let wants = |props: &ViewProps| [0, 1, 2].map(|number| intent_action(props, pressed(number)));
+    let saved = |address: &str| Some(FeatureAction::SavePicture(text(address)));
+    assert_eq!(wants(&props), [saved("https://a.cn/cat.png"), saved("https://a.cn/dog.png"), None]);
+    assert_eq!(wants(&chat(vec![asked("msg_9", "别的"), said("other", words)])), [None, None, None]);
+    // The page says of all its pictures where a press on them goes.
+    let row = &props.timeline[2];
+    assert_eq!(turns::written(row, words, false).pictures, Some(PICTURES));
+}
+
+/// A time in what was said is one to press while there is a recording that plays from there, and only then.
+#[test]
+fn a_time_leads_to_the_recording_in_the_preview() {
+    let words = "报价在 [12:30]。";
+    let mut props = chat(vec![asked("msg_1", "哪里说了价格"), said("answer", words)]);
+    let pressed = choose(TIMES, turns::mark(&PartId::new("answer").unwrap()) + 750);
+    let row = props.timeline[1].clone();
+    assert_eq!(intent_action(&props, pressed), None);
+    assert_eq!(turns::written(&row, words, props.has_recording).times, None);
+    props.has_recording = true;
+    assert_eq!(intent_action(&props, pressed), Some(FeatureAction::PlayFrom(750)));
+    assert_eq!(turns::written(&row, words, props.has_recording).times, Some(TIMES));
+    let of_another = choose(TIMES, turns::mark(&PartId::new("gone").unwrap()) + 750);
+    assert_eq!(intent_action(&props, of_another), None);
+}
+
 #[test]
 fn a_call_that_folds_by_the_settings_is_opened_and_closed_by_the_page() {
     let folds = |part: &str, expanded| {
@@ -1988,6 +2067,40 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
         let emptied = ViewProps { draft: String::new(), ..held };
         assert_eq!(intent_action(&emptied, ENTER), None);
         assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
+    }
+}
+
+/// The engine does not come. Whatever waits for it goes on by itself, so the page says for how long that takes already,
+/// and once that is long it has a button for another engine. Where nothing waits nothing is said.
+#[test]
+fn an_engine_that_is_late_is_named_with_how_long_and_then_with_a_way_to_another() {
+    let late = |is_another, is_stuck| Some(LateEngine { since: since(12_400).since().unwrap(), is_another, is_stuck });
+    let held = ViewProps { submission: SubmissionState::Held, ..typed("hi") };
+    let lost = ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: true }, ..chat(answered()) };
+    let reading = ViewProps { history: HistoryView::Reading, ..chat(Vec::new()) };
+    for (page, key, then) in [
+        (&held, HELD, Some("就绪后自动发送")),
+        (&lost, "conversation/syncing", None),
+        (&reading, "conversation/syncing", None),
+    ] {
+        for (is_another, words) in [(false, "本机引擎暂未响应"), (true, "引擎正在重启")] {
+            let rt = runtime(&ViewProps { late: late(is_another, false), ..page.clone() });
+            assert!(element(&rt, key).role == "status" && shows(&rt, words), "{key}");
+            let clock = find(&rt, &format!("{key}:clock")).and_then(|info| info.text).unwrap();
+            assert!(clock.starts_with("（已等待 1") && clock.ends_with(" 秒）"), "{clock}");
+            assert_eq!(then.is_some_and(|then| shows(&rt, then)), then.is_some());
+            assert!(find(&rt, RESTART_ENGINE).is_none(), "it may still come");
+        }
+        let stuck = ViewProps { late: late(true, true), ..page.clone() };
+        let press = press(&mut runtime(&stuck), RESTART_ENGINE).unwrap();
+        assert_eq!(page_action(&stuck, press), Some(PageAction::RestartEngine));
+        assert_eq!(page_action(page, press), None, "it answers by now");
+    }
+    // The page can be used without it.
+    let read = ViewProps { late: late(true, true), ..chat(answered()) };
+    for page in [&read, &ViewProps { late: read.late, ..typed("hi") }] {
+        let rt = runtime(page);
+        assert!(!shows(&rt, "引擎正在重启") && find(&rt, RESTART_ENGINE).is_none());
     }
 }
 

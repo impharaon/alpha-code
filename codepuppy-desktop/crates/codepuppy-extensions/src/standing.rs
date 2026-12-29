@@ -188,6 +188,17 @@ pub enum PackageTrouble {
 }
 
 impl Standing {
+    /// How a part of a package that stands so does that is no connector, and so waits for nothing by itself: the engine
+    /// that runs `read` what is installed, and `said` this of the part.
+    pub fn of_part(self, read: Works, said: Option<Works>) -> Self {
+        Self { waits: None, is_signed_in: false, works: Works::of_package(read, [said]), ..self }
+    }
+
+    /// The same of a part that is on by itself or off.
+    pub const fn if_on(self, is_on: bool) -> Self {
+        Self { is_on: self.is_on && is_on, ..self }
+    }
+
     /// Whether engines may have it. One that waits for a key or a sign-in is among those: what of it does not wait
     /// is there, and its service is asked for the sign-in. So is one that does not work, which no other than an
     /// engine that has it can tell.
@@ -316,6 +327,31 @@ mod tests {
         ] {
             assert_eq!(Works::of_package(read, parts.clone()), wanted, "{read:?} {parts:?}");
         }
+    }
+
+    #[test]
+    fn a_part_of_a_package_is_allowed_as_that_is_and_works_and_is_on_by_itself() {
+        let failed = Works::Failed(None);
+        let package = Standing {
+            is_on: true,
+            allowed: Err(Held::Unagreed(Unagreed::Code)),
+            waits: Some(ConnectorWait::Key),
+            is_signed_in: true,
+            works: failed,
+        };
+        for (read, said, works) in [
+            // One that only has to be read works once the package was.
+            (Works::Yes, None, Works::Yes),
+            (Works::Unseen, None, Works::Unseen),
+            (Works::NotLoaded, None, Works::NotLoaded),
+            (Works::Yes, Some(failed), failed),
+            (Works::Yes, Some(Works::Unseen), Works::Unseen),
+        ] {
+            let part = package.of_part(read, said);
+            assert_eq!(part, Standing { waits: None, is_signed_in: false, works, ..package }, "{read:?} {said:?}");
+        }
+        let is_on = |package_is_on, part_is_on| Standing { is_on: package_is_on, ..package }.if_on(part_is_on).is_on;
+        assert_eq!([is_on(true, true), is_on(true, false), is_on(false, true)], [true, false, false]);
     }
 
     #[test]

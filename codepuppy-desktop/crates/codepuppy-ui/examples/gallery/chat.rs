@@ -6,13 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use codepuppy_contracts::session::{AnsweredQuestion, PlannedTask, SentComment, TaskState};
 use codepuppy_ui::components::{
     AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachedPicture, AttachmentChip,
-    AttachmentState, Button, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard,
-    CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface,
-    ComposerTray, DockLine, ExtensionCard, Glyph, Item, LogoSize, Mark, Markdown, MenuItem, ModeDot, NoticeLook,
-    OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PictureDialog,
-    PicturePlace, PictureRoute, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar,
-    Risk, SearchField, SendButton, SendState, Stack, Status, StatusMark, StepDetail, StepIcon, StepsNow, TaskList,
-    TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key,
+    AttachmentState, Button, CallLook, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
+    CommentCard, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel,
+    ComposerSurface, ComposerTray, DockLine, ExtensionCard, Glyph, Item, LogoSize, Mark, Markdown, MenuItem, ModeDot,
+    NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide,
+    PictureDialog, PicturePlace, PictureRoute, ProducedFile, QuestionBubble, QuestionCall, QuestionCard, QuestionPart,
+    QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack, Status, StatusMark, StepDetail,
+    StepIcon, StepsNow, TaskList, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
+    offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, Tone, nodes};
 
@@ -221,6 +222,9 @@ pub fn states(chosen: usize) -> Node {
     let running = ComposerSurface::new("gallery/running", say("输入消息"), "")
         .placeholder(say("继续补充，会排在这轮之后…"))
         .tools_end(nodes![SendButton::new("gallery/stop", say("停止生成"), SendState::Running).press(GO)]);
+    let late =
+        ComposerNotice::new("gallery/late", say("引擎正在重启")).busy().since(*BEGAN).detail(say("就绪后自动发送"));
+    let running = running.notice(nodes![late.action("gallery/late-go", say("重启引擎"), GO)]);
     stage(nodes![full, running, ask_all()])
 }
 
@@ -296,6 +300,10 @@ fn steps(is_open: bool) -> Vec<Node> {
 fn question(key: &'static str, text: &str) -> QuestionBubble {
     let question = QuestionBubble::new(key, text).meta(say("自动 · DeepSeek V4 Flash · 14:32"));
     question.dot(Some(ModeDot::Tier(TierLook::Auto))).edit("gallery/edit", say("编辑重发"), GO)
+}
+
+fn called(look: CallLook, name: &str, said: &str) -> Option<QuestionCall> {
+    Some(QuestionCall { look, name: say(name), said: say(said) })
 }
 
 /// What was written on two lines of the changes, one of them an older version of its file.
@@ -401,7 +409,11 @@ pub fn over(chosen: usize) -> Node {
             "gallery/turn-1",
             nodes![
                 CompactionNote::new("gallery/compacted", say("上下文已压缩"), say("保留要点"), Some(kept)),
-                question("gallery/question-1", "再快一点"),
+                question("gallery/question-1", "请检查最近一次提交，列出风险。").call(called(
+                    CallLook::Command,
+                    "review",
+                    "最近一次提交"
+                )),
                 TurnNotice::new("gallery/stopped", TurnEnd::Stopped, say("已由你停止")).way(
                     "gallery/go-on",
                     say("继续生成"),
@@ -434,7 +446,8 @@ pub fn goes_on(waits: bool, chosen: usize) -> Node {
     steps.push(last.state(state).since(*BEGAN).end(vec![say(end).into()]).into());
     let now = if waits {
         StepsNow::Waiting {
-            words: say("等待你的决定").into(), hint: say("生成已暂停，到审批窗口里选择").into()
+            words: say("等待你的决定").into(),
+            hint: say("生成已暂停，到输入框上方的审批卡选择").into(),
         }
     } else {
         StepsNow::Doing { words: say("正在运行命令").into(), object: None, step: Some(say("第 7 步").into()) }

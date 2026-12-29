@@ -5,8 +5,8 @@ use codepuppy_ui::components::{
     Button, CatalogCard, Checkbox, CollapsibleGroup, DataCell, DataColumn, DataTable, DirectoryRow, EmptyState,
     EntityDetailHeader, Fieldset, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, Ink, InlineNotice,
     Justify, KeyHints, KeyValueCard, KeyValueList, LogoSize, Mark, PageScaffold, Pending, Phase, Place, Popover,
-    ProcessStep, Risk, SaveStatus, SearchField, Segmented, Select, SettingGroup, SettingRow, Stack, Status, StatusMark,
-    StepProcessRow, StepState, Switch, Text, TextArea, TextField, TextSize, async_boundary,
+    ProcessStep, Risk, SaveStatus, SearchField, Segmented, Select, SettingGroup, SettingRow, Stack, StackedMeter,
+    Status, StatusMark, StepProcessRow, StepState, Switch, Text, TextArea, TextField, TextSize, async_boundary,
 };
 use codepuppy_ui::{ActionListButton, BrandName, Choice, ChoiceLabel, IconName, Message, Node, Tone, UiIntent, nodes};
 
@@ -27,6 +27,9 @@ pub fn notices(is_on: bool) -> Vec<Node> {
         Banner::new("gallery/banner-error", Tone::Danger, "登录已过期，请重新登录。".to_owned())
             .actions(nodes![Button::ghost("gallery/banner-login", "登录".to_owned()).xs().press(PRESS)]),
         Banner::new("gallery/banner", Tone::Warning, "当前离线，云端模型不可用。".to_owned()),
+        Banner::new("gallery/banner-detail", Tone::Warning, "全局配置未生效".to_owned())
+            .detail("引擎忽略了部分配置项（agent → agents）".to_owned())
+            .actions(nodes![Button::new("gallery/banner-open", "打开配置".to_owned()).sm()]),
         Banner::new("gallery/banner-info", Tone::Info, "新版本已下载，重新打开后生效。".to_owned())
             .icon(IconName::Download)
             .actions(retry("gallery/banner-restart")),
@@ -92,6 +95,27 @@ pub fn settings(chosen: usize, is_on: bool) -> Vec<Node> {
                     .alert(true)
                     .icon(IconName::Key)
                     .control(nodes![Button::new("gallery/computer-open", "打开".to_owned()).sm().press(PRESS)]),
+            ]),
+        SettingGroup::new("gallery/storage", "本机存储".to_owned())
+            .actions(nodes![Text::new("gallery/storage-total", "1.7 GB".to_owned()).secondary().digits()])
+            .children(nodes![
+                Stack::column("gallery/storage-kinds").padding([16, 16, 14, 16]).children(nodes![
+                    StackedMeter::new("gallery/storage-usage", "本机存储占用".to_owned(), 1_740)
+                        .in_columns()
+                        .part("会话记录".to_owned(), 1_500, "1.5 GB".to_owned())
+                        .part("扩展与组件".to_owned(), 212, "212 MB".to_owned())
+                        .part("缓存".to_owned(), 24, "24 MB".to_owned())
+                        .part("备份".to_owned(), 4, "4 MB".to_owned())
+                ]),
+                SettingRow::new("gallery/storage-unneeded", "可回收的缓存".to_owned())
+                    .description("2 个可回收 · 共 14 个 · 已安装的扩展不受影响".to_owned())
+                    .control(nodes![
+                        Button::ghost("gallery/storage-check", "重新检查".to_owned())
+                            .icon(IconName::Refresh)
+                            .sm()
+                            .press(PRESS),
+                        Button::new("gallery/storage-free", "立即回收".to_owned()).sm().press(PRESS),
+                    ]),
             ]),
         SettingGroup::new("gallery/shortcuts", None::<String>).children(nodes![
             SettingRow::new("gallery/shortcut-new", "新对话".to_owned())

@@ -6,13 +6,18 @@
 //! exactly what it named: this package as the catalog offered it then, for this project or for all of them, asked for
 //! by this chat and this account, and once. Nothing else that asks for an install counts as an agreement of the user.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 
-use codepuppy_contracts::entities::{AccountEpoch, ApprovalRequestId, InstallScope, PackageId, SessionId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, ApprovalRequestId, CanonicalDirectory, InstallScope, PackageId, ProjectId, SessionId,
+};
 use codepuppy_contracts::session::InstallStage;
 
 use crate::assistant::InstallPlan;
+use crate::catalog::CatalogPackage;
 use crate::governance::InstallSubject;
+use crate::install_desk::{AwaitedInstall, InstallEnd};
 
 /// How many installs are remembered. The oldest is forgotten first.
 const REMEMBERED: usize = 256;
@@ -34,6 +39,16 @@ pub struct InstallCard {
 }
 
 impl InstallCard {
+    /// That of an install of `package` in `language`, for `project`, by its name and its folder, or for all of them.
+    pub fn of(package: &CatalogPackage, project: Option<(ProjectId, CanonicalDirectory)>, language: &str) -> Self {
+        let (scope, folder) = match project {
+            None => (InstallScope::Global, None),
+            Some((project_id, folder)) => (InstallScope::Project { project_id }, Some(folder)),
+        };
+        let subject = InstallSubject::of(&package.definition, folder.as_ref());
+        Self { subject, scope, plan: InstallPlan::of(package, language) }
+    }
+
     /// What the user of `account` agrees to who allows this for the tool of the chat `session`.
     pub fn allowed(&self, session: SessionId, account: AccountEpoch) -> AllowedInstall {
         AllowedInstall { session, account, subject: self.subject.clone(), scope: self.scope.clone() }
@@ -129,6 +144,39 @@ impl ChatInstallFailure {
     }
 }
 
+/// What an install failed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallFault {
+    /// The catalog has no such package.
+    NotOffered,
+    /// The catalog took it back.
+    TakenBack,
+    /// It is not what the user was shown.
+    NotAsShown,
+    /// What came from its address is not the published file.
+    NotThePublishedFile,
+    /// Its address could not be asked, or had another answer.
+    OutOfReach,
+    /// Anything else kept it from being put on record.
+    NotCommitted,
+}
+
+/// What whoever carries installs out says of one that failed, in the words of the log.
+pub trait InstallFailure: fmt::Display {
+    fn fault(&self) -> InstallFault;
+}
+
+impl From<InstallFault> for ChatInstallFailure {
+    fn from(fault: InstallFault) -> Self {
+        match fault {
+            InstallFault::NotOffered | InstallFault::TakenBack => Self::UnknownId,
+            InstallFault::NotAsShown | InstallFault::NotThePublishedFile => Self::SourceChanged,
+            InstallFault::OutOfReach => Self::SourceUnreachable,
+            InstallFault::NotCommitted => Self::TransactionFailed,
+        }
+    }
+}
+
 /// How an install a chat asked for goes, as this run of the application knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Became {
@@ -158,6 +206,73 @@ impl Became {
             Self::OnItsWay | Self::Installed => None,
             Self::AsksOnPage | Self::Declined => Some(ChatInstallFailure::ConsentRequired),
             Self::Failed(failure) => Some(failure),
+        }
+    }
+}
+
+/// How an install goes on that a chat asked for. `E` says why one failed.
+#[derive(Debug)]
+pub enum Goes<E> {
+    /// It came to nothing before anything of it was fetched, for this reason in the words of the log.
+    Nowhere(ChatInstallFailure, String),
+    /// It was installed before anybody asked.
+    WasThere(InstallSubject),
+    OnItsWay(InstallSubject, AwaitedInstall<E>),
+    /// The page asks the user about it.
+    Asks(InstallSubject, AwaitedInstall<E>),
+}
+
+/// What the tool that asked for an install is told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Told<'a> {
+    OnItsWay,
+    /// It is on record. `was_there` says that it was before anybody asked.
+    Installed {
+        subject: &'a InstallSubject,
+        was_there: bool,
+    },
+    /// Nothing was installed, for this reason in the words of the log.
+    Failed(ChatInstallFailure, String),
+}
+
+impl<E: InstallFailure + Clone> Goes<E> {
+    pub fn failed(error: &E) -> Self {
+        Self::Nowhere(error.fault().into(), error.to_string())
+    }
+
+    /// What became of it, and why nothing did in the words of the log.
+    fn became(&self) -> (Became, Option<String>) {
+        let (end, asks) = match self {
+            Self::Nowhere(failure, detail) => return (Became::Failed(*failure), Some(detail.clone())),
+            Self::WasThere(_) => return (Became::Installed, None),
+            Self::OnItsWay(_, install) => (install.end(), false),
+            Self::Asks(_, install) => (install.end(), true),
+        };
+        match end {
+            Some(InstallEnd::Installed) => (Became::Installed, None),
+            Some(InstallEnd::Failed(error)) => (Became::Failed(error.fault().into()), Some(error.to_string())),
+            None if asks => (Became::AsksOnPage, None),
+            None => (Became::OnItsWay, None),
+            Some(InstallEnd::Dropped) if asks => (Became::Declined, None),
+            Some(InstallEnd::Dropped) => (Became::Failed(ChatInstallFailure::TransactionFailed), None),
+        }
+    }
+
+    const fn subject(&self) -> Option<&InstallSubject> {
+        match self {
+            Self::Nowhere(..) => None,
+            Self::WasThere(subject) | Self::OnItsWay(subject, _) | Self::Asks(subject, _) => Some(subject),
+        }
+    }
+
+    pub fn told(&self) -> Told<'_> {
+        let (became, detail) = self.became();
+        match (became.failure(), self.subject()) {
+            (Some(failure), _) => Told::Failed(failure, detail.unwrap_or_else(|| "nothing was installed".to_owned())),
+            (None, Some(subject)) if became == Became::Installed => {
+                Told::Installed { subject, was_there: matches!(self, Self::WasThere(_)) }
+            }
+            (None, _) => Told::OnItsWay,
         }
     }
 }
@@ -236,14 +351,41 @@ impl<W> ChatInstalls<W> {
     }
 }
 
+/// An install a chat asked for, as its tool asked for it (`Q`), with what the package is called and how it goes.
+#[derive(Debug)]
+pub struct ChatInstall<Q, E> {
+    pub asked: Q,
+    pub name: String,
+    pub goes: Goes<E>,
+}
+
+impl<Q: PartialEq, E: InstallFailure + Clone> ChatInstalls<ChatInstall<Q, E>> {
+    /// Whether that is the very install `account` asked for as `request` before, which goes on as it does: one name is
+    /// for one install. `None` where it asked for none by that name.
+    pub fn is_known(&self, request: &str, account: AccountEpoch, asked: &Q) -> Option<bool> {
+        self.of(request, account).map(|known| known.asked == *asked)
+    }
+
+    /// How those go that the accounts asked for that `is_here` names, by the name the tool gave each.
+    pub fn in_chats(&self, is_here: impl Fn(AccountEpoch) -> bool) -> BTreeMap<String, InChat> {
+        let in_chat = |goes: &Goes<E>| InChat {
+            became: goes.became().0,
+            package: goes.subject().map(|subject| subject.id.clone()),
+        };
+        self.asked(is_here).map(|(request, install)| (request.to_owned(), in_chat(&install.goes))).collect()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
     use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
     use crate::assistant::PackageKind;
+    use crate::definition::PackageDefinition;
+    use crate::facts::PackageFacts;
+    use crate::install_desk::InstallAnswer;
 
     fn subject(id: &str, definition: &str, project: Option<&str>) -> InstallSubject {
         InstallSubject {
@@ -271,6 +413,23 @@ mod tests {
             reaches: Vec::new(),
         };
         InstallCard { subject, scope, plan }
+    }
+
+    #[test]
+    fn a_card_is_about_the_package_as_it_is_offered_and_goes_where_it_says() {
+        let value = crate::tests::corpus::definitions()["bases"]["bundle"].take();
+        let definition = PackageDefinition::read(&value).unwrap();
+        let (id, digest) = (definition.id.clone(), definition.digest);
+        let package = CatalogPackage { definition, payload: None, facts: PackageFacts::of(&value) };
+        let (shop, folder) = (ProjectId::new("shop").unwrap(), CanonicalDirectory::new("/work/shop").unwrap());
+        for (project, scope) in
+            [(None, InstallScope::Global), (Some((shop.clone(), folder)), InstallScope::Project { project_id: shop })]
+        {
+            let subject =
+                InstallSubject { id: id.clone(), digest, project: project.as_ref().map(|(_, folder)| folder.clone()) };
+            let card = InstallCard { subject, scope, plan: InstallPlan::of(&package, "en") };
+            assert_eq!(InstallCard::of(&package, project, "en"), card);
+        }
     }
 
     #[test]
@@ -358,6 +517,97 @@ mod tests {
         }
         assert_eq!([Became::AsksOnPage, Became::Declined].map(Became::failure), [Some(ConsentRequired); 2]);
         assert_eq!([Became::OnItsWay, Became::Installed].map(Became::failure), [None; 2]);
+    }
+
+    /// Why whoever carries an install out says that it failed.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Fails(InstallFault);
+
+    impl fmt::Display for Fails {
+        fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(line, "it failed at {:?}", self.0)
+        }
+    }
+
+    impl InstallFailure for Fails {
+        fn fault(&self) -> InstallFault {
+            self.0
+        }
+    }
+
+    /// The words are those of `InstallOutcomeV1` (`packages/ext/host/shared/plugin-install.ts`).
+    #[test]
+    fn a_tool_is_told_why_nothing_was_installed_by_what_that_failed_at() {
+        for (fault, code) in [
+            (InstallFault::NotOffered, "unknown-id"),
+            (InstallFault::TakenBack, "unknown-id"),
+            (InstallFault::NotAsShown, "source-changed"),
+            (InstallFault::NotThePublishedFile, "source-changed"),
+            (InstallFault::OutOfReach, "source-unreachable"),
+            (InstallFault::NotCommitted, "transaction-failed"),
+        ] {
+            let answer = InstallAnswer::default();
+            let on_its_way = Goes::OnItsWay(subject("mcp:git", "as offered", None), answer.awaited());
+            answer.failed(Fails(fault));
+            for goes in [Goes::failed(&Fails(fault)), on_its_way] {
+                let Told::Failed(failure, detail) = goes.told() else { panic!("{goes:?}") };
+                assert_eq!((failure.code(), detail), (code, format!("it failed at {fault:?}")), "{fault:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_install_of_a_chat_is_told_of_as_far_as_it_is_and_as_what_came_of_it() {
+        use ChatInstallFailure::{ConsentRequired, TransactionFailed};
+        let git = || subject("mcp:git", "as offered", None);
+        let nothing = || String::from("nothing was installed");
+        let ends = [|_: InstallAnswer<Fails>| {}, InstallAnswer::installed];
+        let after = |goes: fn(InstallSubject, AwaitedInstall<Fails>) -> Goes<Fails>, end: usize| {
+            let answer = InstallAnswer::default();
+            let goes = goes(git(), answer.awaited());
+            ends[end](answer);
+            goes
+        };
+        let answer = InstallAnswer::default();
+        let of = |goes: &Goes<Fails>| (goes.became().0, format!("{:?}", goes.told()));
+        let told = |told: Told<'_>| format!("{told:?}");
+        let there = |was_there| told(Told::Installed { subject: &git(), was_there });
+        let on_its_way = Goes::OnItsWay(git(), answer.awaited());
+        assert_eq!(of(&on_its_way), (Became::OnItsWay, told(Told::OnItsWay)));
+        let asks = Goes::Asks(git(), answer.awaited());
+        // The tool does not wait until the user comes to the page.
+        assert_eq!(of(&asks), (Became::AsksOnPage, told(Told::Failed(ConsentRequired, nothing()))));
+        assert_eq!(of(&after(Goes::Asks, 0)), (Became::Declined, told(Told::Failed(ConsentRequired, nothing()))));
+        let lost = (Became::Failed(TransactionFailed), told(Told::Failed(TransactionFailed, nothing())));
+        assert_eq!(of(&after(Goes::OnItsWay, 0)), lost, "it was lost on its way");
+        for goes in [Goes::Asks, Goes::OnItsWay] {
+            assert_eq!(of(&after(goes, 1)), (Became::Installed, there(false)));
+        }
+        assert_eq!(of(&Goes::WasThere(git())), (Became::Installed, there(true)));
+    }
+
+    #[test]
+    fn one_name_is_for_one_install_of_one_account_and_its_card_says_how_that_goes() {
+        let account = AccountEpoch::new;
+        let mut installs = ChatInstalls::default();
+        let git = || subject("mcp:git", "as offered", None);
+        let (asked, name) = ("git for all projects", String::from("Git"));
+        installs.remember(
+            String::from("install_1"),
+            account(1),
+            ChatInstall { asked, name: name.clone(), goes: Goes::<Fails>::WasThere(git()) },
+        );
+        let goes = Goes::Nowhere(ChatInstallFailure::UnknownId, String::new());
+        installs.remember(String::from("install_2"), account(2), ChatInstall { asked: "other", name, goes });
+        assert_eq!(installs.is_known("install_1", account(1), &asked), Some(true));
+        assert_eq!(installs.is_known("install_1", account(1), &"git for this project"), Some(false));
+        assert_eq!(installs.is_known("install_1", account(2), &asked), None);
+        assert_eq!(installs.is_known("install_3", account(1), &asked), None);
+        let of = |epoch: u64| installs.in_chats(|asked| asked == account(epoch)).into_iter().collect::<Vec<_>>();
+        let there = InChat { became: Became::Installed, package: Some(git().id) };
+        assert_eq!(of(1), [(String::from("install_1"), there)]);
+        let gone = InChat { became: Became::Failed(ChatInstallFailure::UnknownId), package: None };
+        assert_eq!(of(2), [(String::from("install_2"), gone)]);
     }
 
     #[test]

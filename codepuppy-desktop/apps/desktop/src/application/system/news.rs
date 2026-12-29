@@ -35,6 +35,11 @@ impl News {
         &self.version
     }
 
+    /// Where the version that ran last is kept, with what else the application keeps of itself.
+    pub(super) const fn app_state(&self) -> &AppStateFileStore {
+        &self.app_state
+    }
+
     /// The version that runs, while the windows offer to read what is new in it.
     pub(in crate::application) fn offered(&self) -> Option<&str> {
         self.is_offered.then_some(self.version.as_str())

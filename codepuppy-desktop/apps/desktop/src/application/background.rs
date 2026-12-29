@@ -191,6 +191,7 @@ impl DesktopHost {
         changed |= core.follow_updates();
         core.tell_of_approvals();
         core.tell_of_jobs();
+        core.tell_plugins();
         core.forget_outcomes();
         changed |= core.follow_runtimes();
         core.follow_palette();
@@ -246,11 +247,12 @@ impl DesktopHost {
     }
 
     /// Waits for every queued settings write, memory job, host job and prompt, and for no command: one may be at
-    /// work until the user answers it. Never called from a frame: tests, the headless smoke run and shutdown use it.
+    /// work until the user answers it. Nor for slides that are drawn, which nobody waits for. Never called from a
+    /// frame: tests, the headless smoke run and shutdown use it.
     pub fn flush_background(&self) {
         self.flush_settings();
         self.flush_memory();
-        self.core.borrow_mut().finish_awaited(|lane| !matches!(lane, LaneName::Command(_)));
+        self.core.borrow_mut().finish_awaited(|lane| !matches!(lane, LaneName::Command(_) | LaneName::Slides));
     }
 
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and

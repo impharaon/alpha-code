@@ -39,6 +39,8 @@ const PATIENCE: [u32; 5] = [0, 1, 2, 4, 8];
 /// For how long an engine is a new one.
 const NEW: Duration = Duration::from_secs(15);
 /// What a connector is asked for when it only has to run. It has nothing by this name, and says so.
+/// The engine starts a waiting one for a call or a read alone: it answers for its lists itself, and the list that does
+/// start it (`MCP.resources`) is only the assistant's to ask for. One that offers no resources is sent nothing.
 const NOTHING_OF_IT: &str = "codepuppy://nothing";
 
 /// See the module documentation.

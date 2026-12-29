@@ -483,8 +483,9 @@ pub struct ScriptedHttp {
     always: Mutex<Vec<(&'static str, String)>>,
     answers: Mutex<VecDeque<Result<HttpResponse, TransportFailure>>>,
     pub sent: Mutex<Vec<SentRequest>>,
-    /// The requests for the list of the providers a user can bring a key of. Every start sends one without a
-    /// credential, whoever is signed in, and no answer that was scripted is for it: it finds no network.
+    /// The requests for what is published for everybody: the list of the providers a user can bring a key of, and the
+    /// catalog of the extensions. Every start sends them without a credential, whoever is signed in, and no answer that
+    /// was scripted is for them: they find no network.
     pub public: Mutex<Vec<SentRequest>>,
     /// While set, every request waits its turn here before it is answered.
     gate: Mutex<Option<Arc<StepGate>>>,
@@ -531,7 +532,7 @@ impl HttpExchangePort for ScriptedHttp {
             url: request.url().as_str().to_owned(),
             bearer: request.has_bearer(),
         };
-        if sent.url.contains("/v1/byok-catalog?") {
+        if sent.url.contains("/v1/byok-catalog?") || sent.url.contains("/catalog/v2/") {
             self.public.lock().unwrap().push(sent);
             return Err(TransportFailure::Unreachable);
         }

@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use serde_json::Value;
 
 use crate::key::counts_in;
 
@@ -16,7 +17,19 @@ use crate::key::counts_in;
 pub struct ConnectorService {
     /// The project its package is installed for; `None` for all of them.
     pub project: Option<CanonicalDirectory>,
+    /// Its address, up to the first part of it that is not written out, such as a key.
     pub url: String,
+}
+
+impl ConnectorService {
+    /// The service the connector `entry` is at, for a package of `project`. `None` for a program, and where what is
+    /// written out does not say which computer it is.
+    pub fn of(entry: &Value, project: Option<CanonicalDirectory>) -> Option<ConnectorService> {
+        let parts = entry.get("url")?.as_array()?;
+        let url: String = parts.iter().map_while(Value::as_str).collect();
+        let goes_on = || url.split_once("://").is_some_and(|(_, rest)| rest.contains(['/', '?', '#']));
+        (parts.iter().all(Value::is_string) || goes_on()).then_some(ConnectorService { project, url })
+    }
 }
 
 /// What decides which services are reached.
@@ -44,7 +57,26 @@ impl ConnectorReach {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_key_in_an_address_does_not_hide_which_computer_it_is() {
+        let key = json!({ "secret": "need_key" });
+        for (entry, url) in [
+            (json!({ "url": ["https://a.example"] }), Some("https://a.example")),
+            (json!({ "url": ["https://a.example/mcp/?key=", key, "&live=1"] }), Some("https://a.example/mcp/?key=")),
+            (json!({ "url": ["https://a.example?key=", key] }), Some("https://a.example?key=")),
+            // What follows may still be of the name of the computer.
+            (json!({ "url": ["https://a.example", key] }), None),
+            (json!({ "url": ["https://", key, "/mcp"] }), None),
+            (json!({ "url": [key] }), None),
+            (json!({ "command": [["npx"]] }), None),
+        ] {
+            assert_eq!(ConnectorService::of(&entry, None).map(|service| service.url).as_deref(), url, "{entry}");
+        }
+    }
 
     #[test]
     fn a_service_of_a_project_is_reached_while_somebody_works_there() {

@@ -76,6 +76,7 @@ macro_rules! places {
 
 pub(crate) mod clock;
 pub(crate) mod draw;
+pub mod drawings;
 pub(crate) mod keys;
 pub(crate) mod memory;
 
@@ -93,6 +94,7 @@ mod data;
 mod dialog;
 mod field;
 mod form;
+mod guide;
 mod item;
 mod layout;
 mod markdown;
@@ -123,12 +125,13 @@ pub use changes::{ChangesHead, all_files_key};
 pub use chart::{BarChart, BarSeries, Sparkline};
 use chat::ChatScroll;
 pub use chat::{
-    AnswerFoot, AttachedPicture, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark,
-    ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice, ComposerPanel,
-    ComposerSurface, ComposerTray, DockLine, ExtensionCard, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList,
-    OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PicturePlace, PictureRoute, ProducedFile, QuestionBubble,
-    QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState, StepDetail, StepIcon, StepsNow,
-    TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps, offer_row_key, queued_menu_key,
+    AnswerFoot, AttachedPicture, AttachmentChip, AttachmentState, CallLook, ChatNotice, ChatPage, ChoiceEntry,
+    ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon, ComposerNotice,
+    ComposerPanel, ComposerSurface, ComposerTray, DockLine, ExtensionCard, ModeDot, NoticeLook, OfferGroup, OfferIcon,
+    OfferList, OfferLook, OfferRow, OptionPills, PanelNotice, PanelSide, PicturePlace, PictureRoute, ProducedFile,
+    QuestionBubble, QuestionCall, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, SendButton, SendState,
+    StepDetail, StepIcon, StepsNow, TaskList, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
+    offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
 pub use comment::{CommentCard, LineComment};
@@ -137,6 +140,7 @@ pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Pi
 pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
 pub use form::{Fieldset, Form, FormField};
+pub use guide::{Guide, GuideStep, GuideStepState, guide_card_key, guide_step_key};
 pub use item::{Chosen, Item, ListKey};
 pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
@@ -375,7 +379,7 @@ components! {
     Banner, BarChart, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, ChatStatus, Checkbox,
     ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CommentCard, CompactionNote, ComposerChip, ComposerFold,
     ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog,
-    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, ExtensionCard, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PanelNotice, PictureDialog, Popover, Pressable, PreviewCard,
+    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, ExtensionCard, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, Guide, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, PanelNotice, PictureDialog, Popover, Pressable, PreviewCard,
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
     QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,

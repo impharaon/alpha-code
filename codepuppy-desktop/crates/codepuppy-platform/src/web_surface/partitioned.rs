@@ -30,14 +30,15 @@ use std::{fmt, fs, io};
 use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_preview::{OfficeFormat, PageFormat, PageZoom};
+use codepuppy_preview::{Drawing, Drawn, OfficeFormat, PageFormat, PageZoom};
 
+use super::drawing::{DRAWING_PAGE, drawing_page};
 use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
 use super::{
-    BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, MEDIA_PAGE_CSP, NativeWebViewBackend,
-    NavigationScope, NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie,
-    SurfacePlacement, SurfacePolicy, SurfaceSpec, ViewContainer, WebOrigin, WebSurfaceHandle, native,
-    previewed_document,
+    BackendFailure, CapturedImage, DRAWING_PAGE_CSP, DrawingFailure, HTML_PREVIEW_CSP, MCP_APP_SCHEME, MEDIA_PAGE_CSP,
+    NativeWebViewBackend, NavigationScope, NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents,
+    PartitionSpec, SessionCookie, SurfacePlacement, SurfacePolicy, SurfaceSpec, ViewContainer, WebOrigin,
+    WebSurfaceHandle, drawing_page_url, native, previewed_document,
 };
 use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, MasterKeyStore, PlatformCredentialSealer};
 use crate::crypto::{OsSecretSource, sha256};
@@ -47,6 +48,8 @@ use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner, sync
 const MAX_PARTITION_NAME: usize = 128;
 /// The file of a wallet partition with its sealed session cookie.
 const SESSION_FILE: &str = "session";
+/// How long the page that draws may take to be there.
+const LOADED_WITHIN: Duration = Duration::from_secs(20);
 
 /// The verified documents a preview may show, by the digest of their bytes.
 pub trait PreviewDocumentSource: Send + Sync {
@@ -96,7 +99,7 @@ fn media_page() -> Vec<Answer> {
 }
 
 /// The file `name` of the page of the application that is served below `page`.
-fn own_file_of_page(page: &str, name: &str, media_type: &str, csp: &str, body: Arc<[u8]>) -> Answer {
+pub(super) fn own_file_of_page(page: &str, name: &str, media_type: &str, csp: &str, body: Arc<[u8]>) -> Answer {
     let mut headers = html_headers(Some(&csp.to_owned()));
     headers.retain(|(name, _)| *name != "content-type");
     headers.push(("content-type", media_type.to_owned()));
@@ -104,7 +107,7 @@ fn own_file_of_page(page: &str, name: &str, media_type: &str, csp: &str, body: A
 }
 
 /// Where the page of the application that is served below `page` finds its file `name`.
-fn page_file_url(page: &str, name: &str) -> String {
+pub(super) fn page_file_url(page: &str, name: &str) -> String {
     format!("{}://{}/{page}/{name}", super::HTML_PREVIEW_SCHEME, super::DOCUMENT_HOST)
 }
 
@@ -187,6 +190,8 @@ pub struct PlatformWebSurfaceBackend {
     events: Mutex<Option<Arc<dyn PageEvents>>>,
     /// The folder of the page that lays out Office documents, and that page once it was read.
     office_page: OnceLock<(PathBuf, Arc<OnceLock<Option<OfficePage>>>)>,
+    /// The folder of the libraries the page that draws formulas and diagrams needs.
+    drawing_libraries: OnceLock<PathBuf>,
     /// Process-only keys, one per wallet partition and page handle, written nowhere. What an
     /// earlier run, another account or another page sealed cannot be opened here.
     keys: Arc<InMemoryMasterKeyStore>,
@@ -212,6 +217,7 @@ impl PlatformWebSurfaceBackend {
             documents: Mutex::default(),
             events: Mutex::default(),
             office_page: OnceLock::new(),
+            drawing_libraries: OnceLock::new(),
             keys: Arc::new(InMemoryMasterKeyStore::new()),
             open: Mutex::default(),
         }
@@ -266,6 +272,33 @@ impl PlatformWebSurfaceBackend {
         };
         let thread = std::thread::Builder::new().name(String::from("office-page"));
         thread.spawn(load).map(drop).map_err(|_| BackendFailure)
+    }
+
+    /// Draws formulas and diagrams with the libraries in `folder`. They are read whenever the page that does is
+    /// opened.
+    pub fn draw_with(&self, folder: PathBuf) {
+        self.drawing_libraries.set(folder).ok();
+    }
+
+    /// Whether [`SurfaceSpec::DrawingPage`] draws anything here.
+    pub fn draws_formulas(&self) -> bool {
+        self.drawing_libraries.get().is_some() && native::draws_formulas()
+    }
+
+    /// Loads the page that draws into the view `handle` and waits until it is there.
+    fn load_drawing_page(&self, handle: WebSurfaceHandle, url: &str) -> Result<(), BackendFailure> {
+        // Nobody would load it in a process that runs no events.
+        let folder = self.drawing_libraries.get().filter(|_| native::runs()).ok_or(BackendFailure)?;
+        if url != drawing_page_url() {
+            return Err(BackendFailure);
+        }
+        self.note_disk();
+        let answers = drawing_page(folder).ok_or(BackendFailure)?;
+        let (loaded, is_there) = mpsc::channel();
+        let loaded = Cell::new(Some(loaded));
+        let page = Page { url: url.to_owned(), answers, format: None, cookie: None, capture: Cell::default(), loaded };
+        native::give(Order::Load { handle, page });
+        is_there.recv_timeout(LOADED_WITHIN).map_err(|_| BackendFailure)
     }
 
     /// The pixels of the document the capture `handle` loaded last, in its [`CaptureFrame`]. Waits for
@@ -455,7 +488,8 @@ fn is_closed_profile(policy: &SurfacePolicy) -> bool {
         }
         WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
             let csp = policy.document_csp.as_deref();
-            let is_layout = policy.profile == WebSurfaceProfile::HtmlPreviewSandbox && policy.lays_out();
+            let is_preview = policy.profile == WebSurfaceProfile::HtmlPreviewSandbox;
+            let is_layout = policy.lays_out() && is_preview == (csp != Some(DRAWING_PAGE_CSP));
             policy.network == NetworkAccess::None && (csp == Some(HTML_PREVIEW_CSP) || is_layout)
         }
     };
@@ -516,6 +550,7 @@ fn own_page(policy: &SurfacePolicy) -> Option<&'static str> {
     match policy.document_csp.as_deref() {
         Some(OFFICE_LAYOUT_CSP) => Some(super::OFFICE_PAGE),
         Some(MEDIA_PAGE_CSP) => Some(super::MEDIA_PAGE),
+        Some(DRAWING_PAGE_CSP) => Some(DRAWING_PAGE),
         _ => None,
     }
 }
@@ -540,7 +575,8 @@ fn page(policy: &SurfacePolicy, document: &LoadedDocument, cookie: Option<Sessio
             answers.extend(media_page());
         }
     }
-    Page { url: document.url.clone(), answers, format, cookie, capture: Cell::default() }
+    let (capture, loaded) = Default::default();
+    Page { url: document.url.clone(), answers, format, cookie, capture, loaded }
 }
 
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
@@ -554,6 +590,23 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
 
     fn zoom(&self, handle: WebSurfaceHandle, zoom: PageZoom) {
         native::give(Order::Zoom { handle, zoom });
+    }
+
+    fn play_from(&self, handle: WebSurfaceHandle, seconds: u32) {
+        native::give(Order::PlayFrom { handle, seconds });
+    }
+
+    fn draw(&self, handle: WebSurfaceHandle, drawing: &Drawing, within: Duration) -> Result<Drawn, DrawingFailure> {
+        let is_open =
+            || self.open().surfaces.get(&handle).is_some_and(|state| own_page(&state.policy) == Some(DRAWING_PAGE));
+        if !is_open() || !native::runs() {
+            return Err(DrawingFailure::NoPage);
+        }
+        let (done, drawn) = mpsc::channel();
+        native::give(Order::Draw { handle, drawing: drawing.clone(), done });
+        // One whose page was closed meanwhile was not lost by itself.
+        let silent = |_| if is_open() { DrawingFailure::Lost } else { DrawingFailure::NoPage };
+        drawn.recv_timeout(within).map_err(silent)?
     }
 
     fn tell_app(&self, handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
@@ -591,6 +644,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // The page that draws answers who asked it.
+        let events = events.filter(|_| own_page(policy) != Some(DRAWING_PAGE));
         let store = persistent.then(|| self.store_of(name));
         native::give(Order::Create { handle, policy: Box::new(policy.clone()), store, events });
         Ok(())
@@ -600,6 +655,9 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         let policy = self.surface(handle).ok_or(BackendFailure)?.policy;
         if !policy.admits_navigation(url) {
             return Err(BackendFailure);
+        }
+        if own_page(&policy) == Some(DRAWING_PAGE) {
+            return self.load_drawing_page(handle, url);
         }
         let mut capture = None;
         let mut headers = html_headers(policy.document_csp.as_ref());

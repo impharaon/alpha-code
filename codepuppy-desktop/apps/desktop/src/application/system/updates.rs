@@ -107,6 +107,7 @@ impl HostCore {
             return false;
         }
         self.read_last_version();
+        self.read_welcome();
         if let Some(step) = self.system.updates.course.due(self.kernel.clock.monotonic()) {
             self.take_update_step(step, None).ok();
             return false;

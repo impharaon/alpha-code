@@ -9,6 +9,7 @@ use std::rc::Rc;
 use rune::{NativeView, PasteContentHandler, Tx};
 
 use crate::components::Memory;
+use crate::components::drawings::Drawings;
 use crate::render::UiIntent;
 
 /// Where the views of the operating system go in one window. A place moves, clips and hides with the
@@ -69,6 +70,22 @@ impl NativeSlots {
     /// What is pasted while a dialog is open goes to `handler`: only the dialog hears of it then, not the window.
     pub fn hear_paste(&self, handler: PasteContentHandler) {
         self.memory.hear_paste(handler);
+    }
+
+    /// Has `drawings` draw the formulas and diagrams in the answers of the window. Without it their source is
+    /// shown.
+    pub fn draw_with(&self, drawings: Rc<dyn Drawings>) {
+        self.memory.board().borrow_mut().draw_with(drawings);
+    }
+
+    /// A point of the window has so many `pixels`: what is drawn for it is as sharp as its letters.
+    pub fn set_density(&self, pixels: f32) {
+        self.memory.board().borrow_mut().set_density(pixels);
+    }
+
+    /// Whether a formula or a diagram the window shows was drawn since the window was.
+    pub fn is_stale(&self) -> bool {
+        self.memory.board().borrow().is_stale()
     }
 
     /// Whether a menu or another popup is open in the window. It is drawn under the views in the places, so

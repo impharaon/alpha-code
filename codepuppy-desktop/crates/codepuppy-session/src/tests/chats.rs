@@ -4,7 +4,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, InboxI
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 
-use super::{dir, key, session};
+use super::{account, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
@@ -105,12 +105,12 @@ fn a_chat_that_was_just_started_is_listed_and_one_nothing_is_known_of_is_not() {
     assert_eq!(titles(&sessions, &dir(), ""), ["你好"]);
 }
 
-fn kept(id: &str, title: Option<&str>, updated_ms: u64, directory: &CanonicalDirectory) -> ListedChat {
+pub(super) fn kept(id: &str, title: Option<&str>, updated_ms: u64, directory: &CanonicalDirectory) -> ListedChat {
     let (session, title) = (session(id), title.map(str::to_owned));
     ListedChat { session, title, updated_ms, directory: directory.clone(), project: None }
 }
 
-fn list(sessions: &mut SessionService, chats: Vec<ListedChat>) {
+pub(super) fn list(sessions: &mut SessionService, chats: Vec<ListedChat>) {
     sessions.apply(Command::ChatsListed(ChatListing { chats, ..ChatListing::default() })).unwrap();
 }
 
@@ -222,7 +222,7 @@ fn what_was_read_goes_with_the_account_and_nothing_else() {
     sessions.apply(Command::EditDraft { key: draft.clone(), text: String::from("还没发") }).unwrap();
     assert!(sessions.snapshot().timeline(&session("ses_a")).is_some());
 
-    sessions.apply(Command::AccountChanged).unwrap();
+    sessions.apply(Command::AccountChanged(account("b"))).unwrap();
     let after = sessions.snapshot();
     assert!(after.timelines.is_empty());
     assert_eq!(after.chat_name(&session("ses_a")), None, "that name was the first thing said there");

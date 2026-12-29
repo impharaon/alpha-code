@@ -2149,6 +2149,19 @@ fn a_command_whose_answer_is_lost_is_looked_for_and_runs_once() {
     assert_eq!((receipt.held_back, chat.lock().unwrap().ran), (Some(HeldBack::CommandUnread), 1));
 }
 
+/// Of a command it is known before it goes out whether it is a prompt of a connector that runs. A name that only looks
+/// like one is none.
+#[test]
+fn a_prompt_of_a_connector_is_known_as_one() {
+    let chat = Arc::new(Mutex::new(ChatNow { messages: vec![said("msg_0a")], ..ChatNow::default() }));
+    let server = chat_server(&chat);
+    let engine = external(&server);
+    let by_connector = |name: &str| engine.before_command(&submission(), name).unwrap().by_connector;
+    assert_eq!(["my_docs:ask", "off:ask", "review"].map(by_connector), [true, false, false]);
+    chat.lock().unwrap().is_new = true;
+    assert!(by_connector("my_docs:ask"), "a chat may begin with it");
+}
+
 /// What counts as left by a command: a message of the user that this application did not send, a notice that names
 /// it, or the chat of a subagent under its name.
 #[test]

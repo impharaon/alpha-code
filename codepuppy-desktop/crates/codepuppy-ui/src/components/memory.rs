@@ -13,6 +13,7 @@ use super::ChatScroll;
 use super::changes::{Changes, Notes, Written};
 use super::clock::{Clock, Says};
 use super::code::Document;
+use super::drawings::{Board, Drawing, DrawingState};
 use crate::DiffRow;
 use crate::render::UiIntent;
 
@@ -56,6 +57,8 @@ struct Held {
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
     /// What the window does with what is pasted.
     paste: Option<PasteContentHandler>,
+    /// The formulas and diagrams in its answers. What becomes of one is not up to the rest of the memory.
+    board: Rc<RefCell<Board>>,
 }
 
 thread_local! {
@@ -76,6 +79,20 @@ impl Memory {
     /// What the window does with what is pasted.
     pub fn paste(&self) -> Option<PasteContentHandler> {
         self.0.borrow().paste.clone()
+    }
+
+    pub fn board(&self) -> Rc<RefCell<Board>> {
+        Rc::clone(&self.0.borrow().board)
+    }
+
+    /// What there is of `drawing`; `None` where nobody draws.
+    pub fn find(&self, drawing: &Drawing) -> Option<DrawingState> {
+        self.board().borrow().find(drawing)
+    }
+
+    /// How many pixels a point has in the window, in hundredths.
+    pub fn density(&self) -> u16 {
+        self.board().borrow().density()
     }
 
     pub fn is_open(&self, key: &str) -> bool {
@@ -156,7 +173,7 @@ impl Memory {
 
     /// A digest of what things in `key` are drawn by besides what the page gave: which button says that it
     /// copied, how a table is sorted and how wide its cells are, how large a drawing is and which of its bars is
-    /// under the pointer.
+    /// under the pointer, and what there is of its formulas and diagrams.
     pub fn digest_in(&self, key: &str) -> u64 {
         fn within<'a, T>(all: &'a BTreeMap<String, T>, key: &'a str) -> impl Iterator<Item = (&'a String, &'a T)> {
             all.range(key.to_owned()..).take_while(move |(name, _)| name.starts_with(key))
@@ -168,6 +185,7 @@ impl Memory {
         within(&held.zoomed, key).for_each(|zoomed| zoomed.hash(&mut digest));
         within(&held.pointed, key).for_each(|pointed| pointed.hash(&mut digest));
         within(&held.widths, key).for_each(|(name, width)| (name, width.to_bits()).hash(&mut digest));
+        held.board.borrow().news(key).hash(&mut digest);
         digest.finish()
     }
 
@@ -209,6 +227,7 @@ impl Memory {
 
     /// The window is drawn again, at `now`.
     pub fn redrawn(&self, now: i64) {
+        self.board().borrow_mut().redrawn();
         self.0.borrow_mut().clock.redrawn(now);
     }
 

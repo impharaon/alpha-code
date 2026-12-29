@@ -2,6 +2,7 @@
 
 use super::item::item_key;
 use super::*;
+use crate::Tone;
 
 fn models() -> Vec<Item> {
     vec![
@@ -353,6 +354,75 @@ fn a_large_picture_is_seen_whole() {
     assert_eq!((width, height), (60.0, 40.0), "a small one is as large as it is");
     press_key(&mut rt, Key::Escape);
     assert_eq!(sent(&mut rt), [choose("test/close", 0)]);
+}
+
+/// It opens by itself, over whatever the user was about to do.
+#[test]
+fn a_guide_says_how_far_each_step_is_and_is_left_by_its_own_ways_alone() {
+    let guide = |states: [GuideStepState; 3], said: Option<&str>| {
+        let steps = ["登录账号", "选择模型", "打开项目"].into_iter().zip(states);
+        let steps = steps.map(|(words, state)| GuideStep::new(text(words), state)).collect();
+        nodes![
+            Guide::new("test/guide", text("欢迎"), steps)
+                .description(text("三步开始"))
+                .close(("test/close", 0))
+                .children(
+                    said.map(|said| InlineNotice::new("test/said", Tone::Danger, text(said)).into())
+                        .into_iter()
+                        .collect()
+                )
+                .footer(nodes![
+                    Button::primary("test/go", text("登录")).wide().press("sample.go"),
+                    Button::ghost("test/skip", text("跳过")).press("sample.cancel"),
+                ])
+        ]
+    };
+    let steps = |rt: &Runtime<Window>| {
+        [0, 1, 2].map(|index| read(rt, &guide_step_key("test/guide", index)).label().unwrap_or_default().to_owned())
+    };
+    let first = [GuideStepState::Now, GuideStepState::Later, GuideStepState::Later];
+    let mut rt = window(guide(first, Some("在浏览器中登录")));
+    let card = read(&rt, "test/guide");
+    assert_eq!((card.role(), card.label(), card.description()), (A11yRole::Dialog, Some("欢迎"), Some("三步开始")));
+    assert_eq!(steps(&rt), ["登录账号 进行中", "选择模型", "打开项目"]);
+    let across = |key: &str| {
+        let [left, _, width, _] = element(&rt, key).rect;
+        (left + width / 2.0, width)
+    };
+    let ((go, card_wide), (said, said_wide), (skip, _)) = (across("test/go"), across("test/said"), across("test/skip"));
+    assert!((said_wide - card_wide).abs() < 1.0, "{said_wide} of {card_wide}: what is said has the whole card");
+    assert!((said - go).abs() < 1.0 && (skip - go).abs() < 1.0, "each in the middle: {said}, {skip} and {go}");
+    let [_, top, _, height] = element(&rt, "test/said").rect;
+    let last = element(&rt, &guide_step_key("test/guide", 2)).rect;
+    assert!(last[1] + last[3] <= top && top + height <= element(&rt, "test/go").rect[1], "between them");
+
+    // The keyboard is on none of its buttons, and a press beside it is not one of them either.
+    assert_eq!(focused(&rt), Some(guide_card_key("test/guide")));
+    press_key(&mut rt, Key::Enter);
+    press_outside(&mut rt);
+    assert_eq!(sent(&mut rt), []);
+    press_key(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt).as_deref(), Some("test/go"));
+    press_key(&mut rt, Key::Enter);
+    press_at(&mut rt, "test/skip");
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(
+        sent(&mut rt),
+        [UiIntent::Command("sample.go"), UiIntent::Command("sample.cancel"), choose("test/close", 0)]
+    );
+
+    show(&mut rt, guide([GuideStepState::Done, GuideStepState::Now, GuideStepState::Later], None));
+    assert_eq!(steps(&rt), ["登录账号 已完成", "选择模型 进行中", "打开项目"]);
+
+    // What comes to be said meanwhile takes nothing from whoever is at a button.
+    let mut rt = window(guide(first, None));
+    press_key(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt).as_deref(), Some("test/go"));
+    show(&mut rt, guide(first, Some("没有打开浏览器")));
+    assert_eq!(focused(&rt).as_deref(), Some("test/go"));
+    press_key(&mut rt, Key::Enter);
+    press_at(&mut rt, "test/go");
+    assert_eq!(sent(&mut rt), [UiIntent::Command("sample.go"); 2]);
 }
 
 #[test]

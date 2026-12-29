@@ -584,6 +584,125 @@ fn a_document_is_laid_out_in_the_view_and_its_text_shown_when_that_fails() {
     assert!(matches!(status(&service), PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(_), .. })));
 }
 
+const DECK: &[u8] = include_bytes!("../samples/python-pptx.pptx");
+
+fn slides_of(outcome: &Outcome) -> Option<SlidesJob> {
+    outcome.effects.iter().find_map(|effect| match effect {
+        Effect::DrawSlides(job) => Some(job.clone()),
+        _ => None,
+    })
+}
+
+/// Which document stands for the presentation in the view, and whether that is waited for.
+fn slides_shown(service: &PreviewService) -> Option<(Sha256Digest, OfficeFormat, bool)> {
+    let pane = service.pane(WINDOW).unwrap();
+    match pane.status {
+        PreviewStatus::Ready(ReadyPreview {
+            kind: ContentKind::OfficeDocument { format: OfficeFormat::Pptx },
+            content: Some(content),
+            body: PreviewBody::Web { target: NativeTarget::Document { digest, format, .. }, .. },
+        }) => {
+            assert_eq!(content.digest, Sha256Digest::hash_bytes(DECK), "what the user opened stays what it is");
+            let Some(PageFormat::Office(format)) = format else { panic!("{format:?}") };
+            Some((digest, format, pane.laying_out == Some(digest)))
+        }
+        _ => None,
+    }
+}
+
+/// The page lays them out at once, and nobody waits for the program. What it made takes that place, whatever it says
+/// of the presentation stays, and a view that cannot show it is no reason to show less than before.
+#[test]
+fn slides_are_shown_as_an_office_program_draws_them_once_it_did() {
+    let adapter = Adapter::default();
+    let chunks = serve_file(&adapter, "deck.pptx", DECK);
+    let (deck, pages) = (Sha256Digest::hash_bytes(DECK), DrawnSlides::of(b"%PDF-1.7 slides".to_vec()).unwrap());
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(PageFormat::all().collect());
+    let ended = |source_digest, is_drawn| Command::LayoutEnded { window: WINDOW, source_digest, is_drawn };
+    let drawn = |request, pages| Command::SlidesDrawn { window: WINDOW, request, pages };
+    let is_held = |service: &PreviewService, digest| service.document(&digest).is_some();
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("deck.pptx")));
+    let job = slides_of(&deliver(&mut service, &adapter, request.clone(), &chunks)).unwrap();
+    assert_eq!((job.folder, job.file.to_str()), (root(), Some("/Users/a/repo/deck.pptx")));
+    assert_eq!((job.source_digest, slides_shown(&service)), (deck, Some((deck, OfficeFormat::Pptx, true))));
+    service.apply(ended(deck, true), &adapter).unwrap();
+    service.apply(Command::Zoom { window: WINDOW, zoom: PageZoom::Percent(130) }, &adapter).unwrap();
+    let place = Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() };
+    service.apply(place, &adapter).unwrap();
+
+    // What was made for an earlier one is none of its.
+    service.apply(drawn(PreviewRequestId::new(99), Some(pages.clone())), &adapter).unwrap();
+    assert_eq!(slides_shown(&service), Some((deck, OfficeFormat::Pptx, false)));
+    service.apply(drawn(job.request, Some(pages.clone())), &adapter).unwrap();
+    assert_eq!(slides_shown(&service), Some((pages.digest(), OfficeFormat::Pdf, true)));
+    assert!(is_held(&service, pages.digest()) && is_held(&service, deck), "the view loads the one");
+    let pane = service.pane(WINDOW).unwrap();
+    assert_eq!((pane.zoom, pane.native.placement), (PageZoom::FitWidth, None));
+    service.apply(ended(pages.digest(), true), &adapter).unwrap();
+    assert_eq!(slides_shown(&service), Some((pages.digest(), OfficeFormat::Pdf, false)));
+
+    // It cannot be shown after all, and then the page cannot lay them out either.
+    service.apply(ended(pages.digest(), false), &adapter).unwrap();
+    assert_eq!(slides_shown(&service), Some((deck, OfficeFormat::Pptx, true)));
+    assert!(!is_held(&service, pages.digest()));
+    let text = conversion_of(&service.apply(ended(deck, false), &adapter).unwrap());
+    assert_eq!((text.source_digest, text.format), (deck, OfficeFormat::Pptx));
+
+    // The page fails first: that is said only once the program made none.
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("deck.pptx")));
+    let job = slides_of(&deliver(&mut service, &adapter, request, &chunks)).unwrap();
+    assert_eq!(service.apply(ended(deck, false), &adapter).unwrap(), Outcome::default());
+    assert_eq!(slides_shown(&service), Some((deck, OfficeFormat::Pptx, true)));
+    conversion_of(&service.apply(drawn(job.request, None), &adapter).unwrap());
+    let PreviewStatus::Converting { format: OfficeFormat::Pptx, .. } = status(&service) else { panic!("no text") };
+
+    // Without any the layout of the page stays, and nothing is said.
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("deck.pptx")));
+    let job = slides_of(&deliver(&mut service, &adapter, request, &chunks)).unwrap();
+    service.apply(ended(deck, true), &adapter).unwrap();
+    assert_eq!(service.apply(drawn(job.request, None), &adapter).unwrap(), Outcome::default());
+    assert_eq!(slides_shown(&service), Some((deck, OfficeFormat::Pptx, false)));
+}
+
+#[test]
+fn an_office_program_draws_only_slides_that_are_shown_and_can_be() {
+    let adapter = Adapter::default();
+    let chunks = serve_file(&adapter, "deck.pptx", DECK);
+    serve_file(&adapter, "notes.md", b"# notes");
+    let of_a_run = artifact("job_1", "art_job_1_0_eeeeeeee");
+    serve_artifact(&adapter, &of_a_run, "deck.pptx", DECK, 1);
+    let asks = |service: &mut PreviewService, resource| {
+        let (request, _) = fetch_of(&open(service, &adapter, resource));
+        slides_of(&deliver(service, &adapter, request, &chunks))
+    };
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(vec![PageFormat::Office(OfficeFormat::Pptx)]);
+    assert_eq!(asks(&mut service, file("deck.pptx")), None, "no view shows the pages");
+    service.lay_out_documents(PageFormat::all().collect());
+    assert_eq!(asks(&mut service, of_a_run), None, "it is no file of this computer");
+
+    let leaves: [(&str, Command); 5] = [
+        ("another file", Command::Open { window: WINDOW, resource: file("notes.md") }),
+        ("the same again", Command::Open { window: WINDOW, resource: file("deck.pptx") }),
+        ("back", Command::Back { window: WINDOW }),
+        ("closed", Command::Close { window: WINDOW }),
+        ("the window goes", Command::CloseWindow { window: WINDOW }),
+    ];
+    for (how, leaves) in leaves {
+        let job = asks(&mut service, file("deck.pptx")).unwrap();
+        assert!(!job.cancel.is_cancelled());
+        let left = service.apply(leaves, &adapter).unwrap();
+        assert!(job.cancel.is_cancelled(), "{how}");
+        assert!(left.effects.contains(&Effect::CancelConversion { window: WINDOW, request: job.request }), "{how}");
+        let pages = DrawnSlides::of(b"%PDF-1.7 slides".to_vec());
+        let late = Command::SlidesDrawn { window: WINDOW, request: job.request, pages };
+        assert_eq!(service.apply(late, &adapter).unwrap(), Outcome::default(), "{how}");
+    }
+    assert_eq!(DrawnSlides::of(b"<html>".to_vec()), None);
+}
+
 #[test]
 fn a_recording_is_played_by_the_view_and_read_only_where_there_is_one() {
     let adapter = Adapter::default();
@@ -680,6 +799,83 @@ fn a_recording_is_over_once_its_page_is_left_and_there_again_on_the_way_back() {
     assert!(service.apply(page(true), &adapter).unwrap().effects.is_empty(), "nothing is read again");
 }
 
+/// A time is told to the view once, and not before there is something to play. Whoever goes on to something else is not
+/// played to later.
+#[test]
+fn a_time_waits_until_the_recording_is_there_and_goes_with_it() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(PageFormat::all().collect());
+    let bytes = b"\0\0\0\x18ftypmp42";
+    let film = artifact("job_1", "art_job_1_0_eeeeeeee");
+    let chunks = serve_artifact(&adapter, &film, "demo.mp4", bytes, 1);
+    let page = |shown| Command::ShowPage { window: WINDOW, shown };
+    let press = |seconds| Command::PlayFrom { window: WINDOW, seconds };
+    let laid_out =
+        |is_drawn| Command::LayoutEnded { window: WINDOW, source_digest: Sha256Digest::hash_bytes(bytes), is_drawn };
+    let played = |outcome: Outcome| {
+        let told = outcome.effects.into_iter().filter_map(|effect| match effect {
+            Effect::PlayFrom { window: WINDOW, seconds } => Some(seconds),
+            _ => None,
+        });
+        told.collect::<Vec<_>>()
+    };
+    let none = Vec::<u32>::new();
+    assert!(!service.has_recording(WINDOW));
+    assert_eq!(played(service.apply(press(5), &adapter).unwrap()), none, "nothing is open");
+
+    // It is pressed while all of it is still on its way, once more, and then again where it was.
+    let opened = open(&mut service, &adapter, film.clone());
+    assert!(service.has_recording(WINDOW));
+    assert_eq!(played(service.apply(press(5), &adapter).unwrap()), none);
+    assert_eq!(played(deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks)), none);
+    assert_eq!(played(service.apply(press(750), &adapter).unwrap()), none);
+    assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), [750], "the last one counts");
+    assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), none, "it is told once");
+    assert_eq!(played(service.apply(press(750), &adapter).unwrap()), [750]);
+
+    // On the way back it is read again first.
+    service.apply(page(false), &adapter).unwrap();
+    assert!(service.has_recording(WINDOW), "a press goes back to it");
+    assert_eq!(played(service.apply(press(9), &adapter).unwrap()), none);
+    let back = service.apply(page(true), &adapter).unwrap();
+    deliver(&mut service, &adapter, fetch_of(&back).0, &chunks);
+    assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), [9]);
+
+    // Left before it was there, or another file by then: nothing begins to play by itself.
+    for left in [true, false] {
+        service.apply(page(false), &adapter).unwrap();
+        let back = service.apply(page(true), &adapter).unwrap();
+        service.apply(press(20), &adapter).unwrap();
+        let mut read = fetch_of(&back).0;
+        if left {
+            // What is on its way goes on: there is no other read.
+            service.apply(page(false), &adapter).unwrap();
+            service.apply(page(true), &adapter).unwrap();
+        } else {
+            deliver(&mut service, &adapter, read, &chunks);
+            read = fetch_of(&open(&mut service, &adapter, film.clone())).0;
+        }
+        deliver(&mut service, &adapter, read, &chunks);
+        assert_eq!(played(service.apply(laid_out(true), &adapter).unwrap()), none, "left: {left}");
+    }
+
+    // One the system cannot play has no place to go to.
+    service.apply(page(false), &adapter).unwrap();
+    let back = service.apply(page(true), &adapter).unwrap();
+    service.apply(press(20), &adapter).unwrap();
+    deliver(&mut service, &adapter, fetch_of(&back).0, &chunks);
+    assert_eq!(played(service.apply(laid_out(false), &adapter).unwrap()), none);
+    assert!(!service.has_recording(WINDOW));
+    // Neither has a picture that moves, which has the same view.
+    let bytes = b"GIF89a\x01\0\x01\0\x80\0\0";
+    let picture = artifact("job_1", "art_job_1_0_ffffffff");
+    let chunks = serve_artifact(&adapter, &picture, "spin.gif", bytes, 1);
+    let opened = open(&mut service, &adapter, picture);
+    deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks);
+    assert!(!service.has_recording(WINDOW));
+}
+
 #[test]
 fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
     let adapter = Adapter::default();
@@ -696,12 +892,15 @@ fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
             deliver(service, &adapter, fetch_of(&opened).0, &chunks);
             status(service)
         };
-        let is_named = |shown: PreviewStatus| {
-            let body = PictureState::NotDecoded;
-            matches!(shown, PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Image { picture, .. }, .. }) if picture == body)
+        // The picture one that moves begins with is decoded, and of a drawing its words are told.
+        let is_there = |shown: PreviewStatus| {
+            let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Image { picture, .. }, .. }) = shown else {
+                return false;
+            };
+            matches!((format, picture), (MediaFormat::Gif, PictureState::Decoding(_)) | (_, PictureState::NotDecoded))
         };
         service.lay_out_documents(Vec::new());
-        assert!(is_named(show(&mut service)), "{name}: nothing here draws it");
+        assert!(is_there(show(&mut service)), "{name}: no page shows it");
         service.lay_out_documents(PageFormat::all().collect());
         let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { target, .. }, .. }) = show(&mut service)
         else {
@@ -711,7 +910,7 @@ fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
         assert_eq!(shown, Some(PageFormat::Media(format)));
         let failed = Command::LayoutEnded { window: WINDOW, source_digest: digest, is_drawn: false };
         service.apply(failed, &adapter).unwrap();
-        assert!(is_named(status(&service)), "{name} is named when the view could not show it");
+        assert!(is_there(status(&service)), "{name}: the view could not show it");
     }
 
     // AVIF uses the platform media view when available, and reports Unsupported otherwise.

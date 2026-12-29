@@ -33,12 +33,14 @@ test("the parts of the services are named with their licences, each once", () =>
     python("classified", "License: see the file\nClassifier: Topic :: Office\nClassifier: License :: OSI Approved :: MIT License"),
     python("in-words", "License: BSD, see the file"),
     file("video-mcp/licenses.json", `{"licences":[{"name":"part","file":"part.txt","provenanceUrl":"https://example.org/part"}]}`),
+    file(ENGINE_FILES.drawingComponents, `[{"name":"@some/one","version":"1.0.0","license":"MIT"},{"name":"drawer","version":"3.0.0","license":"(MPL-2.0 OR Apache-2.0)"}]`),
   ], read)
   const said = Object.fromEntries(made.filter((one) => !one["bom-ref"].startsWith("service:") || one.name === "part").map((one) => [one["bom-ref"], one.licenses]))
   expect(said).toEqual({
     "pkg:npm/%40some/one@1.0.0": [{ license: { id: "MIT" } }],
     "pkg:npm/both@2.0.0": [{ expression: "(MIT OR GPL-3.0-or-later)" }],
     "pkg:npm/before-spdx@0.1.0": [{ license: { name: "Apache 2.0" } }],
+    "pkg:npm/drawer@3.0.0": [{ expression: "(MPL-2.0 OR Apache-2.0)" }],
     "pkg:pypi/says-it@1.0": [{ license: { id: "BSD-3-Clause" } }],
     "pkg:pypi/classified@1.0": [{ license: { name: "MIT License" } }],
     "pkg:pypi/in-words@1.0": [{ license: { name: "BSD, see the file" } }],

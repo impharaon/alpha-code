@@ -1,9 +1,9 @@
 //! External networking: one HTTP exchange ([`http`]), the browser launcher ([`browser`]), and the
 //! domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
 //! cloud domain's direct HTTP transport ([`cloud`]) with its file uploads ([`upload`]), and
-//! the platform's lists of models ([`catalog`]). [`probe`] asks a model service whether it answers. URLs
-//! and paths are this layer's; the domains name routes and editions only. [`user_proxy`] is the proxy the
-//! user has set up.
+//! the platform's lists of models ([`catalog`]). [`probe`] asks a model service whether it answers, and
+//! [`pictures`] loads what an answer shows of the web. URLs and paths are this layer's; the domains name routes
+//! and editions only. [`user_proxy`] is the proxy the user has set up.
 
 pub mod account;
 pub mod browser;
@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod cloud;
 pub mod files;
 pub mod http;
+pub mod pictures;
 pub mod probe;
 mod proxy_script;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub use http::{
     CurlHttpsClient, DEFAULT_RESPONSE_CAP, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
     LoopbackHttpClient, RequestError, SystemHttpClient, TransportFailure,
 };
+pub use pictures::{PictureFilePort, WebPictures, picture_name};
 pub use probe::{ModelApi, ProbeFailure, ProbeTarget, ServiceProbe};
 pub use upload::UploadSourcePort;
 pub use user_proxy::{ProxyUnread, UserProxy, user_proxy};
@@ -76,6 +78,11 @@ pub fn file_address(path: &std::path::Path) -> Option<String> {
 
 /// What [`percent_encode`] was given; `None` for a text it never returns.
 pub(crate) fn percent_decode(text: &str) -> Option<String> {
+    String::from_utf8(percent_decoded(text)?).ok()
+}
+
+/// The bytes that `text` writes out with `%`; `None` where one is broken off.
+fn percent_decoded(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let [byte, after @ ..] = rest {
@@ -89,7 +96,7 @@ pub(crate) fn percent_decode(text: &str) -> Option<String> {
         out.push(u8::try_from(digit(*high)? * 16 + digit(*low)?).ok()?);
         rest = after;
     }
-    String::from_utf8(out).ok()
+    Some(out)
 }
 
 #[cfg(test)]

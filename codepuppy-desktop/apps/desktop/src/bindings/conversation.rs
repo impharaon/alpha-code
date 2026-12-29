@@ -17,6 +17,7 @@ use codepuppy_contracts::session::{
     InstallCall, PromptDelivery,
 };
 use codepuppy_engine::connector_runtime::{ConnectorTask, TaskConnection, TaskStatus};
+use codepuppy_engine::life::Delay;
 use codepuppy_models::catalog_wire::ByokCatalogEntryV2;
 use codepuppy_models::service::CatalogFacts;
 use codepuppy_models::{ListFailure, ModelChoice, Payer, PlatformAccess, Snapshot as ModelsSnapshot};
@@ -37,10 +38,10 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay, OnItsWayPlace, ScrollAnchor,
-    SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Called, CalledOf, DraftKey, Elicitation, ElicitationState, Helper, MovingChat, OnItsWay,
+    OnItsWayPlace, ScrollAnchor, SetAside, Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook, Picture};
+use codepuppy_ui::components::{CallLook, ChatStatus, OfferIcon, OfferLook, Picture, QuestionCall};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use codepuppy_workspace::{HowMuch, TurnFile};
@@ -49,10 +50,11 @@ use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, ChatView, CheckpointView, ChipStatus, ConnectorCallView,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, FileMuch, HelperView, InlineApprovalView,
-    InstallView, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView,
-    ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView, SubagentModelView, SubmissionState,
-    TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView,
-    ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps, WaitsFor,
+    InstallView, LateEngine, ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView,
+    OffersView, ParentView, ProviderView, PurseView, QueuedPromptView, RetryView, SendingView, SubagentModelView,
+    SubmissionState, TaskStateView, TaskView, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView,
+    TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnErrorView, TurnFileView, TurnView, ViewProps,
+    WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -319,15 +321,37 @@ fn model_name(models: &ModelsSnapshot, model: &EngineModelRef) -> String {
     known.unwrap_or_else(|| model.model_id.as_str().to_owned())
 }
 
-/// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
-fn timeline_row(row: TimelineRow<'_>, chat: &SessionId, calls: Calls<'_>, is_writing: bool) -> TimelineRowView {
+/// What a page shows of `row`, which the turn that runs still writes if `is_writing`. It `called` something if the
+/// user did.
+fn timeline_row(
+    row: TimelineRow<'_>,
+    called: Option<Called<'_>>,
+    chat: &SessionId,
+    calls: Calls<'_>,
+    is_writing: bool,
+) -> TimelineRowView {
     TimelineRowView {
         part: row.part.id.clone(),
         message: row.message.id.clone(),
         is_users: row.message.role == MessageRole::User,
         begins_turn: row.begins_turn(),
-        item: timeline_item(row, chat, calls, is_writing),
+        item: match (&row.part.content, called) {
+            (PartContent::Text(text), Some(called)) => question_call(called, &text.text),
+            _ => timeline_item(row, chat, calls, is_writing),
+        },
     }
+}
+
+/// What `called` was and the text that was made of it.
+fn question_call(called: Called<'_>, made: &str) -> TimelineItemView {
+    let (made, comments) = codepuppy_session::said(made);
+    let look = match called.of {
+        CalledOf::Command => CallLook::Command,
+        CalledOf::Skill => CallLook::Skill,
+        CalledOf::Connector => CallLook::Connector,
+    };
+    let call = QuestionCall { look, name: called.name.to_owned(), said: called.said.to_owned() };
+    TimelineItemView::Called { call, made: made.to_owned(), comments }
 }
 
 const fn time(span: Span) -> TimeView {
@@ -567,7 +591,9 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let shown = rows.into_iter().enumerate().map(|(index, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
-        timeline_row(row, &viewport.session, calls, is_writing)
+        let called = Some(row.message).filter(|message| message.role == MessageRole::User);
+        let called = called.and_then(|message| session.called(message));
+        timeline_row(row, called, &viewport.session, calls, is_writing)
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -582,6 +608,11 @@ fn agent_view(id: &str) -> AgentView {
         None if id == PLAN_AGENT => AgentView::Plan,
         None => AgentView::Named(id.to_owned()),
     }
+}
+
+/// The engine that is late, and since when.
+pub const fn late_engine((delay, since): (Delay, UtcTimestamp)) -> LateEngine {
+    LateEngine { since: since.epoch_millis(), is_another: delay.is_another, is_stuck: delay.is_stuck }
 }
 
 /// The time of day `at` where the user is, `ahead` minutes east of Greenwich.
@@ -1452,7 +1483,7 @@ mod tests {
         let asked = |time| MessageFacts { time, ..MessageFacts::default() };
         let wrote = |time, agent: &str, model: &str, tokens| {
             let (agent, model) = (Some(agent.to_owned()), Some(deepseek(model)));
-            MessageFacts { time, agent, model, tokens }
+            MessageFacts { time, agent, model, tokens, ..MessageFacts::default() }
         };
         let tokens = TokenCount { input: 500, output: 100, reasoning: 17, cache_read: 1_500, cache_write: 0 };
         let chat = chat(
@@ -1484,7 +1515,7 @@ mod tests {
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
             };
-            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
+            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             let left = |opened: &MessageId, _: &[String]| {
                 let much = [Some(HowMuch::Bytes(9)), Some(HowMuch::Lines { added: 0, removed: 2 })];
@@ -1633,7 +1664,7 @@ mod tests {
                 child_waits: &|_| false,
                 installs: &|_| panic!("no call of it installs anything"),
             };
-            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, chat.session_id(), calls, false));
+            let rows = chat.rows(0..2).into_iter().map(|row| timeline_row(row, None, chat.session_id(), calls, false));
             let mut page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             say_when_plans_return(&mut page, |_| 480, &I18nCatalog::new(Locale::ZhCn));
             assert_eq!(retries(&chat), Some(RetryView { attempt: 3, cause: Some(FailureCause::TooOften) }));

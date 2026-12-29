@@ -23,15 +23,19 @@ use std::time::Instant;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_engine::configuration::InEffect;
+use codepuppy_engine::{ConfigDiagnostic, retired_spellings};
 use codepuppy_settings::{
     CapabilityDocument, CapabilityDraft, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
+use codepuppy_ui::I18nCatalog;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use super::HostError;
 use super::memory_worker::MemorySyncOutcome;
-use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view, set_new_chat_model};
+use crate::bindings::settings::{
+    DesktopSettings, SettingsEffect, apply, capability_view, configuration_fault, set_new_chat_model,
+};
 use crate::composition::local::MemoryContext;
 use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError, WriteGate};
 
@@ -154,6 +158,8 @@ pub struct CapabilityDesk {
     service: Option<Arc<DesktopCapabilities>>,
     /// The document as last read; `None` until a window asked for it.
     stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
+    /// What the engine is not given of it.
+    ignored: Vec<ConfigDiagnostic>,
     /// The texts on their way to the disk.
     saving: Vec<(WindowId, String)>,
 }
@@ -175,17 +181,15 @@ impl CapabilityDesk {
         self.stored.as_ref().map(|stored| capability_view(stored, draft, saving, file, in_effect))
     }
 
-    /// Whether what was last read has no effect: the engine goes on with the last one it could use.
-    pub fn is_broken(&self) -> bool {
-        match &self.stored {
-            None => false,
-            Some(Ok(stored)) => !stored.is_usable,
-            Some(Err(_)) => true,
-        }
+    /// Why what was last read has no effect, or not all of it: the engine goes on with the last one it could use, or
+    /// without the parts it does not know.
+    pub fn fault(&self, catalog: &I18nCatalog) -> Option<String> {
+        configuration_fault(self.stored.as_ref()?, &self.ignored, catalog)
     }
 
     /// The document was read again.
     pub fn read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>) {
+        self.ignored = found.as_ref().map(|document| retired_spellings(&document.text)).unwrap_or_default();
         self.stored = Some(found);
     }
 

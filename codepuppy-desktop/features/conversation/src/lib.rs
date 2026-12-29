@@ -35,7 +35,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
-    OfferLook, Picture, PictureRoute, TaskList, Text, markdown_block, markdown_link,
+    OfferLook, Picture, PictureRoute, QuestionCall, TaskList, Text, markdown_block, markdown_link, markdown_pictures,
 };
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, DrawnFor, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
@@ -77,8 +77,12 @@ const STEPS: &str = "conversation/steps";
 const VIEWS: &str = "conversation/views";
 const CONNECTOR_TASKS: &str = "conversation/connector-tasks";
 const LINKS: &str = "conversation/links";
-/// The blocks of an answer that open by themselves.
+/// The blocks of an answer that open by themselves, those whose numbers are kept as a file, and its pictures.
 const FIGURES: &str = "conversation/figures";
+const TABLES: &str = "conversation/tables";
+const PICTURES: &str = "conversation/pictures";
+/// The times in the texts, which a recording plays from.
+const TIMES: &str = "conversation/times";
 const FILES: &str = "conversation/files";
 /// What a step made or began.
 const OPENS: &str = "conversation/opens";
@@ -153,6 +157,9 @@ const NAME_FILES_COMMAND: &str = "conversation.files.name";
 /// The way to the extensions.
 pub const PLUGINS: &str = "conversation/plugins";
 const PLUGINS_COMMAND: &str = "conversation.plugins";
+/// The button that has another engine take the place of one that does not answer.
+pub const RESTART_ENGINE: &str = "conversation/restart-engine";
+const RESTART_ENGINE_COMMAND: &str = "conversation.engine.restart";
 /// The button that reads a chat again.
 pub const READ_AGAIN: &str = "conversation/read-again";
 const READ_AGAIN_COMMAND: &str = "conversation.read-again";
@@ -218,6 +225,17 @@ pub enum ExecutionView {
     Disconnected {
         pending_reconcile: bool,
     },
+}
+
+/// An engine that does not come in good time, or says nothing any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LateEngine {
+    /// Since when it is waited for, in milliseconds since the epoch.
+    pub since: i64,
+    /// It takes the place of another one.
+    pub is_another: bool,
+    /// It has been so long that the user is offered to have it started anew.
+    pub is_stuck: bool,
 }
 
 /// Whose tool it is, as the host verified it (ADR-041).
@@ -395,6 +413,12 @@ pub enum TimelineItemView {
     /// What the user wrote, which may be nothing, and the comments on lines of the changes that went along.
     Commented {
         text: String,
+        comments: Vec<SentComment>,
+    },
+    /// What was called by the name after a `/`, what was said to it and the text that was made of that.
+    Called {
+        call: QuestionCall,
+        made: String,
         comments: Vec<SentComment>,
     },
     AssistantText {
@@ -785,8 +809,12 @@ pub struct ViewProps {
     pub helpers: Vec<HelperView>,
     /// Whom this chat works for, when it is a subagent's.
     pub parent: Option<ParentView>,
-    /// What the user configured has no effect.
-    pub is_unconfigured: bool,
+    /// Why what the user configured has no effect, or not all of it.
+    pub unconfigured: Option<String>,
+    /// The engine, while it is late. That is said where something on the page waits for it.
+    pub late: Option<LateEngine>,
+    /// Whether there is a recording in the preview of this window, which plays from a time an answer names.
+    pub has_recording: bool,
 }
 
 impl ViewProps {
@@ -840,7 +868,9 @@ impl ViewProps {
             elicitation: None,
             helpers: Vec::new(),
             parent: None,
-            is_unconfigured: false,
+            unconfigured: None,
+            late: None,
+            has_recording: false,
         }
     }
 
@@ -943,6 +973,15 @@ pub enum FeatureAction {
         info: String,
         source: String,
     },
+    /// Keep the numbers of a table or a chart as a file: the answer it is in, and what its button sent.
+    SaveTable {
+        text: String,
+        number: usize,
+    },
+    /// Keep the picture of an answer as a file: where the answer says it is.
+    SavePicture(String),
+    /// Play the recording in the preview from this second on.
+    PlayFrom(u32),
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -1031,6 +1070,9 @@ impl FeatureAction {
             Self::ReconcileNow
             | Self::OpenPreview(_)
             | Self::OpenBlock { .. }
+            | Self::SaveTable { .. }
+            | Self::SavePicture(_)
+            | Self::PlayFrom(_)
             | Self::OpenLink(_)
             | Self::AnswerApproval(_)
             | Self::ClosePicture
@@ -1103,6 +1145,8 @@ pub enum PageAction {
     NameMissing,
     /// Open the file of the configuration that has no effect.
     OpenConfiguration,
+    /// Have another engine take the place of the one that does not answer.
+    RestartEngine,
 }
 
 impl PageAction {
@@ -1129,7 +1173,8 @@ impl PageAction {
             | Self::SolvePackage { .. }
             | Self::ReadAgain
             | Self::NameMissing
-            | Self::OpenConfiguration => &[],
+            | Self::OpenConfiguration
+            | Self::RestartEngine => &[],
         }
     }
 }
@@ -1225,9 +1270,10 @@ fn notice(props: &ViewProps) -> Option<ChatNotice> {
     })
 }
 
-fn unconfigured() -> Banner {
+fn unconfigured(why: &str) -> Banner {
     let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(CONFIGURATION_COMMAND);
-    Banner::new(CONFIGURATION, Tone::Warning, Message::ConfigurationNotInEffect).actions(nodes![open])
+    let banner = Banner::new(CONFIGURATION, Tone::Warning, Message::ConfigurationNotInEffect);
+    banner.detail(why.to_owned()).actions(nodes![open])
 }
 
 pub fn view(props: &ViewProps) -> Node {
@@ -1243,7 +1289,10 @@ pub fn view(props: &ViewProps) -> Node {
     let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
-        return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
+        return match &props.unconfigured {
+            Some(why) => page.notice(nodes![unconfigured(why)]).into(),
+            None => page.into(),
+        };
     }
     let rows = props.rows();
     let id = props.session.as_ref().map(ToString::to_string).unwrap_or_default();
@@ -1340,7 +1389,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             (
                 TimelineRowView {
                     message,
-                    item: TimelineItemView::UserText { .. } | TimelineItemView::Commented { .. },
+                    item:
+                        TimelineItemView::UserText { .. }
+                        | TimelineItemView::Commented { .. }
+                        | TimelineItemView::Called { .. },
                     ..
                 },
                 _,
@@ -1364,7 +1416,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             (!task.state.is_over() && task.state != TaskStateView::Cancelling)
                 .then(|| FeatureAction::CancelTask(task.id.clone()))
         }
-        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES | TABLES | PICTURES | TIMES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
                 TimelineItemView::ToolCard(ToolCardView { result: Some(StepResult::Pages(pages)), .. }) => {
@@ -1374,10 +1426,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 TimelineItemView::CompactionSummary { summary } => summary,
                 _ => return None,
             };
-            if listbox == LINKS {
-                return markdown_link(text, number).map(FeatureAction::OpenLink);
+            match listbox {
+                TIMES if props.has_recording => u32::try_from(number).ok().map(FeatureAction::PlayFrom),
+                TIMES => None,
+                LINKS => markdown_link(text, number).map(FeatureAction::OpenLink),
+                TABLES => Some(FeatureAction::SaveTable { text: text.clone(), number }),
+                PICTURES => markdown_pictures(text).into_iter().nth(number).map(FeatureAction::SavePicture),
+                _ => markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source }),
             }
-            markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
         UiIntent::Choose { listbox: OPENS, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::ToolCard(card) => steps::opens(card).map(|(_, action)| action),
@@ -1407,7 +1463,12 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
-        UiIntent::Command(CONFIGURATION_COMMAND) => props.is_unconfigured.then_some(PageAction::OpenConfiguration),
+        UiIntent::Command(CONFIGURATION_COMMAND) => {
+            props.unconfigured.is_some().then_some(PageAction::OpenConfiguration)
+        }
+        UiIntent::Command(RESTART_ENGINE_COMMAND) => {
+            props.late.is_some_and(|late| late.is_stuck).then_some(PageAction::RestartEngine)
+        }
         UiIntent::Choose { listbox: INSTALLS, index } => match props.pressed(index)? {
             (TimelineRowView { item: TimelineItemView::ToolCard(call), .. }, number) => {
                 call.install.as_ref()?.pressed(number)

@@ -1315,7 +1315,10 @@ test("real xcode command failure names the command and its error while the marke
   // Warm xcrun's developer-dir lookup first (`--find` never launches `agent`): under parallel gate load a cold lookup
   // alone can outlast the bound, so the probe would time out while the installed entry, run warm, exits with its real code.
   Bun.spawnSync(["/usr/bin/xcrun", "--find", "agent"], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: 120_000, killSignal: "SIGKILL" })
-  const observed = Bun.spawnSync(["/bin/sh", "-c", command], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: timeoutSeconds * 1000, killSignal: "SIGKILL" })
+  // `agent` itself starts cold as well: its first run can outlast the bound while the next one ends by itself. So it runs once unlooked at.
+  const run = () => Bun.spawnSync(["/bin/sh", "-c", command], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: timeoutSeconds * 1000, killSignal: "SIGKILL" })
+  run()
+  const observed = run()
   const market = join(h.temporary, "market")
   commandMarketplace(market, command, "link", timeoutSeconds)
   const prepared = await h.sources.prepareCapture(await h.sources.captureFolder(market))

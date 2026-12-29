@@ -28,10 +28,10 @@ use codepuppy_ui::host::{
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page, power_change};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
-    Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
-    WindowParts, dress_app, floating_bottom, key_in_place, name_menus, press_scope, render_node, render_node_in,
-    window_frame,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, DesktopTheme, I18nCatalog,
+    IconName, Locale, Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext,
+    UiIntent, WindowFrame, WindowParts, dress_app, floating_bottom, key_in_place, name_menus, press_scope, render_node,
+    render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -800,7 +800,8 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     shell.slots.redrawn(cx.unix_ms());
-    shell.slots.set_density(cx.env().scale * shell.host.zoom());
+    // The scale of the page has its zoom in it.
+    shell.slots.set_density(cx.env().scale);
     let width = cx.window_size().0;
     match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {
@@ -810,6 +811,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
         }
         Frame::Open(open) => {
             let OpenFrame { summary, theme, title, room, columns, places, account_epoch } = *open;
+            let theme = DesktopTheme { has_keyboard: cx.window_focused(), ..theme };
             theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };

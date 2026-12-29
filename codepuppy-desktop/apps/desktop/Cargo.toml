@@ -234,6 +234,20 @@ path = "../../tests/scenarios/on_screen_t05.rs"
 harness = false
 test = false
 
+# A real window as the system has it: a screen reader, the clipboard, a dragged file, the keyboard and the size.
+[[test]]
+name = "on_screen_use"
+path = "../../tests/scenarios/on_screen_use.rs"
+harness = false
+test = false
+
+# The packaged application in an ordinary window, used from outside.
+[[test]]
+name = "on_screen_packaged"
+path = "../../tests/scenarios/on_screen_packaged.rs"
+harness = false
+test = false
+
 # It adds a notice, plays a sound, puts this computer to sleep or opens an application, whichever is named.
 [[test]]
 name = "on_screen_system"

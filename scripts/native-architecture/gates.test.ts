@@ -21,6 +21,7 @@ import "../native-package/detached.cases"
 import "../native-package/inputs.cases"
 import "../native-package/node-runtime.cases"
 import "../native-package/place.cases"
+import "../native-package/verify-on-screen.cases"
 import "../native-package/verify-upgrade.cases"
 
 const repoRoot = join(import.meta.dir, "../..")

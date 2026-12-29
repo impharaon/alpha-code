@@ -31,19 +31,28 @@ pub fn begin_as(names: &[&'static str], program: impl Fn(&Path) -> Command) -> (
     let (chosen, words) = chosen(names);
     match std::env::var_os(HOME) {
         Some(home) => (chosen, PathBuf::from(home)),
-        None => exit(supervise(&words, program)),
+        None => exit(supervise(&words, PATIENCE, program)),
     }
 }
 
 /// The same for cases that each need a process of their own, one after the other. `program` says how a run
 /// of the case it is given starts, with the home of that run.
 pub fn begin_each(names: &[&'static str], program: impl Fn(&str, &Path) -> Command) -> (&'static str, PathBuf) {
+    begin_each_within(PATIENCE, names, program)
+}
+
+/// The same for cases that take longer, each of them no longer than `limit`.
+pub fn begin_each_within(
+    limit: Duration,
+    names: &[&'static str],
+    program: impl Fn(&str, &Path) -> Command,
+) -> (&'static str, PathBuf) {
     let (chosen, _) = chosen(names);
     if let Some(home) = std::env::var_os(HOME) {
         return (chosen[0], PathBuf::from(home));
     }
     let ended: Vec<i32> =
-        chosen.iter().map(|name| supervise(&[(*name).to_owned()], |home| program(name, home))).collect();
+        chosen.iter().map(|name| supervise(&[(*name).to_owned()], limit, |home| program(name, home))).collect();
     exit(ended.into_iter().max().unwrap_or_default())
 }
 
@@ -107,14 +116,14 @@ pub fn at_home<'a>(run: &'a mut Command, home: &Path) -> &'a mut Command {
     home::live_in(run.env(HOME, home), home)
 }
 
-fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {
+fn supervise(words: &[String], limit: Duration, program: impl Fn(&Path) -> Command) -> i32 {
     static RUNS: AtomicU32 = AtomicU32::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let home = std::env::temp_dir().join(format!("codepuppy-web-views-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let mut run = program(&home);
     let mut run = at_home(run.args(words), &home).spawn().unwrap();
-    let until = Instant::now() + PATIENCE;
+    let until = Instant::now() + limit;
     let ended = loop {
         match run.try_wait().unwrap() {
             Some(status) => break status.code().unwrap_or(101),

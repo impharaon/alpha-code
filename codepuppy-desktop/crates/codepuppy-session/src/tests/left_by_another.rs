@@ -552,17 +552,17 @@ fn what_waits_as_a_sign_in_is_over_goes_out_with_the_next_press_of_the_same_acco
         assert_eq!(sessions.snapshot().left_in(&session("ses_1")), ToTakeOut::default());
         assert_eq!(sessions.snapshot().waits_in(&chat, true), Some(SendWaits::User));
     }
-    for step in next(&sessions, B, u64::MAX - 1) {
-        // The disk has it as it is now.
-        let OutgoingStep::Save { id, for_engine } = &step else { continue };
-        sessions.begin_outgoing_step(&step);
-        sessions.settle_outgoing_save(id, *for_engine, true, 0);
-    }
+    sessions.apply(Command::StreamReconnected { generation: B }).unwrap();
     let ask = OutgoingStep::Ask { id: one.clone(), engine: B, session: session("ses_1") };
     assert_eq!(next(&sessions, B, u64::MAX - 1), std::slice::from_ref(&ask));
     sessions.begin_outgoing_step(&ask);
     sessions.settle_outgoing_ask(&one, B, QueuedProbe::StillQueued, false, 0);
-    assert_eq!(next(&sessions, B, u64::MAX - 1), [], "nothing goes out by itself");
+    // That is written down, and nothing goes out by itself.
+    let save = OutgoingStep::Save { id: one.clone(), for_engine: Some(B) };
+    assert_eq!(next(&sessions, B, u64::MAX - 1), std::slice::from_ref(&save));
+    sessions.begin_outgoing_step(&save);
+    sessions.settle_outgoing_save(&one, Some(B), true, 0);
+    assert_eq!(next(&sessions, B, u64::MAX - 1), []);
 
     let three = sends(&mut sessions, &ids, &chat, "three");
     [&two, &three].into_iter().for_each(|id| sessions.decide_outgoing_model(id, None, None));

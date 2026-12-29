@@ -1626,11 +1626,12 @@ fn every_message_and_every_draft_is_there_once_from_the_first_word_to_the_last_r
         !reads(rt, QUEUE).is_none_or(|says| says.contains("Not sent"))
     });
     let drafts = [("", 0, ASK), ("after all of this", 0, ASK)];
-    let chat = ["hello", "go on", "and at last, tell me"];
+    // It goes on with what waited there first, and the message that woke it waits its turn.
+    let (over, chat) = (["then this", "and at last, tell me"], ["hello", "go on", "go on"]);
     is_there("the late receipt", [&mut a, &mut b], drafts, &over, &chat, 5);
 
     // The user has those that wait go on, and sends what is left.
-    for left in [&["then this"][..], &[]] {
+    for left in [&["and at last, tell me"][..], &[]] {
         world.engine.end_turn(&session);
         until(&mut a, "the end of the turn", |rt| node(rt, STOP).is_none());
         let menu = queued_menu_key(QUEUE, 0);
@@ -1642,7 +1643,7 @@ fn every_message_and_every_draft_is_there_once_from_the_first_word_to_the_last_r
     until(&mut b, "the end of the turn", |rt| node(rt, STOP).is_none());
     press(&mut b, "conversation/send");
     until(&mut b, "the message", |_| world.engine.prompts_of("after all of this") == 1);
-    let chat = ["hello", "go on", "and at last, tell me", "go on", "then this", "after all of this"];
+    let chat = ["hello", "go on", "go on", "then this", "and at last, tell me", "after all of this"];
     is_there("the end", [&mut a, &mut b], [("", 0, ASK), ("", 0, ASK)], &[], &chat, 6);
     assert_eq!(host.session_snapshot().unsettled().count(), 0);
     quit(host, vec![a, b]);

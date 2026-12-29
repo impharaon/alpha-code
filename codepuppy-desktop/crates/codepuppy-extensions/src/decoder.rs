@@ -18,8 +18,8 @@ use crate::admission::{PACKAGE_SCHEMA, archive_tree};
 use crate::package_validator::{
     KERNEL_REVISION, extension_name, package_content_digest, package_id_form, symlink_fault, unresolved_tree_order,
 };
-use shape::{Ecosystem, Object, UnknownField, names, optional_string, pointer, relative};
-pub(crate) use shape::{integer, pinned_image};
+pub(crate) use shape::{Ecosystem, integer, pinned_image};
+use shape::{Object, UnknownField, names, optional_string, pointer, relative};
 
 mod host;
 mod shape;
@@ -142,6 +142,11 @@ fn one_of(object: &Object, field: &str, allowed: &[&str]) -> bool {
 /// `Number.isSafeInteger(value) && value >= 1`.
 fn revision(value: Option<&Value>) -> Option<i64> {
     integer(value).filter(|revision| *revision >= 1)
+}
+
+/// Whether `value` is a part a package can have.
+pub(crate) fn is_entry(value: &Value) -> bool {
+    matches!(shape::entry(value), Ok(true))
 }
 
 /// The revision a definition asks for when it is newer than this app's: nothing else of it may be

@@ -8,7 +8,7 @@ use serde_json::json;
 use super::*;
 use crate::admission::{
     ClaimedComponent, ClaimedGrant, ClaimedMaterialization, HOST_CODE_CAPABILITY, LedgerEntryKind,
-    PackageAdmissionInput, admit, canonical_json,
+    PackageAdmissionInput, admit, archive_tree, canonical_json,
 };
 use crate::catalog::PluginCatalog;
 use crate::catalog_trust::version_less;
@@ -54,7 +54,7 @@ fn sample(name: &str) -> ConvertedPlugin {
 /// The install an importer asks for: everything the definition declares, granted.
 fn install(value: &Value, runtime: Option<ContentDigest>, scope: InstallScope) -> Result<(), InstallRefusal> {
     let definition = PackageDefinition::read(value).unwrap();
-    let source = source_key(value).unwrap_or_else(|| String::from("folder:sample"));
+    let source = source_key(value).unwrap_or_else(|| String::from("source:sample"));
     let host_code = |kind| kind == LedgerEntryKind::HostPlugin;
     let admitted = admit(&PackageAdmissionInput {
         package_id: definition.id.clone(),
@@ -81,6 +81,35 @@ fn install(value: &Value, runtime: Option<ContentDigest>, scope: InstallScope) -
     assert_eq!(admitted.manifest_json, definition.json);
     assert_eq!(admitted.components.len(), definition.entries.len());
     Ok(())
+}
+
+/// `plugin` with the ids the kernel gives to what it asks for: it goes by the name of a server alone. Of a file that
+/// has one, size and digest are what they are with that; all else that is said of the files is as it was made.
+pub(super) fn with_ids_of_the_kernel(plugin: ConvertedPlugin) -> ConvertedPlugin {
+    let needs = plugin.definition["secrets"].as_array().unwrap().iter();
+    let ids = needs.map(|need| {
+        let [id, component, label] = ["id", "componentId", "label"].map(|field| need[field].as_str().unwrap());
+        let of_kernel = Sha256Digest::hash_bytes(format!("{component}\0{label}").as_bytes()).to_hex();
+        (id.to_owned(), format!("need_{}", &of_kernel[..16]))
+    });
+    let ids: Vec<_> = ids.collect();
+    if ids.is_empty() { plugin } else { with_ids(plugin, &ids) }
+}
+
+/// `plugin` with the second of each two `ids` in the place of the first, and size and digest of each file as it is then.
+pub(super) fn with_ids(mut plugin: ConvertedPlugin, ids: &[(String, String)]) -> ConvertedPlugin {
+    let renamed = |text: &str| ids.iter().fold(text.to_owned(), |text, (id, of_kernel)| text.replace(id, of_kernel));
+    plugin.definition = serde_json::from_str(&renamed(&plugin.definition.to_string())).unwrap();
+    plugin.files.values_mut().for_each(|file| *file = renamed(std::str::from_utf8(file).unwrap()).into_bytes());
+    let tree = plugin.definition["tree"].as_array_mut().unwrap();
+    for node in tree.iter_mut().filter(|node| node["kind"] == "file") {
+        let file = &plugin.files[node["path"].as_str().unwrap()];
+        let digest = format!("sha256:{}", Sha256Digest::hash_bytes(file).to_hex());
+        (node["bytes"], node["digest"]) = (file.len().into(), digest.into());
+    }
+    let digest = package_content_digest(&archive_tree(tree).unwrap()).digest().to_hex();
+    plugin.definition["treeDigest"] = format!("sha256:{digest}").into();
+    plugin
 }
 
 #[test]
@@ -218,6 +247,9 @@ fn host_code_is_bound_to_its_source_and_a_runtime_tree() {
     let key = source_key(&plugin.definition).unwrap();
     let source = &plugin.definition["source"];
     assert_eq!(key, canonical_json(&json!({ "path": source["pluginPath"], "repository": source["repository"] })));
+    // What is in a folder is asked about once for that folder, whatever it is called.
+    let folder = json!({ "name": "kit", "source": { "kind": "folder", "locator": "/me/kit" } });
+    assert_eq!(source_key(&folder).as_deref(), Some("/me/kit"));
     let runtime = prepare_runtime(&plugin.definition, &plugin.files).unwrap();
     let entry =
         plugin.definition["entries"].as_array().unwrap().iter().find(|entry| entry["kind"] == "opencode-plugin");

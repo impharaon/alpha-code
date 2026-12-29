@@ -17,6 +17,8 @@ pub const AGENTS: [&str; 4] = [DEFAULT_AGENT, "explore", "general", "plan"];
 const INNER_AGENTS: [&str; 3] = ["compaction", "title", "summary"];
 /// The agent an engine works with unless it is told another. Without it chats may fail.
 pub const DEFAULT_AGENT: &str = "build";
+/// Those it uses by itself.
+pub(crate) const HIDDEN_AGENTS: [&str; 3] = ["compaction", "summary", "title"];
 /// The commands of the engine (`packages/core/src/plugin/command.ts`).
 pub const COMMANDS: [&str; 2] = ["init", "review"];
 

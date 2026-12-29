@@ -16,6 +16,7 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_extensions::programs::brought_along;
 use codepuppy_platform::addon_runners::AddonRunners;
 use codepuppy_platform::process::EndState;
 use codepuppy_platform::programs::locate_program;
@@ -27,10 +28,6 @@ use super::local_reach::LocalReach;
 use super::pinned_files::{NotThere, PinnedFiles};
 use super::services::{Declared, Services};
 use crate::runtime::lock;
-
-/// The programs the launchers bring themselves, by what runs a package. What the user has of them never counts.
-const OF_UV: [&str; 4] = ["uv", "uvx", "python", "python3"];
-const OF_NPM: [&str; 3] = ["node", "npm", "npx"];
 
 /// What an installed package says of a connector of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -436,25 +433,6 @@ fn dependencies(of: &ConnectorPrograms, find: impl Fn(&str) -> Option<PathBuf>) 
         }
     }
     found
-}
-
-/// The programs that come with what runs the package of `command`; none when it runs none
-/// (`connectorPackageRunner`).
-fn brought_along(command: &[Option<String>]) -> &'static [&'static str] {
-    let Some(words) = command.iter().map(Option::as_deref).collect::<Option<Vec<_>>>() else { return &[] };
-    let Some((program, words)) = words.split_first() else { return &[] };
-    let program = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    // What is behind `--` is the connector's own.
-    let words: Vec<_> = words.iter().take_while(|word| **word != "--").collect();
-    match program {
-        "uvx" => &OF_UV,
-        "npx" => &OF_NPM,
-        "uv" if words.windows(2).any(|pair| *pair[0] == "tool" && *pair[1] == "run") => &OF_UV,
-        "npm" if words.iter().find(|word| !word.starts_with('-')).is_some_and(|word| ["exec", "x"].contains(word)) => {
-            &OF_NPM
-        }
-        _ => &[],
-    }
 }
 
 #[cfg(test)]

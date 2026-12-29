@@ -217,6 +217,8 @@ pub(crate) enum PageTextField {
     Import,
     /// What the user types of a connector of their own.
     OwnConnector(OwnConnectorField),
+    /// The address of an extension from outside the catalogue.
+    SourceAddress,
     /// The search of the Customization Center.
     PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
@@ -256,6 +258,7 @@ impl PageTextField {
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::OwnConnector(field) => field.key(),
+            Self::SourceAddress => feature_customization::SOURCE_ADDRESS_KEY,
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
@@ -453,6 +456,9 @@ impl WindowState {
                 }
                 feature_customization::TOOL_SEARCH => {
                     Some((PageTextField::PackageTools, &self.parts.extensions().tools().query))
+                }
+                feature_customization::SOURCE_ADDRESS_KEY => {
+                    Some((PageTextField::SourceAddress, self.parts.extensions().sources().address()))
                 }
                 key => {
                     let field = OwnConnectorField::from_key(key)?;

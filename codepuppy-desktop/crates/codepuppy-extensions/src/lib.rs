@@ -15,6 +15,8 @@
 //! * [`kept_catalog`]: the publication that is there without the network.
 //! * [`preinstalled`]: the packages an app comes with, and which of them are due.
 //! * [`facts`]: what a page tells of a package and its parts.
+//! * [`host_names`]: what the parts of a package are called on this computer.
+//! * [`provenance`]: where a package came from, what of it does not run here and which others are the same.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
@@ -37,6 +39,7 @@
 //! * [`recovery`]: pure rules for settling interrupted ledger transactions and unfinished loads.
 //! * [`secrets`]: custody state of sealed package credentials (I-44).
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
+//! * [`sources`]: extensions from outside the catalogue, by an address, a folder or the list of a marketplace.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
 //! * [`governance`]: what becomes of an install that is asked for.
@@ -78,6 +81,7 @@ pub mod foreign;
 pub mod foreign_import;
 pub mod governance;
 pub mod host_code;
+pub mod host_names;
 pub mod in_use;
 pub mod install_desk;
 pub mod kept_catalog;
@@ -89,8 +93,10 @@ pub mod own_connector;
 pub mod package_validator;
 pub mod preinstalled;
 pub mod process;
+pub mod programs;
 pub mod project_extensions;
 pub mod project_plugin;
+pub mod provenance;
 pub mod published;
 pub mod reach;
 pub mod receiver;
@@ -99,6 +105,7 @@ pub mod secrets;
 pub mod settings;
 mod sha256;
 pub mod skill_consent;
+pub mod sources;
 pub mod standing;
 pub mod supervisor;
 pub mod wants;

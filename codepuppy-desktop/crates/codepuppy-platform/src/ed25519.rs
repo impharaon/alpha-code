@@ -334,7 +334,7 @@ const ROUNDS: [u64; 80] = [
 ];
 
 /// The digest of the concatenation of `parts`.
-fn sha512(parts: &[&[u8]]) -> [u8; 64] {
+pub(crate) fn sha512(parts: &[&[u8]]) -> [u8; 64] {
     let mut message = parts.concat();
     let length = message.len() as u128 * 8;
     message.push(0x80);

@@ -28,6 +28,7 @@ pub mod network;
 pub mod own_files;
 pub mod package_managers;
 pub mod packaging;
+pub mod plugin_sources;
 pub mod preview_read;
 pub mod process;
 pub mod programs;

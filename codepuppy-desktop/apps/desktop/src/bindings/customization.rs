@@ -13,7 +13,6 @@ use codepuppy_extensions::call_log::{CallEnd, ConnectorCall};
 use codepuppy_extensions::catalog::CatalogSummary;
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
-use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::foreign::{
     ForeignKind, ForeignScope, ForeignTool, UnimportableReason, UnmappedField, UnmappedFieldKind, Unread,
@@ -43,6 +42,7 @@ use feature_customization::{
 
 use super::automation::past_label;
 use super::package_tools::{self, KnownTools};
+use super::sources;
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
@@ -121,12 +121,6 @@ pub(super) const fn status(state: PackageRuntimeState) -> RuntimeStatus {
         PackageRuntimeState::PendingReload => RuntimeStatus::PendingReload,
         PackageRuntimeState::NotLoaded => RuntimeStatus::NotLoaded,
     }
-}
-
-/// One line for something a conversion could not carry over: where it was and what it was about.
-fn note(notice: &ConversionNotice) -> String {
-    let about = if notice.message.trim().is_empty() { &notice.code } else { &notice.message };
-    if notice.path.trim().is_empty() { about.clone() } else { format!("{}: {about}", notice.path) }
 }
 
 /// The content of a skill the user can agree to; `None` while nothing of it was read.
@@ -209,7 +203,7 @@ fn cloud_words(id: &str) -> Option<(Message, Message)> {
 }
 
 /// The first line of `text`, which is all a card has room for.
-fn first_line(text: &str) -> String {
+pub(super) fn first_line(text: &str) -> String {
     text.trim().lines().next().unwrap_or_default().trim_end().to_owned()
 }
 
@@ -399,6 +393,8 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,
+        origin: sources::origin(&package.facts.provenance),
+        not_running: package.facts.provenance.not_running.iter().map(sources::not_running).collect(),
         is_withdrawn: row.is_withdrawn,
         runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
         place: shelf.position(|id| *id == package.key.id),
@@ -527,7 +523,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
             name: text.name.clone(),
             description: text.description.clone(),
             runs_code: asked.definition.host_code,
-            notes: asked.notices.iter().map(note).collect(),
+            notes: asked.notices.iter().map(|notice| sources::note(&say, notice)).collect(),
         }
     });
     let requested = view.requested.first().map(|asked| {
@@ -579,6 +575,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         dialog: window.dialog(),
         import_path: window.import_input().to_owned(),
         own_connector: own_connector(window),
+        sources: sources::view(&say, window),
         foreign: foreign_import_view(&say, known, window),
         options,
         project_trust: project.filter(|project| view.awaits_trust(project)).and_then(trust),

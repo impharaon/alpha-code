@@ -107,15 +107,32 @@ pub(crate) fn printed_by(
     is_waited_for: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, Silent> {
     let mut child = ManagedChild::spawn(spec).map_err(|_| Silent::Failed)?;
+    // What it complains about is read so that it never waits for that, and kept nowhere.
+    drop(child.take_stderr().map(|pipe| follow(pipe, usize::MAX)));
+    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or(Silent::Failed)?;
+    if ended_well(&mut child, limit, is_waited_for)? { Ok(heard(&printed)) } else { Err(Silent::Failed) }
+}
+
+/// [`printed_by`] for a program whose failure is told: with what it complained about, which is nothing when it never
+/// came to say why.
+pub(crate) fn printed_or_complained(spec: &ProcessSpec, limit: Duration, cap: usize) -> Result<Vec<u8>, Vec<u8>> {
+    let mut child = ManagedChild::spawn(spec).map_err(|error| error.to_string().into_bytes())?;
+    let complaints = child.take_stderr().map(|pipe| follow(pipe, STDERR_CAP)).ok_or_else(Vec::new)?;
+    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or_else(Vec::new)?;
+    match ended_well(&mut child, limit, &|| true) {
+        Ok(true) => Ok(heard(&printed)),
+        Ok(false) | Err(Silent::Failed) => Err(heard(&complaints)),
+        Err(Silent::TooLate) => Err(Vec::new()),
+    }
+}
+
+/// Waits for the end of `child`, which gets nothing to read, and says whether that went well.
+fn ended_well(child: &mut ManagedChild, limit: Duration, is_waited_for: &dyn Fn() -> bool) -> Result<bool, Silent> {
     let deadline = Instant::now() + limit;
     drop(child.take_stdin());
-    // What it complains about is read so that it never waits for that, and kept nowhere.
-    let complaints = child.take_stderr().map(|pipe| follow(pipe, usize::MAX));
-    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or(Silent::Failed)?;
-    drop(complaints);
-    let status = loop {
+    loop {
         match child.try_status() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => return Ok(status.success()),
             Ok(None) if is_waited_for() && Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
             Ok(None) => {
                 child.stop(Duration::ZERO);
@@ -123,12 +140,16 @@ pub(crate) fn printed_by(
             }
             Err(_) => return Err(Silent::Failed),
         }
-    };
+    }
+}
+
+/// All that came through a pipe of a program that ended.
+fn heard(told: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
     let mut said = Vec::new();
-    while let Ok(part) = printed.recv_timeout(REST) {
+    while let Ok(part) = told.recv_timeout(REST) {
         said.extend(part);
     }
-    if status.success() { Ok(said) } else { Err(Silent::Failed) }
+    said
 }
 
 /// Reads `pipe` on a thread of its own up to its end, or until it told more than `cap` bytes.

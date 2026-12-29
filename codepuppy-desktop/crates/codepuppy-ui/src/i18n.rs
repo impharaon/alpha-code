@@ -2116,6 +2116,110 @@ messages! {
         en: "Language server diagnostics are ready"
     }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
+    CustomizationAddFolder = "customization.source.folder" { zh: "从文件夹导入", en: "Import from folder" }
+    CustomizationAddGit = "customization.source.git" { zh: "从 Git 地址导入", en: "Import from Git URL" }
+    CustomizationGitAddress = "customization.source.git.address" { zh: "Git 仓库地址", en: "Git repository address" }
+    CustomizationGitHint = "customization.source.git.hint" {
+        zh: "填写 Git 仓库地址，添加整个插件包。市场目录会列出插件，点选哪个就添加哪个。",
+        en: "Enter a Git repository address to add the whole plugin package. A marketplace lists individual plugins; only the one you select is added."
+    }
+    CustomizationGitAdd = "customization.source.git.add" { zh: "导入", en: "Import" }
+    CustomizationGitUnread = "customization.source.git.unread" {
+        zh: "未能读取 Git 插件来源，请检查地址后重试。原因：{}",
+        en: "Could not read the Git plugin source. Check the address and try again. Reason: {}"
+    }
+    CustomizationGitInvalid = "customization.source.git.invalid" {
+        zh: "请使用以 https:// 开头、受支持的 Git 仓库地址。",
+        en: "Use a supported Git repository address starting with https://."
+    }
+    CustomizationMarket = "customization.source.market" { zh: "市场插件", en: "Marketplace plugins" }
+    CustomizationChooseFolder = "customization.source.choose-folder" {
+        zh: "选择要添加的插件文件夹",
+        en: "Choose the plugin folder to add"
+    }
+    CustomizationFolderUnread = "customization.source.folder.unread" {
+        zh: "未能读取所选插件文件夹，请重试。",
+        en: "Could not read the selected plugin folder. Try again."
+    }
+    CustomizationSourceUnread = "customization.source.unread" {
+        zh: "未能读取插件来源，请重试。原因：{}",
+        en: "Could not read the plugin source. Try again. Reason: {}"
+    }
+    CustomizationSourceNetwork = "customization.source.network" {
+        zh: "网络连接失败，请重试。",
+        en: "Network connection failed. Try again."
+    }
+    CustomizationSourceTooLarge = "customization.source.too-large" {
+        zh: "来源内容过大，未能读取。",
+        en: "The source is too large to read."
+    }
+    CustomizationSourceContent = "customization.source.content" {
+        zh: "未能读取插件内容，请检查后重试。",
+        en: "Could not read the plugin content. Check it and try again."
+    }
+    CustomizationSourceNothing = "customization.source.nothing" {
+        zh: "此包没有可启用的技能或 MCP。",
+        en: "This package has no supported skills or MCP servers to enable."
+    }
+    CustomizationProgramsMissing = "customization.source.programs" {
+        zh: "这台电脑上没找到 {}：扩展照常安装，但相关连接器要等装好它之后才能启动。",
+        en: "{} was not found on this computer. The extension is installed all the same, but the related connectors cannot start until it is there."
+    }
+    CustomizationSourceOwn = "customization.source.own" { zh: "我的插件", en: "My plugin" }
+    CustomizationSourceGit = "customization.source.repository" { zh: "Git 仓库", en: "Git repository" }
+    CustomizationSourceClaude = "customization.source.claude" { zh: "Claude 插件市场", en: "Claude plugin marketplace" }
+    CustomizationSourceCodex = "customization.source.codex" { zh: "Codex 插件市场", en: "Codex plugin marketplace" }
+    CustomizationSourceNpm = "customization.source.npm" { zh: "npm 插件包", en: "npm plugin package" }
+    CustomizationSourceRegistry = "customization.source.registry" { zh: "官方 MCP", en: "Official MCP" }
+    CustomizationNotRunning = "customization.not-running" { zh: "未能启用：{}", en: "Could not enable: {}" }
+    CustomizationNotRunningDefinition = "customization.not-running.definition" {
+        zh: "来源提供的定义无效",
+        en: "The source provided an invalid definition"
+    }
+    CustomizationNotRunningMissing = "customization.not-running.missing" {
+        zh: "来源声明的内容不存在",
+        en: "The content declared by the source is missing"
+    }
+    CustomizationNotRunningAppId = "customization.not-running.app-id" {
+        zh: "应用编号未能解析为可连接的服务",
+        en: "The app ID could not be resolved to a connectable service"
+    }
+    CustomizationNotRunningCode = "customization.not-running.code" {
+        zh: "Code Puppy 不在引擎里运行第三方插件代码",
+        en: "Code Puppy does not run third-party plugin code in the engine"
+    }
+    CustomizationNotRunningTrigger = "customization.not-running.trigger" {
+        zh: "宿主没有对应的真实事件",
+        en: "The host has no corresponding event"
+    }
+    CustomizationNotRunningProtocol = "customization.not-running.protocol" {
+        zh: "此处理器需要宿主尚不支持的协议",
+        en: "This handler requires an unsupported host protocol"
+    }
+    CustomizationNotRunningSetting = "customization.not-running.setting" {
+        zh: "此设置尚不支持",
+        en: "This setting is unsupported"
+    }
+    CustomizationNoDeniedEvent = "customization.not-running.permission-denied" {
+        zh: "没有 auto 模式的模型分类器拒绝事件",
+        en: "The host has no auto-mode model classifier rejection event"
+    }
+    CustomizationNoFolderEvent = "customization.not-running.cwd-changed" {
+        zh: "shell 的工作目录不在工具调用之间持久保存",
+        en: "Shell cwd does not persist between tool calls"
+    }
+    CustomizationNoTaskEvent = "customization.not-running.task-created" {
+        zh: "没有带稳定身份的 TaskCreate",
+        en: "The host has no stable TaskCreate identity"
+    }
+    CustomizationNoTaskDoneEvent = "customization.not-running.task-completed" {
+        zh: "没有带稳定身份的 TaskUpdate 完成事件",
+        en: "The host has no stable TaskUpdate completion identity"
+    }
+    CustomizationNoTeamEvent = "customization.not-running.teammate-idle" {
+        zh: "没有具名团队成员生命周期",
+        en: "The host has no named team member lifecycle"
+    }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
         en: "Path of an MCP configuration, a SKILL.md or an agent’s Markdown file"
@@ -2246,8 +2350,8 @@ messages! {
         en: "Same name in both user and project scopes"
     }
     CustomizationForeignConflictBuiltin = "customization.foreign.conflict.builtin" {
-        zh: "与内置命令同名",
-        en: "Same name as a built-in command"
+        zh: "与内置内容同名",
+        en: "Same name as something built in"
     }
     CustomizationForeignMissingEnv = "customization.foreign.missing-env" {
         zh: "环境变量未设置：{}",

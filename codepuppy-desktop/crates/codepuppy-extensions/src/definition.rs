@@ -72,11 +72,6 @@ impl PackageTexts {
 /// `packages/ui-mac/src/main/packages-store/catalog.ts`).
 pub(crate) const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
 
-/// Whether `name` is one of the built-in commands owned by this application.
-pub fn is_builtin_command(name: &str) -> bool {
-    OWN_COMMANDS.contains(&name)
-}
-
 /// A package definition as an installer reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageDefinition {

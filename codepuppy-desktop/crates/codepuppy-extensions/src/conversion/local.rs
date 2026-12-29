@@ -228,7 +228,7 @@ struct Origin<'a> {
 }
 
 /// The id of the package that is told apart by `what` among those of `kind`.
-fn package_id(kind: &str, what: &str) -> String {
+pub(crate) fn package_id(kind: &str, what: &str) -> String {
     let digest = Sha256Digest::hash_bytes(what.as_bytes()).to_hex();
     format!("{kind}:{}", digest.get(..32).unwrap_or(&digest))
 }
@@ -296,7 +296,7 @@ pub(crate) fn package_name(name: &str) -> String {
     if name.is_empty() { String::from("plugin") } else { name }
 }
 
-fn escaped(key: &str) -> String {
+pub(super) fn escaped(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
@@ -306,7 +306,7 @@ fn is_word(text: &str) -> bool {
 }
 
 /// `pluginText`: the text with each `${…}` in it as the binding, option or variable it stands for.
-fn text_parts(value: &str, is_instruction: bool) -> Vec<Value> {
+pub(super) fn text_parts(value: &str, is_instruction: bool) -> Vec<Value> {
     let (mut parts, mut offset, mut from) = (Vec::new(), 0, 0);
     while let Some(start) = value.get(from..).and_then(|rest| rest.find("${")).map(|at| from + at) {
         from = start + 2;
@@ -446,7 +446,7 @@ fn with_needs(parts: Vec<Value>, needs: &[Value]) -> Vec<Value> {
 
 /// Takes the credentials out of what `document` says at `pointer` of a server that cannot run: nobody is asked
 /// for them.
-fn withhold(document: &mut Value, pointer: &str) {
+pub(super) fn withhold(document: &mut Value, pointer: &str) {
     let Some(server) = document.pointer_mut(pointer) else { return };
     for field in ["command", "args"] {
         let Some(arguments) = server.get_mut(field).and_then(Value::as_array_mut) else { continue };
@@ -490,7 +490,7 @@ fn withhold(document: &mut Value, pointer: &str) {
 }
 
 /// `strings`: a list, or a text whose parts are separated by commas or blanks.
-fn strings(value: Option<&Value>) -> Vec<Value> {
+pub(super) fn strings(value: Option<&Value>) -> Vec<Value> {
     match value {
         Some(Value::String(text)) => {
             text.split([',', ' ', '\t', '\n', '\r']).filter(|part| !part.is_empty()).map(Value::from).collect()
@@ -500,7 +500,7 @@ fn strings(value: Option<&Value>) -> Vec<Value> {
     }
 }
 
-fn string<'a>(value: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
+pub(super) fn string<'a>(value: &'a Map<String, Value>, field: &str) -> Option<&'a str> {
     value.get(field).and_then(Value::as_str)
 }
 
@@ -650,30 +650,48 @@ fn tool_rules(value: Option<&Value>) -> (Vec<Value>, bool) {
     (rules, balanced)
 }
 
+/// The model a definition names; none where it goes by the one that is in use.
+pub(super) fn model_hint(name: &str) -> Option<Value> {
+    match name.split_once('/') {
+        _ if name.is_empty() || name == "inherit" => None,
+        Some((provider, model)) => Some(json!({ "providerID": provider, "modelID": model })),
+        None => Some(json!({ "alias": name })),
+    }
+}
+
 /// What one import makes of its file.
 #[derive(Default)]
-struct Made {
-    entries: Vec<Value>,
-    needs: Vec<Value>,
-    extracted: Vec<ExtractedSecret>,
-    diagnostics: Vec<Value>,
+pub(super) struct Made {
+    pub(super) entries: Vec<Value>,
+    pub(super) needs: Vec<Value>,
+    pub(super) extracted: Vec<ExtractedSecret>,
+    pub(super) diagnostics: Vec<Value>,
     files: BTreeMap<String, Vec<u8>>,
     last_server_refusal: Option<ServerRefusal>,
     /// The [`receiver`] of what is asked for now.
-    receiver: String,
+    pub(super) receiver: String,
+    asks_for_variables: bool,
     /// The variables and headers whose whole value is a credential, because the user said so.
     sealed: BTreeSet<String>,
+    /// The variable or header that has a credential whatever it goes by, because the plugin says so.
+    pub(super) key_place: Option<String>,
 }
 
 /// Where a value of an MCP server is, for the credential it may be.
-struct Field<'a> {
-    component: &'a str,
-    file: &'a str,
-    pointer: String,
-    sensitive: bool,
+pub(super) struct Field<'a> {
+    pub(super) component: &'a str,
+    pub(super) file: &'a str,
+    pub(super) pointer: String,
+    pub(super) sensitive: bool,
 }
 
 impl Made {
+    /// Of a plugin. The user is asked for a variable that a credential is taken from: whoever wrote the plugin has not
+    /// set it on this computer, as whoever wrote a configuration here may have.
+    pub(super) fn of_plugin() -> Self {
+        Self { asks_for_variables: true, ..Self::default() }
+    }
+
     /// All of it as the package `name` from `origin`, with those of its files that `runs` names as programs.
     fn package(
         self,
@@ -708,7 +726,7 @@ impl Made {
         Ok(ConvertedLocal { plugin: ConvertedPlugin { definition, files: self.files }, secrets: self.extracted })
     }
 
-    fn note(&mut self, path: &str, field: Option<&str>, code: &str, message: &str) {
+    pub(super) fn note(&mut self, path: &str, field: Option<&str>, code: &str, message: &str) {
         let mut note = json!({ "path": path, "code": code, "message": message });
         if let Some(field) = field {
             note["field"] = field.into();
@@ -725,7 +743,7 @@ impl Made {
         Ok((text, frontmatter(text).ok_or(LocalFileRefusal::Unreadable)?))
     }
 
-    fn invocation(&mut self, data: &Map<String, Value>, syntax: &str, path: &str) -> Value {
+    pub(super) fn invocation(&mut self, data: &Map<String, Value>, syntax: impl Into<Value>, path: &str) -> Value {
         let mut rules = |field: &str| {
             let (rules, balanced) = tool_rules(data.get(field));
             if !balanced {
@@ -743,18 +761,15 @@ impl Made {
             "allowedTools": rules("allowed-tools"),
             "deniedTools": rules(denied_field),
             "arguments": strings(data.get("arguments")),
-            "argumentSyntax": syntax,
+            "argumentSyntax": syntax.into(),
             "paths": strings(data.get("paths")),
             "preloadSkills": strings(data.get("skills")),
         });
         if data.contains_key("tools") {
             invocation["availableTools"] = rules("tools").into();
         }
-        if let Some(model) = string(data, "model").filter(|model| *model != "inherit" && !model.is_empty()) {
-            invocation["model"] = match model.split_once('/') {
-                Some((provider, model)) => json!({ "providerID": provider, "modelID": model }),
-                None => json!({ "alias": model }),
-            };
+        if let Some(model) = string(data, "model").and_then(model_hint) {
+            invocation["model"] = model;
         }
         for (field, name) in [("agent", "agent"), ("argument-hint", "argumentHint")] {
             if let Some(text) = string(data, field) {
@@ -788,26 +803,40 @@ impl Made {
         let content = files.get(SKILL).ok_or(LocalFileRefusal::Unreadable)?;
         let (text, data) = Self::definition(content)?;
         let name = string(&data, "name").filter(|name| !name.trim().is_empty()).unwrap_or(folder).to_owned();
-        let instruction = text_parts(text, true);
         self.note_hooks(&data, SKILL);
-        let invocation = self.invocation(&data, "claude", SKILL);
+        let entry = self.skill_entry(SKILL, &name, text, &data, "claude", &[]);
+        self.entries.push(entry);
+        self.files = files;
+        Ok(name)
+    }
+
+    /// The skill `name` at `path`, whose text says `data` of itself, with the servers it `needs` by what lies beside it.
+    pub(super) fn skill_entry(
+        &mut self,
+        path: &str,
+        name: &str,
+        text: &str,
+        data: &Map<String, Value>,
+        syntax: impl Into<Value>,
+        needs: &[Value],
+    ) -> Value {
         let mut display = Map::new();
         if let Some(description) = data.get("description").filter(|description| description.is_string()) {
             display.insert(String::from("shortDescription"), description.clone());
         }
+        let named = needs.iter().filter_map(|need| need.get("value").cloned());
         let mut needed: Vec<Value> = Vec::new();
-        for server in strings(data.get("dependencies").and_then(|needs| needs.get("mcp"))) {
+        for server in named.chain(strings(data.get("dependencies").and_then(|needs| needs.get("mcp")))) {
             if !needed.contains(&server) {
                 needed.push(server);
             }
         }
-        self.entries.push(json!({
-            "kind": "skill", "id": format!("skill:{SKILL}"), "sourcePath": SKILL, "sourceName": name, "directory": "",
-            "instruction": instruction, "invocation": invocation, "display": display,
-            "dependencies": [], "mcpDependencies": needed,
-        }));
-        self.files = files;
-        Ok(name)
+        json!({
+            "kind": "skill", "id": format!("skill:{path}"), "sourcePath": path, "sourceName": name,
+            "directory": path.strip_suffix(SKILL).unwrap_or_default().trim_end_matches('/'),
+            "instruction": text_parts(text, true), "invocation": self.invocation(data, syntax, path),
+            "display": display, "dependencies": needs, "mcpDependencies": needed,
+        })
     }
 
     fn agent(&mut self, name: &str, content: Vec<u8>) -> Result<(), LocalFileRefusal> {
@@ -944,7 +973,7 @@ impl Made {
 
     /// The need for the credential `label` of a server, which `field` holds. What the user enters for it is kept under
     /// its id and given to whoever has that, so another server under the same name has another one.
-    fn need(&mut self, label: &str, field: &Field, raw_value: Option<Redacted<String>>) -> Value {
+    pub(super) fn need(&mut self, label: &str, field: &Field, raw_value: Option<Redacted<String>>) -> Value {
         let id = format!("{}\0{}\0{label}", field.component, self.receiver);
         let id = Sha256Digest::hash_bytes(id.as_bytes()).to_hex();
         let id = format!("need_{}", id.get(..16).unwrap_or(&id));
@@ -986,8 +1015,9 @@ impl Made {
         self.need(&label, field, Some(raw_value))
     }
 
-    /// The variable of a sensitive field: a bare `${NAME}` stays a reference, while any fallback
-    /// literal is parted into its own credential need (separated by value when two fallbacks share a variable).
+    /// The variable of a sensitive field: a bare `${NAME}` stays a reference, which a plugin has the user asked for
+    /// too, while any fallback literal is parted into its own credential need (separated by value when two fallbacks
+    /// share a variable).
     fn protect(
         &mut self,
         part: Value,
@@ -1004,7 +1034,11 @@ impl Made {
             return part;
         };
         let Some(fallback) = part.pointer("/environment/default").and_then(Value::as_array).cloned() else {
-            return json!({ "environment": { "name": name } });
+            let asked_for = self.asks_for_variables.then(|| self.need(&name, field, None));
+            return match asked_for {
+                Some(need) => json!({ "environment": { "name": name, "default": [need] } }),
+                None => json!({ "environment": { "name": name } }),
+            };
         };
         let default = if fallback.iter().all(Value::is_string) {
             let literal: String = fallback.iter().filter_map(Value::as_str).collect();
@@ -1052,7 +1086,7 @@ impl Made {
         let has_outer_literal =
             rest_parts.iter().filter_map(Value::as_str).any(|text| text.chars().any(char::is_alphanumeric));
         let mut parts = Vec::new();
-        if has_structured_ref && !has_outer_literal {
+        if has_structured_ref && (!has_outer_literal || self.asks_for_variables) {
             if !scheme.is_empty() {
                 parts.push(Value::from(scheme));
             }
@@ -1092,6 +1126,10 @@ impl Made {
             *target = spelled(&parts).into();
         }
         parts
+    }
+
+    fn has_a_key(&self, name: &str) -> bool {
+        is_credential_field(name) || self.key_place.as_deref() == Some(name)
     }
 
     /// What the variable or header `key` holds, as its parts.
@@ -1139,7 +1177,7 @@ impl Made {
     ///
     /// Rebuilds the server object stored in `document` at `pointer` solely from the chosen
     /// transport's validated and parted fields so raw or unused source fields never reach `mcp.json`.
-    fn server(
+    pub(super) fn server(
         &mut self,
         document: &mut Value,
         name: &str,
@@ -1301,7 +1339,7 @@ impl Made {
             let mut clean_env = Map::new();
             for (key, part) in variables {
                 let at = format!("{pointer}/{variables_field}/{}", escaped(&key));
-                let part = self.value(document, &key, &part, &field(at, is_credential_field(&key)), &mut asked);
+                let part = self.value(document, &key, &part, &field(at, self.has_a_key(&key)), &mut asked);
                 clean_env.insert(key.clone(), Value::from(spelled(&part)));
                 environment.insert(key, part.into());
             }
@@ -1377,7 +1415,7 @@ impl Made {
         let mut clean_headers = Map::new();
         for (key, part) in texts(value, headers_field).ok_or(ServerRefusal::InvalidField(headers_field))? {
             let at = format!("{pointer}/{headers_field}/{}", escaped(&key));
-            let part = self.value(document, &key, &part, &field(at, is_credential_field(&key)), &mut asked);
+            let part = self.value(document, &key, &part, &field(at, self.has_a_key(&key)), &mut asked);
             clean_headers.insert(key.clone(), Value::from(spelled(&part)));
             headers.insert(key, part.into());
         }
@@ -1548,6 +1586,7 @@ struct CleanLogin {
 mod tests {
     use codepuppy_contracts::primitives::Redacted;
 
+    use super::super::tests::with_ids_of_the_kernel;
     use super::*;
     use crate::encoding::decode_base64;
     use crate::process::{AppPlaces, ProcessPackage, Surroundings, local_process};
@@ -1571,36 +1610,6 @@ mod tests {
     fn notes(plugin: ConvertedPlugin) -> Vec<(String, String)> {
         let notices = plugin.accept().unwrap().notices;
         notices.into_iter().map(|notice| (notice.path, notice.message)).collect()
-    }
-
-    /// `plugin` with the ids the kernel gives to what it asks for: it goes by the name of a server alone. Of a file that
-    /// has one, size and digest are what they are with that; all else that is said of the files is as it was made.
-    fn with_ids_of_the_kernel(mut plugin: ConvertedPlugin) -> ConvertedPlugin {
-        let needs = plugin.definition["secrets"].as_array().unwrap().clone();
-        let ids: Vec<(String, String)> = needs
-            .iter()
-            .map(|need| {
-                let [id, component, label] = ["id", "componentId", "label"].map(|field| need[field].as_str().unwrap());
-                let of_kernel = Sha256Digest::hash_bytes(format!("{component}\0{label}").as_bytes()).to_hex();
-                (id.to_owned(), format!("need_{}", &of_kernel[..16]))
-            })
-            .collect();
-        let renamed =
-            |text: &str| ids.iter().fold(text.to_owned(), |text, (id, of_kernel)| text.replace(id, of_kernel));
-        if ids.is_empty() {
-            return plugin;
-        }
-        plugin.definition = serde_json::from_str(&renamed(&plugin.definition.to_string())).unwrap();
-        plugin.files.values_mut().for_each(|file| *file = renamed(std::str::from_utf8(file).unwrap()).into_bytes());
-        let tree = plugin.definition["tree"].as_array_mut().unwrap();
-        for node in &mut *tree {
-            let file = &plugin.files[node["path"].as_str().unwrap()];
-            let digest = format!("sha256:{}", Sha256Digest::hash_bytes(file).to_hex());
-            (node["bytes"], node["digest"]) = (file.len().into(), digest.into());
-        }
-        let digest = package_content_digest(&archive_tree(tree).unwrap()).digest().to_hex();
-        plugin.definition["treeDigest"] = format!("sha256:{digest}").into();
-        plugin
     }
 
     #[test]

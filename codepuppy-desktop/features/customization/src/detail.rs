@@ -175,8 +175,8 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     let crumbs = Breadcrumb::new(CRUMBS_KEY).to(props.channel.message(), BACK).here(about.name.clone());
     let (word, status) = package.status.word();
     let version = format!("v{}", about.version);
-    let source = if package.is_from_catalog { Message::NavCustomization } else { Message::CustomizationFromFolder };
-    let mut facts = nodes![meta("source", source)];
+    let origins = sources::origins(props, package).into_iter();
+    let mut facts: Vec<Node> = origins.map(|(part, words)| meta(part, words).into()).collect();
     facts.extend((!about.version.is_empty()).then(|| meta("version", version).into()));
     facts.extend((!about.licence.is_empty()).then(|| meta("licence", about.licence.clone()).into()));
     facts.push(meta("scope", applies(package)).into());
@@ -198,6 +198,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if package.is_withdrawn {
         children.push(InlineNotice::new("customization/detail-gone", Tone::Warning, Message::CustomizationGone).into());
     }
+    children.extend(sources::not_running(props, package));
     if package.status == RuntimeStatus::NotLoaded {
         children.push(prompt::not_loaded());
     }

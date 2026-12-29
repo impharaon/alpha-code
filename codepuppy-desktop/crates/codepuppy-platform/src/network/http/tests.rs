@@ -97,9 +97,26 @@ fn a_silent_server_times_out_a_closed_port_is_unreachable_and_a_drop_is_lost() {
 
 #[test]
 fn a_response_past_the_cap_is_refused() {
-    let server = TestServer::start(vec![Reply::json(200, "0123456789")]);
+    let server = TestServer::start([(); 3].map(|()| Reply::json(200, "0123456789")).into());
     let request = HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_secs(5));
     assert_eq!(LoopbackHttpClient::with_response_cap(4).exchange(&request), Err(TransportFailure::ResponseTooLarge));
+    // A request that expects more, or wants less, says so itself.
+    let keeping = |bytes, cap| LoopbackHttpClient::with_response_cap(cap).exchange(&request.clone().keeping(bytes));
+    assert_eq!(keeping(10, 4).unwrap().body, b"0123456789");
+    assert_eq!(keeping(9, 64), Err(TransportFailure::ResponseTooLarge));
+}
+
+#[test]
+fn a_server_of_somebody_else_is_reached_as_the_user_reaches_it() {
+    assert_eq!(proxy_config(None).unwrap(), "", "there is none");
+    let proxy = |url: &str| UserProxy {
+        url: Redacted::new(url.to_owned()),
+        bypass: vec![String::from("localhost"), String::from(".example.com")],
+    };
+    let told = proxy_config(Some(&proxy("http://me:pa\"ss@proxy.example:3128"))).unwrap();
+    assert_eq!(told, "proxy = \"http://me:pa\\\"ss@proxy.example:3128\"\nnoproxy = \"localhost,.example.com\"\n");
+    let told = proxy_config(Some(&proxy("http://proxy\nurl = \"https://else.example\""))).unwrap();
+    assert_eq!(told.lines().count(), 2, "an address never becomes another instruction");
 }
 
 #[test]

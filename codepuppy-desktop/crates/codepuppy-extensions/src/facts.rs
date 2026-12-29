@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::admission::{self, LedgerEntryKind};
 use crate::connector_tools::{self, DeclaredTool, OfferedTool, ToolPresentation, ToolTexts};
 use crate::conversion::frontmatter::frontmatter;
+use crate::provenance::Provenance;
 
 /// How far the publisher stands behind a package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +120,7 @@ pub struct PackageFacts {
     /// Digests of its files, by which the catalog may take it back.
     pub files: Vec<Sha256Digest>,
     pub components: Vec<ComponentFacts>,
+    pub provenance: Provenance,
 }
 
 fn string(value: Option<&Value>) -> String {
@@ -263,6 +265,7 @@ impl PackageFacts {
             keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
             files: files().filter_map(digest).collect(),
             components: list(of("/entries")).filter_map(|entry| ComponentFacts::of(entry, &tree)).collect(),
+            provenance: Provenance::of(value),
         }
     }
 

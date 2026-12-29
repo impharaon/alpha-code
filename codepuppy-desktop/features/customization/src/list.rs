@@ -241,6 +241,7 @@ fn head(props: &ViewProps) -> Node {
     if props.channel == CustomizationChannel::Connectors {
         menu = menu.item(MenuItem::new(Message::CustomizationOwn).press(own_connector::OPEN));
     }
+    menu = menu.items(sources::menu(props.channel));
     children.push(menu.item(MenuItem::new(Message::CustomizationImport).press(IMPORT_OPEN)).into());
     Stack::row("customization/head").gap(12).align(Align::Center).children(children).into()
 }

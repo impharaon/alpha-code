@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::Redacted;
 
+use super::user_proxy::{UserProxy, user_proxy};
 use crate::crypto::{OsSecretSource, SecretSource};
 use crate::hardening::restrict_file_to_owner;
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
@@ -187,11 +188,38 @@ pub struct HttpRequest {
     api_key: Option<Redacted<String>>,
     body: Vec<u8>,
     timeout: Duration,
+    /// It is to somebody else's server ([`Self::to_others`]).
+    is_to_others: bool,
+    response_cap: Option<usize>,
 }
 
 impl HttpRequest {
     pub fn new(verb: HttpVerb, url: HttpUrl, timeout: Duration) -> Self {
-        Self { verb, url, headers: Vec::new(), bearer: None, api_key: None, body: Vec::new(), timeout }
+        Self {
+            verb,
+            url,
+            headers: Vec::new(),
+            bearer: None,
+            api_key: None,
+            body: Vec::new(),
+            timeout,
+            is_to_others: false,
+            response_cap: None,
+        }
+    }
+
+    /// The server is none of ours: it is reached by the proxy the user has set up, as from any other program of theirs.
+    #[must_use]
+    pub const fn to_others(mut self) -> Self {
+        self.is_to_others = true;
+        self
+    }
+
+    /// Keeps at most `bytes` of the answer, in place of what the client keeps of any.
+    #[must_use]
+    pub const fn keeping(mut self, bytes: usize) -> Self {
+        self.response_cap = Some(bytes);
+        self
     }
 
     /// Adds a header. `Authorization`, `x-api-key`, `Host`, `Content-Length`, `Connection` and
@@ -369,6 +397,7 @@ impl HttpExchangePort for LoopbackHttpClient {
             return Err(TransportFailure::NotPermitted);
         }
         let address = request.url.loopback_address().ok_or(TransportFailure::NotPermitted)?;
+        let response_cap = request.response_cap.unwrap_or(self.response_cap);
         let deadline = Instant::now() + request.timeout;
         let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?).map_err(|error| {
             if error.kind() == ErrorKind::TimedOut { TransportFailure::Timeout } else { TransportFailure::Unreachable }
@@ -401,12 +430,12 @@ impl HttpExchangePort for LoopbackHttpClient {
                 Ok(0) => break,
                 Ok(read) => {
                     received.extend_from_slice(&chunk[..read]);
-                    if received.len() > self.response_cap.saturating_add(MAX_HEAD_BYTES) {
+                    if received.len() > response_cap.saturating_add(MAX_HEAD_BYTES) {
                         return Err(TransportFailure::ResponseTooLarge);
                     }
                     // A complete framed response ends the read without waiting for the close.
                     if let Some(response) = parse_response(&received, false)? {
-                        return capped(response, self.response_cap);
+                        return capped(response, response_cap);
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -414,7 +443,7 @@ impl HttpExchangePort for LoopbackHttpClient {
             }
         }
         let response = parse_response(&received, true)?.ok_or(TransportFailure::ConnectionLost)?;
-        capped(response, self.response_cap)
+        capped(response, response_cap)
     }
 }
 
@@ -637,6 +666,13 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
     Ok(config)
 }
 
+/// Has curl go by `proxy`, but for the hosts the user reaches without it.
+pub(crate) fn proxy_config(proxy: Option<&UserProxy>) -> Result<String, TransportFailure> {
+    let value = |text: &str| config_value(text).ok_or(TransportFailure::NotPermitted);
+    let Some(UserProxy { url, bypass }) = proxy else { return Ok(String::new()) };
+    Ok(format!("proxy = {}\nnoproxy = {}\n", value(url.expose_secret())?, value(&bypass.join(","))?))
+}
+
 /// Maps a curl exit status (curl's `libcurl-errors`) to a transport failure.
 pub(crate) fn curl_failure(code: Option<i32>) -> TransportFailure {
     match code {
@@ -669,7 +705,11 @@ impl HttpExchangePort for CurlHttpsClient {
             Some(_) => None,
             None => Some(BodyFile::create(&request.body).map_err(|_| TransportFailure::NotPermitted)?),
         };
-        let config = curl_config(request, file.as_ref())?;
+        let mut config = curl_config(request, file.as_ref())?;
+        if request.is_to_others {
+            config.push_str(&proxy_config(user_proxy().map_err(|_| TransportFailure::Unreachable)?.as_ref())?);
+        }
+        let response_cap = request.response_cap.unwrap_or(self.response_cap);
         let output = run(ToolRun {
             program: &self.program,
             // `--disable` must come first: no user `.curlrc` may add options.
@@ -677,7 +717,7 @@ impl HttpExchangePort for CurlHttpsClient {
             stdin: config.into_bytes(),
             // curl enforces `max-time` itself; this is the backstop for a hung tool.
             timeout: request.timeout.saturating_add(Duration::from_secs(5)),
-            stdout_cap: self.response_cap.saturating_add(MAX_HEAD_BYTES * 4),
+            stdout_cap: response_cap.saturating_add(MAX_HEAD_BYTES * 4),
         })
         .map_err(|error| match error {
             RunError::Spawn(_) => TransportFailure::NotPermitted,
@@ -690,7 +730,7 @@ impl HttpExchangePort for CurlHttpsClient {
         if !output.status.success() {
             return Err(curl_failure(output.status.code()));
         }
-        capped(parse_curl_output(&output.stdout)?, self.response_cap)
+        capped(parse_curl_output(&output.stdout)?, response_cap)
     }
 }
 

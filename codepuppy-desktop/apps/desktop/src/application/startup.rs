@@ -180,6 +180,7 @@ impl HostCore {
             | LaneName::Engine
             | LaneName::ConnectorSignIn
             | LaneName::ExtensionIo
+            | LaneName::Source(_)
             | LaneName::Models
             | LaneName::Update => Ok(()),
         }
@@ -395,7 +396,7 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`.
     fn finish_lanes(&mut self, deadline: Instant) {
         self.finish_settings_until(deadline);
-        for lane in LaneName::ALL.into_iter().filter(|lane| *lane != LaneName::Update) {
+        for lane in LaneName::ALL.into_iter().filter(|lane| !lane.is_left()) {
             let ended = self.kernel.lane(lane).finish_until(deadline);
             self.absorb_jobs(ended);
         }
@@ -430,7 +431,7 @@ impl HostCore {
         for lane in LaneName::ALL {
             // Whatever an update is at, the next start goes on from there.
             let soon = deadline.min(Instant::now() + DROP_GRACE);
-            self.kernel.lane(lane).stop_until(if lane == LaneName::Update { soon } else { deadline });
+            self.kernel.lane(lane).stop_until(if lane.is_left() { soon } else { deadline });
         }
     }
 

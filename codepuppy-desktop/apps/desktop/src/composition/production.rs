@@ -58,7 +58,7 @@ use super::egress::{EgressListener, EngineDestinations, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
 use super::local::{SharedRegistration, workspace_file_reader};
 use super::profiles::{ComposedHost, CompositionProfile};
-use super::terminals::terminals;
+use super::terminals::{outside_terms, terminals};
 use super::uploads::UploadShelf;
 use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
@@ -938,6 +938,7 @@ pub fn production_ports(
         launcher: connectors
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
         preinstalled,
+        terms: Some(outside_terms(composition.layout.clone(), Arc::clone(&egress))),
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);

@@ -21,6 +21,7 @@ mod list;
 mod options;
 mod own_connector;
 mod prompt;
+mod sources;
 mod tools;
 mod written;
 
@@ -36,6 +37,7 @@ pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
 pub use own_connector::{OWN_CONNECTOR_ADD, OWN_CONNECTOR_KIND, OwnConnectorField, OwnConnectorView};
+pub use sources::{NotRunning, Origin, SOURCE_ADD_KEY, SOURCE_ADDRESS_KEY, SourceOffer, SourcesView, source_offer_key};
 pub use tools::{ConnectorTools, RulesHeld, TOOL_SEARCH, ToolList, ToolRuleView, ToolView, ToolsPress, ToolsView};
 use written::{REMOVE as WRITTEN_REMOVE, SWITCH as WRITTEN_SWITCH};
 pub use written::{Written, WrittenView, written_key};
@@ -329,6 +331,9 @@ pub struct InstalledPackage {
     pub update: Option<String>,
     /// It was installed from the catalog.
     pub is_from_catalog: bool,
+    pub origin: Origin,
+    /// What of it does not run here.
+    pub not_running: Vec<NotRunning>,
     /// The catalog it came from does not offer it any more.
     pub is_withdrawn: bool,
     /// It runs its own code inside the engine, which no sandbox holds (ADR-040#host-code).
@@ -414,6 +419,8 @@ pub enum PageDialog {
     Import,
     /// A connector of the user's own.
     OwnConnector,
+    /// What is added from outside the catalog ([`SourcesView`]).
+    Source,
     /// The words the user puts in place of those of the ability of the engine at this index.
     Rewrite(usize),
     /// Whether the engine shall do without the agent it works with.
@@ -565,6 +572,8 @@ pub struct ViewProps {
     pub import_path: String,
     /// What was typed of a connector of the user's own.
     pub own_connector: OwnConnectorView,
+    /// What is added from outside the catalog.
+    pub sources: SourcesView,
     /// Discovered Claude Code and Codex setups shown on the import page.
     pub foreign: ForeignImportView,
     /// The options of the package that is shown.
@@ -668,6 +677,12 @@ pub enum FeatureAction {
     },
     /// Adds the connector that was typed.
     AddConnector,
+    /// The user chooses a folder with a plugin in the system's own window.
+    ChooseFolder,
+    /// Adds what is at the address that was typed.
+    AddFromAddress,
+    /// Adds the one at this index of the list a marketplace has.
+    AddFromMarket(usize),
     /// Toggles selection of the discovered Claude Code / Codex entry at this index.
     ToggleForeign(usize),
     /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
@@ -702,7 +717,11 @@ impl FeatureAction {
     pub const fn depends_on(&self) -> &'static [DrawnFor] {
         match self {
             Self::GrantProjectTrust(_) => &[DrawnFor::Project],
-            Self::Install(_) | Self::AllowConsent(_) | Self::ConfirmInstall(_) => &[DrawnFor::Account],
+            Self::Install(_)
+            | Self::AllowConsent(_)
+            | Self::ConfirmInstall(_)
+            | Self::AddFromAddress
+            | Self::AddFromMarket(_) => &[DrawnFor::Account],
             // The rules of the tools are those of an account, for every folder or for one.
             Self::UpdateAll | Self::Tools { .. } => &[DrawnFor::Account, DrawnFor::Folder],
             Self::TestConnection { .. } | Self::Import | Self::ImportForeign => &[DrawnFor::Folder],
@@ -727,6 +746,7 @@ impl FeatureAction {
             | Self::SignIn
             | Self::ChooseConnectorKind { .. }
             | Self::AddConnector
+            | Self::ChooseFolder
             | Self::ToggleForeign(_)
             | Self::RefreshForeign
             | Self::SwitchOption { .. }
@@ -771,6 +791,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     .or_else(|| tools::intent_action(props, intent))
     .or_else(|| options::intent_action(props, intent))
     .or_else(|| own_connector::intent_action(props, intent))
+    .or_else(|| sources::intent_action(props, intent))
     .or_else(|| foreign::intent_action(props, intent))
     .or_else(|| written::intent_action(props, intent))
     .or_else(|| builtin::intent_action(props, intent))
@@ -855,6 +876,8 @@ fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         CLOSE_DIALOG => FeatureAction::CloseDialog,
         IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
         own_connector::OPEN => FeatureAction::Open(PageDialog::OwnConnector),
+        sources::FOLDER => FeatureAction::ChooseFolder,
+        sources::ADDRESS => FeatureAction::Open(PageDialog::Source),
         IMPORT => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import)?,
         REQUEST_CONFIRM => FeatureAction::ConfirmInstall(requested()?),
         REQUEST_DECLINE => FeatureAction::DeclineInstall(requested()?),

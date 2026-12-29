@@ -69,7 +69,8 @@ impl ExtensionsHost {
             account: None,
             answer: InstallAnswer::default(),
         };
-        let package = PackageFiles { definition: Arc::new(definition), files, code: None, set: None, order };
+        let package =
+            PackageFiles { definition: Arc::new(definition), files, code: None, set: None, keys: Keys::new(), order };
         self.install_files(package, at).map(drop)
     }
 }

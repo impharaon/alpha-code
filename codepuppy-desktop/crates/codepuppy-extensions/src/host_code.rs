@@ -44,8 +44,8 @@ pub struct HostCodeRuntime {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
-/// The identity a host-code consent is bound to. `None` for a source only the host's file system
-/// can name (a folder) or one the definition leaves incomplete.
+/// The identity a host-code consent is bound to: of a folder where it really is, by which it was read. `None` for a
+/// source the definition leaves incomplete.
 pub fn source_key(definition: &Value) -> Option<String> {
     let source = definition.get("source")?;
     let text = |field: &str| source.get(field).and_then(Value::as_str);
@@ -53,6 +53,7 @@ pub fn source_key(definition: &Value) -> Option<String> {
     match text("kind")? {
         "listing" | "bundled" => Some(format!("catalog:{locator}")),
         "npm" => Some(format!("npm:{locator}")),
+        "folder" => Some(locator.to_owned()),
         "git" | "marketplace" => Some(canonical_json(&json!({
             "repository": text("repository").unwrap_or(locator),
             "path": text("pluginPath").unwrap_or_default(),

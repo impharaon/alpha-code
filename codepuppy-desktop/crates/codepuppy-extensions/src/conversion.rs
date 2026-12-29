@@ -1,9 +1,9 @@
 //! An external plugin (Claude Code, Codex, OpenCode, a skill or an MCP Registry record) converted
 //! into a package at import (ADR-023#import, T08).
 //!
-//! The converter of whole plugins is the kernel's (`packages/codepuppy-kernel/src/plugin-conversion.ts`);
-//! [`local`] converts the single files a user names here, as that one would. This module judges a
-//! converter's output, whichever it is from, before anything of it can be installed:
+//! [`plugin`] converts a whole one and [`local`] the single files a user names, both as the kernel's converter would
+//! (`packages/codepuppy-kernel/src/plugin-conversion.ts`). This module judges a converter's output, whichever it is
+//! from, before anything of it can be installed:
 //! the definition is a package this app reads, the files are exactly the ones the definition lists,
 //! and what the definition says about itself is what an import is entitled to say. Nothing is
 //! inherited: values the converter found in the source (a token in a header, a default secret)
@@ -18,9 +18,11 @@ use serde_json::Value;
 use crate::admission::InstallRefusal;
 use crate::definition::{PackageDefinition, PackageTexts};
 use crate::package_validator::ArchiveNode;
+use crate::provenance::NotRunning;
 
 pub(crate) mod frontmatter;
 pub mod local;
+pub mod plugin;
 
 /// What a converter hands over: the package definition and the content of every file it lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct ConversionNotice {
     pub path: String,
     pub code: String,
     pub message: String,
+    /// What of the original does not run here, where that is what it says.
+    pub not_running: Option<NotRunning>,
 }
 
 /// A converted plugin whose definition and files belong together. It is not installed: that takes
@@ -131,7 +135,8 @@ impl ConvertedPlugin {
             .flatten()
             .map(|notice| {
                 let text = |field: &str| notice.get(field).and_then(Value::as_str).unwrap_or_default().to_owned();
-                ConversionNotice { path: text("path"), code: text("code"), message: text("message") }
+                let not_running = NotRunning::of(notice);
+                ConversionNotice { path: text("path"), code: text("code"), message: text("message"), not_running }
             })
             .collect();
         Ok(AcceptedConversion { definition, notices, files })

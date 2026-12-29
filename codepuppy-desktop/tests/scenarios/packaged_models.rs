@@ -34,6 +34,7 @@ use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{Surface, WindowShell};
 use codepuppy_ui::host::Runtime;
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, INFO_BUTTON, INFO_FIGURES, SEND, STOP};
 use packaged::*;
@@ -416,8 +417,17 @@ fn a_message_for_a_key_that_is_gone_is_kept_and_never_goes_to_the_platform() {
     });
 }
 
-/// The service of the user takes their key no more. The user reads what it says, their message stays in the chat, and
-/// nobody else is asked: with the next key the chat goes on where it was.
+/// What ends the key of the line that opens what a service said.
+const DETAILS: &str = ":behind";
+
+/// The keys of the notices that say why a turn failed and have what the service said of it behind a line.
+fn refusals(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let keys = rt.elements().into_iter().filter_map(|info| info.key);
+    keys.filter_map(|key| key.strip_suffix(DETAILS).map(str::to_owned)).collect()
+}
+
+/// The service of the user takes their key no more. The user reads that, and what the service says of it in the details,
+/// their message stays in the chat, and nobody else is asked: with the next key the chat goes on where it was.
 #[test]
 #[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
 fn a_key_that_is_refused_is_told_and_never_goes_to_the_platform() {
@@ -443,13 +453,18 @@ fn a_key_that_is_refused_is_told_and_never_goes_to_the_platform() {
             ("custom", LAB_MODEL, LAB, "Incorrect API key provided"),
         ] {
             picks_model(&mut run, kind, model);
+            let earlier = refusals(&run.rt);
             let (before, question) = (gateway.calls(), format!("ask {kind}"));
             run.types(&question, SEND);
             let chat = Rc::clone(&run.chat);
-            let says = |rt: &Runtime<WindowShell>| {
-                rt.elements().into_iter().any(|info| info.text.is_some_and(|text| text.contains(why)))
-            };
-            run.wait("what the service says", |rt| says(rt) && node(rt, STOP).is_none() && chat.is_idle());
+            let new = |rt: &Runtime<WindowShell>| refusals(rt).into_iter().find(|notice| !earlier.contains(notice));
+            run.wait("that the key is refused", |rt| new(rt).is_some() && node(rt, STOP).is_none() && chat.is_idle());
+            let notice = new(&run.rt).unwrap();
+            let says = |rt: &Runtime<WindowShell>| reads(rt, &notice).unwrap_or_default();
+            let refused = I18nCatalog::new(Locale::EnUs).text(Message::FailureSignIn);
+            assert!(says(&run.rt).contains(refused), "{}", says(&run.rt));
+            press(&mut run.rt, &format!("{notice}{DETAILS}"));
+            assert!(says(&run.rt).contains(why), "{}", says(&run.rt));
             assert!(shows(&run.rt, &question), "the message is still there");
             let asked = gateway.all_calls().split_off(before);
             assert!(!asked.is_empty());

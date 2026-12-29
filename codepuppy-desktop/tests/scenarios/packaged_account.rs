@@ -32,11 +32,11 @@ use candidate::tools_of;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{Surface, WindowShell};
-use codepuppy_ui::components::open_key;
+use codepuppy_ui::components::{menu_item_key, open_key, queued_menu_key};
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, CUT_OFF, SEND, STOP};
+use feature_conversation::{COMPOSER, CUT_OFF, QUEUE, SEND, STOP};
 use packaged::*;
 use serde_json::json;
 use support::*;
@@ -113,7 +113,8 @@ fn a_turn_waits_for_a_renewal_that_does_not_get_through_and_goes_on_with_the_nex
 
 /// The platform refuses the renewal for good while an answer comes in, one more message waits and another is being typed.
 /// The user is told in the chat and on the page of the account. Nothing goes out for them any more, and all they wrote
-/// stays. After the next sign-in one press has both messages go out in the same chat, each once.
+/// stays. After the next sign-in both go out in the same chat, each once and by a press of its own: what waited is not
+/// sent as the account is over, and has a row that says so.
 #[test]
 #[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
 fn a_sign_in_that_is_over_is_told_and_the_same_work_goes_on_after_the_next() {
@@ -158,10 +159,18 @@ fn a_sign_in_that_is_over_is_told_and_the_same_work_goes_on_after_the_next() {
     go(&mut run.rt, Surface::Conversation);
     assert_eq!((run.chat.session(), kept(&run.rt)), (session, written), "the same chat with all of it");
     assert_eq!(gateway.calls(), asked, "nothing goes out by itself");
-    gateway.to(WAITS).says("that as well").says("I go on");
+    let row = reads(&run.rt, QUEUE).unwrap_or_default();
+    assert!(row.contains(text(Message::ConversationNotSent)), "{row}");
+    gateway.to(TYPED).says("that as well");
     press(&mut run.rt, SEND);
     let chat = Rc::clone(&run.chat);
-    run.wait("both answers", |rt| shows(rt, "I go on") && chat.is_idle());
+    run.wait("the answer to what was typed", |rt| shows(rt, "that as well") && chat.is_idle());
+    assert_eq!(kept(&run.rt), (vec![WAITS.to_owned()], String::new()), "what waits is sent by its own press");
+    gateway.to(WAITS).says("I go on");
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut run.rt, &menu);
+    press(&mut run.rt, &menu_item_key(&menu, 0));
+    run.wait("the answer to what waited", |rt| shows(rt, "I go on") && chat.is_idle());
     assert_eq!(kept(&run.rt), (vec![], String::new()));
     assert_eq!([WAITS, TYPED, "tell me more", "hello"].map(|said| bench.told(said)), [1; 4], "each once, in one chat");
     let turns = gateway.turns();

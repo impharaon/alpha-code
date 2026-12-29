@@ -800,7 +800,8 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     shell.slots.redrawn(cx.unix_ms());
-    shell.slots.set_density(cx.env().scale * shell.host.zoom());
+    // The scale of the page has its zoom in it.
+    shell.slots.set_density(cx.env().scale);
     let width = cx.window_size().0;
     match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {

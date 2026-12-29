@@ -36,9 +36,9 @@ use codepuppy_platform::{
 use codepuppy_preview::{
     Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, Snapshot, decode_icon,
 };
-use codepuppy_ui::Message;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
 use codepuppy_ui::system::png_of;
+use codepuppy_ui::{Command, Message};
 use entrypoints::*;
 use feature_workspace::{FeatureAction as WorkspaceAction, MARKDOWN_KEY, PREVIEW_SURFACE_KEY};
 use support::*;
@@ -294,6 +294,35 @@ fn formulas_and_a_diagram_are_drawn_where_their_source_stood_without_a_touch() {
     assert_eq!(desk.news(closed, ""), 0);
     drop(dark);
     world.nothing_left_this_computer();
+}
+
+/// A drawing has the pixels its place has on the screen, however large the user has everything: none of them is made up,
+/// and none is drawn for nothing.
+#[test]
+fn a_drawing_has_the_pixels_of_its_place_at_every_size_of_the_page() {
+    let world = World::new("answers-zoomed");
+    let drawer = Arc::<Drawer>::default();
+    let mut composed = world.compose();
+    composed.environment.drawings = Some(DrawingDesk::new(Some(drawer.clone()), None));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, false);
+    answered(&world, &mut rt, &format!("```mermaid\n{DIAGRAM}\n```"));
+    by_itself(&mut rt, "the diagram", |rt| diagram(rt).is_some());
+
+    // A point has two pixels here. One step makes it 80 % as large, and four steps make that 160 %.
+    let mut asked = vec![(false, 200)];
+    for (command, steps, pixels) in [(Command::ZoomOut, 1, 160), (Command::ZoomIn, 4, 320)] {
+        let before = drawer.diagrams().len();
+        for _ in 0..steps {
+            host.run_command(id_of(&rt), command).unwrap();
+        }
+        by_itself(&mut rt, "the diagram in its new size", |_| drawer.diagrams().len() > before);
+        // Whatever else is asked for is asked for by then.
+        let moment = Instant::now() + Duration::from_millis(300);
+        by_itself(&mut rt, "a moment", |_| Instant::now() > moment);
+        asked.push((false, pixels));
+        assert_eq!(drawer.diagrams(), asked, "{command:?}");
+    }
 }
 
 /// Stands in for the views of the system: has laid out what it is to show at once, and notes from where it is played.

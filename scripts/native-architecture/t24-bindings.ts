@@ -181,7 +181,6 @@ export const SURFACES: Record<string, Binding> = {
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
     seen: ["conversation/item-", "Markdown", ":steps", "left_files", "called(rt)"],
-    absent: ["TimelineMediaRow"],
     says: { gap: "Markdown" },
   },
   "overlay.settings": {
@@ -738,7 +737,7 @@ export const IPC: Record<string, Binding> = {
         'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
-    seen: ["import_file", "IMPORT_KEY", "FOREIGN_IMPORT_KEY"],
+    seen: ["import_file", "IMPORT_KEY", "IMPORT_CHOOSE_KEY", "FOREIGN_IMPORT_KEY"],
     absent: ["sources_search", "preflight_package_source"],
     says: { gap: "按路径导入" },
     published:

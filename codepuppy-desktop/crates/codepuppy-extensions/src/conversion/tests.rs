@@ -47,7 +47,7 @@ fn samples() -> Vec<Sample> {
         .collect()
 }
 
-fn sample(name: &str) -> ConvertedPlugin {
+pub(super) fn sample(name: &str) -> ConvertedPlugin {
     samples().into_iter().find(|sample| sample.name == name).unwrap().plugin
 }
 

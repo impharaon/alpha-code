@@ -258,7 +258,7 @@ pub fn is_credential(name: &str) -> bool {
 /// Whether an environment-variable or HTTP-header name holds a credential: either [`is_credential`]
 /// or the legacy substring match (`token`, `secret`, `password`, `apikey`, `api_key`, `api-key`,
 /// `authorization`, `cookie`).
-pub(super) fn is_credential_field(name: &str) -> bool {
+pub(in crate::conversion) fn is_credential_field(name: &str) -> bool {
     const SUBSTRINGS: &[&str] =
         &["token", "secret", "password", "apikey", "api_key", "api-key", "authorization", "cookie"];
     if is_credential(name) {

@@ -23,6 +23,7 @@ use crate::provenance::NotRunning;
 pub(crate) mod frontmatter;
 pub mod local;
 pub mod plugin;
+pub mod registry;
 
 /// What a converter hands over: the package definition and the content of every file it lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

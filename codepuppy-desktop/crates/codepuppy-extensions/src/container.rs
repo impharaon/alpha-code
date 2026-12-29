@@ -15,7 +15,7 @@ use codepuppy_contracts::primitives::Redacted;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::decoder::pinned_image;
+use crate::decoder::image_name;
 
 /// The application Docker comes as.
 pub const DOCKER_APP: &str = "com.docker.docker";
@@ -51,10 +51,8 @@ pub struct PinnedImage {
 impl PinnedImage {
     /// `None` for a reference that names no content.
     pub fn parse(reference: &str) -> Option<Self> {
-        let (registry, path, digest) = pinned_image(reference)?;
-        // An image without an owner is one of Docker's own.
-        let own = if registry == "docker.io" && !path.contains('/') { "library/" } else { "" };
-        Some(Self { repository: format!("{registry}/{own}{path}"), digest: digest.to_owned() })
+        let image = image_name(reference)?;
+        Some(Self { repository: image.whichever_version(), digest: image.digest?.to_owned() })
     }
 
     fn name(&self) -> String {

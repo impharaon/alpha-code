@@ -869,6 +869,24 @@ impl Snapshot {
         sent.and_then(|record| self.model_after(&record.submission)).or_else(last)
     }
 
+    /// The model of the last press in the chat of `key` that is on its way or that its session took, in whatever window
+    /// that was.
+    pub(crate) fn pressed_on(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
+        let taken = key.session.as_ref().and_then(|session| self.last_models.get(session));
+        let is_later = |rec: &&OutgoingRecord| taken.is_none_or(|(pressed, _)| rec.pressed > *pressed);
+        match (self.last_to_go_out(key).filter(is_later), taken) {
+            (Some(rec), _) => self.model_after(&rec.submission),
+            (None, taken) => taken.map(|(_, last)| (&last.model, last.variant.as_ref())),
+        }
+    }
+
+    /// The last press in the chat of `key` that is on its way and says a model.
+    fn last_to_go_out(&self, key: &DraftKey) -> Option<&OutgoingRecord> {
+        let goes_out = |rec: &&OutgoingRecord| rec.wish != OutgoingWish::Drop && !rec.is_in_draft();
+        let of_chat = self.outgoing.values().filter(goes_out).filter(|rec| rec.belongs_to_chat(key));
+        of_chat.filter(|rec| self.model_after(&rec.submission).is_some()).max_by_key(|rec| rec.pressed)
+    }
+
     /// The model the next message of `key` goes on when none is picked for it, and its variant, which is who pays. A
     /// message that came back into the composer has its own for as long as anything of it is there; whatever else is
     /// written goes on the one of the chat.

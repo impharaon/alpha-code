@@ -36,8 +36,8 @@ use feature_customization::{
     AboutPackage, Builtin, BuiltinChange, BuiltinView, CallView, CallsView, ConnectorNeed, ConnectorView,
     ConsentPrompt, CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView,
     InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, OwnConnectorField, OwnConnectorView, PartKind,
-    PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
-    ToolRule, ToolsView, UnreadView, ViewProps, Written, WrittenView,
+    PartText, PartView, ProjectTrust, Reach, Reading, RuleView, RuntimeStatus, Said, Shown, SkillPrompt, SkillRef,
+    Support, ToolRule, ToolsView, UnreadView, ViewProps, Written, WrittenView,
 };
 
 use super::automation::past_label;
@@ -49,9 +49,6 @@ use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
 
 mod fields;
-
-/// Translated toast payload `(look, message, optional fill value)` for the Customization Center.
-pub type ToastNotice = (ToastLook, Message, Option<ChoiceLabel>);
 
 /// What `package` is called in `language`; never by its id as it stands, which says where it is from too.
 pub fn name_of(package: &LedgerPackage, language: &str) -> String {
@@ -75,38 +72,43 @@ pub fn package_name(view: &ExtensionsView, id: &PackageId, locale: Locale) -> St
 }
 
 /// Toast translation for a connection-test [`Verdict`].
-pub fn verdict_notice(verdict: Verdict) -> ToastNotice {
+pub fn verdict_notice(verdict: Verdict) -> Said {
     match verdict {
-        Verdict::Healthy => (ToastLook::Success, Message::CustomizationConnectorHealthy, None),
-        Verdict::NeedsAuth => (ToastLook::Warning, Message::CustomizationNeedsAuth, None),
-        Verdict::Unknown => (ToastLook::Error, Message::CustomizationCannotTest, None),
+        Verdict::Healthy => Said::new(ToastLook::Success, Message::CustomizationConnectorHealthy),
+        Verdict::NeedsAuth => Said::new(ToastLook::Warning, Message::CustomizationNeedsAuth),
+        Verdict::Unknown => Said::new(ToastLook::Error, Message::CustomizationCannotTest),
         Verdict::Failed(failure) => match failure.and_then(failure_words) {
-            Some(reason) => (ToastLook::Error, Message::CustomizationTestFailedBecause, Some(reason.into())),
-            None => (ToastLook::Error, Message::CustomizationConnectorFailed, None),
+            Some(reason) => Said::new(ToastLook::Error, Message::CustomizationTestFailedBecause).about(reason),
+            None => Said::new(ToastLook::Error, Message::CustomizationConnectorFailed),
         },
     }
 }
 
 /// Toast translation for a manual catalog refresh [`CatalogSummary`].
-pub fn catalog_summary_notice(summary: CatalogSummary) -> ToastNotice {
-    let (look, message, about) = match summary {
-        CatalogSummary::UpToDate => (ToastLook::Success, Message::CustomizationUpToDate, None),
-        CatalogSummary::NotListed(gone) => (ToastLook::Info, Message::CustomizationNotListed, Some(gone)),
-        CatalogSummary::UpdatesFound(newer) => (ToastLook::Info, Message::CustomizationUpdatesFound, Some(newer)),
+pub fn catalog_summary_notice(summary: CatalogSummary) -> Said {
+    let (message, count) = match summary {
+        CatalogSummary::UpToDate => return Said::new(ToastLook::Success, Message::CustomizationUpToDate),
+        CatalogSummary::NotListed(gone) => (Message::CustomizationNotListed, gone),
+        CatalogSummary::UpdatesFound(newer) => (Message::CustomizationUpdatesFound, newer),
     };
-    (look, message, about.map(|count| count.to_string().into()))
+    Said::new(ToastLook::Info, message).about(count.to_string())
 }
 
 /// Toast translation for a settled [`ForeignBatchOutcome`].
-pub fn foreign_outcome_notice(outcome: ForeignBatchOutcome) -> Option<ToastNotice> {
-    match outcome {
-        ForeignBatchOutcome::AllSucceeded { imported } => (imported > 0)
-            .then(|| (ToastLook::Success, Message::CustomizationForeignImported, Some(imported.to_string().into()))),
-        ForeignBatchOutcome::Partial { imported, .. } => {
-            Some((ToastLook::Warning, Message::CustomizationForeignPartial, Some(imported.to_string().into())))
+pub fn foreign_outcome_notice(outcome: ForeignBatchOutcome) -> Option<Said> {
+    let (look, message, imported) = match outcome {
+        ForeignBatchOutcome::AllSucceeded { imported: 0 } => return None,
+        ForeignBatchOutcome::AllSucceeded { imported } => {
+            (ToastLook::Success, Message::CustomizationForeignImported, imported)
         }
-        ForeignBatchOutcome::AllFailed { .. } => Some((ToastLook::Error, Message::CustomizationForeignAllFailed, None)),
-    }
+        ForeignBatchOutcome::Partial { imported, .. } => {
+            (ToastLook::Warning, Message::CustomizationForeignPartial, imported)
+        }
+        ForeignBatchOutcome::AllFailed { .. } => {
+            return Some(Said::new(ToastLook::Error, Message::CustomizationForeignAllFailed));
+        }
+    };
+    Some(Said::new(look, message).about(imported.to_string()))
 }
 
 /// The status of a package or a connector on the page, for the word the domain has for it.
@@ -278,12 +280,8 @@ fn connector(held: &HeldConnector) -> ConnectorView {
             ConnectorWait::SignIn => ConnectorNeed::SignIn,
         }),
         is_signed_in: held.standing.is_signed_in,
-        failed_at: failed_at(held.standing.works),
+        failed_at: held.standing.works.failure().and_then(failure_words),
     }
-}
-
-fn failed_at(works: Works) -> Option<Message> {
-    if let Works::Failed(Some(failure)) = works { failure_words(failure) } else { None }
 }
 
 /// What the user wrote into the configuration themselves, by name. An agent that is called like one of the engine is a
@@ -293,7 +291,7 @@ fn written(known: &Known<'_>) -> Vec<WrittenView> {
         entry,
         description: first_line(description),
         status: status(Standing::of_written(is_on, works).state()),
-        failed_at: failed_at(works),
+        failed_at: works.failure().and_then(failure_words),
     };
     let own = known.written.entries();
     let connectors = own.connectors.iter().map(|own| {
@@ -507,7 +505,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         );
 
     let say = I18nCatalog::new(*locale);
-    let window_notice = window.notice().map(|said| NoticeView {
+    let said = window.notice().map(|said| NoticeView {
         look: said.look,
         words: match said.about {
             Some(ChoiceLabel::Message(about)) => say.filled(said.message, say.text_or_key(about)).into(),
@@ -515,13 +513,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
             None => said.message.into(),
         },
     });
-    let notice = match window_notice {
-        Some(notice) if notice.look == ToastLook::Busy => Some(notice),
-        _ if view.key_store_unavailable => {
-            Some(NoticeView { look: ToastLook::Warning, words: Message::AppKeychainUnavailable.into() })
-        }
-        other => other,
-    };
+    let no_key_store = NoticeView { look: ToastLook::Warning, words: Message::AppKeychainUnavailable.into() };
+    let notice = NoticeView::first(said, view.key_store_unavailable.then_some(no_key_store));
     let consent = known.asked.map(|asked| {
         let text = asked.definition.text(language);
         ConsentPrompt {
@@ -577,8 +570,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         is_checking: known.is_checking,
         tab: window.tab(),
         tools: shown.zip(known.tools.as_ref()).map(|(row, tools)| ToolsView {
-            query: window.tools().query.clone(),
-            only: window.tools().only.clone(),
+            query: window.tools.query.clone(),
+            only: window.tools.only.clone(),
             list: package_tools::list(&row.package, tools, say, language),
         }),
         calls: window.calls().is_open().then(|| calls(&say, known, window, shown)),

@@ -73,6 +73,10 @@ pub struct AllowedInstall {
     scope: InstallScope,
 }
 
+/// What a tool asks to install is not what its card showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotAsShown;
+
 /// What the user allowed on cards and no tool has asked for yet, each with the card.
 #[derive(Debug, Default)]
 pub struct AllowedInstalls(VecDeque<(ApprovalRequestId, AllowedInstall)>);
@@ -107,6 +111,20 @@ impl AllowedInstalls {
         let is_it = |one: &AllowedInstall| (&one.session, one.account, &one.subject) == (session, account, subject);
         let at = self.0.iter().position(|(_, allowed)| is_it(allowed))?;
         self.0.remove(at).map(|(_, allowed)| allowed.scope)
+    }
+
+    /// Where `subject` goes that a tool of the chat called `session` asks to install, as [`Self::take`] says it. That
+    /// uses the card up, whatever comes of it: also where the card was about something else, as `shown` says.
+    pub fn agreed(
+        &mut self,
+        session: &str,
+        account: AccountEpoch,
+        subject: &InstallSubject,
+        shown: Option<&str>,
+    ) -> Result<Option<InstallScope>, NotAsShown> {
+        let session = SessionId::new(session).ok();
+        let scope = session.and_then(|session| self.take(&session, account, subject));
+        subject.was_shown(shown).then_some(scope).ok_or(NotAsShown)
     }
 }
 
@@ -510,6 +528,27 @@ mod tests {
         installs.allow(on("per_8"), named());
         installs.decline(&of_project.allowed(session("ses_1"), account(1)));
         assert_eq!(take(&mut installs), None, "the last word on this package was no");
+    }
+
+    #[test]
+    fn what_a_tool_asks_for_uses_its_card_up_also_where_that_showed_something_else() {
+        let (session, account) = (SessionId::new("ses_1").unwrap(), AccountEpoch::new(1));
+        let git = subject("mcp:git", "as offered", None);
+        let shown = git.digest.to_prefixed();
+        let mut installs = AllowedInstalls::default();
+        let mut asks = |card: Option<&str>, session_id: &str, shown: Option<&str>| {
+            if let Some(card) = card {
+                let allowed = self::card(git.clone()).allowed(session.clone(), account);
+                installs.allow(ApprovalRequestId::new(card).unwrap(), allowed);
+            }
+            installs.agreed(session_id, account, &git, shown)
+        };
+        assert_eq!(asks(None, "ses_1", Some(&shown)), Ok(None), "nobody allowed it: the page asks");
+        assert_eq!(asks(Some("per_1"), "ses_1", Some(&shown)), Ok(Some(InstallScope::Global)));
+        assert_eq!(asks(None, "ses_1", None), Ok(None), "one card, one install");
+        assert_eq!(asks(Some("per_2"), "ses_1", Some("sha256:another")), Err(NotAsShown));
+        assert_eq!(asks(None, "ses_1", Some(&shown)), Ok(None), "that card is used up");
+        assert_eq!(asks(Some("per_3"), "no name of a chat", Some(&shown)), Ok(None));
     }
 
     /// As in the released client (`cards/hub-install-card.tsx`), which says of a page that asks that nothing could be

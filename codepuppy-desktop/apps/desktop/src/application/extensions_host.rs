@@ -55,10 +55,10 @@ use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallRequest, HubInstallSubjectReply,
-    HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord, HubStatusItem, HubStatusReply,
-    HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow, JsonDocument, NativeFileSyncFailure,
-    NativeFileSyncReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, SkillResources, StatusObservation, WireBytes,
+    HubInstallSubjectRequest, HubStatusItem, HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest,
+    HubViewRow, JsonDocument, NativeFileSyncFailure, NativeFileSyncReply, RemoteSkill, RemoteSkillRef,
+    RemoteSkillScope, SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillResources,
+    WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -90,8 +90,7 @@ use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::{ConvertedLocal, FieldMatch, LocalFileRefusal};
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
-    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
-    connector_definitions,
+    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition,
 };
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::foreign::{ExistingEntry, StoredToolFilter, inspect_stored_tool_filter};
@@ -152,7 +151,7 @@ use codepuppy_storage::packages_db::{
 };
 use codepuppy_storage::{
     EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding, PackagesDb,
-    PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, read_raw, relative_path, resolve_data_layout,
+    PackagesDbError, RuntimeEntry, RuntimePackage, read_raw, relative_path, resolve_data_layout,
     resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
@@ -469,23 +468,23 @@ pub struct ConnectorLaunch {
 impl ConnectorLaunch {
     /// The entry of the package that declares it.
     pub fn entry(&self) -> Option<&RuntimeEntry> {
-        entry_of(&self.package, &self.connector)
+        self.package.entry_of(&self.connector)
     }
 
     /// The project its package is installed for; `None` for one that applies everywhere.
     pub fn project(&self) -> Option<CanonicalDirectory> {
-        project_of(&self.package)
+        self.package.project()
     }
 
     /// What says that it went on, for [`ConnectorLauncher::follow`].
     pub fn turned_on(&self) -> Option<ConnectorTurn> {
-        turned_on(&self.package, &self.connector)
+        self.package.turned_on(&self.connector)
     }
 
     /// The start of it, to be asked for whether it still is one of what is on.
     fn begun(&self) -> Option<Begun> {
-        let step = BegunStep::Start { setup: setup_of(&self.package, self.entry()?) };
-        Some(Begun { package: key_of(&self.package)?, entry: self.connector.entry_id.clone(), step })
+        let step = BegunStep::Start { setup: self.package.setup_of(self.entry()?) };
+        Some(Begun { package: self.package.key()?, entry: self.connector.entry_id.clone(), step })
     }
 }
 
@@ -512,18 +511,6 @@ pub struct ListedConnectors {
     pub by: EngineGeneration,
     pub of_packages: Vec<Works>,
     pub written: Vec<Works>,
-}
-
-fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) -> Option<&'a RuntimeEntry> {
-    let id = |entry: &RuntimeEntry| entry.entry.get("id").and_then(Value::as_str) == Some(&connector.entry_id);
-    package.entries.iter().find(|entry| id(entry))
-}
-
-fn project_of(package: &RuntimePackage) -> Option<CanonicalDirectory> {
-    match &package.scope {
-        RuntimeScope::Global => None,
-        RuntimeScope::Project { project_path, .. } => CanonicalDirectory::new(project_path.as_str()).ok(),
-    }
 }
 
 /// A file of a project that a window shows, as it was read.
@@ -982,7 +969,7 @@ impl PackageFiles {
         let own = PackageTree {
             root: packages.join(self.definition.content.digest().to_hex()),
             files: &self.files,
-            programs: executable_paths(&self.definition),
+            programs: self.definition.programs(),
         };
         let code = self.code.iter().map(|(code, _)| PackageTree {
             root: runtime.join(code.digest.digest().to_hex()),
@@ -994,16 +981,6 @@ impl PackageFiles {
     }
 }
 
-fn executable_paths(definition: &PackageDefinition) -> BTreeSet<&str> {
-    definition
-        .tree
-        .iter()
-        .filter_map(|e| {
-            matches!(&e.node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0).then_some(e.path.as_str())
-        })
-        .collect()
-}
-
 fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
     let kind = match error {
         CustomizationError::Ledger(PackagesDbError::Storage(storage)) => ForeignInstallErrorKind::Storage(storage),
@@ -1013,29 +990,6 @@ fn foreign_failure_of(error: CustomizationError) -> ForeignFailure {
         _ => ForeignInstallErrorKind::Other,
     };
     ForeignFailure::from_install_error(kind)
-}
-
-/// The parts of `definition`, each under the one of `names` at its place, or else as its author calls it.
-fn component_records(
-    definition: &PackageDefinition,
-    names: Vec<String>,
-    runtime: Option<&HostCodeRuntime>,
-) -> Vec<ComponentRecord> {
-    let names = names.into_iter().map(Some).chain(std::iter::repeat(None));
-    definition
-        .entries
-        .iter()
-        .zip(names)
-        .map(|(entry, name)| ComponentRecord {
-            kind: entry.kind,
-            name: name.unwrap_or_else(|| entry.name.clone()),
-            entry_id: entry.id.clone(),
-            component_digest: definition.digest,
-            enabled: true,
-            policy_resources_json: None,
-            runtime: runtime.filter(|_| entry.kind == LedgerEntryKind::HostPlugin).map(|rt| rt.digest),
-        })
-        .collect()
 }
 
 /// How an asked-for install goes on.
@@ -1216,10 +1170,7 @@ impl Committed {
 
     /// The package of `key` as the engine sees it.
     fn runtime(&self, key: &PackageKey) -> Option<&RuntimePackage> {
-        let mut packages = self.snapshot.as_ref()?.packages.iter();
-        packages.find(|package| {
-            package.package_id == key.id.as_str() && key_of(package).is_some_and(|own| own.scope == key.scope)
-        })
+        self.snapshot.as_ref()?.package(key)
     }
 
     fn trust_of(&self, package: &LedgerPackage) -> ProjectTrustState {
@@ -1261,65 +1212,12 @@ impl Committed {
                 content: *content_of(package).digest(),
                 reads: Sha256Digest::hash_bytes(&serde_json::to_vec(&runtime).unwrap_or_default()),
                 parts: on.map(|part| (part.kind, part.entry_id.clone())).collect(),
-                code: live.filter_map(|entry| Some((id_of(entry)?.to_owned(), code_of(entry)?))).collect(),
+                code: live.filter_map(|entry| Some((entry.id()?.to_owned(), entry.code()?))).collect(),
                 is_allowed,
             }
         };
         self.packages.iter().map(row).collect()
     }
-}
-
-/// The id of a part in the definition of its package.
-fn id_of(entry: &RuntimeEntry) -> Option<&str> {
-    entry.entry.get("id").and_then(Value::as_str)
-}
-
-/// Stands for the code an engine that starts now loads as `entry`.
-fn code_of(entry: &RuntimeEntry) -> Option<Sha256Digest> {
-    Some(Sha256Digest::hash_bytes(&serde_json::to_vec(entry.host_code.as_ref()?).ok()?))
-}
-
-/// Stands for all `entry` of `package`, a connector, is started from. A credential that was replaced is in another file.
-fn setup_of(package: &RuntimePackage, entry: &RuntimeEntry) -> Sha256Digest {
-    let set = json!([package.package_root, entry.entry, package.options, package.secret_refs, package.mcp_versions]);
-    Sha256Digest::hash_bytes(set.to_string().as_bytes())
-}
-
-/// The ledger key of a package as the runtime snapshot names it.
-fn key_of(package: &RuntimePackage) -> Option<PackageKey> {
-    let scope = match &package.scope {
-        RuntimeScope::Global => InstallScope::Global,
-        RuntimeScope::Project { scope_key, .. } => {
-            InstallScope::Project { project_id: ProjectId::new(scope_key.clone()).ok()? }
-        }
-    };
-    Some(PackageKey { id: PackageId::new(package.package_id.clone()).ok()?, scope })
-}
-
-/// The connectors `package` contributes and that are neither switched off nor quarantined.
-fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
-    connectors_among(package, RuntimeEntry::live)
-}
-
-/// The connectors of `package` whose entry `is_meant`.
-fn connectors_among(package: &RuntimePackage, is_meant: impl Fn(&RuntimeEntry) -> bool) -> Vec<ConnectorDefinition> {
-    let entries = package.entries.iter().filter(|entry| is_meant(entry)).map(|entry| entry.entry.clone());
-    connector_definitions(&entries.collect::<Vec<_>>(), &package.secrets)
-}
-
-fn cloud_of(package: &RuntimePackage) -> Vec<Value> {
-    cloud_entries(package.entries.iter().map(|entry| &entry.entry)).cloned().collect()
-}
-
-/// The connector of `package` as whoever runs it is told of a change.
-fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Option<ConnectorTurn> {
-    let entry = entry_of(package, connector)?;
-    Some(ConnectorTurn {
-        name: entry.host_name.clone()?,
-        project: project_of(package),
-        setup: setup_of(package, entry),
-        is_on: true,
-    })
 }
 
 /// What the user can set for `package`, each as the engine reads it: what the user set, or else the
@@ -1359,27 +1257,6 @@ fn options_of(package: &RuntimePackage, is_enabled: bool, held: PackageSecretVie
     settings(package.option_defs.as_ref(), &package.secrets).into_iter().map(row).collect()
 }
 
-/// Whether `package` counts in the folder an engine calls `directory`.
-fn counts_at(package: &LedgerPackage, directory: &str) -> bool {
-    let project = package.project_path.as_ref();
-    project.is_none() || CanonicalDirectory::new(directory).is_ok_and(|folder| counts_in(project, &folder))
-}
-
-/// Whether `package` has a language service for `file`. It goes by the ending of the name, as the engine's
-/// own choice of a service does.
-fn speaks(package: &RuntimePackage, file: &ShownFile) -> bool {
-    let ending = Path::new(&file.path).extension().map(|ending| format!(".{}", ending.to_string_lossy()));
-    counts_in(project_of(package).as_ref(), &file.project)
-        && ending.is_some_and(|ending| {
-            let mut services = package.entries.iter().filter(|entry| entry.live() && entry.entry["kind"] == "lsp");
-            services.any(|entry| entry.entry["server"]["extensionToLanguage"].get(&ending).is_some())
-        })
-}
-
-fn wait_of(needs: &ConnectorNeeds) -> ConnectorWait {
-    if needs.login.is_some() && needs.secrets.is_empty() { ConnectorWait::SignIn } else { ConnectorWait::Key }
-}
-
 const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
     match endpoint {
         ConnectorEndpoint::Http { .. } => ConnectorTransport::Http,
@@ -1387,10 +1264,6 @@ const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
         ConnectorEndpoint::LocalApp { .. } => ConnectorTransport::LocalAppBundle,
         ConnectorEndpoint::Container { .. } => ConnectorTransport::DockerContainer,
     }
-}
-
-fn is_package_on(package: &LedgerPackage) -> bool {
-    package.enabled && (package.components.is_empty() || package.components.iter().any(|c| c.enabled))
 }
 
 /// The places of the data root `snapshot` belongs to, in the storage the desktop composes (isolated
@@ -1491,16 +1364,15 @@ impl ExtensionsHost {
         for package in
             snapshot.packages.iter().filter(|package| package.grants.iter().any(|grant| grant == HOST_CODE_CAPABILITY))
         {
-            host_code_granted.insert(key_of(package).ok_or(PackagesDbError::Integrity)?);
+            host_code_granted.insert(package.key().ok_or(PackagesDbError::Integrity)?);
         }
         let connections = Connections::read(connections.into_iter().map(|row| (row.package, row.record_json)));
         let mut builtin = self.committed.builtin.clone();
         builtin.take(BuiltinPolicy::read(builtin_json.as_deref()), BuiltinPolicy::default);
-        let enabled: HashSet<&PackageKey> =
-            packages.iter().filter(|pkg| is_package_on(pkg)).map(|pkg| &pkg.key).collect();
+        let enabled: HashSet<&PackageKey> = packages.iter().filter(|pkg| pkg.is_on()).map(|pkg| &pkg.key).collect();
         let mut secrets = self.committed.secrets.clone();
         secrets.follow(snapshot.packages.iter().filter_map(|pkg| {
-            let key = key_of(pkg)?;
+            let key = pkg.key()?;
             let is_on = enabled.contains(&key);
             Some(CommittedSecrets { key, is_on, refs: &pkg.secret_refs })
         }));
@@ -1569,8 +1441,8 @@ impl ExtensionsHost {
             let Some(listed) = launcher.listed(&on, &names) else { return Vec::new() };
             let seen = |revision, works| Seen { by: Some(listed.by), revision, works };
             let of_packages = on.iter().zip(listed.of_packages).filter_map(|(launch, works)| {
-                let seen = seen(setup_of(&launch.package, launch.entry()?), works);
-                let (package, entry) = (key_of(&launch.package)?, launch.connector.entry_id.clone());
+                let seen = seen(launch.package.setup_of(launch.entry()?), works);
+                let (package, entry) = (launch.package.key()?, launch.connector.entry_id.clone());
                 Some(ConnectorWord::OfPackage { package, entry, seen })
             });
             let written = names.into_iter().zip(written).zip(listed.written);
@@ -1596,10 +1468,10 @@ impl ExtensionsHost {
 
     /// How the part `entry` of `package` works as it is installed now; `None` for one that only has to be read.
     fn works(&self, key: &PackageKey, package: &RuntimePackage, entry: &RuntimeEntry) -> Option<Works> {
-        let id = id_of(entry)?;
+        let id = entry.id()?;
         let revision = match LedgerComponentKind::of_word(entry.entry.get("kind")?.as_str()?)? {
-            LedgerComponentKind::Mcp => setup_of(package, entry),
-            LedgerComponentKind::HostPlugin => code_of(entry)?,
+            LedgerComponentKind::Mcp => package.setup_of(entry),
+            LedgerComponentKind::HostPlugin => entry.code()?,
             _ => return None,
         };
         Some(self.heard.works(&(key.clone(), id.to_owned()), &revision, self.present()))
@@ -1621,11 +1493,11 @@ impl ExtensionsHost {
             self.last_seen,
         );
         let (connected, connectors) =
-            (self.committed.connections.of(key), runtime.map(|it| connectors_among(it, |_| true)));
+            (self.committed.connections.of(key), runtime.map(|it| it.connectors_among(|_| true)));
         Standing {
             is_on: package.enabled,
             allowed: self.committed.allows(package, quarantine),
-            waits: self.unmet(key).iter().map(|(_, needs)| wait_of(needs)).min(),
+            waits: self.unmet(key).iter().map(|(_, needs)| ConnectorWait::from(needs)).min(),
             is_signed_in: connectors.iter().flatten().any(|one| is_signed_in(one, &connected, self.last_seen)),
             works: Works::of_package(self.loads.read(key, self.present()), parts),
         }
@@ -1664,7 +1536,7 @@ impl ExtensionsHost {
         if let Some(launcher) = &self.services.launcher {
             launcher.serve(self.services_on());
         }
-        let on = self.connectors_on().filter_map(|(package, connector)| turned_on(package, &connector)).collect();
+        let on = self.connectors_on().filter_map(|(package, connector)| package.turned_on(&connector)).collect();
         self.turns.now_on(on);
         self.end_what_is_out_of_use();
     }
@@ -1672,15 +1544,15 @@ impl ExtensionsHost {
     /// The packages that may run, as the engine sees them.
     fn in_use(&self) -> impl Iterator<Item = &RuntimePackage> {
         let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
-        packages.filter(|package| key_of(package).is_some_and(|key| self.usable.contains(&key)))
+        packages.filter(|package| package.key().is_some_and(|key| self.usable.contains(&key)))
     }
 
     /// The connectors that may run, each with its package. One that waits for a key or a sign-in holds up no other.
     fn connectors_on(&self) -> impl Iterator<Item = (&RuntimePackage, ConnectorDefinition)> {
         self.in_use().flat_map(|package| {
-            let unmet = key_of(package).map(|key| self.unmet(&key)).unwrap_or_default();
+            let unmet = package.key().map(|key| self.unmet(&key)).unwrap_or_default();
             let waits = move |connector: &ConnectorDefinition| unmet.iter().any(|(own, _)| own == connector);
-            let on = connectors_of(package).into_iter().filter(move |connector| !waits(connector));
+            let on = package.connectors().into_iter().filter(move |connector| !waits(connector));
             on.map(move |connector| (package, connector))
         })
     }
@@ -1688,12 +1560,12 @@ impl ExtensionsHost {
     /// What is on now, to be asked for whether something that was begun before is about that still.
     fn now_in_use(&self) -> InUse {
         let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
-        let packages = packages.filter_map(|package| Some((key_of(package)?, package)));
+        let packages = packages.filter_map(|package| Some((package.key()?, package)));
         let connectors = packages.flat_map(|(key, package)| {
             let (unmet, is_allowed) = (self.unmet(&key), self.usable.contains(&key));
-            connectors_of(package).into_iter().filter_map(move |connector| {
+            package.connectors().into_iter().filter_map(move |connector| {
                 let waits = unmet.iter().any(|(own, _)| *own == connector);
-                let (setup, login) = (setup_of(package, entry_of(package, &connector)?), sign_in_of(&connector));
+                let (setup, login) = (package.setup_of(package.entry_of(&connector)?), sign_in_of(&connector));
                 Some(ConnectorInUse {
                     package: key.clone(),
                     entry: connector.entry_id,
@@ -1712,10 +1584,9 @@ impl ExtensionsHost {
     fn services_on(&self) -> Vec<ConnectorService> {
         let services = self.in_use().flat_map(|package| {
             let (is_bundled, mirrors) = (package.provider == "bundled", self.services.mirrors);
-            let of =
-                |entry: &RuntimeEntry| ConnectorService::all(&entry.entry, is_bundled, project_of(package), mirrors);
-            let on = connectors_of(package);
-            on.iter().filter_map(|connector| entry_of(package, connector)).flat_map(of).collect::<Vec<_>>()
+            let of = |entry: &RuntimeEntry| ConnectorService::all(&entry.entry, is_bundled, package.project(), mirrors);
+            let on = package.connectors();
+            on.iter().filter_map(|connector| package.entry_of(connector)).flat_map(of).collect::<Vec<_>>()
         });
         services.collect()
     }
@@ -1767,14 +1638,14 @@ impl ExtensionsHost {
     /// Whether a connector of an installed package runs in a container, whether that package is on or not.
     pub fn has_a_contained_connector(&self) -> bool {
         let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
-        let mut connectors = packages.flat_map(connectors_of);
+        let mut connectors = packages.flat_map(RuntimePackage::connectors);
         connectors.any(|connector| matches!(connector.endpoint, ConnectorEndpoint::Container { .. }))
     }
 
     /// The programs of the user the installed `package` says it needs.
     pub fn programs_needed_by(&self, package: &RuntimePackage) -> Vec<String> {
         let read = |key| self.existing().ok()??.programs_needed_by(&key).ok();
-        key_of(package).and_then(read).unwrap_or_default()
+        package.key().and_then(read).unwrap_or_default()
     }
 
     fn launch_of(
@@ -1826,7 +1697,10 @@ impl ExtensionsHost {
     pub fn opened(&self, now: &[ShownFile]) -> Vec<ShownFile> {
         let packages = self.committed.snapshot.as_ref().map_or(&[][..], |snapshot| &snapshot.packages);
         let opened = now.iter().filter(|file| !self.shown.contains(file));
-        opened.filter(|file| packages.iter().any(|package| speaks(package, file))).cloned().collect()
+        opened
+            .filter(|file| packages.iter().any(|package| package.speaks(&file.project, &file.path)))
+            .cloned()
+            .collect()
     }
 
     /// The windows were looked at, and whoever has to know was told.
@@ -1838,7 +1712,7 @@ impl ExtensionsHost {
     fn keep_credentials(&self) {
         let live = self.in_use().filter(|package| package.entries.iter().any(RuntimeEntry::live));
         let held = live
-            .filter_map(key_of)
+            .filter_map(RuntimePackage::key)
             .flat_map(|key| self.committed.secrets.of(&key).open_credentials().cloned().collect::<Vec<_>>());
         // One file may serve two needs of its package; the table an engine gets names it once.
         let by_path: BTreeMap<String, PackageCredential> = held.map(|held| (held.path.clone(), held)).collect();
@@ -1933,15 +1807,15 @@ impl ExtensionsHost {
             let standing = self.standing(package);
             let is_on = |entry: &str| {
                 let mut entries = runtime.into_iter().flat_map(|runtime| &runtime.entries);
-                standing.is_on && entries.any(|own| own.live() && id_of(own) == Some(entry))
+                standing.is_on && entries.any(|own| own.live() && own.id() == Some(entry))
             };
             PackageView {
                 standing,
                 connectors: self.held_connectors(&package.key, standing),
-                cloud: runtime.map(cloud_of).unwrap_or_default(),
+                cloud: runtime.map(RuntimePackage::in_cloud).unwrap_or_default(),
                 awaits_code_consent: self.awaits_code_consent(package),
                 options: runtime
-                    .map(|runtime| options_of(runtime, is_package_on(package), self.committed.secrets.of(&package.key)))
+                    .map(|runtime| options_of(runtime, package.is_on(), self.committed.secrets.of(&package.key)))
                     .unwrap_or_default(),
                 update: self.shelf.update_of(&package.key.id, &package.facts.version),
                 is_withdrawn: package.is_from_catalog && self.shelf.is_withdrawn(&package.key.id),
@@ -2622,7 +2496,7 @@ impl ExtensionsHost {
             preinstalled: *scope == LedgerScope::Global
                 && PREINSTALL_SEED.contains(&definition.id.as_str())
                 && !self.is_tombstoned(&definition.id)?,
-            components: component_records(definition, names, runtime),
+            components: ComponentRecord::all_of(definition, names, runtime),
             grants: grants.collect(),
             source_key,
             scope: scope.clone(),
@@ -2765,7 +2639,7 @@ impl ExtensionsHost {
             desired_state: if is_on { DesiredState::Enabled } else { DesiredState::Disabled },
             install_metadata_json: None,
             preinstalled: false,
-            components: component_records(definition, Vec::new(), None),
+            components: ComponentRecord::all_of(definition, Vec::new(), None),
             grants: Vec::new(),
             source_key: None,
             scope,
@@ -2774,7 +2648,7 @@ impl ExtensionsHost {
         let tree = PackageTree {
             root: roots.packages.join(definition.content.digest().to_hex()),
             files,
-            programs: executable_paths(definition),
+            programs: definition.programs(),
         };
         self.install_with(&install, &[tree], config, at)
     }

@@ -8,9 +8,8 @@ use codepuppy_extensions::{conversion::ConversionNotice, provenance};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::i18n::I18nCatalog;
-use feature_customization::{NotRunning, Origin, SourceOffer, SourcesView};
+use feature_customization::{NotRunning, Origin, Said, SourceOffer, SourcesView};
 
-use super::customization::ToastNotice;
 use crate::application::CustomizationWindow;
 
 pub(super) const fn source(kind: SourceKind) -> Message {
@@ -75,14 +74,15 @@ fn refusal(why: &SourceRefusal, unread: Message) -> (Message, Option<String>) {
 }
 
 /// The same for the page, where no dialog is open that says it.
-pub(crate) fn notice(why: &SourceRefusal) -> ToastNotice {
+pub(crate) fn notice(why: &SourceRefusal) -> Said {
     let (words, detail) = refusal(why, Message::CustomizationSourceUnread);
-    (ToastLook::Error, words, detail.map(Into::into))
+    let said = Said::new(ToastLook::Error, words);
+    if let Some(detail) = detail { said.about(detail) } else { said }
 }
 
 /// That this computer has none of the programs in `missing`, which an extension is started by.
-pub(crate) fn lacks(missing: &[String]) -> ToastNotice {
-    (ToastLook::Info, Message::CustomizationProgramsMissing, Some(missing.join("、").into()))
+pub(crate) fn lacks(missing: &[String]) -> Said {
+    Said::new(ToastLook::Info, Message::CustomizationProgramsMissing).about(missing.join("、"))
 }
 
 /// What `window` adds from outside the catalogue.

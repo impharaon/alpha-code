@@ -11,9 +11,11 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 /// `components.kind`: the closed set the schema accepts.
 pub use codepuppy_extensions::admission::LedgerEntryKind as LedgerComponentKind;
-use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::definition::{DefinitionEntry, PackageDefinition, PackageTexts};
 use codepuppy_extensions::facts::PackageFacts;
+use codepuppy_extensions::host_code::HostCodeRuntime;
 pub use codepuppy_extensions::key::PackageKey;
+use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::supervisor::{AttemptPhase, BeginAttempt, TripReason};
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
@@ -31,6 +33,29 @@ impl LedgerScope {
             (InstallScope::Project { project_id: project }, Some(path)) => Some(Self::Project { project, path }),
             (InstallScope::Global, Some(_)) | (InstallScope::Project { .. }, None) => None,
         }
+    }
+
+    /// That of `scope` where the project `here` is open. A package of a project goes there while it is, and never into
+    /// another one.
+    pub fn open_at(scope: InstallScope, here: Option<(ProjectId, CanonicalDirectory)>) -> Option<Self> {
+        match (scope, here) {
+            (InstallScope::Global, _) => Some(Self::Global),
+            (InstallScope::Project { project_id }, Some((project, path))) if project == project_id => {
+                Some(Self::Project { project, path })
+            }
+            (InstallScope::Project { .. }, _) => None,
+        }
+    }
+
+    /// That of the project in `folder`, or of all of them without one. It has to be one of the `open` ones: only then the
+    /// user has let this application into it.
+    pub fn open_in(
+        folder: Option<&CanonicalDirectory>,
+        open: impl IntoIterator<Item = (ProjectId, CanonicalDirectory)>,
+    ) -> Option<Self> {
+        let Some(folder) = folder else { return Some(Self::Global) };
+        let (project, path) = open.into_iter().find(|(_, open)| open == folder)?;
+        Some(Self::Project { project, path })
     }
 
     /// The folder of the one project it is about; `None` for all of them.
@@ -123,6 +148,24 @@ pub struct ComponentRecord {
     pub runtime: Option<ContentDigest>,
 }
 
+impl ComponentRecord {
+    /// The parts of `definition` as they are installed, all of them on: each under the one of `names` at its place, or
+    /// else as its author calls it, with the sealed `runtime` of its code.
+    pub fn all_of(definition: &PackageDefinition, names: Vec<String>, runtime: Option<&HostCodeRuntime>) -> Vec<Self> {
+        let names = names.into_iter().map(Some).chain(std::iter::repeat(None));
+        let part = |(entry, name): (&DefinitionEntry, Option<String>)| Self {
+            kind: entry.kind,
+            name: name.unwrap_or_else(|| entry.name.clone()),
+            entry_id: entry.id.clone(),
+            component_digest: definition.digest,
+            enabled: true,
+            policy_resources_json: None,
+            runtime: runtime.filter(|_| entry.kind == LedgerComponentKind::HostPlugin).map(|runtime| runtime.digest),
+        };
+        definition.entries.iter().zip(names).map(part).collect()
+    }
+}
+
 /// A capability the user granted when installing. `host-code` must name its source key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRecord {
@@ -197,6 +240,17 @@ impl LedgerPackage {
             files: self.facts.files.clone(),
             enabled: self.enabled,
         }
+    }
+
+    /// Whether it is on, with any of its parts.
+    pub fn is_on(&self) -> bool {
+        self.enabled && (self.components.is_empty() || self.components.iter().any(|part| part.enabled))
+    }
+
+    /// Whether it counts in the folder an engine calls `directory`.
+    pub fn counts_at(&self, directory: &str) -> bool {
+        let project = self.project_path.as_ref();
+        project.is_none() || CanonicalDirectory::new(directory).is_ok_and(|folder| counts_in(project, &folder))
     }
 
     /// What the engine calls its connectors.

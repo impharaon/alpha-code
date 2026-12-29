@@ -213,6 +213,23 @@ fn every_run_asks_the_catalog_once_and_a_page_that_opens_after_a_failure_or_ten_
 }
 
 #[test]
+fn the_catalog_is_asked_for_nobody_until_it_answered_and_a_page_is_come_to_once() {
+    let now = MonotonicInstant::from_nanos(1_000);
+    let mut freshness = CatalogFreshness::default();
+    let comes = [false, true, true, false, true].map(|is_open| freshness.opens(is_open));
+    assert_eq!(comes, [false, true, false, false, true], "it stays open, and is opened again");
+
+    assert!(!freshness.is_asked());
+    freshness.begin();
+    // Somebody pressed for it meanwhile, or an engine asked. What was begun goes on.
+    freshness.record(now, true);
+    assert!(freshness.is_asked());
+    freshness.read(now, false);
+    assert!(!freshness.is_asked());
+    assert_eq!(freshness.reading(false), CatalogReadingState::Failed, "that is what it came to");
+}
+
+#[test]
 fn catalog_summary_prefers_updates_over_withdrawn_and_reports_up_to_date_when_both_zero() {
     assert_eq!(CatalogSummary::of(0, 0), CatalogSummary::UpToDate);
     assert_eq!(CatalogSummary::of(0, 2), CatalogSummary::NotListed(2));

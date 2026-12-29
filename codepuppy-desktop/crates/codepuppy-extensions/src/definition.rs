@@ -5,7 +5,7 @@
 //! asked to agree to, a package another consumer cannot read. Whether this host installs it is
 //! [`crate::admission::admit`]'s answer, over the same canonical JSON this module carries unchanged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{ContentDigest, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -101,6 +101,12 @@ fn array<'a>(value: &'a Value, field: &str) -> &'a [Value] {
 }
 
 impl PackageDefinition {
+    /// The files of it that are programs.
+    pub fn programs(&self) -> BTreeSet<&str> {
+        let is_program = |node: &ArchiveNode| matches!(node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0);
+        self.tree.iter().filter(|entry| is_program(&entry.node)).map(|entry| entry.path.as_str()).collect()
+    }
+
     /// Reads `value`, a copied package's definition: [`InstallRefusal::Rejected`] when it breaks the
     /// grammar, [`InstallRefusal::Unreadable`] when it is valid but of a form this host does not install.
     pub fn read(value: &Value) -> Result<Self, InstallRefusal> {

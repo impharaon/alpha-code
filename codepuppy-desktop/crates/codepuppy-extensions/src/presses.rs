@@ -1,0 +1,172 @@
+//! What a window waits for of the extensions: each press that is not answered yet, and the place on the page that says
+//! so. A press is answered once, whatever the window was asked since.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::PackageId;
+
+use crate::sources::desk::{Asked, SourceDesk};
+
+/// What a press waits for, as far as the page shows it at its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Awaited {
+    /// What the catalog has now.
+    Catalog,
+    /// This package.
+    Package(PackageId),
+    /// The connector the window typed.
+    OwnConnector,
+    /// What the window asked of a source outside the catalog, which [`Presses::sources`] has a place for.
+    Source(Asked),
+    /// The user, which the sign-in over the page says.
+    SignIn,
+    /// Something the page has no place for: it says as a whole that this is on its way.
+    Other,
+}
+
+/// The presses of a window that are not answered yet, by their number, with what it adds from outside the catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Presses {
+    waits: BTreeMap<u64, Awaited>,
+    pub sources: SourceDesk,
+}
+
+impl Presses {
+    /// The press `number` waits for `awaited` from now on.
+    pub fn begin(&mut self, number: u64, awaited: Awaited) {
+        self.waits.insert(number, awaited);
+    }
+
+    /// The press `number` is answered. What it waited for, unless it was answered before; a source is not waited for any
+    /// more either, whatever was to come of it.
+    pub fn answer(&mut self, number: u64) -> Option<Awaited> {
+        let awaited = self.waits.remove(&number)?;
+        if let Awaited::Source(asked) = awaited {
+            self.sources.give_up(asked);
+        }
+        Some(awaited)
+    }
+
+    /// What the press `number` waits for.
+    pub fn of(&self, number: u64) -> Option<&Awaited> {
+        self.waits.get(&number)
+    }
+
+    fn any(&self, is_it: impl Fn(&Awaited) -> bool) -> bool {
+        self.waits.values().any(is_it)
+    }
+
+    /// Whether the page as a whole says that something is on its way.
+    pub fn works_on_page(&self) -> bool {
+        self.sources.works_on_page() || self.any(|awaited| *awaited == Awaited::Other)
+    }
+
+    /// Whether the catalog is being asked what it has now.
+    pub fn asks_catalog(&self) -> bool {
+        self.any(|awaited| *awaited == Awaited::Catalog)
+    }
+
+    /// Whether the connector that was typed is being added.
+    pub fn adds_own(&self) -> bool {
+        self.any(|awaited| *awaited == Awaited::OwnConnector)
+    }
+
+    /// Whether an install of the package `id` is on its way.
+    pub fn installs(&self, id: &str) -> bool {
+        self.any(|awaited| matches!(awaited, Awaited::Package(package) if package.as_str() == id))
+    }
+
+    /// The window waits for what it was asked before as well. What it was adding is there again, unless it adds
+    /// something else by now.
+    pub fn take_back(&mut self, left: Self) {
+        self.waits.extend(left.waits);
+        if self.sources == SourceDesk::default() {
+            self.sources = left.sources;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn package(id: &str) -> Awaited {
+        Awaited::Package(PackageId::new(id).unwrap())
+    }
+
+    /// What of the page says that something is on its way: the page itself, the catalog, the form, and `package:one`.
+    fn says(presses: &Presses) -> [bool; 4] {
+        [presses.works_on_page(), presses.asks_catalog(), presses.adds_own(), presses.installs("package:one")]
+    }
+
+    #[test]
+    fn each_press_is_shown_where_it_was_made_until_it_is_answered() {
+        for (awaited, shown) in [
+            (Awaited::Other, [true, false, false, false]),
+            (Awaited::Catalog, [false, true, false, false]),
+            (Awaited::OwnConnector, [false, false, true, false]),
+            (Awaited::SignIn, [false; 4]),
+            (package("package:one"), [false, false, false, true]),
+            (package("package:two"), [false; 4]),
+        ] {
+            let mut presses = Presses::default();
+            presses.begin(7, awaited.clone());
+            assert_eq!((says(&presses), presses.of(7)), (shown, Some(&awaited)));
+            assert_eq!([presses.answer(7), presses.answer(7)], [Some(awaited), None], "answered once");
+            assert_eq!((says(&presses), presses.of(7)), ([false; 4], None));
+        }
+    }
+
+    #[test]
+    fn a_press_goes_on_while_another_of_its_kind_is_answered() {
+        let mut presses = Presses::default();
+        presses.begin(1, package("package:one"));
+        presses.begin(2, package("package:one"));
+        presses.answer(2);
+        assert!(presses.installs("package:one"), "the first still waits");
+        presses.answer(1);
+        assert!(!presses.installs("package:one"));
+    }
+
+    #[test]
+    fn a_source_is_waited_for_where_it_was_asked_until_its_press_is_answered() {
+        let mut presses = Presses::default();
+        presses.sources.open();
+        presses.sources.typed("me/kit");
+        let (asked, _) = presses.sources.ask_for_address().unwrap();
+        presses.begin(1, Awaited::Source(asked));
+        assert_eq!(says(&presses), [false; 4], "the dialog says it");
+        let folder = presses.sources.ask_for_folder();
+        presses.begin(2, Awaited::Source(folder));
+        assert_eq!(says(&presses), [true, false, false, false], "no dialog is there for a folder");
+        // It is lost on its way, and the page does not wait for it for ever.
+        assert_eq!(presses.answer(2), Some(Awaited::Source(folder)));
+        assert_eq!(says(&presses), [false; 4]);
+        presses.answer(1);
+        assert!(presses.sources.ask_for_address().is_some(), "the address can be asked for again");
+    }
+
+    #[test]
+    fn what_a_window_was_asked_before_comes_back_beside_what_it_was_asked_since() {
+        let left = || {
+            let mut left = Presses::default();
+            left.begin(1, Awaited::Catalog);
+            left.sources.open();
+            left.sources.typed("me/kit");
+            left
+        };
+        let mut now = Presses::default();
+        now.begin(2, Awaited::Other);
+        now.take_back(left());
+        assert_eq!((says(&now), now.sources.address()), ([true, true, false, false], "me/kit"));
+        now.answer(1);
+        assert_eq!(says(&now), [true, false, false, false]);
+        // The user has begun something else by now.
+        let mut now = Presses::default();
+        now.sources.open();
+        now.sources.typed("me/other");
+        now.take_back(left());
+        assert_eq!(now.sources.address(), "me/other");
+    }
+}

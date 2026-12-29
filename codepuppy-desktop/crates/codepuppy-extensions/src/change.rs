@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, SessionId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::admission::LedgerEntryKind;
@@ -271,6 +271,35 @@ impl Turns {
         }
         !self.turned.is_empty()
     }
+}
+
+/// A call of a connector that waits for the user.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitingCall<'a> {
+    pub chat: &'a SessionId,
+    /// What the engine calls the connector; `None` where it did not say.
+    pub connector: Option<&'a str>,
+    /// The folder it works in; `None` where nobody knows it.
+    pub folder: Option<&'a CanonicalDirectory>,
+}
+
+/// Those `waiting` that are denied as the connector they wait in is among those that `turned` and went off: one in each
+/// chat, as a denial releases its whole chat in the engine. `waits_in` says whether what waits in such a folder under the
+/// name of a connector does so in that one.
+pub fn denied<'a, R>(
+    turned: &[ConnectorTurn],
+    waiting: impl IntoIterator<Item = (R, WaitingCall<'a>)>,
+    waits_in: impl Fn(&ConnectorTurn, Option<&CanonicalDirectory>) -> bool,
+) -> Vec<R> {
+    let mut chats = BTreeSet::new();
+    let mut denied = Vec::new();
+    for (request, WaitingCall { chat, connector, folder }) in waiting {
+        let mut off = turned.iter().filter(|turn| !turn.is_on && Some(turn.name.as_str()) == connector);
+        if off.any(|turn| waits_in(turn, folder)) && chats.insert(chat) {
+            denied.push(request);
+        }
+    }
+    denied
 }
 
 /// Where an engine holds a connector: one name in one open folder of one engine generation.
@@ -869,6 +898,27 @@ mod tests {
             code: code.into_iter().collect(),
             is_allowed: true,
         }
+    }
+
+    #[test]
+    fn what_waits_in_a_connector_that_went_off_is_denied_once_in_each_chat() {
+        let turn =
+            |name: &str, is_on| ConnectorTurn { name: name.to_owned(), project: None, setup: digest(name), is_on };
+        let turned = [turn("notes", false), turn("files", true), turn("mail", false)];
+        let [one, two, three] = ["ses_1", "ses_2", "ses_3"].map(|chat| SessionId::new(chat).unwrap());
+        let [here, elsewhere] = ["/work/here", "/work/elsewhere"].map(|at| CanonicalDirectory::new(at).unwrap());
+        let call = |chat, connector, folder| WaitingCall { chat, connector, folder };
+        let waiting = [
+            ("first", call(&one, Some("notes"), Some(&here))),
+            ("second of its chat", call(&one, Some("mail"), Some(&here))),
+            ("of one that is on", call(&two, Some("files"), Some(&here))),
+            ("of nobody knows whom", call(&two, None, Some(&here))),
+            ("where another of that name runs", call(&two, Some("notes"), Some(&elsewhere))),
+            ("nobody knows where", call(&three, Some("notes"), None)),
+        ];
+        let waits_in = |_: &ConnectorTurn, folder: Option<&CanonicalDirectory>| folder != Some(&elsewhere);
+        assert_eq!(denied(&turned, waiting, waits_in), ["first", "nobody knows where"]);
+        assert_eq!(denied(&[], waiting, waits_in), [""; 0], "nothing went off");
     }
 
     #[test]

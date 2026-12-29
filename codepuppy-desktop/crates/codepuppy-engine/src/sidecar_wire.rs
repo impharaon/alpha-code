@@ -60,6 +60,7 @@ mod documents;
 mod execution;
 mod hub;
 mod launch;
+mod listing;
 mod packages;
 
 pub use connectors::{
@@ -94,6 +95,7 @@ pub use launch::{
     EngineLaunch, ExtPluginPaths, FenceRuntime, LauncherEnvironment, LauncherPaths, LauncherPlatform, ModelTimeouts,
     PackageManagerEnvironment, PinnedArchive, PlatformBootstrap,
 };
+pub use listing::ListedPackage;
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
     PackageFoldersQuestion, PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason,

@@ -12,11 +12,14 @@ use codepuppy_account::{
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, EngineGeneration, HostCodeAttemptId};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_extensions::definition::PackageDefinition;
+use codepuppy_extensions::host_code::HostCodeRuntime;
 use codepuppy_settings::storage::{StorageFound, StorageStep};
+use serde_json::Value;
 
 use super::*;
 use crate::CredentialFileStore;
-use crate::test_support::{Counting, Root, root};
+use crate::test_support::{Counting, Root, repo, root};
 
 /// A reversible test stand-in for the key store, tagged by key id so sealers with different keys
 /// cannot open each other's envelopes.
@@ -157,6 +160,69 @@ fn installed(db: &PackagesDb, id: &str, scope: &LedgerScope) -> PreparedTx {
 
 /// The `PACKAGES_SCHEMA` text of the published store.
 const PUBLISHED_SCHEMA: &str = include_str!("../../../../tests/samples/packages-schema.v1.sql");
+
+#[test]
+fn a_package_goes_into_a_project_only_while_that_is_open() {
+    let at = |project: &str, path: &str| (ProjectId::new(project).unwrap(), CanonicalDirectory::new(path).unwrap());
+    let (own, other) = (at("project-7f", "/Users/a/project"), at("project-80", "/Users/a/other"));
+    let of_project = project().install_scope();
+    let open_at = |scope: &InstallScope, here: Option<&(ProjectId, CanonicalDirectory)>| {
+        LedgerScope::open_at(scope.clone(), here.cloned())
+    };
+    for here in [None, Some(&own)] {
+        assert_eq!(open_at(&InstallScope::Global, here), Some(LedgerScope::Global));
+    }
+    assert_eq!(open_at(&of_project, Some(&own)), Some(project()));
+    assert_eq!([open_at(&of_project, None), open_at(&of_project, Some(&other))], [None, None]);
+    let open = [other, own.clone()];
+    let open_in = |folder: Option<&str>| {
+        let folder = folder.map(|folder| CanonicalDirectory::new(folder).unwrap());
+        LedgerScope::open_in(folder.as_ref(), open.clone())
+    };
+    assert_eq!(open_in(None), Some(LedgerScope::Global));
+    assert_eq!([open_in(Some("/Users/a/project")), open_in(Some("/Users/a"))], [Some(project()), None]);
+}
+
+#[test]
+fn a_package_is_on_with_any_of_its_parts_and_counts_where_it_is_installed_for() {
+    let (_root, _layout, _hardening, db) = open("package-counts");
+    for scope in [LedgerScope::Global, project()] {
+        installed(&db, "a:kit", &scope);
+    }
+    let rows = db.installed_packages().unwrap();
+    let row = |scope: &LedgerScope| rows.iter().find(|row| row.key == key("a:kit", scope)).unwrap().clone();
+    let (global, own) = (row(&LedgerScope::Global), row(&project()));
+    let folders = ["/Users/a/project", "/Users/a/project/inside", "/Users/a", "not a folder"];
+    assert_eq!(folders.map(|folder| global.counts_at(folder)), [true; 4]);
+    assert_eq!(folders.map(|folder| own.counts_at(folder)), [true, false, false, false]);
+    let with = |is_on: bool, parts: &[bool]| {
+        let part = |(own, is_on): (&LedgerComponent, &bool)| LedgerComponent { enabled: *is_on, ..own.clone() };
+        let components = global.components.iter().zip(parts).map(part).collect();
+        LedgerPackage { enabled: is_on, components, ..global.clone() }.is_on()
+    };
+    assert_eq!([with(true, &[true, false]), with(true, &[]), with(true, &[false, false])], [true, true, false]);
+    assert!(!with(false, &[true, true]));
+}
+
+#[test]
+fn the_parts_of_a_package_are_installed_under_their_names_with_the_code_of_those_that_run_any() {
+    const RECORDED: &str = "docs/verification/2026-12-23-t08-shared-package-parity/corpus/definitions.json";
+    let recorded: Value = serde_json::from_slice(&std::fs::read(repo().join(RECORDED)).unwrap()).unwrap();
+    let parts = |base: &str, names: &[&str]| {
+        let definition = PackageDefinition::read(&recorded["bases"][base]).unwrap();
+        let runtime = HostCodeRuntime { digest: ContentDigest::new(digest(7)), files: BTreeMap::new() };
+        let names = names.iter().map(ToString::to_string).collect();
+        let parts = ComponentRecord::all_of(&definition, names, Some(&runtime));
+        assert!(parts.iter().all(|part| part.enabled && part.component_digest == definition.digest));
+        parts.into_iter().map(|part| (part.entry_id, part.name, part.runtime.is_some())).collect::<Vec<_>>()
+    };
+    let part = |id: &str, name: &str, has_code| (id.to_owned(), name.to_owned(), has_code);
+    assert_eq!(parts("host-code", &[]), [part("plugin:plugin/guard.js", "guard", true)]);
+    let bundle = parts("bundle", &["my-notes"]);
+    assert_eq!(bundle[0], part("skill:skills/notes/SKILL.md", "my-notes", false));
+    assert_eq!(bundle[1], part("agent:agents/reviewer.md", "reviewer", false), "nobody named it");
+    assert_eq!(bundle.len(), 9);
+}
 
 #[test]
 fn the_schema_is_the_published_store_schema_verbatim() {

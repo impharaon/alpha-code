@@ -11,7 +11,7 @@ use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1};
 use super::*;
 use crate::composer::SentCommand;
 use crate::outgoing::{LiveEngine, OutgoingWish, OutgoingWorld, QueuedProbe, StepOutcome, plan_outgoing_steps};
-use crate::service::PromptReceipt;
+use crate::service::{FileRefusal, HeldBack, PromptReceipt, RefusedFile};
 use crate::timeline::{AttachmentPart, EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
 use crate::{
     AttachmentRef, Command, ControlFailure, EngineControl, EngineControlPort, LookUp, OutgoingStep,
@@ -763,6 +763,56 @@ fn what_waits_as_a_sign_in_is_over_goes_out_with_the_next_press_of_the_same_acco
         }
     }
     assert_eq!(sent, [two, three], "in the order they were sent in, each once");
+}
+
+/// `one` waits in the queue of an engine that ends as it is to let go of it, for a folder was taken back, and the user
+/// sends it now. It is not handed over: the same person signs in again, whichever of the two is heard of first, or its
+/// file is gone. So it is in the input again and in no queue the page shows, and the engine that has it lets go of it
+/// before anything goes to the chat. Sent from there it is a message no engine ever had.
+#[test]
+fn what_waits_in_a_queue_is_taken_out_as_its_next_hand_over_does_not_begin() {
+    type Ends = fn(&mut SessionService, &MessageId);
+    let known_first: Ends = |sessions, one| {
+        signs_in(sessions, account("a"));
+        sessions.prompt_not_sent(one);
+    };
+    let known_later: Ends = |sessions, one| {
+        sessions.prompt_not_sent(one);
+        signs_in(sessions, account("a"));
+    };
+    let file_gone: Ends = |sessions, one| {
+        let gone = RefusedFile { name: String::from("a.png"), why: FileRefusal::Gone };
+        sessions.end_outgoing_send(one, Some(B), PromptReceipt::held_back(HeldBack::File(gone)), true);
+    };
+    for (way, ends, engine) in
+        [("known first", known_first, C), ("known later", known_later, C), ("a file is gone", file_gone, B)]
+    {
+        let (mut sessions, ids, chat) = (of_a(), SequentialIdMint::default(), key(1, Some("ses_1")));
+        let works = HistoryExecution::Running { turn_id: None };
+        sessions.apply_history(session("ses_1"), history(A, works, Vec::new())).unwrap();
+        let one = sends(&mut sessions, &ids, &chat, "one");
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: A });
+        sessions.settle_prompt_submission(&one, PromptAdmission::Admitted.into()).unwrap();
+        sessions.note_engines(A, Some(LiveEngine { generation: A, fence_taken_back: true }));
+        sessions.engine_lost(A);
+        let back = OutgoingStep::ResetToHere { id: one.clone() };
+        assert_eq!(next(&sessions, B, 0), std::slice::from_ref(&back), "{way}");
+        sessions.begin_outgoing_step(&back);
+        assert_eq!(shown(&sessions, &chat), "", "{way}: it waits for the user");
+        assert!(sessions.set_outgoing_wish(&one, OutgoingWish::Now));
+        sessions.begin_outgoing_step(&OutgoingStep::Send { id: one.clone(), engine: B });
+
+        ends(&mut sessions, &one);
+        assert_eq!(shown(&sessions, &chat), "one", "{way}");
+        let inbox = vec![queued(&one, "one")];
+        sessions.apply_history(session("ses_1"), history(engine, HistoryExecution::Idle, inbox)).unwrap();
+        let waits = sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue().len();
+        assert_eq!((waits, next(&sessions, engine, 0)), (0, vec![take_out(&chat, engine)]), "{way}");
+        is_asked(&mut sessions, &chat, engine, gone(&one));
+        assert_eq!(sessions.snapshot().left_in(&session("ses_1")), ToTakeOut::default(), "{way}");
+        assert_eq!(shown(&sessions, &chat), "one", "{way}");
+        assert_ne!(sends(&mut sessions, &ids, &chat, "one"), one, "{way}");
+    }
 }
 
 /// The sign-in and the messages are two files, and the application can end between the writes of them. So it is the

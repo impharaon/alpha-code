@@ -284,8 +284,9 @@ impl Snapshot {
         left.map(|left| ToTakeOut { messages: left.messages.clone(), looks: left.looks() }).unwrap_or_default()
     }
 
-    /// The user took the message `rec` back, and no engine is asked for it any more. The next one lets go of it first if
-    /// one may have it, and of what it says again. What the engine named itself it is asked for then.
+    /// The user took the message `rec` back, or has it back as it was not handed over, and no engine is asked for it any
+    /// more. The next one lets go of it first if one may have it, and of what it says again. What the engine named itself
+    /// it is asked for then.
     pub(crate) fn is_left_in_the_queue(&mut self, rec: &OutgoingRecord) {
         let Some(chat) = rec.submission.session_id.clone() else { return };
         let own = rec.may_be_with_an_engine().then_some(&rec.submission);

@@ -3,7 +3,8 @@
 //! Every operation holds the queue for its whole read–modify–write–verify cycle: it re-reads
 //! the parent document, changes only what its requester owns, commits atomically, then reads
 //! the persisted bytes back. Reads never repair; an invalid or corrupt authority is replaced
-//! only by [`SettingsService::repair`].
+//! only by the repair a user asks for ([`SettingsService::repair`]), or by the first change they
+//! make to the defaults a window shows in its place ([`ShownTo::edit_ui`]).
 //!
 //! The published view lives in its own slot, apart from the queue: [`SettingsService::snapshot`]
 //! takes only that slot, held just long enough to clone a pointer, so a reader never waits for
@@ -50,6 +51,8 @@ struct Inner {
     seen: VecDeque<SettingsAuthority>,
     /// What the last change of each window made, and which revision that window had been shown then.
     made: BTreeMap<WindowId, (Option<RevisionToken>, SettingsAuthority)>,
+    /// The revision of the published document, where that is damaged: the windows say so, and show the defaults.
+    damaged: Option<RevisionToken>,
 }
 
 /// The settings as `window` changes them, which was `shown` them ([`SettingsService::shown_to`]).
@@ -63,6 +66,7 @@ impl Inner {
     /// Remembers the document's authority and returns the view to publish.
     fn observe(&mut self, document: &SettingsDocument) -> Snapshot {
         let ui = document.authority();
+        self.damaged = ui.is_none().then(|| document.revision());
         if let Some(authority) = &ui {
             if !self.seen.iter().any(|seen| seen.revision == authority.revision) {
                 if self.seen.len() == SEEN_CAPACITY {
@@ -95,12 +99,24 @@ struct Loaded {
 /// The parent document split into what a commit may change.
 enum Parent {
     Typed { ui: Box<CodePuppySettings>, revision: RevisionToken, sections: Sections },
-    Raw { revision: RevisionToken, sections: Sections },
-    Corrupt { raw_bytes: Vec<u8> },
+    Damaged(Damaged),
 }
 
-impl From<SettingsDocument> for Parent {
-    fn from(document: SettingsDocument) -> Self {
+/// A document no preferences can be read from.
+struct Damaged {
+    /// All of it.
+    bytes: Vec<u8>,
+    revision: RevisionToken,
+    /// What can be read of the rest.
+    sections: Sections,
+}
+
+impl From<Loaded> for Parent {
+    fn from(Loaded { raw, document }: Loaded) -> Self {
+        let bytes = match raw {
+            RawReadOutcome::Bytes(bytes) => bytes,
+            RawReadOutcome::Missing => Vec::new(),
+        };
         match document {
             SettingsDocument::Missing { document, revision } => {
                 Self::Typed { ui: Box::new(document.ui), revision, sections: Sections::default() }
@@ -114,10 +130,13 @@ impl From<SettingsDocument> for Parent {
                     endpoints: document.endpoints,
                 },
             },
-            SettingsDocument::UiInvalid { desktop, updater, endpoints, raw_revision, .. } => {
-                Self::Raw { revision: raw_revision, sections: Sections { desktop, updater, endpoints } }
+            SettingsDocument::UiInvalid { desktop, updater, endpoints, raw_revision: revision, .. } => {
+                Self::Damaged(Damaged { bytes, revision, sections: Sections { desktop, updater, endpoints } })
             }
-            SettingsDocument::Corrupt { raw_bytes } => Self::Corrupt { raw_bytes },
+            SettingsDocument::Corrupt { raw_bytes } => {
+                let revision = revision_of(&raw_bytes);
+                Self::Damaged(Damaged { bytes: raw_bytes, revision, sections: Sections::default() })
+            }
         }
     }
 }
@@ -181,7 +200,7 @@ impl<P: Ports> SettingsService<P> {
     pub fn new(ports: P) -> Self {
         Self {
             ports,
-            inner: Mutex::new(Inner { seen: VecDeque::new(), made: BTreeMap::new() }),
+            inner: Mutex::new(Inner { seen: VecDeque::new(), made: BTreeMap::new(), damaged: None }),
             published: Mutex::new(Arc::new(Snapshot::unread())),
         }
     }
@@ -209,8 +228,10 @@ impl<P: Ports> SettingsService<P> {
 
     /// Reads the document and publishes it. One that cannot be read is published as unread, with what is known of it.
     fn load(&self, inner: &mut Inner) -> Result<Loaded, StorageFailure> {
-        let unread = |_: &StorageFailure| self.publish(Snapshot { state: DocumentState::Unread, ..self.snapshot() });
-        let raw = self.ports.read_document().inspect_err(unread)?;
+        let raw = self.ports.read_document().inspect_err(|_| {
+            inner.damaged = None;
+            self.publish(Snapshot { state: DocumentState::Unread, ..self.snapshot() });
+        })?;
         let document = decode_settings_document(&raw);
         self.publish(inner.observe(&document));
         Ok(Loaded { raw, document })
@@ -313,19 +334,16 @@ impl<P: Ports> SettingsService<P> {
             return reject(SettingsWriteError::InvalidInput, None, None);
         };
         let mut inner = self.lock();
-        let current = match self.load(&mut inner) {
-            Ok(loaded) => loaded.document,
-            Err(failure) => return unread(failure),
-        };
-        let (ui, revision, sections) = match Parent::from(current) {
-            Parent::Typed { ui, revision, sections } => (*ui, revision, sections),
-            // Only an explicit repair may replace an invalid or corrupt authority.
-            Parent::Raw { revision, .. } => return reject(SettingsWriteError::ReadFailed, None, Some(revision)),
-            Parent::Corrupt { raw_bytes } => {
-                return reject(SettingsWriteError::ReadFailed, None, Some(revision_of(&raw_bytes)));
+        match self.load(&mut inner).map(Parent::from) {
+            Ok(Parent::Typed { ui, revision, sections }) => {
+                self.commit_typed(&mut inner, *ui, revision, &sections, Some((expected_revision, base_ui)), candidate)
             }
-        };
-        self.commit_typed(&mut inner, ui, revision, &sections, Some((expected_revision, base_ui)), candidate)
+            // Only a repair may replace an invalid or corrupt authority.
+            Ok(Parent::Damaged(Damaged { revision, .. })) => {
+                reject(SettingsWriteError::ReadFailed, None, Some(revision))
+            }
+            Err(failure) => unread(failure),
+        }
     }
 
     /// Edits the preferences a window shows and submits them against the revision it shows. `edit`
@@ -366,32 +384,23 @@ impl<P: Ports> SettingsService<P> {
             return reject(SettingsWriteError::InvalidInput, None, None);
         };
         let mut inner = self.lock();
-        let Loaded { raw, document } = match self.load(&mut inner) {
-            Ok(loaded) => loaded,
-            Err(failure) => return unread(failure),
-        };
-        let (ui, sections) = match Parent::from(document) {
-            Parent::Typed { ui, revision, sections } => match replacement {
-                Some(next) if next != *ui => (next, sections),
-                _ => return success(SettingsAuthority { value: *ui, revision }, false),
+        match self.load(&mut inner).map(Parent::from) {
+            Ok(Parent::Typed { ui, revision, sections }) => match replacement {
+                Some(next) if next != *ui => self.commit_ui(&mut inner, &next, &sections),
+                _ => success(SettingsAuthority { value: *ui, revision }, false),
             },
-            Parent::Raw { revision, sections, .. } => {
-                let RawReadOutcome::Bytes(bytes) = &raw else {
-                    return reject(SettingsWriteError::ReadFailed, None, Some(revision));
-                };
-                if let Err(failure) = self.ports.quarantine_corrupt(bytes) {
-                    return not_kept(revision, failure);
-                }
-                (replacement.unwrap_or_default(), sections)
-            }
-            Parent::Corrupt { raw_bytes } => {
-                if let Err(failure) = self.ports.quarantine_corrupt(&raw_bytes) {
-                    return not_kept(revision_of(&raw_bytes), failure);
-                }
-                (replacement.unwrap_or_default(), Sections::default())
-            }
-        };
-        self.commit_ui(&mut inner, &ui, &sections)
+            Ok(Parent::Damaged(damaged)) => self.replace(&mut inner, damaged, &replacement.unwrap_or_default()),
+            Err(failure) => unread(failure),
+        }
+    }
+
+    /// Puts `ui` in the place of preferences nothing can be read from, once the document is kept as it is.
+    fn replace(&self, inner: &mut Inner, damaged: Damaged, ui: &CodePuppySettings) -> SettingsWriteResult {
+        let Damaged { bytes, revision, sections } = damaged;
+        match self.ports.quarantine_corrupt(&bytes) {
+            Ok(()) => self.commit_ui(inner, ui, &sections),
+            Err(failure) => not_kept(revision, failure),
+        }
     }
 
     /// Runs one queued command and returns the published snapshot.
@@ -421,41 +430,43 @@ impl<P: Ports> ShownTo<'_, P> {
 
     /// Edits what the window sees under the service lock against what is on disk now.
     ///
-    /// - If the disk document is invalid or corrupt, refuses without overwriting (explicit repair only).
+    /// - Where the window says that the document is damaged and shows the defaults, the edit of these is the repair
+    ///   ([`SettingsService::repair`]): the user was told, and what they see from now on is kept.
+    /// - If the document was damaged since, or in another way, refuses without overwriting: nobody was told that what
+    ///   is in it goes. The window says so from now on.
     /// - If the window still showed a damaged view (`shown` is `None`) while the user already mended the file on disk,
     ///   applies `edit` on top of the freshly loaded disk preferences and keeps every mended field.
     /// - Otherwise rebases from the window's own unshown previous edit (or `shown`) so rapid sequential presses from
     ///   one window chain cleanly without losing concurrent edits.
     pub fn edit_ui(self, edit: impl FnOnce(&mut CodePuppySettings) -> bool) -> SettingsWriteResult {
         let mut inner = self.service.lock();
-        let current = match self.service.load(&mut inner) {
-            Ok(loaded) => loaded.document,
+        let said_damaged = inner.damaged.clone().filter(|_| self.shown.is_none());
+        let named = self.named();
+        let edited = |mut ui: CodePuppySettings| edit(&mut ui).then_some(ui).and_then(|ui| checked_ui(ui).ok());
+        let invalid = || reject(SettingsWriteError::InvalidInput, None, None);
+        let result = match self.service.load(&mut inner).map(Parent::from) {
+            Ok(Parent::Typed { ui, revision, sections }) => {
+                let is_stored = Some(&revision) == named.as_ref();
+                let base = inner
+                    .made
+                    .get(&self.window)
+                    .filter(|(over, _)| !is_stored && *over == named)
+                    .map(|(_, made)| made.clone())
+                    .or_else(|| self.shown.clone());
+                let seen = base.as_ref().map_or(&*ui, |base| &base.value).clone();
+                let Some(candidate) = edited(seen) else { return invalid() };
+                let expected = base.as_ref().map(|base| (&base.revision, Some(&base.value)));
+                self.service.commit_typed(&mut inner, *ui, revision, &sections, expected, candidate)
+            }
+            Ok(Parent::Damaged(damaged)) if said_damaged.as_ref() == Some(&damaged.revision) => {
+                let Some(ui) = edited(CodePuppySettings::default()) else { return invalid() };
+                self.service.replace(&mut inner, damaged, &ui)
+            }
+            Ok(Parent::Damaged(Damaged { revision, .. })) => {
+                return reject(SettingsWriteError::ReadFailed, None, Some(revision));
+            }
             Err(failure) => return unread(failure),
         };
-        let (ui, revision, sections) = match Parent::from(current) {
-            Parent::Typed { ui, revision, sections } => (*ui, revision, sections),
-            Parent::Raw { revision, .. } => return reject(SettingsWriteError::ReadFailed, None, Some(revision)),
-            Parent::Corrupt { raw_bytes } => {
-                return reject(SettingsWriteError::ReadFailed, None, Some(revision_of(&raw_bytes)));
-            }
-        };
-        let named = self.named();
-        let is_stored = Some(&revision) == named.as_ref();
-        let base = inner
-            .made
-            .get(&self.window)
-            .filter(|(over, _)| !is_stored && *over == named)
-            .map(|(_, made)| made.clone())
-            .or_else(|| self.shown.clone());
-        let mut candidate = base.as_ref().map_or_else(|| ui.clone(), |base| base.value.clone());
-        if !edit(&mut candidate) {
-            return reject(SettingsWriteError::InvalidInput, None, None);
-        }
-        let Ok(candidate) = checked_ui(candidate) else {
-            return reject(SettingsWriteError::InvalidInput, None, None);
-        };
-        let expected = base.as_ref().map(|base| (&base.revision, Some(&base.value)));
-        let result = self.service.commit_typed(&mut inner, ui, revision, &sections, expected, candidate);
         if let Ok(success) = &result {
             inner.made.insert(self.window, (named, success.authority.clone()));
         }

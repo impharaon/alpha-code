@@ -1190,8 +1190,8 @@ fn a_command_that_ran_as_the_application_ended_is_not_there_to_run_again() {
     quit(host, vec![rt]);
 }
 
-/// A turn that the user stopped says so, and a press has it go on beside what is in the composer. Nobody is made to have
-/// said anything, then and in the next run.
+/// A turn that the user stopped says so, then and in the next run, and is not taken for one that was cut off. A press has it
+/// go on beside what is in the composer. Nobody is made to have said anything.
 #[test]
 fn a_turn_that_was_stopped_goes_on_with_a_press() {
     let world = World::new("chat-goes-on");
@@ -1229,8 +1229,9 @@ fn a_turn_that_was_stopped_goes_on_with_a_press() {
     let mut rt = window(&host);
     go_back_to(&host, &mut rt, &session);
     until(&mut rt, "the chat", |rt| shows(rt, "there was a mountain"));
-    // By whom is only known as it happens.
-    assert!(reads(&rt, "This turn was interrupted") && !reads(&rt, "Continue"), "{:?}", drawn(&rt));
+    // The engine stores only that it was stopped. That it was by the user is kept here, from the press on.
+    assert!(reads(&rt, "Stopped by you") && !reads(&rt, "This turn was interrupted"), "{:?}", drawn(&rt));
+    assert!(!reads(&rt, "Continue"), "{:?}", drawn(&rt));
     assert_eq!((go_on(&rt), world.engine.prompts()), (None, 2));
     quit(host, vec![rt]);
 }

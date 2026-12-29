@@ -531,25 +531,85 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
     assert_eq!(settings.shared_snapshot().ui.as_ref().unwrap().value.appearance.font_size, 18);
 }
 
+fn steers(ui: &mut CodePuppySettings) -> bool {
+    ui.general.followup = PromptDelivery::Steer;
+    true
+}
+
+/// A window that says that the settings are damaged shows the defaults. What the user changes of these is the repair
+/// with that change in it: once, with the document as it was put aside and what can be read of its rest kept. The next
+/// change goes on from there, also one that is made before the window shows the first.
 #[test]
-fn a_window_showing_damaged_settings_decides_under_lock_against_disk() {
+fn a_change_where_the_damage_is_shown_is_the_repair_with_that_change_in_it() {
+    let window = WindowId::new(1);
+    let rest = |text: &str| match decode_settings_document(&RawReadOutcome::Bytes(text.as_bytes().to_vec())) {
+        SettingsDocument::Valid { document: UserSettingsV1 { desktop, updater, endpoints, .. }, .. }
+        | SettingsDocument::UiInvalid { desktop, updater, endpoints, .. } => Sections { desktop, updater, endpoints },
+        SettingsDocument::Missing { .. } | SettingsDocument::Corrupt { .. } => Sections::default(),
+    };
+    for broken in [ui_invalid_document(), String::from("{not json")] {
+        let settings = service(Memory::with(&broken));
+        assert!(settings.reload().unwrap().ui.is_none(), "{broken}");
+        let repaired = settings.shown_to(window, None).edit_ui(steers).unwrap();
+        let expected = with_followup(&CodePuppySettings::default(), PromptDelivery::Steer);
+        assert_eq!((repaired.changed, &repaired.authority.value), (true, &expected), "{broken}");
+        assert_eq!(settings.snapshot().state, DocumentState::Valid);
+        assert_eq!(rest(&settings.ports.text().unwrap()), rest(&broken));
+
+        let larger = |ui: &mut CodePuppySettings| {
+            ui.appearance.font_size = 17;
+            true
+        };
+        let next = settings.shown_to(window, None).edit_ui(larger).unwrap();
+        assert_eq!(next.authority.value, with_font(&expected, 17), "{broken}");
+        assert_eq!(*settings.ports.quarantined.lock().unwrap(), [broken.into_bytes()], "kept once, as it was");
+    }
+
+    // A document that cannot be kept is not replaced, and a change that cannot be made repairs nothing.
+    let settings = service(Memory::with("{not json"));
+    settings.reload().unwrap();
+    let abandoned = settings.shown_to(window, None).edit_ui(|_| false).unwrap_err();
+    assert_eq!(abandoned.code, SettingsWriteError::InvalidInput);
+    *settings.ports.fault.lock().unwrap() = Fault::QuarantineFails;
+    let not_kept = settings.shown_to(window, None).edit_ui(steers).unwrap_err();
+    assert_eq!(not_kept.code, SettingsWriteError::WriteFailed);
+    assert_eq!((settings.ports.text().as_deref(), settings.ports.commits()), (Some("{not json"), 0));
+}
+
+/// Nobody was told of a damage that came after what a window shows, whether that is settings, another damage or that
+/// nothing could be read. The document stays as it is. The windows say so from then on, and the same change repairs it.
+#[test]
+fn a_change_where_the_damage_is_not_shown_leaves_the_document_as_it_is() {
     let window = WindowId::new(1);
     let broken = ui_invalid_document();
-    let settings = service(Memory::with(&broken));
-    assert_eq!(settings.reload().unwrap().state, DocumentState::UiInvalid);
+    for shows in ["settings", "another damage", "nothing"] {
+        let settings = service(Memory::with(if shows == "settings" { EXAMPLE } else { "{not json" }));
+        let shown = settings.reload().unwrap().ui;
+        assert_eq!(shown.is_some(), shows == "settings");
+        if shows == "nothing" {
+            *settings.ports.fault.lock().unwrap() = Fault::ReadFails;
+            settings.reload().unwrap_err();
+            *settings.ports.fault.lock().unwrap() = Fault::None;
+        } else {
+            *settings.ports.file.lock().unwrap() = Some(broken.clone().into_bytes());
+        }
+        let stored = settings.ports.text();
+        let refused = settings.shown_to(window, shown).edit_ui(steers).unwrap_err();
+        assert_eq!(DomainError::from(refused), DomainError::DocumentCorrupt, "{shows}");
+        assert_eq!((settings.ports.text(), settings.ports.commits()), (stored.clone(), 0), "{shows}");
+        assert!(settings.ports.quarantined.lock().unwrap().is_empty(), "{shows}");
 
-    // Still damaged on disk: refuses with DocumentCorrupt without touching the file or quarantining.
-    let refused = settings
-        .shown_to(window, None)
-        .edit_ui(|ui| {
-            ui.general.followup = PromptDelivery::Steer;
-            true
-        })
-        .unwrap_err();
-    assert_eq!(DomainError::from(refused), DomainError::DocumentCorrupt);
-    assert_eq!(settings.ports.text().as_deref(), Some(broken.as_str()));
-    assert_eq!(settings.ports.commits(), 0);
-    assert!(settings.ports.quarantined.lock().unwrap().is_empty());
+        let repaired = settings.shown_to(window, settings.snapshot().ui).edit_ui(steers).unwrap();
+        assert_eq!(repaired.authority.value.general.followup, PromptDelivery::Steer, "{shows}");
+        assert_eq!(*settings.ports.quarantined.lock().unwrap(), [stored.unwrap().into_bytes()], "{shows}");
+    }
+}
+
+#[test]
+fn a_change_goes_onto_settings_that_were_mended_since_their_damage_was_shown() {
+    let window = WindowId::new(1);
+    let settings = service(Memory::with(&ui_invalid_document()));
+    assert_eq!(settings.reload().unwrap().state, DocumentState::UiInvalid);
 
     // User externally mends the file without reloading the window first.
     let mut mended: UserSettingsV1 = serde_json::from_str(EXAMPLE).unwrap();
@@ -559,13 +619,7 @@ fn a_window_showing_damaged_settings_decides_under_lock_against_disk() {
     *settings.ports.file.lock().unwrap() = Some(serde_json::to_vec(&mended).unwrap());
 
     // Pressing a row keeps all mended preferences and applies only the edit.
-    let saved = settings
-        .shown_to(window, None)
-        .edit_ui(|ui| {
-            ui.general.followup = PromptDelivery::Steer;
-            true
-        })
-        .unwrap();
+    let saved = settings.shown_to(window, None).edit_ui(steers).unwrap();
     assert!(saved.changed);
     assert_eq!(saved.authority.value.appearance.font_size, 16);
     assert_eq!(saved.authority.value.general.followup, PromptDelivery::Steer);

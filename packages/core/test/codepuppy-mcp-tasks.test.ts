@@ -545,6 +545,97 @@ describe("McpTaskTracker", () => {
     tracker.close()
   })
 
+  /** A tracker over a server of the case, whose poll waits until the case lets it look. */
+  const stepped = (server: Pick<McpTasks.TaskWire, "get" | "cancel">) => {
+    const finished: McpTasks.McpTaskFinished[] = []
+    const waiting: Array<() => void> = []
+    const tracker = McpTasks.makeTracker({
+      wire: () => ({ ...server, update: async () => {} }),
+      sleep: (_ms, signal) =>
+        new Promise<void>((resolve) => {
+          waiting.push(resolve)
+          signal.addEventListener("abort", () => resolve(), { once: true })
+        }),
+      elicit: async () => accepted,
+      finished: async (event) => {
+        finished.push(event)
+      },
+    })
+    return { tracker, finished, polls: () => waiting.splice(0).forEach((resolve) => resolve()) }
+  }
+  const refused = (message: string) => new ProtocolError(ProtocolErrorCode.InvalidParams, message)
+  const withResult = { ...head("t", "completed"), result: { content: [{ type: "text", text: "3 pages" }] } }
+
+  // A server that takes no cancel at this point of the task refuses it with the code of a task it does not have.
+  test("a task the server still has goes on after a refused cancel, can be cancelled again, and brings its result", async () => {
+    const asked: string[] = []
+    let get: McpTasks.TaskWire["get"] = async () => head("t", "working")
+    const { tracker, finished, polls } = stepped({
+      get: (taskId, signal) => {
+        asked.push("get")
+        return get(taskId, signal)
+      },
+      cancel: async () => {
+        asked.push("cancel")
+        throw refused("Task t cannot be cancelled now")
+      },
+    })
+    await tracker.track(taskOwner, head("t", "working"), { title: "long", serverName: "worker" })
+    const tracking = await tracker.get(taskOwner)
+    for (const cancelRefusals of [1, 2]) {
+      await expect(tracker.cancel(taskOwner)).rejects.toThrow("Task t cannot be cancelled now")
+      expect(McpTasks.viewOf(tracking)).toMatchObject({ status: "working", transport: "connected", cancelRequested: false, cancelRefusals })
+    }
+    expect(asked).toEqual(["cancel", "get", "cancel", "get"])
+    // Without an answer to the question nothing is known of the task.
+    get = async () => {
+      throw new Error("network timeout")
+    }
+    await expect(tracker.cancel(taskOwner)).rejects.toThrow("Task t cannot be cancelled now")
+    expect(McpTasks.viewOf(tracking)).toMatchObject({ status: "working", transport: "reconnecting", cancelRequested: false, cancelRefusals: 2 })
+    expect([tracking.lost, finished.length]).toEqual([undefined, 0])
+    get = async () => withResult
+    polls()
+    await waitFor(() => tracking.delivered, "the recorded result")
+    expect(McpTasks.viewOf(tracking)).toMatchObject({ status: "completed", transport: "connected", presentation: { resultSummary: "3 pages" } })
+    expect(finished.map((event) => event.task)).toEqual([withResult])
+    tracker.close()
+  })
+
+  test("a task that ended while the server was asked to cancel it stays as it ended, whatever comes after", async () => {
+    const unknown = refused("Unknown task: t")
+    const late: Record<string, { cancel?: Error; look?: Error }> = {
+      "the cancel is refused": { cancel: unknown },
+      "the cancel is accepted": {},
+      "the cancel gets no answer": { cancel: new Error("network timeout") },
+      "the server is asked for the task and does not have it": { cancel: unknown, look: unknown },
+      "the server is asked for the task and does not answer": { cancel: unknown, look: new Error("network timeout") },
+    }
+    for (const [what, { cancel, look }] of Object.entries(late)) {
+      const answer = Promise.withResolvers<void>()
+      const gets: Array<() => Promise<McpTasks.DetailedTask>> = look ? [() => answer.promise.then(() => withResult)] : []
+      const { tracker, finished, polls } = stepped({
+        get: () => (gets.shift() ?? (async () => withResult))(),
+        cancel: () => (look ? Promise.reject(cancel) : answer.promise),
+      })
+      await tracker.track(taskOwner, head("t", "working"), { title: "long", serverName: "worker" })
+      const tracking = await tracker.get(taskOwner)
+      const cancelled = tracker.cancel(taskOwner)
+      await waitFor(() => gets.length === 0, `${what}: what is asked first`)
+      polls()
+      await waitFor(() => tracking.delivered, `${what}: the recorded result`)
+      const ended = structuredClone(McpTasks.viewOf(tracking))
+      expect(ended, what).toMatchObject({ status: "completed", transport: "connected", cancelRequested: false })
+      const error = look ?? cancel
+      if (error) answer.reject(error)
+      else answer.resolve()
+      await cancelled
+      expect(McpTasks.viewOf(tracking), what).toEqual(ended)
+      expect(finished.map((event) => event.task), what).toEqual([withResult])
+      tracker.close()
+    }
+  })
+
   // The engine and the server's process ended together; the next ones know the task only from the store.
   test("cancelling a task the server lost with its process ends it at once instead of being refused", async () => {
     const quiet = { ...head("t", "working"), pollIntervalMs: 60_000 }
@@ -552,14 +643,13 @@ describe("McpTaskTracker", () => {
       { owner: taskOwner, task: quiet, presentation: { title: "long", serverName: "worker" }, cancelRequested: false, submitted: {}, delivered: false },
     ]
     const finished: McpTasks.McpTaskFinished[] = []
+    const asked: string[] = []
+    const refuses = (what: string) => async () => {
+      asked.push(what)
+      throw refused("Unknown task: t")
+    }
     const tracker = McpTasks.makeTracker({
-      wire: () => ({
-        get: async () => quiet,
-        update: async () => {},
-        cancel: async () => {
-          throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Unknown task: t")
-        },
-      }),
+      wire: () => ({ get: refuses("get"), update: async () => {}, cancel: refuses("cancel") }),
       store: {
         load: async () => structuredClone(saved),
         save: async (records) => {
@@ -573,6 +663,7 @@ describe("McpTaskTracker", () => {
     })
     await tracker.restore()
     await tracker.cancel(taskOwner)
+    expect(asked).toEqual(["cancel", "get"])
     const view = McpTasks.viewOf(await tracker.get(taskOwner))
     expect(view).toMatchObject({ status: "failed", statusMessage: "Unknown task: t", cancelRequested: false, lost: true })
     expect(finished.map((event) => event.task)).toMatchObject([{ status: "failed", error: { code: -32602, message: "Unknown task: t" } }])

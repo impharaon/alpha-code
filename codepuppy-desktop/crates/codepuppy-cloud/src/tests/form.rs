@@ -3,7 +3,7 @@
 use codepuppy_contracts::entities::{CanonicalDirectory, RequestId};
 
 use super::activity::a_run;
-use super::tasks::{filled, published};
+use super::tasks::{filled, project_in, published};
 use super::{account, epoch};
 use crate::AccountNow;
 use crate::activity::{JobPhase, RunActivity, RunPhase};
@@ -118,7 +118,9 @@ fn files_the_user_is_asked_about_go_once_they_agreed() {
         assert_eq!(page.begin(&form, &[], &now(1)), Some(true));
         let file = ChosenFile { path: String::from("src/a.rs"), bytes: b"me@example.com".to_vec() };
         let task: PreparedTask = page.chosen(true).unwrap();
-        let (task, preview) = task.with_files(vec![file], &folder, "2026-12-28T10:00:00.000Z", &limits).unwrap();
+        let (task, preview) = task
+            .with_files(vec![file], project_in("/work/alpha"), &folder, "2026-12-28T10:00:00.000Z", &limits)
+            .unwrap();
         page.sends();
         page.settle(account(1), FormSent::Asks(Box::new(task), preview));
         page

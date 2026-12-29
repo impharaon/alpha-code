@@ -164,12 +164,17 @@ pub struct WorkspaceLocation {
     pub key: DirectoryKey,
 }
 
-impl WorkspaceLocation {
-    /// Deterministic project identity: the same folder on the same file system is one project
-    /// whichever server opens it; the same path in two distributions is two projects.
-    pub fn project_id(&self) -> Result<ProjectId, IdentityError> {
+impl DirectoryKey {
+    /// `directory` of this computer, whose volume compares names as `options` say.
+    fn of_host(directory: &CanonicalDirectory, options: IdentityOptions) -> Self {
+        let slashed = directory.as_str().replace('\\', "/");
+        let folded = if options.case_insensitive { slashed.to_lowercase() } else { slashed };
+        Self { namespace: PathNamespace::Host, folded }
+    }
+
+    fn project_id(&self) -> Result<ProjectId, IdentityError> {
         let mut input = String::from("codepuppy-project\u{0}");
-        match &self.key.namespace {
+        match &self.namespace {
             PathNamespace::Host => input.push_str("host\u{0}"),
             PathNamespace::Wsl { distro_key } => {
                 input.push_str("wsl\u{0}");
@@ -177,9 +182,22 @@ impl WorkspaceLocation {
                 input.push('\u{0}');
             }
         }
-        input.push_str(&self.key.folded);
+        input.push_str(&self.folded);
         ProjectId::new(format!("prj_{}", sha256(input.as_bytes()).to_hex())).map_err(IdentityError::NotCanonical)
     }
+}
+
+impl WorkspaceLocation {
+    /// Deterministic project identity: the same folder on the same file system is one project
+    /// whichever server opens it; the same path in two distributions is two projects.
+    pub fn project_id(&self) -> Result<ProjectId, IdentityError> {
+        self.key.project_id()
+    }
+}
+
+/// The project in `folder` of this computer, named by its real path: the one of a chat that works in it.
+pub fn project_of_folder(folder: &CanonicalDirectory) -> Result<ProjectId, IdentityError> {
+    DirectoryKey::of_host(folder, IdentityOptions::default()).project_id()
 }
 
 fn wsl_location(owner_distro: &str, location: WslLocation) -> WorkspaceLocation {
@@ -228,14 +246,8 @@ pub fn resolve_location<P: WorkspaceFsPorts + ?Sized>(
         ServerOwner::Managed | ServerOwner::External => {
             let server = ServerTarget::of(&request.owner, request.endpoint.as_ref())?;
             let directory = ports.resolve_realpath(&request.raw).map_err(IdentityError::Unresolvable)?;
-            let slashed = directory.as_str().replace('\\', "/");
-            let folded = if options.case_insensitive { slashed.to_lowercase() } else { slashed };
-            Ok(WorkspaceLocation {
-                owner: request.owner.clone(),
-                server,
-                directory,
-                key: DirectoryKey { namespace: PathNamespace::Host, folded },
-            })
+            let key = DirectoryKey::of_host(&directory, options);
+            Ok(WorkspaceLocation { owner: request.owner.clone(), server, directory, key })
         }
     }
 }
@@ -300,6 +312,7 @@ mod tests {
         assert_eq!(linked.directory.as_str(), "/Users/a/repo");
         assert_eq!(direct.key, linked.key);
         assert_eq!(direct.project_id().unwrap(), linked.project_id().unwrap());
+        assert_eq!(project_of_folder(&linked.directory).unwrap(), direct.project_id().unwrap());
         let missing = resolve_location(&host(), &request(ServerOwner::Managed, "/nope"), options);
         assert_eq!(missing, Err(IdentityError::Unresolvable(StorageFailure::NotAFile)));
     }

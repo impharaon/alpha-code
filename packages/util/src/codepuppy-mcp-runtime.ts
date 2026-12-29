@@ -23,6 +23,8 @@ export type McpTaskView = {
   inputError?: string
   /** The server has no such task any more; what became of it is not known. Its status is `failed`. */
   lost?: true
+  /** How often the server refused to cancel the task although it has it. The task goes on; it can be asked for again. */
+  cancelRefusals?: number
 }
 /** The view an App request comes from: the card that opened it, in its session (§4.5). */
 export type McpAppCallOwner = { serverKey: string; sessionID: string; toolCallID: string }

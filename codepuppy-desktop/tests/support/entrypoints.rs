@@ -281,9 +281,9 @@ pub struct PlatformState {
     /// The permits for files that were given and not used yet, each with the list it is for, and how many there were.
     pub permits: BTreeMap<String, String>,
     pub permitted: usize,
-    /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
-    /// `packages/gateway/src/lib/cloud-core.ts`).
-    pub taken: BTreeMap<String, String>,
+    /// The job each dispatch got by the key it came with, and what it said: it gets the same one again, and what says
+    /// something else under that key is refused (alpha-platform `packages/gateway/src/lib/cloud-core.ts`).
+    pub taken: BTreeMap<String, (String, Vec<u8>)>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
     /// What becomes of the next requests with a line; the ones after them are answered.
@@ -691,8 +691,9 @@ impl Platform {
             let job = {
                 let mut state = state.lock().unwrap();
                 let key = asked.headers.get("idempotency-key").map(|key| format!("{subject} {key}"));
+                let says = if asked.body.is_null() { asked.bytes.clone() } else { asked.body.to_string().into_bytes() };
                 match key.as_ref().and_then(|key| state.taken.get(key)).cloned() {
-                    Some(job) => job,
+                    Some((job, said)) => (said == says).then_some(job),
                     None => {
                         state.dispatched.push(asked.body.clone());
                         if asked.body.is_null() {
@@ -700,8 +701,8 @@ impl Platform {
                         }
                         let job = format!("job_{}_{}", subject, state.dispatched.len());
                         state.jobs.insert(job.clone(), json!("queued"));
-                        state.taken.extend(key.map(|key| (key, job.clone())));
-                        job
+                        state.taken.extend(key.map(|key| (key, (job.clone(), says))));
+                        Some(job)
                     }
                 }
             };
@@ -711,6 +712,10 @@ impl Platform {
             if let Some(gate) = dispatches {
                 gate.pass();
             }
+            let Some(job) = job else {
+                let error = "idempotency key reused with a different payload";
+                return Reply::Json(409, json!({ "error": error, "code": "idempotency_payload_mismatch" }));
+            };
             return Reply::Json(202, json!({ "schema_version": 1, "job_id": job, "status": "queued" }));
         }
         if matches!(asked.line.as_str(), "GET /v1/account/summary" | "GET /v1/billing/transactions") {

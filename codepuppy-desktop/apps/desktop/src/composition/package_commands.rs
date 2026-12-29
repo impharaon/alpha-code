@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId, ServerOwner};
+use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::{
@@ -24,11 +24,10 @@ use codepuppy_platform::package_managers::{
 };
 use codepuppy_storage::runtime_snapshot::read_published;
 use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
-use codepuppy_workspace::{DirectoryRequest, IdentityOptions, resolve_location};
+use codepuppy_workspace::project_of_folder;
 
 use super::engine::AllowedInstallGrant;
 use super::free_places::locations;
-use super::local::LexicalWorkspaces;
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
 
@@ -50,9 +49,7 @@ pub(super) struct PackageCommands {
 /// is that of the chat, never the one a command runs in. While nobody says the engine's, what was allowed under that is
 /// asked about once more.
 pub(super) fn workspace_of_chat(project: Option<&ProjectId>, folder: &CanonicalDirectory) -> Vec<WorkspacePartition> {
-    let request = DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: folder.as_str().to_owned() };
-    let own = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default());
-    let own = own.ok().and_then(|location| location.project_id().ok());
+    let own = project_of_folder(folder).ok();
     let engines = project.cloned().or_else(|| codepuppy_engine::project_of(folder).ok().flatten());
     own.into_iter().chain(engines).map(|project_id| WorkspacePartition::Project { project_id }).collect()
 }

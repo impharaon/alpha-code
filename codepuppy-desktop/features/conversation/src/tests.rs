@@ -2184,9 +2184,11 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
     assert!(find(&runtime(&typed("hi")), HELD).is_none());
     let catalog = I18nCatalog::new(Locale::ZhCn);
     let follows = catalog.text(Message::ConversationFollows);
-    for (submission, why) in
-        [(SubmissionState::Held, "引擎正在启动，就绪后自动发送"), (SubmissionState::Follows, follows)]
-    {
+    for (submission, why) in [
+        (SubmissionState::Held, "引擎正在启动，就绪后自动发送"),
+        (SubmissionState::Follows, follows),
+        (SubmissionState::AwaitsAccount, "账户信息读取失败"),
+    ] {
         let held = ViewProps { submission, ..typed("hi") };
         let mut rt = runtime(&held);
         assert!(element(&rt, HELD).role == "status" && shows(&rt, why), "{submission:?}");
@@ -2197,6 +2199,17 @@ fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
         assert_eq!(intent_action(&emptied, ENTER), None);
         assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
     }
+}
+
+/// Nobody could read who is signed in, and the message waits for that: the line has the way to sign in.
+#[test]
+fn a_message_that_waits_for_the_sign_in_offers_that() {
+    let held = ViewProps { submission: SubmissionState::AwaitsAccount, ..typed("hi") };
+    let mut rt = runtime(&held);
+    assert!(shows(&rt, "就绪后自动发送"));
+    assert_eq!(does(&mut rt, &held, HELD_SIGN_IN), Some(FeatureAction::Page(PageAction::SignIn)));
+    let sign_in = UiIntent::from(Command::AccountSignIn);
+    assert_eq!(intent_action(&typed("hi"), sign_in), None, "nothing waits for it");
 }
 
 /// The engine does not come. Whatever waits for it goes on by itself, so the page says for how long that takes already,

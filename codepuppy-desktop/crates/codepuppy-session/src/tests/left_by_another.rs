@@ -15,7 +15,7 @@ use crate::service::PromptReceipt;
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, TimelineEvent};
 use crate::{
     Command, ControlFailure, EngineControl, EngineControlPort, LookUp, OutgoingStep, PromptReconcilePort, QueuedPrompt,
-    SessionService, TakenOut, ToTakeOut, UnsentTexts,
+    SendWaits, SessionService, TakenOut, ToTakeOut, UnsentTexts,
 };
 
 /// The engine of the account before, and those that came after it.
@@ -373,6 +373,88 @@ fn what_waited_in_an_earlier_run_goes_on_for_the_account_that_sent_it_alone() {
             assert_eq!(sessions.snapshot().outgoing.len(), if is_again { 1 } else { 3 }, "{what}");
         }
     }
+}
+
+/// The sign-in is there and could not be read, which is not the same as that nobody is signed in: what waited goes on
+/// waiting, whichever of the two files is read first and also once an engine says that it has it. No engine is asked for
+/// it, and nothing else goes to its chat, for that would have the engine go on with it. Every other chat goes on. Once it
+/// is read who that is, the messages are of that account or in the input again.
+#[test]
+fn what_waited_in_an_earlier_run_waits_on_while_nobody_can_read_who_is_signed_in() {
+    for is_unread_first in [false, true] {
+        for who in [account("a"), account("b"), None] {
+            let what = format!("{who:?}, {is_unread_first}");
+            let (before, ids, chats, sent) = two_wait();
+            let texts = UnsentTexts::decode(&before.snapshot().unsent.encode()).unwrap();
+            let mut sessions = SessionService::new();
+            let (unread, read) = (Command::AccountUnread, Command::UnsentRead { texts });
+            let [first, then] = if is_unread_first { [unread, read] } else { [read, unread] };
+            sessions.apply(first).unwrap();
+            sessions.apply(then).unwrap();
+            for chat in &chats {
+                sessions.apply(Command::ChatShown { key: chat.clone() }).unwrap();
+            }
+            let queued = QueuedPrompt {
+                id: InboxItemId::new(sent[0].as_str()).unwrap(),
+                text: "one".to_owned(),
+                delivery: PromptDelivery::Queue,
+            };
+            sessions.apply_history(session("ses_1"), history(B, HistoryExecution::Idle, vec![queued])).unwrap();
+            assert_eq!(next(&sessions, B, 0), [], "{what}");
+            assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), [""; 2], "{what}");
+            assert!(sessions.take_returned_queued().is_empty(), "{what}");
+            let waits = |sessions: &SessionService, chat: &DraftKey| sessions.snapshot().waits_in(chat, true);
+            assert_eq!(chats.each_ref().map(|chat| waits(&sessions, chat)), [Some(SendWaits::Account); 2], "{what}");
+
+            let [behind, other] = [&chats[0], &key(1, Some("ses_4"))].map(|chat| {
+                let id = sends(&mut sessions, &ids, chat, "mine");
+                sessions.decide_outgoing_model(&id, None, None);
+                id
+            });
+            let goes = |sessions: &SessionService, sent: &MessageId| {
+                let is_it = |step: &OutgoingStep| matches!(step, OutgoingStep::Save { id, .. } if id == sent);
+                next(sessions, B, 0).iter().any(is_it)
+            };
+            assert_eq!([&behind, &other].map(|id| goes(&sessions, id)), [false, true], "{what}");
+            let compact = EngineControl::Compact { session: session("ses_1"), directory: dir(), tier: None };
+            assert!(sessions.turn_asked(None, &compact));
+            assert_eq!(sessions.next_turn(), None, "{what}");
+
+            sessions.apply(Command::AccountIs(who.clone())).unwrap();
+            let is_theirs = who == account("a");
+            let texts = if is_theirs { [""; 2] } else { ["one", "two"] };
+            assert_eq!(chats.each_ref().map(|chat| shown(&sessions, chat)), texts, "{what}");
+            assert_eq!(sessions.take_returned_queued().len(), if is_theirs { 0 } else { 2 }, "{what}");
+            assert_ne!(waits(&sessions, &chats[0]), Some(SendWaits::Account), "{what}");
+            let asked = OutgoingStep::Ask { id: sent[1].clone(), engine: B, session: session("ses_2") };
+            assert_eq!(next(&sessions, B, 0).contains(&asked), is_theirs, "{what}");
+            // What another one left there is taken out before anything goes to that chat.
+            assert_eq!(goes(&sessions, &behind), is_theirs, "{what}");
+            assert_eq!(next(&sessions, B, 0).contains(&take_out(&chats[0], B)), !is_theirs, "{what}");
+        }
+    }
+}
+
+/// The user takes back what waits for a sign-in that could not be read, and need not wait for that: an engine lets go of
+/// it, and what is written in its chat goes out then.
+#[test]
+fn what_waits_for_an_unread_sign_in_can_be_taken_back() {
+    let (before, ids, chats, sent) = two_wait();
+    let mut sessions = next_run(&before);
+    sessions.apply(Command::AccountUnread).unwrap();
+    sessions.apply(Command::ChatShown { key: chats[0].clone() }).unwrap();
+    let mine = sends(&mut sessions, &ids, &chats[0], "mine");
+    sessions.decide_outgoing_model(&mine, None, None);
+    assert_eq!(sessions.stop_waiting_in(&chats[0]).len(), 2);
+    let mine = sends(&mut sessions, &ids, &chats[0], "mine");
+    sessions.decide_outgoing_model(&mine, None, None);
+    let asked = OutgoingStep::Ask { id: sent[0].clone(), engine: B, session: session("ses_1") };
+    assert_eq!(next(&sessions, B, 0), std::slice::from_ref(&asked));
+    sessions.begin_outgoing_step(&asked);
+    let (id, probe) = (sent[0].clone(), QueuedProbe::Absent);
+    sessions.settle_step_outcome(StepOutcome::Asked { id, engine: B, probe, fence_revoked: false }, 0);
+    let steps = next(&sessions, B, 0);
+    assert!(matches!(&steps[..], [OutgoingStep::Save { id, .. }] if *id == mine), "{steps:?}");
 }
 
 /// What was put aside for a clear that came to nothing is of the account that was there then.

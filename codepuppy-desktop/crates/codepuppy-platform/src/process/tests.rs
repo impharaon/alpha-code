@@ -781,6 +781,8 @@ fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned
         stamp: stamp(t),
         started_key: t,
         is_born_of_system,
+        names: [None; 2],
+        started_by: [None; 2],
     };
 
     let host = row(10, 1, 10, 100, true);
@@ -800,6 +802,7 @@ fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned
         mark_entry: Some(b"CODEPUPPY_PROCESS_TREE=10-1".to_vec()),
         members: BTreeMap::from([(leader.pid, leader)]),
         groups: BTreeMap::from([(leader.pgid, leader.stamp)]),
+        names: BTreeMap::new(),
     };
 
     let (_, _, live_proven) = descent.refresh_from(
@@ -817,6 +820,110 @@ fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned
     assert!(!descent.groups.contains_key(&30), "a system-born process's group must not be recorded");
 }
 
+/// The program `pid` runs, as `ps` names it.
+#[cfg(target_os = "macos")]
+fn runs(pid: u32) -> String {
+    let output = Command::new("/bin/ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// An engine starts a command and dies before it could say so. The command has a group of its own, its parent has gone,
+/// and the system does not tell the environment of a program of its own: only who started it is on record. That is so if
+/// the one that started it had begun another program since anybody looked (`/bin/sh` of macOS goes on as `bash`), and if
+/// the command begins its own only now that its parent has gone.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_was_started_right_before_its_parent_died_ends_with_the_tree_though_nobody_had_looked() {
+    let dir = std::env::temp_dir().join(format!("cp-proc-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = dir.join("gate");
+    assert!(Command::new("/usr/bin/mkfifo").arg(&gate).status().unwrap().success());
+    let late = format!("(read -r _ < '{}'; exec /bin/sleep 300)", gate.display());
+    for (shell, command, is_late) in [("/bin/sh", "/bin/sleep 300", false), ("/bin/bash", late.as_str(), true)] {
+        let script = format!("set -m; {command} >/dev/null 2>&1 & echo $!; wait");
+        let spec = ProcessSpec::new(shell, std::env::temp_dir()).arg("-c").arg(script).with_tree_mark();
+        let mut leader = ManagedChild::spawn(&spec).unwrap();
+        let mut line = String::new();
+        BufReader::new(leader.take_stdout().unwrap()).read_line(&mut line).unwrap();
+        let left: u32 = line.trim().parse().unwrap();
+        let _guard = KillGroup(left);
+        let begins = || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while runs(left) != "/bin/sleep" {
+                assert!(Instant::now() < until, "{shell}: {}", runs(left));
+            }
+        };
+        if !is_late {
+            begins();
+        }
+        // It was there, and nobody has looked at the tree yet.
+        assert_eq!((ppid_of(left), pgid_of(left)), (Some(leader.pid()), Some(left)), "{shell}");
+        assert!(Command::new("/bin/kill").args(["-KILL", &leader.pid().to_string()]).status().unwrap().success());
+        while leader.try_leader_status().unwrap().is_none() {
+            thread::yield_now();
+        }
+        if is_late {
+            std::fs::write(&gate, "\n").unwrap();
+            begins();
+        }
+        assert!(alive(left) && ppid_of(left) != Some(leader.pid()), "{shell}");
+
+        let outcome = leader.stop(Duration::from_secs(3));
+        assert!(matches!(outcome, StopOutcome::AlreadyExited(_)), "{shell}: {outcome:?}");
+        assert!(!alive(left), "{shell}: it outlived the one that started it");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Who started a process says whose it is whatever became of that one: it may have begun another program meanwhile, or
+/// have gone. It says nothing of one that is older, or that a stranger started.
+#[cfg(unix)]
+#[test]
+fn a_process_belongs_to_the_tree_of_whoever_started_it() {
+    use unix_sys::Name::{Lifelong, OfProgram};
+    // The system is 1 to the end, and the first program it ran.
+    let row = |pid: u32, ppid: u32, program: u32, by: (u64, u32)| {
+        let stamp = ProcessStamp { abstime: Some(u64::from(pid)), start_us: u64::from(pid) };
+        unix_sys::UnixProcess {
+            pid,
+            ppid,
+            pgid: pid,
+            stamp,
+            started_key: pid.into(),
+            is_born_of_system: false,
+            names: [Some(Lifelong(u64::from(pid) + 1_000)), Some(OfProgram(program))],
+            started_by: [Some(Lifelong(by.0)), Some(OfProgram(by.1))],
+        }
+    };
+    let host = row(10, 1, 100, (1, 1));
+    let mut descent = UnixDescent { leader_pid: 20, ..UnixDescent::default() };
+    descent.is_led_by(row(20, 10, 200, (1_010, 100)));
+    let mut found = |rows: &[unix_sys::UnixProcess]| {
+        let rows = std::iter::once(host).chain(rows.iter().copied()).collect();
+        let (_, _, ours) = descent.refresh_from(rows, &BTreeMap::new(), host.pid, |_, _| false);
+        ours.iter().map(|one| one.pid).collect::<Vec<_>>()
+    };
+    // The leader began another program, and started 30 with that.
+    assert_eq!(found(&[row(20, 10, 201, (1_010, 100)), row(30, 20, 300, (1_020, 201))]), [20, 30]);
+    // Both have gone. What they had started is found, also with a program nobody saw (39) or once it began one itself, and
+    // what that started.
+    let left = [
+        row(15, 1, 150, (1, 200)),
+        row(39, 1, 390, (1_020, 209)),
+        row(40, 1, 400, (1, 200)),
+        row(41, 1, 410, (1, 201)),
+        row(42, 1, 420, (1, 300)),
+    ];
+    let others = [row(43, 1, 430, (1, 100)), row(44, 1, 440, (1_999, 999)), row(46, 1, 460, (1_043, 43))];
+    let last = row(45, 1, 450, (1, 420));
+    assert_eq!(found(&[&left[..], &others, &[last]].concat()), [39, 40, 41, 42, 45]);
+    // A later look still knows them, and whoever they started last.
+    assert_eq!(found(&[last, row(47, 1, 470, (1, 410))]), [45, 47]);
+    assert!(found(&[]).is_empty());
+    assert_eq!(found(&[row(48, 1, 480, (1, 450)), others[1]]), [48]);
+}
+
 /// For a moment after its start macOS does not tell the environment of a process (`EINVAL` or `EIO` of `KERN_PROCARGS2`, for
 /// up to 2 ms on 2026-12-28), and one that ends never tells it again. The leader has gone and left one that is just
 /// beginning, in a group of its own: it is found, and nothing is said to be over before it is. Whatever goes on not telling
@@ -826,7 +933,17 @@ fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned
 fn one_that_does_not_tell_its_mark_at_once_is_asked_for_again_before_the_tree_is_said_to_have_gone() {
     let row = |pid: u32, ppid: u32| {
         let stamp = ProcessStamp { abstime: Some(u64::from(pid)), start_us: u64::from(pid) };
-        unix_sys::UnixProcess { pid, ppid, pgid: pid, stamp, started_key: pid.into(), is_born_of_system: false }
+        let (names, started_by, is_born_of_system) = ([None; 2], [None; 2], false);
+        unix_sys::UnixProcess {
+            pid,
+            ppid,
+            pgid: pid,
+            stamp,
+            started_key: pid.into(),
+            is_born_of_system,
+            names,
+            started_by,
+        }
     };
     let (leader, left, other) = (row(20, 10), row(40, 1), row(41, 1));
     let finds = |runs: &[unix_sys::UnixProcess], told_from: usize| {

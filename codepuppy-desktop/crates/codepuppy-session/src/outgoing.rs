@@ -438,6 +438,8 @@ pub struct OutgoingRecord {
     pub(crate) is_unclear: bool,
     pub(crate) model_decided: bool,
     pub(crate) from_restart: bool,
+    /// An earlier run sent it, and who is signed in is there and could not be read: whose it is shows once that is.
+    pub(crate) is_of_unread: bool,
     pub(crate) saved_for: Option<EngineGeneration>,
     pub(crate) disk_dirty: bool,
     pub(crate) active_step: Option<ActiveStep>,
@@ -473,6 +475,7 @@ impl OutgoingRecord {
             is_unclear: prepared.is_unclear,
             model_decided,
             from_restart: false,
+            is_of_unread: false,
             saved_for: None,
             disk_dirty: true,
             active_step: None,
@@ -657,6 +660,17 @@ impl OutgoingRecord {
         Some((model, self.submission.variant.as_ref()))
     }
 
+    /// Whether nothing goes to its chat before it, for an engine may have it in its queue and nobody knows yet whose it is:
+    /// whatever goes there has that engine go on with it.
+    pub(crate) fn keeps_its_chat(&self) -> bool {
+        self.is_of_unread && self.place.engine().is_some() && !self.is_in_draft()
+    }
+
+    /// Whether it waits until it is known who is signed in. One that is taken back is taken back before.
+    pub(crate) fn waits_for_account(&self) -> bool {
+        self.keeps_its_chat() && matches!(self.wish, OutgoingWish::None | OutgoingWish::Now)
+    }
+
     pub const fn is_from_restart(&self) -> bool {
         self.from_restart
     }
@@ -678,7 +692,9 @@ impl OutgoingRecord {
     /// Whether it waits here, or is asked for or taken back before anything goes out: what the page shows as waiting,
     /// and what a stop takes back.
     pub(crate) fn waits_to_go_out(&self) -> bool {
-        self.from_restart || matches!(self.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. })
+        self.from_restart
+            || self.waits_for_account()
+            || matches!(self.place, OutgoingPlace::Here { .. } | OutgoingPlace::Leaving { .. })
     }
 
     /// Whether this record belongs to the chat of `key`: by session when bound, else by exact window draft key.
@@ -748,7 +764,7 @@ pub fn plan_outgoing_steps(
     ordered.sort_by_key(|(_, rec)| (rec.wish != OutgoingWish::Now, rec.pressed));
     let is_behind = |rec: &OutgoingRecord| {
         let mut earlier = records.values().filter(|earlier| earlier.pressed < rec.pressed);
-        earlier.any(|earlier| earlier.goes_out() && earlier.is_of_the_chat_of(rec))
+        earlier.any(|earlier| (earlier.goes_out() || earlier.keeps_its_chat()) && earlier.is_of_the_chat_of(rec))
     };
     // Whether an engine lets go of one the user removed is known first: what says it goes out whole then, or without it.
     let is_removed =
@@ -769,7 +785,8 @@ pub fn plan_outgoing_steps(
 }
 
 fn plan_one_record(id: &MessageId, rec: &OutgoingRecord, world: &OutgoingWorld<'_>) -> Option<OutgoingStep> {
-    if rec.active_step.is_some() || rec.retry_at_ms.is_some_and(|w| world.now_ms < w.due_ms()) {
+    let is_due = rec.retry_at_ms.is_none_or(|wait| world.now_ms >= wait.due_ms());
+    if rec.active_step.is_some() || !is_due || rec.waits_for_account() {
         return None;
     }
     if rec.from_restart {

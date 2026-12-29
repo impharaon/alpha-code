@@ -271,6 +271,17 @@ impl Snapshot {
     }
 }
 
+/// What this run knows of who is signed in, and so of whose the messages of an earlier one are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AccountSeen {
+    #[default]
+    NotYet,
+    /// The sign-in is there and could not be read.
+    Unread,
+    /// Who that is, or that it is nobody.
+    Known,
+}
+
 impl OutgoingRecord {
     /// Whether an engine has or had it, as far as anybody knows. What an earlier run handed over may have arrived.
     fn may_be_with_an_engine(&self) -> bool {
@@ -286,19 +297,32 @@ impl SessionService {
     /// It is known from now on that `account` is signed in, or nobody. What another one sent before the application was
     /// started does not go on for it, and what was written in this run already does.
     pub(crate) fn account_is(&mut self, account: Option<AccountId>) {
-        if std::mem::replace(&mut self.is_account_known, true) {
+        if std::mem::replace(&mut self.account_seen, AccountSeen::Known) == AccountSeen::Known {
             return;
         }
         if self.snapshot.unsent.account != account {
-            self.nothing_was_sent_for_this_account(|rec| rec.from_restart);
+            self.nothing_was_sent_for_this_account(|rec| rec.from_restart || rec.is_of_unread);
         }
+        self.snapshot.outgoing.values_mut().for_each(|rec| rec.is_of_unread = false);
         self.snapshot.unsent.account = account;
+    }
+
+    /// Somebody may be signed in, and nobody can read who. What an earlier run sent goes on waiting for whoever it is, and
+    /// what is written in this run goes its way.
+    pub(crate) fn account_unread(&mut self) {
+        if self.account_seen == AccountSeen::Known {
+            return;
+        }
+        self.account_seen = AccountSeen::Unread;
+        for rec in self.snapshot.outgoing.values_mut().filter(|rec| rec.from_restart) {
+            rec.is_of_unread = true;
+        }
     }
 
     /// Another account is here from now on, or none: nothing the one before sent goes on. The first one a run knows of
     /// is no other one for having been read.
     pub(crate) fn account_changed(&mut self, account: Option<AccountId>) {
-        if !self.is_account_known {
+        if self.account_seen != AccountSeen::Known {
             return self.account_is(account);
         }
         self.nothing_was_sent_for_this_account(|_| true);
@@ -309,7 +333,7 @@ impl SessionService {
     /// What an earlier run kept, as it is for the account that is known by now.
     pub(crate) fn for_this_account(&mut self, texts: UnsentTexts) -> UnsentTexts {
         let account = &self.snapshot.unsent.account;
-        if !self.is_account_known || texts.account == *account {
+        if self.account_seen != AccountSeen::Known || texts.account == *account {
             return texts;
         }
         let mut earlier = Self::default();

@@ -1178,7 +1178,7 @@ const fn result_of(result: Result<(), DialFailure>) -> EgressDialResult {
         Ok(()) => EgressDialResult::Connected,
         Err(DialFailure::TimedOut) => EgressDialResult::TimedOut,
         Err(DialFailure::ProxyUnreachable) => EgressDialResult::ProxyUnreachable,
-        Err(DialFailure::ProxyRefused) => EgressDialResult::ProxyRefused,
+        Err(DialFailure::ProxyRefused | DialFailure::ProxyUntrusted) => EgressDialResult::ProxyRefused,
         Err(DialFailure::ProxyLogin) => EgressDialResult::ProxyLogin,
         Err(DialFailure::ProxyUnsupported) => EgressDialResult::ProxyUnsupported,
         Err(DialFailure::ProxyLoop) => EgressDialResult::ProxyLoop,

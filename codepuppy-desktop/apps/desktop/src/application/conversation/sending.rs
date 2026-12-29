@@ -421,10 +421,15 @@ impl HostCore {
         if let Some(lost) = self.server.take_loss() {
             self.conversation.session.engine_lost(lost);
         }
-        // Whose the messages are is known before any engine is asked for one or gets one.
-        let account = self.start.account_known().then(|| self.account.signed_in());
-        let is_known = account.is_some();
-        account.map(|account| self.conversation.session.apply(codepuppy_session::Command::AccountIs(account)));
+        // Whose the messages are is known before any engine is asked for one or gets one, or that nobody can read that.
+        let is_known = self.start.account_known();
+        if is_known {
+            let seen = match self.account.is_sign_in_unreadable() {
+                true => codepuppy_session::Command::AccountUnread,
+                false => codepuppy_session::Command::AccountIs(self.account.signed_in()),
+            };
+            self.conversation.session.apply(seen).ok();
+        }
         self.tell_of_returned();
         if self.may_begin().is_err() || !is_known {
             return;

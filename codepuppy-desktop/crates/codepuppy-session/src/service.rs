@@ -37,6 +37,7 @@ use crate::composer::{
 use crate::dock::{CancelQueuedRequest, SendNow};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
+use crate::left_by_another::AccountSeen;
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, joined, send_what_did_not_arrive};
 use crate::outgoing::{ActiveStep, ChatWas, LeavingStep, OutgoingPlace, OutgoingRecord, OutgoingWish, UnknownFence};
@@ -403,7 +404,7 @@ pub struct SessionService {
     /// The chats an engine let go of a request to sum up in, as another account had made it.
     pub(crate) dropped_summaries: Vec<SessionId>,
     /// Whether it was read who is signed in. Until then what an earlier run kept is that of whoever it says.
-    pub(crate) is_account_known: bool,
+    pub(crate) account_seen: AccountSeen,
     pub(crate) attended: Attended,
 }
 
@@ -612,6 +613,7 @@ impl SessionService {
                 self.snapshot.sync_outgoing_to_unsent();
             }
             Command::AccountIs(account) => self.account_is(account),
+            Command::AccountUnread => self.account_unread(),
             Command::AccountChanged(account) => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
@@ -932,6 +934,7 @@ impl SessionService {
                 is_unclear: prepared.is_unclear,
                 model_decided: submission.model.is_some(),
                 from_restart: false,
+                is_of_unread: false,
                 saved_for: Some(engine_gen),
                 disk_dirty: true,
                 active_step: Some(ActiveStep::Send { engine: engine_gen }),
@@ -1738,7 +1741,7 @@ impl SessionService {
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, mut since: SessionService) {
         since.put_comments_down();
-        if since.is_account_known && since.snapshot.unsent.account != self.snapshot.unsent.account {
+        if since.account_seen == AccountSeen::Known && since.snapshot.unsent.account != self.snapshot.unsent.account {
             self.account_changed(since.snapshot.unsent.account.clone());
         }
         let SessionService { snapshot: mut since, effects, started, closed, typed, composing, .. } = since;

@@ -1403,6 +1403,7 @@ impl HostCore {
             match self.waiting_send(window) {
                 Some(SendWaits::Before) => Some(SendNotice::Follows),
                 Some(SendWaits::Engine) => Some(SendNotice::Held),
+                Some(SendWaits::Account) => Some(SendNotice::AwaitsAccount),
                 Some(SendWaits::User) | None => self.stopped_send(window, models),
             },
         );

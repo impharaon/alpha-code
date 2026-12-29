@@ -1237,6 +1237,7 @@ impl HostCore {
             Some(SendWaits::Before) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(SendWaits::Engine) => props.submission = feature_conversation::SubmissionState::Held,
             Some(SendWaits::User) => props.submission = feature_conversation::SubmissionState::Rests,
+            Some(SendWaits::Account) => props.submission = feature_conversation::SubmissionState::AwaitsAccount,
             None => {}
         }
         let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));

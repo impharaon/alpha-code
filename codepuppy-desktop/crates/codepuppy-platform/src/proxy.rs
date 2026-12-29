@@ -14,6 +14,8 @@
 //! is admitted already.
 
 mod names;
+#[cfg(target_os = "macos")]
+mod tls;
 mod upstream;
 
 use std::cell::Cell;
@@ -1232,6 +1234,8 @@ pub enum DialFailure {
     ProxyRefused,
     #[error("the network proxy set up on this computer asks for a login")]
     ProxyLogin,
+    #[error("the network proxy set up on this computer shows a certificate that is not trusted here")]
+    ProxyUntrusted,
     #[error("the network proxy set up on this computer is an HTTPS one, which is not supported")]
     ProxyUnsupported,
     #[error("the network proxy set up on this computer leads back to this app")]
@@ -1248,6 +1252,7 @@ impl DialFailure {
             | Self::ProxyUnreachable
             | Self::ProxyRefused
             | Self::ProxyLogin
+            | Self::ProxyUntrusted
             | Self::ProxyUnsupported
             | Self::ProxyLoop => 502,
             Self::TimedOut => 504,

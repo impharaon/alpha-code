@@ -866,7 +866,7 @@ const fn unsandboxed_note(locale: Locale) -> &'static str {
 }
 
 /// `今天 09:00`, `昨天 09:00` or `12-20 09:00`: when `at` was on the clock on the wall.
-fn past_label(at: UtcTimestamp, now: UtcTimestamp, zone: &LocalZone, locale: Locale) -> String {
+pub(super) fn past_label(at: UtcTimestamp, now: UtcTimestamp, zone: &LocalZone, locale: Locale) -> String {
     let (then, today) = (zone.local(at), zone.local(now));
     let LocalTime { month, day, hour, minute, .. } = then;
     match (today.day_number() - then.day_number(), locale) {

@@ -8,6 +8,7 @@
 //! switched on.
 
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
+use codepuppy_contracts::ports::MonotonicInstant;
 use serde::Deserialize;
 
 use crate::tool_policy::{
@@ -112,6 +113,14 @@ pub struct ToolBilling {
     pub class: String,
 }
 
+/// What its server says that calls of a tool do. Nothing is allowed by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolHints {
+    pub read_only_hint: Option<bool>,
+    pub destructive_hint: Option<bool>,
+}
+
 /// One tool (`ToolPolicyInventoryToolV1`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +145,11 @@ pub struct InventoryTool {
     pub default_state: Option<ToolPolicyState>,
     /// It came with a service since the user last chose, and no choice of the user covers it.
     pub newly_discovered: bool,
+    /// What its server calls it for people.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub annotations: ToolHints,
 }
 
 /// The tools of one server, plugin or package (`ToolPolicyInventoryServiceV1`).
@@ -375,6 +389,36 @@ impl ToolInventory {
     }
 }
 
+/// How long after a connector is another one its tools are there: the engine registers those of a burst together, a
+/// tenth of a second after the last (`packages/core/src/tool/mcp.ts`).
+const REGISTERED_NANOS: u64 = 1_000_000_000;
+
+/// Whether what the pages read of the tools is still what the engine has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InventoryNews {
+    is_changed: bool,
+    /// When the tools of a connector that changed are there.
+    registered_at: Option<MonotonicInstant>,
+}
+
+impl InventoryNews {
+    /// The rules were changed, or may have been.
+    pub const fn rules_changed(&mut self) {
+        self.is_changed = true;
+    }
+
+    /// A connector came, went or ended at `now`, and its tools with it.
+    pub const fn connectors_changed(&mut self, now: MonotonicInstant) {
+        self.registered_at = Some(MonotonicInstant::from_nanos(now.nanos().saturating_add(REGISTERED_NANOS)));
+    }
+
+    /// Whether the pages read once more at `now`. It is said once.
+    pub fn take(&mut self, now: MonotonicInstant) -> bool {
+        let is_registered = self.registered_at.take_if(|at| *at <= now).is_some();
+        std::mem::take(&mut self.is_changed) | is_registered
+    }
+}
+
 /// Domain outcome of a user's rule choice on a tool, service or class row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolRuleDecision {
@@ -503,6 +547,17 @@ mod tests {
         let [notes] = inventory.services.as_slice() else { panic!("{inventory:?}") };
         assert!(notes.has_changed() && inventory.can_be_set() && inventory.is_of_a_project());
         assert_eq!(notes.tools[0].billing.as_ref().map(|billing| billing.class.as_str()), Some("usage"));
+        let ToolHints { read_only_hint, destructive_hint } = notes.tools[0].annotations;
+        assert_eq!(
+            (notes.tools[0].title.as_deref(), read_only_hint, destructive_hint),
+            (Some("Read"), Some(true), None)
+        );
+        let without = |answer: &mut Value| {
+            let tool = answer["services"][0]["tools"][0].as_object_mut().unwrap();
+            assert!(["annotations", "title"].iter().all(|field| tool.remove(*field).is_some()));
+        };
+        let bare = answer(without).unwrap().services[0].tools[0].clone();
+        assert_eq!((bare.title, bare.annotations), (None, ToolHints::default()), "a server need not say either");
         assert_eq!(inventory.class_record(ToolClass::Plugin).map(ToolPolicyRecord::state), Some(ToolPolicyState::Ask));
         assert_eq!(inventory.class_record(ToolClass::Builtin), None);
         assert_eq!(inventory.unknown.entries[0].technical_id, "x");
@@ -549,6 +604,27 @@ mod tests {
         ] {
             assert_eq!(known(rule, change), said, "{rule}");
         }
+    }
+
+    /// The engine says that a connector runs before it has registered the tools of it.
+    #[test]
+    fn the_tools_are_read_again_when_those_of_a_connector_are_there() {
+        let at = |millis: u64| MonotonicInstant::from_nanos(millis * 1_000_000);
+        let mut news = InventoryNews::default();
+        assert!(!news.take(at(0)));
+        news.rules_changed();
+        assert_eq!([news.take(at(1)), news.take(at(2))], [true, false], "a rule counts at once, and is told once");
+
+        news.connectors_changed(at(100));
+        news.connectors_changed(at(600));
+        assert_eq!(
+            [1_100, 1_599, 1_600, 1_601, 60_000].map(|now| news.take(at(now))),
+            [false, false, true, false, false],
+            "once for both, after the last of them"
+        );
+        news.connectors_changed(at(70_000));
+        news.rules_changed();
+        assert_eq!([news.take(at(70_001)), news.take(at(71_000))], [true, true], "neither keeps the other");
     }
 
     #[test]

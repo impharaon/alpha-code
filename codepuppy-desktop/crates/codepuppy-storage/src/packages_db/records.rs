@@ -2,7 +2,7 @@
 //! here; free-form documents (`manifest_json`, `record_json`, ...) stay the domain's bytes and are only
 //! checked to be JSON before they are stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
@@ -197,6 +197,12 @@ impl LedgerPackage {
             files: self.facts.files.clone(),
             enabled: self.enabled,
         }
+    }
+
+    /// What the engine calls its connectors.
+    pub fn connectors(&self) -> BTreeSet<String> {
+        let connectors = self.components.iter().filter(|part| part.kind == LedgerComponentKind::Mcp);
+        connectors.map(|part| part.name.clone()).collect()
     }
 }
 

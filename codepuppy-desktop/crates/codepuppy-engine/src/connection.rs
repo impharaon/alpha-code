@@ -51,7 +51,7 @@ mod slides;
 mod tool_rules;
 mod user_files;
 
-pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
+pub use self::connector_calls::ConnectorCalls;
 pub use self::connector_tools::ConnectorTool;
 pub use self::connector_views::ViewedCall;
 pub use self::connectors::{

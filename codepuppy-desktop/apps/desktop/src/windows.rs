@@ -238,6 +238,8 @@ pub(crate) enum PageTextField {
     Palette,
     /// The search of the tools in the settings.
     ToolSearch,
+    /// The search of the tools of a package.
+    PackageTools,
 }
 
 impl PageTextField {
@@ -261,6 +263,7 @@ impl PageTextField {
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
             Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
+            Self::PackageTools => feature_customization::TOOL_SEARCH,
         }
     }
 
@@ -447,6 +450,9 @@ impl WindowState {
                 }
                 feature_customization::BUILTIN_TEXT_KEY => {
                     Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
+                }
+                feature_customization::TOOL_SEARCH => {
+                    Some((PageTextField::PackageTools, &self.parts.extensions().tools().query))
                 }
                 key => {
                     let field = OwnConnectorField::from_key(key)?;

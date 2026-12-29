@@ -965,6 +965,11 @@ fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_t
     assert_eq!((key("/work/site", "tracker"), key("/other", "tracker")), (None, Some(json!("own"))));
 }
 
+/// How the engine that runs says the connectors of `on` are.
+fn listed(launcher: &EngineConnectorLauncher, on: &[ConnectorLaunch]) -> Option<Vec<Works>> {
+    launcher.listed(on, &[]).map(|listed| listed.of_packages)
+}
+
 /// An engine says of the connectors it was told of how they are as they are set now, each by the folder where it is
 /// worst off. To ask it does nothing else, and starts none.
 #[test]
@@ -988,7 +993,7 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
             Some("FAKE-shop"),
         ),
     ];
-    let says = |on: &[ConnectorLaunch]| launcher.listed(on).map(|(_, works)| works);
+    let says = |on: &[ConnectorLaunch]| listed(&launcher, on);
     assert_eq!(says(&on), None, "no engine is started for it");
     let (_, context) = launch_of(&desk);
     launcher.launch(&ConnectorLaunch { directory: Some(folder("/work/a")), ..on[0].clone() }, &context).unwrap();
@@ -1003,7 +1008,7 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
     launcher.opened(&[folder("/work/a"), folder("/work/b")], &on);
     engine.done();
     assert_eq!(says(&on), Some(vec![Works::Yes, Works::Unseen, Works::Yes, Works::Unseen]));
-    assert_eq!(launcher.listed(&on).map(|(by, _)| by), desk.engine.running_generation());
+    assert_eq!(launcher.listed(&on, &[]).map(|listed| listed.by), desk.engine.running_generation());
 
     for (state, works) in [
         ("failed", Works::Failed(None)),
@@ -1019,6 +1024,19 @@ fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_no
     let mut updated = notes();
     updated.package.package_root = "/another/version".into();
     assert_eq!(says(&[updated]), Some(vec![Works::Unseen]), "it was not told of that yet");
+
+    // Of those the user has in the configuration it says how they are as well, and of no package under such a name.
+    let own = ["tracker", "notes", "nowhere"].map(String::from);
+    let of_the_user = |on: &[ConnectorLaunch]| launcher.listed(on, &own).map(|listed| listed.written);
+    let says_so = |tracker| Some(vec![tracker, Works::Unseen, Works::Unseen]);
+    assert_eq!((of_the_user(&on), of_the_user(&[])), (says_so(Works::Failed(None)), says_so(Works::Failed(None))));
+    for path in ["/work/a", "/work/b"] {
+        let mut said = engine.said.lock().unwrap();
+        said.runs.as_mut().unwrap().held.get_mut(&(path.into(), "tracker".into())).unwrap().1 = "connected";
+        drop(said);
+        let is_everywhere = path == "/work/b";
+        assert_eq!(of_the_user(&[]), says_so(if is_everywhere { Works::Yes } else { Works::Failed(None) }), "{path}");
+    }
     assert_eq!(engine.done(), Vec::<String>::new(), "to ask does nothing");
 }
 
@@ -1556,7 +1574,7 @@ fn a_local_connector_whose_lookup_after_put_was_lost_is_not_registered_or_starte
     let left = launcher.follow(&left, std::slice::from_ref(&notes));
     assert_eq!(left, [], "confirmed running by lookup");
     assert_eq!(engine.done(), Vec::<String>::new(), "registered once, never PUT or started a second time");
-    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    assert_eq!(listed(&launcher, std::slice::from_ref(&notes)), Some(vec![Works::Yes]));
     // Preparing the folder before a prompt does not PUT it again either.
     launcher.prepare(&site, std::slice::from_ref(&notes));
     assert_eq!(engine.done(), Vec::<String>::new());
@@ -1587,7 +1605,7 @@ fn a_local_connector_whose_put_answer_was_lost_looks_first_and_never_registers_t
         let left = launcher.follow(&left, std::slice::from_ref(&notes));
         assert_eq!(left, []);
         assert_eq!(engine.done(), Vec::<String>::new(), "never PUT a second time");
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes)), Some(vec![Works::Yes]));
 
         // Because the domain retained ownership of the unconfirmed registration, turning it off still ends it.
         let off = turn_of(&notes, false);
@@ -1611,7 +1629,7 @@ fn a_local_connector_whose_put_answer_was_lost_looks_first_and_never_registers_t
         let left = launcher.follow(&left, std::slice::from_ref(&notes));
         assert_eq!(left, [], "stays unclear without automatic second PUT");
         assert_eq!(engine.done(), Vec::<String>::new(), "zero automatic second PUT when effect is unknown");
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes)), Some(vec![Works::Unseen]));
         // Preparing a folder before a prompt does not blindly re-PUT an unclear registration either.
         launcher.prepare(&site, std::slice::from_ref(&notes));
         assert_eq!(engine.done(), Vec::<String>::new());
@@ -1649,7 +1667,7 @@ fn a_changed_local_key_whose_put_answer_is_lost_never_confirms_the_old_key_as_re
         let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
 
         assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_1)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_1)), Some(vec![Works::Yes]));
         assert!(key_in(&engine, "FAKE-1"));
         engine.done();
 
@@ -1664,7 +1682,7 @@ fn a_changed_local_key_whose_put_answer_is_lost_never_confirms_the_old_key_as_re
         );
         assert!(!key_in(&engine, "FAKE-1"), "old key must no longer be running after user replaced it");
         assert_eq!(
-            launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w),
+            listed(&launcher, std::slice::from_ref(&notes_2)),
             Some(vec![Works::Unseen]),
             "page must not say ready while new key is unconfirmed"
         );
@@ -1673,7 +1691,7 @@ fn a_changed_local_key_whose_put_answer_is_lost_never_confirms_the_old_key_as_re
         let left = launcher.follow(&left, std::slice::from_ref(&notes_2));
         assert_eq!(left, []);
         assert_eq!(engine.done(), Vec::<String>::new(), "no automatic second PUT");
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_2)), Some(vec![Works::Unseen]));
         assert!(!key_in(&engine, "FAKE-1"));
         launcher.prepare(&site, std::slice::from_ref(&notes_2));
         assert_eq!(engine.done(), Vec::<String>::new());
@@ -1706,7 +1724,7 @@ fn a_changed_local_key_whose_put_answer_is_lost_never_confirms_the_old_key_as_re
         let left = launcher.follow(&left, std::slice::from_ref(&notes_2));
         assert_eq!(left, []);
         assert_eq!(engine.done(), Vec::<String>::new(), "never PUT FAKE-2 a second time");
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_2)), Some(vec![Works::Yes]));
     }
 }
 
@@ -1727,7 +1745,7 @@ fn after_an_unclear_registration_a_user_connection_test_registers_once_and_conne
     let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
     assert_eq!(launcher.follow(&left, std::slice::from_ref(&notes)), []);
     assert_eq!(engine.done(), ["PUT notes in /work/site"]);
-    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+    assert_eq!(listed(&launcher, std::slice::from_ref(&notes)), Some(vec![Works::Unseen]));
 
     // Explicit user press on the connection test looks first, sees nothing, registers once and connects.
     let used = ConnectorLaunch { directory: Some(site), ..notes.clone() };
@@ -1739,7 +1757,7 @@ fn after_an_unclear_registration_a_user_connection_test_registers_once_and_conne
         ["PUT notes in /work/site", "connect notes in /work/site"],
         "registered once and connected for the user's press"
     );
-    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    assert_eq!(listed(&launcher, std::slice::from_ref(&notes)), Some(vec![Works::Yes]));
 }
 
 /// Review #6: a failure the engine itself lists is shown as that failure even while the registration is
@@ -1767,19 +1785,13 @@ fn an_engine_failure_listed_while_registration_is_unclear_is_shown_without_retry
 
     // Page listing shows the engine's reported failure (not Unseen) even before/after follow settles unclear.
     assert!(
-        matches!(
-            launcher.listed(std::slice::from_ref(&notes)).as_ref().map(|(_, w)| w.as_slice()),
-            Some([Works::Failed(_)])
-        ),
+        matches!(listed(&launcher, std::slice::from_ref(&notes)).as_deref(), Some([Works::Failed(_)])),
         "listed failure must be shown while unconfirmed"
     );
     assert_eq!(launcher.follow(&left, std::slice::from_ref(&notes)), []);
     assert_eq!(engine.done(), Vec::<String>::new(), "no automatic retry on listed failure");
     assert!(
-        matches!(
-            launcher.listed(std::slice::from_ref(&notes)).as_ref().map(|(_, w)| w.as_slice()),
-            Some([Works::Failed(_)])
-        ),
+        matches!(listed(&launcher, std::slice::from_ref(&notes)).as_deref(), Some([Works::Failed(_)])),
         "listed failure must still be shown while unclear"
     );
     launcher.prepare(&site, std::slice::from_ref(&notes));
@@ -1826,14 +1838,14 @@ fn a_local_connector_that_stayed_after_first_delete_recovers_on_next_turn_and_us
         let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
         assert_eq!(left, [], "stops as unclear without looping by itself");
         assert_eq!(engine.done(), ["disconnect notes in /work/site", "DELETE notes in /work/site"]);
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_2)), Some(vec![Works::Unseen]));
         assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
 
         // Next turn that needs it (prepare) takes off again (now cleared), looks absent, registers FAKE-2 once.
         launcher.prepare(&site, std::slice::from_ref(&notes_2));
         assert_eq!(engine.done(), ["DELETE notes in /work/site", "PUT notes in /work/site"]);
         assert!(key_in(&engine, "FAKE-2") && !key_in(&engine, "FAKE-1"));
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_2)), Some(vec![Works::Yes]));
         assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
     }
 
@@ -1859,7 +1871,7 @@ fn a_local_connector_that_stayed_after_first_delete_recovers_on_next_turn_and_us
         let err = launcher.launch(&used_2, &context).err().expect("still-present old connector must stay unclear");
         assert_eq!(err.code.as_str(), "connector-out-of-reach");
         assert_eq!(engine.done(), ["DELETE notes in /work/site"]);
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_2)), Some(vec![Works::Unseen]));
 
         // Second user press: tries DELETE #3, old one is now gone -> PUTs FAKE-2 once and connects cleanly.
         let instance = launcher.launch(&used_2, &context).expect("recovers once old connector is gone");
@@ -1869,7 +1881,7 @@ fn a_local_connector_that_stayed_after_first_delete_recovers_on_next_turn_and_us
             ["DELETE notes in /work/site", "PUT notes in /work/site", "connect notes in /work/site"]
         );
         assert!(key_in(&engine, "FAKE-2"));
-        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&notes_2)), Some(vec![Works::Yes]));
         assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
     }
 }
@@ -1920,13 +1932,13 @@ fn a_remote_connector_whose_changed_address_put_was_lost_recovers_once_per_turn_
         let left = launcher.follow(&[turn_of(&r2, true)], std::slice::from_ref(&r2));
         assert_eq!(left, [], "unclear remote replacement must not loop automatically");
         assert_eq!(engine.done(), ["PUT notes in /work/site"]);
-        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&r2)), Some(vec![Works::Unseen]));
 
         // Next turn that needs it sends replacement PUT once -> confirmed with v2, 0 local processes.
         launcher.prepare(&site, std::slice::from_ref(&r2));
         assert_eq!(engine.done(), ["PUT notes in /work/site"]);
         assert!(url_in(&engine, "https://notes-v2.example/mcp"));
-        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&r2)), Some(vec![Works::Yes]));
         assert_eq!(engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local, 0);
     }
 
@@ -1947,7 +1959,7 @@ fn a_remote_connector_whose_changed_address_put_was_lost_recovers_once_per_turn_
         let left = launcher.follow(&[turn_of(&r2, true)], std::slice::from_ref(&r2));
         assert_eq!(left, [], "unclear remote replacement must not loop automatically");
         assert_eq!(engine.done(), ["PUT notes in /work/site"]);
-        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&r2)), Some(vec![Works::Unseen]));
 
         // User press sends the same replacement PUT once (idempotent on engine) and tests the connection.
         let used_2 = ConnectorLaunch { directory: Some(site), ..r2.clone() };
@@ -1955,7 +1967,7 @@ fn a_remote_connector_whose_changed_address_put_was_lost_recovers_once_per_turn_
         assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
         assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
         assert!(url_in(&engine, "https://notes-v2.example/mcp"));
-        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(listed(&launcher, std::slice::from_ref(&r2)), Some(vec![Works::Yes]));
         assert_eq!(engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local, 0);
     }
 }

@@ -6,6 +6,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value};
 
 use crate::admission::{self, LedgerEntryKind};
+use crate::connector_tools::{self, DeclaredTool, OfferedTool, ToolPresentation, ToolTexts};
 use crate::conversion::frontmatter::frontmatter;
 
 /// How far the publisher stands behind a package.
@@ -88,6 +89,8 @@ pub struct ComponentFacts {
     pub rules: Vec<RuleFacts>,
     pub agent: AgentFacts,
     pub reach: Option<Reach>,
+    /// What its publisher says of the tools of a connector.
+    pub tools: Vec<DeclaredTool>,
     /// What leaves this computer when a cloud task runs.
     pub sends: Vec<String>,
     /// How many minutes a cloud task takes at the most.
@@ -110,6 +113,7 @@ pub struct PackageFacts {
     pub programs: Vec<String>,
     /// The tools it says it brings; which it really has shows once it is connected.
     pub tools: Vec<String>,
+    tool_texts: ToolTexts,
     /// The keys it needs, by what they are called.
     pub keys: Vec<String>,
     /// Digests of its files, by which the catalog may take it back.
@@ -226,6 +230,7 @@ impl ComponentFacts {
                 Some("stdio") => Some(Reach::Program(command())),
                 Some(_) => Some(Reach::Address(read(of("/url")))),
             },
+            tools: DeclaredTool::all(entry),
             sends: strings(of("/behavior/upstreamData")),
             minutes: of("/behavior/budgetDefaults/max_wall_clock_sec").and_then(Value::as_u64).map(|most| most / 60),
         })
@@ -254,10 +259,18 @@ impl PackageFacts {
             licence: string(of("/presentation/license")),
             programs: programs.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
             tools: strings(of("/presentation/tools")),
+            tool_texts: connector_tools::texts(value),
             keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
             files: files().filter_map(digest).collect(),
             components: list(of("/entries")).filter_map(|entry| ComponentFacts::of(entry, &tree)).collect(),
         }
+    }
+
+    /// What its page in `language` tells of the tool `offered` by the connector `part`.
+    pub fn tool(&self, part: &str, offered: &OfferedTool<'_>, language: &str) -> ToolPresentation {
+        let connector = self.components.iter().find(|own| own.id == part);
+        let declared = connector.and_then(|own| own.tools.iter().find(|tool| tool.name == offered.name));
+        offered.presented(declared, self.tool_texts.get(language).and_then(|texts| texts.get(offered.name)))
     }
 
     /// Whether a part of it is a service somewhere else than on this computer; `None` for a package without parts.

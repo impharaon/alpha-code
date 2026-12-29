@@ -43,6 +43,7 @@ pub mod bindings {
     pub(crate) mod drawings;
     pub mod gone;
     pub mod models;
+    pub mod package_tools;
     pub mod palette;
     pub mod pictures;
     pub mod problems;

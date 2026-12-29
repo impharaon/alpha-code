@@ -18,6 +18,7 @@
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`in_use`]: what is on of the connectors, and whether what was begun of one is about that still.
 //! * [`connector_failure`]: what the engine says a connector failed at.
+//! * [`connector_tools`]: what a page says of a tool of a connector.
 //! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`own_connector`]: a connector the user types themselves, as a package of their own.
@@ -46,6 +47,8 @@
 //! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
 //! * [`change`]: what a change of the installed packages asks of the engines that run.
 //! * [`language_service`]: what the engines say of the language services packages bring along.
+//! * [`call_log`]: the calls of a package's connectors, as far back as its page shows them.
+//! * [`written`]: the connectors the user wrote into the configuration themselves, and what engines say of them.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -55,6 +58,7 @@ pub mod admission;
 pub mod archive;
 pub mod assistant;
 pub mod builtin;
+pub mod call_log;
 pub mod catalog;
 pub mod catalog_shelf;
 pub mod catalog_trust;
@@ -62,6 +66,7 @@ pub mod change;
 pub mod chat_install;
 pub mod connection;
 pub mod connector_failure;
+pub mod connector_tools;
 pub mod connector_verdict;
 pub mod container;
 pub mod conversion;
@@ -97,6 +102,7 @@ pub mod skill_consent;
 pub mod standing;
 pub mod supervisor;
 pub mod wants;
+pub mod written;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};

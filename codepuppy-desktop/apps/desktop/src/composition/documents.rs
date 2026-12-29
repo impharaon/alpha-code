@@ -50,6 +50,8 @@ mod slides;
 const ASSETS: &str = "document-assets";
 const SCRIPTS: &str = "document-runtime";
 const OFFICE_PYTHON: &str = "office-runtime/bin/python3";
+/// What every connector for documents is, each with its own word.
+const OFFICE_SERVER: &str = "office-mcp/server.py";
 /// The files among the assets by name and digest, and the templates of the installation.
 const ASSETS_LIST: &str = "assets.json";
 /// Where a folder keeps what is made and looked at on the way to a document (`DOCUMENT_WORK_DIR`).

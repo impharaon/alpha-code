@@ -660,15 +660,17 @@ impl PreviewPaneView {
         self.file.as_ref().filter(|_| matches!(self.state, Gone | NoPermission | NotConverted | Failed))
     }
 
-    /// Whether it shows a picture that can be copied.
+    /// Whether a picture is seen in it, which can be copied then: one that is drawn here, or in the native view.
     const fn has_picture(&self) -> bool {
-        matches!(
-            &self.state,
-            PreviewPaneState::Ready {
-                body: PreviewBodyView::Image(ImageView { picture: PictureView::Drawn { .. }, .. }),
-                ..
+        match &self.state {
+            PreviewPaneState::Ready { body: PreviewBodyView::Image(shown), .. } => {
+                matches!(shown.picture, PictureView::Drawn { .. })
             }
-        )
+            PreviewPaneState::Ready { format: PreviewFormat::Image, body: PreviewBodyView::NativeSurface, .. } => {
+                !self.laying_out
+            }
+            _ => false,
+        }
     }
 
     /// The step `command` asks for, when there is one from here.

@@ -398,6 +398,8 @@ pub struct ExtensionsView {
     pub is_unsure: bool,
     /// The operating-system key store did not answer when reading one or more sealed package keys.
     pub key_store_unavailable: bool,
+    /// As [`CustomizationServices::has_document_runtime`].
+    pub has_document_runtime: Option<bool>,
     /// The engine that ran as this was read: what it said of the packages is what counts here.
     pub engine: Option<EngineGeneration>,
     /// The active account had a waiting install card ended by an earlier account change and has not been told yet.
@@ -663,6 +665,8 @@ pub struct CustomizationServices {
     pub mirrors: Option<&'static DownloadMirrors>,
     /// What the code of a plugin is prepared with that needs packages of npm.
     pub code_tools: Option<Arc<dyn CodeTools>>,
+    /// Whether the document runtime this app comes with is there. `None` when nobody can tell.
+    pub has_document_runtime: Option<bool>,
 }
 
 impl Default for CustomizationServices {
@@ -677,6 +681,7 @@ impl Default for CustomizationServices {
             terms: None,
             mirrors: None,
             code_tools: None,
+            has_document_runtime: None,
         }
     }
 }
@@ -1810,6 +1815,7 @@ impl ExtensionsHost {
                 || self.not_preinstalled.is_unread()
                 || self.committed.secrets.has_closed(),
             key_store_unavailable: self.committed.secrets.has_waiting(),
+            has_document_runtime: self.services.has_document_runtime,
             engine: self.present(),
             install_ended_by_account_change: self.installs.has_ended_notice(),
         }

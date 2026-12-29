@@ -2,7 +2,7 @@
 //! office program is a file that nobody runs.
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -864,4 +864,32 @@ fn slides_are_drawn_with_the_office_program_that_is_there_and_kept() {
     // A folder that is no such job stays where it is.
     assert_eq!(kit.slides(&job("b"), |_| makes("verify-1", "%PDF-6", of("%PDF-6"))), None);
     assert_eq!(names(&jobs), ["verify-1"]);
+}
+
+/// Its Python has to be one that can be run, and what the connectors are has to lie in the application.
+#[test]
+fn the_document_runtime_is_there_when_its_python_can_be_run_and_the_connectors_are_its_own() {
+    let bench = Bench::new(b"an image");
+    let (app, data) = (bench.root.join("app"), bench.root.join("data"));
+    let root = DataRoot::new(data.to_str().unwrap()).unwrap();
+    let layout = resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+    let kit = SlideKit::of(&bench.kit().files, &app, &layout);
+    let (python, server) = (app.join(OFFICE_PYTHON), app.join(OFFICE_SERVER));
+    let can_be_run = |mode| fs::set_permissions(&python, fs::Permissions::from_mode(mode)).unwrap();
+
+    can_be_run(0o755);
+    assert!(!kit.has_runtime(), "the connectors are missing");
+    write(&server, "the connectors");
+    assert!(kit.has_runtime());
+    can_be_run(0o644);
+    assert!(!kit.has_runtime(), "nobody can run it");
+    can_be_run(0o755);
+    let elsewhere = bench.root.join("elsewhere.py");
+    fs::rename(&server, &elsewhere).unwrap();
+    symlink(&elsewhere, &server).unwrap();
+    assert!(!kit.has_runtime(), "they are none of the application");
+    fs::remove_file(&server).unwrap();
+    fs::rename(&elsewhere, &server).unwrap();
+    fs::remove_file(&python).unwrap();
+    assert!(!kit.has_runtime(), "it is gone");
 }

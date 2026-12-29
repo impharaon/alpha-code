@@ -2013,6 +2013,18 @@ messages! {
     CustomizationAbout = "customization.about" { zh: "简介", en: "About" }
     CustomizationLicence = "customization.licence" { zh: "许可证", en: "License" }
     CustomizationPrograms = "customization.programs" { zh: "运行环境", en: "Needs" }
+    CustomizationDocuments = "customization.documents" {
+        zh: "Code Puppy 自带的文档运行环境 ✓",
+        en: "Document runtime included with Code Puppy ✓"
+    }
+    CustomizationDocumentsMissing = "customization.documents.missing" {
+        zh: "Code Puppy 自带的文档运行环境 ✗ 缺失",
+        en: "Document runtime included with Code Puppy ✗ missing"
+    }
+    CustomizationDocumentsRepair = "customization.documents.repair" {
+        zh: "Code Puppy 自带的文档运行环境缺失或不完整，请重新安装 Code Puppy。",
+        en: "The document runtime that comes with Code Puppy is missing or incomplete. Reinstall Code Puppy."
+    }
     CustomizationTools = "customization.tools" { zh: "工具", en: "Tools" }
     CustomizationKeys = "customization.keys" { zh: "所需密钥", en: "Keys" }
     CustomizationTransport = "customization.transport" { zh: "传输方式", en: "Transport" }

@@ -2,8 +2,8 @@
 //! the Production desktop over an engine that speaks its own HTTP protocol. The numbers of a chart and a table are in
 //! the file the user names. A formula and a diagram are drawn where their source stood, without anybody touching the
 //! window. A drawing is made larger, copied as it was written, and opened by itself. A picture is loaded from where the
-//! answer says it is, moves if it is one that does, and is copied and saved from the menu on it. A time leads to the
-//! recording in the preview.
+//! answer says it is, moves if it is one that does, and is copied and saved from the menu on it, or copied from the
+//! preview of its file. A time leads to the recording in the preview.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -14,6 +14,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -26,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{SessionId, WindowId};
+use codepuppy_contracts::entities::{PreviewResourceRef, SessionId, WindowId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::PreviewViewsPort;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
@@ -35,7 +37,8 @@ use codepuppy_platform::{
     DrawingDesk, DrawingPagePort, PictureFilePort, PreviewDocumentSource, WebSurfaceError, WebSurfaceHandle,
 };
 use codepuppy_preview::{
-    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, Snapshot, decode_icon,
+    Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NativeTarget, PageFormat, Picture, PreviewStatus,
+    Snapshot, decode_icon,
 };
 use codepuppy_ui::host::{ElementInfo, Env, Runtime};
 use codepuppy_ui::system::png_of;
@@ -338,7 +341,7 @@ impl PreviewViewsPort for Player {
     fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
 
     fn laid_out_formats(&self) -> Vec<PageFormat> {
-        vec![PageFormat::Media(MediaFormat::Wav)]
+        MediaFormat::ALL.map(PageFormat::Media).to_vec()
     }
 
     fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -567,6 +570,57 @@ fn a_picture_that_moves_a_drawing_and_a_photo_in_avif_are_shown_copied_and_saved
         let place = world.folder.path.join(name);
         save_to(&mut rt, Some(&place));
         until(&mut rt, "the file", |_| fs::read(&place).is_ok_and(|there| there == *file));
+        assert_eq!(error(&rt), None);
+    }
+    world.nothing_left_this_computer();
+}
+
+/// As in the released client the menu of the preview copies any picture. These three are in the view of the system, which
+/// hands out no pixels: what is copied is made of the file, and of one that moves it is the first picture.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_picture_that_moves_a_drawing_and_a_photo_in_avif_are_copied_from_their_preview() {
+    const DRAWING: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'>\
+        <rect width='40' height='30' fill='rgb(40,80,200)'/></svg>";
+    let world = World::new("answers-preview-pictures");
+    // The file, the pixels that are copied, and the first of them where it is known to the letter.
+    let pictures = [
+        ("moving.gif", moving(), (40, 24), Some([255, 0, 0, 255])),
+        ("drawing.svg", DRAWING.to_vec(), (80, 60), Some([40, 80, 200, 255])),
+        ("photo.avif", photo(&world.folder.path), (40, 24), None),
+    ];
+    for (name, file, ..) in &pictures {
+        fs::write(world.folder.path.join(name), file).unwrap();
+    }
+    let mut composed = world.compose();
+    composed.environment.preview_views = Some(Arc::<Player>::default());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = opened(host.open_window(Surface::Workspace).headless(VIEWPORT, Env::new(false, 2.0)));
+    for (name, _, size, first) in &pictures {
+        host.workspace_action(id_of(&rt), WorkspaceAction::OpenFile { path: String::from(*name) }).unwrap();
+        let is_seen = |rt: &Runtime<WindowShell>| {
+            let Some(pane) = host_of(rt).preview_pane(id_of(rt)) else { return false };
+            let of = pane.current().map(|entry| &entry.resource);
+            let is_it =
+                matches!(of, Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) if relative_path == name);
+            is_it && matches!(pane.status, PreviewStatus::Ready(_)) && pane.laying_out.is_none()
+        };
+        until(&mut rt, name, is_seen);
+        rail::of_file(&mut rt, Message::WorkspaceImageCopy);
+        let since = Instant::now();
+        let asked = loop {
+            refresh(&mut rt);
+            if let Some(asked) = rt.take_copy_request() {
+                break asked;
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "{name}: {:?} {:?}", error(&rt), drawn(&rt));
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(rt.complete_copy(asked.id().unwrap(), Ok(())));
+        let copied = decode_icon(asked.content().image().expect("a picture").png()).expect("a whole one");
+        assert_eq!((copied.width, copied.height), *size, "{name}");
+        let is_it = |wanted: &[u8; 4]| copied.rgba.iter().zip(wanted).all(|(is, wanted)| is.abs_diff(*wanted) < 8);
+        assert!(first.as_ref().is_none_or(is_it), "{name}: {:?}", &copied.rgba[..4]);
         assert_eq!(error(&rt), None);
     }
     world.nothing_left_this_computer();

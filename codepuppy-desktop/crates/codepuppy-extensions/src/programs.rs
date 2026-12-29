@@ -44,6 +44,17 @@ pub fn needed_by(definition: &Value) -> BTreeSet<String> {
     definition["entries"].as_array().into_iter().flatten().filter_map(program).collect()
 }
 
+/// Whether a connector of the package `definition` is started by the Python this app brings for documents, as those for
+/// Office files are, whatever they are called (`isCodePuppyOfficeCatalogId` of
+/// `packages/ext/host/shared/office-advisories.ts` goes by their names).
+pub(crate) fn needs_document_runtime(definition: &Value) -> bool {
+    let is_started_by_it = |entry: &Value| {
+        let program = entry.get("command").filter(|_| entry["kind"] == "mcp").and_then(|command| command.get(0));
+        program.and_then(Value::as_array).into_iter().flatten().any(|part| part["binding"] == "bundledOfficePython")
+    };
+    definition["entries"].as_array().into_iter().flatten().any(is_started_by_it)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

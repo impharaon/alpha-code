@@ -31,6 +31,19 @@ fn summary(description: &ChoiceLabel, facts: Vec<Node>) -> Vec<Node> {
     nodes![Stack::column("customization/detail-summary").gap(4).max_width(600).children(lines)]
 }
 
+/// How it is with the document runtime of the app, which the package `about` needs.
+fn documents(about: &AboutPackage) -> Option<Message> {
+    let is_there = about.has_documents?;
+    Some(if is_there { Message::CustomizationDocuments } else { Message::CustomizationDocumentsMissing })
+}
+
+/// What helps where that is not there.
+fn no_documents(about: &AboutPackage) -> Option<Node> {
+    let helps = Message::CustomizationDocumentsRepair;
+    let is_missing = about.has_documents == Some(false);
+    is_missing.then(|| InlineNotice::new("customization/detail-no-documents", Tone::Warning, helps).into())
+}
+
 const fn applies(package: &InstalledPackage) -> Message {
     if package.is_of_project() { Message::CustomizationForThis } else { Message::CustomizationForAll }
 }
@@ -189,6 +202,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     facts.extend((!about.version.is_empty()).then(|| meta("version", version).into()));
     facts.extend((!about.licence.is_empty()).then(|| meta("licence", about.licence.clone()).into()));
     facts.push(meta("scope", applies(package)).into());
+    facts.extend(documents(about).map(|words| meta("documents", words).into()));
     let options = package.has_options.then(|| {
         let options = Button::ghost("customization/detail-options", Message::CustomizationOptionsOpen).sm();
         options.press((INSTALLED_OPTIONS, at)).into()
@@ -207,6 +221,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if package.is_withdrawn {
         children.push(InlineNotice::new("customization/detail-gone", Tone::Warning, Message::CustomizationGone).into());
     }
+    children.extend(no_documents(about));
     children.extend(sources::not_running(props, package));
     if package.status == RuntimeStatus::NotLoaded {
         children.push(prompt::not_loaded());
@@ -583,7 +598,9 @@ pub(crate) fn offer(props: &ViewProps, package: &PackageId, task: Option<&str>) 
     let mut lines = nodes![words];
     lines.extend(offer_list(&say, about, task));
     let line = |of: &str| Divider::new(format!("customization/detail-line-{of}"));
-    let mut children = nodes![crumbs, head, line("about"), about_it.children(lines)];
+    let mut children = nodes![crumbs, head];
+    children.extend(no_documents(about));
+    children.extend(nodes![line("about"), about_it.children(lines)]);
     let parts = match task {
         Some(task) => std::slice::from_ref(task),
         None => about.parts.as_slice(),
@@ -626,7 +643,8 @@ fn offer_list(say: &I18nCatalog, about: &AboutPackage, task: Option<&PartView>) 
         tell(Message::CustomizationTransport, say.text(transport).to_owned());
         tell(label, of.clone());
     }
-    tell(Message::CustomizationPrograms, list(&about.programs));
+    let documents = documents(about).map(|words| say.text(words).to_owned());
+    tell(Message::CustomizationPrograms, documents.unwrap_or_else(|| list(&about.programs)));
     tell(Message::CustomizationKeys, list(&about.keys));
     tell(Message::CustomizationTools, list(&about.tools));
     match reach {

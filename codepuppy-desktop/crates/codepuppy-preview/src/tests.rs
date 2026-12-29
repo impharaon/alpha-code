@@ -908,9 +908,14 @@ fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
         };
         let NativeTarget::Document { digest, format: shown, .. } = target else { panic!() };
         assert_eq!(shown, Some(PageFormat::Media(format)));
-        let failed = Command::LayoutEnded { window: WINDOW, source_digest: digest, is_drawn: false };
-        service.apply(failed, &adapter).unwrap();
+        // It can be copied while it is seen.
+        assert_eq!(service.picture(WINDOW), None, "{name}: the view has nothing of it yet");
+        let ended = |is_drawn| Command::LayoutEnded { window: WINDOW, source_digest: digest, is_drawn };
+        service.apply(ended(true), &adapter).unwrap();
+        assert_eq!(service.picture(WINDOW), Some(PanePicture::OnPage(Arc::from(bytes))), "{name}");
+        service.apply(ended(false), &adapter).unwrap();
         assert!(is_there(status(&service)), "{name}: the view could not show it");
+        assert_eq!(service.picture(WINDOW), None, "{name}: only words are seen, or nothing yet");
     }
 
     // AVIF uses the platform media view when available, and reports Unsupported otherwise.
@@ -1179,6 +1184,7 @@ fn an_image_shows_its_facts_at_once_and_its_pixels_once_they_are_decoded() {
     let job = decode_of(&deliver(&mut service, &adapter, request, &chunks));
     assert_eq!((job.window, job.source_digest), (WINDOW, Sha256Digest::hash_bytes(PICTURE)));
     assert_eq!(picture(&service), PictureState::Decoding(job.request));
+    assert_eq!(service.picture(WINDOW), None);
 
     let source = service.documents().document(&job.source_digest).unwrap();
     let decoded = decode_picture(&job, &source).unwrap();

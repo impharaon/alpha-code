@@ -106,6 +106,7 @@ mod macos {
         const ACCESSORY: isize = 1;
         const BUFFERED: usize = 2;
         const TITLED: usize = 1;
+        supervised::behind_the_others(Path::new(&std::env::var_os("HOME").unwrap()));
         let window = unsafe {
             let app: *mut AnyObject = msg_send![objc_getClass(c"NSApplication".as_ptr()), sharedApplication];
             let _: rune_objc::BOOL = msg_send![app, setActivationPolicy: ACCESSORY];

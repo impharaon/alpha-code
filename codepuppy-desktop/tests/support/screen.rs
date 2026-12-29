@@ -9,6 +9,9 @@
 //! opens. The windows open behind the keyboard and leave the focus where it is.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "driver.rs"]
+mod driver;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -21,16 +24,10 @@ use std::time::{Duration, Instant};
 
 use codepuppy_ui::host::{App, AppHandle, ElementInfo, Tx};
 use codepuppy_ui::{ColorMode, Palette, Swatch};
+use driver::SOCKET;
+pub use driver::{driver_at, is_unseen, make_driver};
 use serde_json::{Value, json};
 
-const DRIVER: &str = include_str!("window-driver.m");
-const LIBRARY: &str = "window-driver.dylib";
-/// Set, the windows stay behind the others and are drawn there, also while the screen is locked. That is
-/// enough to use them and to look at what they present. It shows nothing about a window on a screen, so no
-/// case passes that way ([`verdict`]).
-const UNSEEN: &str = "CODEPUPPY_WINDOW_UNSEEN";
-/// Where the driver listens.
-const SOCKET: &str = "CODEPUPPY_WINDOW_DRIVER";
 /// Names a folder that keeps the pictures.
 pub const PICTURES: &str = "CODEPUPPY_ON_SCREEN_PICTURES";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -48,21 +45,6 @@ pub fn program(home: &Path, one_pixel: bool) -> Command {
     driven(home, "driver", program)
 }
 
-/// Makes the driver in `home`.
-pub fn make_driver(home: &Path) {
-    let source = home.join("window-driver.m");
-    std::fs::write(&source, DRIVER).unwrap();
-    let made = Command::new("/usr/bin/clang")
-        .args(["-dynamiclib", "-fobjc-arc", "-O1", "-Wall", "-Werror"])
-        .args(["-framework", "AppKit", "-framework", "ApplicationServices", "-framework", "Security"])
-        .args(["-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreAudio"])
-        .args(["-framework", "UserNotifications", "-o"])
-        .args([&home.join(LIBRARY), &source])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-}
-
 /// `program` with the driver that lies in `home` in it, which listens at `socket` there.
 pub fn driven(home: &Path, socket: &str, program: PathBuf) -> Command {
     let mut program = Command::new(program);
@@ -71,11 +53,6 @@ pub fn driven(home: &Path, socket: &str, program: PathBuf) -> Command {
         program.env(own, home.join(own));
     }
     program
-}
-
-/// The variables that put the driver of `home` into a program and have it listen at `socket` there.
-pub fn driver_at(home: &Path, socket: &str) -> [(&'static str, PathBuf); 2] {
-    [("DYLD_INSERT_LIBRARIES", home.join(LIBRARY)), (SOCKET, home.join(socket))]
 }
 
 /// The same program beside this one, in the same home.
@@ -125,11 +102,6 @@ pub struct Shown {
     pub is_key: bool,
     /// Some of it is to be seen, as the operating system says.
     pub in_view: bool,
-}
-
-/// Whether nobody is to see the windows of this run.
-pub fn is_unseen() -> bool {
-    std::env::var_os(UNSEEN).is_some()
 }
 
 /// What a case that found no fault may say of itself.

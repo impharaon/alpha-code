@@ -3,9 +3,13 @@
 //! view knows of the disk, ends that run if it hangs and removes the home afterwards.
 #![allow(dead_code)]
 
+#[path = "driver.rs"]
+mod driver;
 #[path = "home.rs"]
 mod home;
 
+#[allow(unused_imports)]
+pub use driver::{behind_the_others, is_unseen};
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

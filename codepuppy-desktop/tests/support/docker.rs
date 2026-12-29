@@ -52,6 +52,11 @@ pub struct State {
     /// It starts and does not serve yet.
     pub is_starting: bool,
     ended: bool,
+    /// The next one that asks once it ended is let in and hears nothing more, not even that nobody is there: macOS loses a
+    /// connection that way that is made in the moment the other side stops listening.
+    loses_one: bool,
+    /// Who was lost. They wait for as long as this is kept.
+    pub lost: Vec<UnixStream>,
     /// How much was made so far.
     pub count: u32,
     /// Where the containers that run are attached to.
@@ -76,9 +81,16 @@ impl PlayedDocker {
         let (known, program): (_, Arc<Program>) = (Arc::clone(&shared), Arc::new(program));
         thread::spawn(move || {
             for stream in listener.incoming().map_while(Result::ok) {
-                if lock(&known).ended {
-                    return;
+                let mut state = lock(&known);
+                if state.ended {
+                    if !std::mem::take(&mut state.loses_one) {
+                        return;
+                    }
+                    state.lost.push(stream);
+                    known.1.notify_all();
+                    continue;
                 }
+                drop(state);
                 let (known, program) = (Arc::clone(&known), Arc::clone(&program));
                 thread::spawn(move || serve(stream, &known, &*program));
             }
@@ -112,17 +124,30 @@ impl PlayedDocker {
 impl PlayedDocker {
     /// The user quits it: what runs ends. The one they open later at the same place still has it all.
     pub fn quits(self) -> State {
+        self.ends(false)
+    }
+
+    /// The same, and whoever asks it first after that is [lost](State::lost).
+    pub fn quits_and_loses_one(self) -> State {
+        self.ends(true)
+    }
+
+    fn ends(self, loses_one: bool) -> State {
         let mut state = {
             let mut shared = self.state();
             let state = std::mem::take(&mut *shared);
             // Whoever hears that something ended gets no answer from it any more.
-            shared.ended = true;
+            (shared.ended, shared.loses_one) = (true, loses_one);
             state
         };
         for stream in state.attached.drain(..) {
             hang_up(&stream);
         }
         state.containers.values_mut().for_each(|container| container.is_running = false);
+        if loses_one {
+            self.until("somebody asks what became of it", |state| !state.lost.is_empty());
+            state.lost = std::mem::take(&mut self.state().lost);
+        }
         state
     }
 }

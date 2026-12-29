@@ -8,8 +8,10 @@
 //! anything, so the window says whether it has a view for it. `native_web_views` of the platform crate
 //! reads the pixels of every profile.
 //!
-//! The system draws no window while the screen is locked. What only a drawn window shows is not looked at
-//! then: the case is `ignored` and says what it did prove, and nothing counts it as passed.
+//! Whoever works on this computer sees nothing of it: the windows stay behind all others, unless
+//! `CODEPUPPY_WINDOW_ON_SCREEN` asks for them. And the system draws no window while the screen is locked. What only a
+//! window on a screen shows is not proven either way: the case is `ignored` and says what it did prove, and nothing
+//! counts it as passed.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/drawing_page.rs"]
@@ -56,7 +58,7 @@ use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, ready_to_chat, send, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
 use feature_account::{FeatureAction, WebPage};
-use supervised::is_screen_locked;
+use supervised::{is_screen_locked, is_unseen};
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
@@ -97,6 +99,7 @@ fn main() {
     }
     let (mut chosen, home) =
         supervised::begin_as(&[QUITS, STAYS, FAILS, CLEARS, DRAWS, PREVIEW, DOCUMENT, WALLET], as_an_application);
+    supervised::behind_the_others(&home);
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
         Ok(STAYS) => return signs_out_and_stays(&home),
@@ -141,12 +144,14 @@ fn main() {
                 let seen = the_wallet(&world, &window, other, &partitions, &home, &ownership);
                 looked.push((WALLET, seen, UNSEEN_WALLET));
             }
-            if looked.iter().all(|(_, seen, _)| *seen) {
+            if looked.iter().all(|(_, seen, _)| *seen) && !is_unseen() {
                 return;
             }
+            let why = if is_unseen() { "its windows were behind all others" } else { "the screen is locked" };
             for (name, seen, proven) in looked {
-                let without_a_window = format!("ignored, the screen is locked; proven: {proven}");
-                println!("test {name} ... {}", if seen { "ok" } else { &without_a_window });
+                let proven = if seen { "all of it, but on no screen" } else { proven };
+                let without_a_window = format!("ignored, {why}; proven: {proven}");
+                println!("test {name} ... {}", if seen && !is_unseen() { "ok" } else { &without_a_window });
             }
             exit(0);
         }),
@@ -421,15 +426,19 @@ fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
-/// Waits until a drawn window shows `what`, which it has to. On a locked screen this is not looked at, and
-/// returns `false`.
+/// Waits until a drawn window shows `what`, which it has to on a screen. On a locked one this is not looked at, and
+/// returns `false`. Behind the other windows it is, and what does not come there is only said.
 fn shows(what: &str, mut holds: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + PATIENCE;
     while !holds() {
         if is_screen_locked() {
             return false;
         }
-        assert!(Instant::now() < end, "{what}");
+        if Instant::now() > end {
+            assert!(is_unseen(), "{what}");
+            println!("not seen behind the other windows: {what}");
+            return false;
+        }
         thread::sleep(Duration::from_millis(50));
     }
     true

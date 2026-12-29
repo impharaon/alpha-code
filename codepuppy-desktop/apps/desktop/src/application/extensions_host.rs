@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId,
-    ProjectId, ReleaseChannel, WindowId, WorkspaceId,
+    ProjectId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
@@ -65,13 +65,14 @@ use codepuppy_extensions::admission::{
     self, ClaimedComponent, ClaimedGrant, ClaimedMaterialization, HOST_CODE_CAPABILITY, LedgerEntryKind,
     PackageAdmissionInput,
 };
-use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
+use codepuppy_extensions::archive::ArchiveRefusal;
 use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal};
+use codepuppy_extensions::catalog_files::NotPublished;
 use codepuppy_extensions::catalog_shelf::{CatalogShelf, Offer};
 use codepuppy_extensions::catalog_trust::{
     BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
-    SignatureVerifierPort, SignedDocument, TrustRoot,
+    SignatureVerifierPort, TrustRoot,
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
@@ -83,10 +84,11 @@ use codepuppy_extensions::connection::{
 use codepuppy_extensions::connector_accounts::{
     AccountDone, Authorizer, ConnectorAccounts, NotBooked, PendingSignIn, PendingSignOut,
 };
-use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::{ConvertedLocal, FieldMatch, LocalFileRefusal};
-use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
+use codepuppy_extensions::conversion::{
+    ConversionNotice, ConversionRefusal, ConvertedPlugin, files_there, verify_files,
+};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition,
 };
@@ -112,7 +114,7 @@ use codepuppy_extensions::known::{Known, Unread};
 use codepuppy_extensions::language_service::{LanguageReport, LanguageServices, LanguageState};
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::own_connector::OwnPackage;
-use codepuppy_extensions::package_validator::ArchiveNode;
+use codepuppy_extensions::preinstalled::is_own;
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_extensions::recovery::{effective_quarantine, plan_startup_recovery, settle_left_over_attempts};
 pub use codepuppy_extensions::secrets::PackageCredential;
@@ -176,18 +178,6 @@ mod preinstalled;
 
 /// Version of the project trust prompt this host asks; older answers are not carried.
 const TRUST_PROMPT_VERSION: u32 = 1;
-
-/// The global packages this app seeds (`packages/ext/resources/catalog-v2/preinstall-seed.json`).
-/// Installing one marks its row as the seed does, so removing it leaves the tombstone.
-const PREINSTALL_SEED: [&str; 5] =
-    ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];
-
-/// How long one signed catalog document may take, and how large each kind may be
-/// (`packages/ui-mac/src/main/catalog-channels.ts`).
-const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(8);
-const DOCUMENT_CAP: usize = 512 * 1024;
-const SIGNATURE_CAP: usize = 8 * 1024;
-const CATALOG_CAP: usize = 2 * 1024 * 1024;
 
 /// How long a test waits for a connector to start and to answer.
 const START_WAIT_MS: u32 = 30_000;
@@ -279,6 +269,17 @@ impl From<LedgerStoreError> for CustomizationError {
         match error {
             LedgerStoreError::Unavailable(error) => Self::LedgerUnavailable(error),
             LedgerStoreError::Ledger(error) => Self::Ledger(error),
+        }
+    }
+}
+
+impl From<NotPublished> for CustomizationError {
+    fn from(why: NotPublished) -> Self {
+        match why {
+            NotPublished::WrongSize => Self::WrongSize,
+            NotPublished::WrongContent => Self::WrongContent,
+            NotPublished::Untrusted(error) => Self::CatalogUntrusted(error),
+            NotPublished::Archive(refusal) => Self::Archive(refusal),
         }
     }
 }
@@ -635,12 +636,6 @@ pub trait ConnectorLauncher: Send + Sync {
     fn end_unreached(&self) {}
 }
 
-/// A start failed because the connector's service wants the user to sign in.
-pub const CONNECTOR_NEEDS_SIGN_IN: &str = "connector-needs-sign-in";
-/// A start failed before the connector could show anything: what runs it cannot be asked, or does
-/// not have it yet.
-pub const CONNECTOR_OUT_OF_REACH: &str = "connector-out-of-reach";
-
 /// What the Customization Center needs from outside this process. A service that is absent makes its
 /// actions refuse by name.
 #[derive(Clone)]
@@ -768,11 +763,7 @@ impl ConnectorRuntime {
                 self.registry.release(key, &leased.lease).ok();
                 Verdict::Healthy
             }
-            Err(AcquireError::StartFailed(failure)) => match failure.code.as_str() {
-                CONNECTOR_OUT_OF_REACH => Verdict::Unknown,
-                CONNECTOR_NEEDS_SIGN_IN => Verdict::NeedsAuth,
-                code => Verdict::Failed(ConnectorFailure::of_code(code)),
-            },
+            Err(AcquireError::StartFailed(failure)) => Verdict::of_failed_start(failure.code.as_str()),
             // It did not come to an end that says anything about the connector.
             Err(_) => Verdict::Unknown,
         }
@@ -821,48 +812,17 @@ pub struct CatalogFetch {
 }
 
 impl CatalogFetch {
-    fn document(
-        &self,
-        url: &str,
-        signature: &str,
-        cap: usize,
-        goes_on: &dyn Fn() -> bool,
-    ) -> Result<SignedDocument, CustomizationError> {
-        if !goes_on() {
-            return Err(CustomizationError::Unreachable(TransportFailure::Timeout));
-        }
-        let body = download(self.http.as_ref(), url, DOCUMENT_TIMEOUT, cap)?;
-        let signature = download(self.http.as_ref(), signature, DOCUMENT_TIMEOUT, SIGNATURE_CAP)?;
-        let signature = String::from_utf8(signature).unwrap_or_default();
-        // A signature that is not one can never verify: name it as what it is.
-        SignedDocument::published(body, &signature).ok_or(CustomizationError::WrongContent)
-    }
-
-    /// Fetches one coherent publication, for as long as it `goes_on`. The payload is asked for only at the address the
-    /// verified channel document names.
+    /// Fetches one coherent publication, for as long as it `goes_on`.
     pub fn run(
         &self,
         clock: &dyn ClockPort,
         goes_on: impl Fn() -> bool,
     ) -> Result<CatalogCandidate, CustomizationError> {
-        let channel = |name: &str| {
-            let url = format!("{}/channels/{name}.json", self.source.base);
-            self.document(&url, &format!("{url}.sig"), DOCUMENT_CAP, &goes_on)
-        };
-        let mut candidate = CatalogCandidate {
-            channel: ReleaseChannel::Stable,
-            trust: Some(channel("trust")?),
-            snapshot: channel("snapshot")?,
-            advisories: channel("advisories")?,
-            metadata: channel("stable")?,
-            payload: SignedDocument { body: Vec::new(), signature_hex: String::new() },
-        };
-        let target = self
-            .trust
-            .target(&candidate, clock, self.source.verifier.as_ref())
-            .map_err(CustomizationError::CatalogUntrusted)?;
-        candidate.payload = self.document(&target.url, &target.sig_url, CATALOG_CAP, &goes_on)?;
-        Ok(candidate)
+        let CatalogSource { base, verifier, .. } = &self.source;
+        self.trust.publication(base, clock, verifier.as_ref(), &|url, within, most| match goes_on() {
+            true => download(self.http.as_ref(), url, within, most),
+            false => Err(CustomizationError::Unreachable(TransportFailure::Timeout)),
+        })
     }
 }
 
@@ -900,31 +860,12 @@ pub struct PackageFiles {
     order: InstallOrder,
 }
 
-/// Fetches the ZIP the signed catalog names and reads exactly the files its definition lists.
-fn fetch_files(http: &dyn HttpExchangePort, package: &CatalogPackage) -> Result<Files, CustomizationError> {
-    let Some(payload) = &package.payload else { return Ok(Files::new()) };
-    // 64 KiB a second, between half a minute and five (`package-asset-fetch`).
-    let timeout = Duration::from_secs((payload.bytes / (64 * 1024)).clamp(30, 300));
-    let size = usize::try_from(payload.bytes).map_err(|_| CustomizationError::WrongSize)?;
-    let zip = download(http, &payload.url, timeout, size)?;
-    if zip.len() != size {
-        return Err(CustomizationError::WrongSize);
-    }
-    if Sha256Digest::hash_bytes(&zip) != payload.sha256 {
-        return Err(CustomizationError::WrongContent);
-    }
-    read_package_archive(&zip, &package.definition.tree).map_err(CustomizationError::Archive)
-}
-
-/// The files of `definition`, when all of them were unpacked into `root` before.
-fn unpacked(root: &Path, definition: &PackageDefinition) -> Option<Files> {
-    let listed = definition.tree.iter().filter(|entry| matches!(entry.node, ArchiveNode::File { .. }));
-    let read = |path: &String| match read_raw(&root.join(path)) {
-        Ok(RawReadOutcome::Bytes(content)) => Some((path.clone(), content)),
+/// Reads the file at a path below `root`; one that cannot be read is not there.
+fn below(root: &Path) -> impl Fn(&str) -> Option<Vec<u8>> {
+    |path| match read_raw(&root.join(path)) {
+        Ok(RawReadOutcome::Bytes(content)) => Some(content),
         Ok(RawReadOutcome::Missing) | Err(_) => None,
-    };
-    let files = listed.map(|entry| read(&entry.path)).collect::<Option<Files>>()?;
-    verify_files(definition, &files).is_ok().then_some(files)
+    }
 }
 
 /// The files of `definition`, whose bytes come from `source`, and the tree its code runs from.
@@ -939,8 +880,9 @@ fn checked_files(
     let files = match source {
         PackageSource::Import(files, _) => files,
         PackageSource::Catalog(Offer { package, .. }) => {
-            let here = unpacked(&packages.join(definition.content.digest().to_hex()), definition);
-            here.map_or_else(|| fetch_files(http, &package), Ok)?
+            // What was unpacked before is not fetched again.
+            let here = files_there(definition, below(&packages.join(definition.content.digest().to_hex())));
+            here.map_or_else(|| package.files(&|url, within, most| download(http, url, within, most)), Ok)?
         }
     };
     verify_files(definition, &files).map_err(CustomizationError::Import)?;
@@ -2508,7 +2450,7 @@ impl ExtensionsHost {
                 json!({ "installChannel": { "kind": "catalog", "catalogId": definition.id.as_str() } }).to_string()
             }),
             preinstalled: *scope == LedgerScope::Global
-                && PREINSTALL_SEED.contains(&definition.id.as_str())
+                && is_own(&definition.id)
                 && !self.is_tombstoned(&definition.id)?,
             components: ComponentRecord::all_of(definition, names, runtime),
             grants: grants.collect(),

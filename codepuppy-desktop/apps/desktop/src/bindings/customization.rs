@@ -387,8 +387,8 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
     let package = &row.package;
     let language = language(known.locale);
     let description = package.texts.as_ref().map(|texts| texts.text(language).description.as_str());
-    let is_on = |id: &str| package.components.iter().any(|part| part.entry_id == id && part.enabled);
-    let mut about = about(&package.facts, name_of(package, language), description.unwrap_or_default(), is_on);
+    let (name, description) = (name_of(package, language), description.unwrap_or_default());
+    let mut about = about(&package.facts, name, description, |part| package.has_on(part));
     for part in &mut about.parts {
         part.connector = row.connectors.iter().find(|held| held.entry_id == part.id).map(connector);
     }
@@ -404,7 +404,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         origin: sources::origin(&package.facts.provenance),
         not_running: package.facts.provenance.not_running.iter().map(sources::not_running).collect(),
         is_withdrawn: row.is_withdrawn,
-        runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
+        runs_code: package.runs_code(),
         place: shelf.position(|id| *id == package.key.id),
         is_busy: window.waits_for(&package.key.id),
     }
@@ -412,8 +412,8 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
 
 /// More of the part with the id `part` in `package`, for its own page.
 fn part_text(package: &LedgerPackage, part: &str) -> PartText {
-    let parts = &package.facts.components;
-    let Some(facts) = parts.iter().find(|facts| facts.id == part) else { return PartText::default() };
+    let mut parts = package.facts.components.iter();
+    let Some(facts) = parts.find(|facts| facts.id == part) else { return PartText::default() };
     let rule = |own: &facts::RuleFacts| RuleView {
         tool: own.tool.clone(),
         pattern: own.pattern.clone(),
@@ -422,10 +422,6 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
             facts::ToolRule::Asked => ToolRule::Asked,
             facts::ToolRule::Denied => ToolRule::Denied,
         },
-    };
-    let title = |name: &String| {
-        let skill = parts.iter().find(|part| part.kind == LedgerEntryKind::Skill && part.name == *name);
-        skill.and_then(|skill| skill.title.clone()).unwrap_or_else(|| name.clone())
     };
     let agent = &facts.agent;
     PartText {
@@ -436,7 +432,7 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
         effort: agent.effort.clone(),
         memory: agent.memory.clone(),
         turns: agent.turns,
-        skills: agent.skills.iter().map(title).collect(),
+        skills: agent.skills.iter().map(|name| package.facts.skill_title(name).to_owned()).collect(),
         mode: None,
     }
 }

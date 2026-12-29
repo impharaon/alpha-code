@@ -2416,7 +2416,7 @@ pub(super) mod tests {
     };
     use codepuppy_extensions::connector_accounts::PendingSignIn;
     use codepuppy_extensions::connector_failure::ConnectorFailure;
-    use codepuppy_extensions::connector_verdict::Verdict;
+    use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, Verdict};
     use codepuppy_extensions::conversion::local::{LocalFile, convert};
     use codepuppy_extensions::conversion::verify_files;
     use codepuppy_extensions::definition::PackageDefinition;
@@ -2464,8 +2464,7 @@ pub(super) mod tests {
     use super::super::input::tests::{run_tool, system_ended};
     use super::*;
     use crate::application::extensions_host::{
-        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-        ListedConnectors, PackageFiles,
+        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ListedConnectors, PackageFiles,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;

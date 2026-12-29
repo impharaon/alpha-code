@@ -33,8 +33,7 @@ use serde_json::json;
 
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::{
-    CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorTurn,
+    ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
@@ -51,6 +50,7 @@ use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
 };
+use codepuppy_extensions::connector_verdict::{CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH};
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::mirrors::DownloadMirrors;
 use codepuppy_extensions::reach::ConnectorService;

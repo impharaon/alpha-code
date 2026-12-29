@@ -276,6 +276,12 @@ impl PackageFacts {
         offered.presented(declared, self.tool_texts.get(language).and_then(|texts| texts.get(offered.name)))
     }
 
+    /// What the skill is called that an agent of it names as `name`.
+    pub fn skill_title<'a>(&'a self, name: &'a str) -> &'a str {
+        let is_named = |part: &&ComponentFacts| part.kind == LedgerEntryKind::Skill && part.name == name;
+        self.components.iter().find(is_named).and_then(|skill| skill.title.as_deref()).unwrap_or(name)
+    }
+
     /// Whether a part of it is a service somewhere else than on this computer; `None` for a package without parts.
     pub fn is_hosted(&self) -> Option<bool> {
         let is_elsewhere = |part: &ComponentFacts| match &part.reach {
@@ -394,6 +400,15 @@ mod tests {
             (memory.as_deref(), *turns, skills.as_slice()),
             (Some("project"), Some(12), &[String::from("style")][..])
         );
+    }
+
+    /// Of the same shape: no skill of the catalog has a title of its own.
+    #[test]
+    fn a_skill_an_agent_names_is_called_by_its_title_where_it_has_one() {
+        let skill = |name: &str, title: Option<&str>| json!({ "kind": "skill", "id": format!("skill:{name}"), "sourceName": name, "display": { "displayName": title } });
+        let facts = PackageFacts::of(&json!({ "entries": [skill("style", Some("写作风格")), skill("plain", None)] }));
+        let called = ["style", "plain", "elsewhere"].map(|name| facts.skill_title(name));
+        assert_eq!(called, ["写作风格", "plain", "elsewhere"]);
     }
 
     #[test]

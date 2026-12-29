@@ -44,23 +44,9 @@ impl ExtensionsHost {
         let refused = |_| CustomizationError::Refused(InstallRefusal::Unreadable("id"));
         let key = PackageKey { id: PackageId::new(&package.id).map_err(refused)?, scope: InstallScope::Global };
         let held = self.existing()?.map(|db| db.installed_version(&key)).transpose()?.flatten();
-        if !package.is_due(held.as_deref(), self.is_tombstoned(&key.id)?) {
-            return Ok(());
-        }
-        let definition = PackageDefinition::read(&package.manifest).map_err(CustomizationError::Refused)?;
-        // Code of a newer version is run only once the user agreed to it, on the page.
-        if held.is_some() && definition.host_code {
-            return Ok(());
-        }
-        let files = match &package.zip_rel_path {
-            Some(path) => match read_raw(&folder.join(path)) {
-                Ok(RawReadOutcome::Bytes(zip)) => {
-                    read_package_archive(&zip, &definition.tree).map_err(CustomizationError::Archive)?
-                }
-                Ok(RawReadOutcome::Missing) | Err(_) => return Err(CustomizationError::WrongContent),
-            },
-            None => Files::new(),
-        };
+        let due = package.due(held.as_deref(), self.is_tombstoned(&key.id)?).map_err(CustomizationError::Refused)?;
+        let Some(definition) = due else { return Ok(()) };
+        let files = package.files(&definition, below(folder))?;
         verify_files(&definition, &files).map_err(CustomizationError::Import)?;
         let order = self.own_order(&key);
         let package =

@@ -1,9 +1,15 @@
 //! The payload alpha-web published and signed (`tests/samples/catalog-v2/snapshot.json`)
 //! and its controlled variants.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use serde_json::json;
 
 use super::*;
+use crate::archive::ArchiveRefusal;
+use crate::catalog_files::NotPublished;
 use crate::definition::{ConnectorEndpoint, PackageText};
 use crate::package_validator::AdmissionDiagnosticCode;
 
@@ -49,6 +55,46 @@ fn the_published_catalog_reads_whole() {
     assert!(supabase.needs.login.is_some() && supabase.needs.secrets.is_empty());
     let github = &find(&catalog, "package:github").definition.connectors[0];
     assert_eq!(github.needs.secrets, vec![String::from("GITHUB_PERSONAL_ACCESS_TOKEN")]);
+}
+
+/// The ZIP alpha-web published for 开发工具包.
+const KIT: &[u8] = include_bytes!(
+    "../../../../tests/samples/catalog-v2/packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip"
+);
+
+#[test]
+fn the_files_of_a_package_are_exactly_what_the_signed_catalog_says_they_are() {
+    let catalog = read(&published()).unwrap();
+    let files = |package: &CatalogPackage, comes: &[u8]| {
+        let asked = RefCell::new(None);
+        let read: Result<_, NotPublished> = package.files(&|url: &str, within: Duration, most: usize| {
+            asked.replace(Some((url.to_owned(), within.as_secs(), most)));
+            Ok(comes.to_vec())
+        });
+        (read, asked.into_inner())
+    };
+
+    let kit = find(&catalog, "package:dev-kit");
+    let (read, asked) = files(kit, KIT);
+    let address = |package: &CatalogPackage| package.payload.as_ref().unwrap().url.clone();
+    assert_eq!(asked, Some((address(kit), 30, KIT.len())));
+    let read = read.unwrap();
+    assert!(!read.is_empty() && crate::conversion::verify_files(&kit.definition, &read).is_ok());
+
+    // A larger one has the time a slow line needs for it, and one without files asks nobody.
+    let design = find(&catalog, "package:design");
+    assert_eq!(files(design, b"").1, Some((address(design), 86, 5_637_393)));
+    let none = CatalogPackage { payload: None, ..kit.clone() };
+    assert_eq!(files(&none, KIT), (Ok(BTreeMap::new()), None));
+
+    let mut other = KIT.to_vec();
+    *other.last_mut().unwrap() ^= 1;
+    assert_eq!(files(kit, &other).0, Err(NotPublished::WrongContent));
+    assert_eq!(files(kit, KIT.split_last().unwrap().1).0, Err(NotPublished::WrongSize));
+    let mut unlisted = kit.clone();
+    unlisted.definition.tree.clear();
+    let refused = files(&unlisted, KIT).0;
+    assert!(matches!(refused, Err(NotPublished::Archive(ArchiveRefusal::UnexpectedEntry(_)))), "{refused:?}");
 }
 
 #[test]

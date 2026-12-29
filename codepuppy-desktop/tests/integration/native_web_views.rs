@@ -36,9 +36,10 @@ mod macos {
     use std::time::{Duration, Instant};
     use std::{fs, thread};
 
-    use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId, OcclusionState};
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId, OcclusionState, WindowId};
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
     use codepuppy_platform::crypto::sha256;
+    use codepuppy_platform::page_files::PageRequestFiles;
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
         BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
@@ -49,7 +50,9 @@ mod macos {
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
     use codepuppy_preview::{
-        Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, OfficeFormat, PageFormat, PageZoom,
+        CancellationToken, Drawing, DrawingFailure, DrawingKind, Drawn, MediaFormat, NotDrawn, OfficeFormat, PageFault,
+        PageFormat, PageOrder, PageReceipt, PageSize, PageUse, PageZoom, PagesUnderWay, Picture, PictureJob,
+        PreviewRequestId, decode_picture,
     };
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
@@ -61,7 +64,7 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 19] = [
+    const CASES: [Case; 20] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -74,6 +77,7 @@ mod macos {
         ("recordings_films_and_moving_pictures_are_shown", recordings),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
+        ("a_page_the_assistant_wrote_is_a_picture_and_reaches_no_network", rendered),
         ("formulas_and_diagrams_are_drawn_as_the_released_client_draws_them", drawings),
         ("the_page_that_draws_reaches_nothing_and_one_that_hangs_is_left", drawing_page),
         ("an_answer_brings_no_script_to_where_it_is_drawn_and_nothing_it_names_is_loaded", untrusted),
@@ -1358,6 +1362,102 @@ mod macos {
             );
         }
         host.carrier.close(handle).unwrap();
+    }
+
+    /// The pixels of the picture at `path`.
+    fn picture_at(path: impl AsRef<Path>) -> Picture {
+        let png = fs::read(path).unwrap();
+        let (window, request, cancel) = (WindowId::new(1), PreviewRequestId::new(1), CancellationToken::default());
+        decode_picture(&PictureJob { window, request, source_digest: Sha256Digest::hash_bytes(&png), cancel }, &png)
+            .unwrap()
+    }
+
+    fn rendered(desk: &Desk) {
+        let site = Site::start(|_| filled(ORANGE));
+        let host = Host::new(desk, "rendered", None);
+        let project = desk.home.join("project");
+        fs::create_dir_all(project.join("art")).unwrap();
+        fs::write(project.join("art/logo.svg"), PICTURE).unwrap();
+        let near = site.url("/near.png");
+        let style = "body { margin: 0 } canvas { display: block } img { position: absolute; top: 0; left: 0 }";
+        fs::write(project.join("own.css"), style).unwrap();
+        let script = format!(
+            "const canvas = document.querySelector('canvas'), context = canvas.getContext('2d');
+             context.fillStyle = 'rgb(30,80,220)';
+             context.fillRect(0, 0, canvas.width, canvas.height);
+             fetch('{near}').catch(() => {{}});
+             open('{near}');
+             onload = () => {{ location.href = '{near}' }};"
+        );
+        fs::write(project.join("draw.js"), script).unwrap();
+        let pages = PagesUnderWay::default();
+        let draw = |request: u64, is_for: PageUse, html: &str, viewport| -> Result<PageReceipt, NotDrawn> {
+            let (name, id) = (format!("page-{request}.html"), request.to_string());
+            fs::write(project.join(&name), html).unwrap();
+            let at = |name: &str| project.join(name).to_str().unwrap().to_owned();
+            let order = PageOrder {
+                check: String::from("chk_1"),
+                revision: 0,
+                is_for,
+                source: at(&name),
+                source_digest: Sha256Digest::hash_bytes(html.as_bytes()),
+                target: (is_for == PageUse::Design).then(|| at(&format!("page-{request}.png"))),
+                viewport,
+            };
+            let folder = project.to_str().unwrap();
+            let files = PageRequestFiles::new(folder, &order, [".document-output", &id], &|_| true).unwrap();
+            pages.draw(request, (&order, &id), &files, files.beside(), Some(&host.carrier))
+        };
+        let seen = |picture: &Picture, x: u32, y: u32| -> [u8; 3] {
+            let at = (y * picture.width + x) as usize * 4;
+            std::array::from_fn(|part| picture.rgba[at + part])
+        };
+
+        // It is laid out and drawn by files that lie beside it. What it names in the web is not asked for, and it goes
+        // nowhere.
+        let design = format!(
+            "<!doctype html><link rel=stylesheet href=own.css><canvas width=320 height=200></canvas>
+             <img src='art/logo.svg'><img style='left:60px' src='art/gone.svg'><img style='left:120px' src='{near}'>
+             <img style='left:180px' src='https://pictures.example.test/far.png'><script src=draw.js></script>"
+        );
+        let receipt = draw(1, PageUse::Design, &design, None).unwrap();
+        let picture = picture_at(&receipt.artifact.artifact_path);
+        assert_eq!((picture.width, picture.height), (320, 200), "one pixel for each of its own: {receipt:?}");
+        assert!(is_about(seen(&picture, 160, 150), BLUE), "{:?}", seen(&picture, 160, 150));
+        assert!(is_about(seen(&picture, 20, 20), GREEN), "what lies beside it: {:?}", seen(&picture, 20, 20));
+        for named in [
+            "3 image decode(s) failed",
+            "local reference unavailable: art/gone.svg",
+            "external reference blocked: http:",
+            "external reference blocked: https:",
+        ] {
+            assert!(receipt.diagnostics.iter().any(|said| said == named), "{named}: {:?}", receipt.diagnostics);
+        }
+        assert!(!receipt.renderer_version.is_empty());
+
+        // A page is looked at from its top to its end while another hangs, which ends once nobody waits for it.
+        let long = "<!doctype html><style>body { margin: 0; height: 1300px;
+            background: linear-gradient(rgb(30,80,220) 1000px, rgb(240,140,20) 1000px) }</style>";
+        let (drawn, hung) = thread::scope(|scope| {
+            pages.awaits(2);
+            let hangs = scope.spawn(|| draw(2, PageUse::Html, "<!doctype html><p>a<script>for(;;){}</script>", None));
+            until(|| project.join(".document-output/chk_1/0/2").is_dir()).expect("it was begun");
+            let drawn = draw(3, PageUse::Html, long, Some(PageSize { width: 800, height: 900 }));
+            pages.take_back(2);
+            (drawn, hangs.join().unwrap())
+        });
+        assert_eq!(hung.unwrap_err().fault, PageFault::Timeout);
+        let receipt = drawn.unwrap();
+        let [top, end] = &receipt.pages[..] else { panic!("{receipt:?}") };
+        let [top, end] = [top, end].map(|page| picture_at(&page.path));
+        assert_eq!([top.width, top.height, end.width, end.height], [800, 900, 800, 400]);
+        assert!(is_about(seen(&top, 799, 899), BLUE), "no bar at its edge: {:?}", seen(&top, 799, 899));
+        let colours = [90, 110, 399].map(|y| seen(&end, 400, y));
+        let is_right = colours.into_iter().zip([BLUE, ORANGE, ORANGE]).all(|(seen, wanted)| is_about(seen, wanted));
+        assert!(is_right, "it goes on where the first ends: {colours:?}");
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it keeps nothing");
+        assert_eq!(host.heard.failed.lock().unwrap().len(), 0, "nobody hears of it but who asked");
     }
 
     /// How long one drawing may take here.

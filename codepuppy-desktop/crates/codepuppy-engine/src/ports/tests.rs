@@ -14,7 +14,7 @@ use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AG
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use codepuppy_models::RegisteredFor;
 use codepuppy_session::timeline::StoredFile;
-use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
+use codepuppy_session::{HeldBack, MediaKind, PrefetchKey, QueuedPrompt};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
 use super::*;
@@ -424,6 +424,26 @@ fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_delivered").unwrap()), QueuedProbe::Delivered);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_queued").unwrap()), QueuedProbe::StillQueued);
     assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_absent").unwrap()), QueuedProbe::Absent);
+}
+
+/// What waits is named with what it says, whoever sent it and by whatever name, and nothing the engine put there for itself.
+/// A chat it does not know has nothing waiting, and an engine that does not say so does not say that.
+#[test]
+fn an_engine_says_what_of_the_user_waits_in_a_queue() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1/inbox" => ok(json!([
+            { "id": "msg_1", "type": "user", "delivery": "queue", "payload": { "text": "waiting" } },
+            { "id": "msg_2", "type": "synthetic", "delivery": "steer", "payload": { "text": "a notice" } },
+            { "id": "msg_3", "type": "compaction", "delivery": "queue", "payload": {} },
+        ])),
+        "GET /api/session/ses_2/inbox" => error(404, "SessionNotFoundError"),
+        _ => error(500, "UnknownError"),
+    });
+    let (engine, item) = (external(&server), |id: &str| InboxItemId::new(id).unwrap());
+    let said = QueuedPrompt { id: item("msg_1"), text: "waiting".to_owned(), delivery: PromptDelivery::Queue };
+    let waits = vec![WaitsThere::Said(said), WaitsThere::Summary(item("msg_3"))];
+    let in_queue = |chat: &str| engine.in_queue(&SessionId::new(chat).unwrap());
+    assert_eq!([in_queue("ses_1"), in_queue("ses_2"), in_queue("ses_3")], [Some(waits), Some(Vec::new()), None]);
 }
 
 #[test]

@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, RequestId, SessionId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AccountId, AutomationRunId, CanonicalDirectory, RequestId, SessionId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -456,7 +458,7 @@ impl PreparedTask {
             return Err(DomainError::InvalidCall);
         }
         let folder = self.folder.unwrap_or(folder);
-        let order = TaskOrder { kind: Some(self.kind), folder, session: None };
+        let order = TaskOrder { kind: Some(self.kind), folder, session: None, run: None };
         let has_files = envelope::has_files(&self.task);
         let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task);
         let call = CloudToolCall { order: Some(order), has_files, ..call };
@@ -528,4 +530,8 @@ pub struct TaskOrder {
     /// The chat that ordered it; none for a form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionId>,
+    /// The run of an automation that worked in that chat then. What the task makes is for that run, and for nobody who
+    /// goes on in the chat after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<AutomationRunId>,
 }

@@ -17,7 +17,7 @@ use crate::media_prefetch::{PrefetchKey, TranscriptPrefetchState};
 use crate::outgoing::{LiveEngine, OutgoingStep, OutgoingWish, OutgoingWorld, QueuedProbe, StepOutcome};
 use crate::service::{PromptReceipt, SessionService};
 use crate::timeline::{EventSeq, HistoryExecution, HistorySnapshot, MessageRole, TimelineEvent};
-use crate::{AttachmentRef, Command, Draft, TakenOut, UnsentTexts, plan_outgoing_steps};
+use crate::{AttachmentRef, Command, Draft, TakenOut, ToTakeOut, UnsentTexts, WaitsThere, plan_outgoing_steps};
 
 /// The first engine of the chat `ses_1`, and the one after it.
 const ON: EngineGeneration = EngineGeneration::new(1);
@@ -110,7 +110,7 @@ impl Engine {
                     self.let_go.push(item.as_str().to_owned());
                     self.says(sessions, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item.clone() }));
                 }
-                sessions.settle_outgoing_withdraw(id, on, Ok(()));
+                sessions.settle_outgoing_withdraw(id, on, Ok(()), 0);
             }
             OutgoingStep::Ask { id, .. } => {
                 let probe = match (self.queue.contains_key(id.as_str()), self.chat.iter().any(|at| at == id.as_str())) {
@@ -121,12 +121,22 @@ impl Engine {
                 sessions.settle_outgoing_ask(id, on, probe, false, 0);
             }
             OutgoingStep::TakeOut { chat, engine } => {
-                let gone: Vec<_> = sessions.snapshot().left_in(chat).messages.into_iter().collect();
+                let ToTakeOut { messages, looks } = sessions.snapshot().left_in(chat);
+                let gone: Vec<_> = messages.into_iter().collect();
                 let had = gone.iter().filter(|id| self.queue.remove(id.as_str()).is_some());
                 self.let_go.extend(had.map(ToString::to_string));
-                let taken = TakenOut { gone, is_all: true, ..TakenOut::default() };
+                let said = |(id, text): (&String, &String)| QueuedPrompt {
+                    id: InboxItemId::new(id.as_str()).unwrap(),
+                    text: text.clone(),
+                    delivery: PromptDelivery::Queue,
+                };
+                let waits = self.queue.iter().filter(|_| looks).map(|of| WaitsThere::Said(said(of))).collect();
+                let taken = TakenOut { gone, waits, has_looked: looks, is_all: true, ..TakenOut::default() };
                 let (chat, engine) = (chat.clone(), *engine);
                 sessions.settle_step_outcome(StepOutcome::TakenOut { chat, engine, taken }, 0);
+                sessions.keep_drafts();
+                let kept = sessions.snapshot().unsent.clone();
+                sessions.unsent_is_kept(Some(&kept));
             }
             OutgoingStep::Save { id, for_engine } => sessions.settle_outgoing_save(id, *for_engine, true, 0),
             OutgoingStep::Send { id, .. } => {
@@ -246,6 +256,26 @@ fn a_waiting_message_goes_on_in_the_composer_it_was_taken_back_in() {
         assert_eq!((engine.told.len(), &engine.told[1].1), (2, &text), "{since}");
         assert_ne!(engine.told[1].0, engine.told[0].0, "{since}: it is another message");
         assert_eq!(has(&sessions, &chat), of("", &[], &[]), "{since}");
+    }
+}
+
+/// Neither of the two texts loses a space at its ends: the code in them keeps its indentation. Only where nothing is
+/// written yet does nothing stand before it.
+#[test]
+fn both_texts_stay_as_they_were_written() {
+    let chat = key(1, Some("ses_1"));
+    for (since, whole) in [
+        ("    return x", "    return x\n\n    return y\n"),
+        ("if x:\n    return x\n", "if x:\n    return x\n\n\n    return y\n"),
+        (" \n", "    return y\n"),
+    ] {
+        let (mut sessions, ids, mut engine) = (SessionService::new(), SequentialIdMint::default(), Engine::default());
+        writes(&mut sessions, &chat, "    return y\n");
+        let item = engine.gets(&mut sessions, &ids, &chat);
+        writes(&mut sessions, &chat, since);
+        sessions.take_back_waiting(&chat, &item, dir());
+        engine.goes_on(&mut sessions);
+        assert_eq!(has(&sessions, &chat).0, whole, "{since:?}");
     }
 }
 
@@ -422,10 +452,7 @@ fn what_a_command_left_in_the_queue_comes_back_as_it_was_typed() {
         match between {
             "the account changes" => {
                 sessions.apply(Command::AccountChanged(account("b"))).unwrap();
-                let made = engine.queue.keys().map(|id| MessageId::new(id.as_str()).unwrap()).collect::<Vec<_>>();
-                let taken = TakenOut { gone: made.clone(), made, is_all: true, ..TakenOut::default() };
-                sessions.begin_outgoing_step(&OutgoingStep::TakeOut { chat: session("ses_1"), engine: ON });
-                sessions.settle_step_outcome(StepOutcome::TakenOut { chat: session("ses_1"), engine: ON, taken }, 0);
+                engine.goes_on(&mut sessions);
                 assert_eq!(
                     (has(&sessions, &chat), aside(&sessions, &chat)),
                     (typed, vec![String::from("/note it down")])

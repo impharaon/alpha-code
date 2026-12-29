@@ -211,6 +211,9 @@ pub enum SubmissionState {
     /// The message waits for the sign-in, which could not be read, and goes out by itself once that is. It is taken back
     /// and followed like one that is held.
     AwaitsAccount,
+    /// The message waits for the disk, which did not take it, and goes out by itself once it does. It is taken back and
+    /// followed like one that is held.
+    AwaitsDisk,
     /// The message waits for the user, and nothing goes on with it by itself: it goes out with the next one. It is taken
     /// back while there is nothing else to send.
     Rests,
@@ -932,7 +935,13 @@ impl ViewProps {
 
     /// Whether a message waits to be sent, and goes out by itself.
     const fn waits(&self) -> bool {
-        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows | SubmissionState::AwaitsAccount)
+        matches!(
+            self.submission,
+            SubmissionState::Held
+                | SubmissionState::Follows
+                | SubmissionState::AwaitsAccount
+                | SubmissionState::AwaitsDisk
+        )
     }
 
     const fn running(&self) -> bool {

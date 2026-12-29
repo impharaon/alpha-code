@@ -179,7 +179,7 @@ fn a_task_nobody_knows_about_is_asked_for_under_its_key_until_the_cloud_answers_
     other.body = br#"{"kind":"doc-gen"}"#.to_vec();
     let mut chat = dispatch_call();
     let folder = CanonicalDirectory::new("/work/notes").unwrap();
-    chat.order = Some(TaskOrder { kind: None, folder, session: Some(SessionId::new("ses_1").unwrap()) });
+    chat.order = Some(TaskOrder { kind: None, folder, session: Some(SessionId::new("ses_1").unwrap()), run: None });
     for call in [&other, &dispatch_call(), &chat] {
         lost();
         ask(&service, call).unwrap();
@@ -907,7 +907,8 @@ fn i46_image_delivery_claim_blocks_due_and_hurry_and_releases_on_panic() {
     .unwrap();
     h.transport.answer(Ok(CloudAnswer::Body(body.clone())));
     let mut call = CloudToolCall::new(FirstPartyCloudTool::ImageGenerate, br#"{"prompt":"cat"}"#.to_vec());
-    call.order = Some(TaskOrder { kind: None, folder: CanonicalDirectory::new("/tmp").unwrap(), session: None });
+    let folder = CanonicalDirectory::new("/tmp").unwrap();
+    call.order = Some(TaskOrder { kind: None, folder, session: None, run: None });
     let answered = service.call(&call, crate::Hearer::Engine, &fixture.planner(), &h.ctx()).unwrap();
     let crate::CallAnswer { outcome: DispatchOutcome::Answered { request_id, .. }, claim, .. } = answered else {
         panic!("expected Answered")

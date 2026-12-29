@@ -255,9 +255,19 @@ pub trait EngineLivePort: Send + Sync {
     fn plugins_hear(&self, news: &NewsOfChat) {
         self.connection().map(|connection| connection.plugins_hear(news));
     }
-    /// The tasks `back` are there for chats of this engine: each goes on with its own as soon as its folder is open, and
-    /// one of `_of_runs` as soon as the engine was told that nobody attends it.
-    fn tasks_came_back(&self, _back: &[RunReturn], _of_runs: &BTreeSet<SessionId>) {}
+    /// How often it opened the project in `_folder` so far. It works in none it did not open.
+    fn openings(&self, _folder: &CanonicalDirectory) -> u32 {
+        0
+    }
+    /// Whether it was told that nobody attends `_session`. Before that it would ask somebody.
+    fn is_told_unattended(&self, _session: &SessionId) -> bool {
+        false
+    }
+    /// Gives it a task that is back, for the chat that ordered it. Returns whether that was sent: what became of it the
+    /// engine says itself.
+    fn gives_task(&self, _back: &RunReturn) -> bool {
+        false
+    }
 }
 
 /// What one approved install card carried, so its allowed install is bound directly to its own
@@ -1910,7 +1920,7 @@ impl LazyEngine {
 
     /// What the engine of `generation` says and takes, without holding it: it may end meanwhile. `None` for
     /// an engine of an earlier account.
-    fn live_of(&self, generation: EngineGeneration) -> Option<Arc<dyn EngineLivePort>> {
+    pub(crate) fn live_of(&self, generation: EngineGeneration) -> Option<Arc<dyn EngineLivePort>> {
         let instances = self.generations.instances();
         let there = instances.get(&generation).filter(|instance| self.is_handed_out(&instance.key));
         there.and_then(|instance| instance.live.clone())
@@ -2243,11 +2253,6 @@ impl LazyEngine {
         if let Some(live) = self.running_generation().and_then(|engine| self.live_of(engine)) {
             news.iter().for_each(|news| live.plugins_hear(news));
         }
-    }
-
-    /// Tells the engine of `generation` which cloud tasks are back. See [`EngineLivePort::tasks_came_back`].
-    pub fn tasks_came_back(&self, generation: EngineGeneration, back: &[RunReturn], of_runs: &BTreeSet<SessionId>) {
-        self.on_live_of(generation, "cloud.returns", |live| live.tasks_came_back(back, of_runs));
     }
 
     /// Reads the history of `session`, which an automation run had, from the engine: the runs are not

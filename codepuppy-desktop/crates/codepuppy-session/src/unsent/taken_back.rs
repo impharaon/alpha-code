@@ -3,7 +3,7 @@
 //! back in, whatever is written there. What only the engine knows, like what a command left in its queue, is a message of
 //! this application first: so nothing of it is lost on the way, whatever becomes of the engine or of this run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::ports::TimestampedIdMint;
@@ -90,7 +90,7 @@ impl SessionService {
         Some(rec)
     }
 
-    fn as_the_engine_has_it(
+    pub(crate) fn as_the_engine_has_it(
         &mut self,
         key: &DraftKey,
         id: &MessageId,
@@ -114,6 +114,7 @@ impl SessionService {
         OutgoingRecord::from_prepared(&PreparedPrompt {
             key: key.clone(),
             pressed: Press::default(),
+            whose: self.whose_is_pressed_now(),
             submission,
             confirmed: Draft { text: said.to_owned(), ..Draft::default() },
             starts_chat: false,
@@ -122,6 +123,7 @@ impl SessionService {
             comments,
             repeats: Vec::new(),
             unclear: Vec::new(),
+            there: BTreeSet::new(),
             is_unclear: false,
         })
     }

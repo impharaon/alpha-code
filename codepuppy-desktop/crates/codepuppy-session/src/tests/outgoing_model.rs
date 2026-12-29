@@ -11,6 +11,7 @@
 //! would have to.
 
 mod commands;
+mod owner;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,7 +31,7 @@ use codepuppy_contracts::session::{ChangeSide, CommentedLine, DefiniteSendError,
 
 use super::{account, ambiguous, definite, dir};
 use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
-use crate::left_by_another::Left;
+use crate::left_by_another::{Left, LookedUp, Whose};
 use crate::on_its_way::{Repeated, Unclear};
 use crate::outgoing::{
     ActiveStep, ChatWas, LiveEngine, OutgoingPlace, OutgoingRecord, OutgoingStep, OutgoingWish, OutgoingWorld,
@@ -159,8 +160,8 @@ struct DiskDigest {
     outgoing: [Option<(OutgoingPlace, OutgoingWish, bool)>; MAX_IDS as usize],
     /// Those a later one says, which are none of the user's any more.
     is_replaced: [bool; MAX_IDS as usize],
-    /// Whether it is the document of the second account.
-    is_of_b: bool,
+    /// Whether something in it is of the first account, and whether something is of the second.
+    is_of: [bool; 2],
     /// Those that are to be taken out of the queue, and whether anything is.
     left: [bool; MAX_IDS as usize],
     is_left: bool,
@@ -224,8 +225,12 @@ fn encode_and_digest(unsent: &UnsentTexts, fx: &Fixture, cache: &mut DiskCache) 
         left[usize::from(fx.number(id.as_str())) - 1] = true;
     }
     let is_left = probe_svc.snapshot().engines.left.contains_key(&fx.session_id);
-    let is_of_b = decoded.account == fx.accounts[1];
-    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, is_of_b, left, is_left };
+    let is_of = fx.accounts.each_ref().map(|account| {
+        let mut whose =
+            decoded.outgoing.values().map(|kept| &kept.whose).chain(decoded.unknown_in_drafts().map(|of| of.0));
+        whose.any(|whose| *whose == Whose::Of(account.clone()))
+    });
+    let digest = DiskDigest { has_intact_draft, has_any_text, outgoing, is_replaced, is_of, left, is_left };
     let arc = Arc::new(decoded);
     alike.push((unsent.clone(), Arc::clone(&arc), digest));
     (arc, digest)
@@ -742,7 +747,18 @@ impl World {
                 continue;
             }
             let mut next = self.clone();
-            if self.runs(engine) && self.has(fx.number(id.as_str())) {
+            if self.sessions.snapshot().engines.is_left(id) {
+                if !self.engine_runs {
+                    continue;
+                }
+                // Where it is says nothing before an engine let go of it, unless it is in its chat.
+                let place = match fx.number(id.as_str()) {
+                    number if number == self.delivered => QueuedProbe::Delivered,
+                    number if number == self.queue => QueuedProbe::StillQueued,
+                    _ => QueuedProbe::Absent,
+                };
+                next.sessions.settle_look_up(id, LookedUp::Left(place)).unwrap();
+            } else if self.runs(engine) && self.has(fx.number(id.as_str())) {
                 next.sessions.settle_reconcile_probe(id, ReconcileOutcome::Accepted).unwrap();
             } else {
                 next.sessions.finish_outgoing_return_to_draft(id);
@@ -907,7 +923,7 @@ impl World {
                         let is_there = |rec: &OutgoingRecord| rec.place.engine() == Some(engine) && !rec.is_in_draft();
                         assert!(job.is_stale || there.all(is_there), "it is with {engine:?}, which said so");
                     });
-                    return Ok(());
+                    // Or it does not say so, and this goes out whole.
                 }
                 if !is_found {
                     let refused = PromptReceipt::from(definite(DefiniteSendError::InvalidRequest));
@@ -939,7 +955,7 @@ impl World {
                             next.late = 0;
                         }
                         let said = if ok && !job.is_stale { Ok(()) } else { Err(ControlFailure::Unconfirmed) };
-                        next.sessions.settle_outgoing_withdraw(id, engine, said);
+                        next.sessions.settle_outgoing_withdraw(id, engine, said, next.now_ms);
                     });
                 }
             }
@@ -984,7 +1000,7 @@ impl World {
             if ok && left.iter().any(|id| fx.number(id.as_str()) == self.late) {
                 next.late = 0;
             }
-            let taken = TakenOut { arrived, gone, is_all: true, ..TakenOut::default() };
+            let taken = TakenOut { arrived, gone, has_looked: true, is_all: true, ..TakenOut::default() };
             let taken = if ok && !job.is_stale { taken } else { TakenOut::default() };
             next.sessions.settle_taken_out(&fx.session_id, engine, taken, next.now_ms);
             next.flush(fx, cache);
@@ -1173,7 +1189,7 @@ impl Walked for World {
             disk.is_replaced[..usize::from(self.minted)].reverse();
             disk.left[..usize::from(self.minted)].reverse();
             // Nor does it matter which of the two is there.
-            disk.is_of_b ^= self.is_b;
+            disk.is_of.rotate_left(usize::from(self.is_b));
             disk
         };
         let digest = |job: &Job| {
@@ -1321,7 +1337,8 @@ impl Walked for World {
                 blocked_by_call: &|_, rec| snapshot.has_to_follow(rec, true),
             };
             let goes_on = !plan_outgoing_steps(&BTreeMap::from([(id.clone(), rec.clone())]), &world).is_empty();
-            let says_so = snapshot.waits_in(&rec.key, true).map(|waits| waits == SendWaits::Engine);
+            let says_so = snapshot.waits_in(&rec.key, true);
+            let says_so = says_so.map(|waits| matches!(waits, SendWaits::Engine | SendWaits::Disk));
             if says_so != Some(goes_on) {
                 return says("W: the page does not say what it waits for");
             }
@@ -1552,7 +1569,7 @@ impl Pair {
         let (arrived, gone): (Vec<_>, Vec<_>) =
             left.into_iter().partition(|id| self.delivered.contains(&fx.number(id.as_str())));
         self.queue.retain(|queued| !gone.contains(fx.id(*queued)));
-        let taken = TakenOut { arrived, gone, is_all: true, ..TakenOut::default() };
+        let taken = TakenOut { arrived, gone, has_looked: true, is_all: true, ..TakenOut::default() };
         self.sessions.settle_taken_out(chat, engine, taken, self.now_ms);
     }
 
@@ -1624,7 +1641,7 @@ impl Pair {
                 if self.runs(engine) {
                     next.queue.retain(|queued| *queued != number);
                 }
-                next.sessions.settle_outgoing_withdraw(id, engine, Ok(()));
+                next.sessions.settle_outgoing_withdraw(id, engine, Ok(()), next.now_ms);
             }),
             ActiveStep::Ask { engine } => {
                 let probe = match (self.runs(engine), self.queue.contains(&number)) {
@@ -1789,8 +1806,11 @@ impl Walked for Pair {
         }
         // Whoever is not going out by itself holds nobody up.
         let waits = |rec: &OutgoingRecord| rec.active_step.is_some() || rec.retry_at_ms.is_some();
-        let is_out_of_the_way =
-            |rec: &OutgoingRecord| matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. });
+        let is_out_of_the_way = |rec: &OutgoingRecord| {
+            // Nothing goes to the chat before an engine let go of what the user took back.
+            matches!(rec.place, OutgoingPlace::There { .. } | OutgoingPlace::Unknown { .. })
+                && !rec.is_being_taken_back()
+        };
         let [earlier, later] = self.in_their_order();
         let is_free_to_go = self.engine_runs
             && self.record(fx, earlier).is_none_or(is_out_of_the_way)
@@ -1961,7 +1981,7 @@ fn a_plain_message_that_is_sent_again_is_accepted_once_whatever_is_heard_of_it()
 /// One the user changed as it came back is another one, and goes out for what the first did not say.
 #[test]
 fn a_message_that_was_changed_is_carried_out_once_or_there_to_be_sent() {
-    walks("changed", 30_000, |fx, cache| World::initial(1, TROUBLES - 1, fx, cache));
+    walks("changed", 25_000, |fx, cache| World::initial(1, TROUBLES - 1, fx, cache));
 }
 
 /// [`a_message_that_was_changed_is_carried_out_once_or_there_to_be_sent`] with all that can go wrong, but for the disk and
@@ -1988,11 +2008,12 @@ fn a_message_found_in_another_run_does_not_go_on_by_itself_when_its_engine_ends(
     let mut world = arrived_unheard(&fx, &mut cache, &[Event::TakenIn, Event::EngineLost { keeps_queue: true }]);
     world.troubles = TROUBLES;
     let way = [
-        Event::PressChanged,
+        Event::Press,
         Event::Wish(OutgoingWish::Now),
         Event::Restart,
         Event::EngineStarts,
-        Event::LookedUp,
+        Event::Pump,
+        Event::Asked { known: true },
         Event::FenceTakenBack,
         Event::EngineRetired,
         Event::Pump,
@@ -2048,13 +2069,13 @@ fn a_message_no_engine_has_goes_to_the_next_or_is_back_in_the_composer_after_a_l
 
 #[test]
 fn a_message_that_was_changed_is_carried_out_once_where_the_first_arrived_unheard() {
-    walks("arrived unheard", 45_000, |fx, cache| arrived_unheard(fx, cache, &[Event::TakenIn]));
+    walks("arrived unheard", 40_000, |fx, cache| arrived_unheard(fx, cache, &[Event::TakenIn]));
 }
 
 #[test]
 fn a_message_that_was_changed_is_carried_out_once_where_the_first_outlived_its_engine() {
     let is_there = [Event::TakenIn, Event::EngineLost { keeps_queue: true }];
-    walks("outlived its engine", 45_000, |fx, cache| arrived_unheard(fx, cache, &is_there));
+    walks("outlived its engine", 40_000, |fx, cache| arrived_unheard(fx, cache, &is_there));
 }
 
 #[test]
@@ -2081,9 +2102,9 @@ fn goes_wrong(world: World, way: &[Event], fx: &Fixture, cache: &mut DiskCache) 
     Ok(left)
 }
 
-/// The first message is with an engine the host replaced, and nobody heard yet what became of the later one, which says
-/// it again. An engine that was replaced is gone as one that was lost is, also after the later one is a draft again: the
-/// first is no more said to be there than the later one, and is asked for before that goes out.
+/// The first message is with an engine the host replaced before that let go of it, and the user sent a later one that was
+/// made of it. An engine that was replaced is gone as one that was lost is: the next one is asked to let go of the first
+/// before the later one goes out, also when that one is lost before, and whatever becomes of the later one then.
 #[test]
 fn an_engine_that_was_replaced_is_gone_as_one_that_was_lost_is() {
     use Event::*;
@@ -2091,23 +2112,23 @@ fn an_engine_that_was_replaced_is_gone_as_one_that_was_lost_is() {
     let (fx, mut cache) = (Fixture::new(), DiskCache::default());
     let mut unheard = arrived_unheard(&fx, &mut cache, &[TakenIn]);
     unheard.troubles = 4;
-    let is_replaced = [PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack, EngineRetired, EngineStarts];
-    let later_is_there = [EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump, TakenIn];
-    let mut first_is_removed = vec![Pump, Pump, SendLost, LookedUp, Wish(OutgoingWish::Drop), Pump];
-    first_is_removed.extend([Asked { known: true }, BackoffOver, Pump, Withdrawn { worked: true, ok: true }, Pump]);
-    first_is_removed.extend([Asked { known: true }, Press, Pump, Pump]);
-    let first_is_back = [Pump, Pump, SendLost, LookedUp, Pump, Press, Pump, Pump];
+    let is_unheard = [TakenOut { worked: false, ok: false }, BackoffOver];
+    let is_replaced = [&[PressChanged, Pump, FenceTakenBack, EngineRetired][..], &is_unheard, &[EngineStarts]].concat();
+    let goes_out = [Pump, TakenOut { worked: true, ok: true }, Pump, Pump];
+    let is_lost = [EngineLost { keeps_queue: false }, GoesOn, EngineStarts];
+    let is_removed =
+        [SendLost, Wish(OutgoingWish::Drop), Pump, Withdrawn { worked: true, ok: true }, Pump, Asked { known: true }];
     let ways = [
-        [&is_replaced[..], &later_is_there, &[SendLost, Enqueued]].concat(),
-        [&is_replaced[..], &first_is_removed].concat(),
-        [&is_replaced[..], &first_is_back].concat(),
+        [&is_replaced[..], &is_lost, &goes_out, &[TakenIn, SendLost, Enqueued]].concat(),
+        [&is_replaced[..], &goes_out, &is_removed].concat(),
+        [&is_replaced[..], &goes_out, &[SendLost, LookedUp, Press, Pump, Pump, TakenIn]].concat(),
     ];
     let wrong = ways.map(|way| goes_wrong(unheard.clone(), &way, &fx, &mut cache));
     assert_eq!(wrong, [const { Ok(0) }; 3]);
 }
 
 /// Orders that only a walk with a fourth trouble comes upon, each followed through everything its events can lead to.
-/// The engine that lets go of the first message takes the later one in, which only the queue says in the next run: the
+/// The engine that let go of the first message takes the later one in, which only the queue says in the next run: the
 /// first is none any more then. And what was written for one engine is no answer to what is to be written for the next.
 #[test]
 fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
@@ -2116,47 +2137,49 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
     let (fx, mut cache) = (Fixture::new(), DiskCache::default());
     let mut unheard = arrived_unheard(&fx, &mut cache, &[TakenIn]);
     unheard.troubles = 4;
+    let is_let_go = [Pump, TakenOut { worked: true, ok: true }];
+    let is_unheard = [TakenOut { worked: false, ok: false }, BackoffOver, EngineStarts];
     let first_is_let_go = [
         PressChanged,
         Pump,
-        Pump,
-        Wish(OutgoingWish::BackToDraft),
-        Pump,
         Wish(OutgoingWish::Now),
-        Enqueued,
-        Withdrawn { worked: true, ok: true },
+        TakenOut { worked: true, ok: true },
+        Pump,
+        Pump,
         TakenIn,
         Restart,
         EngineStarts,
         Enqueued,
     ];
-    let mut writes_late =
-        vec![Press, Pump, Saved(true), Pump, SendLost, PressChanged, Pump, Saved(true), Pump, SendLost];
-    writes_late.extend([LookedUp, Press, Pump, OtherAccount, Press, EngineStarts, Pump]);
-    writes_late.extend([TakenOut { worked: true, ok: true }, Pump, Saved(true), Pump, Pump]);
-    writes_late.extend([Saved(true), Saved(true)]);
+    let mut writes_late = vec![Press, Pump, Saved(true), Pump, SendLost, PressChanged];
+    writes_late.extend(is_let_go);
+    writes_late.extend([Pump, Saved(true), Pump, SendLost, LookedUp, Press, Pump, OtherAccount, Press, EngineStarts]);
+    writes_late.extend(is_let_go);
+    writes_late.extend([Pump, Saved(true)]);
+    let is_answer = [&writes_late[..], &[Pump, TakenIn]].concat();
+    writes_late.extend([Saved(true), Pump, TakenIn]);
     // The later one is over with its engine, and the first is a draft in the tier the later one was sent in.
-    let mut both_come_back = vec![PressChanged, Pump, Pump, Wish(OutgoingWish::BackToDraft), Enqueued];
-    both_come_back.extend([EngineLost { keeps_queue: false }, SendLost, EngineStarts, Pump, Asked { known: true }]);
-    both_come_back.extend([Pump, Restart]);
-    // The user removes the first, which another engine is to get, while the later one is a draft again. That one is whole
-    // for as long as the first did not arrive after all.
-    let mut first_is_removed = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, Pump, EngineRetired, SendLost];
-    first_is_removed.extend([LookedUp, Wish(OutgoingWish::Drop), Restart, EngineStarts, Delivered]);
-    // Nor does it take its comments along when the queue has it, which it is about to leave.
-    let mut removed_is_queued = vec![PressChanged, Pump, Pump, LookedUp, EngineLost { keeps_queue: true }, SendLost];
-    removed_is_queued.extend([LookedUp, Wish(OutgoingWish::Drop), Restart, EngineStarts, Enqueued, Pump]);
-    removed_is_queued.extend([Withdrawn { worked: true, ok: true }, Pump, Asked { known: true }]);
+    let mut both_come_back = vec![PressChanged, Pump, Wish(OutgoingWish::BackToDraft), Enqueued];
+    both_come_back.push(EngineLost { keeps_queue: false });
+    both_come_back.extend(is_unheard.into_iter().chain(is_let_go).chain([Restart]));
+    // The user takes the later one back and removes what is a draft again then, while no engine let go of the first.
+    let mut first_is_removed = vec![PressChanged, Pump, FenceTakenBack, EngineRetired];
+    first_is_removed.extend([Wish(OutgoingWish::BackToDraft), Wish(OutgoingWish::Drop), Restart, EngineStarts]);
+    first_is_removed.extend(is_let_go);
+    // The same where the queue has it still, and the later one comes back with the engine.
+    let mut removed_is_queued = vec![PressChanged, Pump, EngineLost { keeps_queue: true }];
+    removed_is_queued.extend([Wish(OutgoingWish::Drop), Restart, EngineStarts]);
+    removed_is_queued.extend(is_let_go);
     // Nobody knows whether the removed one is with the engine that is gone. It is asked for however often the later one
     // is taken back and sent.
     let outlived = arrived_unheard(&fx, &mut cache, &[TakenIn, EngineLost { keeps_queue: true }]);
-    let mut is_asked_for = vec![PressChanged, Wish(OutgoingWish::BackToDraft), Wish(OutgoingWish::Drop), Press, Pump];
-    is_asked_for.extend([Wish(OutgoingWish::BackToDraft), Press, EngineStarts, Pump]);
-    is_asked_for.extend([TakenOut { worked: true, ok: true }, Pump]);
+    let mut is_asked_for = vec![PressChanged, Wish(OutgoingWish::BackToDraft), Wish(OutgoingWish::Drop), Press];
+    is_asked_for.extend([Wish(OutgoingWish::BackToDraft), Press, EngineStarts]);
+    is_asked_for.extend(is_let_go.into_iter().chain([Pump]));
     // The first was with an engine that was lost, which is no word about where the later one is.
-    let mut later_is_there = vec![PressChanged, Pump, Pump, LookedUp, FenceTakenBack, TurnedBack];
-    later_is_there.extend([EngineLost { keeps_queue: false }, GoesOn, EngineStarts, Pump, Pump, TakenIn]);
-    later_is_there.extend([SendLost, Enqueued]);
+    let mut later_is_there = vec![PressChanged, Pump, FenceTakenBack, EngineLost { keeps_queue: false }, GoesOn];
+    later_is_there.extend(is_unheard.into_iter().chain(is_let_go));
+    later_is_there.extend([Pump, Pump, TakenIn, SendLost, Enqueued]);
     let ways = [
         (World { troubles: 4, ..outlived }, is_asked_for),
         (unheard.clone(), later_is_there),
@@ -2165,8 +2188,9 @@ fn what_takes_a_fourth_trouble_to_meet_is_carried_out_once_too() {
         (unheard.clone(), both_come_back),
         (unheard, first_is_removed),
         (World::initial(1, 3, &fx, &mut cache), writes_late),
+        (World::initial(1, 3, &fx, &mut cache), is_answer),
     ];
     let wrong = ways.map(|(world, way)| goes_wrong(world, &way, &fx, &mut cache));
-    // On the last way the write for the engine before ends nothing: that goes on only where it does.
-    assert_eq!(wrong, [Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(3)]);
+    // On the last way the write for the engine before ends nothing, and the later one does not go out.
+    assert_eq!(wrong, [Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(0), Ok(2)]);
 }

@@ -250,17 +250,6 @@ impl ScheduleCadence {
     }
 }
 
-/// Who goes on with what a cloud job made, in the chat that started it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobWaiter {
-    /// The user reads that chat, or will.
-    Chat,
-    /// A run that is not over. Nobody attends its chat.
-    Run,
-    /// Nobody: the run is over, and its chat with it.
-    Nobody,
-}
-
 /// Remembers the last unattended session list published to a running engine instance `K` so identical
 /// acknowledged lists are not re-sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1384,16 +1373,6 @@ impl AutomationService {
         unwanted.flat_map(|run| &run.cloud_jobs).filter(|linked| !linked.state.is_terminal()).map(|linked| &linked.job)
     }
 
-    /// Who goes on with what `job` made.
-    pub fn waiter_of(&self, job: &CloudJobId) -> JobWaiter {
-        let of = self.document.runs.iter().find(|run| run.cloud_jobs.iter().any(|linked| linked.job == *job));
-        match of {
-            None => JobWaiter::Chat,
-            Some(run) if run.phase.is_terminal() || self.is_unwanted(run) => JobWaiter::Nobody,
-            Some(_) => JobWaiter::Run,
-        }
-    }
-
     /// What a tick at `clock` has to do (signed-out / account-less view). Changes nothing.
     pub fn due_at(&self, clock: &dyn ClockPort, zone: &LocalZone) -> DueWork {
         self.due_at_for(clock, zone, None)
@@ -2255,6 +2234,17 @@ impl AutomationService {
     fn unfinished_unwanted(&self) -> Vec<AutomationRunId> {
         let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
         unfinished.filter(|run| self.is_unwanted(run)).map(|run| run.run_id.clone()).collect()
+    }
+
+    /// The run that works in the chat `session`, which nobody attends then.
+    pub fn run_in(&self, session: &SessionId) -> Option<&AutomationRunId> {
+        let mut unfinished = self.document.runs.iter().filter(|run| run.phase.is_sent());
+        unfinished.find(|run| run.staged.session_id == *session).map(|run| &run.run_id)
+    }
+
+    /// Whether `run` still goes on with what its cloud jobs make: it is not over, and somebody wants it.
+    pub fn goes_on(&self, run: &AutomationRunId) -> bool {
+        self.run(run).is_some_and(|run| !run.phase.is_terminal() && !self.is_unwanted(run))
     }
 
     /// Records what the cloud reported about a job the run of `session` started. A job that ended

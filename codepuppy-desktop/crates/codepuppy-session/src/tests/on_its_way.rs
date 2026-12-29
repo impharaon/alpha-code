@@ -967,7 +967,8 @@ fn a_message_that_is_removed_takes_nothing_out_of_the_one_that_was_made_of_it() 
 /// first. That the engine has all the later one says is nothing then: it goes out once the first is out of it.
 #[test]
 fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
-    use crate::outgoing::{LiveEngine, OutgoingWorld, QueuedProbe, plan_outgoing_steps};
+    use crate::TakenOut;
+    use crate::outgoing::{LiveEngine, OutgoingWorld, StepOutcome, plan_outgoing_steps};
 
     let chat = key(1, Some("ses_1"));
     let engine = EngineGeneration::new(1);
@@ -1004,9 +1005,9 @@ fn a_message_goes_out_once_the_one_it_says_again_is_removed() {
         )
     };
     let goes_first = next(&sessions);
-    let asks = OutgoingStep::Ask { id: first.clone(), engine, session: session("ses_1") };
-    sessions.begin_outgoing_step(&asks);
-    sessions.settle_outgoing_ask(&first, engine, QueuedProbe::Absent, false, 0);
+    sessions.begin_outgoing_step(&OutgoingStep::TakeOut { chat: session("ses_1"), engine });
+    let taken = TakenOut { gone: vec![first], is_all: true, ..TakenOut::default() };
+    sessions.settle_step_outcome(StepOutcome::TakenOut { chat: session("ses_1"), engine, taken }, 0);
     let sent = sessions.snapshot().outgoing.get(&id).map(|rec| rec.submission.text.clone());
     assert_eq!((goes_first, next(&sessions), sent), (false, true, Some(String::from("one"))));
 }

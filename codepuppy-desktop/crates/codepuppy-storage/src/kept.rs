@@ -412,6 +412,16 @@ impl<D: Clone + Default + PartialEq> Kept<D> {
         documents
     }
 
+    /// Whether nothing lies there that could not be read.
+    pub fn has_read_all(&self) -> bool {
+        self.unread.as_ref().is_some_and(Unread::is_none)
+    }
+
+    /// What lies there for certain.
+    pub const fn stored(&self) -> Option<&D> {
+        self.stored.as_ref()
+    }
+
     /// The look that was handed over ended without an answer.
     pub const fn not_looked(&mut self) {
         self.is_looking = false;
@@ -482,7 +492,7 @@ mod tests {
 
     fn typed(text: &str) -> UnsentTexts {
         let draft = json!({ "revision": 1, "key": { "window": 1, "workspace": "ws_1" }, "typed": 2, "text": text });
-        let document = json!({ "v": 9, "pressed": 3, "drafts": { "1": draft } });
+        let document = json!({ "v": 10, "pressed": 3, "drafts": { "1": draft } });
         UnsentTexts::decode(document.to_string().as_bytes()).unwrap()
     }
 

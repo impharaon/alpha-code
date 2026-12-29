@@ -22,15 +22,15 @@ use codepuppy_automation::{CloudJobState, LinkedCloudJob};
 use codepuppy_cloud::{
     CallUnderWay, CloudStoragePorts, CutClip, EngineCall, JobNews, SourceRange, VideoFailure, VideoStanding, VideoState,
 };
-use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::connector_runtime::ConnectorNews;
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallRequest, DiagnosticsReport, EngineHeartbeat, HubDiagnosticsReply, HubDiagnosticsRequest, HubInstallReply,
-    HubInstallRequest, JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
-    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallRequest, CloudRunAdmission, DiagnosticsReport, EngineHeartbeat, HubDiagnosticsReply,
+    HubDiagnosticsRequest, HubInstallReply, HubInstallRequest, JsonDocument, SkillConsentFailure, SkillConsentReply,
+    SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction,
+    VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, ReplyWritten, SidecarInbound};
 use codepuppy_extensions::catalog::CatalogFreshness;
@@ -549,10 +549,11 @@ impl SidecarAnswers {
     ) -> (HostReply, Option<RequestId>) {
         let chat = SessionId::new(&*request.call.session_id).ok();
         // Whose it is shows as it is sent: a run can be over by the answer, and the user go on in its chat.
-        let is_of_a_run = chat.as_ref().is_some_and(|session| self.is_unattended(session));
+        let run = chat.as_ref().and_then(|session| self.run_in(session));
+        let is_of_a_run = run.is_some();
         // The cloud domain sends and records on this thread.
         let EngineCloudCall { reply, news, credentials_moved, handover } =
-            admitted.answering(|| self.cloud.answer_call(under_way, request, chat));
+            admitted.answering(|| self.cloud.answer_call(under_way, request, chat, run));
         if let Some(news) = news.filter(|news| is_of_a_run || !matches!(news, JobNews::Accepted(_)))
             && admitted.is_current()
         {
@@ -566,14 +567,13 @@ impl SidecarAnswers {
         (HostReply::CloudCall(reply), handover)
     }
 
-    /// The chat that ordered the task `job` goes on with it, or is gone.
-    pub fn cloud_task_returned(&self, admitted: &AdmittedAnswer, job: &CloudJobId) {
-        admitted.answering(|| self.cloud.returned(job));
+    /// The engine `by` said what it did with a task that is back.
+    pub fn cloud_task_answered(&self, admitted: &AdmittedAnswer, by: EngineGeneration, said: &CloudRunAdmission) {
+        admitted.answering(|| self.cloud.back_answered(by, said));
     }
 
-    fn is_unattended(&self, session: &SessionId) -> bool {
-        let host = self.automations.upgrade();
-        host.is_some_and(|host| host.lock().unwrap_or_else(PoisonError::into_inner).is_unattended(session))
+    fn run_in(&self, session: &SessionId) -> Option<AutomationRunId> {
+        self.automations.upgrade()?.lock().unwrap_or_else(PoisonError::into_inner).run_in(session)
     }
 
     /// The engine has the paid cloud answer to `request_id`: the reply with it is `written` into its pipe.

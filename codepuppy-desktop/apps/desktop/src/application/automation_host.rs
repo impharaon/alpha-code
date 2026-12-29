@@ -805,11 +805,14 @@ impl AutomationHost {
         self.with(false, ids, clock, |service, ctx| service.record_cloud_job(session, report, ctx).map(|_| ()))
     }
 
-    /// Whether a run works in the chat `session` and nobody attends it.
-    pub(crate) fn is_unattended(&self, session: &SessionId) -> bool {
-        self.service
-            .as_ref()
-            .is_ok_and(|service| service.unattended().iter().any(|run| run.staged.session_id == *session))
+    /// See [`AutomationService::run_in`].
+    pub(crate) fn run_in(&self, session: &SessionId) -> Option<AutomationRunId> {
+        self.service.as_ref().ok()?.run_in(session).cloned()
+    }
+
+    /// See [`AutomationService::goes_on`]. Nobody can say it before the ledger was read, nor while it cannot be.
+    pub(crate) fn goes_on(&self, run: &AutomationRunId) -> Option<bool> {
+        self.service.as_ref().ok().filter(|_| self.is_read).map(|service| service.goes_on(run))
     }
 
     /// Records how far a cloud job is, for every run that started it. A job no run started changes

@@ -6,7 +6,7 @@ use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1};
 
-use super::{ScriptedEngine, ambiguous, dir, key, session};
+use super::{ScriptedEngine, account, ambiguous, dir, key, session};
 use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome};
@@ -629,6 +629,37 @@ fn ac08_snapshots_arriving_out_of_order_keep_the_newer_coverage() {
     assert_eq!(sessions.apply_live_event(s(), live(1, 15, replayed)), LiveOutcome::DroppedOutOfOrder);
     assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0", "msg_a0"]);
     assert_eq!(sessions.snapshot().timeline(&s()).unwrap().last_seq(), Some(EventSeq::new(20)));
+}
+
+/// A chat that went on by itself before anybody opened it is here from the middle on, until its history was read. One that
+/// began with what was sent from here is all here, until another account was signed in meanwhile.
+#[test]
+fn what_was_heard_of_a_chat_nobody_opened_is_not_all_of_it() {
+    let started = |id: &MessageId, role| TimelineEvent::MessageStarted { message_id: id.clone(), role, turn_id: None };
+    let mut sessions = SessionService::new();
+    let s = || session("ses_1");
+    assert!(!sessions.snapshot().has_all_of(&s()));
+    let answer = started(&mid("msg_a1"), MessageRole::Assistant);
+    assert_eq!(sessions.apply_live_event(s(), live(1, 4, answer)), LiveOutcome::Applied);
+    assert!(!sessions.snapshot().has_all_of(&s()));
+    seed(&mut sessions);
+    assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0", "msg_a0", "msg_a1"]);
+    assert!(sessions.snapshot().has_all_of(&s()));
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    assert!(!sessions.snapshot().has_all_of(&s()), "more may have been said since");
+
+    let (new, ids) = (key(1, None), SequentialIdMint::default());
+    let engine = ScriptedEngine::new([], ReconcileOutcome::Absent);
+    sessions.apply(Command::EditDraft { key: new.clone(), text: String::from("first") }).unwrap();
+    let sent = sessions.submit_prompt(&new, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let SubmitOutcome::Admitted { session_id: Some(chat), message_id, .. } = sent else { panic!("{sent:?}") };
+    sessions.apply_live_event(chat.clone(), live(1, 5, started(&message_id, MessageRole::User)));
+    assert!(sessions.snapshot().has_all_of(&chat));
+    sessions.apply(Command::AccountIs(account("acct_a"))).unwrap();
+    sessions.apply(Command::AccountChanged(account("acct_b"))).unwrap();
+    sessions.apply(Command::AccountChanged(account("acct_a"))).unwrap();
+    sessions.apply_live_event(chat.clone(), live(1, 6, started(&mid("msg_a2"), MessageRole::Assistant)));
+    assert!(!sessions.snapshot().has_all_of(&chat), "what was said first is not here any more");
 }
 
 #[test]

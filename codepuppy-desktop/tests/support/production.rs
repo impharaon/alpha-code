@@ -42,6 +42,7 @@ use codepuppy_platform::{
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     HistorySnapshot, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
+    WaitsThere,
 };
 use codepuppy_storage::SealError;
 use codepuppy_ui::host::Env;
@@ -250,6 +251,10 @@ impl PromptReconcilePort for TaggedTransport {
         self.inner.probe_queued(session, message)
     }
 
+    fn in_queue(&self, session: &SessionId) -> Option<Vec<WaitsThere>> {
+        self.inner.in_queue(session)
+    }
+
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
         self.inner.before_command(submission, name)
     }
@@ -260,6 +265,7 @@ impl PromptReconcilePort for TaggedTransport {
 }
 
 struct TaggedControls {
+    prompts: Arc<ScriptedTransport>,
     generation: EngineGeneration,
     inner: Arc<RecordingControls>,
     sent: Arc<Mutex<Vec<(EngineGeneration, EngineControl)>>>,
@@ -268,7 +274,11 @@ struct TaggedControls {
 impl EngineControlPort for TaggedControls {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         self.sent.lock().unwrap().push((self.generation, request.clone()));
-        self.inner.control(request)
+        let answer = self.inner.control(request);
+        if let (Ok(()), EngineControl::CancelQueued { item, .. }) = (&answer, request) {
+            self.prompts.let_go.lock().unwrap().insert(MessageId::new(item.as_str()).unwrap());
+        }
+        answer
     }
 
     fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
@@ -413,6 +423,7 @@ impl EngineActivatorPort for CountingEngine {
         let control = Arc::new(TaggedControls {
             generation: start.generation,
             inner: Arc::clone(&self.controls),
+            prompts: Arc::clone(&self.prompts),
             sent: Arc::clone(&self.controls_by_generation),
         });
         Ok(EngineRuntimePorts {

@@ -36,6 +36,7 @@ impl ConversationScope {
         for texts in read {
             self.session.apply(codepuppy_session::Command::UnsentRead { texts }).ok();
         }
+        self.session.apply(codepuppy_session::Command::UnsentLooked { is_all: self.kept.has_read_all() }).ok();
         has_some
     }
 
@@ -105,7 +106,8 @@ impl HostCore {
             Box::new(move |own, _, ef| {
                 own.kept.ended(now, ok.then_some(write));
                 s_ok.into_iter().for_each(|(id, t, ms)| own.session.settle_outgoing_save(&id, t, ok, ms));
-                ok.then(|| own.session.wake_outgoing_backoff());
+                let ConversationScope { session, kept, .. } = &mut **own;
+                ok.then(|| session.unsent_is_kept(kept.stored()));
                 (ok || step.is_some()).then(|| ef.look_again(ConversationEffect::PumpOutgoing));
                 None
             })

@@ -3069,11 +3069,11 @@
         },
         {
           "file": "packages/core/test/codepuppy-mcp-oauth.test.ts",
-          "name": "a page of a cancelled sign-in that comes back with %s ends nothing of the next one, whose own page counts once"
+          "name": "ends nothing of the next one, whose own page counts once"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
-          "name": "disconnect revokes OAuth tokens, removes the local credential and passes on what the service said (%i)"
+          "name": "disconnect revokes OAuth tokens, removes the local credential and passes on what the service said"
         }
       ]
     },

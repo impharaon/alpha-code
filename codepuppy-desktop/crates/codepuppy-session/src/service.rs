@@ -1050,11 +1050,14 @@ impl SessionService {
 
     /// The prompt `message_id` was not handed to the engine this time and will not be: it is no submission, and
     /// what it said is in its draft again. Anything already known of it stays, and so does that nobody knows what
-    /// became of it before: that an earlier attempt got no answer, or that the queue it was in is an engine's still.
+    /// became of it before: that an earlier attempt got no answer, or that the queue it was in is an engine's still. That
+    /// queue lets go of it, whoever is signed in: the user has it in the input and sends it from there.
     pub fn prompt_not_sent(&mut self, message_id: &MessageId) {
         let Snapshot { submissions, outgoing, .. } = &mut self.snapshot;
         let Some(record) = submissions.get_mut(message_id).filter(|sent| sent.is_on_its_way()) else { return };
         let may_be_there = outgoing.get(message_id).is_some_and(|rec| rec.is_unclear);
+        // One that got no answer before is asked for as it goes out again.
+        let waits_there = may_be_there && record.unconfirmed.is_none();
         let is_unknown =
             record.unconfirmed.or_else(|| may_be_there.then_some(AmbiguousSendCause::DurabilityUnconfirmed));
         record.forget_last_attempt();
@@ -1070,7 +1073,7 @@ impl SessionService {
             self.release_unused_latest(message_id);
             begins.into_iter().for_each(|session| self.snapshot.chat_not_begun(&session));
         } else {
-            let mut drop_copy = None;
+            let (mut drop_copy, mut left) = (None, None);
             if let Some(rec) = self.snapshot.outgoing.get_mut(message_id) {
                 let engine =
                     rec.place.engine().unwrap_or_else(|| codepuppy_contracts::entities::EngineGeneration::new(1));
@@ -1082,10 +1085,14 @@ impl SessionService {
                     drop_copy = Some(rec.clone());
                 } else {
                     rec.place = OutgoingPlace::Unknown { engine, fence: UnknownFence::Untouched };
+                    left = waits_there.then(|| rec.clone());
                 }
             }
             if let Some(rec_copy) = drop_copy {
                 self.removes_draft_of(message_id, &rec_copy);
+            }
+            if let Some(rec) = left {
+                self.snapshot.is_left_in_the_queue(&rec);
             }
         }
         self.snapshot.sync_outgoing_to_unsent();

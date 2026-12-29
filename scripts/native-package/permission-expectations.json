@@ -370,8 +370,7 @@
      "packages/ui-mac/src/main/execution-spawn-floor.test.ts::the execution host authenticates unfencing, restores only interactive proxies, and revises new processes without killing existing ones",
      "packages/ext/src/policy/permission-reply-premises.test.ts::(iii) a second reply to the same id is NotFound: the engine keeps no reply history"
     ]
-   },
-   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::one_answer_and_one_call_leave_the_fence_once"
+   }
   },
   "restore": {
    "clauses": [

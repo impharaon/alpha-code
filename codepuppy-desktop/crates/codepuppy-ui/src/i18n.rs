@@ -2935,6 +2935,7 @@ messages! {
     ConversationQueuedMenu = "conversation.queued.menu" { zh: "排队消息操作", en: "Actions for the queued message" }
     ConversationQueuedSteering = "conversation.queued.steering" { zh: "正在插入", en: "Being inserted" }
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
+    ConversationQueuedEdit = "conversation.queued.edit" { zh: "退回编辑", en: "Back to composer" }
     ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
     ConversationQueuedTier = "conversation.queued.tier" { zh: "按「{}」运行", en: "Runs in {}" }
     ConversationNotSent = "conversation.queued.unsent" { zh: "未发送", en: "Not sent" }

@@ -2048,12 +2048,13 @@ fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
     assert_eq!(label(&rt, QUEUE), "排队的输入");
     assert!(shows(&rt, "顺便列出待办") && shows(&rt, "正在插入"), "one of them goes into the answer already");
     let entry = |index: usize, entry: usize| menu_item_key(&queued_menu_key(QUEUE, index), entry);
-    // One that goes into the answer already has the same two: the press that made it so may have failed half way.
+    // One that goes into the answer already has the same three: the press that made it so may have failed half way.
     let does_each = |rt: &mut Runtime<Window>, props: &ViewProps| {
         for (index, id) in [(0, "in_1"), (1, "in_2")] {
             for (at, words, action) in [
                 (0, "立即发送", FeatureAction::SteerQueued(item(id))),
-                (2, "移除", FeatureAction::CancelQueued(item(id))),
+                (1, "退回编辑", FeatureAction::TakeBackQueued(item(id))),
+                (3, "移除", FeatureAction::CancelQueued(item(id))),
             ] {
                 press(rt, &queued_menu_key(QUEUE, index));
                 assert_eq!(label(rt, &entry(index, at)), words, "{id}");
@@ -2068,7 +2069,7 @@ fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
     // What a stop left waiting is sent or taken back all the same.
     let idle = ViewProps { execution: ExecutionView::Idle, approval: None, approval_subject: None, ..props };
     does_each(&mut runtime(&idle), &idle);
-    assert_eq!(intent_action(&idle, choose(QUEUE, 5)), None);
+    assert_eq!(intent_action(&idle, choose(QUEUE, 3 * idle.queued.len())), None);
 }
 
 #[test]
@@ -2322,6 +2323,11 @@ fn a_file_says_how_it_gets_to_the_model() {
                 picture: Some(PictureView::Unseen),
                 ..file("file:///a/动图.gif", "动图.gif")
             },
+            // The model gets this one as the text it is written in.
+            AttachmentChipView {
+                way: Some(Message::ConversationAttachmentInline),
+                ..pictured((40, 30), file("file:///a/架构图.svg", "架构图.svg"))
+            },
         ],
         picture_route,
         ..chat(answered())
@@ -2329,7 +2335,7 @@ fn a_file_says_how_it_gets_to_the_model() {
     let props = attached(PictureRoute::Told);
     let mut rt = runtime(&props);
     let list = element(&rt, "conversation/composer:files");
-    assert_eq!((list.role, list.label.as_deref()), ("list", Some("4 个附件")));
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("5 个附件")));
     let at = |index: usize| format!("{ATTACHED_FILES}#{index}");
     let read_as = |rt: &Runtime<Window>, index: usize| read(rt, &at(index)).description().map(str::to_owned);
     assert_eq!([0, 3].map(|index| read_as(&rt, index)), [Some(text("本机读取 · 1.5 MB")), Some(text("2 KB"))]);

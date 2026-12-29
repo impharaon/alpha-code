@@ -78,9 +78,10 @@ use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
 use support::*;
 
-/// Where the menu of a message that waits has it go out at once, and where it is taken back.
+/// Where the menu of a message that waits has it go out at once, where it goes on in the composer, and where it goes away.
 const AT_ONCE: usize = 0;
-const REMOVE: usize = 2;
+const BACK: usize = 1;
+const REMOVE: usize = 3;
 const RECONCILE: &str = "conversation/reconcile";
 
 /// What stands before the id of a package in the key of its card.
@@ -184,7 +185,7 @@ impl<'a> Run<'a> {
         self.wait("the queue", |rt| waiting(rt) == queue);
     }
 
-    /// Presses what the menu of the message `text` that waits has at `item`: [`AT_ONCE`], [`REMOVE`].
+    /// Presses what the menu of the message `text` that waits has at `item`: [`AT_ONCE`], [`BACK`], [`REMOVE`].
     fn asks_of(&mut self, text: &str, item: usize) {
         let place = waiting(&self.rt).iter().position(|queued| queued == text).unwrap();
         let menu = queued_menu_key(QUEUE, place);
@@ -307,6 +308,45 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     assert_eq!(rows(&run.rt), ["the plan", "first", "now", "second", "later", "third"]);
     assert_eq!(called(&run.rt), ["/note it down"], "a command reads as it was written");
     assert_eq!(waiting(&run.rt), Vec::<String>::new());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// What waits in the queue of the engine is written on in the composer, and what a command left there is the command again,
+/// as the user typed it. The model hears what became of either, once, and nothing of what it was before.
+#[test]
+fn a_message_that_waits_is_written_on_and_told_as_it_is_then() {
+    let machine = machine("chat-written-on");
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    write(&commands.join("note.md"), b"Note $ARGUMENTS\n");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let held = run.is_answered("the plan", "first");
+    run.queues("half a thought", &[]);
+    fill(&mut run.rt, COMPOSER, "/note it down");
+    key(&mut run.rt, Key::Enter, Mods::NONE);
+    run.wait("the command", |rt| waiting(rt) == ["half a thought", "Note it down"]);
+    for (waits, back, more, then) in [
+        ("half a thought", "half a thought", " is enough", ["Note it down", "half a thought is enough"]),
+        ("Note it down", "/note it down", " too", ["half a thought is enough", "Note it down too"]),
+    ] {
+        run.asks_of(waits, BACK);
+        run.wait("it is in the composer", |rt| value(rt, COMPOSER) == back && waiting(rt) == then[..1]);
+        assert_eq!(focused(&run.rt).as_deref(), Some(COMPOSER));
+        type_text(&mut run.rt, more);
+        key(&mut run.rt, Key::Enter, Mods::NONE);
+        run.wait("it waits again", |rt| waiting(rt) == then && value(rt, COMPOSER).is_empty());
+    }
+    assert_eq!(told(&machine), [["the plan"]], "nothing is told while the answer is on its way");
+
+    machine.gateway.says_next("second");
+    machine.gateway.says_next("third");
+    held.end();
+    run.ends_with("third");
+    let first = ["the plan", "half a thought is enough"];
+    assert_eq!(told(&machine)[1..], [first.to_vec(), [&first[..], &["Note it down too"]].concat()]);
+    assert_eq!(called(&run.rt), ["/note it down too"]);
+    assert_eq!((waiting(&run.rt), value(&run.rt, COMPOSER).as_str()), (Vec::<String>::new(), ""));
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }

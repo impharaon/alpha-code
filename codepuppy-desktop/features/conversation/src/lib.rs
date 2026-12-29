@@ -979,6 +979,8 @@ pub enum FeatureAction {
     ReconcileNow,
     /// Send a queued follow-up at once, whatever the chat does now.
     SteerQueued(InboxItemId),
+    /// Go on writing a queued follow-up: it is in the composer again once the engine does not have it any more.
+    TakeBackQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
     /// Take the chat back to before this message and put its text into the composer.
@@ -1078,6 +1080,7 @@ impl FeatureAction {
             Self::Page(action) => action.depends_on(),
             Self::EditDraft(_)
             | Self::Stop
+            | Self::TakeBackQueued(_)
             | Self::CancelQueued(_)
             | Self::EditMessage(_)
             | Self::UndoEdit
@@ -1394,12 +1397,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             _ => None,
         },
         UiIntent::Choose { listbox: QUEUE, index } => {
-            let queued = props.queued.get(index / 2).filter(|queued| !queued.is_on_its_way)?;
-            Some(if index % 2 == 0 {
-                FeatureAction::SteerQueued(queued.id.clone())
-            } else {
-                FeatureAction::CancelQueued(queued.id.clone())
-            })
+            let queued = props.queued.get(index / 3).filter(|queued| !queued.is_on_its_way)?;
+            let does = [FeatureAction::SteerQueued, FeatureAction::TakeBackQueued, FeatureAction::CancelQueued];
+            Some(does[index % 3](queued.id.clone()))
         }
         UiIntent::Choose { listbox: OFFERS, index } => {
             let mut lines = props.offers.as_ref()?.groups.iter().flat_map(|group| &group.lines);

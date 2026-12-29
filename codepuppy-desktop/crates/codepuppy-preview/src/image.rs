@@ -18,6 +18,7 @@ use crate::office::CancellationToken;
 mod gif;
 mod jpeg;
 mod png;
+mod svg;
 mod vp8;
 mod vp8_tables;
 mod vp8l;
@@ -29,6 +30,8 @@ mod webp;
 /// become one as make it fit. The renderer brings a side that is too long for the graphics card down by
 /// itself.
 const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
+
+pub use svg::DrawSvg;
 
 /// The pixels of an image as they are drawn: sRGB red, green, blue and straight alpha, rows from the top.
 #[derive(Clone, PartialEq, Eq)]
@@ -103,10 +106,14 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
 }
 
 /// The pixels of `source` with no more of them than the `rooms` need that it is seen in; `None` where
-/// [`decode_picture`] has none.
-pub fn decode_small(source: &[u8], rooms: &[PictureRoom]) -> Option<SmallPicture> {
+/// [`decode_picture`] has none, but for a drawing: that one is drawn by `draw`.
+pub fn decode_small(source: &[u8], rooms: &[PictureRoom], draw: DrawSvg) -> Option<SmallPicture> {
+    let summary = ImageSummary::of(source);
+    if summary.media_type == Some(MediaFormat::Svg.media_type()) {
+        return svg::small(source, summary.size, rooms, draw);
+    }
     let cancel = CancellationToken::default();
-    let (picture, size) = (pixels_of(source, &cancel)?, ImageSummary::of(source).size?);
+    let (picture, size) = (pixels_of(source, &cancel)?, summary.size?);
     let (width, height) = (picture.width as usize, picture.height as usize);
     let step = rooms.iter().map(|room| room.step(picture.width, picture.height)).min().unwrap_or(1);
     if step == 1 {
@@ -225,6 +232,10 @@ impl<'a> Canvas<'a> {
 /// How much of a drawing is read for its size and words, and how much of its words is kept.
 const MAX_DRAWING_BYTES: usize = 1024 * 1024;
 const MAX_WORDS_BYTES: usize = 16 * 1024;
+
+/// The units a drawing says its size in, and how many pixels each has (CSS Values and Units 3, 6.2).
+const UNITS: [(&str, f64); 6] =
+    [("px", 1.0), ("pt", 96.0 / 72.0), ("mm", 96.0 / 25.4), ("cm", 96.0 / 2.54), ("in", 96.0), ("pc", 16.0)];
 
 /// A verified image as its own bytes describe it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -401,7 +412,10 @@ fn svg(bytes: &[u8]) -> Option<ImageSummary> {
         return None;
     }
     let pixels = |length: &str| {
-        let length: f64 = length.trim().trim_end_matches("px").parse().ok()?;
+        let length = length.trim();
+        let in_unit = UNITS.iter().find_map(|(name, pixels)| Some((length.strip_suffix(name)?, *pixels)));
+        let (number, unit) = in_unit.unwrap_or((length, 1.0));
+        let length = number.trim_end().parse::<f64>().ok()? * unit;
         // A cast that does not fit saturates.
         Some(length.round() as u32).filter(|length| *length > 0)
     };
@@ -500,7 +514,7 @@ pub(crate) mod tests {
          001969706d6100000000000000010001068102030586840000001e696c6f6300000000440000010001000000010000015100000029000000 \
          016d646174000000000000003912000a0d00000002a5ff3ffe0408081a1032161001920008208220b28b49cf237242568990fb863d5e";
 
-    fn bytes_of(hexadecimal: &str) -> Vec<u8> {
+    pub(crate) fn bytes_of(hexadecimal: &str) -> Vec<u8> {
         let digits: Vec<char> = hexadecimal.chars().filter(|digit| !digit.is_whitespace()).collect();
         digits.chunks(2).map(|pair| u8::from_str_radix(&pair.iter().collect::<String>(), 16).unwrap()).collect()
     }
@@ -853,7 +867,7 @@ pub(crate) mod tests {
     fn a_small_picture_has_the_pixels_its_room_needs_and_says_how_large_the_image_is() {
         let (sample, whole) = (include_bytes!("../samples/pillow-rgb.png"), PictureRoom::Whole);
         let drawn_in = |rooms: &[PictureRoom]| {
-            let small = decode_small(sample, rooms).unwrap();
+            let small = decode_small(sample, rooms, NOT_DRAWN).unwrap();
             assert_eq!(small.size, (40, 24), "{rooms:?}");
             (small.picture.width, small.picture.height)
         };
@@ -873,15 +887,19 @@ pub(crate) mod tests {
         }
         assert_eq!(drawn_in(&[whole(1, 1), whole(20, 24)]), (20, 12), "there are enough for each of them");
         // Four pixels of the image are one of it, in the middle of their colours.
-        let (large, small) = (decoded(sample).unwrap(), decode_small(sample, &[whole(20, 12)]).unwrap().picture);
+        let small = decode_small(sample, &[whole(20, 12)], NOT_DRAWN).unwrap().picture;
+        let large = decoded(sample).unwrap();
         let mean = |channel: usize| {
             let of = |x: usize, y: usize| u32::from(large.rgba[(y * 40 + x) * 4 + channel]);
             (of(0, 0) + of(1, 0) + of(0, 1) + of(1, 1) + 2) / 4
         };
         assert_eq!([0, 1, 2].map(|channel| u32::from(small.rgba[channel])), [0, 1, 2].map(mean));
-        assert_eq!(decode_small(&sample[..sample.len() / 2], &[whole(20, 12)]), None);
-        assert_eq!(decode_small(&bytes_of(AVIF), &[whole(20, 12)]), None, "of a type that is not decoded");
+        assert_eq!(decode_small(&sample[..sample.len() / 2], &[whole(20, 12)], NOT_DRAWN), None);
+        assert_eq!(decode_small(&bytes_of(AVIF), &[whole(20, 12)], NOT_DRAWN), None, "of a type that is not decoded");
     }
+
+    /// For what has pixels itself.
+    const NOT_DRAWN: DrawSvg = |document| panic!("{} bytes are to be drawn", document.len());
 
     #[test]
     fn a_drawing_says_its_size_and_its_words() {
@@ -896,6 +914,10 @@ pub(crate) mod tests {
 
         let sized = r#"<svg width="30px" height="20" viewBox="0 0 1 1"/>"#;
         assert_eq!(ImageSummary::of(sized.as_bytes()).size, Some((30, 20)));
+        for (width, height) in [("210mm", "297 mm"), ("21cm", "29.7cm"), ("595.2pt", "842pt"), ("8.27in", "11.7in")] {
+            let sheet = format!(r#"<svg width="{width}" height="{height}" viewBox="0 0 210 297"/>"#);
+            assert_eq!(ImageSummary::of(sheet.as_bytes()).size, Some((794, 1123)), "{width}");
+        }
         let relative = r#"<svg width="100%" height="100%"/>"#;
         assert_eq!(ImageSummary::of(relative.as_bytes()).size, None);
 

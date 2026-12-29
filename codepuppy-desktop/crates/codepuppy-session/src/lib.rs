@@ -189,6 +189,28 @@ impl Draft {
         self.prune_revisions();
     }
 
+    /// What was written `later` goes behind what is here, with everything it takes along. What was chosen for it counts.
+    pub(crate) fn goes_on_with(&mut self, later: Self) {
+        let before = self.text.trim();
+        if !later.text.trim().is_empty() {
+            self.text = if before.is_empty() { later.text } else { format!("{before}\n\n{}", later.text) };
+        }
+        for file in later.attachments {
+            if !self.attachments.iter().any(|kept| kept.url == file.url) {
+                self.attachments.push(file);
+            }
+        }
+        self.revisions.extend(later.revisions);
+        self.prune_revisions();
+        later.mentions.into_iter().for_each(|mention| self.mention(mention));
+        if later.agent.is_some() {
+            (self.agent, self.agent_of) = (later.agent, later.agent_of);
+        }
+        if later.model.is_some() {
+            (self.model, self.variant) = (later.model, later.variant);
+        }
+    }
+
     /// What was in its files is known now, as far as those are the ones it has. `parts` are what goes out of it: what was
     /// said in a clip before does not go along with one that is another by now.
     fn files_read(&mut self, parts: &mut Vec<PromptPartSnapshotV1>, files: &BTreeMap<String, FileVersion>) {

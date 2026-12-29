@@ -257,8 +257,8 @@ fn send(props: &ViewProps) -> SendButton {
     }
 }
 
-/// The messages that wait. A row sends its place twice over: to go out at once, whatever the chat does now and again
-/// after a press that failed, and one more to be taken back.
+/// The messages that wait. A row sends its place three times over: to go out at once, whatever the chat does now and
+/// again after a press that failed, one more to go on writing it, and two more to be taken away.
 fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
     let rows = props.queued.iter().enumerate().map(|(index, queued)| {
         let mut notes = Vec::new();
@@ -289,9 +289,11 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if queued.is_on_its_way {
             row
         } else {
-            let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 2));
+            let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 3));
+            let edit = MenuItem::new(Message::ConversationQueuedEdit).icon(IconName::CornerUpLeft);
             let remove = MenuItem::new(Message::ConversationQueuedRemove).icon(IconName::Trash).danger();
-            row.items(vec![now]).removes(remove.press((QUEUE, index * 2 + 1)))
+            let items = vec![now, edit.press((QUEUE, index * 3 + 1))];
+            row.items(items).removes(remove.press((QUEUE, index * 3 + 2)))
         }
     });
     let rows: Vec<QueuedInput> = rows.collect();

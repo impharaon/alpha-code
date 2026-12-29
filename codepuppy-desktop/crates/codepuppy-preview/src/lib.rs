@@ -55,7 +55,7 @@ pub use drawing::{
     Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, PictureWork, Sight,
 };
 pub use image::{
-    ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
+    DrawSvg, ImageSummary, Picture, PictureJob, PictureRoom, PictureState, SmallPicture, decode_icon, decode_picture,
     decode_small,
 };
 pub use integrity::{

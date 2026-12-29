@@ -150,8 +150,8 @@ describe("the manifest on this checkout", () => {
     expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("代次回滚")
     // Compared by value: `toMatchObject` of Bun writes a matcher into the object it is given, which is everybody's manifest.
     const onboarding = T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")
-    expect(onboarding?.status).toBe("justified-not-applicable")
-    expect(onboarding?.justification).toContain("U-15")
+    expect(onboarding?.status).toBe("partial-with-gap")
+    expect(onboarding?.gap).toContain("三步引导")
   })
 })
 

@@ -52,7 +52,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert_eq!(label_of(&rt, GREETING).as_deref(), Some("What shall we work on?"));',
       ],
     },
-    seen: ["NoWorkspace"],
+    seen: ["NoWorkspace", "CONFIGURATION"],
     says: { gap: "首页" },
   },
   "route.directory": {
@@ -114,16 +114,17 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {
-    action: "prepare_channel_root",
+    action: "GuideAction",
     proof: {
       says: [
-        "prepare_channel_root(&world.root.layout()).unwrap();",
-        '.font_size, 14, "{channel:?}: a first run");',
-        'assert_eq!(tree(&computer.path), before, "the older clients are as they were");',
+        "press(&mut rt, SIGN_IN);",
+        'sign_in(&world, &mut rt, SIGN_IN, "sam");',
+        "press(&mut rt, GO_ON);",
+        "assert_eq!([guide_steps(&rt), guide_steps(&beside)], [None, None]);",
       ],
     },
-    seen: ["NoWorkspace"],
-    says: { justification: "引导" },
+    seen: ["guide_steps", "Welcome"],
+    says: { gap: "引导" },
   },
   "overlay.extensions": {
     action: "CustomizationChannel",

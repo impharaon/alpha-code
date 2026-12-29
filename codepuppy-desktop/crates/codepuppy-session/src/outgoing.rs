@@ -202,6 +202,11 @@ impl Engines {
         }
     }
 
+    /// The last one there was.
+    pub(crate) const fn last(&self) -> Option<EngineGeneration> {
+        self.newest
+    }
+
     /// The engine of `generation` ended by itself.
     fn lose(&mut self, generation: EngineGeneration) {
         self.there_is(generation);
@@ -441,6 +446,8 @@ pub struct OutgoingRecord {
     pub(crate) chat_was: ChatWas,
     /// An engine has another message that says the same: out of its own engine it comes back into no draft.
     pub(crate) is_replaced: bool,
+    /// The user took it back to go on writing it: it goes on in the composer of `key`, whatever is written there.
+    pub(crate) is_to_edit: bool,
     /// The engine began what it calls ([`SessionService::call_begins`]).
     pub(crate) has_begun: bool,
     /// The commands an engine may have been at since this send began: what comes into the chat from then on can be
@@ -473,6 +480,7 @@ impl OutgoingRecord {
             retry_at_ms: None,
             chat_was: ChatWas::AtRest,
             is_replaced: false,
+            is_to_edit: false,
             has_begun: false,
             beside: BTreeSet::new(),
         }
@@ -690,6 +698,10 @@ impl OutgoingRecord {
         is_answered: bool,
         has_lazy: bool,
     ) -> PrepareDecision {
+        if matches!(self.wish, OutgoingWish::Drop | OutgoingWish::BackToDraft) {
+            // An engine only lets go of it: it runs on nothing, and nobody pays for that.
+            return PrepareDecision::Proceed;
+        }
         if let Some((model, variant)) = ready {
             return if self.model_decided && self.submission.model == model && self.submission.variant == variant {
                 PrepareDecision::Proceed
@@ -1165,6 +1177,7 @@ impl SessionService {
                 return true;
             }
             record.wish = wish;
+            record.is_to_edit &= wish == OutgoingWish::BackToDraft;
             record.retry_at_ms = None;
             record.disk_dirty = true;
             made_of.extend(record.repeats.iter().map(|repeated| repeated.message.clone()));
@@ -1651,6 +1664,7 @@ impl SessionService {
             self.snapshot.forget_admitted(session, id);
         }
         let is_said_again = rec.is_replaced || self.is_said_again(&rec);
+        let goes_on_in = std::mem::take(&mut rec.is_to_edit).then(|| rec.key.clone());
         if let Some(session) = rec.submission.session_id.as_ref().filter(|_| is_said_again) {
             // Another one has its words. The tier the user chose with it is the chat's until they choose again.
             let tier = self.snapshot.tier_after(&rec.submission);
@@ -1664,6 +1678,10 @@ impl SessionService {
             let cause = codepuppy_contracts::session::AmbiguousSendCause::DurabilityUnconfirmed;
             (sent.state, sent.unconfirmed) = (SubmissionState::Unconfirmed { cause }, Some(cause));
             self.snapshot.submissions.insert(id.clone(), sent);
+            if goes_on_in.is_some() {
+                // The user goes on writing it: the next engine that has it does not carry it out.
+                self.snapshot.is_left_in_the_queue(&rec);
+            }
             if !rec.is_in_draft() && !is_said_again {
                 rec.key = self.put_back(rec.to_prepared());
             }
@@ -1688,6 +1706,11 @@ impl SessionService {
             }
             self.snapshot.submissions.remove(id);
             self.release_unused_latest(id);
+        }
+        // A window that is closed has no composer to go on in.
+        let goes_on_in = goes_on_in.filter(|key| !self.closed.contains(&key.window));
+        if let Some((key, item)) = goes_on_in.zip(InboxItemId::new(id.as_str()).ok()) {
+            self.goes_on_from_beside(&key, &item);
         }
         self.snapshot.sync_outgoing_to_unsent();
     }

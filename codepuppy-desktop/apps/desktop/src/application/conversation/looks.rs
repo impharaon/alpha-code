@@ -5,6 +5,7 @@
 use codepuppy_engine::reader_states;
 use codepuppy_engine::sidecar_wire::CloudAccessState;
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path, attachment_size};
+use codepuppy_platform::svg::draw_svg;
 use codepuppy_preview::{FileLook, PictureRoom, ShownFile, decode_small};
 use codepuppy_ui::I18nCatalog;
 use feature_conversation::{AttachmentChipView, ChipStatus, ViewProps};
@@ -75,7 +76,7 @@ impl HostCore {
                 return Some(Box::new(move || Some(FileLook { bytes: attachment_size(&url), picture: None })) as _);
             }
             let content = self.content_of(page, file)?;
-            Some(Box::new(move || Some(FileLook::of_picture(&content()?, &SMALL))) as _)
+            Some(Box::new(move || Some(FileLook::of_picture(&content()?, &SMALL, draw_svg))) as _)
         });
         let (read, unread) = (name.clone(), name.clone());
         let submitted = look.is_some_and(|look| {
@@ -150,7 +151,7 @@ impl HostCore {
         self.look_at(window, Some(LargePicture::of(id.clone())))?;
         let Some(content) = content else { return Ok(()) };
         let decode = move || -> Settle<ConversationScope> {
-            let picture = content().and_then(|content| decode_small(&content, &LARGE));
+            let picture = content().and_then(|content| decode_small(&content, &LARGE, draw_svg));
             Box::new(move |own, _, _| {
                 if let Some(looked) = own.window(window).and_then(|part| part.looks_at.as_mut()) {
                     looked.is_read(&id, picture);

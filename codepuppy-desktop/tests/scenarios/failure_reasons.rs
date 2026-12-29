@@ -201,8 +201,8 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
 // ── the settings file ───────────────────────────────────────────────────────────────────────
 
-/// A settings file that cannot be used takes no change. Every section says so, with the repair beside the
-/// reason. It keeps the old file, and what was picked can be saved after it.
+/// A settings file that was damaged while a window shows what was in it takes no change. Every section says so from
+/// then on, with the repair beside the reason. It keeps the old file, and what was picked can be saved after it.
 #[test]
 fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
     const ROW: &str = "settings/followup:row";

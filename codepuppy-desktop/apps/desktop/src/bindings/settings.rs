@@ -319,8 +319,8 @@ const fn is_damaged(state: DocumentState) -> bool {
     matches!(state, DocumentState::UiInvalid | DocumentState::Corrupt)
 }
 
-/// Forwards a written settings action of the window to the serial queue, for the settings as `shown` there. Only a
-/// repair takes the place of a document nothing can be read from; the service decides under its lock against the
+/// Forwards a written settings action of the window to the serial queue, for the settings as `shown` there. What a
+/// change does where nothing can be read from the document is for the service to decide, under its lock against the
 /// file on disk.
 pub fn apply(
     service: &DesktopSettings,

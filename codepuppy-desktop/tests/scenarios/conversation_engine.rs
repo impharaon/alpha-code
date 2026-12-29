@@ -2285,7 +2285,8 @@ fn a_message_goes_out_although_the_next_engine_does_not_say_in_time_what_the_cha
     assert!(asks().iter().any(|process| *process != gone), "the next one was asked: {:?}", asks());
     std::fs::remove_file(&holds).unwrap();
     run.ends_with("second");
-    assert_eq!(rows(&run.rt), ["the plan", "first", "go on", "second"]);
+    // Only the end of the turn has the chat read once more.
+    run.wait("the chat is whole", |rt| rows(rt) == ["the plan", "first", "go on", "second"]);
     assert_eq!(told(&machine), [vec!["the plan"], vec!["the plan", "go on"]]);
     assert_eq!(waiting(&run.rt), Vec::<String>::new());
     run.quits();

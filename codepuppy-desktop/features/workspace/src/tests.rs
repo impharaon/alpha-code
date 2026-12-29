@@ -911,8 +911,20 @@ fn a_picture_that_is_drawn_can_be_copied_wherever_it_is_from() {
         ..on(WorkspaceTab::Preview)
     };
     let drawn = || PictureView::Drawn { width: 1, height: 1, rgba: [1, 2, 3, 255].into() };
+    // One that moves, a drawing and AVIF are in the native view.
+    let in_view = |format, laying_out| {
+        let mut props = shown(PictureView::None, Some("a.gif"));
+        let body = PreviewBodyView::NativeSurface;
+        props.preview.laying_out = laying_out;
+        props.preview.state = PreviewPaneState::Ready { format, integrity: Some(IntegrityBadge::Verified), body };
+        props
+    };
     // With and without a file, which another program could open, too.
     for (props, copies, opens) in [
+        (in_view(PreviewFormat::Image, false), true, true),
+        (in_view(PreviewFormat::Image, true), false, true),
+        (in_view(PreviewFormat::Film, false), false, true),
+        (in_view(PreviewFormat::HtmlSandbox, false), false, true),
         (shown(drawn(), Some("a.png")), true, true),
         (shown(drawn(), None), true, false),
         (shown(PictureView::Unreadable, Some("a.png")), false, true),

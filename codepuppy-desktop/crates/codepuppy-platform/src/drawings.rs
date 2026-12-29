@@ -6,14 +6,14 @@
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
-use std::thread;
 use std::time::Duration;
+use std::{slice, thread};
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_preview::{
-    CancellationToken, Drawing, DrawingFailure, DrawingShelf, DrawingState, Drawn, PageStep, PictureFile, PictureFound,
-    PictureWork, SeenPicture, Sight,
+    CancellationToken, Drawing, DrawingFailure, DrawingKind, DrawingShelf, DrawingState, Drawn, PageStep, Picture,
+    PictureFile, PictureFound, PictureWork, SeenPicture, Sight,
 };
 
 use crate::media_drawer::draw_media;
@@ -241,6 +241,35 @@ impl DrawingDesk {
         self.held().shelf.seen(address)
     }
 
+    /// What is seen of the picture in `file`, as the pages show it: of one that moves the first. `None` when nothing is. It
+    /// is drawn beside those of the pages, by the same rules and in the same time. Not from the UI thread.
+    pub fn pixels_of(&self, file: Arc<[u8]>) -> Option<Picture> {
+        struct AtHand(Arc<[u8]>);
+        impl PictureFilePort for AtHand {
+            fn picture_file(&self, _: &str) -> Option<Vec<u8>> {
+                Some(self.0.to_vec())
+            }
+        }
+        let desk = Self::new(self.page.clone(), Some(Arc::new(AtHand(file))));
+        let (tell, told) = mpsc::channel();
+        desk.wake_on_news(Arc::new(move || {
+            tell.send(()).ok();
+        }));
+        let (kind, source) = (DrawingKind::Picture, Arc::from(""));
+        let picture = Drawing { kind, source, size: 0, ink: [0; 3], is_dark: false, width: None, scale: 100 };
+        desk.see(WindowId::new(0), "", slice::from_ref(&picture), Sight::OnScreen);
+        loop {
+            match desk.find(&picture) {
+                // A thread that could not begin tells nobody.
+                DrawingState::Awaited => {
+                    told.recv_timeout(Duration::from_secs(1)).ok();
+                }
+                DrawingState::Drawn(drawn) => return drawn.picture,
+                _ => return None,
+            }
+        }
+    }
+
     /// [`SeenPicture::saved`], for one whose file is not here any more: its address is asked again. Not from the UI thread.
     pub fn saved(&self, seen: SeenPicture) -> Option<Arc<[u8]>> {
         let came = self.load(&seen.address);
@@ -272,8 +301,6 @@ fn read_within(
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::mpsc::{Receiver, Sender};
-
-    use codepuppy_preview::{DrawingKind, Picture};
 
     use super::*;
 
@@ -515,6 +542,39 @@ mod tests {
         }
         assert_eq!(desk.find(&all[0]), DrawingState::Refused("".into()));
         assert!(is_drawn(&desk, &all[1]));
+    }
+
+    #[test]
+    fn what_is_seen_of_one_picture_is_had_without_the_pages_that_show_others() {
+        let ((tell, told), (answers, answer)) = (mpsc::channel(), mpsc::channel());
+        let page = Page { told: Mutex::new(tell), answers: Mutex::new(answer), opened: Mutex::default() };
+        let desk = DrawingDesk::new(Some(Arc::new(page)), None);
+        let pixels = |file: &[u8]| desk.pixels_of(Arc::from(file)).map(|seen| (seen.width, seen.height, seen.rgba));
+
+        // A GIF of one pixel, which is red, then green, then blue.
+        let mut moving = b"GIF89a\x01\0\x01\0\x91\0\0".to_vec();
+        moving.extend([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+        for colour in 0..3 {
+            moving.extend(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02");
+            moving.extend([0x44 | colour << 3, 1, 0]);
+        }
+        moving.push(0x3b);
+        assert_eq!(pixels(&moving), Some((1, 1, Arc::from([255, 0, 0, 255]))), "the first");
+        assert_eq!(pixels(b"no picture"), None);
+        assert!(told.try_recv().is_err(), "none of these was for the page");
+
+        // What the system would leave out is seen on the page, so it is in what is had of it.
+        let labels = b"<svg width='40' height='30'><foreignObject/></svg>";
+        let dot = Picture { width: 1, height: 1, rgba: Arc::new([9; 4]) };
+        let drawn = Drawn { width: 40.0, height: 30.0, ascent: 30.0, margin: 0.0, picture: Some(dot), film: None };
+        answers.send(Ok(drawn)).unwrap();
+        assert_eq!(pixels(labels), Some((1, 1, Arc::from([9; 4]))));
+        let document = r#"<svg width="40" height="30" viewBox="0 0 40 30"><foreignObject/></svg>"#;
+        let next = || told.recv_timeout(SOON).unwrap();
+        assert_eq!([next(), next()], [String::from("open 1"), format!("{document} in 1 within 10s")]);
+        answers.send(Err(DrawingFailure::Lost)).unwrap();
+        assert_eq!(pixels(labels), None);
+        assert_eq!(desk.find(&picture("")), DrawingState::Awaited, "no page shows it");
     }
 
     #[test]

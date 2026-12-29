@@ -78,7 +78,7 @@ pub use placement::{
     OverlayKind, PageZoom,
 };
 pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
-pub use service::{PreviewDocuments, PreviewService};
+pub use service::{PanePicture, PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
 pub use shelf::{MAX_SHELF_BYTES, OnShelf, PictureShelf, ShelfPicture};
 pub use shown::{DueLook, FileLook, LargePicture, ShownFile, ShownFiles};
